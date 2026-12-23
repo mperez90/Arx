@@ -23,7 +23,13 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -39,7 +45,7 @@ class Fixture(unittest.TestCase):
            'tcp   LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=950,fd=3))\n')
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import recon
         self.r = recon
         self.now = [1000.0]
@@ -239,7 +245,7 @@ class RealInheritedListener(unittest.TestCase):
 
     def test_a_child_that_inherits_the_listener_is_an_owner_right_away(self):
         from arx.modules import recon
-        _isolate()
+        _isolate(self)
         recon._ports_cache.clear()
         self.addCleanup(recon._ports_cache.clear)
         s = socket.socket()

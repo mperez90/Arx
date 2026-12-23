@@ -268,7 +268,7 @@ def gate_active() -> bool:
         return False
     # vivo y el mismo proceso (pid y arranque): el gate no reescribe su estado cada poco para demostrarlo
     try:
-        with open(f"/proc/{pid}/stat") as f:
+        with open(f"/proc/{pid}/stat", newline="\n") as f:
             start = int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError):
         return False

@@ -1,0 +1,825 @@
+"""0.1.2 · apagado: qué montaje se ve en un directorio de Arx, y lo que se escribe por descriptor.
+
+  · «encima» lo decide el montaje por el que se llega al directorio, no su sistema de ficheros: otro directorio del
+    mismo disco montado encima (un bind) es «encima» como otro sistema de ficheros; «sustituido» es el mismo montaje
+    con otro directorio (otro inodo);
+  · un juicio de hace menos de un segundo solo sirve para negar otra vez: un «fuera» nuevo se juzga siempre;
+  · lo que se escribe relativo a un descriptor (safepath, la cuarentena, las copias de recuperación, la exportación)
+    va al montaje del directorio de ahora, también tras quitar lo de encima;
+  · un montaje esperado se reconoce por lo que /etc/fstab dice de él (origen y tipo), no por su punto de montaje;
+  · Arx parado con el sistema parándose: si el arranque sigue siendo el mismo y el sistema ya no se para, se dice en
+    crítico (al volver el guardián, o a los 10 min), y el testigo lo dice si el servidor sigue contestando;
+  · la configuración y lo que se compara al arrancar, leídos una vez juzgados los directorios."""
+import errno
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+import test_0112_apagado_final as t  # noqa: E402
+import test_0112_apagado_tardio as tt  # noqa: E402
+
+from arx import config, sdbus  # noqa: E402
+from arx.modules import guard, selfprotect, service  # noqa: E402
+
+
+def _mount(mid, point, root="/", parent=1, dev=None, fstype="ext4", source="/dev/vda1"):
+    return {"id": mid, "parent": parent, "dev": dev if dev is not None else os.makedev(254, 1), "root": root,
+            "point": point, "fstype": fstype, "source": source}
+
+
+class WhichDirectoryOfItsFilesystem(unittest.TestCase):
+    """place_src: qué directorio de su sistema de ficheros se ve en una ruta (la raíz del montaje por el que se llega,
+    más lo que queda de la ruta): el mismo en cualquier espacio de montajes."""
+
+    def src(self, mount, real):
+        with mock.patch.object(config, "mount_at", lambda path, host=False, info=None: (mount, real)):
+            return config.place_src("/var/lib/arx")
+
+    def test_through_the_root_mount_it_is_the_path(self):
+        self.assertEqual(self.src(_mount(22, "/"), "/var/lib/arx"), "/var/lib/arx")
+
+    def test_through_the_bind_that_systemd_gives_the_unit_it_is_the_same(self):
+        self.assertEqual(self.src(_mount(90, "/var/lib/arx", "/var/lib/arx"), "/var/lib/arx"), "/var/lib/arx")
+
+    def test_another_directory_mounted_over_it_is_another(self):
+        self.assertEqual(self.src(_mount(91, "/var/lib/arx", "/var/lib/arx.falso"), "/var/lib/arx"),
+                         "/var/lib/arx.falso")
+
+    def test_another_directory_mounted_over_a_parent_is_another(self):
+        self.assertEqual(self.src(_mount(92, "/var/lib", "/srv/otro"), "/var/lib/arx"), "/srv/otro/arx")
+
+    def test_a_deleted_root_is_still_the_directory_it_was(self):
+        self.assertEqual(self.src(_mount(90, "/var/lib/arx", "/var/lib/arx//deleted"), "/var/lib/arx"),
+                         "/var/lib/arx")
+
+    def test_without_knowing_the_mount_nothing_is_said(self):
+        self.assertIsNone(self.src(None, None))
+        self.assertIsNone(self.src(_mount(93, "/otra"), "/var/lib/arx"))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fdinfo") and hasattr(os, "O_PATH"), "Linux")
+    def test_on_linux_the_mount_is_the_one_of_the_descriptor(self):
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        m, real = config.mount_at(d)
+        self.assertIsNotNone(m)
+        self.assertEqual(real, d)
+        self.assertTrue(d == m["point"] or d.startswith(m["point"].rstrip("/") + "/"))
+        self.assertTrue(config.place_src(d).endswith(os.path.basename(d)))
+        self.assertEqual(config._fs_id(d)["src"], config.place_src(d))
+
+    def test_the_mountinfo_lines(self):
+        text = ("22 1 254:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n"
+                "90 22 254:1 /var/lib/arx\\040falso /var/lib/arx rw master:1 - ext4 /dev/vda1 rw\n"
+                "basura\n")
+        got = config.parse_mountinfo(text)
+        self.assertEqual([(m["id"], m["parent"], m["root"], m["point"], m["fstype"]) for m in got],
+                         [(22, 1, "/", "/", "ext4"), (90, 22, "/var/lib/arx falso", "/var/lib/arx", "ext4")])
+        self.assertEqual(got[1]["dev"], os.makedev(254, 1))
+
+    def test_without_the_descriptor_the_top_of_the_longest_point(self):
+        table = [_mount(22, "/"), _mount(90, "/var/lib/arx", "/var/lib/arx", parent=22),
+                 _mount(91, "/var/lib/arx", "/x", parent=90)]
+        with mock.patch.object(config, "mount_at", lambda path, host=False, info=None: (None, None)):
+            self.assertEqual(config.top_mount("/var/lib/arx/sub", table)["id"], 91)
+            self.assertEqual(config.top_mount("/etc", table)["id"], 22)
+            self.assertIsNone(config.top_mount("/etc", []))
+
+
+class AnotherDirectoryOfTheSameDiskOverIt(tt._Places):
+    """Otro directorio del mismo disco montado encima (mount --bind): el mismo dispositivo, otro montaje. Es «encima»:
+    se juzga, se quita de delante en el propio espacio de montajes, no se toma y se dice; sin poder quitarlo, ni se lee
+    ni se escribe ahí."""
+
+    def setUp(self):
+        self.src = None
+        super().setUp()
+        real = config._fs_id                                   # (el de _Places: otro dispositivo si «desmontado»)
+
+        def seen(path):
+            got = real(path)
+            if got is not None and str(path) == self.s:
+                got = dict(got, src=self.src or self.s)
+            return got
+        p = mock.patch.object(config, "_fs_id", seen)
+        p.start()
+        self.addCleanup(p.stop)
+        config.remember_places({self.s: config._fs_id(self.s)}, [self.unit])
+        self.addCleanup(config._places.update, held=[])
+        self.addCleanup(config._rest_guard.update, roots=())
+        self.addCleanup(config._cover_judged.update, at=float("-inf"), away=[])
+
+    def bind(self):
+        self.src = self.s + ".falso"                         # el mismo disco, otro directorio
+
+    def detach(self, ok=True):
+        def detach_over(path, want, tries=8):
+            if ok:
+                self.src = None
+            return ok
+        return mock.patch.object(selfprotect, "detach_over", detach_over)
+
+    def test_it_is_over_it_not_replaced(self):
+        before = dict(config.places_ref()[self.s])
+        self.bind()
+        self.assertEqual(config.places_differ(), [self.s])
+        with self.detach():
+            got = config.places_check()
+        self.assertEqual((got["away"], got["covered"], got["replaced"]), ([], [self.s], []))
+        self.assertEqual(config.places_ref()[self.s], before)               # no se toma
+
+    def test_held_it_neither_takes_it_nor_writes_there(self):
+        before = dict(config.places_ref()[self.s])
+        self.bind()
+        with self.detach(ok=False):
+            self.assertEqual(config.places_away(), [self.s])
+            self.assertEqual(config.places_ref()[self.s], before)           # tras el juicio, lo suyo
+            self.assertEqual(config.places_away(), [self.s])                # y la vuelta siguiente, igual
+        self.assertEqual(config.places_held(), [self.s])
+        config.enforce_rest([self.s])
+        with self.detach(ok=False), self.assertRaises(OSError) as cm:
+            open(os.path.join(self.s, "nuevo.json"), "w")
+        self.assertEqual(cm.exception.errno, errno.EROFS)
+        self.assertFalse(os.path.exists(os.path.join(self.s, "nuevo.json")))
+
+    def test_the_same_mount_with_another_directory_is_replaced(self):
+        config.publish_places()
+        os.rename(self.s, self.s + ".viejo")
+        os.mkdir(self.s)                                       # el mismo montaje, otro inodo
+        got = config.places_check()
+        self.assertEqual((got["away"], got["covered"], got["replaced"]), ([], [], [self.s]))
+
+    def test_the_system_still_sees_it(self):
+        self.src = None
+        with mock.patch.object(config, "place_src", lambda path, host=False, info=None:
+                               self.s + ".falso" if host else self.s), \
+                mock.patch.object(selfprotect, "host_dev", lambda path: config.places_ref()[self.s]["dev"]):
+            self.assertEqual(selfprotect.host_covered(), [self.s])
+        with mock.patch.object(config, "place_src", lambda path, host=False, info=None: self.s), \
+                mock.patch.object(selfprotect, "host_dev", lambda path: config.places_ref()[self.s]["dev"]):
+            self.assertEqual(selfprotect.host_covered(), [])
+
+    def test_the_same_disk_for_the_system_too_is_over_it_not_an_old_view(self):
+        before = dict(config.places_ref()[self.s])
+        self.bind()
+        dev = before["dev"]
+        with mock.patch.object(selfprotect, "host_dev", lambda path: dev), \
+                mock.patch.object(config, "place_src", lambda path, host=False, info=None: self.s + ".falso"), \
+                self.detach(ok=True):
+            self.assertEqual(config.places_away(), [])                     # quitado de delante, no «de antes»
+        self.assertEqual(config.places_stale(), [])
+        self.assertEqual(config.take_covered(), [self.s])
+        with mock.patch.object(selfprotect, "host_dev", lambda path: dev), \
+                mock.patch.object(config, "place_src", lambda path, host=False, info=None: self.s):
+            self.assertTrue(selfprotect.host_sees_own(self.s, before))      # el sistema lo ve como era
+        with mock.patch.object(selfprotect, "host_dev", lambda path: dev), \
+                mock.patch.object(config, "place_src", lambda path, host=False, info=None: self.s + ".falso"):
+            self.assertFalse(selfprotect.host_sees_own(self.s, before))
+
+    def test_detach_goes_on_until_it_is_its_own_directory(self):
+        want = dict(config.places_ref()[self.s])
+        stack = [self.s + ".falso2", self.s + ".falso1"]
+        self.src = stack[0]
+        taken = []
+
+        def umount(point):
+            taken.append(point)
+            stack.pop(0)
+            self.src = stack[0] if stack else None
+            return True
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
+                mock.patch.object(config, "top_mount", lambda path, table=None, host=False: {"point": self.s}), \
+                mock.patch.object(selfprotect, "_umount_detach", umount), \
+                mock.patch.object(selfprotect.os, "access", lambda *a, **k: True):
+            self.assertTrue(selfprotect.detach_over(self.s, want))
+        self.assertEqual(taken, [self.s, self.s])
+
+
+class OnlyInItsOwnMountNamespace(unittest.TestCase):
+    """own_mount_ns: el espacio de montajes del proceso es otro que el del sistema (PID 1). Si no lo es, o no se sabe,
+    detach_over no quita nada."""
+
+    def stat(self, own, pid1):
+        def fake(path, *a, **kw):
+            if path == "/proc/self/ns/mnt":
+                return os.stat_result((0, own, 0, 1, 0, 0, 0, 0, 0, 0))
+            if path == "/proc/1/ns/mnt":
+                if pid1 is None:
+                    raise PermissionError(errno.EACCES, "no")
+                return os.stat_result((0, pid1, 0, 1, 0, 0, 0, 0, 0, 0))
+            raise FileNotFoundError(path)
+        return mock.patch.object(selfprotect.os, "stat", fake)
+
+    def test_by_the_inode_of_the_namespace(self):
+        with self.stat(4026532001, 4026531840):
+            self.assertTrue(selfprotect.own_mount_ns())
+        with self.stat(4026531840, 4026531840):
+            self.assertFalse(selfprotect.own_mount_ns())
+        with self.stat(4026532001, None):
+            self.assertFalse(selfprotect.own_mount_ns())
+
+    def test_in_the_systems_namespace_nothing_is_taken_off(self):
+        with self.stat(4026531840, 4026531840), \
+                mock.patch.object(selfprotect, "_umount_detach", lambda point: self.fail("el del sistema, no")):
+            self.assertFalse(selfprotect.detach_over("/var/lib/arx", {"dev": 1, "fsid": 1}))
+
+
+class AVerdictOnlyDeniesAgain(tt._Places):
+    """_cover_check: un «fuera» de hace menos de un segundo niega otra vez sin juzgar; un «dentro» no sirve para un
+    «fuera» nuevo, que se juzga en el momento."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(config._rest_guard.update, roots=())
+        self.addCleanup(config._cover_judged.update, at=float("-inf"), away=[])
+        config._cover_judged.update(at=float("-inf"), away=[])
+        config.enforce_rest([self.s])
+        self.target = os.path.join(self.s, "x.json")
+
+    def check(self, raw, judged, calls):
+        def away():
+            calls.append(1)
+            return list(judged)
+        with mock.patch.object(config, "_raw_away", lambda: list(raw)), \
+                mock.patch.object(config, "places_away", away):
+            config._cover_check("open", (self.target, "w"))
+
+    def test_a_clean_verdict_does_not_cover_a_new_away(self):
+        calls = []
+        self.check([self.s], [], calls)                      # juzgado: quitado de delante
+        with self.assertRaises(OSError) as cm:
+            self.check([self.s], [self.s], calls)            # otra vez encima, en el mismo segundo: se juzga
+        self.assertEqual(cm.exception.errno, errno.EROFS)
+        self.assertEqual(len(calls), 2)
+
+    def test_an_away_verdict_denies_again_without_judging_for_a_second(self):
+        calls = []
+        with self.assertRaises(OSError):
+            self.check([self.s], [self.s], calls)
+        with self.assertRaises(OSError):
+            self.check([self.s], [], calls)                  # sin preguntar otra vez
+        self.assertEqual(len(calls), 1)
+        config._cover_judged["at"] -= 1.5                    # pasado el segundo, se juzga
+        self.check([self.s], [], calls)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_verdict_only_counts_for_what_it_judged(self):
+        calls = []
+        other = os.path.join(self.d, "otro")
+        config._cover_judged.update(at=time.monotonic(), away=[other])
+        self.check([self.s], [], calls)                      # lo guardado era de otro directorio: se juzga
+        self.assertEqual(len(calls), 1)
+
+    def test_nothing_away_nothing_judged(self):
+        calls = []
+        self.check([], [self.s], calls)
+        self.assertEqual(calls, [])
+
+
+class WhatIsWrittenThroughADescriptorGoesToTheMountOfNow(t._Clean):
+    """Lo que se escribe relativo a un descriptor va al montaje que tiene ahora el directorio de Arx: un descriptor de
+    otro sistema de ficheros, o de otro montaje (uno abierto sobre lo de encima antes de quitarlo), no escribe."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(config._rest_guard.update, roots=())
+        self.addCleanup(config._cover_judged.update, at=float("-inf"), away=[])
+        self.addCleanup(config.forget_places)
+        self.root = os.path.realpath(os.path.join(self.d, "estado"))
+        os.makedirs(self.root)
+        config.enforce_rest([self.root])
+
+    def other_fs_fd(self):
+        fd = os.open("/dev", os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        if os.fstat(fd).st_dev == os.stat(self.root).st_dev:
+            self.skipTest("/dev y el temporal, en el mismo sistema de ficheros")
+        return fd
+
+    def test_a_descriptor_on_another_filesystem_does_not_write(self):
+        fd = self.other_fs_fd()
+        with self.assertRaises(OSError) as cm:
+            config.write_check(os.path.join(self.root, "x"), fd)
+        self.assertEqual(cm.exception.errno, errno.EROFS)
+        real = os.readlink
+
+        def readlink(path, *a, **kw):
+            return self.root if str(path) == f"/proc/self/fd/{fd}" else real(path, *a, **kw)
+        with mock.patch.object(config.os, "readlink", readlink), self.assertRaises(OSError):
+            config._cover_check("os.rename", (os.path.join(self.root, "y"), "x", None, fd))
+
+    def test_a_descriptor_of_another_mount_does_not_write(self):
+        dfd = os.open(self.root, os.O_RDONLY)
+        self.addCleanup(os.close, dfd)
+        ids = iter([7, 8])
+        with mock.patch.object(config, "mnt_id", lambda fd: next(ids)), self.assertRaises(OSError):
+            config.write_check(os.path.join(self.root, "x"), dfd)
+        with mock.patch.object(config, "mnt_id", lambda fd: 7):
+            config.write_check(os.path.join(self.root, "x"), dfd)        # el mismo montaje: escribe
+
+    def test_the_common_writers_look_at_the_descriptor(self):
+        from arx.modules import recovery, safepath
+        target = os.path.join(self.root, "f")
+        src = os.path.join(self.d, "src")
+        with open(src, "wb") as f:
+            f.write(b"x")
+        with mock.patch.object(config, "_fd_in_place", lambda fd, path: False):
+            self.assertFalse(safepath.write_file(target, b"x", 0o600))
+            self.assertEqual(safepath.replace_file(target, b"x", 0o600), "error")
+            self.assertFalse(recovery._restore_one(src, None, target))
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertTrue(safepath.write_file(target, b"x", 0o600))
+
+    def test_the_export_file_looks_at_its_descriptor_before_each_write(self):
+        from arx.export import transports
+        path = os.path.join(self.root, "export", "arx.jsonl")
+        out = transports.JsonFile(path)
+        self.addCleanup(out.close)
+        with mock.patch.object(config, "_fd_in_place", lambda fd, p: False), \
+                self.assertRaises(transports.Transient):
+            out.write([b"{}\n"])
+        self.assertFalse(os.path.exists(path) and os.path.getsize(path))
+        out.write([b'{"a": 1}\n'])
+        with mock.patch.object(config, "_fd_in_place", lambda fd, p: False), \
+                self.assertRaises(transports.Transient):
+            out.write([b'{"b": 2}\n'])                          # el descriptor abierto ya no es el de ahora
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b'{"a": 1}\n')
+
+    def test_what_is_mounted_inside_it_on_purpose_keeps_its_writes(self):
+        fd = self.other_fs_fd()
+        os.symlink("/dev", os.path.join(self.root, "dentro"))        # otro sistema de ficheros dentro de su directorio
+        config.write_check(os.path.join(self.root, "dentro", "x"), fd)   # el de ese directorio, ahora: escribe
+
+    def test_outside_arxs_directories_nothing_is_looked_at(self):
+        fd = self.other_fs_fd()
+        config.write_check(os.path.join(self.d, "fuera", "x"), fd)
+
+
+class TheExpectedMountByWhatItIs(tt._Places):
+    """Un montaje esperado (/etc/fstab lo declara y aún no estaba) se sigue si lo que llega a su punto es lo que fstab
+    dice: su origen y su tipo. Otra cosa en ese punto es «encima»: no se toma y lo esperado sigue esperándose."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(config._places.update, held=[])
+        self.point = "/var/lib/arx"
+        self.entry = {"point": self.point, "spec": "/dev/vdb1", "type": "ext4"}
+        config.remember_places(None, [self.unit], [self.entry])
+        p = mock.patch.object(sdbus, "show_many", lambda names, props, path=None:
+                              {u: {"ActiveState": "active"} for u in names})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def arrives(self, source, fstype="ext4"):
+        top = _mount(95, self.point, fstype=fstype, source=source)
+        return mock.patch.object(config, "top_mount", lambda path, table=None, host=False: top)
+
+    def test_what_fstab_says_is_followed(self):
+        self.away = True
+        with self.arrives("/dev/vdb1"):
+            self.assertEqual(config.places_away(), [])
+        self.assertEqual(config.places_expected(), [])
+        self.assertEqual(config.take_covered(), [])
+
+    def test_anything_else_at_that_point_is_over_it(self):
+        before = dict(config.places_ref()[self.s])
+        self.away = True
+        detached = []
+
+        def detach(path, want, tries=8):
+            detached.append(path)
+            return False
+        with self.arrives("tmpfs", "tmpfs"), mock.patch.object(selfprotect, "detach_over", detach):
+            self.assertEqual(config.places_away(), [self.s])
+        self.assertEqual(detached, [self.s])
+        self.assertEqual(config.places_expected(), [self.entry])
+        self.assertEqual(config.places_ref()[self.s], before)
+        self.assertEqual(config.take_covered(), [self.s])
+
+    def test_the_source_and_the_type(self):
+        m = _mount(95, self.point, source="/dev/vdb1")
+        self.assertTrue(selfprotect.fstab_matches(self.entry, m))
+        self.assertFalse(selfprotect.fstab_matches(self.entry, dict(m, source="/dev/vdc1")))
+        self.assertFalse(selfprotect.fstab_matches(self.entry, dict(m, fstype="xfs")))
+        self.assertTrue(selfprotect.fstab_matches(dict(self.entry, type="auto"), dict(m, fstype="xfs")))
+        nfs = {"point": self.point, "spec": "nas:/arx", "type": "nfs"}
+        self.assertTrue(selfprotect.fstab_matches(nfs, dict(m, fstype="nfs4", source="nas:/arx")))
+        self.assertFalse(selfprotect.fstab_matches(nfs, dict(m, fstype="nfs4", source="otro:/arx")))
+
+    def test_by_uuid_and_by_image(self):
+        m = _mount(95, self.point, source="/dev/vdb1")
+        real = os.path.realpath
+
+        def realpath(p, *a, **kw):
+            return "/dev/vdb1" if p == "/dev/disk/by-uuid/1234" else real(p, *a, **kw)
+        with mock.patch.object(selfprotect.os.path, "realpath", realpath):
+            self.assertTrue(selfprotect.fstab_matches({"point": self.point, "spec": "UUID=1234", "type": "ext4"}, m))
+            self.assertFalse(selfprotect.fstab_matches({"point": self.point, "spec": "UUID=9999", "type": "ext4"}, m))
+        img = os.path.join(self.d, "arx.img")
+        open(img, "w").close()
+        backing = os.path.join(self.d, "backing")
+        with open(backing, "w") as f:
+            f.write(img + "\n")
+        real_open = open
+
+        def fake_open(p, *a, **kw):
+            return real_open(backing, *a, **kw) if p == "/sys/block/loop7/loop/backing_file" else real_open(p, *a, **kw)
+        with mock.patch("builtins.open", fake_open):
+            self.assertTrue(selfprotect.fstab_matches({"point": self.point, "spec": img, "type": "ext4"},
+                                                      dict(m, source="/dev/loop7")))
+            self.assertFalse(selfprotect.fstab_matches({"point": self.point, "spec": img, "type": "ext4"}, m))
+
+    def test_without_its_source_it_is_read_from_fstab(self):
+        fstab = os.path.join(self.d, "fstab")
+        with open(fstab, "w") as f:
+            f.write("# comentario\n/dev/vdb1 /var/lib/arx ext4 defaults,nofail 0 2\n")
+        m = _mount(95, self.point, source="/dev/vdb1")
+        with mock.patch.object(selfprotect, "FSTAB", fstab):
+            self.assertTrue(selfprotect.fstab_matches({"point": self.point}, m))
+            self.assertFalse(selfprotect.fstab_matches({"point": "/var/log/arx"}, m))
+
+    def test_what_fstab_declares_is_remembered_with_its_source(self):
+        fstab, info = os.path.join(self.d, "fstab"), os.path.join(self.d, "mountinfo")
+        with open(fstab, "w") as f:
+            f.write("UUID=1234 /var/lib/arx ext4 nofail 0 2\nnas:/x /var/log nfs4 _netdev 0 0\n"
+                    "/dev/vdc1 /srv ext4 defaults 0 2\n")
+        with open(info, "w") as f:
+            f.write("22 1 254:1 / / rw - ext4 /dev/vda1 rw\n")
+        with mock.patch.object(selfprotect, "FSTAB", fstab), mock.patch.object(selfprotect, "MOUNTINFO", info):
+            got = selfprotect.fstab_to_come(["/var/lib/arx", "/var/log/arx"])
+        self.assertEqual(got, [{"point": "/var/lib/arx", "spec": "UUID=1234", "type": "ext4"},
+                               {"point": "/var/log", "spec": "nas:/x", "type": "nfs4"}])
+
+
+class TheGatesViewWhenItsDirectoryIsGone(tt._Places):
+    """El directorio de estado del gate, quitado del todo (aún sin volver a crear): vista perdida, y vuelve a arrancar
+    a los VIEW_LOST_S."""
+
+    def test_a_missing_state_directory_is_a_lost_view(self):
+        clock = [1000.0]
+        real_stat = os.stat
+
+        def stat(path, *a, **kw):
+            if str(path) == self.s:
+                raise FileNotFoundError(errno.ENOENT, "no está", path)
+            return real_stat(path, *a, **kw)
+        with mock.patch.object(config, "existing_state_dir", lambda: self.s), \
+                mock.patch.object(selfprotect.os, "stat", stat), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            self.k._watch_own_view()
+            clock[0] += selfprotect.VIEW_LOST_S + 1
+            self.k._watch_own_view()
+        self.assertTrue(self.k.restart_needed)
+        self.assertEqual([e["path"] for e in self.events("self_state_view")], [self.s])
+
+
+class AStopForAShutdownThatDidNotHappen(t._Clean):
+    """ExecStopPost con el sistema parándose lo anota en bajo, deja su marca en /run y pone una comprobación a los 10
+    min sin dependencias por defecto. Si el arranque es el mismo y el sistema ya no se para, ese apagado no ocurrió:
+    crítico, con aviso, una vez."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run"),
+                                         "ARX_STATE_DIR": os.path.join(self.d, "s")})
+        p.start()
+        self.addCleanup(p.stop)
+        self.recorded, self.told, self.ran = [], [], []
+        self.boot, self.soft, self.state, self.active = "arranque-1", 0, "running", "inactive"
+        from arx.modules import response, witness
+        for p in (mock.patch.object(response, "record", lambda ev, **k: self.recorded.append(ev)),
+                  mock.patch.object(service, "_notify_and_record", lambda *a, **k: self.told.append(a)),
+                  mock.patch.object(service, "_final_beat", lambda why: None),
+                  mock.patch.object(service, "_restart_job", lambda: False),
+                  mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "no")),
+                  mock.patch.object(witness, "pause_info", lambda: None),
+                  mock.patch.object(selfprotect, "_boot_id", lambda: self.boot),
+                  mock.patch.object(sdbus, "manager_property", lambda name, path=None:
+                                    {"SoftRebootsCount": self.soft, "SystemState": self.state}.get(name)),
+                  mock.patch.object(sdbus, "show", lambda unit, props, path=None: {"ActiveState": self.active}),
+                  mock.patch.object(service.runcmd, "tool", lambda name: "/usr/bin/" + name),
+                  mock.patch.object(service.runcmd, "run", self.cmd)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def cmd(self, argv, **kw):
+        self.ran.append(list(argv))
+        out = "stopping\n" if argv[:2] == ["systemctl", "is-system-running"] else ""
+        return mock.Mock(stdout=out, returncode=0)
+
+    def stop(self):
+        self.assertEqual(service.stopped(env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited",
+                                              "EXIT_STATUS": "0"}), 0)
+
+    def mark(self):
+        return config.read_json(service._stop_mark(), {}) or None
+
+    def test_the_stop_leaves_its_mark_and_the_check_in_ten_minutes(self):
+        self.stop()
+        self.assertEqual([e["sev"] for e in self.recorded], ["low"])
+        self.assertEqual([(e["stop"], e["boot"], e["soft"]) for e in self.recorded], [("shutdown", "arranque-1", 0)])
+        self.assertEqual(self.told, [])
+        m = self.mark()
+        self.assertEqual((m["boot"], m["soft"]), ("arranque-1", 0))
+        runs = [a for a in self.ran if a[0].endswith("systemd-run")]
+        self.assertEqual(len(runs), 1)
+        self.assertIn("--on-active=600s", runs[0])
+        self.assertIn("--timer-property=DefaultDependencies=no", runs[0])
+        self.assertIn("--property=DefaultDependencies=no", runs[0])
+        self.assertEqual(runs[0][-2:], ["service", "shutdown-check"])
+
+    def test_the_guard_back_in_the_same_boot_says_so_once(self):
+        self.stop()
+        self.recorded.clear()
+        self.assertEqual(service.shutdown_stop_check(at_start=True), 1)
+        self.assertEqual([(e["kind"], e["sev"]) for e in self.recorded], [("self_stopped", "crit")])
+        self.assertIn("no ocurrió", self.recorded[0]["detail"])
+        self.assertIn("vuelve a estar en marcha", self.recorded[0]["detail"])
+        self.assertEqual(len(self.told), 1)
+        self.assertIsNone(self.mark())
+        self.assertEqual(service.shutdown_stop_check(at_start=True), 0)   # una vez
+
+    def test_after_the_reboot_nothing_is_said(self):
+        self.stop()
+        self.recorded.clear()
+        self.boot = "arranque-2"
+        self.assertEqual(service.shutdown_stop_check(at_start=True), 0)
+        self.assertEqual((self.recorded, self.told), ([], []))
+        self.assertIsNone(self.mark())
+
+    def test_after_a_soft_reboot_nothing_is_said(self):
+        self.stop()
+        self.recorded.clear()
+        self.soft = 1                                          # el mismo boot_id, otra cuenta de soft-reboots
+        self.assertEqual(service.shutdown_stop_check(at_start=True), 0)
+        self.assertEqual((self.recorded, self.told), ([], []))
+
+    def test_still_stopping_it_waits_and_checks_again(self):
+        self.stop()
+        self.recorded.clear()
+        self.ran.clear()
+        self.state = "stopping"
+        self.assertEqual(service.shutdown_stop_check(at_start=True), 0)     # el guardián, arrancado a mitad
+        self.assertEqual(self.ran, [])
+        self.assertEqual(service.shutdown_stop_check(), 0)                  # el temporizador: otra vez en 10 min
+        self.assertEqual(len([a for a in self.ran if a[0].endswith("systemd-run")]), 1)
+        self.assertIsNotNone(self.mark())
+        self.assertEqual(self.recorded, [])
+
+    def test_ten_minutes_later_with_arx_still_stopped(self):
+        self.stop()
+        self.recorded.clear()
+        self.state, self.active = "degraded", "inactive"
+        self.assertEqual(service.shutdown_stop_check(), 1)
+        self.assertEqual([e["sev"] for e in self.recorded], ["crit"])
+        self.assertIn("sigue parado", self.recorded[0]["detail"])
+        self.assertEqual(len(self.told), 1)
+        self.assertIsNone(self.mark())
+
+    def test_the_guard_waits_for_the_system_to_leave_stopping(self):
+        self.stop()
+        self.recorded.clear()
+        states = iter(["stopping", "stopping", "running"])
+        with mock.patch.object(sdbus, "manager_property", lambda name, path=None:
+                               next(states) if name == "SystemState" else self.soft), \
+                mock.patch.object(service.time, "sleep", lambda s: None):
+            self.assertEqual(service.shutdown_stop_check(at_start=True, wait_s=60), 1)
+        self.assertEqual([e["sev"] for e in self.recorded], ["crit"])
+
+    def test_the_last_stop_is_read_from_the_end_of_the_log(self):
+        from arx.modules import response
+        path = response._incidents_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            for e in ({"kind": "self_stopped", "sev": "low", "stop": "shutdown", "boot": "a"},
+                      {"kind": "incident", "sev": "low", "detail": "self_stopped no es esto"},
+                      {"kind": "self_stopped", "sev": "crit", "stop": "shutdown_not_done", "boot": "a"},
+                      {"kind": "incident", "sev": "high"}):
+                f.write(json.dumps(e) + "\n")
+        self.assertEqual(service._last_stop_record()["stop"], "shutdown_not_done")
+        with mock.patch.object(service, "LAST_STOP_TAIL", 60):
+            self.assertIsNone(service._last_stop_record())          # fuera de lo que se lee
+
+    def test_without_its_mark_the_check_says_nothing(self):
+        self.assertEqual(service.shutdown_stop_check(), 0)
+        self.assertEqual(service.shutdown_stop_check(at_start=True), 0)
+        self.assertEqual(self.recorded, [])
+
+    def test_systemd_runs_it_as_a_service_action(self):
+        from arx import cli
+        seen = []
+        with mock.patch.object(service, "shutdown_stop_check", lambda at_start=False: seen.append(at_start) or 0):
+            self.assertEqual(service.run("shutdown-check"), 0)
+        self.assertEqual(seen, [False])
+        self.assertEqual(cli.build_parser().parse_args(["service", "shutdown-check"]).saction, "shutdown-check")
+
+
+class TheGuardLooksWhenItStarts(t._Clean):
+    """El guardián del servicio, al arrancar sin un apagado en curso, mira si se paró por un apagado que no ocurrió."""
+
+    def test_the_check_runs_at_start(self):
+        seen, quiet = [], []
+
+        class Stop(Exception):
+            pass
+
+        def stop(*a, **kw):
+            raise Stop()
+        with mock.patch.object(guard.config, "load_config", lambda: {"x": 1}), \
+                mock.patch.object(guard.response, "_is_linux_root", lambda: True), \
+                mock.patch.object(guard, "_quietly", lambda fn, default: quiet.append(fn) or default), \
+                mock.patch.object(guard.config, "config_after_places", lambda load=None, fallback=None: fallback), \
+                mock.patch.object(guard.threading, "Thread", lambda target, args=(), **kw:
+                                  mock.Mock(start=lambda: target(*args))), \
+                mock.patch.object(guard.config, "degrade_when_unwritable", stop), \
+                mock.patch.object(service, "shutdown_stop_check", lambda at_start=False, **kw: seen.append(at_start)):
+            with self.assertRaises(Stop):
+                guard.run(interval=30, enforce=False)
+            for fn in quiet:
+                if "shutdown_stop_check" in getattr(getattr(fn, "__code__", None), "co_names", ()):
+                    fn()
+        self.assertEqual(seen, [True])
+
+
+class TheWitnessScannerThread(unittest.TestCase):
+    """El hilo de la red del testigo: en cada vuelta, los apagados sin arranque y la vista desde fuera; un fallo en
+    una no deja sin la otra."""
+
+    def test_each_round_does_both(self):
+        import threading
+        from arx.modules import witness_server as ws
+        stop, calls = threading.Event(), []
+
+        class W:
+            def check_shutdowns(self):
+                calls.append("apagados")
+                raise RuntimeError("una vuelta rota")
+
+            def scan_round(self):
+                calls.append("fuera")
+                if calls.count("fuera") == 2:
+                    stop.set()
+        ws.scanner_loop(W(), stop, every=0)
+        self.assertEqual(calls, ["apagados", "fuera", "apagados", "fuera"])
+
+
+class LookingWithoutReadingUnderHeld(t._Clean):
+    """En un directorio de Arx retenido no se lee; abrirlo con O_PATH (para saber qué montaje es, sin leer nada) sí se
+    puede."""
+
+    def test_an_o_path_open_is_not_a_read(self):
+        root = os.path.realpath(os.path.join(self.d, "estado"))
+        os.makedirs(root)
+        self.addCleanup(config._rest_guard.update, roots=())
+        self.addCleanup(config._places.update, held=[])
+        config.enforce_rest([root])
+        config._places["held"] = [root]
+        config.disk_rest(True)
+        o_path = 0o10000000
+        with mock.patch.object(config.os, "O_PATH", o_path, create=True):
+            config._rest_audit("open", (root, None, o_path | os.O_CLOEXEC))          # no lanza
+            with self.assertRaises(OSError) as cm:
+                config._rest_audit("open", (os.path.join(root, "mode.json"), "r", os.O_RDONLY))
+        self.assertEqual(cm.exception.errno, errno.EACCES)
+
+
+class TheConfigurationOnceTheDirectoriesAreJudged(t._Clean):
+    """Lo que un servicio lee al arrancar, ya juzgados sus directorios: con el de configuración retenido, la última
+    configuración leída de él; lo que se compara al arrancar, «no legible» y no «no está»."""
+
+    def setUp(self):
+        super().setUp()
+        self.c = os.path.realpath(os.path.join(self.d, "c"))
+        os.makedirs(self.c)
+        p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": self.c})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(config._places.update, held=[])
+        self.addCleanup(config._config_kept.update, v=None)
+        config._config_kept.update(v=None)
+        config.write_json(config.config_path(), {"protect": {"enabled": True}})
+
+    def test_with_its_loader_and_the_last_one_read_when_held(self):
+        self.assertEqual(config.config_after_places(), {"protect": {"enabled": True}})
+        with open(config.config_path(), "w") as f:
+            f.write('{"protect": {"enabled": false}}')            # lo de encima
+        config._places["held"] = [self.c]
+        self.assertEqual(config.config_after_places(lambda: self.fail("no se lee")), {"protect": {"enabled": True}})
+        config._places["held"] = []
+        self.assertEqual(config.config_after_places(lambda: {"mode": "x"}), {"mode": "x"})
+
+    def test_held_and_nothing_read_before_the_loader_decides(self):
+        config._places["held"] = [self.c]
+
+        def loader():
+            config.read_after_places(config.config_path())
+        with mock.patch.object(config, "_config_kept", {"v": None}):
+            self.assertEqual(config.config_after_places(loader, fallback={"f": 1}), {"f": 1})
+
+    def test_a_configuration_that_cannot_be_read_keeps_the_last_one(self):
+        def broken():
+            raise OSError(errno.EIO, "io")
+        with mock.patch.object(config, "_config_kept", {"v": None}):
+            self.assertEqual(config.config_after_places(broken, fallback={"f": 1}), {"f": 1})
+            config.config_after_places()
+            self.assertEqual(config.config_after_places(broken, fallback={"f": 1}), {"protect": {"enabled": True}})
+
+    def test_what_is_compared_at_start_is_unreadable_not_missing(self):
+        path = os.path.join(self.c, "estado.json")
+        config.write_json(path, {"a": 1})
+        self.assertEqual(config.read_after_places(path, {}), {"a": 1})
+        config._places["held"] = [self.c]
+        with self.assertRaises(config.HeldUnreadable) as cm:
+            config.read_after_places(path, {})
+        self.assertEqual(cm.exception.errno, errno.EACCES)
+        self.assertTrue(config.held_path(path))
+        self.assertFalse(config.held_path(os.path.join(self.d, "otro")))
+
+
+class TheWitnessAndAShutdownWithoutTheStartAfter(unittest.TestCase):
+    """El testigo: tras un «shutdown» sin el arranque siguiente, a los 10 min, si el servidor contesta todavía, crítico
+    una vez; si no contesta, se está reiniciando y lo dirá el silencio."""
+
+    def setUp(self):
+        import test_030_witness as tw
+        saved = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR", "ARX_WITNESS_DIR")}
+
+        def restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+        case = tw.Base("run")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.case = case
+        self.aid = case.pair()
+        self.w = case.w
+        a = self.w.agents[self.aid]
+        a["addr"] = "192.0.2.10"
+        a["ports"] = {"tcp": [22, 443], "addrs": ["192.0.2.10"]}
+
+    def shutdown(self):
+        from arx.modules import witness
+        witness.beat_once()
+        witness.final("shutdown")
+        a = self.w.agents[self.aid]
+        a["addr"] = "192.0.2.10"
+        a["ports"] = {"tcp": [22, 443], "addrs": ["192.0.2.10"]}
+        self.assertEqual(a["status"], "stopped")
+
+    def test_the_server_still_answers(self):
+        from arx.modules import witness_server as ws
+        self.shutdown()
+        probed = []
+
+        def probe(host, ports):
+            probed.append((host, list(ports)))
+            return {22}
+        self.case.clock.t += ws.SHUTDOWN_UP_S - 30
+        self.assertEqual(self.w.check_shutdowns(probe), 0)
+        self.assertEqual(probed, [])                                  # aún no
+        self.case.clock.t += 60
+        self.assertEqual(self.w.check_shutdowns(probe), 1)
+        self.assertEqual(probed, [("192.0.2.10", [22, 443])])
+        self.assertIn("no ocurrió", self.case.texts())
+        self.assertEqual(self.w.check_shutdowns(probe), 0)            # una vez
+        self.case.clock.t += ws.REBOOT_GRACE_S
+        self.assertEqual(self.w.check_silence(), 0)                   # ya dicho: el silencio no lo repite enseguida
+
+    def test_a_server_that_does_not_answer_is_rebooting(self):
+        from arx.modules import witness_server as ws
+        self.shutdown()
+        self.case.clock.t += ws.SHUTDOWN_UP_S + 1
+        self.assertEqual(self.w.check_shutdowns(lambda host, ports: set()), 0)
+        self.case.clock.t += ws.REBOOT_GRACE_S
+        self.assertEqual(self.w.check_silence(), 1)                   # no volvió del reinicio
+
+    def test_back_with_its_start_nothing_is_probed(self):
+        from arx.modules import witness, witness_server as ws
+        self.shutdown()
+        witness.beat_once()                                           # «started» otra vez
+        self.case.clock.t += ws.SHUTDOWN_UP_S + 1
+        self.assertEqual(self.w.check_shutdowns(lambda host, ports: self.fail("no se prueba")), 0)
+
+    def test_behind_nat_it_is_not_probed(self):
+        from arx.modules import witness_server as ws
+        self.shutdown()
+        self.w.agents[self.aid]["ports"] = {"tcp": [22], "addrs": ["10.0.0.5"]}
+        self.case.clock.t += ws.SHUTDOWN_UP_S + 1
+        self.assertEqual(self.w.check_shutdowns(lambda host, ports: self.fail("no se prueba")), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

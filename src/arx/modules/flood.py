@@ -28,6 +28,7 @@ import time
 from collections import Counter
 
 from arx.i18n import tr
+from arx.textio import textlines
 
 DEFAULTS = {"enabled": True, "new_per_s": 100, "burst": 200, "concurrent": 300, "throttle_per_s": 5,
             "http_rps": 20}
@@ -241,8 +242,8 @@ CONNTRACK_FULL = 0.9
 
 def tcpext(path: str = NETSTAT) -> dict[str, int]:
     try:
-        with open(path, encoding="ascii", errors="replace") as f:
-            lines = f.read().splitlines()
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
+            lines = textlines(f.read())
     except OSError:
         return {}
     for i in range(0, len(lines) - 1):
@@ -260,7 +261,7 @@ def tcpext(path: str = NETSTAT) -> dict[str, int]:
 
 def _read_int(path: str) -> int | None:
     try:
-        with open(path) as f:
+        with open(path, newline="\n") as f:
             return int(f.read().strip())
     except (OSError, ValueError):
         return None

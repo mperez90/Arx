@@ -48,6 +48,12 @@ def _short(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}"[:200]
 
 
+def _write_check(path: str, fd: int) -> None:
+    """Se escribe por descriptor: la barrera de los directorios de Arx (config.write_check), aquí."""
+    from arx import config
+    config.write_check(path, fd)
+
+
 # ── fichero JSON Lines ───────────────────────────────────────────────────────
 class JsonFile:
     """JSON Lines en un fichero propio (para Wazuh `localfile`, Filebeat, Vector, Fluent Bit…), 0640 root:adm.
@@ -85,6 +91,11 @@ class JsonFile:
         if hit is None:
             raise Permanent(f"unsafe path (goes through a link someone else controls): {self.path}")
         dfd, name = hit
+        try:
+            _write_check(self.path, dfd)
+        except OSError as e:
+            os.close(dfd)
+            raise Transient(_short(e)) from e
         dst = os.fstat(dfd)
         if os.geteuid() == 0 and (dst.st_uid != 0 or dst.st_mode & 0o022):
             os.close(dfd)
@@ -130,6 +141,7 @@ class JsonFile:
             if os.fstat(self.fd).st_size >= self.max_bytes:
                 self._rotate()
                 self._open()
+            _write_check(self.path, self.fd)   # lo abierto sigue en el directorio de este arranque
             os.write(self.fd, b"".join(lines))
         except Permanent:
             raise

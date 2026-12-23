@@ -19,7 +19,7 @@ import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 class CanaryTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import canaries
         self.canaries = canaries
         self.lab = os.path.join(self.d, "lab")
@@ -36,7 +36,7 @@ class CanaryTests(unittest.TestCase):
 
 class CanaryRealismTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import canaries
         self.c = canaries
         self.lab = os.path.join(self.d, "lab")
@@ -116,7 +116,7 @@ class VerdictTests(unittest.TestCase):
     """El modelo lee datos que escribe el atacante: su veredicto se valida, nunca se interpreta."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import guard, response
         self.g, self.r = guard, response
         self.calls = []
@@ -304,7 +304,7 @@ class SelfProtectionTests(unittest.TestCase):
     """DoD-6: parar o tocar a Arx se avisa fuera del host."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import i18n
         from arx.modules import service
         self.s = service
@@ -628,6 +628,10 @@ class SelfProtectionTests(unittest.TestCase):
         with open(response._incidents_path()) as f:
             entries = [json.loads(line) for line in f]
         self.assertEqual(sum(e.get("kind") == "self_stopped" for e in entries), 3)  # planificada no; apagado, sí
+        # el de un apagado (o un reinicio ordenado), sin alarma: «Arx se detuvo: success (exited 0)» no es crítico
+        last = [e for e in entries if e.get("kind") == "self_stopped"][-1]
+        self.assertEqual(last.get("sev"), "low")
+        self.assertIn("system shutdown", last.get("detail", ""))
         self.assertEqual(sum(e.get("kind") == "notify_result" for e in entries), 2)  # ni planificada ni apagado
 
     def test_a_systemd_restart_is_a_medium_notice_not_a_critical_stop(self):
@@ -718,7 +722,7 @@ class OperatorEvasionTests(unittest.TestCase):
     """B29: un `nc host 22` sin autenticar volvía intocable al atacante."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import recon, response
         self.rc, self.r = recon, response
         for obj, name, value in ((response, "ssh_ports", lambda: {22}), (recon, "local_ips", lambda: {"127.0.0.1"}),
@@ -765,7 +769,7 @@ class CritReserveTests(unittest.TestCase):
     """Agotar el freno a propósito no debe dejar sin respuesta a un reverse shell."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         now = datetime.now(timezone.utc)
@@ -792,7 +796,7 @@ class HostileHostDataTests(unittest.TestCase):
     SURROGATE = "/tmp/x\udcff\udcfe"
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import guard, response
         self.g = guard
         self.r = response

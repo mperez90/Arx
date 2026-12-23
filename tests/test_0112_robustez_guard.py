@@ -29,6 +29,9 @@ from arx.modules import (dnswatch, execwatch, guard, logchain, netnew, portwatch
 
 class Base(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -373,7 +376,9 @@ class JournalFollowerHealth(Base):
             stdout = iter([line + "\n"] * 3)
         sensors._follow_reader(P())
         self.assertEqual(len(sensors._follow["lines"]), 3)
-        self.assertEqual(set(sensors._follow["lines"][0]), {"MESSAGE", "_EXE", "_COMM", "__REALTIME_TIMESTAMP"})
+        # campo rc3: y la unidad y la cuenta (vouched: el «Accepted» del sshd de root en su unidad)
+        self.assertEqual(set(sensors._follow["lines"][0]), {"MESSAGE", "_EXE", "_COMM", "__REALTIME_TIMESTAMP",
+                                                            "_SYSTEMD_UNIT", "_PID"})
         self.assertEqual(sensors._follow["cursor"], "s=1;i=9")
 
 

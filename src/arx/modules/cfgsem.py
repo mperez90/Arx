@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass
 
 from arx.i18n import tr
+from arx.textio import textlines
 
 MAX_TEXT = 1_000_000   # 1 MB de configuración ya es sospechoso por sí mismo
 MAX_ITEMS = 5_000      # repos, directivas, claves o líneas por fichero
@@ -97,7 +98,7 @@ def _signed_by(v: str) -> str:
     """Rutas o huellas, ordenadas; una clave en línea se reduce a su hash (el bloque no importa, la clave sí)."""
     v = v.strip()
     if "BEGIN PGP" in v:
-        block = "\n".join(line.strip() for line in v.splitlines() if line.strip() and line.strip() != ".")
+        block = "\n".join(line.strip() for line in textlines(v) if line.strip() and line.strip() != ".")
         return "inline:" + hashlib.sha256(block.encode()).hexdigest()[:16]
     parts = sorted({p for p in re.split(r"[\s,]+", v) if p})
     return ",".join(parts)
@@ -119,7 +120,7 @@ def apt_sources(text: str, deb822: bool = False) -> Parsed:
     """Repositorios que APT usará. Vacío o solo comentarios = ningún repositorio (igual que si no existiera)."""
     repos = []
     if not deb822:
-        for raw in text.splitlines():
+        for raw in textlines(text):
             line = _strip_comment(raw)
             if not line:
                 continue
@@ -138,7 +139,7 @@ def apt_sources(text: str, deb822: bool = False) -> Parsed:
     for stanza in re.split(r"\n\s*\n", text):
         fields: dict[str, str] = {}
         key = None
-        for raw in stanza.splitlines():
+        for raw in textlines(stanza):
             if raw.lstrip().startswith("#"):
                 continue
             if raw[:1] in (" ", "\t") and key:
@@ -360,7 +361,7 @@ _UNIT_SENSITIVE = {
 def systemd_unit(text: str) -> Parsed:
     """(sección, clave, valor) en orden: dos `ExecStartPre` cuentan, y en orden."""
     items, section, parts = [], None, []
-    for raw in text.splitlines():
+    for raw in textlines(text):
         piece = raw.strip()
         if piece.endswith("\\"):
             parts.append(piece[:-1])
@@ -441,7 +442,7 @@ def authorized_keys(text: str) -> Parsed:
     """Claves que sshd aceptará, por huella, con sus opciones. Una línea que no es una clave también cuenta
     (por su hash): sshd la ignora, pero su aparición se ve."""
     keys = set()
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -485,7 +486,7 @@ def lines(text: str, sudoers: bool = False) -> Parsed:
     la última regla que coincide). En sudoers, `#include`/`@include` no son comentarios, y `#1000 ALL=…` es una
     regla para el uid 1000: tomarla por comentario escondería un permiso de root."""
     out = []
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = raw.strip()
         if not line:
             continue
@@ -586,7 +587,7 @@ _BOOT_DANGER = re.compile(r"(?:^|\s)(?:init|rdinit)=|(?:^|\s)lsm=(?![^\s]*landlo
 @_safe
 def boot_lines(text: str) -> Parsed:
     out = []
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -602,7 +603,7 @@ def logrotate_lines(text: str) -> Parsed:
     """Las líneas de logrotate, con las de sus scripts (postrotate … endscript) marcadas «run: …»: esas corren como root
     en cada rotación; una ruta de registro o una opción, no."""
     out, in_script = [], False
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = " ".join(raw.strip().split())
         if not line or line.startswith("#"):
             continue
@@ -645,7 +646,7 @@ _GIT_INCLUDE = re.compile(r"^include(?:if\..+)?\.path=", re.I)
 @_safe
 def gitconfig_lines(text: str) -> Parsed:
     out, section = [], ""
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = raw.strip()
         if not line or line[0] in "#;":
             continue
@@ -680,7 +681,7 @@ def ifupdown_lines(text: str) -> Parsed:
     """/etc/network/interfaces: las órdenes de up/post-up… (corren como root al subir o bajar la red) marcadas «run: …»;
     una dirección o una ruta, no."""
     out = []
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = " ".join(raw.strip().split())
         if not line or line.startswith("#"):
             continue

@@ -31,6 +31,7 @@ from arx import config
 from arx.i18n import tr
 from arx.modules import fleet, recon, response
 from arx.redact import printable
+from arx.textio import textlines, textread
 
 # Campos estables que entran en la cronología (orden canónico lo da _canonical).
 _TIMELINE_FIELDS = ("at", "kind", "sev", "detail", "tier", "status", "remediation",
@@ -78,7 +79,7 @@ def _chain(timeline: list[dict]) -> str:
 # ── recolección (solo lo ya registrado) ───────────────────────────────────────
 def _incidents(since: str | None) -> list[dict]:
     try:
-        lines = response._incidents_path().read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = textlines(textread(response._incidents_path(), encoding="utf-8", errors="replace"))
     except OSError:
         return []
     out = []

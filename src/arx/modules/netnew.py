@@ -31,6 +31,7 @@ from collections import OrderedDict
 
 from arx import runcmd
 from arx.modules import dnswatch
+from arx.textio import textlines
 
 GROUP = 8
 PREFIX = "arxnew:"
@@ -313,7 +314,7 @@ def _serves(uid: int, proc: str = "/proc") -> bool:
     listen = set()
     for path in (f"{proc}/net/tcp", f"{proc}/net/tcp6"):
         try:
-            with open(path, encoding="ascii", errors="replace") as f:
+            with open(path, encoding="ascii", errors="replace", newline="\n") as f:
                 next(f, None)
                 for line in f:
                     p = line.split()
@@ -323,7 +324,7 @@ def _serves(uid: int, proc: str = "/proc") -> bool:
             continue
     try:
         names = _os.listdir(proc)
-        uptime = float(open(f"{proc}/uptime").read().split()[0])
+        uptime = float(open(f"{proc}/uptime", newline="\n").read().split()[0])
         tick = _os.sysconf("SC_CLK_TCK")
     except (OSError, ValueError):
         return False
@@ -333,7 +334,7 @@ def _serves(uid: int, proc: str = "/proc") -> bool:
         try:
             if _os.stat(f"{proc}/{name}").st_uid != uid:
                 continue
-            with open(f"{proc}/{name}/cgroup", encoding="utf-8", errors="replace") as f:
+            with open(f"{proc}/{name}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
                 cg = f.read()
         except OSError:
             continue
@@ -343,7 +344,7 @@ def _serves(uid: int, proc: str = "/proc") -> bool:
         if not listen or not unit or unit.group(1) in ("cron", "crond", "atd"):
             continue
         try:
-            with open(f"{proc}/{name}/stat", encoding="ascii", errors="replace") as f:
+            with open(f"{proc}/{name}/stat", encoding="ascii", errors="replace", newline="\n") as f:
                 age = uptime - int(f.read().rsplit(")", 1)[1].split()[19]) / tick
             fds = {_os.readlink(f"{proc}/{name}/fd/{fd}")[8:-1] for fd in _os.listdir(f"{proc}/{name}/fd")}
         except (OSError, ValueError, IndexError):
@@ -582,7 +583,7 @@ def rules_text(present: str) -> str:
     import re
     lines = []
     current = set()   # los conjuntos que ya tienen su regla con el SYN
-    for line in present.splitlines():
+    for line in textlines(present):
         if f'prefix "{PREFIX}"' not in line:
             continue
         m = re.search(r"# handle (\d+)", line)

@@ -5,6 +5,8 @@ import os
 
 os.environ["ARX_LANG"] = "es"  # los textos de estas pruebas fijan el catálogo: si cambia uno sin querer, falla
 
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -15,7 +17,7 @@ import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 class BaselineTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline
         self.baseline = baseline
 
@@ -73,7 +75,7 @@ class BaselineTests(unittest.TestCase):
 
 class SensorCursorTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
 
@@ -119,10 +121,11 @@ class ProcfsConnsTests(unittest.TestCase):
 \t        |-- 172.17.0.0
 \t           /16 link UNICAST
 """
-        fake = mock.Mock()
-        fake.read_text.return_value = trie
-        with mock.patch.object(recon, "Path", lambda *a: fake):
-            ips = recon.local_ips()
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "fib_trie"), "w") as f:
+            f.write(trie)
+        ips = recon.local_ips(fib_trie=os.path.join(d, "fib_trie"), if_inet6=os.path.join(d, "none"))
         self.assertIn("10.0.0.9", ips)      # /32 host LOCAL
         self.assertIn("127.0.0.1", ips)     # loopback siempre
         self.assertNotIn("172.17.0.0", ips)  # un /16 link no es IP propia
@@ -134,7 +137,7 @@ class PortScanTests(unittest.TestCase):
     LISTEN = set(range(9001, 9013)) | {22}
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1", "10.0.0.5"})
@@ -268,7 +271,7 @@ class AuditLogTailTests(unittest.TestCase):
     NOW = 1794571200.0
 
     def setUp(self):
-        d = _isolate()
+        d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(d, "audit.log")
@@ -401,7 +404,7 @@ class AuditLogTailTests(unittest.TestCase):
 
 class LogVanishedTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(self.d, "auth.log")
@@ -425,7 +428,7 @@ class WhoCacheTests(unittest.TestCase):
     """`arx profile`: `who` era el programa más lanzado (2 por minuto). Se reutiliza mientras las sesiones no cambien."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import baseline
         self.b = baseline
         self.utmp = os.path.join(self.d, "utmp")

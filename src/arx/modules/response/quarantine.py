@@ -470,12 +470,18 @@ def _mount_point_of(fd: int) -> str | None:
 
 def _mount_quarantine_dir(point: str) -> int | None:
     """La carpeta de cuarentena de root (0700) en la raíz del montaje `point`, abierta; None si esa raíz no es de fiar
-    (no es de root, o la puede escribir otro sin bit pegajoso) o la carpeta no es la de Arx."""
+    (no es de root, o la puede escribir otro sin bit pegajoso) o la carpeta no es la de Arx, o si cae en un directorio
+    de Arx con el disco en reposo."""
     from arx.modules import safepath
+    try:
+        config.rest_check(os.path.join(point, QUARANTINE_DIR))
+    except OSError:
+        return None
     rfd = safepath.open_dir(point) if point != "/" else os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     if rfd is None:
         return None
     try:
+        config.write_check(os.path.join(point, QUARANTINE_DIR), rfd)
         rst = os.fstat(rfd)
         if rst.st_uid != 0 or (rst.st_mode & 0o022 and not rst.st_mode & stat.S_ISVTX):
             return None
@@ -727,8 +733,16 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
     if st.st_nlink > 1:
         entry["other_names"] = _other_names(path, st)
     name = f"m-{stamp}"
+    try:
+        config.rest_check(vault._vault_dir())   # se escribe por descriptor: la barrera del reposo, aquí
+    except OSError:
+        return None
     vdir = os.open(vault._vault_dir(), os.O_RDONLY | os.O_DIRECTORY)
     try:
+        try:
+            config.write_check(str(vault._vault_dir() / name), vdir)   # el directorio abierto, el de ahora
+        except OSError:
+            return None
         how = safepath.move_out(path, expect, vdir, name)
         where = str(vault._vault_dir() / name)
         clone = _ficlone_into(fd, vdir, name) if how == "xdev" else None

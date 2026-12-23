@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 WINDOW_S = 24 * 3600
 DECIDE_AFTER_S = 60
@@ -110,7 +111,7 @@ def _name_of_uid(uid) -> str | None:
 
 def _owner_of_pid(pid) -> str | None:
     try:
-        with open(f"/proc/{int(pid)}/status", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{int(pid)}/status", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     return _name_of_uid(line.split()[1])
@@ -528,7 +529,7 @@ def _proc_ctx(pid: int) -> dict | None:
     """Un proceso tal como era al verlo: su programa, su padre, su arranque y su sesión de auditoría (la del acceso que
     lo trajo: sobrevive a sudo y a un exploit, la pone el núcleo al entrar)."""
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
             rest = f.read().rsplit(")", 1)[1].split()
         ppid, start = int(rest[1]), int(rest[19])
     except (OSError, ValueError, IndexError):
@@ -539,7 +540,7 @@ def _proc_ctx(pid: int) -> dict | None:
     except OSError:
         pass
     try:
-        with open(f"/proc/{pid}/sessionid", encoding="ascii") as f:
+        with open(f"/proc/{pid}/sessionid", encoding="ascii", newline="\n") as f:
             ses = f.read().strip()
         if ses and ses != "4294967295":
             out["ses"] = ses
@@ -1212,9 +1213,15 @@ def _drop_jobs(user: str) -> list[str]:
         if n:
             out.append(tr("{n} at job(s) moved to quarantine", n=n))
     if os.path.exists(os.path.join(LINGER_DIR, user)):
+        from arx import sdbus
         try:
             import subprocess
-            if runcmd.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
+            if sdbus.sysinit_active() is False:
+                # tras un apagado cancelado tarde: loginctl arrancaría logind por D-Bus y, con él, sysinit.target;
+                # quitar su marca de linger es lo que hace loginctl, y logind lo lee al arrancar
+                os.unlink(os.path.join(LINGER_DIR, user))
+                out.append(tr("its user services no longer run without a session (linger off)"))
+            elif runcmd.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
                 out.append(tr("its user services no longer run without a session (linger off)"))
         except (OSError, subprocess.SubprocessError):
             pass
@@ -1385,7 +1392,7 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     out = []
-    for line in r.stdout.splitlines()[-RETRO_LINES_MAX:]:
+    for line in textlines(r.stdout)[-RETRO_LINES_MAX:]:
         try:
             e = _json.loads(line)
         except ValueError:

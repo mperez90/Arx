@@ -20,10 +20,13 @@ su módulo; la misma prueba lleva la lista cerrada de esos sitios.
 """
 from __future__ import annotations
 
+import locale
 import os
 import re
 import stat
 import subprocess
+
+from arx.textio import textlines
 
 
 VIAS = ("direct", "maintenance")
@@ -84,7 +87,7 @@ def _open_trusted(path: str):
         if not stat.S_ISREG(st.st_mode) or not _root_owned(st) or st.st_mode & 0o022:
             os.close(fd)
             return None
-        return os.fdopen(fd, encoding="utf-8", errors="replace")
+        return os.fdopen(fd, encoding="utf-8", errors="replace", newline="\n")
     except OSError:
         os.close(fd)
         return None
@@ -97,6 +100,20 @@ def _trusted(path: str) -> bool:
         return False
     f.close()
     return True
+
+
+def root_link(path: str) -> str | None:
+    """R4 (rev-sudopath4): si `path` es un enlace y todo el camino al que lleva es solo de root (un /etc hecho de enlaces,
+    como en NixOS), adónde lleva; si no, None. Arx no lo sigue igual (B2): esto es para decirlo bien."""
+    if not os.path.islink(path):
+        return None
+    target = os.path.realpath(path)
+    try:
+        if not stat.S_ISREG(os.stat(target).st_mode):
+            return None
+    except OSError:
+        return None
+    return target if not chain_writers(target) else None
 
 
 def untrusted_env_files() -> list[str]:
@@ -162,7 +179,7 @@ def _systemd_default_environment() -> dict:
                 text = f.read()
         except OSError:
             continue
-        for line in text.splitlines():
+        for line in textlines(text):
             key, eq, value = line.strip().partition("=")
             if not eq or key.strip() != "DefaultEnvironment":
                 continue
@@ -206,30 +223,87 @@ USR_LOCAL_ENTRIES_MAX = 4000   # lo que se mira de dentro de /usr/local/{s,}bin 
 NSSWITCH = "/etc/nsswitch.conf"
 GROUP_FILE, GSHADOW_FILE, PAM_GROUP_CONF = "/etc/group", "/etc/gshadow", "/etc/security/group.conf"
 _LOCAL_NSS = ("files", "compat", "systemd", "altfiles")
+# R1 (rev-sudopath5): con «systemd» en la línea group, los miembros que salen de userdb o de systemd-homed no están en
+# gr_mem. Se mira si puede haberlos: registros de userdb del grupo (las carpetas de nss-systemd) y servicios de userdb
+# que den cuentas (homed, o uno que no sea de systemd; Machine y DynamicUser no meten a nadie en un grupo como staff)
+USERDB_DIRS = ("/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/local/lib/userdb", "/usr/lib/userdb")
+USERDB_SERVICES = "/run/systemd/userdb"   # un socket por servicio de userdb
+USERDB_RECORD_MAX = 65536
 
 
 def _read_lines(path: str) -> list[str] | None:
     """Las líneas de un fichero; [] si no está; None si está y no se puede leer."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read().splitlines()
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return textlines(f.read())
     except FileNotFoundError:
         return []
     except OSError:
         return None
 
 
-def _group_list_complete(name: str) -> bool:
+def _userdb_group_record(path: str, name: str, gid: int | None) -> bool:
+    """¿Este registro de userdb (<algo>.group) define el grupo, por nombre o por gid? Lo que no se pueda leer como un
+    fichero normal y pequeño con JSON cuenta como que sí."""
+    import json
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > USERDB_RECORD_MAX:
+            return True
+        rec = json.loads(os.read(fd, USERDB_RECORD_MAX + 1).decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return True
+    finally:
+        os.close(fd)
+    return not isinstance(rec, dict) or rec.get("groupName") == name or (gid is not None and rec.get("gid") == gid)
+
+
+def _userdb_may_add(name: str, gid: int | None = None) -> bool:
+    """R1 (rev-sudopath5): con systemd en la línea group de NSS, ¿puede haber miembros de `name` que no estén en
+    /etc/group? Sí si userdb tiene un registro de pertenencia (<usuario>:<grupo>.membership) o el propio grupo
+    (<grupo>.group, <gid>.group u otro .group con ese nombre o ese gid), si systemd-homed está en marcha (sus cuentas
+    declaran sus grupos en un registro que no está en disco de forma legible) o si hay un servicio de userdb que no es
+    de systemd. Lo que no se pueda listar cuenta como que sí."""
+    try:
+        services = os.listdir(USERDB_SERVICES)
+    except (FileNotFoundError, NotADirectoryError):
+        services = []
+    except OSError:
+        return True
+    if any(s == "io.systemd.Home" or not s.startswith("io.systemd.") for s in services):
+        return True
+    for d in USERDB_DIRS:
+        try:
+            names = os.listdir(d)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        for n in names:
+            if n.endswith(f":{name}.membership") or n in (f"{name}.group", f"{gid}.group"):
+                return True
+            if n.endswith(".group") and _userdb_group_record(os.path.join(d, n), name, gid):
+                return True
+    return False
+
+
+def _group_list_complete(name: str, gid: int | None = None) -> bool:
     """Q2 (rev-sudopath3): ¿se sabe quién está en este grupo? Solo si la base «group» de NSS es local (sin LDAP, sssd
-    ni NIS, que no enumeran), el grupo está en /etc/group, nadie entra en él con newgrp (sin contraseña de grupo en
-    /etc/gshadow) y pam_group no lo da al entrar (/etc/security/group.conf). Lo que no se pueda leer cuenta como que
-    no se sabe."""
+    ni NIS, que no enumeran; systemd solo si userdb y homed no pueden meter a nadie, R1 de rev-sudopath5), el grupo
+    está en /etc/group, nadie entra en él con newgrp (sin contraseña de grupo en /etc/gshadow) y pam_group no lo da al
+    entrar (/etc/security/group.conf). Lo que no se pueda leer cuenta como que no se sabe."""
     nss = _read_lines(NSSWITCH)
     if nss is None:
         return False
     line = next((ln.split("#", 1)[0] for ln in nss if ln.split("#", 1)[0].strip().startswith("group:")), "")
     sources = re.sub(r"\[[^\]]*\]", " ", line.split(":", 1)[1] if ":" in line else "").split() or ["files"]
     if any(s not in _LOCAL_NSS for s in sources):
+        return False
+    if "systemd" in sources and _userdb_may_add(name, gid):
         return False
     groups = _read_lines(GROUP_FILE)
     if not groups:
@@ -267,7 +341,7 @@ def _group_members(gid: int) -> tuple[str, set]:
     except (KeyError, OSError):
         return str(gid), {"?"}
     members.discard("root")
-    if not members and not _group_list_complete(name):
+    if not members and not _group_list_complete(name, gid):
         members = {"?"}
     return name, members
 
@@ -377,7 +451,27 @@ def run(argv, *, timeout, via: str = "direct", **kw) -> subprocess.CompletedProc
         exe, env = prepare(argv, kw.get("env"))
         if exe is not None:
             kw["executable"], kw["env"] = exe, env
-    return subprocess.run(argv, **kw)
+    text = None if "input" in kw else _text_mode(kw)   # lo que se le pasa (un guion de nft) lo escribió Arx
+    if text is None:
+        return subprocess.run(argv, **kw)
+    enc, errs = text
+    r = subprocess.run(argv, **kw)
+    for name in ("stdout", "stderr"):
+        val = getattr(r, name, None)
+        if isinstance(val, (bytes, bytearray)):
+            setattr(r, name, bytes(val).decode(enc, errs))
+    return r
+
+
+def _text_mode(kw: dict) -> tuple[str, str] | None:
+    """N1 (revisión de detección): con `text=True`, subprocess convierte cada «\r» suelto de la salida en «\n», y la
+    salida de un programa lleva lo que escribió otro (el nombre de un proceso, un cgroup, una línea de log). Se lee en
+    bytes y se decodifica aquí, sin tocar los saltos de línea; quien la corta en líneas usa textio.textlines."""
+    text = bool(kw.pop("text", False)) | bool(kw.pop("universal_newlines", False))
+    enc, errs = kw.pop("encoding", None), kw.pop("errors", None)
+    if not (text or enc or errs):
+        return None
+    return enc or locale.getpreferredencoding(False), errs or "strict"
 
 
 def output(argv, *, timeout, via: str = "direct", strip: bool = False, need_binary: bool = False,

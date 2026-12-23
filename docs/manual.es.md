@@ -857,10 +857,12 @@ journalctl -u arx --since today
 
 Si alguien para Arx, o edita su unidad o sus ficheros, te avisa por tus canales (crítico). Un
 `systemctl restart`, por ejemplo tras una actualización de Python con needrestart, queda como aviso
-medio y no se envía.
+medio y no se envía. Una parada por un apagado del sistema queda como aviso bajo; si el apagado no
+ocurre (se canceló) y el sistema sigue en marcha en el mismo arranque, te avisa en crítico: cuando
+Arx vuelve, o a los 10 minutos si sigue parado.
 
-El resto de acciones de `service` (`restore`, `dns-watch`, `stopped`, `down`, `refresh-maintenance`) las
-ejecutan systemd y el paquete. No hace falta ejecutarlas a mano.
+El resto de acciones de `service` (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) las ejecutan systemd y el paquete. No hace falta ejecutarlas a mano.
 
 ---
 
@@ -1364,6 +1366,7 @@ Las claves:
 | `pkgseal.snapshot` | true / false | false | comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), que ven entonces qué versiones tiene este servidor |
 | `ports.bind_trace` | on / off | on | ver en el núcleo qué programa abre cada puerto en escucha |
 | `protect.tpm_strict` | true / false | false | el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM; apagado, se avisa (11.16) |
+| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs): esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar, que dice usar cgroupfs |
 | `public_ports` | puerto, puerto… | — | puertos públicos: un escaneo nunca corta las conexiones nuevas hacia ellos (los que alcanzan muchas redes se descubren solos) |
 | `ransomware.canaries` | true / false | true | ficheros cebo que un cifrador encuentra primero |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | como mucho, cuántos directorios reciben un cebo |
@@ -3094,7 +3097,9 @@ servidor **se calla** 3 minutos (parado, congelado, sin red, caído), cuando **A
 apagado ni tu pausa, cuando el **guardián deja de barrer** aunque el proceso responda, cuando la **cadena del
 registro se rompe, vuelve atrás o empieza de nuevo**, cuando se pierde un sensor o Arx pasa a solo observar, cuando
 el host se reinicia sin aviso, cuando alguien **declara una pausa** (si no fuiste tú, alguien con root se prepara
-para parar Arx) y cuando llega un latido con otra firma o repetido. Un servidor que vuelve también se avisa.
+para parar Arx), cuando un servidor dijo que se apagaba y 10 minutos después sigue contestando en sus puertos sin que
+Arx haya vuelto a arrancar, y cuando llega un latido con otra firma o repetido. Un servidor que vuelve también se
+avisa.
 
 La conexión es HTTPS con el certificado del testigo **fijado** por su sha256 al emparejar: sin autoridad de
 certificación, nada en medio pasa. El testigo nunca actúa sobre tus servidores; solo escucha y te avisa. Sin
@@ -3517,6 +3522,7 @@ sudo arx protect lock            # cerrar la ventana ya
 sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
 sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts de antes)
 sudo arx protect reseal          # antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva sin aviso crítico
+sudo arx protect tpm-sync        # (lo ejecuta dpkg al terminar cada operación) espera a que el gate tenga los usuarios del TPM de ahora
 sudo arx protect off             # apagarla (cuenta)
 ```
 
@@ -4053,8 +4059,10 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internos:** `witness serve` y `console serve` (primer plano) los arrancan sus unidades de systemd; `remote serve` es
-la orden forzada de `arx remote`. `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las
-unidades de systemd y la actualización del paquete. No son para uso manual.
+la orden forzada de `arx remote`. `service stopped`, `service down`, `service shutdown-check` y
+`service refresh-maintenance` los ejecutan las unidades de systemd y la actualización del paquete. `gate relay` lo lanza
+el guardián durante una actualización del paquete: mantiene la protección del gate en el núcleo y se la pasa al gate
+nuevo. No son para uso manual.
 
 **Comandos de Telegram** (sección 9.7; `<código>` = código de un solo uso de 6 dígitos; con cuentas de Arx, lo que afloja es una petición que se confirma desde otro sitio):
 

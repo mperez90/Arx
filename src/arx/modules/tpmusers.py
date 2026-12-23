@@ -44,7 +44,7 @@ def _mounts(path: str = "/proc/self/mountinfo") -> list[tuple[str, int]]:
     mountinfo es el de i_sb->s_dev (en btrfs, el `st_dev` de stat es el del subvolumen y no coincide)."""
     out = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) < 5 or ":" not in parts[2]:
@@ -69,40 +69,235 @@ def kernel_dev_of(path: str, mounts: list | None = None) -> int | None:
         return None
 
 
-def signed_intact(path: str) -> bool:
+def verdict(path: str) -> bool | None:
     """Cuarta revisión de L3 (M1): ¿es ese fichero el que instaló un paquete de un repositorio FIRMADO, sin tocar?
     (pkgseal/provenance: su dueño, su resumen contra el manifiesto sellado y la firma de la versión instalada). Un
-    binario puesto a mano en la ruta de tpm2-abrmd (sin el paquete) o uno cambiado, no."""
+    binario puesto a mano en la ruta de tpm2-abrmd (sin el paquete) o uno cambiado, no. None: todavía no se sabe (la
+    versión nueva de un paquete que pkgseal aún no ha comprobado, o cuyo origen aún no ha dicho el guardián)."""
     try:
         from arx.modules import provenance
         if not provenance.available():
             return False
         real = os.path.realpath(path)
-        pkg = provenance.package_of(real) or provenance.package_of(path)
-        if not pkg or provenance.intact(real, pkg) is not True:
+        pkg = owner_of(path)
+        if not pkg:
             return False
-        return bool(provenance.signed_origin(pkg, installed_only=True)[0])
+        ok = provenance.intact(real, pkg)
+        if ok is None:
+            return None
+        if not ok:
+            return False
+        if provenance.signed_origin(pkg, installed_only=True)[0]:
+            return True
+        return None if provenance.origin_unknown(pkg) else False
+    except provenance.NoAnswer:   # las listas de dpkg no contestan ahora (una transacción, el tope de recorridos)
+        return None
     except Exception:  # noqa: BLE001 - sin poder probarlo, no entra en la lista (con protect.tpm_strict, se niega)
         return False
 
 
-def allowed_exes() -> dict[tuple[int, int], str]:
-    """{(inodo, dispositivo del núcleo): nombre} de los ejecutables de EXES que hay aquí (siguiendo enlaces) y que son,
-    sin tocar, los de un paquete firmado (M1: la ruta sola no basta)."""
-    mounts = _mounts()
+def signed_intact(path: str) -> bool:
+    return verdict(path) is True
+
+
+def exe_stats() -> dict[str, tuple[int, int, int]]:
+    """{ruta: (inodo, st_dev, ctime)} de las rutas de EXES que hay ahora: barato (un stat por ruta), para ver si cambió
+    algo (también una escritura en el sitio, que deja el inodo)."""
     out = {}
-    for name, paths in EXES:
+    for _name, paths in EXES:
         for p in paths:
             try:
                 st = os.stat(p)
             except OSError:
                 continue
-            if not signed_intact(p):
+            out[p] = (st.st_ino, st.st_dev, st.st_ctime_ns)
+    return out
+
+
+def exe_inodes(mounts: list | None = None) -> dict[str, list]:
+    """{ruta: [inodo, dispositivo del núcleo]} de las rutas de EXES que hay ahora (siguiendo enlaces)."""
+    mounts = _mounts() if mounts is None else mounts
+    out = {}
+    for _name, paths in EXES:
+        for p in paths:
+            try:
+                st = os.stat(p)
+            except OSError:
                 continue
             dev = kernel_dev_of(p, mounts)
             if dev is not None:
-                out[(st.st_ino, dev)] = name
+                out[p] = [st.st_ino, dev]
     return out
+
+
+EXECUTOR = ("/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd-executor")
+
+
+def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> dict[tuple[int, int], str]:
+    """{(inodo, dispositivo del núcleo): ruta por la que leerlo} de lo que PID 1 sigue usando de EXES aunque ya no esté
+    en su ruta: tras una actualización, systemd sigue con su binario de antes y con el systemd-executor de antes (lo
+    abre al arrancar con O_PATH|O_CLOEXEC y lanza con él cada servicio) hasta que se re-ejecuta. Cuenta su ejecutable
+    (maps y exe) y, de sus descriptores, solo el del ejecutor: su ruta exacta y los flags con que lo abre systemd (lo
+    que un servicio deje a PID 1 por FDSTORE o sd_notify no cuenta). Sin seguir los enlaces mágicos: readlink, fdinfo
+    y maps; la ruta que devuelve (/proc/1/exe, /proc/1/fd/N) es por donde se vuelve a leer su contenido."""
+    want = {q for _n, ps in EXES for q in ps}
+    out: dict[tuple[int, int], str] = {}
+    devs = dict(_mount_ids(f"{proc}/mountinfo"))
+    want_flags = 0o10000000 | 0o2000000   # O_PATH | O_CLOEXEC, como los dice fdinfo (los de Linux)
+    try:
+        fds = os.listdir(f"{proc}/fd")[:limit]
+    except OSError:
+        fds = []
+    for n in fds:
+        try:
+            target = os.readlink(f"{proc}/fd/{n}")
+        except OSError:
+            continue
+        if target.removesuffix(" (deleted)") not in EXECUTOR:
+            continue
+        info = {}
+        try:
+            with open(f"{proc}/fdinfo/{n}", encoding="utf-8", errors="replace", newline="\n") as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    info[k.strip()] = v.strip()
+            ino, mid, flags = int(info["ino"]), int(info["mnt_id"]), int(info["flags"], 8)
+        except (OSError, KeyError, ValueError):
+            continue
+        if flags & ~0o400000 & ~0o100000 != want_flags:   # O_LARGEFILE (aarch64, x86_64) aparte
+            continue
+        if mid in devs:
+            out[(ino, devs[mid])] = f"{proc}/fd/{n}"
+    try:
+        exe = os.readlink(f"{proc}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = None
+    if exe in want:
+        try:
+            with open(f"{proc}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+                for line in f:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6 and parts[5].strip().removesuffix(" (deleted)") == exe and ":" in parts[3]:
+                        major, minor = (int(x, 16) for x in parts[3].split(":", 1))
+                        out[(int(parts[4]), (major << 20) | minor)] = f"{proc}/exe"
+                        break
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def content_sha(path: str) -> str | None:
+    """El sha256 de lo que hay en esa ruta (también /proc/1/exe o /proc/1/fd/N: el inodo al que apuntan), por fsworker;
+    None si no se pudo leer."""
+    from arx.modules import fsworker
+    got = fsworker.file_hash(path, "sha256", follow=True)
+    return got.get("hex") if got and not got.get("too_big") else None
+
+
+def _mount_ids(path: str) -> list[tuple[int, int]]:
+    """(id del montaje, dispositivo del superbloque en el formato del núcleo) de un mountinfo."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and ":" in parts[2]:
+                    major, minor = (int(x) for x in parts[2].split(":", 1))
+                    out.append((int(parts[0]), (major << 20) | minor))
+    except (OSError, ValueError):
+        return []
+    return out
+
+
+def origins() -> dict[str, bool]:
+    """En el guardián (que puede preguntar a apt): de los dueños de los ejecutables de EXES que hay aquí, si la versión
+    instalada la sirve un repositorio firmado. Se lo manda al gate, que no lanza procesos (provenance.tell_origins)."""
+    from arx.modules import provenance
+    if not provenance.available():
+        return {}
+    out = {}
+    for _name, paths in EXES:
+        for p in paths:
+            if not os.path.exists(p):
+                continue
+            try:
+                pkg = owner_of(p)
+                if pkg and pkg.partition(":")[0] not in out:
+                    out[pkg.partition(":")[0]] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
+            except provenance.NoAnswer:   # dpkg o apt no contestan ahora: de ese, nada (no un «no»)
+                continue
+    return out
+
+
+
+def allowed_exes(report: dict | None = None) -> dict[tuple[int, int], str]:
+    """{(inodo, dispositivo del núcleo): nombre} de los ejecutables de EXES que hay aquí (siguiendo enlaces) y que son,
+    sin tocar, los de un paquete firmado (M1: la ruta sola no basta). Con `report`: «inodes» (las rutas de ahora),
+    «allowed» y «unknown» (las que todavía no tienen veredicto), {ruta: [inodo, dispositivo]}."""
+    mounts = _mounts()
+    names = {p: name for name, paths in EXES for p in paths}
+    out, allowed, unknown = {}, {}, {}
+    inodes = exe_inodes(mounts)
+    for p, (ino, dev) in inodes.items():
+        v = verdict(p)
+        if v is True:
+            out[(ino, dev)] = names[p]
+            allowed[p] = [ino, dev]
+        elif v is None:
+            unknown[p] = [ino, dev]
+    if report is not None:
+        report.update(inodes=inodes, allowed=allowed, unknown=unknown)
+    return out
+
+
+def owner_pkgs() -> list[str]:
+    """En el guardián (el vigía del TPM): los paquetes dueños de los ejecutables de EXES que hay aquí, sin arquitectura,
+    de una consulta (pkgdb la guarda por generación de dpkg)."""
+    from arx.modules import pkgdb
+    paths = [p for _n, ps in EXES for p in ps if os.path.exists(p)]
+    got = pkgdb.owners(list(dict.fromkeys(q for p in paths for q in (os.path.realpath(p), p))))
+    return sorted({v.partition(":")[0] for v in got.values() if v})
+
+
+_owner_mem: dict = {}   # ruta → su dueño la última vez (una actualización no cambia de dueño)
+
+
+def _list_has(name: str, paths) -> bool:
+    """¿La lista de dpkg `name` (lo que dpkg-query -S diría: «systemd» o «libc6:arm64») tiene alguna de esas rutas?
+    Un fichero, sin procesos."""
+    from arx.modules import pkgdb
+    try:
+        with open(os.path.join(pkgdb.INFO_DIR, name + ".list"), "rb") as f:
+            text = f.read().decode("utf-8", "surrogateescape")
+    except OSError:
+        return False
+    want = set(paths)
+    return any(line in want for line in text.split("\n"))   # solo «\n» separa, como en pkgdb
+
+
+def owner_of(path: str) -> str | None:
+    """El paquete dueño de una ruta de EXES, como lo diría dpkg-query -S. Primero sus candidatos (el dueño de la
+    última vez y los paquetes cuyo origen dijo el guardián), mirando solo su lista de dpkg: en el gate, una
+    actualización no gasta los recorridos de todas las listas que pkgdb permite por minuto (ni espera a que vuelva a
+    haberlos). Si no es de ninguno, pkgdb. NoAnswer sube."""
+    from arx.modules import pkgdb, provenance
+    want = pkgdb.variants(path)
+    cands = [c for c in (_owner_mem.get(path),) if c] + list((provenance._told.get("pkgs") or {}))
+    seen: set = set()
+    for c in cands:
+        base = c.partition(":")[0]
+        names = [c] + sorted(os.path.basename(q)[:-len(".list")]
+                             for q in glob.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(base) + ":*.list")))
+        for n in names:
+            if n not in seen:
+                seen.add(n)
+                if _list_has(n, want):
+                    _owner_mem[path] = n
+                    return n
+    pkg = provenance.package_of(os.path.realpath(path)) or provenance.package_of(path)
+    if pkg:
+        _owner_mem[path] = pkg
+    return pkg
 
 
 def holders(skip: set | None = None) -> list[dict]:
@@ -130,10 +325,10 @@ def holders(skip: set | None = None) -> list[dict]:
 def _proc(pid: int) -> dict:
     info = {"pid": pid, "comm": "?", "exe": None, "ppid": None}
     try:
-        with open(f"/proc/{pid}/comm") as f:
+        with open(f"/proc/{pid}/comm", newline="\n") as f:
             info["comm"] = f.read().strip()[:32]
         info["exe"] = os.readlink(f"/proc/{pid}/exe")
-        with open(f"/proc/{pid}/stat") as f:
+        with open(f"/proc/{pid}/stat", newline="\n") as f:
             info["ppid"] = int(f.read().rsplit(")", 1)[1].split()[1])
     except (OSError, ValueError, IndexError):
         pass
@@ -159,7 +354,7 @@ def detect() -> list[dict]:
     pasar también en modo estricto."""
     out = []
     try:
-        with open(CRYPTTAB, encoding="utf-8", errors="replace") as f:
+        with open(CRYPTTAB, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 4 and not parts[0].startswith("#") and "tpm2-device" in parts[3]:
@@ -173,7 +368,7 @@ def detect() -> list[dict]:
             if unit in seen:
                 continue
             try:
-                with open(p, encoding="utf-8", errors="replace") as f:
+                with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
                     text = f.read(256 * 1024)
             except OSError:
                 continue

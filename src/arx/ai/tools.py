@@ -14,6 +14,7 @@ import re
 import stat
 
 from arx.ai import dossier as dos
+from arx.textio import textlines
 
 MAX_TREE = 8
 MAX_CONNS = 20
@@ -157,7 +158,7 @@ def _cgroup_of(pid: int) -> str | None:
     """El cgroup (v2) del proceso, como lo nombra el perfil de salida («system.slice/x.service»)."""
     from arx.modules import recon
     try:
-        with open(f"{recon.PROC_ROOT}/{pid}/cgroup") as f:
+        with open(f"{recon.PROC_ROOT}/{pid}/cgroup", newline="\n") as f:
             for line in f:
                 if line.startswith("0::"):
                     return line[3:].strip().lstrip("/") or None
@@ -278,7 +279,7 @@ def sessions(args: dict, ctx: dict) -> list[tuple]:
     from arx.modules import recon
     who = _quiet(lambda: recon._run(["who"]), "") or ""
     # el campo de origen de utmp es un nombre que resuelve el DNS inverso del cliente: lo escribe quien conecta
-    return [("sessions.terminal", who.splitlines()[:20] or "none", dos.ATTACKER)]
+    return [("sessions.terminal", textlines(who)[:20] or "none", dos.ATTACKER)]
 
 
 def logins(args: dict, ctx: dict) -> list[tuple]:

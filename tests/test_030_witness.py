@@ -37,6 +37,9 @@ class Clock:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.d = Path(d)
@@ -392,6 +395,9 @@ class LocalSide(Base):
 
     def test_a_heartbeater_whose_dirs_changed_stops_instead_of_beating_for_someone_else(self):
         """CI 2026-12-08: un hilo de latido de otra prueba latía con la configuración de la siguiente."""
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         hb = witness.Heartbeater({})
         os.environ["ARX_STATE_DIR"] = str(self.d / "otro")
         sent = []
@@ -447,6 +453,9 @@ class RealTLS(unittest.TestCase):
     """Un testigo de verdad en 127.0.0.1 con su certificado: el pin decide, nada más."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.d = Path(d)

@@ -106,6 +106,34 @@ class CpuWeighted(unittest.TestCase):
         self.assertEqual(len(head), 1, report)
         self.assertEqual(float(head[0].split(": ", 1)[1].split(" ms", 1)[0]), 20.0)   # la muestra y la del final
 
+    def test_a_thread_born_in_the_window_counts_from_zero(self):
+        """Un hilo que nace dentro de la ventana: lo que gastó antes de su primera muestra también es de la ventana (su
+        reloj de CPU empieza en 0 al nacer). Antes se tomaba su primera lectura como punto de partida y se perdía."""
+        stop = threading.Event()
+        born = []
+
+        def start_one():
+            if not born:
+                t = threading.Thread(target=spin_here, args=(stop,), name="arx-test-late", daemon=True)
+                t.start()
+                born.append(t)
+
+        def fake_cpu_ns(ident):       # el que nace ya gastó 30 ms al verlo por primera vez, y 10 más en cada muestra
+            if born and ident == born[0].ident:
+                fake_cpu_ns.n = getattr(fake_cpu_ns, "n", 20_000_000) + 10_000_000
+                return fake_cpu_ns.n
+            return 5
+        fake_clock(self, on_sleep=start_one)
+        try:
+            report = selfprofile.measure(1, hz=10, cpu_ns=fake_cpu_ns)
+        finally:
+            stop.set()
+            for t in born:
+                t.join(5)
+        head = [ln for ln in report.splitlines() if ln.startswith("## thread arx-test-late")]
+        self.assertEqual(len(head), 1, report)
+        self.assertEqual(float(head[0].split(": ", 1)[1].split(" ms", 1)[0]), fake_cpu_ns.n / 1e6)   # desde 0
+
     def test_work_that_ended_between_samples_goes_to_what_was_running(self):
         busy = ["guard.py:run", "guard.py:sweep", "rootcheck.py:_read"]
         waiting = ["guard.py:run", "time.py:sleep"]

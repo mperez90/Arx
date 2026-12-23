@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+from arx.textio import textlines, textread
 
 NAMESPACE = "arx-release"
 CTX = "arx-release-v1"
@@ -44,7 +45,7 @@ def read_maintainers(text: str) -> list[str]:
     """Los base64 de las llaves del fichero (solo las que sshsig sabe verificar)."""
     from arx import sshsig
     out = []
-    for line in (text or "").splitlines():
+    for line in textlines((text or "")):
         parts = line.split("#", 1)[0].split()
         if len(parts) >= 2 and parts[0] in sshsig.KEY_TYPES:
             out.append(parts[1])
@@ -53,7 +54,7 @@ def read_maintainers(text: str) -> list[str]:
 
 def _read_text(path) -> str | None:
     try:
-        with open(path, encoding="ascii", errors="replace") as f:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
             return f.read(64 * 1024)
     except OSError:
         return None
@@ -387,13 +388,27 @@ def parse_statement(raw: bytes) -> tuple[dict, bytes] | None:
     return st, canonical(st)
 
 
+def _kind(path: str) -> str | None:
+    """«deb», «rpm» u otro (None): del nombre, o de la copia de una sola lectura del paquete (revisión gatepin N4: su
+    ruta es la de un memfd, sin extensión)."""
+    try:
+        from arx.modules import upgrade_permit
+        snap = upgrade_permit.snap_of(path)
+        if snap is not None:
+            return snap.kind
+    except Exception:  # noqa: BLE001
+        pass
+    return "deb" if path.endswith(".deb") else "rpm" if path.endswith(".rpm") else None
+
+
 def matches(st: dict, path: str) -> str | None:
     """El nombre del artefacto de la declaración que es este fichero, o None."""
-    if path.endswith(".deb"):
+    kind = _kind(path)
+    if kind == "deb":
         d = deb_digest(path)
         return next((n for n, a in st["artifacts"].items() if isinstance(a, dict) and d and a.get("deb_sha256") == d),
                     None)
-    if path.endswith(".rpm"):
+    if kind == "rpm":
         d = rpm_digests(path)
         return next((n for n, a in st["artifacts"].items() if isinstance(a, dict) and d
                      and a.get("header_sha256") == d["header_sha256"] and a.get("payload_sha256") == d["payload_sha256"]),
@@ -452,32 +467,71 @@ def _cache_dir():
     return config.state_dir() / "release-statements"
 
 
+_STATEMENT_HW = [True]   # lo que se guarda en la caché, firmado con una llave FIDO2 (las pruebas usan llaves de fichero)
+
+
 def statement_for(version: str, fetch: bool = True) -> tuple[bytes, str] | None:
     """(declaración, firma) de una versión: de la caché de Arx o de Pages (donde la publica la CI). Lo que se baja no se
     cree por venir de ahí: quien llama lo verifica con las llaves del mantenedor. None si no la hay."""
+    return statement_status(version, fetch)[1]
+
+
+def statement_status(version: str, fetch: bool = True) -> tuple[str, tuple[bytes, str] | None]:
+    """(«found» | «absent» | «unknown», (declaración, firma) o None). «absent»: Pages contestó que esa versión no tiene
+    declaración (404) y el índice firmado del repositorio (repoindex, N4) dice que no está publicada; «unknown»: no se
+    pudo preguntar, o el índice no se pudo verificar (sin red, Pages bloqueado, una respuesta que no es una
+    declaración) o no se preguntó (`fetch=False` sin nada en la caché). A3 (revisión): solo «absent» permite decir que
+    una versión no está firmada; lo demás no prueba nada.
+    B3 (revisión): a la caché va solo lo que verifica con las llaves del mantenedor fijadas; lo que no, se devuelve (quien
+    llama lo verifica y lo rechaza) pero no se guarda, y una copia de la caché que ya no verifica se vuelve a bajar."""
     if not re.fullmatch(r"[0-9][0-9A-Za-z.~+:-]{0,40}", str(version or "")):
-        return None
+        return "unknown", None
     d = _cache_dir()
     p, ps = d / f"{version}.json", d / f"{version}.json.sig"
     try:
-        return p.read_bytes()[:MAX_STATEMENT], ps.read_text(encoding="ascii")[:16384]
+        cached = p.read_bytes()[:MAX_STATEMENT], textread(ps, encoding="ascii")[:16384]
     except OSError:
-        pass
+        cached = None
+    if cached is not None and (_verifies(*cached) or not fetch):
+        return "found", cached
     if not fetch:
-        return None
+        return "unknown", None
+    import urllib.error
     import urllib.request
+    got = []
     try:
-        got = []
         for name in (f"{version}.json", f"{version}.json.sig"):
             req = urllib.request.Request(RELEASES_URL + name, headers={"User-Agent": "arx"})
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:   # https fijo; se verifica después
                 got.append(r.read(MAX_STATEMENT + 1))
-        if len(got[0]) > MAX_STATEMENT or parse_statement(got[0]) is None:
-            return None
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        p.write_bytes(got[0])
-        ps.write_bytes(got[1][:16384])
-        return got[0], got[1][:16384].decode("ascii", "replace")
-    except Exception:  # noqa: BLE001 - sin red o sin declaración: None (quien llama decide, cerrado)
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code != 404 or got:
+            return "unknown", None
+        # N4 (revisión): un 404 lo puede fingir root (/etc/hosts y una CA propia); «absent» solo si el índice firmado
+        # del repositorio de Arx dice que esa versión no está publicada
+        from arx import repoindex
+        return ("absent" if repoindex.published(version) is False else "unknown"), None
+    except Exception:  # noqa: BLE001 - sin red: no se sabe
+        return "unknown", None
+    if len(got[0]) > MAX_STATEMENT or parse_statement(got[0]) is None:
+        return "unknown", None
+    pair = got[0], got[1][:16384].decode("ascii", "replace")
+    if _verifies(*pair):
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            p.write_bytes(pair[0])
+            ps.write_bytes(got[1][:16384])
+        except OSError:
+            pass
+    return "found", pair
 
+
+def _verifies(raw: bytes, sig: str) -> bool:
+    parsed = parse_statement(raw)
+    if parsed is None:
+        return False
+    try:
+        keys = load_maintainers()
+    except Exception:  # noqa: BLE001
+        keys = []
+    return bool(keys) and verify_signature(parsed[1], sig, keys, hardware=_STATEMENT_HW[0]) is not None

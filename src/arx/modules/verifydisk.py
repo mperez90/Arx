@@ -30,6 +30,7 @@ import time
 from arx.i18n import tr
 from arx.modules import ext4raw
 from arx.redact import printable
+from arx.textio import textlines
 
 SECTOR = 512
 MAX_LINKS = 40
@@ -256,7 +257,7 @@ class Disk:
 # ── paquetes ───────────────────────────────────────────────────────────────────
 def _dpkg_conffiles(disk: Disk) -> set[str]:
     out = set()
-    for line in (disk.read("/var/lib/dpkg/status") or b"").decode("utf-8", "replace").splitlines():
+    for line in textlines((disk.read("/var/lib/dpkg/status") or b"").decode("utf-8", "replace")):
         s = line.strip()
         if s.startswith("/") and line.startswith(" "):
             out.add(s.split()[0])
@@ -265,7 +266,7 @@ def _dpkg_conffiles(disk: Disk) -> set[str]:
 
 def _diversions(disk: Disk) -> dict[str, tuple[str, str]]:
     """dpkg-divert: ruta original → (adonde va, paquete que la desvió; ":" = a mano)."""
-    lines = (disk.read("/var/lib/dpkg/diversions") or b"").decode("utf-8", "surrogateescape").splitlines()
+    lines = textlines((disk.read("/var/lib/dpkg/diversions") or b"").decode("utf-8", "surrogateescape"))
     return {lines[i]: (lines[i + 1], lines[i + 2]) for i in range(0, len(lines) - 2, 3)}
 
 
@@ -280,14 +281,14 @@ def dpkg_check(disk: Disk) -> dict | None:
     changed, checked = [], 0
     for name in sorted(info):
         if name.endswith(".list"):
-            for line in (disk.read(f"/var/lib/dpkg/info/{name}") or b"").decode("utf-8", "surrogateescape").splitlines():
+            for line in textlines((disk.read(f"/var/lib/dpkg/info/{name}") or b"").decode("utf-8", "surrogateescape")):
                 if line.startswith("/"):
                     owned.add(disk.canon(line))
         if not name.endswith(".md5sums"):
             continue
         pkg = name[:-8]
         base = pkg.split(":", 1)[0]
-        for line in (disk.read(f"/var/lib/dpkg/info/{name}") or b"").decode("utf-8", "surrogateescape").splitlines():
+        for line in textlines((disk.read(f"/var/lib/dpkg/info/{name}") or b"").decode("utf-8", "surrogateescape")):
             want, _, rel = line.partition("  ")
             if len(want) != 32 or not rel:
                 continue
@@ -394,7 +395,7 @@ def persistence(disk: Disk, owned: set[str]) -> dict:
             if data is None:
                 continue
             keys = [ln.split()[-1][:60] if len(ln.split()) >= 3 else "" for ln in
-                    data.decode("utf-8", "replace").splitlines() if ln.strip() and not ln.startswith("#")]
+                    textlines(data.decode("utf-8", "replace")) if ln.strip() and not ln.startswith("#")]
             out["keys"].append({"file": kf, "count": len(keys), "comments": [printable(k) for k in keys][:10]})
         for ud in (f"{h}/.config/systemd/user",):
             for p in disk.glob(f"{ud}/*.service") + disk.glob(f"{ud}/*.timer"):
@@ -545,7 +546,7 @@ def verify(path: str, manifest: dict | None = None) -> dict:
     try:
         pk = dpkg_check(disk) or rpm_check(disk) or {"manager": None, "checked": 0, "changed": [], "owned": set()}
         osr = (disk.read("/etc/os-release", 4096) or b"").decode("utf-8", "replace")
-        name = next((ln.split("=", 1)[1].strip('"') for ln in osr.splitlines() if ln.startswith("PRETTY_NAME=")), "?")
+        name = next((ln.split("=", 1)[1].strip('"') for ln in textlines(osr) if ln.startswith("PRETTY_NAME=")), "?")
         rep = {"device": path, "offset": disk.offset, "os": printable(name)[:80], "packages":
                {k: v for k, v in pk.items() if k != "owned"}, "persistence": persistence(disk, pk["owned"]),
                "other_filesystems": disk.others}
@@ -622,7 +623,7 @@ def run(device: str | None, manifest_path: str | None = None, make: str | None =
     man = None
     if manifest_path:
         try:
-            with open(manifest_path, encoding="utf-8") as f:
+            with open(manifest_path, encoding="utf-8", newline="\n") as f:
                 man = json.load(f)
         except (OSError, ValueError) as e:
             print(tr("Cannot read the manifest: {e}", e=printable(e)))

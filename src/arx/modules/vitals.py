@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
+from arx.textio import textlines
 from arx.i18n import tr
 
 DETECTOR_FAIL_AFTER = 3          # fallos de un detector en la ventana hasta avisar (G-N3: no solo seguidos)
@@ -475,9 +476,36 @@ def disk_status() -> dict:
         d = dict(_disk)
     u = config.unwritable()
     ep = d.get("episode")
+    other = config.write_failures()
     return {"free": d["free"], "size": d["size"], "inodes_free": d["inodes_free"], "low": d["low"],
             "full": ep is not None or bool(u.get("paths")), "full_since": _iso(ep) if ep else None,
-            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {})}
+            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {}),
+            "write_failed": {os.path.basename(k): errno.errorcode.get(v.get("errno") or 0, "?")
+                             for k, v in sorted(other.items())[:10]},
+            "write_failed_since": _iso(min(float(v["since"]) for v in other.values())) if other else None}
+
+
+WRITE_FAIL_TELL_S = 3600
+WRITE_FAIL_ALERT_S = 300   # N5: lo que sigue fallando 5 min…
+WRITE_FAIL_ALERT_N = 3     # …y al menos 3 veces seguidas
+
+
+def check_writes(now: float | None = None) -> None:
+    """M5 (revisión): lo que Arx no pudo escribir por algo que no es el disco lleno (un disco que da EIO, un fichero
+    con chattr +i). N5: un fallo suelto (el gate que se reinicia mientras el guardián escribe) solo queda en las
+    constantes vitales; el aviso alto, si sigue fallando WRITE_FAIL_ALERT_S y al menos WRITE_FAIL_ALERT_N veces seguidas
+    (un acierto lo borra), y otra vez cada hora mientras siga."""
+    now = time.time() if now is None else now
+    for path, e in sorted(config.write_failures().items()):
+        if now - float(e.get("since") or now) < WRITE_FAIL_ALERT_S or int(e.get("fails") or 0) < WRITE_FAIL_ALERT_N:
+            continue
+        code = errno.errorcode.get(e.get("errno") or 0, "?")
+        _queue({"sev": "high", "kind": "state_write_failed", "item": path,
+                "detail": tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
+                             "every turn", file=path, code=code, at=_iso(e.get("since"))),
+                "why": tr("a failing disk or a file someone made immutable stops Arx from keeping what it sees"),
+                "target": {"file": path, "errno": code, "fails": e.get("fails")},
+                "fp_key": f"state_write_failed|{path}|{code}|{int(now // WRITE_FAIL_TELL_S)}"})
 
 
 # ── estado corrupto (M8) ─────────────────────────────────────────────────────
@@ -625,7 +653,7 @@ _PAGE_CAPS = ("high", "max", "swap_max")   # el núcleo los guarda en páginas (
 
 def _read(path: str) -> str | None:
     try:
-        with open(path, encoding="ascii", errors="replace") as f:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
             return f.read(65536)
     except OSError:
         return None
@@ -634,7 +662,7 @@ def _read(path: str) -> str | None:
 def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str | None:
     """El directorio del cgroup v2 de este proceso (`0::/system.slice/arx.service`), o None (v1, fuera de Linux)."""
     text = _read(proc)
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         if line.startswith("0::"):
             rel = line[3:].strip()
             if rel and "\n" not in rel and ".." not in rel.split("/"):
@@ -644,7 +672,7 @@ def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str 
 
 def _kv(text: str | None) -> dict[str, str]:
     out = {}
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         parts = line.split()
         if len(parts) >= 2:
             out[parts[0]] = parts[1]
@@ -661,7 +689,7 @@ def _int(v) -> int | None:
 def _pressure(text: str | None) -> dict:
     """memory.pressure: {"some": {"avg10": .., "avg60": .., "total": µs}, "full": {...}}."""
     out: dict = {}
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         parts = line.split()
         if not parts or parts[0] not in ("some", "full"):
             continue
@@ -695,6 +723,35 @@ def own_memory(cg: str | None = None) -> dict:
     out["events_high"], out["events_max"], out["oom_kill"] = (_int(ev.get("high")), _int(ev.get("max")),
                                                                _int(ev.get("oom_kill")))
     out["pressure"] = _pressure(_read(f"{cg}/memory.pressure"))
+    out["above"] = _caps_above(cg)
+    return out
+
+
+def _caps_above(cg: str) -> dict:
+    """Revisión R6c: los topes de los cgroups de encima (system.slice…), que también limitan al guardián: {directorio:
+    {clave: valor}}, del más cercano al de más arriba; solo los que tienen alguno (None = sin tope, no se guarda)."""
+    out: dict = {}
+    root = CGROUP_ROOT.rstrip("/")
+    d = os.path.dirname(cg.rstrip("/"))
+    while d.startswith(root + "/"):
+        caps = {}
+        for key, name in _CAP_FILES.items():
+            raw = (_read(f"{d}/{name}") or "").strip()
+            if raw not in ("", "max") and _int(raw) is not None:
+                caps[key] = _int(raw)
+        if caps:
+            out[d] = caps
+        d = os.path.dirname(d)
+    return out
+
+
+def effective_caps(m: dict | None) -> dict:
+    """El tope que de verdad tiene el guardián, por clave: el menor de su cgroup y de los de encima (None = sin tope)."""
+    m = m or {}
+    out = {}
+    for key in _CAP_FILES:
+        vals = [v for v in [m.get(key)] + [c.get(key) for c in (m.get("above") or {}).values()] if isinstance(v, int)]
+        out[key] = min(vals) if vals else None
     return out
 
 
@@ -743,7 +800,7 @@ def tune_malloc() -> bool:
 
 def _rss_anon() -> int | None:
     try:
-        with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+        with open("/proc/self/status", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("RssAnon:"):
                     return int(line.split()[1]) * 1024
@@ -795,7 +852,7 @@ UINT64_MAX = (1 << 64) - 1
 _started = time.monotonic()
 _mem: dict = {"reading": None, "level": "ok", "reason": None, "episode": None, "clear_since": None, "pending": None,
               "held": None, "episode_sev": None}
-_caps: dict = {"unit": None, "first": None, "told": set(), "asked": None}
+_caps: dict = {"unit": None, "first": None, "told": set(), "asked": None, "above": {}}
 UNIT_CAPS_RETRY_S = 300.0        # sin respuesta de systemd (un contenedor sin él), no se le vuelve a preguntar antes
 
 
@@ -813,9 +870,9 @@ def boot_id() -> str:
 
 
 def memory_limit(m: dict | None) -> int | None:
-    """El tope efectivo: el menor de memory.high y memory.max (None = sin tope)."""
-    m = m or {}
-    caps = [v for v in (m.get("high"), m.get("max")) if isinstance(v, int) and v > 0]
+    """El tope efectivo: el menor de memory.high y memory.max, de su cgroup y de los de encima (None = sin tope)."""
+    eff = effective_caps(m)
+    caps = [v for v in (eff.get("high"), eff.get("max")) if isinstance(v, int) and v > 0]
     return min(caps) if caps else None
 
 
@@ -855,6 +912,9 @@ def memory_text(m: dict | None) -> str:
     full = _full60(m)
     if full >= 1.0:
         parts.append(tr("it waits for memory {p} % of the time", p=round(full)))
+    note = _lowered_note(m)
+    if note:
+        parts.append(note)
     return " · ".join(parts)
 
 
@@ -907,9 +967,385 @@ def _cap_text(key: str, v) -> str:
     return f"{_mb(v)} MB" if key in _PAGE_CAPS else str(v)
 
 
-def check_caps(m: dict, unit_caps=None) -> dict:
-    """Los topes de ahora frente a los de la unidad (o, sin respuesta de systemd, los primeros que vio este proceso).
-    Uno más bajo: aviso crítico (una vez por valor) y se repone el de la unidad. Devuelve la lectura con lo repuesto."""
+def check_caps(m: dict, unit_caps=None, slice_caps=None) -> dict:
+    """Los topes de ahora frente a los de la unidad (o, sin respuesta de systemd, los primeros que vio este proceso), los
+    de los cgroups de encima frente a los de su unidad (R6c) y el efectivo frente al que instala Arx (R6a). Devuelve la
+    lectura con lo repuesto."""
+    m = _check_own_caps(m, unit_caps)
+    m = _check_caps_above(m, slice_caps)
+    _check_factory_caps(m)
+    who = effective_slice_writer() if m.get("above") is not None else None
+    if not who:
+        _slice_writer["told"] = None   # se fue: si vuelve a aparecer, se vuelve a decir
+    elif _slice_writer["told"] != who:   # aparece un escritor que exime topes de los slices: alto, y por qué
+        _slice_writer["told"] = who
+        _queue({"sev": "high", "kind": "self_tamper", "item": "system.slice",
+                "detail": tr("{who} writes memory.max and pids.max of system.slice outside systemd: Arx warns about them "
+                             "but neither puts them back nor protects them in the kernel; the rest, and the guard's own "
+                             "limits, as always", who=who),
+                "why": tr("a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx would "
+                          "compare, put back and protect it"),
+                "fp_key": f"self_tamper|slicewriter|{who}"})
+    return m
+
+
+def _size(text: str):
+    """«384M», «256», «infinity» (como los escribe systemd en una unidad) → bytes o número; None sin tope."""
+    text = (text or "").strip()
+    if text in ("", "infinity"):
+        return None
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}.get(text[-1:].upper())
+    try:
+        return int(float(text[:-1]) * mult) if mult else int(text)
+    except ValueError:
+        return None
+
+
+_factory: list = [None]
+
+
+def factory_caps() -> dict:
+    """Los topes que instala Arx en arx.service (los de service.unit_text): {clave: valor}; los que no pone, None."""
+    if _factory[0] is None:
+        out: dict = {k: None for k in _CAP_FILES}
+        try:
+            from arx.modules import service
+            text = service.unit_text("/usr/bin/arx")
+        except Exception as _err:  # noqa: BLE001
+            swallowed("vitals.factory_caps", _err)
+            return dict(out)
+        props = {prop: key for key, prop in _CAP_PROPS.items()}
+        for line in textlines(text):
+            k, _, v = line.partition("=")
+            if k.strip() in props:
+                out[props[k.strip()]] = _size(v)
+        _factory[0] = out
+    return dict(_factory[0])
+
+
+def cap_lowered(m: dict | None) -> bool:
+    """¿El tope efectivo de memoria del guardián está por debajo del que instala Arx?"""
+    return _lowered_note(m) is not None
+
+
+def _lowered_note(m: dict | None) -> str | None:
+    """«su tope está por debajo de los 402 MB que pone Arx: lo bajaron», si el tope efectivo de memoria es más bajo que
+    el que instala Arx (revisión R6a: un reinicio por memoria con el tope bajado no es que Arx crezca)."""
+    fac = factory_caps()
+    want = [v for v in (fac.get("high"), fac.get("max")) if isinstance(v, int)]
+    lim = memory_limit(m)
+    if not want or lim is None or lim >= _norm("high", min(want)):
+        return None
+    return tr("its cap is below the {cap} MB Arx installs: it was lowered", cap=_mb(min(want)))
+
+
+SLICE_WRITER_S = 60.0
+_slice_writer: dict = {"at": float("-inf"), "who": None, "told": None}
+
+
+SLICE_WRITER_KEYS = ("max", "pids_max")   # lo que kubelet escribe en system.slice (system-reserved): memory.max y pids.max
+
+
+def _root_only(path: str) -> bool:
+    """¿El fichero y cada directorio por encima son de root y nadie más puede escribirlos? (un /tmp/kubelet, no)"""
+    try:
+        p = os.path.realpath(path)
+        while True:
+            st = os.stat(p)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                return False
+            up = os.path.dirname(p)
+            if up == p:
+                return True
+            p = up
+    except OSError:
+        return False
+
+
+def _kubelet_driver(pid: str, proc: str) -> str | None:
+    """El driver de cgroups de un kubelet, dicho por él: --cgroup-driver, o cgroupDriver en su --config (un fichero
+    solo de root). None si no lo dice: no se supone (revisión N1)."""
+    raw = _read(f"{proc}/{pid}/cmdline") or ""
+    args = [a for a in raw.split("\0") if a]
+    conf = None
+    for i, a in enumerate(args):
+        for flag in ("--cgroup-driver", "--config"):
+            if a == flag and i + 1 < len(args):
+                val = args[i + 1]
+            elif a.startswith(flag + "="):
+                val = a.split("=", 1)[1]
+            else:
+                continue
+            if flag == "--cgroup-driver":
+                return val.strip() or None
+            conf = val
+    if not conf or not _root_only(conf):
+        return None
+    for line in textlines(_read(conf) or ""):
+        k, _, v = line.strip().partition(":")
+        if k.strip() == "cgroupDriver":
+            return v.strip().strip("\"'") or None
+    return None
+
+
+DPKG_STATUS = "/var/lib/dpkg/status"
+DPKG_INFO = "/var/lib/dpkg/info"
+_kubelet_pkg: dict = {"sig": None, "ok": False}
+
+
+def kubelet_installed(status_path: str | None = None) -> bool:
+    """¿Hay un paquete kubelet instalado? De la base de paquetes (el estado de dpkg, o rpmdb.sqlite), sin procesos
+    (vale en el gate) y no por que exista un fichero llamado kubelet (revisión R1 de rendimiento3)."""
+    path = status_path or DPKG_STATUS
+    if os.path.exists(path):
+        from arx.modules import pkgseal
+        return any(rec.get("name") == "kubelet" for rec in pkgseal.read_status(path).values())
+    try:
+        from arx.modules import rpmdb
+        d = rpmdb.db()
+        return d is not None and d.header_of("kubelet") is not None
+    except Exception:  # noqa: BLE001 - sin base que leer, no hay paquete que lo diga
+        return False
+
+
+def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str | None = None) -> bool:
+    """¿`exe` es el fichero del paquete kubelet, tal como lo instaló? dpkg: está en kubelet.list y su md5 es el de
+    kubelet.md5sums; rpm: está en la cabecera del paquete y su resumen es el de la cabecera. Sin procesos. En caché
+    mientras el fichero no cambie."""
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return False
+    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns)
+    if _kubelet_pkg["sig"] == sig:
+        return _kubelet_pkg["ok"]
+    ok = False
+    status_path = status_path or DPKG_STATUS
+    if os.path.exists(status_path):
+        info = info_dir or DPKG_INFO
+        names = [n for n in (os.listdir(info) if os.path.isdir(info) else [])
+                 if n.split(":", 1)[0].removesuffix(".md5sums") == "kubelet" and n.endswith(".md5sums")]
+        rel = exe.lstrip("/")
+        for n in names:
+            for line in textlines(_read(os.path.join(info, n)) or ""):
+                digest, _, path = line.partition("  ")
+                if path.strip() == rel:
+                    ok = _file_digest(exe, "md5") == digest.strip()
+                    break
+    else:
+        try:
+            from arx.modules import rpmdb
+            d = rpmdb.db()
+            h = d.header_of("kubelet") if d is not None else None
+            if h is not None:
+                entry = next((f for f in h.files() if f.path == exe), None)
+                ok = entry is not None and bool(entry.digest) and \
+                    rpmdb._digest(exe, h.digest_algo()) == entry.digest
+        except Exception:  # noqa: BLE001
+            ok = False
+    _kubelet_pkg.update(sig=sig, ok=ok)
+    return ok
+
+
+def _file_digest(path: str, algo: str) -> str | None:
+    import hashlib
+    try:
+        h = hashlib.new(algo)
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def _real_kubelet(pid: str, proc: str) -> bool:
+    """Un kubelet de verdad, no un proceso con ese nombre (revisiones N1 y R1): de root, su ejecutable el del paquete
+    kubelet tal como lo instaló (de la base de paquetes) y solo de root, y en el cgroup de kubelet.service. Un proceso
+    renombrado (prctl) o una unidad hecha a mano con otro programa no pasan."""
+    status = _kv((_read(f"{proc}/{pid}/status") or "").replace(":\t", " ").replace(":", " "))
+    if status.get("Uid") != "0":
+        return False
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:
+        return False
+    if exe.endswith(" (deleted)") or not _root_only(exe) or not kubelet_package_file(exe):
+        return False
+    cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
+              None)
+    return cg == "/system.slice/kubelet.service"
+
+
+def slice_mode(cfg: dict | None = None) -> str:
+    """`protect.slice_writer`: «auto» (un kubelet de verdad con el driver cgroupfs), «kubelet» (lo dice quien tiene
+    cuenta) o «none» (nunca). Aflojarlo pide cuenta; el gate lo lee de la configuración que tiene por buena."""
+    if cfg is None:
+        try:
+            cfg = config.load_config()
+        except (OSError, SystemExit, ValueError):
+            cfg = {}
+    mode = ((cfg or {}).get("protect") or {}).get("slice_writer")
+    if mode in ("auto", "kubelet", "none"):
+        return mode
+    return "auto" if kubelet_installed() else "none"   # por omisión: sin paquete kubelet, nadie
+
+
+def slice_writer(proc: str = "/proc", now: float | None = None, mode: str | None = None) -> str | None:
+    """Quien escribe de forma legítima y estable los topes de system.slice sin pasar por systemd: kubelet con el driver
+    cgroupfs (su reserva para el sistema, system-reserved, sobre /system.slice). Con él, memory.max y pids.max de los
+    slices de encima se avisan pero no se reponen ni se guardan en el núcleo (pelearían con kubelet cada 10 s);
+    memory.high y memory.swap.max, como siempre, y los topes del propio guardián también. Con el driver systemd,
+    kubelet pasa por pid 1 y no hace falta. None si nadie. Lo automático se mira como mucho cada SLICE_WRITER_S."""
+    mode = slice_mode() if mode is None else mode
+    if mode == "none":
+        return None
+    if mode == "kubelet":
+        return "kubelet (protect.slice_writer)"
+    now = time.monotonic() if now is None else now
+    if 0 <= now - _slice_writer["at"] < SLICE_WRITER_S:
+        return _slice_writer["who"]
+    who = None
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        if (_read(f"{proc}/{pid}/comm") or "").strip() != "kubelet":
+            continue
+        if _real_kubelet(pid, proc) and _kubelet_driver(pid, proc) == "cgroupfs":
+            who = "kubelet (cgroupfs)"
+            break
+    _slice_writer.update(at=now, who=who)
+    return who
+
+
+SLICE_GATE_S = 60.0
+_slice_gate: dict = {"at": float("-inf"), "who": None}
+
+
+def effective_slice_writer(now: float | None = None) -> str | None:
+    """En el guardián (revisión R2 de rendimiento3): lo que dice el gate, de su configuración buena y su detección (la
+    misma que decide el núcleo), no el config.json del disco. Con un gate que manda y no contesta, nadie (se repone
+    como siempre). Sin gate, lo de aquí. Se pregunta como mucho cada SLICE_GATE_S."""
+    now = time.monotonic() if now is None else now
+    if 0 <= now - _slice_gate["at"] < SLICE_GATE_S:
+        return _slice_gate["who"]
+    who = None
+    try:
+        from arx import accounts
+        from arx.modules import selfprotect
+        st = selfprotect.ask_gate({"op": "status"})
+        if isinstance(st, dict) and "slice_writer" in st:
+            who = st.get("slice_writer") or None
+        elif st is None and (accounts.gate_was_ruling() or accounts.governs_mark()):
+            who = None
+        else:
+            who = slice_writer()
+    except Exception as _err:  # noqa: BLE001
+        swallowed("vitals.effective_slice_writer", _err)
+    _slice_gate.update(at=now, who=who)
+    return who
+
+
+def _check_caps_above(m: dict, slice_caps=None) -> dict:
+    """R6c: los topes de los cgroups de encima (system.slice…) frente a los de su unidad, por sdbus. Uno más bajo que el
+    de su unidad: crítico (una vez por valor) y se repone. Solo se pregunta a systemd por los que tienen algún tope."""
+    above = m.get("above") or {}
+    if not above:
+        return m
+    slice_caps = _unit_caps if slice_caps is None else slice_caps
+    m = dict(m)
+    m["above"] = {d: dict(c) for d, c in above.items()}
+    for d, caps in m["above"].items():
+        unit = os.path.basename(d)
+        st = _caps["above"].setdefault(unit, {"caps": None, "asked": None})
+        known = st["caps"]
+        stale = known is None or any(caps.get(k) != _norm(k, known.get(k)) for k in caps)
+        if stale and (known is not None or st["asked"] is None
+                      or not 0 <= time.monotonic() - st["asked"] < UNIT_CAPS_RETRY_S):
+            st["asked"] = time.monotonic()
+            fresh = slice_caps(unit)
+            if fresh is not None:
+                known = st["caps"] = fresh
+        if known is None:
+            continue    # sin systemd no se sabe qué debería tener: nada con qué comparar
+        for key, cur in list(caps.items()):
+            if not _lower(cur, known.get(key), key):
+                continue
+            name = f"{unit}/{_CAP_FILES[key]}"
+            writer = effective_slice_writer() if key in SLICE_WRITER_KEYS else None
+            if writer:   # lo escribe kubelet (cgroupfs) fuera de systemd: se dice, sin
+                # reponer ni pelear con él; memory.high y memory.swap.max no los escribe: esos, como siempre
+                tag = ("writer", name, cur)
+                if tag not in _caps["told"]:
+                    _caps["told"].add(tag)
+                    _queue({"sev": "med", "kind": "self_tamper", "item": name,
+                            "detail": tr("the limit {file} above the guard is lower than its unit ({cur} instead of "
+                                         "{want}); {who} writes it outside systemd, so Arx does not put it back",
+                                         file=name, cur=_cap_text(key, cur), want=_cap_text(key, known.get(key)),
+                                         who=writer),
+                            "why": tr("a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx "
+                                      "would compare, put back and protect it"),
+                            "target": {"file": os.path.join(d, _CAP_FILES[key]), "found": cur, "unit": known.get(key)},
+                            "fp_key": f"self_tamper|memcap-writer|{name}|{cur}"})
+                continue
+            tag = (name, cur)
+            if tag not in _caps["told"]:
+                _caps["told"].add(tag)
+                _queue({"sev": "crit", "kind": "self_tamper", "item": name,
+                        "detail": tr("the guard's limit {file} was lowered outside systemd: {cur} instead of {want}; "
+                                     "Arx puts the unit's value back", file=name, cur=_cap_text(key, cur),
+                                     want=_cap_text(key, known.get(key))),
+                        "why": tr("a cgroup above the guard limits it too: a lower limit there slows it down, makes it "
+                                  "restart or leaves it without threads; nothing of Arx writes it: look at who did"),
+                        "target": {"file": os.path.join(d, _CAP_FILES[key]), "found": cur, "unit": known.get(key)},
+                        "fp_key": f"self_tamper|memcap|{name}|{cur}"})
+            try:
+                with open(os.path.join(d, _CAP_FILES[key]), "w", encoding="ascii") as f:
+                    f.write("max" if known.get(key) is None else str(known[key]))
+                if known.get(key) is None:
+                    caps.pop(key, None)
+                else:
+                    caps[key] = _norm(key, known[key])
+            except OSError:
+                pass
+    return m
+
+
+def _check_factory_caps(m: dict) -> None:
+    """R6a: el tope que systemd da al guardián (el de su unidad y los de las de encima) frente al que instala Arx. Más
+    bajo: aviso medio, una vez por valor, con o sin autoprotección. No se repone: es de systemd, y quien lo bajó a
+    propósito lo ve dicho."""
+    unit = _caps["unit"]
+    if unit is None:
+        return    # sin systemd no hay unidad que comparar
+    fac = factory_caps()
+    for key, name in _CAP_FILES.items():
+        cur, where = unit.get(key), "arx.service"
+        for u, st in _caps["above"].items():
+            v = (st.get("caps") or {}).get(key)
+            if isinstance(v, int) and (cur is None or v < cur):
+                cur, where = v, u
+        if not _lower(cur, fac.get(key), key):
+            continue
+        tag = ("factory", key, cur, where)
+        if tag in _caps["told"]:
+            continue
+        _caps["told"].add(tag)
+        _queue({"sev": "med", "kind": "self_tamper", "item": f"{where}/{name}",
+                "detail": tr("the guard's limit {file} is lower than the one Arx installs: {cur} instead of {want} "
+                             "({where}, in systemd); Arx leaves it as it is", file=name, cur=_cap_text(key, cur),
+                             want=_cap_text(key, fac.get(key)), where=where),
+                "why": tr("with a lower limit the guard can restart over and over because of its memory, or run out "
+                          "of threads; if nobody lowered it on purpose: systemctl show {where}", where=where),
+                "target": {"file": name, "unit": where, "found": cur, "arx": fac.get(key)},
+                "fp_key": f"self_tamper|factorycap|{where}|{name}|{cur}"})
+
+
+def _check_own_caps(m: dict, unit_caps=None) -> dict:
+    """Los topes del cgroup del guardián frente a los de su unidad (o, sin respuesta de systemd, los primeros que vio
+    este proceso). Uno más bajo: aviso crítico (una vez por valor) y se repone el de la unidad."""
     unit_caps = _unit_caps if unit_caps is None else unit_caps
     if _caps["first"] is None and (m.get("high") is not None or m.get("max") is not None):
         _caps["first"] = {k: m.get(k) for k in _CAP_FILES}
@@ -981,14 +1417,14 @@ def memory_restart_done(now: float | None = None) -> int:
 
 
 def check_memory(m: dict | None = None, now: float | None = None, uptime: float | None = None,
-                 unit_caps=None) -> dict | None:
+                 unit_caps=None, slice_caps=None) -> dict | None:
     """Cada MEM_CHECK_S, desde el hilo de la memoria. Anota la lectura (para watch.json), avisa una vez por episodio
     cuando se acerca al tope (y otra vez, alto, si el episodio llega al nivel de reinicio) y devuelve {"reason",
     "reading", "count"} cuando toca reiniciar de forma ordenada (quien llama lo hace); None si no. `now`: el reloj de
     `clock()`."""
     now = clock() if now is None else now
     m = own_memory() if m is None else m
-    m = check_caps(m, unit_caps)   # un tope rebajado por otro no es la memoria del guardián
+    m = check_caps(m, unit_caps, slice_caps)   # un tope rebajado por otro no es la memoria del guardián
     uptime = time.monotonic() - _started if uptime is None else uptime
     level, reason = memory_level(m)
     sev = "high" if level == "restart" else "med"
@@ -1046,13 +1482,24 @@ def memory_status() -> dict:
     hist = _history()
     last = max((float(e.get("wall") or 0) for e in hist), default=0.0)
     return {**m, "cap": memory_limit(m), "level": level, "reason": reason, "held": held,
-            "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status()}
+            "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status(),
+            "slice_writer": effective_slice_writer()}
 
 
 def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
     """(graves, avisos) de una lectura de memoria (la de watch.json o una en vivo del cgroup de arx.service)."""
     if not isinstance(m, dict):
         return [], []
+    bad, warn = _memory_problems(m)
+    if m.get("slice_writer"):   # revisión de R6c: por qué los topes de system.slice no se reponen ni se protegen
+        warn = warn + [tr("memory.max and pids.max of system.slice are written by {who} outside systemd: Arx warns "
+                          "about them but neither puts them back nor protects them in the kernel (with kubelet's "
+                          "systemd cgroup driver it would; protect.slice_writer none turns it off); the rest, and the "
+                          "guard's own limits, as always", who=m["slice_writer"])]
+    return bad, warn
+
+
+def _memory_problems(m: dict) -> tuple[list[str], list[str]]:
     level = memory_level(m)[0] if m.get("anon") is not None or m.get("pressure") else "ok"
     if level == "restart":
         return [memory_text(m)], []
@@ -1111,7 +1558,10 @@ def reset() -> None:
         _foreign_at.clear()
         _mem.update(reading=None, level="ok", reason=None, episode=None, clear_since=None, pending=None, held=None,
                     episode_sev=None)
-        _caps.update(unit=None, first=None, told=set(), asked=None)
+        _caps.update(unit=None, first=None, told=set(), asked=None, above={})
+        _slice_writer.update(at=float("-inf"), who=None, told=None)
+        _slice_gate.update(at=float("-inf"), who=None)
+        _kubelet_pkg.update(sig=None, ok=False)
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────
@@ -1136,6 +1586,9 @@ def problems(v: dict | None) -> tuple[list[str], list[str]]:
         elif int(d.get("in_a_row", d.get("failing")) or 0):
             warn.append(tr("{name} failed last time ({error})", name=name, error=d.get("error")))
     disk = v.get("disk") or {}
+    if disk.get("write_failed"):
+        bad.append(tr("Arx could not write {files} since {at}", files=", ".join(
+            f"{k} ({c})" for k, c in sorted(disk["write_failed"].items())), at=disk.get("write_failed_since")))
     if disk.get("full"):
         bad.append(tr("Arx could not write its state since {at}", at=disk.get("full_since")))
     elif disk.get("low"):

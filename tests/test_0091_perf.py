@@ -25,6 +25,9 @@ class StateDirCacheTests(unittest.TestCase):
         self.addCleanup(config._dirs.clear)
 
     def test_resolved_once_while_the_directory_exists(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
         first = config.state_dir()
         with mock.patch.object(config, "_first_writable", side_effect=AssertionError("resuelto otra vez")), \
@@ -33,6 +36,9 @@ class StateDirCacheTests(unittest.TestCase):
                 self.assertEqual(config.state_dir(), first)
 
     def test_a_new_variable_or_a_removed_directory_is_resolved_again(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "a")
         a = config.state_dir()
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "b")

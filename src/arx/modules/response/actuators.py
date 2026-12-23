@@ -13,6 +13,7 @@ from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
+from arx.textio import textlines
 
 
 def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -77,7 +78,7 @@ def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
 
 def _proc_state(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read().rsplit(")", 1)[1].split()[0]
     except (OSError, IndexError):
         return ""
@@ -312,11 +313,11 @@ def _ufw_has_rule(rv: dict) -> bool | None:
             ports = _UfwLimit.ports(rv)
             return bool(ports) and all(any("LIMIT" in ln and ln.split()[0] == f"{p}/tcp" and
                                            re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
-                                           for ln in out.splitlines() if ln.split()) for p in ports)
+                                           for ln in textlines(out) if ln.split()) for p in ports)
         return any("DENY" in ln and re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
-                   for ln in out.splitlines())
+                   for ln in textlines(out))
     port, proto = rv.get("port"), rv.get("proto")
-    return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" and ours(ln) for ln in out.splitlines() if ln.split())
+    return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" and ours(ln) for ln in textlines(out) if ln.split())
 
 
 # W2/W3 (revisión de la pista de respuesta): las reglas de ufw tal como las numera (`ufw status numbered`), para no adoptar
@@ -335,7 +336,7 @@ def ufw_rules() -> list[dict] | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     rules = []
-    for line in out.splitlines():
+    for line in textlines(out):
         m = _UFW_NUM_RE.match(line.strip())
         if m:
             to, frm = m.group(2).strip(), m.group(4).strip()
@@ -1072,7 +1073,7 @@ def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
     if not _UNIT_NAME_RE.match(unit):
         return tr("the source of the flood is not a unit Arx can limit: observed only"), None
     try:
-        with open(f"/sys/fs/cgroup/{cgroup}/cpu.max") as f:
+        with open(f"/sys/fs/cgroup/{cgroup}/cpu.max", newline="\n") as f:
             if not f.read().startswith("max"):  # ya tenía un límite propio (un contenedor con --cpus): no se pisa
                 return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
     except OSError:

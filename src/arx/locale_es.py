@@ -210,6 +210,25 @@ ES = {
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
+    "Arx stopped for a system shutdown: {why}":
+        "Arx se detuvo por un apagado del sistema: {why}",
+    "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); it is running "
+    "again":
+        "Arx se detuvo a las {when} UTC por un apagado del sistema que no ocurrió (se canceló); vuelve a estar en marcha",
+    "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled), and it is still "
+    "stopped while the system runs":
+        "Arx se detuvo a las {when} UTC por un apagado del sistema que no ocurrió (se canceló), y sigue parado con el "
+        "sistema en marcha",
+    "⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown to stop it.":
+        "⚠ {detail} en {host}. Si no fuiste tú, alguien puede haber usado un apagado para pararlo.",
+    "say whether a shutdown Arx stopped for did happen (systemd runs it)":
+        "decir si ocurrió el apagado por el que se detuvo Arx (lo ejecuta systemd)",
+    "it said it was shutting down {m} ago, but the server still answers (port {p}/tcp) and Arx has not said it started "
+    "again: a shutdown that did not happen, or Arx did not come back after it. If it wasn't you, someone may have used "
+    "a shutdown to stop it.":
+        "dijo que se apagaba hace {m}, pero el servidor sigue contestando (puerto {p}/tcp) y Arx no ha dicho que haya "
+        "vuelto a arrancar: un apagado que no ocurrió, o Arx no volvió después. Si no fuiste tú, alguien puede haber "
+        "usado un apagado para pararlo.",
     "⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying to blind it.":
         "⚠ Arx se detuvo en {host}: {why}. Si no fuiste tú, alguien puede estar intentando dejarlo ciego.",
     "log and alert outside the host":
@@ -2894,6 +2913,51 @@ ES = {
     "writes it: look at who did":
         'un límite más bajo que el de la unidad frena al guardián, lo hace reiniciarse o lo deja sin hilos; nada de Arx '
         'lo escribe: mira quién fue',
+    "a cgroup above the guard limits it too: a lower limit there slows it down, makes it restart or leaves it without "
+    "threads; nothing of Arx writes it: look at who did":
+        'un cgroup de encima también limita al guardián: un límite más bajo ahí lo frena, lo hace reiniciarse o lo deja '
+        'sin hilos; nada de Arx lo escribe: mira quién fue',
+    "the guard's limit {file} is lower than the one Arx installs: {cur} instead of {want} ({where}, in systemd); Arx "
+    "leaves it as it is":
+        'el límite {file} del guardián es más bajo que el que pone Arx: {cur} en vez de {want} ({where}, en systemd); '
+        'Arx lo deja como está',
+    "with a lower limit the guard can restart over and over because of its memory, or run out of threads; if nobody "
+    "lowered it on purpose: systemctl show {where}":
+        'con un límite más bajo el guardián puede reiniciarse una y otra vez por su memoria, o quedarse sin hilos; si '
+        'nadie lo bajó a propósito: systemctl show {where}',
+    '{n} recent restarts: its cap was lowered below what Arx installs (see arx doctor)':
+        '{n} reinicios recientes: su tope está por debajo del que pone Arx (mira arx doctor)',
+    "the limit {file} above the guard is lower than its unit ({cur} instead of {want}); {who} writes it outside "
+    "systemd, so Arx does not put it back":
+        'el límite {file} de encima del guardián es más bajo que el de su unidad ({cur} en vez de {want}); lo escribe '
+        '{who} fuera de systemd, así que Arx no lo repone',
+    "a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx would compare, put back and "
+    "protect it":
+        'un cgroup de encima también limita al guardián; con el driver de cgroups systemd de kubelet, Arx lo '
+        'compararía, lo repondría y lo protegería',
+    "{who} writes memory.max and pids.max of system.slice outside systemd: Arx warns about them but neither puts them "
+    "back nor protects them in the kernel; the rest, and the guard's own limits, as always":
+        '{who} escribe memory.max y pids.max de system.slice fuera de systemd: Arx avisa de ellos, pero ni los repone ni '
+        'los protege en el núcleo; el resto, y los límites del propio guardián, como siempre',
+    "memory.max and pids.max of system.slice are written by {who} outside systemd: Arx warns about them but neither "
+    "puts them back nor protects them in the kernel (with kubelet's systemd cgroup driver it would; "
+    "protect.slice_writer none turns it off); the rest, and the guard's own limits, as always":
+        'memory.max y pids.max de system.slice los escribe {who} fuera de systemd: Arx avisa de ellos, pero ni los '
+        'repone ni los protege en el núcleo (con el driver de cgroups systemd de kubelet lo haría; protect.slice_writer '
+        'none lo quita); el resto, y los límites del propio guardián, como siempre',
+    "who writes memory.max and pids.max of system.slice outside systemd: auto (a real kubelet with the cgroupfs "
+    "driver), kubelet (said here) or none; those two are then warned about instead of put back and guarded in the "
+    "kernel":
+        'quién escribe memory.max y pids.max de system.slice fuera de systemd: auto (un kubelet de verdad con el driver '
+        'cgroupfs), kubelet (dicho aquí) o none; esos dos se avisan entonces en vez de reponerse y guardarse en el '
+        'núcleo',
+    "systemd thaws {slice} every time it starts a service; the kernel holds that write from pid 1 so nobody can freeze "
+    "Arx through the slice ({n} time(s)). systemd logs «Failed to thaw slice»: it is expected":
+        'systemd descongela {slice} cada vez que arranca un servicio; el núcleo le retiene esa escritura a pid 1 para '
+        'que nadie pueda congelar a Arx a través del slice ({n} vez/veces). systemd lo apunta como «Failed to thaw '
+        'slice»: es lo esperado',
+    'its cap is below the {cap} MB Arx installs: it was lowered':
+        'su tope está por debajo de los {cap} MB que pone Arx: lo bajaron',
     'the guard received {sig} and ignored it: only a stop that Arx decides ends it':
         'el guardián recibió {sig} y lo ignoró: solo lo para una parada que decide Arx',
     'nothing in Arx sends that signal to its guard; look at who did':
@@ -6678,6 +6742,12 @@ ES = {
         "{file} no es solo de root: Arx no toma de él ni el proxy ni el idioma",
     "sudo chown root:root {file} && sudo chmod go-w {file}":
         "sudo chown root:root {file} && sudo chmod go-w {file}",
+    "✗ others than root can write Arx's interpreter or package ({who}): the service is not installed (leave them to root only: chown root, chmod go-w)":
+        '✗ otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala el servicio (déjalos solo para root: chown root, chmod go-w)',
+    "{file} is a link (to {target}): Arx does not follow links to take the proxy or the language, so it uses neither; that whole path is root's, so on a system whose /etc is made of links (NixOS) this is expected":
+        '{file} es un enlace (a {target}): Arx no sigue enlaces para tomar el proxy ni el idioma, así que no usa ninguno; todo ese camino es de root, así que en un sistema con /etc hecho de enlaces (NixOS) es lo esperado',
+    'nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file of root':
+        'nada que hacer si tu /etc está hecho de enlaces (NixOS); si no, haz de {file} un fichero normal de root',
     "others than root can write Arx's interpreter or package ({who}): nothing installed (leave them to root only: chown root, chmod go-w)":
         'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala nada (déjalos solo para root: chown root, chmod go-w)',
     "others than root can write Arx's interpreter or package ({who}): they would be root through Arx's service and arx remote":
@@ -9248,6 +9318,166 @@ ES = {
         "enlace que ya no es el suyo: {h}",
     "the credential canary was not refused":
         "el canario de credenciales no se negó",
+    " · denied in the kernel while the gate was not running":
+        " · negado en el núcleo mientras el gate no corría",
+    "▸ gate: the kernel heartbeat is written again":
+        "▸ gate: el latido del núcleo se vuelve a escribir",
+    "⚠ gate: the kernel heartbeat could not be written ({e}); retrying every second":
+        "⚠ gate: no se pudo escribir el latido del núcleo ({e}); se reintenta cada segundo",
+    "  pinned         in the self-protection set: the kernel keeps the protection while the gate comes back":
+        "  fijado         en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
+    "  pinned         no: {why}":
+        "  fijado         no: {why}",
+    "  heartbeat      not written: {why}":
+        "  latido         sin escribir: {why}",
+    "the gate does not decide in the kernel here (bpf-lsm backend off)":
+        "el gate no decide en el núcleo aquí (backend bpf-lsm apagado)",
+    "not pinned in the self-protection set: {why}":
+        "sin fijar en el conjunto de la autoprotección: {why}",
+    "heartbeat not written: {why}":
+        "latido sin escribir: {why}",
+    "look at  arx gate status  and  journalctl -u arx-gate":
+        "mira  arx gate status  y  journalctl -u arx-gate",
+    "bpf-lsm backend pinned in the self-protection set: the kernel keeps the protection while the gate comes back":
+        "backend bpf-lsm fijado en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
+    "bpf-lsm backend lives with the gate (self-protection off or not pinned yet)":
+        "el backend bpf-lsm vive con el gate (autoprotección apagada o aún sin fijar)",
+    "🔴 {unit}: someone moved Arx's relay out of its unit ({cg}) while it holds the protection of an update":
+        "🔴 {unit}: alguien sacó el relevo de Arx de su unidad ({cg}) mientras sujeta la protección de una "
+        "actualización",
+    "🔴 Arx's relay does not hand the protection to the gate that started after the update: {why}. It keeps holding it":
+        "🔴 el relevo de Arx no le pasa la protección al gate que arrancó tras la actualización: {why}. Sigue "
+        "sujetándola",
+    "🔴 Arx's relay has nothing to check the new gate against ({why}): it will not hand the protection to it, and "
+    "keeps holding it":
+        "🔴 el relevo de Arx no tiene con qué comprobar al gate nuevo ({why}): no le pasará la protección, y sigue "
+        "sujetándola",
+    "🔴 {unit}: no verified gate after {s} s; Arx's protection stays in the kernel and its relay keeps holding it "
+    "({why})":
+        "🔴 {unit}: ningún gate comprobado en {s} s; la protección de Arx sigue en el núcleo y su relevo la sujeta "
+        "({why})",
+    "Arx's relay ({pid}) is gone while it still held {set}: the protection of the update was not handed to the new "
+    "gate":
+        "el relevo de Arx ({pid}) ya no está y aún sujetaba {set}: la protección de la actualización no pasó al gate "
+        "nuevo",
+    "until the server restarts, the codes of the accounts cannot be checked: restart the server (keeps every code), "
+    "or each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "hasta reiniciar el servidor no se pueden comprobar los códigos de las cuentas: reinicia el servidor (conserva "
+        "todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
+    "{set} looks like a set of Arx's self-protection but the kernel does not guard it ({why}): Arx does not use it":
+        "{set} parece un conjunto de la autoprotección de Arx pero el núcleo no lo guarda ({why}): Arx no lo usa",
+    "only Arx creates those sets; look at who made it:  ls -l /sys/fs/bpf":
+        "esos conjuntos solo los crea Arx; mira quién lo hizo:  ls -l /sys/fs/bpf",
+    "Arx's relay left during an update without handing the protection over to the new gate ({why})":
+        "el relevo de Arx se fue durante una actualización sin pasar la protección al gate nuevo ({why})",
+    "the kernel let go of the gate's protection then; it is back when the gate takes its set. Look at:  journalctl -u "
+    "arx-gate-relay":
+        "el núcleo soltó entonces la protección del gate; vuelve cuando el gate toma su conjunto. Mira:  journalctl -u "
+        "arx-gate-relay",
+    "this kernel does not take the kernel guard of Arx's relay (task_kill, ptrace)":
+        "este núcleo no acepta la guarda del relevo de Arx en el núcleo (task_kill, ptrace)",
+    "Arx watches the relay from its set and says so if it is gone":
+        "Arx vigila el relevo desde su conjunto y lo dice si ya no está",
+    "Arx's relay does not hand the protection to the gate that started after the update: {why}":
+        "el relevo de Arx no le pasa la protección al gate que arrancó tras la actualización: {why}",
+    "the relay keeps holding it. An account can open the window or give the permit to remove Arx: the relay answers "
+    "them (the gate it did not accept sends them there)":
+        "el relevo la sigue sujetando. Una cuenta puede abrir la ventana o dar el permiso de retirada: los atiende el "
+        "relevo (el gate que no aceptó los manda allí)",
+    "Arx's relay stopped advancing during an update ({why}) and left in order: the kernel let go of the gate's "
+    "protection; the secrets of the codes stay guarded":
+        "el relevo de Arx dejó de avanzar durante una actualización ({why}) y salió en orden: el núcleo soltó la "
+        "protección del gate; los secretos de los códigos siguen guardados",
+    "until the server restarts, the codes of the accounts cannot be checked: restart the server (keeps every code), or "
+    "each account makes its code again with its 12 words:  sudo arx account recover <name>. Look at:  journalctl -u "
+    "arx-gate-relay":
+        "hasta que el servidor se reinicie no se pueden comprobar los códigos de las cuentas: reinicia el servidor "
+        "(conserva todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover "
+        "<nombre>. Mira:  journalctl -u arx-gate-relay",
+    "⚠ gate: the set it inherited keeps the programs of the gate that made it ({why}); it tries again later":
+        "⚠ gate: el conjunto que heredó sigue con los programas del gate que lo creó ({why}); lo vuelve a intentar más "
+        "tarde",
+    "a set left by a previous Arx whose processes are gone ({sets}): there is no secrets file it could guard; Arx "
+    "guards its secrets in a new one":
+        "un conjunto que dejó un Arx anterior cuyos procesos ya no están ({sets}): no hay fichero de secretos que pueda "
+        "guardar; Arx guarda sus secretos en uno nuevo",
+    "it happens after removing Arx while part of it could not leave in order; the kernel keeps that set until the "
+    "server restarts, and it denies nothing to new files":
+        "pasa tras quitar Arx cuando una parte no pudo irse en orden; el núcleo conserva ese conjunto hasta reiniciar el "
+        "servidor, y no niega nada a ficheros nuevos",
+    "Arx's gate found a secrets file that the set left by the previous gate does not guard, with nobody alive holding "
+    "that set ({sets}): it does not read it and waits":
+        "el gate de Arx encontró un fichero de secretos que el conjunto del gate anterior no guarda, sin nadie vivo que "
+        "sujete ese conjunto ({sets}): no lo lee y espera",
+    "the secrets file was replaced while Arx was not watching. Restart the server, or each account makes its code "
+    "again with its 12 words:  sudo arx account recover <name>":
+        "el fichero de secretos se cambió mientras Arx no vigilaba. Reinicia el servidor, o cada cuenta rehace su código "
+        "con sus 12 palabras:  sudo arx account recover <nombre>",
+    "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
+    "protection; the secrets stay guarded)":
+        "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "
+        "los secretos siguen guardados)",
+    "the relay hands everything over as soon as a verified gate starts. Meanwhile an account can open the window or "
+    "give the permit to remove Arx. Look at:  journalctl -u arx-gate -u arx-gate-relay":
+        "el relevo lo pasa todo en cuanto arranca un gate comprobado. Mientras, una cuenta puede abrir la ventana o dar "
+        "el permiso de retirada. Mira:  journalctl -u arx-gate -u arx-gate-relay",
+    "Arx's gate was offered a set the kernel does not guard ({why}): it did not take it":
+        "al gate de Arx le ofrecieron un conjunto que el núcleo no guarda ({why}): no lo tomó",
+    "someone asked Arx's gate to take another set ({why}): it kept its own":
+        "alguien pidió al gate de Arx que tomara otro conjunto ({why}): se quedó con el suyo",
+    "only Arx's guardian or its relay hand a set to the gate, and only while it waits for one":
+        "solo el guardián de Arx o su relevo le pasan un conjunto al gate, y solo mientras espera uno",
+    "Arx's relay holds the protection of the update but has not beaten for {s} s":
+        "el relevo de Arx sujeta la protección de la actualización pero no late desde hace {s} s",
+    "without its beat the kernel lets go of the gate's protection; look at:  journalctl -u arx-gate-relay":
+        "sin su latido el núcleo suelta la protección del gate; mira:  journalctl -u arx-gate-relay",
+    "Arx's module guard could not start guarded ({why})":
+        "el guardián de módulos de Arx no pudo arrancar guardado ({why})",
+    "someone may have taken its maps while it was being created; it started again without them":
+        "alguien pudo tomar sus mapas mientras se creaba; arrancó otra vez sin ellos",
+    "▸ gate: a set nobody was holding was discarded, with the previous gate's backend":
+        "▸ gate: se descartó un conjunto que nadie sujetaba, con el backend del gate anterior",
+    "▸ {unit}: holding Arx's self-protection set and the gate's kernel protection until the new gate starts":
+        "▸ {unit}: sujeta el conjunto de la autoprotección de Arx y la protección del gate en el núcleo hasta que "
+        "arranque el gate nuevo",
+    "⚠ {unit}: the gate that started ({pid}) was not handed the set: {why}":
+        "⚠ {unit}: al gate que arrancó ({pid}) no se le pasa el conjunto: {why}",
+    "▸ {unit}: leaving ({why}) without handing the set over; the kernel lets go of the gate's protection":
+        "▸ {unit}: se va ({why}) sin pasar el conjunto; el núcleo suelta la protección del gate",
+    "⚠ {unit}: a stop without a reason was refused":
+        "⚠ {unit}: se negó una parada sin razón",
+    "▸ {unit}: the new gate took the set over":
+        "▸ {unit}: el gate nuevo tomó el conjunto",
+    " · denied in the kernel while the gate was being replaced":
+        " · negado en el núcleo durante la sustitución del gate",
+    "⚠ guardian: Arx's relay for the update could not start ({why}); the kernel lets go of the gate's protection "
+    "until the new gate starts":
+        "⚠ guardián: el relevo de Arx para la actualización no pudo arrancar ({why}); el núcleo suelta la protección "
+        "del gate hasta que arranque el gate nuevo",
+    "Arx was updated without its relay ({why}): during the update the kernel did not keep the gate's protection":
+        "Arx se actualizó sin su relevo ({why}): durante la actualización el núcleo no mantuvo la protección del gate",
+    "the relay keeps Arx's protection while the package changes; look at:  journalctl -u arx -u arx-gate-relay":
+        "el relevo mantiene la protección de Arx mientras cambia el paquete; mira:  journalctl -u arx -u "
+        "arx-gate-relay",
+    "the gate did not come back after Arx's update ({why}); Arx's relay keeps the protection in the kernel meanwhile":
+        "el gate no volvió tras la actualización de Arx ({why}); mientras, el relevo de Arx mantiene la protección en "
+        "el núcleo",
+    "no gate":
+        "ningún gate",
+    "▸ gate: while the gate was being replaced the kernel stopped {n} attempt(s): {what}":
+        "▸ gate: durante la sustitución del gate el núcleo frenó {n} intento(s): {what}",
+    "▸ gate: taken over from Arx's relay; the kernel stopped nothing while the gate was being replaced":
+        "▸ gate: tomado del relevo de Arx; durante la sustitución del gate el núcleo no frenó nada",
+    "while Arx was being updated the kernel stopped {n} attempt(s) to run a file from a writable place ({units}) and "
+    "Arx's relay refused {s} stop(s)":
+        "durante la actualización de Arx el núcleo frenó {n} intento(s) de ejecutar un fichero desde un sitio con "
+        "escritura ({units}) y el relevo de Arx negó {s} parada(s)",
+    "an update leaves no gap: each attempt is in the gate's log (arx gate log). If it was not a service of yours, "
+    "look at who started it":
+        "una actualización no deja hueco: cada intento está en el registro del gate (arx gate log). Si no fue un "
+        "servicio tuyo, mira quién lo lanzó",
+    "keeps the gate's protection during a package update (the guardian runs it)":
+        "mantiene la protección del gate durante una actualización del paquete (lo lanza el guardián)",
     "not checked: the gate does not answer (see the service check)":
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
     "kernel shield not active: {why}":
@@ -9522,6 +9752,10 @@ ES = {
         "escribir en los mapas del núcleo que guardan esos secretos",
     "only Arx's gate and guardian touch what guards those secrets":
         "solo el gate y el guardián de Arx tocan lo que guarda esos secretos",
+    "in the set that guards the secrets of the Arx accounts' codes ({set}), what was pinned as {pins} was not Arx's program: someone replaced it. The gate put Arx's back":
+        "en el conjunto que guarda los secretos de los códigos de las cuentas de Arx ({set}), lo fijado como {pins} no era el programa de Arx: alguien lo sustituyó. El gate volvió a poner el de Arx",
+    "⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); it tries again later":
+        "⚠ gate: no pudo volver a poner los programas de Arx en el conjunto que guarda los secretos ({why}); lo vuelve a intentar más tarde",
     "the file with the secrets of the accounts' codes ({path}) was removed behind the gate's back: the gate wrote it again from what it holds":
         "el fichero de los secretos de los códigos de las cuentas ({path}) se borró a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
     "the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's back: the gate wrote it again from what it holds":
@@ -9812,6 +10046,62 @@ ES = {
         "respuestas",
     "systemd's answers decide when Arx lets itself be stopped; nobody legitimate puts something else in its place":
         "lo que contesta systemd decide cuándo se deja parar Arx; nadie legítimo pone otra cosa en su lugar",
+    "during a shutdown, Arx's gate set aside {kept} event(s), written in order when its disk came back, and {n} more summed up in this count":
+        "durante un apagado, el gate de Arx apartó {kept} evento(s), escritos en orden al volver su disco, y {n} más "
+        "sumados en esta cuenta",
+    "that many events while a shutdown is pending is unusual: look at what was running on the server then":
+        "tantos eventos mientras un apagado no termina no es lo normal: mira qué se ejecutaba entonces en el servidor",
+    "Arx's gate: {paths} is not the directory of this boot (it was unmounted and has not come back); Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
+        "gate de Arx: {paths} no es el directorio de este arranque (se desmontó y no ha vuelto); Arx no escribe nada en "
+        "su lugar y guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",
+    "after a cancelled shutdown, {paths} took more than {s} s to be mounted again; meanwhile Arx's gate wrote nothing in its place and kept what it had to write, now written in order":
+        "tras un apagado cancelado, {paths} tardó más de {s} s en volver a montarse; mientras, el gate de Arx no "
+        "escribió nada en su lugar y guardó lo que tenía que escribir, ya escrito en orden",
+    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's: if it was not you, look at who started and cancelled it":
+        "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx: si no "
+        "fuiste tú, mira quién lo empezó y lo canceló",
+    "{path}, where Arx writes, was deleted while Arx was running: Arx created it again and goes on":
+        "{path}, donde escribe Arx, se borró con Arx en marcha: Arx lo volvió a crear y sigue",
+    "nothing legitimate deletes Arx's directories while it runs: look at who did it":
+        "nada legítimo borra los directorios de Arx mientras está en marcha: mira quién lo hizo",
+    "{path}, where Arx writes, was replaced by another directory while Arx was running; Arx goes on writing there":
+        "{path}, donde escribe Arx, se sustituyó por otro directorio con Arx en marcha; Arx sigue escribiendo ahí",
+    "nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with Arx stopped): look at who did it and what is missing from the one before":
+        "nada legítimo cambia los directorios de Arx mientras está en marcha (una copia se restaura con Arx parado): "
+        "mira quién lo hizo y qué falta del de antes",
+    "Arx's gate: {path} was deleted while it ran; it starts again":
+        "gate de Arx: {path} se borró con el gate en marcha; vuelve a arrancar",
+    "{path} was deleted while Arx's gate ran; the gate started again":
+        "{path} se borró con el gate de Arx en marcha; el gate volvió a arrancar",
+    "there is something mounted over {paths} (another filesystem, or another directory of the same one), where Arx "
+    "keeps its state: it was not expected, and Arx neither takes it nor reads or writes in it; it goes on with its own "
+    "directory":
+        "hay algo montado sobre {paths} (otro sistema de ficheros, u otro directorio del mismo), donde Arx guarda su "
+        "estado: no se esperaba, y Arx no lo toma ni lee ni escribe en él; sigue con su propio directorio",
+    "nothing legitimate mounts something over Arx's directories while it runs: look at who mounted it and what is in it":
+        "nada legítimo monta algo sobre los directorios de Arx mientras está en marcha: mira quién lo montó y qué hay "
+        "en él",
+    "{paths} is not mounted yet: the guard puts containment back in the kernel when it starts":
+        "{paths} aún no está montado: el guardián repone lo contenido en el núcleo cuando arranque",
+    "Arx's gate: {path} was mounted again after it started; it starts again to see it":
+        "Gate de Arx: {path} se volvió a montar después de que arrancara; vuelve a arrancar para verlo",
+    "DNS watch: the mount of its directory arrived after it started; starting again to see it":
+        "Vigía del DNS: el montaje de su directorio llegó después de que arrancara; vuelve a arrancar para verlo",
+    "DNS watch: its directory is not mounted yet; starting again to see it when it is back":
+        "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
+    "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":
+        "hay un apagado en curso: el gate de Arx vuelve a tomar códigos cuando termine o se cancele",
+    "Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for example:  sudo mount -a)":
+        "el directorio de estado de Arx no está montado: el gate de Arx vuelve a tomar códigos en cuanto se monte (por "
+        "ejemplo:  sudo mount -a)",
+    "Arx's gate: waiting for {paths} to be mounted again before reading its state":
+        "gate de Arx: espera a que {paths} vuelva a montarse antes de leer su estado",
+    "{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
+        "{paths} no es el directorio de este arranque: se desmontó y no ha vuelto. Arx no escribe nada en su lugar y "
+        "guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",
+    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's; mount it again (for example:  sudo mount -a) and Arx writes everything in order":
+        "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx; vuelve "
+        "a montarlo (por ejemplo:  sudo mount -a) y Arx lo escribe todo en orden",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":
@@ -9943,6 +10233,105 @@ ES = {
         "      ⚠ hoy no se puede: {why}",
     "arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect after a reboot)":
         "arx proposals apply {pid} (antes lee qué cambia en: arx proposals; entra en vigor al reiniciar)",
+    # campo 0.1.2rc3 (detección): H4, H6, H9, H12, H14, H17, H18, H19, H20
+    "  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn":
+        "  ⚠ no se pudo escribir {path} ({err}): espera en memoria y se escribe en la vuelta siguiente",
+    "confine the service: no outbound network, it keeps running (it comes back when the update passes the trust "
+    "checks; if it fails them, until you decide)":
+        "confinar el servicio: sin red de salida, sigue funcionando (la recupera cuando la actualización pasa las "
+        "pruebas de confianza; si no las pasa, hasta que decidas)",
+    "public seal of the log":
+        "sello público del registro",
+    "package seal":
+        "sello de los paquetes",
+    "maintainer keys":
+        "llaves del mantenedor",
+    "log rotation":
+        "rotación del registro",
+    "log compaction":
+        "compactación del registro",
+    "vaccines":
+        "vacunas",
+    "    (and Arx's own records of the last 24 h: {what})":
+        "    (y lo que Arx anotó de sí mismo en 24 h: {what})",
+    "⚠ gate: the kernel cover could not be rebuilt with the process lineage ({e})":
+        "⚠ gate: no se pudo rehacer la cobertura del núcleo con el linaje de procesos ({e})",
+    "(empty)":
+        "(vacío)",
+    "network channel":
+        "canal de la red",
+    "decoy channel":
+        "canal de los señuelos",
+    "{vid} updated (+{n})":
+        "{vid} actualizada (+{n})",
+    "{channel}: {what}":
+        "{channel}: {what}",
+    "not verified against the signature yet (the guard does it in the background)":
+        "aún sin verificar contra la firma (lo hace el guardián en segundo plano)",
+    "confined without outbound network: {what}. It keeps running; its network comes back by itself when the update "
+    "passes the trust checks (if it fails them, you decide)":
+        "confinado sin red saliente: {what}. Sigue funcionando; recupera la red solo cuando la actualización pasa las "
+        "pruebas de confianza (si no las pasa, decides tú)",
+    # campo 0.1.2rc3 (H4, segunda parte): la fuerza bruta contra Samba por sus conexiones, y la auditoría propuesta
+    "{n} connections to Samba (SMB) from {ip} completed and closed within minutes, with no login accepted from "
+    "there: one connection per password tried":
+        "{n} conexiones a Samba (SMB) desde {ip} completas y cerradas en pocos minutos, sin ningún inicio de sesión "
+        "aceptado desde allí: una conexión por contraseña probada",
+    "Samba already writes its logins: nothing to change":
+        "Samba ya escribe sus inicios de sesión: no hay nada que cambiar",
+    "not applied: {conf} has no [global] section":
+        "no aplicado: {conf} no tiene sección [global]",
+    "not applied: Samba does not accept it (testparm). It was left as it was":
+        "no aplicado: Samba no lo acepta (testparm). Se ha dejado como estaba",
+    "done: Samba writes every login attempt from now on. Undo with:  arx proposals revert {pid}":
+        "hecho: desde ahora Samba escribe cada intento de inicio de sesión. Se deshace con:  arx proposals revert {pid}",
+    ". Note: could not reload Samba, do it by hand":
+        ". Ojo: no se pudo recargar Samba, hazlo a mano",
+    # campo 0.1.2rc3: arreglos de la revisión de detección (A3, M1, M4, M5, M6, B5)
+    "a process (pid {pid}), already ended, changed its login session (loginuid) from {old} to {new}":
+        "un proceso (pid {pid}), ya terminado, cambió su sesión de inicio (loginuid) de {old} a {new}",
+    "the login session is how Arx tells an administrator from someone who is not; which program did this is not "
+    "recorded":
+        "la sesión de inicio es como Arx distingue a quien administra de quien no; qué programa lo hizo no quedó "
+        "registrado",
+    "Arx could not write {files} since {at}":
+        "Arx no pudo escribir {files} desde {at}",
+    "a failing disk or a file someone made immutable stops Arx from keeping what it sees":
+        "un disco que falla o un fichero que alguien hizo inmutable impide a Arx guardar lo que ve",
+    'Arx sealed the rpm header of its build {ver}: its files are compared with it from now on':
+        'Arx selló la cabecera rpm de su compilación {ver}: desde ahora compara sus ficheros con ella',
+    'the rpm header of Arx in the package database is not the one Arx sealed when it first ran this build: someone rewrote it':
+        'la cabecera rpm de Arx en la base de paquetes no es la que Arx selló la primera vez que corrió esta compilación: alguien la reescribió',
+    'rewriting the header changes the digests Arx compares its own files with':
+        'reescribir la cabecera cambia los resúmenes con los que Arx compara sus propios ficheros',
+    'Samba: write every login attempt, with the time and source of each message, so Arx knows which accounts were tried (log level = 1 auth_audit:3)':
+        'Samba: que escriba cada intento de inicio de sesión, con la hora y el origen de cada mensaje, para que Arx sepa qué cuentas se probaron (log level = 1 auth_audit:3)',
+    '{ip} kept completing connections to Samba (SMB) for {m} minutes, more than {rate}, with no login accepted from there: one connection per password tried':
+        '{ip} siguió completando conexiones con Samba (SMB) durante {m} minutos, más de {rate}, sin ningún inicio de sesión aceptado desde allí: una conexión por cada contraseña probada',
+    'brute force against SMB: the kernel counted the connections (complete TCP handshakes, which a forged address cannot do)':
+        'fuerza bruta contra SMB: el núcleo contó las conexiones (saludos TCP completos, que una dirección falsificada no puede hacer)',
+    'Samba writes its messages without their header (debug timestamp = no): with it, Arx reads which accounts were tried, besides blocking a brute force by its connections':
+        'Samba escribe sus mensajes sin su cabecera (debug timestamp = no): con ella, Arx lee qué cuentas se probaron, además de bloquear una fuerza bruta por sus conexiones',
+    'with its configuration Samba does not write failed logins: Arx blocks a brute force by its connections; with this, it also names the accounts that were tried':
+        'con su configuración, Samba no escribe los inicios de sesión fallidos: Arx bloquea una fuerza bruta por sus conexiones; con esto, también nombra las cuentas que se probaron',
+    "Samba connection counter almost full ({what}): Arx counts Samba connections from the kernel's connection table until it empties":
+        'contador de conexiones de Samba casi lleno ({what}): Arx cuenta las conexiones de Samba en la tabla de conexiones del núcleo hasta que se vacíe',
+    'many addresses completing connections at once fill the counter; Arx keeps counting from the connection table meanwhile':
+        'muchas direcciones que completan conexiones a la vez llenan el contador; mientras tanto, Arx sigue contando en la tabla de conexiones',
+    'in [global] of {conf}: {lines}; undo with:  arx proposals revert {pid}':
+        'en [global] de {conf}: {lines}; se deshace con:  arx proposals revert {pid}',
+    "Arx {ver} comes from a package whose version its maintainer did not publish (the signed index of Arx's repository says so: a release candidate or a build of your own); Arx compares its files with what it sealed when it first ran this build":
+        'Arx {ver} viene de un paquete cuya versión no publicó su mantenedor (lo dice el índice firmado del repositorio de Arx: una candidata o una compilación propia); Arx compara sus ficheros con lo que selló la primera vez que corrió esta compilación',
+    "published versions carry their maintainer's signature and Arx verifies them against it":
+        'las versiones publicadas llevan la firma de su mantenedor y Arx las comprueba con ella',
+    'files compared with the rpm header Arx sealed when it first ran this build':
+        'ficheros comparados con la cabecera rpm que Arx selló la primera vez que corrió esta compilación',
+    'Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on every turn':
+        'Arx no pudo escribir {file} ({code}) desde {at}: lo guarda en memoria y lo vuelve a intentar en cada vuelta',
+    ' · it keeps failing with the block in place: high':
+        ' · sigue fallando con el bloqueo puesto: alto',
+    ' · it keeps failing with the block in place ({m} min): high':
+        ' · sigue fallando con el bloqueo puesto ({m} min): alto',
     "SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only":
         "FRENO DE SEGURIDAD: agotado el cupo por hora de {quota} ({n} de {limit}) → solo observo",
     "blocks of addresses with verified evidence":
@@ -10033,6 +10422,122 @@ ES = {
         "ya frenada en el núcleo",
     "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
+    "served by a signed repository (as Arx's guardian found)":
+        "lo sirve un repositorio firmado (según vio el guardián de Arx)",
+    "the accounts' code secrets are not guarded in the kernel here (self-protection off or no bpf LSM)":
+        "aquí los secretos de los códigos de las cuentas no se guardan en el núcleo (autoprotección apagada o sin LSM bpf)",
+    "the accounts' code secrets are guarded in the kernel, also with the gate stopped (pinned set)":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo, también con el gate parado (conjunto fijado)",
+    "the accounts' code secrets are guarded in the kernel while the gate runs":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo mientras el gate funciona",
+    "the set that guards the accounts' code secrets keeps programs of a previous gate ({why}); the gate tries again by itself":
+        "el conjunto que guarda los secretos de los códigos de las cuentas sigue con programas de un gate anterior ({why}); el gate lo vuelve a intentar solo",
+    "if it lasts, look at  journalctl -u arx-gate":
+        "si sigue así, mira  journalctl -u arx-gate",
+    "the gate waits for the guardian to hand over the set that guards the accounts' code secrets ({state}): meanwhile no account code can be checked":
+        "el gate espera a que el guardián le pase el conjunto que guarda los secretos de los códigos de las cuentas ({state}): mientras, no se puede comprobar el código de ninguna cuenta",
+    "look at  arx protect status":
+        "mira  arx protect status",
+    "the accounts' code secrets are guarded in the kernel only while the gate runs ({state})":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state})",
+    "mount bpffs at /sys/fs/bpf to keep them guarded when it stops":
+        "monta bpffs en /sys/fs/bpf para que sigan guardados cuando se pare",
+    "the set that guards the accounts' code secrets: {state}":
+        "el conjunto que guarda los secretos de los códigos de las cuentas: {state}",
+    "  kernel guard   the set that guards the code secrets keeps programs of a previous gate ({why}); the gate tries again by itself":
+        "  guarda núcleo   el conjunto que guarda los secretos de los códigos sigue con programas de un gate anterior ({why}); el gate lo vuelve a intentar solo",
+    "  kernel guard   {state}":
+        "  guarda núcleo   {state}",
+    "look at  journalctl -u arx-gate":
+        "mira  journalctl -u arx-gate",
+    'Samba refused passwords from {ip} for {m} minutes, more than {rate}: a password tried again and again':
+        'Samba rechazó contraseñas de {ip} durante {m} minutos, más de {rate}: una contraseña tras otra',
+    'Samba refused more than {burst} passwords from {ip} in a short time: a brute force against SMB':
+        'Samba rechazó más de {burst} contraseñas de {ip} en poco tiempo: una fuerza bruta contra SMB',
+    "the kernel counted Samba's refusals (STATUS_LOGON_FAILURE) on complete connections, also when several passwords go through the same connection":
+        'el núcleo contó los rechazos de Samba (STATUS_LOGON_FAILURE) en conexiones completas, también cuando varias contraseñas van por la misma conexión',
+    'done: Arx no longer counts the connections of {ip} to Samba (its failed logins still count). Undo with:  arx proposals revert {pid}':
+        'hecho: Arx deja de contar las conexiones de {ip} a Samba (sus inicios de sesión fallidos siguen contando). Se deshace con:  arx proposals revert {pid}',
+    'undone: Arx counts the connections of {ip} to Samba again':
+        'deshecho: Arx vuelve a contar las conexiones de {ip} a Samba',
+    'Samba: {ip} is a monitor of yours (it opens many connections with no failed login): Arx stops counting its connections':
+        'Samba: {ip} es un monitor tuyo (abre muchas conexiones sin ningún inicio de sesión fallido): Arx deja de contar sus conexiones',
+    'Arx said it opens connections to Samba very often; failed logins from it are still counted and blocked':
+        'Arx avisó de que abre conexiones con Samba muy a menudo; sus inicios de sesión fallidos se siguen contando y bloqueando',
+    'Samba monitor declared: {ip}':
+        'monitor de Samba declarado: {ip}',
+    'Samba monitor no longer declared: {ip}':
+        'monitor de Samba ya no declarado: {ip}',
+    'undo with:  arx proposals revert {pid}':
+        'se deshace con:  arx proposals revert {pid}',
+    'the kernel counted the guest sessions Samba gave instead of a refusal (map to guest): wrong passwords of existing accounts, or names that do not exist':
+        'el núcleo contó las sesiones de invitado que dio Samba en lugar de un rechazo (map to guest): contraseñas malas de cuentas que existen, o nombres que no existen',
+    "Samba's refusals were counted inside smbd, where they are decided, whatever way its answers travel":
+        'los rechazos de Samba se contaron dentro de smbd, donde se deciden, viajen como viajen sus respuestas',
+    'with map to guest = bad password a wrong password of an existing account becomes a guest session, and SMB1 is the oldest and weakest dialect: Arx turns both to what Samba does by default, so every wrong password is refused and counted':
+        'con map to guest = bad password una contraseña mala de una cuenta que existe se convierte en una sesión de invitado, y SMB1 es el dialecto más viejo y débil: Arx pone los dos como los trae Samba de serie, y así cada contraseña mala se rechaza y se cuenta',
+    'Samba refused at least {n} passwords from {ip} in the last hour, with pauses or without: it keeps trying':
+        'Samba rechazó al menos {n} contraseñas de {ip} en la última hora, con pausas o sin ellas: sigue probando',
+    'not applied: {ip} is not among the addresses Arx proposes as monitors':
+        'no aplicado: {ip} no está entre las direcciones que Arx propone como monitores',
+    'Samba refused more than {burst} passwords from {ip} in a short time; logins with an account are also accepted from there':
+        'Samba rechazó más de {burst} contraseñas de {ip} en poco tiempo; desde allí también entran cuentas de verdad',
+    "Samba's refused logins are counted on their way out to the network (counting inside smbd: {why}); with Samba's auditing, every attempt is named":
+        'los inicios de sesión que rechaza Samba se cuentan a su salida a la red (contarlos dentro de smbd: {why}); con la auditoría de Samba, cada intento lleva su nombre',
+    'no Samba on this server':
+        'no hay Samba en este servidor',
+    "Samba's refused logins are counted inside smbd ({lib}): {mode}":
+        'los inicios de sesión que rechaza Samba se cuentan dentro de smbd ({lib}): {mode}',
+    'Samba writes every login attempt and Arx reads it (counting inside smbd: {why})':
+        'Samba escribe cada intento de inicio de sesión y Arx lo lee (contarlos dentro de smbd: {why})',
+    'Samba also writes every login attempt and Arx reads it':
+        'Samba también escribe cada intento de inicio de sesión y Arx lo lee',
+    'not yet':
+        'aún no',
+    'smb.conf: {what}':
+        'smb.conf: {what}',
+    'log and alert: logins with an account are also accepted from that address; it is blocked if the refusals keep adding up within the hour':
+        'registrar y avisar: desde esa dirección también entran cuentas de verdad; se bloquea si los rechazos siguen sumando en la hora',
+    'blocking it now would leave its legitimate users out':
+        'bloquearla ahora dejaría fuera a sus usuarios de verdad',
+    '  samba          refusals counted inside smbd: {mode}':
+        '  samba          rechazos contados dentro de smbd: {mode}',
+    '  samba          refusals counted on the network only: {why}  ·  arx doctor':
+        '  samba          rechazos contados solo en la red: {why}  ·  arx doctor',
+    "Samba refused {n} passwords in one smbd process that can serve a client's connections from several addresses (now {ips}): it is not known which address sent them":
+        'Samba rechazó {n} contraseñas en un proceso smbd que puede atender las conexiones de un cliente desde varias direcciones (ahora {ips}): no se sabe qué dirección las mandó',
+    "Samba's refusals were counted inside smbd, by process: with multichannel, one process serves a client's connections from several addresses":
+        'los rechazos de Samba se contaron dentro de smbd, por proceso: con multicanal, un proceso atiende las conexiones de un cliente desde varias direcciones',
+    'this kernel has no uprobes':
+        'este núcleo no tiene uprobes',
+    'smbd is not running':
+        'smbd no está en marcha',
+    'smbd runs in another mount namespace (a container): Arx attaches only to the smbd of this system':
+        'smbd corre en otro espacio de montajes (un contenedor): Arx solo se engancha al smbd de este sistema',
+    'no Samba library loaded by smbd exports {symbol}':
+        'ninguna biblioteca de Samba que carga smbd exporta {symbol}',
+    'the Samba library smbd loads is not a root file in a system directory ({lib})':
+        'la biblioteca de Samba que carga smbd no es un fichero de root en un directorio del sistema ({lib})',
+    'smbd may run with a shadow stack and this kernel ({kernel}) cannot return from a probe in such a process: Arx puts none there':
+        'smbd puede correr con pila de sombra y este núcleo ({kernel}) no sabe volver de una sonda en un proceso así: Arx no pone ninguna',
+    'this kernel ({kernel}) returns from probes with a system call that a process with a system call filter may not make (tested here): Arx puts none':
+        'este núcleo ({kernel}) vuelve de las sondas con una llamada al sistema que un proceso con filtro de llamadas no puede hacer (probado aquí): Arx no pone ninguna',
+    'the probe could not be attached ({error})':
+        'no se pudo poner la sonda ({error})',
+    'each refusal by the address of its connection':
+        'cada rechazo, por la dirección de su conexión',
+    'by the address of its connection once it matches the sockets of smbd (Samba {version})':
+        'por la dirección de su conexión en cuanto casa con los sockets de smbd (Samba {version})',
+    'by the connection of each smbd process':
+        'por la conexión de cada proceso smbd',
+    'this kernel cannot read the address inside smbd ({error})':
+        'este núcleo no deja leer la dirección dentro de smbd ({error})',
+    'the address read inside smbd did not match its connections {n} times':
+        'la dirección leída dentro de smbd no casó con sus conexiones {n} veces',
+    'log and alert: the refusals came from a Samba process that serves several addresses, so it is not known which one sent them; nothing is blocked':
+        'registrar y avisar: los rechazos vinieron de un proceso de Samba que atiende a varias direcciones, así que no se sabe cuál los mandó; no se bloquea ninguna',
+    'blocking one of them could leave out someone who did nothing':
+        'bloquear una de ellas podría dejar fuera a quien no hizo nada',
     "someone this server knows logs in from this address: new SSH connections from it are slowed down in the kernel ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
         "alguien que este servidor conoce entra desde esta dirección: sus conexiones SSH nuevas se frenan en el núcleo ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
     "automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network {net} are slowed down in the kernel, with one limit for the whole network ({d})":
@@ -10043,4 +10548,24 @@ ES = {
         "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
     "this address already has a rule of yours in ufw for SSH: left as it is":
         "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
+    "wait until the gate has the TPM users of now (dpkg runs it after each operation)":
+        "espera a que el gate tenga los usuarios del TPM de ahora (lo ejecuta dpkg al terminar cada operación)",
+    "arx: the gate did not confirm the TPM users of now in time; it keeps checking":
+        "arx: el gate no confirmó a tiempo los usuarios del TPM de ahora; sigue comprobándolo",
+    "{name} ({path}) no longer passes as a TPM user: it changed in place, it is not what its package installed; the "
+    "kernel no longer lets it open the TPM":
+        "{name} ({path}) ya no pasa como usuario del TPM: cambió en su sitio, no es lo que instaló su paquete; el núcleo "
+        "ya no le deja abrir el TPM",
+    "the previous {name} that PID 1 still uses after an update is no longer what passed (its content changed); the "
+    "kernel no longer lets it open the TPM":
+        "el {name} de antes que PID 1 sigue usando tras una actualización ya no es lo que pasó (cambió su contenido); el "
+        "núcleo ya no le deja abrir el TPM",
+    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed); the kernel no "
+    "longer lets that one open the TPM":
+        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó); el núcleo ya no "
+        "le deja abrir el TPM a ese",
+    "a TPM user is what its signed package installed, unchanged; if you updated systemd, «systemctl daemon-reexec» "
+    "puts the new one in use":
+        "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
+        "daemon-reexec» pone en uso el nuevo",
 }

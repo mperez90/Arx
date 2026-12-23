@@ -42,6 +42,7 @@ from arx import config, consensus, runcmd
 from arx.i18n import tr
 from arx.modules import isolate, logchain, outscan
 from arx.redact import printable
+from arx.textio import textread
 
 try:
     import fcntl
@@ -58,6 +59,7 @@ MIN_SILENT_S = 150
 RESTART_GRACE_S = 180
 UPGRADE_GRACE_S = 600           # una actualización del paquete: parar, sustituir, volver a arrancar
 REBOOT_GRACE_S = 1200
+SHUTDOWN_UP_S = 600     # tras un «shutdown» sin el arranque siguiente, cuándo se mira si el servidor sigue contestando
 PAUSE_GRACE_S = 120
 REALERT_S = 3600
 SKEW_S = 300
@@ -635,7 +637,7 @@ class Witness:
                 a["expect"] = {"why": "restart", "until": now + RESTART_GRACE_S}
                 self.alert(a, "med", None, tr("Arx restarted itself because of its memory: it should be back in seconds"))
             elif why == "shutdown":
-                a["expect"] = {"why": "shutdown", "until": now + REBOOT_GRACE_S}
+                a["expect"] = {"why": "shutdown", "until": now + REBOOT_GRACE_S, "since": now}
                 self.event(a, tr("the host is shutting down or rebooting"))
             elif why == "pause" and isinstance(p.get("pause"), dict):
                 a["expect"] = {"why": "pause", "until": _pause_until(p["pause"], now) + PAUSE_GRACE_S}
@@ -963,6 +965,49 @@ class Witness:
                 self._save()
         return n
 
+    def check_shutdowns(self, probe_fn=None) -> int:
+        """Un «shutdown» sin el arranque siguiente: a los 10 min, si el servidor contesta todavía (alguno de los puertos
+        que declaraba, desde la dirección de sus latidos), ese apagado no ocurrió o Arx no volvió después: crítico, una
+        vez por apagado. Si no contesta, se está reiniciando: lo dice el silencio (check_silence) si no vuelve."""
+        probe_fn = probe_fn or (lambda host, ports: outscan.scan(host, ports, concurrency=8))
+        now = self.now()
+        jobs = []
+        with self.lock:
+            for aid, a in self.agents.items():
+                exp = a.get("expect") or {}
+                since = exp.get("since")
+                if exp.get("why") != "shutdown" or a.get("status") != "stopped" or exp.get("probed") \
+                        or not isinstance(since, (int, float)) or now - since < SHUTDOWN_UP_S:
+                    continue
+                decl, addr = a.get("ports"), a.get("addr")
+                if not outscan.scannable(addr, decl) or not (decl or {}).get("tcp"):
+                    continue
+                jobs.append((aid, addr, list(decl["tcp"])[:16], since))
+        n = 0
+        for aid, addr, ports, since in jobs:
+            try:
+                opened = probe_fn(addr, ports)
+            except Exception:  # noqa: BLE001 - una prueba rota nunca tumba al testigo
+                opened = None
+            with self.lock:
+                a = self.agents.get(aid)
+                exp = (a or {}).get("expect") or {}
+                if a is None or a.get("status") != "stopped" or exp.get("why") != "shutdown" \
+                        or exp.get("since") != since:
+                    continue          # latió mientras tanto
+                if not opened:
+                    continue
+                exp["probed"] = self.now()
+                a.setdefault("alerted", {})["silent"] = self.now()   # ya avisado: el silencio que sigue no se repite
+                if self.alert(a, "crit", None, tr("it said it was shutting down {m} ago, but the server still answers "
+                                                  "(port {p}/tcp) and Arx has not said it started again: a shutdown "
+                                                  "that did not happen, or Arx did not come back after it. If it "
+                                                  "wasn't you, someone may have used a shutdown to stop it.",
+                                                  m=_mins(self.now() - since), p=min(opened))):
+                    n += 1
+                self._save()
+        return n
+
     # aislar desde el proveedor (rc10, 4b): un rootkit no deshace un cortafuegos que no está en su máquina
     def _maybe_rootkit(self, a: dict, text: str) -> None:
         try:
@@ -1096,6 +1141,20 @@ class Witness:
         return {**v.report(), "host": a.get("host"), "agent": a["id"]}
 
 
+SCANNER_EVERY_S = 60
+
+
+def scanner_loop(w: "Witness", stop: threading.Event, every: float = SCANNER_EVERY_S) -> None:
+    """El hilo de la red del testigo: cada `every` s, los apagados sin arranque (check_shutdowns) y la vista desde
+    fuera (scan_round). Un fallo de una vuelta no para las siguientes."""
+    while not stop.wait(every):
+        for step in (w.check_shutdowns, w.scan_round):
+            try:
+                step()
+            except Exception as e:
+                print(f"witness scanner: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
+
+
 TIER_DIR = "/run/arx-console"
 TIER_FILE = f"{TIER_DIR}/tier.json"
 TIER_TTL_S = 15 * 86400          # lo que root dijo vale como la gracia de la licencia (14 días) y un margen
@@ -1168,7 +1227,7 @@ def _fleet_licensed() -> bool:
     tras validarla, y `arx console init`) publica su nivel en TIER_FILE, de root y solo legible por el grupo de la
     consola: la consola lo lee pero no lo puede escribir. Fuera de ese servicio (root, pruebas), la licencia misma."""
     try:
-        with open(TIER_FILE) as f:
+        with open(TIER_FILE, newline="\n") as f:
             d = json.load(f)
         if isinstance(d, dict) and d.get("tier") == "business" and time.time() < float(d.get("until") or 0):
             return True
@@ -1259,7 +1318,7 @@ def ensure_cert(base: Path | None = None) -> str:
 
 
 def pin_of(cert: Path) -> str:
-    der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+    der = ssl.PEM_cert_to_DER_cert(textread(cert))
     return hashlib.sha256(der).hexdigest()
 
 
@@ -1406,15 +1465,8 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
             except Exception as e:
                 print(f"witness monitor: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
 
-    def scanner():
-        while not stop.wait(60):
-            try:
-                w.scan_round()
-            except Exception as e:
-                print(f"witness scanner: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
-
     threading.Thread(target=monitor, name="arx-witness-monitor", daemon=True).start()
-    threading.Thread(target=scanner, name="arx-witness-scanner", daemon=True).start()
+    threading.Thread(target=scanner_loop, args=(w, stop), name="arx-witness-scanner", daemon=True).start()
     if ready is not None:
         ready(srv)
     try:

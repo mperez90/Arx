@@ -64,7 +64,7 @@ def settings(cfg: dict | None) -> dict:
 
 def sig_enforced(path: str = SIG_PARAM) -> bool | None:
     try:
-        with open(path) as f:
+        with open(path, newline="\n") as f:
             return f.read().strip() in ("Y", "1")
     except OSError:
         return None
@@ -109,7 +109,7 @@ def blockers(release: str | None = None, root: str = "/") -> list[str]:
     out = []
     for t in glob.glob(os.path.join(root, "sys/module/*/taint")):
         try:
-            with open(t) as f:
+            with open(t, newline="\n") as f:
                 if "E" in f.read():
                     out.append(tr("loaded without a valid signature: {m}", m=t.split("/")[-2]))
         except OSError:
@@ -316,10 +316,31 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
     return out
 
 
+def _hold_branch(ids_fd: int, procs_fd: int, hold_fd: int) -> list:
+    """0.1.2 (gatepin, revisión Z2): mientras Arx crea sus objetos BPF, la clave (clase, 0) en `ids` cubre a todos los
+    de esa clase: pedir uno por su id, solo Arx (un mapa recién creado tiene id antes de que Arx lo apunte). Lo negado
+    así se apunta en `hold` con el id pedido: Arx lo da por intento solo si el id era suyo (hold_attempts). [r10-16] es
+    la clase; [r10-12], el id pedido."""
+    return [
+        b.ldx_w(9, 10, -12),
+        b.st_w(10, -12, 0),
+        b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
+        b.ld_map_fd(1, procs_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "allow"),                              # Arx
+        b.stx_w(10, 9, -24), b.st_w(10, -20, 1),
+        b.ld_map_fd(1, hold_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
+        b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        ("ja", "deny"),
+    ]
+
+
 def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd: int | None = None,
-                maps: dict | None = None, loads_fd: int | None = None, seq_fd: int | None = None) -> bytes:
+                maps: dict | None = None, loads_fd: int | None = None, seq_fd: int | None = None,
+                hold_fd: int | None = None) -> bytes:
     """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. Con los mapas de cargas (0.1.2),
-    también cada BPF_PROG_LOAD (`_load_branch`)."""
+    también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también lo que Arx está creando (_hold_branch)."""
     loads = None not in (state_fd, maps, loads_fd, seq_fd)
     return b.assemble([
         b.mov_reg(6, 1),
@@ -341,7 +362,8 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.ldx_w(3, 3, 0),                                        # attr->prog_id / map_id / link_id
         b.stx_w(10, 3, -12),
         b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),
+        *([("jne_imm", 0, 0, "arxobj"), *_hold_branch(ids_fd, procs_fd, hold_fd), "arxobj"] if hold_fd is not None
+          else [("jeq_imm", 0, 0, "allow")]),
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
         b.ld_map_fd(1, procs_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         ("jne_imm", 0, 0, "allow"),                              # Arx
@@ -377,7 +399,7 @@ STATE_EVERY_S = 30.0
 def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
     """(clase, id) de un programa, mapa o enlace BPF por su descriptor, de su fdinfo (prog_id / map_id / link_id)."""
     try:
-        with open(f"{proc}/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+        with open(f"{proc}/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
             text = f.read(4096)
     except OSError:
         return None
@@ -391,7 +413,12 @@ def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
 class ModGuard:
     """En arx-gate: los programas y sus mapas. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF)."""
 
-    def __init__(self, btf_path: str = b.BTF_PATH, maps=None):
+    def __init__(self, btf_path: str = b.BTF_PATH, maps=None, provisional=None):
+        """`provisional` (revisión gatepin, L7): los procesos de Arx de ahora. El guardián de módulos provisional nace
+        con «ids» (la clave (mapa, 0): no da ningún mapa por id a quien no es Arx) y «procs» ya llenos, solo de lectura
+        para los programas, congelados (BPF_MAP_FREEZE: ni con un descriptor anterior se cambian por llamada) y releídos:
+        si tienen algo que Arx no puso, no vale (BpfError). Después no se cambian: se cierra cuando ya está el de
+        verdad."""
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         if self.off is None:
@@ -399,16 +426,36 @@ class ModGuard:
         self.maps = maps            # 0.1.2: los mapas de sesión de kguard (quién administra), compartidos
         self.fds: list[int] = []
         self.links: list[int] = []
+        self.frozen = provisional is not None
         try:
+            if self.frozen:
+                ro = b.BPF_F_RDONLY_PROG
+                self.ids_fd = self._map(8, 4, MAX_IDS, b"arx_mod_ids", flags=ro)
+                self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs", flags=ro)
+                want_procs = {struct.pack("<I", int(p)) for p in list(provisional)[:MAX_IDS]}
+                want_ids = {struct.pack("<II", OBJ_MAP, 0)}
+                for k in want_procs:
+                    b.map_update(self.procs_fd, k, struct.pack("<I", 1))
+                for k in want_ids:
+                    b.map_update(self.ids_fd, k, struct.pack("<I", 1))
+                b.map_freeze(self.ids_fd)
+                b.map_freeze(self.procs_fd)
+                if set(b.map_items(self.ids_fd, 8, 4, MAX_IDS)) != want_ids or \
+                        set(b.map_items(self.procs_fd, 4, 4, MAX_IDS)) != want_procs:
+                    raise b.BpfError(0, "provisional module guard changed before it was frozen")
+                self.procs, self.ids = {int(p) for p in list(provisional)[:MAX_IDS]}, {(OBJ_MAP, 0)}
             self.state_fd = self._map(4, 32, 1, b"arx_mod_state", b.BPF_MAP_TYPE_ARRAY)
             # LRU: nunca se llena (señal perdida); además se vacía al leerlo
             self.log_fd = self._map(4, LOG_VALUE, MAX_LOG, b"arx_mod_log", BPF_MAP_TYPE_LRU_HASH)
-            self.ids_fd = self._map(8, 4, MAX_IDS, b"arx_mod_ids")
-            self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs")
+            if not self.frozen:
+                self.ids_fd = self._map(8, 4, MAX_IDS, b"arx_mod_ids")
+                self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs")
             self.denied_fd = self._map(4, 8, MAX_LOG, b"arx_mod_denied")
             # 0.1.2 (H11): las cargas de programas BPF, quién administra y un contador que el gate mira a menudo
             self.loads_fd = self._map(4, LOADS_VALUE, MAX_LOG, b"arx_mod_loads", BPF_MAP_TYPE_LRU_HASH)
             self.seq_fd = self._map(4, 8, 1, b"arx_mod_seq", b.BPF_MAP_TYPE_ARRAY)
+            # 0.1.2 (Z2): lo negado mientras Arx creaba sus objetos (tgid → id pedido, veces)
+            self.hold_fd = self._map(4, 8, MAX_LOG, b"arx_mod_hold", BPF_MAP_TYPE_LRU_HASH)
             for hook in ("read", "load"):
                 fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
                                        self.off["hooks"][hook], f"arx_mod_{hook}".encode())
@@ -422,11 +469,12 @@ class ModGuard:
                         raise b.BpfError(0, "sin mapas de sesión")
                     fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
                                                        self.state_fd, self.maps.fds_dict(), self.loads_fd,
-                                                       self.seq_fd),
+                                                       self.seq_fd, self.hold_fd),
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     self.bpf_loads = True
                 except b.BpfError:   # sin lo de las cargas (un núcleo sin bpf_get_current_task_btf): lo de siempre
-                    fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd),
+                    fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
+                                                       hold_fd=self.hold_fd),
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
@@ -437,13 +485,14 @@ class ModGuard:
         self.seen: dict[int, int] = {}
         self.seen_denied: dict[int, int] = {}
         self.enforce, self.user_cg, self.unlock_until_ns = False, 0, 0
-        self.procs: set[int] = set()
-        self.ids: set[int] = set()
+        if not self.frozen:
+            self.procs: set[int] = set()
+            self.ids: set = set()
         self.bpf_flags = 0
         self.last_seq = 0
 
-    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
-        fd = b.map_create(k, v, n, name, kind)
+    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
+        fd = b.map_create(k, v, n, name, kind, flags=flags)
         self.fds.append(fd)
         return fd
 
@@ -512,6 +561,28 @@ class ModGuard:
             b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", 1))
         self.ids = want
         self._ids_key, self._ids_at = key, now
+
+    def hold(self) -> None:
+        """Z2: desde aquí, ningún mapa se da por su id a quien no es Arx (hasta release). El provisional ya nace así."""
+        if not self.frozen:
+            b.map_update(self.ids_fd, struct.pack("<II", OBJ_MAP, 0), struct.pack("<I", 1))
+
+    def release(self) -> None:
+        if not self.frozen:
+            b.map_delete(self.ids_fd, struct.pack("<II", OBJ_MAP, 0))
+
+    def hold_attempts(self) -> list[dict]:
+        """Lo negado durante hold que pedía un mapa de Arx (sus ids ya están en `ids`), como intento; lo demás (un mapa
+        de otro pedido justo entonces) se olvida. Cada entrada se lee una vez."""
+        out = []
+        mine = {i for cls, i in self.ids if cls == OBJ_MAP}
+        for k, v in b.map_items(self.hold_fd, 4, 8, limit=MAX_LOG).items():
+            b.map_delete(self.hold_fd, k)
+            mid, n = struct.unpack("<II", v[:8])
+            if mid in mine:
+                out.append({"pid": struct.unpack("<I", k)[0], "n": int(n) or 1, "kind": "arx_bpf",
+                            "decision": "denied", "uid": None, "comm": None})
+        return out
 
     @property
     def prog_ids(self) -> set[int]:

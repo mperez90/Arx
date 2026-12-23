@@ -22,6 +22,9 @@ IP, IP2, FAR = "185.220.101.5", "185.220.101.77", "203.0.113.9"
 
 class _Logs(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
@@ -30,6 +33,10 @@ class _Logs(unittest.TestCase):
         for p in self.logs.values():
             open(p, "w").close()
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1"})
+        p.start()
+        self.addCleanup(p.stop)
+        # campo rc3 (H10): un acceso web es de una cuenta del fichero de contraseñas de la web (no de esta máquina)
+        p = mock.patch.object(authsvc, "web_users", lambda configs=None: {"ana", "luis"})
         p.start()
         self.addCleanup(p.stop)
         self.scan(learning=True)
@@ -52,8 +59,10 @@ def ftp(ok=True, ip=IP, user="ana"):
 
 
 def smb(status="NT_STATUS_OK", ip=IP, user="ana"):
-    return "  " + json.dumps({"type": "Authentication", "Authentication": {
-        "status": status, "remoteAddress": f"ipv4:{ip}:51234", "clientAccount": user}})
+    # campo rc3 (A1 de la revisión): cada mensaje, detrás de la cabecera que escribe Samba
+    return ("[2026/12/08 10:00:00.000000,  2] ../../lib/audit_logging/audit_logging.c:97(audit_log_json)\n  "
+            + json.dumps({"type": "Authentication", "Authentication": {
+                "status": status, "remoteAddress": f"ipv4:{ip}:51234", "clientAccount": user}}))
 
 
 class Origins(_Logs):

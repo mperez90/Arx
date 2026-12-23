@@ -24,8 +24,10 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-gatefix-")
 __import__("atexit").register(__import__("shutil").rmtree, _TMP, True)
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import admins, gate, kcover, kguard, selfprotect  # noqa: E402
@@ -203,8 +205,9 @@ class StopSignal(unittest.TestCase):
         gate._stop_on_signals(g)
         self.assertGreaterEqual(g.wake_fd, 0)
         os.kill(os.getpid(), signal.SIGTERM)
-        self.assertTrue(g.stop.wait(2))
         self.assertEqual(g.stop_signal, signal.SIGTERM)
+        self.assertFalse(g.stop.is_set())            # R7a: el manejador solo la apunta
+        self.assertTrue(gate._take_stop_signal(g))   # y el bucle (o el vigía) la hace g.stop
         import select
         r, _, _ = select.select([g.wake_fd], [], [], 2)
         self.assertEqual(r, [g.wake_fd])
@@ -347,6 +350,8 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate.Gate, "bpf_poll", rec("bpf_poll")),
                    mock.patch.object(gate.Gate, "loop_once", loop_once),
                    mock.patch.object(selfprotect, "Keeper", Keeper),
+                   mock.patch.object(selfprotect, "gate_places", rec("places")),
+                   mock.patch.object(selfprotect, "wait_places", lambda: True),
                    mock.patch.object(provenance, "system_root", lambda: ""),
                    mock.patch.object(gate, "_sd_notify", lambda m: calls.append(m)),
                    mock.patch.object(gate, "_stop_on_signals", rec("signals")),
@@ -588,6 +593,14 @@ class GuardToGate(unittest.TestCase):
         self._ask(k, req, peer=77)
         self.assertEqual(len(told), 1)
         self.assertEqual(len(told[0][0]), 2000)
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":
