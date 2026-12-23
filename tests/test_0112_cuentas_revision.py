@@ -45,15 +45,18 @@ class S1_CodeOnlyPasses(_Gate):
         self.assertFalse(self.code_pass("mperez", "decide", "local")["ok"])
 
     def test_remote_code_only_reads_or_hardens_and_only_for_a_real_device_id(self):
+        self.enrol("0a1b2c3d", "mperez")
         self.start()
-        self.assertFalse(self.code_pass("mperez", "decide", "remote:zz")["ok"])
-        self.assertFalse(self.code_pass("mperez", "decide", "remote:0a1b2c3d")["ok"])
-        self.assertTrue(self.code_pass("mperez", "operate", "remote:0a1b2c3d")["ok"])
+        with self.serving("0a1b2c3d"):
+            self.assertFalse(self.code_pass("mperez", "decide", "remote:zz")["ok"])
+            self.assertFalse(self.code_pass("mperez", "decide", "remote:0a1b2c3d")["ok"])
+            self.assertTrue(self.code_pass("mperez", "operate", "remote:0a1b2c3d")["ok"])
 
     def test_a_channel_code_pass_does_not_get_a_pause_or_observe_attested(self):
         self.assertTrue(accounts.bind_channel("telegram", "luis")[0])
         self.start()
-        r = self.code_pass("luis", "decide", "telegram")
+        with self.as_guardian():
+            r = self.code_pass("luis", "decide", "telegram")
         self.assertTrue(r["ok"], r)
         config.write_json(config.state_dir() / "mode.json", {"mode": "observe"})
         self.assertFalse(self.ask({"op": "wrote", "file": "mode", "grant": r["grant"]})["ok"])
