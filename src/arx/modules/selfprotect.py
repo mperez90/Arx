@@ -2584,6 +2584,8 @@ class Keeper:
                         raise OSError("a set without anchors")
                     me = self._me()
                     sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
+                    print(tr("▸ gate: Arx removed with a permit: the pinned set stays, vacant, for the next gate of "
+                             "this boot"), flush=True)
                 except OSError:
                     sec.unpin()             # sin traspaso, como siempre: el conjunto se quita
             elif reason in ("off", "remove"):

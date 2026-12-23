@@ -7526,6 +7526,8 @@ ES = {
         "autoprotección compara con lo que selló, como siempre",
     "Arx's gate is restarting: waiting for it to take this change…":
         "el gate de Arx se está reiniciando: esperando a que tome este cambio…",
+    "▸ gate: Arx removed with a permit: the pinned set stays, vacant, for the next gate of this boot":
+        "▸ gate: Arx quitado con permiso: el conjunto fijado se queda, vacante, para el gate siguiente de este arranque",
     "there was an earlier installation of Arx on this server and it cannot be checked whether it was removed with a "
     "permit: self-protection takes from the disk only what does not loosen it":
         "había una instalación anterior de Arx en este servidor y no se puede comprobar si se quitó con permiso: la "

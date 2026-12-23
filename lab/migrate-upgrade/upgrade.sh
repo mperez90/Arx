@@ -155,7 +155,7 @@ if [ "$PHASE" = after-boot ]; then
         check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
             gate_q "not str(r.get('why') or '').startswith('off')"
     else
-        echo "  (sin el LSM bpf: sin conjunto fijado, no se prueba)"
+        echo "  (sin conjunto fijado: $(gate_q "print(r.get('secrets'), r.get('loaded'), r.get('why'))" 2>/dev/null); no se prueba)"
     fi
     remove_arx
     echo "migrate-upgrade ($KIND, otro arranque): $PASS bien, $FAIL mal"
@@ -350,7 +350,10 @@ check "su estado: una primera vez" waitfor 30 gate_state empty
 arx protect on >/dev/null 2>&1
 if waitfor 60 pinned; then
     echo "▸ quitar Arx con permiso y volver a instalarlo en el mismo arranque: una primera vez (el traspaso)"
+    echo "    antes de quitarlo: $(gate_q "print(r.get('secrets'))" 2>/dev/null) · bpffs: $(ls /sys/fs/bpf | tr '\n' ' ')"
     check "el permiso de quitar, con la cuenta, y Arx quitado" purge_with_permit
+    echo "    después: bpffs: $(ls /sys/fs/bpf | tr '\n' ' ')"
+    journalctl -u arx-gate --since "-3min" --no-pager 2>/dev/null | grep -E "▸|⚠" | tail -6 | sed 's/^/      /'
     check "queda el conjunto con el traspaso" bash -c "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
     fresh_install
     check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
