@@ -263,6 +263,7 @@ _ENTRIES = (
     StateFile("recovery", "recovery", shape="dir"),
     StateFile("recovery-mnt", "recovery", shape="dir"),
     StateFile("recovery.json", "recovery"),
+    StateFile("redact-evidence.key", "redact", shape="bin"),   # S1: la llave del HMAC del original de un repaso rápido
     StateFile("release-statements", "relsig", shape="dir"),
     StateFile("remote-queue.json", "remote"),
     StateFile("retro.json", "intrusion", lock="intrusion"),

@@ -80,9 +80,9 @@ def state_facts() -> dossier.Dossier:
     d.add("in_force", [f"{i.get('kind')}: {i.get('detail')}" for i in response.undoable()[:15]], dossier.ATTACKER)
     d.add("pending_your_word", [f"{p.get('id')}: {p.get('detail')}" for p in response.list_pending()[:10]],
           dossier.ATTACKER)
-    d.add("recent_incidents", [f"{i.get('at', '')[:16]} {i.get('sev')} {i.get('detail')}"
+    d.add("recent_incidents", [f"{redact.cut(i.get('at', ''), 16)} {i.get('sev')} {i.get('detail')}"
                                for i in guard._recent_incidents(10)], dossier.ATTACKER)
-    d.add("operator_recent", [f"{e.get('at', '')[:16]} {e.get('kind')} {e.get('verdict')} {e.get('certainty')}% "
+    d.add("operator_recent", [f"{redact.cut(e.get('at', ''), 16)} {e.get('kind')} {e.get('verdict')} {e.get('certainty')}% "
                               f"{e.get('proposed')}→{e.get('decided')}" for e in corpus.entries(7)[-8:]], "arx")
     return d
 
@@ -112,10 +112,10 @@ def answer(text: str, cfg: dict, eng=None, history: list[dict] | None = None, as
         if obj.get("next") == "tool" and obj.get("tool") in tools.TOOL_NAMES and i < CHAT_STEPS - 1:
             facts = tools.run(obj["tool"], obj.get("args") or {}, {})
             shown = [d.by_id[fid] for n, v, t in facts if (fid := d.add(n, v, t))]
-            messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
+            messages += [{"role": "assistant", "content": redact.cut(json.dumps(obj, ensure_ascii=False), 4000)},
                          {"role": "user", "content": redact.untrusted(
                              "telemetry", json.dumps({"facts": shown}, ensure_ascii=False), fence)}]
             continue
         # 02-H11 (revisor de seguridad): lo que escribe el modelo, sin caracteres de control (salvo los saltos de línea)
-        return redact.printable_lines(redact.scrub(str(obj.get("answer") or "").strip()))[:3500]
+        return redact.cut(str(obj.get("answer") or "").strip(), 3500, show="lines")
     return ""
