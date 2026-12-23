@@ -1936,6 +1936,28 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertIn(new, {i for _d, i, _g in self.g.files})
         self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])
 
+    def test_a_file_added_while_a_turn_computed_is_not_taken_out(self):
+        """Not only keys: whatever enters the set while a turn computes its list by path (the secrets file rewritten,
+        which is added before the one before leaves, and is at its path from then on) stays; the turn computes again
+        at once and then sees it."""
+        added, present = (1, 990777, 0), set()
+        real = self.k._extra_guard
+
+        def by_path():
+            out = real() | set(present)                      # lo que ve en las rutas al calcular
+            if not present:
+                self.g.add_file(*added)                      # entra mientras el repaso calcula…
+                present.add(added)                           # …y desde ahora está en su ruta
+            return out
+        self.assertTrue(self.k._set_files(lambda: {self.totp} | by_path()))
+        self.assertIn(added, self.g.files)
+        present.clear()
+        gen = self.g.generation()
+        want = {self.totp} | real()
+        self.g.add_file(*added)
+        self.assertFalse(self.g.set_files(want, gen=gen))    # lo calculado antes solo añade
+        self.assertIn(added, self.g.files)
+
     def test_a_thousand_put_backs_with_a_stale_turn_each_time(self):
         files = len(self.g.files)
         with mock.patch.object(logchain.os, "fsync", lambda fd: None), \
