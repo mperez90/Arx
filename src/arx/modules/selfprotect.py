@@ -7632,34 +7632,34 @@ class Keeper:
                 self._server.close()
             self._server = None
 
-    def close(self) -> None:
+    def close(self, clock=None) -> None:
+        """`clock` (gate.StopClock): lo que tarda cada tramo, para el diario de la parada."""
+        def part(name):
+            return clock.part(name) if clock is not None else contextlib.nullcontext()
         _dns_known["gate"] = None
         self._follow_stop.set()
         # lab de relevo: el conjunto, lo primero (son unas escrituras en sus mapas). Lo de después (sellar el estado
         # con otra época del contador, soltar los programas) puede pasar del tope de la parada (gate._watch_stop sale
         # sin ello) y el registro de este gate se quedaba: con la ventana y el guardián ido también, nadie vivo lo
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
-        with contextlib.suppress(Exception):
+        with part("secrets"), contextlib.suppress(Exception):
             self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
-        self._close_epoch()
-        if self.kc is not None:
-            kc, self.kc = self.kc, None
-            kc.close()
-        if getattr(self, "lin", None) is not None:
-            lin, self.lin = self.lin, None
-            lin.close()
-        if getattr(self, "maps", None) is not None:
-            maps, self.maps = self.maps, None
-            maps.close()
-        if self.bt is not None:
-            self.bt.close()
-            self.bt = None
-        if self.mg is not None:
-            self.mg.close()
-            self.mg = None
+        with part("state"):
+            self._close_epoch()
+        # los programas del núcleo, a la vez: soltar cada enlace espera al núcleo (un periodo de gracia por
+        # trampolín) y en serie se sumaban; la autoprotección (sg), la última
+        work = []
+        for name, attr in (("cover", "kc"), ("lineage", "lin"), ("maps", "maps"), ("bind", "bt"), ("modules", "mg")):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                setattr(self, attr, None)
+                work.append((name, obj.close))
+        with part("programs"):
+            close_together(work, clock)
         if self.sg is not None:
-            self.sg.close()
-            self.sg = None
+            sg, self.sg = self.sg, None
+            with part("self"):
+                sg.close()
         if self._server is not None:
             try:
                 self._server.close()
@@ -7679,6 +7679,29 @@ class Keeper:
             tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
         except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
             vitals.swallowed("selfprotect.Keeper._close_epoch", _err)
+
+
+def close_together(work: list, clock=None, timeout: float = 10.0) -> None:
+    """[(nombre, cerrar)] a la vez, cada uno en su hilo (sin hilos, uno tras otro); `clock`: lo que tardó cada uno."""
+    def run(name, fn):
+        t = time.monotonic()
+        try:
+            fn()
+        except Exception as _err:  # noqa: BLE001 - cerrar uno no impide cerrar los demás
+            vitals.swallowed("selfprotect.close_together.run", _err)
+        if clock is not None:
+            clock.parts.append((name, time.monotonic() - t))
+    threads = []
+    for name, fn in work:
+        t = threading.Thread(target=run, args=(name, fn), name=f"arx-close-{name}", daemon=True)
+        try:
+            t.start()
+            threads.append(t)
+        except RuntimeError:
+            run(name, fn)
+    end = time.monotonic() + timeout
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
 
 
 def _user(uid) -> str | None:

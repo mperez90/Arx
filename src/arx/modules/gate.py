@@ -695,6 +695,34 @@ class _Stop(threading.Event):
         super().set()
 
 
+class StopClock:
+    """Lo que tarda cada tramo de la parada del gate: lo dice en una línea al diario al irse (o, si sale por el tope,
+    hasta dónde llegó), para que su tope y el de su unidad casen con lo que se mide."""
+
+    def __init__(self, now=time.monotonic):
+        self.now = now
+        self.t0 = now()
+        self.parts: list = []
+        self.current: str | None = None
+
+    @contextlib.contextmanager
+    def part(self, name: str):
+        t = self.now()
+        self.current = name
+        try:
+            yield
+        finally:
+            self.parts.append((name, self.now() - t))
+            self.current = None
+
+    def text(self) -> str:
+        return ", ".join(f"{n} {d:.2f} s" for n, d in self.parts) or "—"
+
+
+def _part(clock, name: str):
+    return clock.part(name) if clock is not None else contextlib.nullcontext()
+
+
 def _stop_deadline(g) -> float:
     """Hasta cuándo puede durar la parada (monotónico): STOP_TOTAL_S desde que se pidió."""
     at = getattr(g.stop, "at", None)
@@ -3242,9 +3270,11 @@ def run_service(cfg: dict | None = None) -> int:
         pass
     finally:
         g.stop.set()
+        clock = g.stop_clock = StopClock()
         # gatefix: lo primero, soltar fanotify en orden (el de permiso, con todo contestado; después los demás). Con
         # SIGTERM sin atender, el núcleo los soltaba al revés y el gate podía quedar en D para siempre (ver Gate.open)
-        g.release()
+        with clock.part("fanotify"):
+            g.release()
         reason = None
         if keeper is not None:
             with contextlib.suppress(Exception):
@@ -3254,25 +3284,40 @@ def run_service(cfg: dict | None = None) -> int:
         # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
         # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
         # registro de este gate se quedaba, ya muerto, como único titular del conjunto
-        g.bpf_exit_pins(reason)
+        with clock.part("pins"):
+            g.bpf_exit_pins(reason)
         if keeper is not None:
-            with contextlib.suppress(Exception):
+            with clock.part("secrets"), contextlib.suppress(Exception):
                 keeper.leave_secrets()
         _decided_to_leave(g)
-        if g.bpf is not None:
-            g.bpf_exit(reason)
+        # el backend y el freno, a la vez que lo del Keeper: soltar cada enlace del núcleo espera un periodo de gracia, y
+        # en serie se sumaban (close_together)
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
+        early = []
+        if g.bpf is not None:
+            early.append(("backend", lambda: g.bpf_exit(reason)))
         if brake is not None:
-            brake.close()
+            early.append(("brake", brake.close))
+        side = threading.Thread(target=selfprotect.close_together, args=(early, clock), name="arx-close", daemon=True)
+        try:
+            side.start()
+        except RuntimeError:
+            selfprotect.close_together(early, clock)
+            side = None
         if (pol := getattr(g, "stop_policy", None)) is not None:
             pol.close()
         if keeper is not None:
-            keeper.close()
+            keeper.close(clock)
+        if side is not None:
+            side.join(max(0.0, _stop_deadline(g) - time.monotonic()))
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
         # un minuto después (cuando el proceso ya salió, o en el directorio de estado de otro); y lo que quede, aquí
         try:
-            writer.finish()
+            with clock.part("writer"):
+                writer.finish()
         finally:
+            print(tr("▸ gate: stopped in {s} s ({parts})", s=f"{clock.now() - clock.t0:.2f}", parts=clock.text()),
+                  flush=True)
             g.finished.set()
     return 0
 
@@ -3287,6 +3332,15 @@ def _leave_if_final(g) -> bool:
     g.stop_signal = signal.SIGTERM
     g.stop.set()
     return True
+
+
+def _say_where(g) -> None:
+    """Saliendo por el tope: hasta dónde llegó la parada (StopClock), al diario."""
+    clock = getattr(g, "stop_clock", None)
+    if clock is None:
+        return
+    print(tr("  gate: the stop got through {parts}; it was in {now}", parts=clock.text(), now=clock.current or "—"),
+          flush=True)
 
 
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
@@ -3307,11 +3361,13 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
         if finished.wait(max(0.0, deadline - time.monotonic())):
             return True
         print(tr("⚠ gate: its last writes took too long; leaving without them"), flush=True)
+        _say_where(g)
         exit_(0 if getattr(g, "stop_signal", None) else 4)
         return False
     from arx.modules import fanfd
     fd = g.releasing if g.releasing >= 0 else g.fd
     print(tr("⚠ gate: stopping took too long; letting go of the permission group and leaving"), flush=True)
+    _say_where(g)
     if fd >= 0:
         fanfd.retire(fd)
     _leave_secrets_before_exit(g)

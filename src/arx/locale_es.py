@@ -10938,4 +10938,8 @@ ES = {
         "una cuenta de Arx con configure los aceptó (arx protect limits)",
     "⚠ systemd did not apply them while the window was open: they apply the next time {unit} starts.":
         "⚠ systemd no los aplicó con la ventana abierta: se aplican la próxima vez que arranque {unit}.",
+    "▸ gate: stopped in {s} s ({parts})":
+        "▸ gate: parado en {s} s ({parts})",
+    "  gate: the stop got through {parts}; it was in {now}":
+        "  gate: la parada pasó por {parts}; estaba en {now}",
 }

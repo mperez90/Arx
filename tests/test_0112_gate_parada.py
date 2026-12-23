@@ -1139,5 +1139,83 @@ class TheLoopSaysItIsAlive(_Env):
         self.assertTrue(beats)
 
 
+
+class TheStopSaysWhatItTook(_Env):
+    """La parada del gate dice al diario lo que tardó cada tramo (o, si sale por el tope, hasta dónde llegó)."""
+
+    def test_the_clock(self):
+        from arx.modules import gate
+        ticks = iter([0.0, 0.0, 0.5, 0.5, 2.0])
+        c = gate.StopClock(now=lambda: next(ticks))
+        with c.part("backend"):
+            self.assertEqual(c.current, "backend")
+        with c.part("cover"):
+            pass
+        self.assertIsNone(c.current)
+        self.assertEqual(c.text(), "backend 0.50 s, cover 1.50 s")
+
+    def test_the_keeper_times_each_thing_it_closes(self):
+        from arx.modules import gate
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        closed = []
+        for attr in ("kc", "lin", "maps", "bt", "mg", "sg"):
+            setattr(k, attr, SimpleNamespace(close=lambda a=attr: closed.append(a)))
+        clock = gate.StopClock()
+        with mock.patch.object(k, "leave_secrets", lambda: None):
+            k.close(clock)
+        self.assertEqual(sorted(closed[:-1]), ["bt", "kc", "lin", "maps", "mg"])   # a la vez
+        self.assertEqual(closed[-1], "sg")                                        # la autoprotección, la última
+        names = [n for n, _d in clock.parts]
+        self.assertEqual(names[:2], ["secrets", "state"])
+        self.assertEqual(sorted(names[2:7]), ["bind", "cover", "lineage", "maps", "modules"])
+        self.assertEqual(names[7:], ["programs", "self"])
+        self.assertIsNone(k.sg)
+
+    def test_closing_together_overlaps_the_waits(self):
+        import threading
+        import time as _time
+        started, release = [], threading.Event()
+
+        def slow(name):
+            def close():
+                started.append(name)
+                release.wait(2)
+            return close
+        t = threading.Thread(target=selfprotect.close_together, args=([(n, slow(n)) for n in "abc"],))
+        t.start()
+        for _ in range(200):
+            if len(started) == 3:
+                break
+            _time.sleep(0.01)
+        self.assertEqual(sorted(started), ["a", "b", "c"])     # los tres empezaron sin esperar al anterior
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
+    def test_run_service_says_it_when_it_leaves(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_0112_tmpleak as tl
+
+        def loop_once(g):
+            g.stop.set()
+        r = tl._serve(loop_once)
+        self.assertIsNone(r["err"])
+        self.assertIn("▸ gate: parado en", r["out"])
+        self.assertIn("fanotify", r["out"])
+
+    def test_leaving_by_the_deadline_it_says_where_it_was(self):
+        from arx.modules import gate
+        out = []
+        g = SimpleNamespace(stop_clock=gate.StopClock())
+        with g.stop_clock.part("backend"):
+            pass
+        g.stop_clock.current = "cover"
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            gate._say_where(g)
+        self.assertEqual(len(out), 1)
+        self.assertIn("backend", out[0])
+        self.assertIn("cover", out[0])
+
+
 if __name__ == "__main__":
     unittest.main()
