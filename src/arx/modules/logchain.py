@@ -348,20 +348,97 @@ def _read_key_file() -> tuple[int, bytes] | None:
     return int.from_bytes(raw[4:12], "big"), raw[12:]
 
 
-# 0.1.2 (gatesign): en el gate, un fichero de llave nuevo pasa vacío al conjunto fijado antes de escribirle nada
-# («new»), y lo último escrito se guarda en memoria («written»: lo repone si desaparece con el gate en marcha)
-_KEY_HOOKS: dict = {"new": None, "written": None}
+# 0.1.2 (gatesign): en el gate, un fichero de llave nuevo pasa vacío al conjunto fijado antes de escribirle nada («new»,
+# con el que sustituye, si lo hay), lo último escrito se guarda en memoria («written»: lo repone si desaparece con el
+# gate en marcha), solo se escribe en su sitio en un fichero que el conjunto guarda («listed») y el de antes se suelta
+# del conjunto al sustituirlo («released»)
+_KEY_HOOKS: dict = {"new": None, "written": None, "listed": None, "released": None}
 
 
-def _key_file_open(path: Path) -> int:
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
+def _ours(fd: int) -> bool:
+    """¿Es un fichero normal y, con conjunto fijado, uno de los que guarda?"""
+    import stat
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return False
+    return _KEY_HOOKS["listed"] is None or bool(_KEY_HOOKS["listed"](fd))
+
+
+def _key_file_open(path: Path) -> int | None:
+    """El fichero de la llave para escribir en su sitio (el avance normal de época): solo uno que ya está y es suyo.
+    None si no está o no lo es: entonces la llave va a un fichero nuevo (_key_file_new) y nunca a uno que haya puesto
+    otro (quien lo tuviera abierto leería las llaves de después)."""
     try:
-        if os.fstat(fd).st_size == 0 and _KEY_HOOKS["new"] is not None:
-            _KEY_HOOKS["new"](fd)
+        fd = os.open(path, os.O_RDWR | NOFOLLOW | CLOEXEC)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP):
+            return None
+        raise
+    try:
+        if not _ours(fd):
+            os.close(fd)
+            return None
     except BaseException:
         os.close(fd)
         raise
     return fd
+
+
+def _key_file_new(path: Path, data: bytes) -> None:
+    """La llave en un fichero NUEVO: creado aparte con un nombre que no se adivina (O_EXCL), vacío al conjunto fijado
+    antes de escribirle nada y puesto en su ruta de una vez (rename). El de antes, si era suyo, se sobrescribe con ceros
+    y se suelta del conjunto; uno ajeno se aparta sin tocarlo. Para sustituir una llave (otra cadena, lc_rekey), crear la
+    primera y reponer la que desapareció: nada de lo escrito aquí llega a un descriptor abierto antes."""
+    d = path.parent
+    fd = tmp = None
+    for _ in range(4):
+        tmp = d / f".{path.name}.{secrets.token_hex(8)}.new"
+        try:
+            fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
+            break
+        except FileExistsError:
+            continue
+    if fd is None:
+        raise FileExistsError(errno.EEXIST, "no new name for the key file", str(path))
+    old = None
+    try:
+        try:
+            old = os.open(path, os.O_RDWR | NOFOLLOW | CLOEXEC)
+        except OSError:
+            old = None
+        if old is not None:
+            # suyo: el conjunto lo guarda; sin conjunto, un fichero normal con un solo nombre (no se sobrescribe lo que
+            # otro enlazó aquí)
+            if not _ours(old) or (_KEY_HOOKS["listed"] is None and os.fstat(old).st_nlink != 1):
+                os.close(old)
+                old = None
+        if _KEY_HOOKS["new"] is not None:
+            _KEY_HOOKS["new"](fd, old)
+        _nocow(fd)
+        os.pwrite(fd, data, 0)
+        os.fsync(fd)
+        os.rename(tmp, path)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        if old is not None:
+            os.close(old)
+        raise
+    os.close(fd)
+    config._fsync_dir(d)
+    if old is not None:
+        try:
+            n = os.fstat(old).st_size
+            if n:
+                os.pwrite(old, bytes(n), 0)
+                os.fsync(old)
+            if _KEY_HOOKS["released"] is not None:
+                _KEY_HOOKS["released"](old)
+        finally:
+            os.close(old)
+    _key_file_written(path, data)
 
 
 def _key_file_written(path: Path, data: bytes) -> None:
@@ -370,24 +447,21 @@ def _key_file_written(path: Path, data: bytes) -> None:
 
 
 def _put_back(path: Path, data: bytes) -> None:
-    """Un fichero de llave que desapareció, otra vez con lo último que se escribió (guardado como uno nuevo)."""
-    fd = _key_file_open(path)
-    try:
-        os.fchmod(fd, 0o600)
-        os.pwrite(fd, data, 0)
-        os.ftruncate(fd, len(data))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    """Un fichero de llave que desapareció, otra vez con lo último que se escribió: en un fichero nuevo."""
+    _key_file_new(path, data)
 
 
-def _write_key(ep: int, key: bytes) -> None:
-    """En su sitio (no un fichero nuevo y un rename): en ext4/xfs el bloque de la llave anterior queda sobrescrito."""
-    fd = _key_file_open(_key_path())
+def _write_key(ep: int, key: bytes, fresh: bool = False) -> None:
+    """El avance de época, en su sitio (no un fichero nuevo y un rename): en ext4/xfs el bloque de la llave anterior
+    queda sobrescrito. `fresh` (otra cadena, una llave que sustituye a la de antes) o sin un fichero suyo en su sitio: en
+    uno nuevo (_key_file_new)."""
+    data = KEY_MAGIC + ep.to_bytes(8, "big") + key
+    fd = None if fresh else _key_file_open(_key_path())
+    if fd is None:
+        _key_file_new(_key_path(), data)
+        return
     try:
         os.fchmod(fd, 0o600)
-        _nocow(fd)
-        data = KEY_MAGIC + ep.to_bytes(8, "big") + key
         os.pwrite(fd, data, 0)
         os.ftruncate(fd, KEY_LEN)
         os.fsync(fd)
@@ -445,13 +519,19 @@ def _nocow(fd: int) -> None:
         pass
 
 
-def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None) -> None:
-    """En su sitio, como la llave del sello: lo anterior queda sobrescrito (una sola escritura de 76 bytes)."""
-    fd = _key_file_open(_sign_path())
+def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None, fresh: bool = False) -> None:
+    """En su sitio, como la llave del sello: lo anterior queda sobrescrito (una sola escritura de 76 bytes). `fresh` (el
+    primer sello, el de otra cadena) o sin un fichero suyo en su sitio: en uno nuevo."""
+    buf = bytearray(SIGN_MAGIC + ep.to_bytes(8, "big")) + bytearray(seed) + bytearray(nxt or bytes(32))
+    fd = None if fresh else _key_file_open(_sign_path())
+    if fd is None:
+        try:
+            _key_file_new(_sign_path(), bytes(buf))
+        finally:
+            _wipe(buf)
+        return
     try:
         os.fchmod(fd, 0o600)
-        _nocow(fd)
-        buf = bytearray(SIGN_MAGIC + ep.to_bytes(8, "big")) + bytearray(seed) + bytearray(nxt or bytes(32))
         os.pwrite(fd, buf, 0)
         _key_file_written(_sign_path(), bytes(buf))
         _wipe(buf)
@@ -745,9 +825,9 @@ def _fresh_keys() -> tuple[tuple, str]:
             raise gatesign.Unavailable("genesis")
         return (0, REMOTE), r["pk"]
     k = (0, secrets.token_bytes(32))
-    _write_key(*k)
+    _write_key(*k, fresh=True)
     seed = secrets.token_bytes(32)          # L3-2: el sello público empieza con la cadena
-    _write_sign(0, seed)
+    _write_sign(0, seed, fresh=True)
     return k, public_of(seed)
 
 
@@ -937,6 +1017,10 @@ def _tamper(what: str, st: dict, found: dict) -> dict:
             "found": found, "fp_key": "log_tamper"}
 
 
+def _own_gone() -> str:
+    return tr("lines Arx wrote unsealed (while its gate was not sealing) were changed or removed before they were bound")
+
+
 def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> tuple[list[dict], dict | None]:
     """Bytes que aparecieron tras lo último que Arx anotó. Tres casos:
       · líneas selladas que siguen la cadena con la llave de ahora: Arx las escribió y murió antes de anotar el estado
@@ -975,8 +1059,7 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> t
                         {"size": size, "line": raw[:200].decode("utf-8", "replace")})], None
     own = _own_of(path) if path is not None else []
     if own and not _is_subsequence(own, seen_unsealed):
-        return [_tamper(tr("lines Arx wrote unsealed (while its gate was not sealing) were changed or removed before "
-                           "they were bound"), st, {"size": size, "own": len(own), "found": len(seen_unsealed)})], None
+        return [_tamper(_own_gone(), st, {"size": size, "own": len(own), "found": len(seen_unsealed)})], None
     if unsealed:
         return [], {"unsealed": {"n": unsealed, "sha256": raw_unsealed.hexdigest()}}
     return [], None
@@ -1032,7 +1115,12 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     tampers, extra = _foreign(fd, st, k, size, path)
                 else:
                     last = parse(_last_line(fd, size) or b"")
-                    if last is None or head_of(last) != st.get("head"):
+                    own = _own_of(path)
+                    if own:
+                        # 0.1.2 (gatesign, G4): lo que el guardián escribió sin sellar ya no está (el fichero vuelve a
+                        # medir lo que dejó sellado): quitado antes de atarlo
+                        tampers.append(_tamper(_own_gone(), st, {**found, "own": len(own), "found": 0}))
+                    elif last is None or head_of(last) != st.get("head"):
                         tampers.append(_tamper(tr("the end of the incident log was edited"), st, found))
                     else:
                         clean = True
@@ -2579,13 +2667,13 @@ def gate_op(op: str, c: dict) -> dict:
             ep = c.get("ep")
             if k is None or ep != k[0]:
                 return {"ok": False, "why": "ep", "ep": k[0] if k else None}
-            _write_key(ep + 1, secrets.token_bytes(32))
+            _write_key(ep + 1, secrets.token_bytes(32), fresh=True)    # K1: la que sustituye, en un fichero nuevo
             return {"ok": True, "ep": ep + 1}
         if op == "lc_genesis":
             k = (0, secrets.token_bytes(32))
-            _write_key(*k)
+            _write_key(*k, fresh=True)
             seed = secrets.token_bytes(32)
-            _write_sign(0, seed)
+            _write_sign(0, seed, fresh=True)
             return {"ok": True, "ep": 0, "pk": public_of(seed)}
         if op == "lc_sign_start":
             ep = c.get("ep")
@@ -2594,7 +2682,7 @@ def gate_op(op: str, c: dict) -> dict:
             if _read_sign() is not None:
                 return {"ok": False, "why": "exists"}
             seed = secrets.token_bytes(32)
-            _write_sign(ep, seed)
+            _write_sign(ep, seed, fresh=True)
             return {"ok": True, "pub": public_of(seed)}
         if op == "lc_cert":
             if not (isinstance(c.get("id"), str) and type(c.get("seq")) is int and isinstance(c.get("head"), str)

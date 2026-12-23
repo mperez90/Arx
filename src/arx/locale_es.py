@@ -10989,6 +10989,10 @@ ES = {
         "una cuenta de Arx con configure los aceptó (arx protect limits)",
     "Arx STOPPED saying «{why}», but its gate does not vouch for that reason. If it wasn't you, someone may be blinding it.":
         "Arx se DETUVO diciendo «{why}», pero su gate no avala ese motivo. Si no fuiste tú, alguien puede estar cegándolo.",
+    "Arx's key {key} disappeared while its gate was running, and the gate could not put it back ({why}): it keeps "
+    "trying":
+        "la llave {key} de Arx desapareció con su gate en marcha y el gate no pudo reponerla ({why}): lo sigue "
+        "intentando",
     "Arx's key {key} disappeared while its gate was running; the gate put it back from memory":
         "la llave {key} de Arx desapareció con su gate en marcha; el gate la repuso desde la memoria",
     "nothing of Arx deletes it: someone with root may be trying to make Arx start over with a key they can read":

@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import json
 import os
+import secrets
 import threading
 import time
 
@@ -277,8 +279,16 @@ def _create_hex(path, guard=None, raw: bytes | None = None) -> bytes:
     the pinned set before the key is written into it (as the secrets file: Keeper._write_totp). `raw`: the key (a key
     put back from memory)."""
     raw = os.urandom(32) if raw is None else raw
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
+    fd = tmp = None
+    for _ in range(4):   # N3: un nombre que no se adivina (uno que otro dejara ahí no impide crearla)
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
+            break
+        except FileExistsError:
+            continue
+    if fd is None:
+        raise FileExistsError(errno.EEXIST, "no new name for the key file", str(path))
     try:
         if guard is not None:
             guard(fd)
@@ -340,29 +350,64 @@ class Signer:
         self._pubs: dict[str, tuple[bytes, str]] = {}     # la pública de cada llave (calcularla cuesta milisegundos)
         self.pause: dict | None = None                     # la pausa que firmó en un latido de la CLI (G2)
         self.log_copy: dict[str, bytes] = {}               # lo último escrito de logchain.key y logchain.sign (G3)
+        self._failed: set[str] = set()                     # las que no se pudieron reponer (dicho una vez)
         _SIGNER[0] = self
         from arx.modules import logchain
-        logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written)
+        logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
+                                   released=self.released)
 
     def close(self) -> None:
         if _SIGNER[0] is self:
             _SIGNER[0] = None
             from arx.modules import logchain
-            logchain._KEY_HOOKS.update(new=None, written=None)
+            logchain._KEY_HOOKS.update(new=None, written=None, listed=None, released=None)
         self.cache.clear()
         self.log_copy.clear()
 
     # G3: a new key file goes to the pinned set empty, before the key is written into it
-    def guard_new(self, fd: int) -> None:
-        """The pinned set lists this (still empty) file before anything is written into it. Without a set there is
-        nothing to wait for; with one that refuses, nothing is written (OSError)."""
+    def _sec(self):
         k = self.keeper
-        sec = getattr(k, "sec", None) if k is not None else None
+        return getattr(k, "sec", None) if k is not None else None
+
+    @staticmethod
+    def _ident(fd: int) -> tuple[int, int, int]:
+        from arx.modules import bpflsm
+        st = os.fstat(fd)
+        return bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino, bpflsm.file_generation(fd)
+
+    def guard_new(self, fd: int, old: int | None = None) -> None:
+        """The pinned set lists this (still empty) file before anything is written into it; `old`, the file it replaces
+        (released after it). With no room for both, the one being replaced leaves first; with no room at all, nothing
+        is written (OSError): the set never drops another file to make room. Without a set there is nothing to wait
+        for."""
+        sec = self._sec()
         if sec is None:
             return
         from arx.modules import bpflsm
-        st = os.fstat(fd)
-        sec.add_file(bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino, bpflsm.file_generation(fd))
+        new = self._ident(fd)
+        if old is not None and len(sec.files) >= bpflsm.MAX_SEC_FILES:
+            d, i, _g = self._ident(old)
+            sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
+        if len(sec.files) >= bpflsm.MAX_SEC_FILES:
+            raise OSError(errno.ENOSPC, "the pinned set has no room for another key file")
+        sec.add_file(*new)
+
+    def listed(self, fd: int) -> bool:
+        """Is this one of the files the pinned set keeps? (only those are written in place)"""
+        sec = self._sec()
+        if sec is None:
+            return True
+        d, i, _g = self._ident(fd)
+        return bool(sec.lists(d, i))
+
+    def released(self, fd: int) -> None:
+        """A key file just replaced (already overwritten): out of the pinned set."""
+        sec = self._sec()
+        if sec is None:
+            return
+        d, i, _g = self._ident(fd)
+        if sec.lists(d, i):
+            sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
 
     def _log_written(self, name: str, data: bytes) -> None:
         self.log_copy[name] = bytes(data)
@@ -378,7 +423,8 @@ class Signer:
             if not os.path.lexists(path):
                 try:
                     _create_hex(path, self.guard_new, raw=key)
-                except OSError:
+                except OSError as err:
+                    self._unrestored(FILES[name], err)   # N3: dicho; se intenta otra vez en la vuelta siguiente
                     continue
                 self._restored(FILES[name])
         from arx.modules import logchain
@@ -388,15 +434,29 @@ class Signer:
                 continue
             try:
                 logchain._put_back(path, data)
-            except OSError:
+            except OSError as err:
+                self._unrestored(name, err)
                 continue
             self._restored(name)
 
     def _restored(self, name: str) -> None:
+        self._failed.discard(name)
         k = self.keeper
         if k is not None:
             try:
                 k._event("self_key_restored", key=name)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _unrestored(self, name: str, err: OSError) -> None:
+        """A key file that disappeared and could not be put back: said once (until it is back)."""
+        if name in self._failed:
+            return
+        self._failed.add(name)
+        k = self.keeper
+        if k is not None:
+            try:
+                k._event("self_key_unrestored", key=name, why=errno.errorcode.get(err.errno or 0, type(err).__name__))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -623,6 +683,8 @@ class Signer:
                 add["removed"] = removed
         if role == STOP:
             add["vouched"] = self.vouched(beat, add)
+        elif role == CLI and beat.get("state") == "stopped":
+            add["vouched"] = True     # `arx witness remove`: lo avala el permiso de la cuenta (beat_stop, arriba)
         if role == CLI and isinstance(beat.get("pause"), dict) and \
                 (grant or {}).get("op", "witness-pause").startswith("witness-pause"):
             # la pausa que declara esa orden (`arx witness pause`), la que el gate firma y después avala
@@ -636,7 +698,7 @@ class Signer:
         from arx.modules import witness
         if not isinstance(beat, dict) or beat.get("v") != 1 or beat.get("type") != "beat":
             return "beat"
-        if "removed" in beat or "signer" in beat:
+        if "removed" in beat or "signer" in beat or "vouched" in beat:
             return "beat"            # only the gate says those
         pub = self.pub(WITNESS)
         if beat.get("agent") != witness.agent_id(pub):
@@ -687,7 +749,10 @@ class Signer:
             if why == "shutdown":
                 return bool(getattr(k, "shutdown", False)) or selfprotect.shutting_down() is True
             if why == "restart":
-                return any(u == "arx.service" and "restart" in str(t) for u, t in (selfprotect.systemd_jobs() or []))
+                # un trabajo de reinicio lo encola cualquiera con root: solo cuando el guardián se deja parar por él
+                # (sin autoprotección, o con la ventana de una cuenta)
+                return k is not None and self._free(k) and \
+                    any(u == "arx.service" and "restart" in str(t) for u, t in (selfprotect.systemd_jobs() or []))
             if why == "pause":
                 p, mine = beat.get("pause"), self._signed_pause()
                 return isinstance(p, dict) and isinstance(mine, dict) and \
@@ -705,9 +770,14 @@ class Signer:
         from arx.modules import selfprotect
         if time.monotonic() < float(getattr(k, "package_stop_until", 0.0) or 0.0):
             return True
-        free = not selfprotect.settings(getattr(k, "cfg", None))["enabled"] or \
+        return Signer._free(k) and bool(selfprotect.package_transaction())
+
+    @staticmethod
+    def _free(k) -> bool:
+        """Does the guardian let any stop through now? Without self-protection, or with the window an account opened."""
+        from arx.modules import selfprotect
+        return not selfprotect.settings(getattr(k, "cfg", None))["enabled"] or \
             float(getattr(k, "unlocked_until", 0) or 0) > time.time()
-        return free and bool(selfprotect.package_transaction())
 
     def _remember_pause(self, pause: dict) -> None:
         self.pause = pause

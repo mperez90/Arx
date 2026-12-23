@@ -452,6 +452,7 @@ def sealed_config() -> dict | None:
 
 
 SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
+KEYS_LOOSE = ("lc", "witnesses", "pause")   # gatesign: lo del estado de las llaves que afloja (solo si se comprueba)
 NO_REFERENCE = ("forged", "gone", "previous", "reinstalled")   # W5: sin referencia: del disco, solo lo que no afloja
 STRICT_AT_START = NO_REFERENCE + ("unavailable",)   # al arrancar, del disco solo lo que no afloja
 STATE_SEALED_KIND = "gate_state_sealed"      # W5: en el registro encadenado, el primer sellado del estado del gate
@@ -6310,8 +6311,8 @@ class Keeper:
         # vuelven a leerlas), así que vale también de un estado que no se puede comprobar
         if isinstance(d.get("keys"), dict) and d["keys"].get("held") is True:
             # lo que afloja (qué llave del registro ya es suya, las llaves de los testigos, la pausa que firmó), solo de
-            # un estado que se comprueba
-            keep = ("held", "witness", "node", "x25519") + (() if unverifiable else ("lc", "witnesses", "pause"))
+            # un estado que se comprueba (si la comprobación llega después: _recheck_auth, _take_keys_loose)
+            keep = ("held", "witness", "node", "x25519") + (() if unverifiable else KEYS_LOOSE)
             self.auth["keys"] = {k: v for k, v in d["keys"].items() if k in keep}
         # tmpleak4: las llaves que aún tienen que reaprender su contador (de un arranque que no pudo recuperarlo); solo
         # endurece, así que vale también de un estado que no se puede comprobar
@@ -6426,6 +6427,22 @@ class Keeper:
             self._relearn_keys()
             self.cfg_refresh = True
 
+    def _take_keys_loose(self, keys) -> None:
+        """0.1.2 (gatesign): de un estado comprobado después de arrancar (_recheck_auth), lo de las llaves que afloja
+        (KEYS_LOOSE). Lo que el gate apuntó mientras esperaba (una llave del registro nueva, un testigo emparejado, una
+        pausa firmada) manda sobre lo del estado, que es de antes."""
+        if not (isinstance(keys, dict) and keys.get("held") is True):
+            return
+        cur = dict(self.auth["keys"]) if isinstance(self.auth.get("keys"), dict) else {}
+        for name in KEYS_LOOSE:
+            if name not in keys:
+                continue
+            if name == "witnesses" and isinstance(keys[name], dict):
+                cur[name] = {**keys[name], **(cur.get(name) if isinstance(cur.get(name), dict) else {})}
+            elif name not in cur:
+                cur[name] = keys[name]
+        self.auth["keys"] = cur
+
     def _recheck_auth(self, now: float | None = None) -> None:
         """A1: el estado que no se pudo comprobar al arrancar (el TPM no contestaba), otra vez, cada AUTH_RECHECK_S.
         Si resulta bueno, se levanta la espera de lo remoto, se toman sus contadores sk- y lo del disco se mira frente a
@@ -6505,6 +6522,7 @@ class Keeper:
                 self.auth["tpm_origins"] = d["tpm_origins"]
             if isinstance(d.get("unit_limits"), dict) and not self.auth.get("unit_limits"):
                 self._take_unit_limits(d["unit_limits"])   # los topes aceptados, comprobados ahora
+            self._take_keys_loose(d.get("keys"))   # gatesign: lo de las llaves que afloja, comprobado ahora
             # A1: lo del disco frente a lo sellado ya comprobado (las cuentas incluidas); después, los secretos de
             # esas cuentas frente a las huellas (U1: _totp_check y, abajo, _totp_settle)
             self._after_waiting(verdict, d, now)
@@ -10569,6 +10587,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("nothing of Arx deletes it: someone with root may be trying to make Arx start over "
                                   "with a key they can read"),
                         "fp_key": f"self_tamper|keyback|{e.get('key')}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_key_unrestored":   # 0.1.2 (gatesign): desapareció con el gate en marcha y no pudo reponerla
+            out.append({"sev": "crit", "kind": "self_tamper", "item": str(e.get("key") or "?")[:40],
+                        "detail": tr("Arx's key {key} disappeared while its gate was running, and the gate could not put "
+                                     "it back ({why}): it keeps trying", key=str(e.get("key") or "?")[:40],
+                                     why=str(e.get("why") or "?")[:40]),
+                        "why": tr("nothing of Arx deletes it: someone with root may be trying to make Arx start over "
+                                  "with a key they can read"),
+                        "fp_key": f"self_tamper|keyfail|{e.get('key')}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_key_replaced":   # 0.1.2 (gatesign): una llave que firma apareció distinta de la que tenía
             out.append({"sev": "crit", "kind": "self_tamper", "item": str(e.get("key") or "?")[:40],
                         "detail": tr("Arx's signing key {key} is not the one its gate held: it was deleted or "
