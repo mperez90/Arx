@@ -10161,11 +10161,12 @@ ES = {
         "gate de Arx: {path} se borró con el gate en marcha; vuelve a arrancar",
     "{path} was deleted while Arx's gate ran; the gate started again":
         "{path} se borró con el gate de Arx en marcha; el gate volvió a arrancar",
-    "there is something mounted over {paths} (another filesystem, or another directory of the same one), where Arx "
-    "keeps its state: it was not expected, and Arx neither takes it nor reads or writes in it; it goes on with its own "
-    "directory":
-        "hay algo montado sobre {paths} (otro sistema de ficheros, u otro directorio del mismo), donde Arx guarda su "
-        "estado: no se esperaba, y Arx no lo toma ni lee ni escribe en él; sigue con su propio directorio",
+    "there is something mounted over {paths} (another filesystem, another directory of the same one, or something "
+    "mounted inside it), where Arx keeps its state: it was not expected, and Arx neither takes it nor reads or writes "
+    "in it; it goes on with its own directory":
+        "hay algo montado sobre {paths} (otro sistema de ficheros, otro directorio del mismo, o algo montado dentro), "
+        "donde Arx guarda su estado: no se esperaba, y Arx no lo toma ni lee ni escribe en él; sigue con su propio "
+        "directorio",
     "nothing legitimate mounts something over Arx's directories while it runs: look at who mounted it and what is in it":
         "nada legítimo monta algo sobre los directorios de Arx mientras está en marcha: mira quién lo montó y qué hay "
         "en él",
