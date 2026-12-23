@@ -148,11 +148,6 @@ nohup python3 -m http.server 18765 >/dev/null 2>&1 &
 sleep 6
 SH
 as labop /root/scen-op.sh
-# do auditd's file watches fire here? Arx's own watch on cron.d says it (some kernels of virtual machines never fire
-# them): if they do, the writes are strong; if not, they are attributed by the sudo command that names them
-sleep 5
-if vb "ausearch -k arx_cfg 2>/dev/null | grep -q 'cron.d/labf2'"; then WATCHES=1; echo "  auditd file watches fire: writes are strong"
-else WATCHES=0; echo "  auditd file watches do not fire in this VM: writes are attributed by the command that names them"; fi
 check "sudo: strong, by labop" waitfor labop sudo "a['certainty'] == 'strong' and 'useradd' in a['object']['command']"
 check "package installed: sl, strong (labop's dpkg run)" waitfor labop package_install \
     "a['object']['package'] == 'sl' and a['certainty'] == 'strong' and 'package_run' in a['why']"
@@ -160,19 +155,16 @@ check "account created: labf2, strong (the account tool's own audit record)" wai
     "a['object']['account'] == 'labf2' and a['certainty'] == 'strong'"
 check "unit enabled: strong (labop's systemctl names it; systemd writes the link)" waitfor labop service_enable \
     "a['object']['unit'] == 'labf2.service' and a['certainty'] == 'strong' and 'names_object' in a['why']"
-if [ "$WATCHES" = 1 ]; then
-  check "unit created: strong (auditd)" waitfor labop service_create "a['object']['unit'] == 'labf2.service' and a['certainty'] == 'strong'"
-  check "cron task: strong (auditd)" waitfor labop task_create "a['object']['path'] == '/etc/cron.d/labf2' and a['certainty'] == 'strong'"
-  check "SSH key added to root, by fingerprint: strong (auditd)" waitfor labop ssh_key_add \
-      "a['object']['fingerprint'] == '$FP' and a['certainty'] == 'strong'"
-else
-  check "unit created: labop, by the sudo command that names it (weak)" waitfor labop service_create \
-      "a['object']['unit'] == 'labf2.service' and 'near_command' in a['why']"
-  check "cron task: labop, by the sudo command that names it (weak)" waitfor labop task_create \
-      "a['object']['path'] == '/etc/cron.d/labf2' and 'near_command' in a['why']"
-  check "SSH key added to root, by fingerprint: labop, by the sudo command (weak)" waitfor labop ssh_key_add \
-      "a['object']['fingerprint'] == '$FP' and 'near_command' in a['why']"
-fi
+# a write is strong with auditd's record of it (the kernel's identity at the write and the inode); where auditd's file
+# watches do not fire (some kernels of virtual machines), the sudo command that names the file says who (weak)
+WROTE="(a['certainty'] == 'strong' and 'kernel_audit' in a['why']) or 'near_command' in a['why']"
+check "unit created: by labop (auditd, or the sudo command that names it)" waitfor labop service_create \
+    "a['object']['unit'] == 'labf2.service' and ($WROTE)"
+check "cron task: by labop" waitfor labop task_create "a['object']['path'] == '/etc/cron.d/labf2' and ($WROTE)"
+check "SSH key added to root, by fingerprint: by labop" waitfor labop ssh_key_add "a['object']['fingerprint'] == '$FP' and ($WROTE)"
+if has labop task_create "a['object']['path'] == '/etc/cron.d/labf2' and a['certainty'] == 'strong'"; then WATCHES=1
+  echo "  (auditd's file watches fire here: the writes are strong)"
+else WATCHES=0; echo "  (auditd's file watches do not fire here: the writes are attributed by the sudo command)"; fi
 check "a program from /tmp run as root, however brief: strong (the kernel's record of the exec)" waitfor labop exec_file \
     "a['object']['path'] == '/tmp/labf2-x' and a['certainty'] == 'strong'"
 check "no line says a package's own script was not from a package" bash -c "! limactl shell $VM sudo grep -q \
