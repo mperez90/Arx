@@ -17,6 +17,14 @@ on:
 permissions:
   contents: read
 
+# En una rama de trabajo, un push nuevo reemplaza la ejecución del anterior: solo interesa el último commit, y así la
+# cola no se llena. En la rama principal, las de versión, las etiquetas y a mano, cada ejecución termina.
+concurrency:
+  group: >-
+    build-${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp'
+    || startsWith(github.ref_name, 'release/')) && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 # Pruebas privadas: parte de la suite (tests/, lab/ y las del Worker) vive en un repositorio privado con la misma forma
 # que este. Los jobs test, test-el, worker y lab lo descargan con una llave de despliegue de solo lectura (secreto
 # ARX_PRIVATE_TESTS_KEY; el repositorio, la variable ARX_PRIVATE_TESTS_REPO o <dueño>/Arx-pruebas), solo en push y
