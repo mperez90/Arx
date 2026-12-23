@@ -333,9 +333,6 @@ TasksMax=64
 """
 
 
-GATE_CGROUP_PROCS = "/sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs"
-
-
 def revive_unit_text() -> str:
     """Solo si quedó en fallo (el guardián o el gate): una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
     escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
@@ -343,7 +340,6 @@ def revive_unit_text() -> str:
     falla (warning o más) sigue saliendo, y el arranque de arx.service lo escribe su propia unidad. `SyslogLevel=warning`:
     lo que escriba systemctl si reanimar falla llega como aviso y no lo calla ese tope (B6 de la revisión)."""
     systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
-    sh = runcmd.tool("sh") or "/bin/sh"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
 # Only order (see arx.service): when its timer starts it, it pulls in nothing else.
@@ -356,12 +352,12 @@ Before=shutdown.target
 Type=oneshot
 LogLevelMax=notice
 SyslogLevel=warning
-# The guard and the gate (the gate may not be installed: its lines may fail without stopping the rest). The gate only
-# if no process is left in its cgroup: one that refused its stop keeps running there, and another would leave at once.
+# The guard and the gate (the gate may not be installed: its lines may fail without stopping the rest). A second gate
+# leaves by itself, as a success, if one that refused its stop still holds the socket.
 ExecCondition={systemctl} is-failed -q arx.service arx-gate.service
 ExecStart=-{systemctl} reset-failed arx-gate.service
 ExecStart={systemctl} reset-failed arx.service
-ExecStart=-{sh} -c 'grep -q . {GATE_CGROUP_PROCS} 2>/dev/null || exec {systemctl} start arx-gate.service'
+ExecStart=-{systemctl} start arx-gate.service
 ExecStart={systemctl} start arx.service
 """
 
@@ -1332,7 +1328,8 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
                                           "to stop it.", detail=detail, host=socket.gethostname()), notify_send)
     for a in (anchor or {}).get("all") or []:
         try:
-            selfprotect.ask_gate({"op": "stop_anchor_seen", "seq": a["id"], "aux": a["aux"], "digest": a["digest"]},
+            selfprotect.ask_gate({"op": "stop_anchor_seen", "seq": a["id"], "aux": a["aux"],
+                                  "digest": bytes(a.get("digest") or b"").hex()},
                                  timeout=3.0)
         except Exception as _err:  # noqa: BLE001
             from arx.modules import vitals

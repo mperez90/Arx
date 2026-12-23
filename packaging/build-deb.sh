@@ -24,6 +24,7 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=
 # ARX_KEYRING_ASC: solo para los labs (lab/chain-lab.sh: paquetes con la llave del lab, revisión O-H12)
 KEYRING_ASC="${ARX_KEYRING_ASC:-$ROOT/packaging/arx-archive-keyring.asc}"
 VERSION="${1:-$(python3 -c "import sys; sys.path.insert(0, '$ROOT/src'); import arx; print(arx.__version__)" 2>/dev/null || echo 0.0.1)}"
+PYVER="$VERSION"
 # 0.0.9rc1 (Python) → 0.0.9~rc1 (Debian): una candidata se ordena antes que su versión final
 VERSION="$(printf '%s' "$VERSION" | sed -E 's/(a|b|rc)([0-9]+)$/~\1\2/')"
 MAINTAINER="${ARX_MAINTAINER:-Advanced Systems Laboratories <mperez90@users.noreply.github.com>}"
@@ -100,6 +101,9 @@ EOF
 cat > "$PKG/DEBIAN/preinst" <<'EOF'
 #!/bin/sh
 set -e
+# 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
+# versión, ahora. La quita el postinst
+mkdir -p /run/arx 2>/dev/null && printf '%s\n' "@ARX_PY_VERSION@" > /run/arx/package-transaction 2>/dev/null || true
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
 # 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado».
@@ -192,7 +196,8 @@ ARXRESCUE
 fi
 exit 0
 EOF
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/preinst" && rm -f "$PKG/DEBIAN/preinst.bak"
+sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst" \
+  && rm -f "$PKG/DEBIAN/preinst.bak"
 # gatefix: el auxiliar que para un arx-gate anterior a 0.1.2, en base64 (líneas de 76: ni $ ni comillas ni %)
 python3 - "$PKG/DEBIAN/preinst" "$ROOT/packaging/gate-rescue.py" <<'PY'
 import base64, sys
@@ -222,6 +227,11 @@ MARK=/run/arx/package-upgrade-active
 # permiso). Nada se sustituyó, y refresh-maintenance reiniciaba arx-gate: un reinicio sin explicación (aviso alto) y
 # unos segundos en los que el gate no contesta, justo cuando el dueño va a pedir el permiso (lab de systemd, 0.1.2).
 case "$1" in abort-remove|abort-deconfigure) exit 0 ;; esac
+# 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
+# de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
+if [ -d /etc/arx ]; then
+  /usr/bin/arx migrate-state || true
+fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
@@ -235,6 +245,7 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     rm -f "$MARK"
   fi
 fi
+rm -f /run/arx/package-transaction
 cat <<'MSG'
 
 Arx installed. To put it on guard:
@@ -309,6 +320,7 @@ set -e
 # B71: si el unpack falla después de que preinst parara a Arx, dpkg llama a este postrm con abort-upgrade. Lo
 # desempaquetado nunca reemplazó los ficheros viejos (medido: en este punto el zipapp en disco es el anterior),
 # así que se vuelve a arrancar el Arx que corría. Al venir de ≤0.0.8, su postinst abort-upgrade no lo haría.
+case "$1" in abort-upgrade|abort-install) rm -f /run/arx/package-transaction ;; esac
 if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d /run/systemd/system ]; then
   if systemctl start arx.service; then
     rm -f /run/arx/package-upgrade-active

@@ -120,6 +120,7 @@ def _record(sf: StateFile, path: Path) -> None:
 _ENTRIES = (
     StateFile(".corrupt-event-{}.json", "config"),            # un fichero dañado que vio la CLI: lo recoge el guardián
     StateFile(".reserve", "response", shape="bin"),           # el espacio de reserva para escribir con el disco lleno
+    StateFile(".state-migrated", "state_migrate", shape="text"),   # la versión que ya pasó lo vigilado a forma estricta
     StateFile(".run", "config", shape="dir"),
     StateFile(".{}.lock", "config", shape="lock"),            # los cerrojos de config.locked (state, accounts, …)
     StateFile("act", "response", shape="dir"),                # los cerrojos por hallazgo, si no hay /run
@@ -211,8 +212,8 @@ _ENTRIES = (
     StateFile("logchain-certs.jsonl", "logchain", shape="jsonl"),
     StateFile("logchain-keysteps.json", "logchain"),
     StateFile("logchain.json", "logchain"),
-    StateFile("logchain.key", "logchain", shape="bin"),
-    StateFile("logchain.sign", "logchain", shape="bin"),
+    StateFile("logchain.key", "logchain", shape="bin", kernel_guarded=True),
+    StateFile("logchain.sign", "logchain", shape="bin", kernel_guarded=True),
     StateFile("maintainers.pinned", "selfprotect", shape="bin"),
     StateFile("maturation-hwm.json", "baseline", run_overlay=True),
     StateFile("memory-restarts.json", "vitals"),   # reinicios por memoria (sobreviven al reinicio)
@@ -223,8 +224,8 @@ _ENTRIES = (
     StateFile("netnew.json", "netnew"),
     StateFile("network_peer.json", "peers"),
     StateFile("nft-migration.json", "response"),
-    StateFile("node.key", "consensus", shape="bin"),
-    StateFile("node.x25519", "peers", shape="bin"),
+    StateFile("node.key", "consensus", shape="bin", kernel_guarded=True),
+    StateFile("node.x25519", "peers", shape="bin", kernel_guarded=True),
     StateFile("notify_mute.json", "notify"),
     StateFile("notify_status.json", "notify", run_overlay=True),
     StateFile("obstime.json", "obstime"),
@@ -292,7 +293,7 @@ _ENTRIES = (
     StateFile("watch.json", "guard", run_overlay=True),
     StateFile("webroots.json", "webroots", run_overlay=True),
     StateFile("witness", "witness_server", shape="dir"),
-    StateFile("witness.key", "witness", shape="bin"),
+    StateFile("witness.key", "witness", shape="bin", kernel_guarded=True),
     StateFile("witness_pause.json", "witness"),
     StateFile("witness_state.json", "witness", run_overlay=True),
     StateFile("{}.tpmkey", "tpmseal", shape="bin"),
@@ -341,8 +342,13 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 # Solo los nombres que escribe Arx (revisión B5): los dos ficheros, el apartado con el nombre de su conjunto fijado
 # (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
 # (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
-_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|"
-                           r"\.(?:gate-totp\.json|tpm-auth\.key)\.\d+(?:\.[0-9a-f]{8})?\.(?:tmp|old))$")
+# 0.1.2 (gatesign): y las llaves de Arx que tiene el gate (witness.key, node.key, node.x25519, logchain.key,
+# logchain.sign) con sus escrituras a medio hacer (.<nombre>.<pid>.tmp)
+_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|witness\.key|node\.key|"
+                           r"node\.x25519|logchain\.(?:key|sign)|"
+                           r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
+                           r"(?:\.[0-9a-f]{8})?"
+                           r"\.(?:tmp|old))$")
 
 
 def _guarded_name(filename: str) -> bool:

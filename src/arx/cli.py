@@ -1388,12 +1388,21 @@ def main(argv: list[str] | None = None) -> int:
             return _arsenal_cli.run(args) or 0
         p.print_help()
         return 1
-    return handlers[args.cmd](args) or 0
+    from arx import config
+    try:
+        return handlers[args.cmd](args) or 0
+    except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
+        print("⛔ " + str(e))
+        return 1
 
 
 def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
+    from arx import state_migrate
+    if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
+        raise SystemExit(state_migrate.command())
+    state_migrate.ensure()                   # y cualquier proceso como root, una vez por versión, antes de leer nada
     raise SystemExit(main())
 
 

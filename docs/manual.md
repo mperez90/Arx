@@ -1009,6 +1009,7 @@ firewall does not give the channel back: Arx puts it back. Brute-force sources a
 ```bash
 sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
+sudo arx unblock <network>     # lift the brake on a whole network (such as 2001:db8:1:2::/64)
 ```
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
@@ -1019,6 +1020,18 @@ in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked:
 that. A network is never blocked whole if it is private, holds an address of this server or of your session, is out of
 bounds, or someone this server knows logged in from it. Use this for a false positive you do not want to wait for. To
 stop it coming back, `arx accept <id>`.
+
+A tip if you administer from a network with other devices (an office, a home with several devices): reuse your SSH
+connection with `ControlMaster` and `ControlPersist`. Later sessions travel over the connection that is already open
+and authenticated, and what other devices on your network do does not cut it. In `~/.ssh/config` on the machine you
+connect from:
+
+```
+Host my-server
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
 
 ### 7.6 `arx unlock`: locked accounts
 
@@ -3035,9 +3048,9 @@ sudo arx witness verify <server>             # check its copy of that server's l
 On each server to protect:
 
 ```bash
-sudo arx witness add https://witness:8445 --pin <sha256> --code <code>   # pair (printed by `pair`)
+sudo arx witness add https://witness:8445 --pin <sha256> --code <code> --key <key>   # pair (account; printed by `pair`)
 sudo arx witness status                      # witnesses, last beat accepted, how much log was sent
-sudo arx witness test                        # a beat now
+sudo arx witness test                        # a beat now (account)
 sudo arx witness pause 30m --reason "kernel upgrade"   # you are going to stop Arx (account; at most 24 h)
 sudo arx witness pause --end
 sudo arx witness deadman https://hc-ping.com/<uuid>     # optional: a dead-man URL called on each healthy beat
@@ -3049,6 +3062,14 @@ number that only grows (nothing can be replayed), the boot id, when the guard la
 and the head of the sealed incident log. The **new lines of the log travel with it**, and anything high or
 critical leaves in seconds, not at the next minute. When Arx stops, its last beat says why: a restart, a
 shutdown, your declared pause, its uninstall, or a stop nobody announced.
+
+The keys Arx signs with (the beat, the Arx network and the sealed incident log) live with **Arx's gate**
+(`arx-gate.service`): with self-protection on, the kernel lets only the gate open them, and the gate signs what the
+guard, the last beat of a stop and the commands above ask for, each with its account permission. When Arx is
+removed with a removal permit (`arx authorize-upgrade --remove`), the last beat carries that permit, signed by the
+gate: the witness reports the uninstall with the account that allowed it, and an uninstall without one as critical.
+The witness has its own key (`--key`, printed by `arx witness pair`): if the same server is installed again and
+paired with it, the witness tells it, signed, what it saw of the previous Arx.
 
 The witness alerts through its own Arx channels (Telegram or webhook of that host; always in its journal) when a
 server **goes silent** for 3 minutes (stopped, frozen, cut off, down), when **Arx stops** without being a
@@ -3475,7 +3496,8 @@ sudo arx protect off             # turn it off (account)
 With self-protection on, the limits of Arx's units (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) are the ones
 they declare, or the ones an account accepted with `arx protect limits`: systemd only applies other values with the
 window of an account, a drop-in Arx did not put is removed, and a limit on the slice above (system.slice) lower than
-what Arx needs is put back. Each of these is a critical alert.
+what Arx needs is put back. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
+has a floor below which they are not accepted (what it needs to do its work, and never below what it uses now).
 
 An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
 

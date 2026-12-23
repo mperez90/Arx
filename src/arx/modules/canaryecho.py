@@ -363,6 +363,40 @@ def _keys_mode(blob: bytes | None) -> str | None:
 
 
 _ring_cache: dict = {"stamp": None, "ring": None}
+RING = "arx-canary-keys"
+RING_TIMEOUT_S = 10.0          # sellar o abrir con el TPM tarda; un gate ocupado contesta un poco después
+RING_REPLY_MAX = 1 << 20
+
+
+def _ask_ring(op: str, data: bytes) -> bytes:
+    """El gate sella o abre el llavero con el TPM: el valor de autorización (tpm-auth.key) solo lo lee el gate
+    (rev-gatepin14, U2). Si no contesta, SealUnavailable (se aplaza, como un TPM que no contesta); si dice que no abre,
+    SealGone."""
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": op, "data": base64.b64encode(bytes(data)).decode("ascii")},
+                             timeout=RING_TIMEOUT_S, limit=RING_REPLY_MAX)
+    if isinstance(r, dict) and r.get("ok") and isinstance(r.get("data"), str):
+        try:
+            return base64.b64decode(r["data"], validate=True)
+        except ValueError:
+            pass
+    elif isinstance(r, dict) and r.get("why") == "invalid":
+        raise tpmseal.SealGone("the canary keyring does not open on this machine")
+    raise tpmseal.SealUnavailable("the gate did not seal or open the canary keyring now")
+
+
+def _ring_open(blob: bytes) -> bytes:
+    """El llavero abierto: uno sellado con el TPM, por el gate; uno en claro, aquí."""
+    if tpmseal.sealed_kind(blob) != "tpm2":
+        return tpmseal.unseal(RING, blob)
+    return _ask_ring("ring_open", blob)
+
+
+def _ring_seal(data: bytes) -> bytes:
+    """El llavero sellado: con TPM, por el gate; sin él, en claro, aquí."""
+    if not tpmseal.available():
+        return tpmseal.seal(RING, data)
+    return _ask_ring("ring_seal", data)
 
 
 def keyring() -> dict:
@@ -393,7 +427,7 @@ def _read_keyring() -> dict:
         blob = None
     mode = _keys_mode(blob)
     try:
-        d = json.loads(tpmseal.unseal("arx-canary-keys", blob)) if blob is not None else {}
+        d = json.loads(_ring_open(blob)) if blob is not None else {}
     except tpmseal.SealUnavailable:   # fusión con L3 (A1): el TPM no contesta AHORA: ni se recuerda ni se toma por roto
         return {"keys": {}, "current": None, "mode": mode, "unavailable": True}
     except ValueError:
@@ -412,8 +446,8 @@ def _write_keyring(ring: dict) -> str:
     Verificación de la pista, T1: nunca baja de nivel. Si el que hay va sellado con el TPM y el sellado nuevo sale en
     claro (un fallo pasajero del TPM o de su gestor), no se escribe: se queda el viejo y se lanza OSError."""
     try:
-        blob = tpmseal.seal("arx-canary-keys", json.dumps({"v": 1, "keys": ring["keys"], "current": ring["current"]},
-                                                          sort_keys=True).encode())
+        blob = _ring_seal(json.dumps({"v": 1, "keys": ring["keys"], "current": ring["current"]},
+                                     sort_keys=True).encode())
     except ValueError as e:   # fusión con L3 (A1): con TPM, un fallo al sellar ya no sale en claro: se reintenta después
         raise OSError(f"the TPM did not seal the canary key: {e}"[:200]) from None
     try:
@@ -963,8 +997,12 @@ def collect_tickets(ident: dict, net: str, url: str | None = None, post=None, no
     st0 = load()
     if not isinstance(st0.get("ticket_pk"), dict) or not st0.get("ticket_pending"):
         return 0   # nada pedido: ni una petición
-    req = {"node": ident["node"], **consensus.seal({"ctx": "arx-req-v1", "net": net, "path": "/canary/v1/mytickets",
-                                                    "at": int(now), "node": ident["node"]}, ident["secret"])}
+    obj = {"ctx": "arx-req-v1", "net": net, "path": "/canary/v1/mytickets", "at": int(now), "node": ident["node"]}
+    try:
+        sealed = consensus.seal(obj, ident["secret"]) if ident.get("secret") else consensus.node_seal(obj)
+    except Exception:  # noqa: BLE001 - 0.1.2 (gatesign): sin firma del gate, en la vuelta siguiente
+        return 0
+    req = {"node": ident["node"], **sealed}
     try:
         status, resp = (post or _post)((url or ECHO_URL).rstrip("/") + "/canary/v1/mytickets", req)
     except (urllib.error.URLError, OSError, ValueError, TimeoutError):

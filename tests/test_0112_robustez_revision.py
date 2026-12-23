@@ -413,7 +413,7 @@ class Corruption(Base):
         p.write_bytes(b'{"accounts": {"ana"')                                     # se daña
         self.assertEqual(accounts.load()["accounts"], {})
         self.assertTrue(accounts.lost())                                          # falla cerrado: nada se autoriza
-        self.assertFalse(p.exists())
+        self.assertEqual(p.read_bytes(), b'{"accounts": {"ana"')                  # U1: se queda donde está
         self.vitals.check_state()
         got = self.vitals.take_findings()
         self.assertEqual([(f["kind"], f["sev"]) for f in got], [("state_corrupt", "crit")])
@@ -725,6 +725,8 @@ SOFT_CALLS = {
     "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",
+    # Z1: las direcciones de un freno de /64 levantado a mano; sin disco, alguna podría volver a ponerlo como antes
+    "modules/response.py:note_lifted64",
     "modules/response.py:remind_decisions", "modules/response.py:_never_block_ips",
     "modules/response.py:note_own_write", "modules/response.py:_save_pending",
     "modules/guard.py:_spend_budget", "modules/guard.py:persist_watch_status", "modules/guard.py:_ai_notices",

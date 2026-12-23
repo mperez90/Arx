@@ -175,6 +175,9 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def accept_ok(self):
             return False
 
+        def config_in_force(self, current):   # como el de verdad sin cuentas: lee la configuración (y puede fallar)
+            return config.load_config() or current
+
     class Tracker:
         def __init__(self, *a, **k):
             pass
@@ -826,7 +829,7 @@ class AStuckWriterIsSaid(_Env):
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"writer": {"stuck_since": 1.0, "queued": 1}}), \
                 mock.patch.object(selfprotect, "gate_restart_findings", lambda st: []), \
                 mock.patch.object(selfprotect, "self_identity_findings", lambda: []), \
-                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg: []):
+                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg, *a, **k: []):
             self.assertEqual([x["kind"] for x in selfprotect.keep_dropin(None)], ["gate_writer_stuck"])
 
     def test_the_gate_hands_its_writer_to_the_keeper(self):

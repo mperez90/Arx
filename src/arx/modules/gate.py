@@ -57,7 +57,7 @@ import sys
 import threading
 import time
 
-from arx import config, runcmd
+from arx import config, runcmd, tpmseal
 from arx.i18n import tr
 from arx.modules import procid, statsig, vitals
 from arx.textio import textlines, textread
@@ -108,7 +108,8 @@ RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, e
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
-STOP_TOTAL_S = 4.0             # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=5s)
+LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
+STOP_TOTAL_S = 12.0            # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=15s)
 WRITER_STOP_S = 1.0            # al parar, lo que se espera al escritor tras soltar los grupos (una vuelta: milisegundos)…
 FINAL_WRITES_S = 0.5           # …dejando esto, dentro de STOP_TOTAL_S, a lo último que escribe el hilo principal
 WRITER_RETRY_S = 5.0           # el estado que no se pudo guardar, otra vez como pronto a los 5 s (no en cada evento)
@@ -694,6 +695,34 @@ class _Stop(threading.Event):
         super().set()
 
 
+class StopClock:
+    """Lo que tarda cada tramo de la parada del gate: lo dice en una línea al diario al irse (o, si sale por el tope,
+    hasta dónde llegó), para que su tope y el de su unidad casen con lo que se mide."""
+
+    def __init__(self, now=time.monotonic):
+        self.now = now
+        self.t0 = now()
+        self.parts: list = []
+        self.current: str | None = None
+
+    @contextlib.contextmanager
+    def part(self, name: str):
+        t = self.now()
+        self.current = name
+        try:
+            yield
+        finally:
+            self.parts.append((name, self.now() - t))
+            self.current = None
+
+    def text(self) -> str:
+        return ", ".join(f"{n} {d:.2f} s" for n, d in self.parts) or "—"
+
+
+def _part(clock, name: str):
+    return clock.part(name) if clock is not None else contextlib.nullcontext()
+
+
 def _stop_deadline(g) -> float:
     """Hasta cuándo puede durar la parada (monotónico): STOP_TOTAL_S desde que se pidió."""
     at = getattr(g.stop, "at", None)
@@ -827,6 +856,21 @@ class Gate:
                 with contextlib.suppress(OSError):
                     sec.prune_ids()
         bpf.close()
+
+    def bpf_exit_pins(self, reason: str | None) -> None:
+        """Lo primero al salir con permiso (o sin nadie más en el conjunto): quitar lo fijado del backend y sus ids,
+        mientras el gate sigue registrado en el conjunto (después, bpf_exit suelta los descriptores, que puede tardar)."""
+        bpf = self.bpf
+        if bpf is None or reason not in ("window", "off", "remove", "alone") or not getattr(bpf, "pinned", None):
+            return
+        try:
+            bpf.unpin()
+        except OSError as e:
+            self.bpf_pin_why = f"unpin: {type(e).__name__}: {str(e)[:160]}"
+        sec = getattr(getattr(self, "keeper", None), "sec", None)
+        if sec is not None:
+            with contextlib.suppress(OSError):
+                sec.prune_ids()
 
     def bpf_exit(self, reason: str | None) -> None:
         """Al salir: con permiso (la ventana de una cuenta, la protección apagada, quitar o bajar Arx) lo fijado también
@@ -2028,6 +2072,10 @@ def _no_gil_holding_spawn() -> None:
 _notify_sock: list = [None]   # rc12: un socket para todos los latidos (antes, uno nuevo cada 2 s)
 
 
+READY_HANDOVER_S = 10.0   # rev-gatepin15: lo más que espera a que le pasen su conjunto antes de darse por listo
+READY_POLL_S = 0.5        # rev-gatepin16 (R1): cada cuánto, mientras tanto, mira si ya lo tiene
+
+
 def _sd_notify(msg: str) -> None:
     addr = os.environ.get("NOTIFY_SOCKET")
     if not addr:
@@ -2421,9 +2469,10 @@ class HeldSliceLimits:
             self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
         if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
             return
-        self._key, self.at = key, now
-        self.floor = selfprotect.arx_floor(accepted)
-        self.skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        floor = selfprotect.arx_floor(accepted)
+        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        # la marca, después de calcular: un fallo no deja el suelo vacío hasta la vuelta de dentro de un minuto
+        self.floor, self.skip, self._key, self.at = floor, skip, key, now
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -2595,6 +2644,21 @@ def _take_stop_signal(g) -> bool:
     return g.stop.is_set()
 
 
+def _decided_to_leave(g) -> None:
+    """El gate se va (su parada la aceptó él: su política, un apagado, la ventana o el paquete) y ya dejó el conjunto
+    de los secretos: su latido en el núcleo vence ya (SelfGuard.leaving). Así, si la salida pasa del TimeoutStopSec de
+    la unidad, el SIGKILL de pid 1 pasa en vez de negarse a un proceso que ya se está yendo (y systemd no se queda en
+    «stop-sigterm» con él). Después de dejar el conjunto, nunca antes: un SIGKILL antes lo dejaría sin nadie vivo."""
+    sg = getattr(getattr(g, "keeper", None), "sg", None)
+    if sg is None or getattr(g, "leaving_marked", False):
+        return
+    g.leaving_marked = True
+    try:
+        sg.leaving()
+    except Exception as _err:  # noqa: BLE001 - la parada sigue igual
+        vitals.swallowed("gate._decided_to_leave", _err)
+
+
 def _cfg_sig() -> tuple:
     """La firma de lo que cambia el comportamiento del gate: la configuración y su estado (avalancha, modo visto)."""
     out = []
@@ -2680,16 +2744,22 @@ def _verifier_only(cfg: dict | None) -> int:
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
-    keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
+                                watch_path=str(config.state_dir() / "watch.json"))
+    from arx.modules import gatesign
+    keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
+        keeper.signer.close()
         keeper.abandon()
         return _gate_taken(keeper.taken_by)
     keeper.start_follow()
     keeper.sync()
+    keeper.signer.note_held()
     limits_stop = threading.Event()
     _limits_watch(keeper, limits_stop)
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
     _sd_notify("READY=1")
+    tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # ya en marcha: el TPM, menos que el watchdog
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
           flush=True)
     try:
@@ -2954,17 +3024,17 @@ def run_service(cfg: dict | None = None) -> int:
     if not selfprotect.wait_places():
         return 1                # sus directorios siguen sin montarse: systemd lo vuelve a arrancar y espera otra vez
     # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su espacio
-    # de montajes): la configuración, de su directorio y no de lo que hubiera encima
-    cfg = config.config_after_places(fallback=cfg)
+    # de montajes): la configuración, de su directorio y no de lo que hubiera encima. La que hace cumplir el gate es la
+    # avalada (Y3/U4/W4/W5: gate_config); con su directorio retenido, como si no se leyera
+    cfg = config.config_after_places(load=selfprotect.gate_config, fallback=cfg)
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
             and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
-        if keeps_verifier():
-            return _verifier_only(cfg)
+        # 0.1.2 (gatesign): aunque lo demás esté apagado, el gate sigue: tiene las llaves que firman lo que Arx dice
+        # de sí mismo (los latidos al testigo, el registro sellado, la red de Arx)
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     _barriers()
     g = Gate(cfg, mode)
@@ -2981,10 +3051,7 @@ def run_service(cfg: dict | None = None) -> int:
             config.write_json(_state_path(), st)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
-        if keeps_verifier():
-            return _verifier_only(cfg)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
     keeper = None
     writer = _Writer(g)
     reload_trouble = _Trouble()
@@ -2995,7 +3062,10 @@ def run_service(cfg: dict | None = None) -> int:
             g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
-        keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+        keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
+                                    watch_path=str(config.state_dir() / "watch.json"))
+        from arx.modules import gatesign
+        keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
@@ -3015,11 +3085,13 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.authored = g.authorship.lookup
         if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
             other, g.keeper = keeper.taken_by, None
+            keeper.signer.close()
             keeper.abandon()
             keeper = None          # lo suyo no se cierra al salir: el estado y el conjunto son del otro gate
             return _gate_taken(other)
         keeper.start_follow()
         keeper.sync()
+        keeper.signer.note_held()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
@@ -3076,13 +3148,40 @@ def run_service(cfg: dict | None = None) -> int:
             # P4a: sin sitio (o sin directorio de estado) al arrancar, el gate arranca igual: lo dice y el escritor lo
             # guarda en cuanto se pueda (la firma no quedó como guardada)
             writer.failed(e)
-        _sd_notify("READY=1")
+        # rev-gatepin15 (Q1): con su conjunto en manos de otro de Arx vivo (el guardián, o el relevo de una
+        # actualización), listo cuando lo tiene y comprobó su estado con él, con la lista del TPM rehecha: quien lo
+        # reinicia (needrestart a mitad de una actualización) espera, y lo que arranca después abre el TPM. Con tope.
+        # rev-gatepin16 (R1): esperando DENTRO del bucle (el READY lo manda él): lo retenido se contesta, el gate late y
+        # el vigía de STALL_S vale igual; mientras, lo del conjunto se mira cada READY_POLL_S en vez de cada 2 s
+        ready = {"sent": False, "at": time.monotonic() + READY_HANDOVER_S, "next": 0.0,
+                 "pending": getattr(keeper, "ready_pending", None)}
+
+        def ready_tick() -> None:
+            now_m = time.monotonic()
+            if ready["sent"] or now_m < ready["next"]:
+                return
+            ready["next"] = now_m + READY_POLL_S
+            pending = ready["pending"]
+            if callable(pending) and pending() and now_m < ready["at"]:
+                keeper.sync()
+                if pending():
+                    return
+            _sd_notify("READY=1")
+            ready["sent"] = True
+        # A1: ya en el bucle, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec), en el bucle
+        # y en los hilos que atienden peticiones (sellan con el cerrojo del estado cogido, que el bucle también necesita):
+        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir. N1 de rev-integra: antes del
+        # primer ready_tick (su keeper.sync también puede esperar al TPM)
+        tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
+        ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
         while not _take_stop_signal(g):
             with sec("gate.loop_once"):
                 g.loop_once()
+            if not ready["sent"]:
+                ready_tick()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
@@ -3132,13 +3231,14 @@ def run_service(cfg: dict | None = None) -> int:
                         g.bpf_sync()       # servicios nuevos o parados: el mapa del núcleo al día
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S
-                if sig_now == cfg_sig and not due:
+                refresh, keeper.cfg_refresh = getattr(keeper, "cfg_refresh", False), False
+                if sig_now == cfg_sig and not due and not refresh:
                     continue           # nada cambió: ni se lee la configuración ni se repasa nada
                 cfg_sig = sig_now
                 if due:
                     last_files = time.monotonic()
                 try:   # R1: solo las lecturas (la configuración y el estado); los repasos, fuera
-                    cfg_now = config.load_config() or g.cfg
+                    cfg_now = keeper.config_in_force(g.cfg)   # W4: la avalada, no la del disco (Y3: con tope)
                     new_mode = effective_mode(cfg_now)
                     cleared = float((config.read_json(_state_path(), {}) or {}).get("avalanche_cleared") or 0)
                 except OSError as e:
@@ -3176,29 +3276,54 @@ def run_service(cfg: dict | None = None) -> int:
         pass
     finally:
         g.stop.set()
+        clock = g.stop_clock = StopClock()
         # gatefix: lo primero, soltar fanotify en orden (el de permiso, con todo contestado; después los demás). Con
         # SIGTERM sin atender, el núcleo los soltaba al revés y el gate podía quedar en D para siempre (ver Gate.open)
-        g.release()
-        if g.bpf is not None:
-            reason = None
-            if keeper is not None:
-                with contextlib.suppress(Exception):
-                    reason = keeper._exit_reason()
-                    if reason == "package" and keeper.last_out():
-                        reason = "alone"
-            g.bpf_exit(reason)
+        with clock.part("fanotify"):
+            g.release()
+        reason = None
+        if keeper is not None:
+            with contextlib.suppress(Exception):
+                reason = keeper._exit_reason()
+                if reason == "package" and keeper.last_out():
+                    reason = "alone"
+        # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
+        # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
+        # registro de este gate se quedaba, ya muerto, como único titular del conjunto
+        with clock.part("pins"):
+            g.bpf_exit_pins(reason)
+        if keeper is not None:
+            with clock.part("secrets"), contextlib.suppress(Exception):
+                keeper.leave_secrets()
+        _decided_to_leave(g)
+        # el backend y el freno, a la vez que lo del Keeper: soltar cada enlace del núcleo espera un periodo de gracia, y
+        # en serie se sumaban (close_together)
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
+        early = []
+        if g.bpf is not None:
+            early.append(("backend", lambda: g.bpf_exit(reason)))
         if brake is not None:
-            brake.close()
+            early.append(("brake", brake.close))
+        side = threading.Thread(target=selfprotect.close_together, args=(early, clock), name="arx-close", daemon=True)
+        try:
+            side.start()
+        except RuntimeError:
+            selfprotect.close_together(early, clock)
+            side = None
         if (pol := getattr(g, "stop_policy", None)) is not None:
             pol.close()
         if keeper is not None:
-            keeper.close()
+            keeper.close(clock)
+        if side is not None:
+            side.join(max(0.0, _stop_deadline(g) - time.monotonic()))
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
         # un minuto después (cuando el proceso ya salió, o en el directorio de estado de otro); y lo que quede, aquí
         try:
-            writer.finish()
+            with clock.part("writer"):
+                writer.finish()
         finally:
+            print(tr("▸ gate: stopped in {s} s ({parts})", s=f"{clock.now() - clock.t0:.2f}", parts=clock.text()),
+                  flush=True)
             g.finished.set()
     return 0
 
@@ -3215,26 +3340,71 @@ def _leave_if_final(g) -> bool:
     return True
 
 
+def _say_where(g) -> None:
+    """Saliendo por el tope: hasta dónde llegó la parada (StopClock), al diario."""
+    clock = getattr(g, "stop_clock", None)
+    if clock is None:
+        return
+    print(tr("  gate: the stop got through {parts}; it was in {now}", parts=clock.text(), now=clock.current or "—"),
+          flush=True)
+
+
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     """El vigía, ya pedido parar: True si el bucle empezó a soltar los grupos en STOP_BUDGET_S, acabó en
     RELEASE_BUDGET_S y lo que viene después (esperar al escritor, lo último que se escribe) terminó dentro de los
     STOP_TOTAL_S de la parada. Si no suelta los grupos, los suelta él (el de permiso: nada queda pendiente) y sale; si
     lo último se cuelga, sale sin ello (los grupos ya están sueltos): así systemd nunca llega a su SIGKILL
-    (TimeoutStopSec=5s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
+    (TimeoutStopSec=15s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         finished = getattr(g, "finished", None)
-        if finished is None or finished.wait(max(0.0, _stop_deadline(g) - time.monotonic())):
+        if finished is None:
+            return True
+        deadline = _stop_deadline(g)
+        reserve = LEAVE_RESERVE_S if getattr(getattr(g, "keeper", None), "sec", None) is not None else 0.0
+        if finished.wait(max(0.0, deadline - time.monotonic() - reserve)):
+            return True
+        _leave_secrets_before_exit(g)
+        if finished.wait(max(0.0, deadline - time.monotonic())):
             return True
         print(tr("⚠ gate: its last writes took too long; leaving without them"), flush=True)
+        _say_where(g)
         exit_(0 if getattr(g, "stop_signal", None) else 4)
         return False
     from arx.modules import fanfd
     fd = g.releasing if g.releasing >= 0 else g.fd
     print(tr("⚠ gate: stopping took too long; letting go of the permission group and leaving"), flush=True)
+    _say_where(g)
     if fd >= 0:
         fanfd.retire(fd)
+    _leave_secrets_before_exit(g)
     exit_(0 if getattr(g, "stop_signal", None) else 4)
     return False
+
+
+LEAVE_RESERVE_S = 1.2          # con el conjunto aún sin dejar, lo que el vigía guarda de STOP_TOTAL_S para dejarlo…
+LEAVE_GRACE_S = 0.5            # …y lo que puede pasar de STOP_TOTAL_S haciéndolo (TimeoutStopSec=15s: queda margen)
+
+
+def _leave_secrets_before_exit(g) -> None:
+    """Lab de relevo-r2: el vigía sale sin el `finally` del bucle, y con él se iba sin dejar el conjunto de los
+    secretos (gate y guardián parados juntos: el registro de este gate se quedaba, ya muerto, como único titular, y el
+    gate siguiente lo esperaba hasta reiniciar el servidor). Aquí se deja como al salir en orden (Keeper.leave_secrets:
+    según por qué se va), en otro hilo y hasta el tope de la parada más LEAVE_GRACE_S: si se cuelga, se sale igual."""
+    keeper = getattr(g, "keeper", None)
+    if keeper is None or getattr(keeper, "sec", None) is None:
+        _decided_to_leave(g)             # sin conjunto que dejar (o ya dejado)
+        return
+    budget = max(0.0, _stop_deadline(g) - time.monotonic()) + LEAVE_GRACE_S
+
+    def leave():
+        try:
+            keeper.leave_secrets()
+        except Exception as _err:  # noqa: BLE001 - el vigía sale igual
+            vitals.swallowed("gate._leave_secrets_before_exit.leave", _err)
+    t = threading.Thread(target=leave, name="arx-gate-leave", daemon=True)
+    t.start()
+    t.join(budget)
+    _decided_to_leave(g)
 
 
 _refused_where: set = set()
@@ -3511,8 +3681,8 @@ TimeoutStartSec=30
 # Frozen or hung, systemd restarts it within 10 s.
 WatchdogSec=10s
 # SIGTERM: it answers everything pending and lets go of its groups in a safe order, in well under a second; its own
-# watchdog makes sure it is gone within 4 s, and any other way of ending is just as clean (the permission group first).
-TimeoutStopSec=5s
+# watchdog makes sure it is gone within 12 s, and any other way of ending is just as clean (the permission group first).
+TimeoutStopSec=15s
 WatchdogSignal=SIGKILL
 # A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
 CPUWeight=10000
@@ -3816,6 +3986,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                                                   kshield._journal_elevation(e["pid"])):
                 f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
+            continue
+        if action == "self_state_sealed":   # W5: el primer sellado del estado del gate, al registro encadenado
+            from arx.modules import response, selfprotect
+            if not selfprotect._chain_says_sealed():
+                response.record({"kind": selfprotect.STATE_SEALED_KIND, "sev": "info",
+                                 "fp_key": selfprotect.STATE_SEALED_KIND,
+                                 "detail": tr("Arx's gate sealed its state on this server")})
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect

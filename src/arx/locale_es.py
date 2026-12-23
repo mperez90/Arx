@@ -7486,6 +7486,123 @@ ES = {
     "arx protect revert":
         "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt  · si no "
         "fuiste tú:  sudo arx protect revert",
+    "{file} is not written the way Arx writes it (a repeated key, an overlong number or damage): self-protection did not "
+    "take it and keeps what it holds":
+        "{file} no está escrito como lo escribe Arx (una clave repetida, un número demasiado largo o un daño): la "
+        "autoprotección no lo ha tomado y se queda con lo que tiene",
+    "the accounts file is missing or cannot be read (/etc/arx/accounts.json): rebuild it from what self-protection "
+    "holds:  sudo arx protect revert":
+        "el fichero de cuentas no está o no se puede leer (/etc/arx/accounts.json): vuelve a crearlo desde lo que tiene "
+        "la autoprotección:  sudo arx protect revert",
+    "{name} is damaged or not written the way Arx reads it: Arx left it where it is and authorizes nothing with it until "
+    "it is right. To rebuild it from what self-protection holds:  sudo arx protect revert  ·  or, if the copy is "
+    "right:  sudo cp {bak} {path}":
+        "{name} está dañado o no está escrito como lo lee Arx: Arx lo ha dejado donde está y no autoriza nada con él "
+        "hasta que esté bien. Para rehacerlo desde lo que tiene la autoprotección:  sudo arx protect revert  ·  o, si "
+        "la copia está bien:  sudo cp {bak} {path}",
+    "{file} is missing although this server is governed by Arx accounts: self-protection takes no new accounts until it "
+    "is back as it was":
+        "{file} no está aunque este servidor se gobierna con cuentas de Arx: la autoprotección no toma cuentas nuevas "
+        "hasta que vuelva como estaba",
+    "Put it back as it was (the copy Arx keeps next to it, or a backup of yours): self-protection takes it back on its "
+    "own when it is exactly what it last vouched for":
+        "Vuelve a ponerlo como estaba (la copia que Arx guarda a su lado, o una copia tuya): la autoprotección lo "
+        "vuelve a tomar sola cuando es justo lo último que avaló",
+    "{file} was changed while Arx's gate was not running ({what}): self-protection keeps what it last vouched for":
+        "{file} cambió mientras el gate de Arx no estaba en marcha ({what}): la autoprotección se queda con lo último "
+        "que avaló",
+    "{file} is again exactly what self-protection last vouched for":
+        "{file} vuelve a ser justo lo último que avaló la autoprotección",
+    "Arx's gate did not take the change to mode {target}: nothing changed. Try again":
+        "el gate de Arx no tomó el cambio al modo {target}: no cambió nada. Prueba otra vez",
+    "it was in UTF-16": "estaba en UTF-16",
+    "it had a repeated key": "tenía una clave repetida",
+    "it had an overlong number": "tenía un número demasiado largo",
+    "it is not JSON": "no es JSON",
+    "it is larger than what Arx reads": "es más grande de lo que lee Arx",
+    "arx: {path} was rewritten the way Arx reads it now ({why}); the original is kept as {aside}":
+        "arx: {path} se ha reescrito como lo lee Arx ahora ({why}); el original queda como {aside}",
+    " (or rebuild it from what self-protection holds:  sudo arx protect revert)":
+        " (o vuelve a crearlo desde lo que tiene la autoprotección:  sudo arx protect revert)",
+    "arx: {path} cannot be read the way Arx reads it now ({why}) and was left as it is: fix it by hand{extra}":
+        "arx: {path} no se puede leer como lo lee Arx ahora ({why}) y se ha dejado como está: arréglalo a mano{extra}",
+    "its gate was restarted and its state no longer carries the TPM seal: someone with root may have rewritten it while "
+    "the gate was stopped":
+        "su gate se reinició y su estado ya no lleva el sello del TPM: alguien con root puede haberlo reescrito con el "
+        "gate parado",
+    "its gate was restarted and found a sealed record different from the one it had: it may have been changed while "
+    "the gate was stopped":
+        "su gate se reinició y encontró un estado sellado distinto del que tenía: puede haberse cambiado con el gate "
+        "parado",
+    "{file} was changed while Arx's gate was not running and then put back as it last vouched for, with no Arx account "
+    "behind it: what read it in the meantime saw the change":
+        "{file} se cambió con el gate de Arx parado y después se devolvió a lo último que avaló, sin una cuenta de Arx "
+        "detrás: lo que lo leyó mientras tanto vio el cambio",
+    "the gate state and the accounts summary are both missing: self-protection takes none of the accounts on disk, it "
+    "has nothing to compare them with":
+        "faltan el estado del gate y el resumen de las cuentas: la autoprotección no toma ninguna de las cuentas del "
+        "disco, no tiene con qué compararlas",
+    "the permit to go back to another version or to remove Arx was used, but the installed Arx is the same one: "
+    "self-protection compares with what it sealed, as always":
+        "se usó el permiso de volver a otra versión o de quitar Arx, pero el Arx instalado es el mismo: la "
+        "autoprotección compara con lo que selló, como siempre",
+    "Arx's gate is restarting: waiting for it to take this change…":
+        "el gate de Arx se está reiniciando: esperando a que tome este cambio…",
+    "▸ gate: leaving without a handoff for the next gate (permit to remove used: {used}; package of Arx running: "
+    "{pkg})":
+        "▸ gate: se va sin traspaso para el gate siguiente (permiso de quitar usado: {used}; paquete de Arx en marcha: "
+        "{pkg})",
+    "▸ gate: Arx removed with a permit: the pinned set stays, vacant, for the next gate of this boot":
+        "▸ gate: Arx quitado con permiso: el conjunto fijado se queda, vacante, para el gate siguiente de este arranque",
+    "the TPM has not answered for {m} minutes: the gate's state is still unchecked; self-protection takes from the "
+    "disk only what does not loosen it and the remote channels wait. Processes with the TPM open: {who}":
+        "el TPM lleva {m} minutos sin contestar: el estado del gate sigue sin comprobar; la autoprotección solo toma del "
+        "disco lo que no la afloja y los canales remotos esperan. Procesos con el TPM abierto: {who}",
+    "a TPM busy for this long is not a self-test: check the TPM device and those processes; an account at the "
+    "server's terminal can still act":
+        "un TPM ocupado tanto tiempo no es una autoprueba: revisa el dispositivo del TPM y esos procesos; una cuenta en "
+        "la terminal del servidor puede seguir actuando",
+    "this server's TPM already had a counter before this installation: an earlier installation of Arx, even if its "
+    "counter was removed, or another program that uses TPM counters; it cannot be checked how it went: "
+    "self-protection takes from the disk only what does not loosen it":
+        "el TPM de este servidor ya tenía un contador antes de esta instalación: una instalación anterior de Arx, "
+        "aunque se quitara su contador, u otro programa que usa contadores del TPM; no se puede comprobar cómo fue: la "
+        "autoprotección solo toma del disco lo que no la afloja",
+    "if another program uses this TPM, or you removed Arx yourself and installed it again, this is expected: make the "
+    "configuration yours with  sudo arx protect adopt":
+        "si otro programa usa este TPM, o quitaste tú Arx y lo volviste a instalar, es lo esperado: haz tuya la "
+        "configuración con  sudo arx protect adopt",
+    "there was an earlier installation of Arx on this server and it cannot be checked whether it was removed with a "
+    "permit: self-protection takes from the disk only what does not loosen it":
+        "había una instalación anterior de Arx en este servidor y no se puede comprobar si se quitó con permiso: la "
+        "autoprotección solo toma del disco lo que no la afloja",
+    "if you removed it yourself and rebooted before installing it again, this is expected: make the configuration "
+    "yours with  sudo arx protect adopt":
+        "si la quitaste tú y reiniciaste antes de volver a instalar, es lo esperado: haz tuya la configuración con  "
+        "sudo arx protect adopt",
+    "Arx's gate sealed its state on this server":
+        "el gate de Arx selló su estado en este servidor",
+    "its gate was restarted without the sealed state it had: someone with root may have deleted it while the gate was "
+    "stopped":
+        "su gate se reinició sin el estado sellado que tenía: alguien con root puede haberlo borrado con el gate parado",
+    "the gate's state disappeared while the gate was not running: self-protection takes from the disk only what does "
+    "not loosen it, and the remote channels wait":
+        "el estado del gate desapareció con el gate parado: la autoprotección solo toma del disco lo que no la afloja, "
+        "y los canales remotos esperan",
+    "nobody deletes it in normal use. If it was you, make what is on disk yours:  sudo arx protect adopt  · if it was "
+    "not, someone with root acted while the gate was stopped":
+        "en el uso normal nadie lo borra. Si fuiste tú, haz tuyo lo que hay en el disco:  sudo arx protect adopt  · si no, "
+        "alguien con root actuó con el gate parado",
+    "another Arx process is changing {file} right now: nothing was written. Try again in a moment":
+        "otro proceso de Arx está cambiando {file} ahora mismo: no se escribió nada. Prueba otra vez en un momento",
+    "{file}: self-protection has nothing it vouches for since it started (it could not read it then). Once it is as it "
+    "should be, make it yours:  sudo arx protect adopt":
+        "{file}: la autoprotección no tiene nada avalado de él desde que arrancó (entonces no lo pudo leer). Cuando "
+        "esté como debe, hazlo tuyo:  sudo arx protect adopt",
+    "config.json changed again right after it was written and {key} is no longer there: nothing was changed. Run it "
+    "again":
+        "config.json volvió a cambiar justo después de escribirlo y {key} ya no está: no se cambió nada. Vuelve a "
+        "ejecutarlo",
     "{file} is much larger than anything Arx writes there ({size}): self-protection did not read it and keeps what it "
     "holds":
         "{file} es mucho más grande que nada que Arx escriba ahí ({size}): la autoprotección no lo ha leído y se queda "
@@ -9278,11 +9395,13 @@ ES = {
     "read the key that unlocks what Arx seals in the TPM":
         "leer la llave que abre lo que Arx sella en el TPM",
     "the TPM did not answer when the gate started: its saved state is checked as soon as it does; meanwhile the "
-    "remote channels wait":
+    "remote channels wait and self-protection takes from the disk only what does not loosen it":
         "el TPM no contestó al arrancar el gate: su estado guardado se comprueba en cuanto conteste; mientras, los "
-        "canales remotos esperan",
-    "a TPM busy or in self-test answers a little later; if it does not come back, check the TPM device":
-        "un TPM ocupado o en autoprueba contesta un poco después; si no vuelve, revisa el dispositivo del TPM",
+        "canales remotos esperan y la autoprotección toma del disco solo lo que no la afloja",
+    "a TPM busy or in self-test answers a little later; if it does not come back, check the TPM device and which "
+    "processes have it open":
+        "un TPM ocupado o en autoprueba contesta un poco después; si no vuelve, revisa el dispositivo del TPM y qué "
+        "procesos lo tienen abierto",
     "TPM storage key {fpr} (trusted on first use)":
         "llave de almacenamiento del TPM {fpr} (confiada al primer uso)",
     "other TPM users here: {names}":
@@ -9475,14 +9594,28 @@ ES = {
     "server restarts, and it denies nothing to new files":
         "pasa tras quitar Arx cuando una parte no pudo irse en orden; el núcleo conserva ese conjunto hasta reiniciar el "
         "servidor, y no niega nada a ficheros nuevos",
-    "Arx's gate found a secrets file that the set left by the previous gate does not guard, with nobody alive holding "
-    "that set ({sets}): it does not read it and waits":
-        "el gate de Arx encontró un fichero de secretos que el conjunto del gate anterior no guarda, sin nadie vivo que "
-        "sujete ese conjunto ({sets}): no lo lee y espera",
-    "the secrets file was replaced while Arx was not watching. Restart the server, or each account makes its code "
-    "again with its 12 words:  sudo arx account recover <name>":
-        "el fichero de secretos se cambió mientras Arx no vigilaba. Reinicia el servidor, o cada cuenta rehace su código "
-        "con sus 12 palabras:  sudo arx account recover <nombre>",
+    "Arx's gate found a secrets file that the set left by a previous gate does not guard, with nobody alive holding "
+    "that set ({sets}): it guards it in a set of its own, so nobody else reads it; it takes it as the accounts' "
+    "secrets only if it is the one its sealed state remembers, or if there is no state (a new installation)":
+        "el gate de Arx encontró un fichero de secretos que el conjunto de un gate anterior no guarda, sin nadie vivo que "
+        "sujete ese conjunto ({sets}): lo guarda en un conjunto suyo, para que nadie más lo lea; lo toma como los "
+        "secretos de las cuentas solo si es el que recuerda su estado sellado, o si no hay estado (una instalación "
+        "nueva)",
+    "it happens when Arx was removed without leaving in order and installed again without restarting the server. If "
+    "the gate also says that the secrets file is not the one it sealed, someone replaced it: restart the server and "
+    "each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "pasa cuando Arx se quitó sin salir en orden y se volvió a instalar sin reiniciar el servidor. Si el gate dice "
+        "también que el fichero de secretos no es el que selló, alguien lo cambió: reinicia el servidor y cada cuenta "
+        "rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
+    "the secrets file of the Arx accounts' codes is not the one Arx's gate sealed (its sealed state remembers "
+    "others): the gate does not take it and waits":
+        "el fichero de los secretos de los códigos de las cuentas de Arx no es el que selló el gate (su estado sellado "
+        "recuerda otros): el gate no lo toma y espera",
+    "someone replaced it while Arx was not running: whoever writes that file would decide the accounts' codes. "
+    "Restart the server, and each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "alguien lo cambió mientras Arx no estaba en marcha: quien escribe ese fichero decidiría los códigos de las "
+        "cuentas. Reinicia el servidor, y cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover "
+        "<nombre>",
     "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
     "protection; the secrets stay guarded)":
         "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "
@@ -10641,14 +10774,71 @@ ES = {
     "kernel no longer lets it open the TPM":
         "el {name} de antes que PID 1 sigue usando tras una actualización ya no es lo que pasó (cambió su contenido); el "
         "núcleo ya no le deja abrir el TPM",
-    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed); the kernel no "
-    "longer lets that one open the TPM":
-        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó); el núcleo ya no "
-        "le deja abrir el TPM a ese",
+    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed, or something left "
+    "PID 1 a descriptor of the previous one); the kernel no longer lets that one open the TPM":
+        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó, o algo le dejó a "
+        "PID 1 un descriptor del de antes); el núcleo ya no le deja abrir el TPM a ese",
     "a TPM user is what its signed package installed, unchanged; if you updated systemd, «systemctl daemon-reexec» "
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    "write over a program that may use the TPM":
+        "escribir encima de un programa que puede usar el TPM",
+    "a TPM user is what its signed package installed, unchanged: the package manager replaces it, nobody writes over it":
+        "un usuario del TPM es lo que instaló su paquete firmado, sin tocar: el gestor de paquetes lo sustituye, nadie "
+        "escribe encima",
+    "on its filesystem Arx cannot tell these from a reused inode, so the kernel never lets them open the TPM{strict}: "
+    "{paths}":
+        "en su sistema de ficheros Arx no los distingue de un inodo reutilizado, así que el núcleo nunca les deja abrir el "
+        "TPM{strict}: {paths}",
+    " (with protect.tpm_strict)":
+        " (con protect.tpm_strict)",
+    '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
+        '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
+    'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':
+        'el gate no selló el registro de incidentes durante {s} s: {w} línea(s) esperaron y {u} se escribieron sin sellar (las ata la siguiente línea sellada)',
+    'the incident log seals {n} line(s) other Arx commands wrote':
+        'el registro de incidentes sella {n} línea(s) que escribieron otras órdenes de Arx',
+    'not signed by the gate ({why})':
+        'sin la firma del gate ({why})',
+    'the witness key is 64 hex characters (as printed by arx witness pair)':
+        'la llave del testigo son 64 caracteres hexadecimales (como la imprime arx witness pair)',
+    'the gate did not sign the pairing ({why})':
+        'el gate no firmó el emparejamiento ({why})',
+    "the witness's own public key (printed by arx witness pair)":
+        'la llave pública propia del testigo (la imprime arx witness pair)',
+    '  ⓘ the witness saw the previous Arx of this server removed with a permit: self-protection now reports a reinstall (high), not an unchecked earlier installation':
+        '  ⓘ el testigo vio quitar con permiso el Arx anterior de este servidor: la autoprotección avisa ahora de una reinstalación (alto), no de una instalación anterior sin comprobar',
+    'The guardian syncs with the Arx network on its own cycle; a sync now needs an account with «configure».':
+        'El guardián se sincroniza con la red de Arx en su propio ciclo; sincronizar ahora pide una cuenta con «configure».',
+    'Arx was installed again on this server: the witness {w} saw the earlier Arx removed with the permit of {by}; self-protection still takes from the disk only what does not loosen it':
+        'Arx se instaló de nuevo en este servidor: el testigo {w} vio quitar el Arx anterior con el permiso de {by}; la autoprotección sigue tomando del disco solo lo que no la afloja',
+    'if you reinstalled it, this is expected: make the configuration yours with  sudo arx protect adopt':
+        'si lo reinstalaste tú, es lo esperado: haz tuya la configuración con  sudo arx protect adopt',
+    "Arx's signing key {key} is not the one its gate held: it was deleted or replaced, and the gate {how}":
+        'la llave de firma de Arx {key} no es la que tenía su gate: la borraron o la cambiaron, y el gate {how}',
+    'made a new one':
+        'hizo una nueva',
+    'found another one':
+        'encontró otra',
+    "the witnesses no longer recognize this server's signature (it has to be paired again): someone with root may be trying to speak for Arx":
+        'los testigos ya no reconocen la firma de este servidor (hay que emparejarlo de nuevo): alguien con root puede estar intentando hablar por Arx',
+    'Arx was uninstalled with the permit of {who}.':
+        'Arx se desinstaló con el permiso de {who}.',
+    'Arx was UNINSTALLED without a permit: its gate did not vouch for the removal. Someone with root may be removing its defense.':
+        'Arx se DESINSTALÓ sin permiso: su gate no respaldó la retirada. Alguien con root puede estar quitando su defensa.',
+    "  ⓘ the witness watched an earlier Arx of this server: {status}{permit}":
+        "  ⓘ el testigo vigiló un Arx anterior de este servidor: {status}{permit}",
+    ", removed with a permit":
+        ", quitado con permiso",
+    "read Arx's signing key {name}":
+        "leer la llave de firma de Arx {name}",
+    "only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)":
+        "solo el gate de Arx abre las llaves con las que firma Arx (los latidos, la red, el registro de incidentes)",
+    "  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept its signature ({why})":
+        "  ⚠ el testigo dice que vigiló un Arx anterior de este servidor, pero el gate no aceptó su firma ({why})",
+    "  ⓘ {n} line(s) at the end, written by other Arx commands, wait for the guardian to seal them (within a minute)":
+        "  ⓘ {n} línea(s) del final, escritas por otras órdenes de Arx, esperan a que las selle el guardián (en un minuto)",
     # gatestop (2): las unidades de Arx, como Arx las declara
     "someone lowered the limits of Arx's gate or raised its OOM score ({what}): put back as its unit declares them":
         "alguien bajó los topes del gate de Arx o subió su puntuación para el OOM ({what}): repuestos como los declara "
@@ -10698,6 +10888,61 @@ ES = {
         "la versión anterior exacta a la que volver, o la instalada para instalarla otra vez",
     "{by} allowed installing Arx {to} again for 15 min":
         "{by} permitió instalar otra vez Arx {to} durante 15 min",
+    "someone replaced it while Arx was not running: whoever writes that file would decide the accounts' codes.":
+        "alguien lo cambió con Arx parado: quien escribe ese fichero decidiría los códigos de las cuentas.",
+    "rewritten by someone else":
+        "reescrito por otro",
+    "gone, on a machine where it was already sealed":
+        "borrado, en una máquina donde ya estaba sellado",
+    "missing, and this server's TPM already had a counter of an earlier Arx":
+        "no está, y el TPM de este servidor ya tenía un contador de un Arx anterior",
+    "{n} pass(es) given with those codes":
+        "{n} pase(s) dados con esos códigos",
+    "the window they opened":
+        "la ventana que abrieron",
+    "their permits ({what})":
+        "sus permisos ({what})",
+    "It took back {what}; what was already done with them is not undone: look at the log of Arx for it.":
+        "Retiró {what}; lo ya hecho con ellos no se deshace: míralo en el registro de Arx.",
+    "an older copy put back":
+        "puesta otra vez una copia de antes",
+    "its TPM key no longer opens it":
+        "su llave del TPM ya no lo abre",
+    "Arx's gate does not take the secrets file of the accounts' codes: its own sealed state does not check out "
+    "({what}), so nothing tells that file is the one it wrote. Until then the accounts' codes do not work":
+        "el gate de Arx no toma el fichero de los secretos de los códigos de las cuentas: su propio estado sellado no "
+        "se comprueba ({what}), así que nada dice que ese fichero sea el que escribió. Hasta entonces los códigos de "
+        "las cuentas no valen",
+    "with its state and that file both put there while Arx was not running, whoever did it would decide the "
+    "accounts' codes. Restarting does not change it.":
+        "con su estado y ese fichero puestos los dos con Arx parado, quien lo hizo decidiría los códigos de las "
+        "cuentas. Reiniciar no lo cambia.",
+    "Way out: each account makes its code again with its 12 recovery words:  sudo arx account recover <name>  (the "
+    "first one gives the gate a new file; the codes of the others are left behind until each does the same). An "
+    "account that does not have its 12 words: once another account is back, the superadmin (or an admin above it) "
+    "removes it and invites it again:  sudo arx account remove <name>  and  sudo arx account invite <name> --role "
+    "admin|subadmin ; a superadmin without them: two admins that are back ask for the role with  sudo arx account "
+    "claim  (72 h, the superadmin can veto it). If no account has its 12 words, there is no way in without an "
+    "authenticator: that is on purpose":
+        "Salida: cada cuenta rehace su código con sus 12 palabras de recuperación:  sudo arx account recover <nombre>  "
+        "(la primera le da al gate un fichero nuevo; los códigos de las demás se quedan atrás hasta que cada una haga "
+        "lo mismo). Una cuenta que no tiene sus 12 palabras: en cuanto otra cuenta ha vuelto, el superadmin (o un "
+        "admin por encima) la quita y la invita otra vez:  sudo arx account remove <nombre>  y  sudo arx account "
+        "invite <nombre> --role admin|subadmin ; un superadmin sin ellas: dos admins que ya volvieron piden el puesto "
+        "con  sudo arx account claim  (72 h, el superadmin puede vetarlo). Si ninguna cuenta tiene sus 12 palabras, no "
+        "hay forma de entrar sin un autenticador: es a propósito",
+    "with protect.tpm_strict, these TPM users never open the TPM: their filesystem does not give the inode generation "
+    "(ZFS, tmpfs, overlayfs): {paths}":
+        "con protect.tpm_strict, estos usuarios del TPM nunca lo abren: su sistema de ficheros no da la generación del "
+        "inodo (ZFS, tmpfs, overlayfs): {paths}",
+    "turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it (ext4, xfs, btrfs)":
+        "quita protect.tpm_strict para ellos, o deja sus programas en un sistema de ficheros que la dé (ext4, xfs, "
+        "btrfs)",
+    "the incident log key is replaced from epoch {ep} on by one only Arx's gate has held; the witnesses receive it over their pinned channel":
+        "la llave del registro de incidentes se sustituye desde la época {ep} por una que solo ha tenido el gate de Arx; "
+        "los testigos la reciben por su canal fijado",
+    "its incident log key was replaced from epoch {ep} on (by its gate)":
+        "su llave del registro de incidentes se sustituyó desde la época {ep} (su gate)",
     # gatestop (3): los topes de las unidades de Arx y de los slices de encima, arx protect limits
     "systemd tried to apply limits to {file} outside a window of an Arx account; the kernel held it ({n} time(s)): Arx "
     "keeps the ones its unit declares":
@@ -10748,6 +10993,69 @@ ES = {
         "{account} cambió los topes de {unit}: {limits}",
     "an Arx account with configure accepted them (arx protect limits)":
         "una cuenta de Arx con configure los aceptó (arx protect limits)",
+    "Arx STOPPED saying «{why}», but its gate does not vouch for that reason. If it wasn't you, someone may be blinding it.":
+        "Arx se DETUVO diciendo «{why}», pero su gate no avala ese motivo. Si no fuiste tú, alguien puede estar cegándolo.",
+    "Arx's key {key} disappeared while its gate was running; the gate put it back from memory":
+        "la llave {key} de Arx desapareció con su gate en marcha; el gate la repuso desde la memoria",
+    "nothing of Arx deletes it: someone with root may be trying to make Arx start over with a key they can read":
+        "nada de Arx la borra: alguien con root puede estar intentando que Arx empiece de nuevo con una llave que pueda "
+        "leer",
+    "lines Arx wrote unsealed (while its gate was not sealing) were changed or removed before they were bound":
+        "unas líneas que Arx escribió sin sellar (mientras su gate no sellaba) se cambiaron o se quitaron antes de "
+        "atarlas",
     "⚠ systemd did not apply them while the window was open: they apply the next time {unit} starts.":
         "⚠ systemd no los aplicó con la ventana abierta: se aplican la próxima vez que arranque {unit}.",
+    "▸ gate: stopped in {s} s ({parts})":
+        "▸ gate: parado en {s} s ({parts})",
+    "  gate: the stop got through {parts}; it was in {now}":
+        "  gate: la parada pasó por {parts}; estaba en {now}",
+    # rev-integra (S1)
+    "secrets.json brings code secrets for {accounts} that are not the ones Arx's gate sealed: the gate does not take "
+    "them, and those accounts' codes do not work":
+        "secrets.json trae secretos de códigos para {accounts} que no son los que selló el gate de Arx: el gate no los "
+        "toma, y los códigos de esas cuentas no valen",
+    "someone put them there while Arx was not running: whoever writes them would decide those accounts' codes.":
+        "alguien los puso con Arx parado: quien los escribe decidiría los códigos de esas cuentas.",
+    "Arx's gate does not take the code secrets that secrets.json brings for {accounts}: its own sealed state does not "
+    "check out, so nothing tells they are the accounts' own":
+        "el gate de Arx no toma los secretos de códigos que trae secrets.json para {accounts}: su propio estado sellado "
+        "no se puede comprobar, así que nada dice que sean los de esas cuentas",
+    "with its state and those secrets both put there while Arx was not running, whoever did it would decide the "
+    "accounts' codes.":
+        "con su estado y esos secretos puestos con Arx parado, quien lo hizo decidiría los códigos de las cuentas.",
+    "the secrets file of the Arx accounts' codes is gone, and Arx's gate had sealed it: the codes of {accounts} do not "
+    "work, and the gate does not take others for them from secrets.json":
+        "el fichero de los secretos de los códigos de las cuentas de Arx ya no está, y el gate de Arx lo había sellado: "
+        "los códigos de {accounts} no valen, y el gate no toma otros para ellas de secrets.json",
+    "someone deleted it while Arx was not running.":
+        "alguien lo borró con Arx parado.",
+    # rev-integra (N4)
+    "Arx's gate cannot open yet the key of the secrets of the accounts' codes: the TPM did not answer when it asked "
+    "(busy or still starting); it asks again every few seconds":
+        "el gate de Arx aún no puede abrir la llave de los secretos de los códigos de las cuentas: el TPM no contestó "
+        "cuando la pidió (ocupado o arrancando); vuelve a pedirla cada pocos segundos",
+    "while this lasts nobody can use an Arx account's code. If it goes on, look at who holds the TPM:  arx doctor":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Si sigue, mira quién tiene el TPM:  arx doctor",
+    "  code secrets   their key waits for the TPM, which did not answer (busy or still starting): the gate asks again "
+    "every few seconds (meanwhile no account code can be checked)":
+        "  secretos TOTP   su llave espera al TPM, que no contestó (ocupado o arrancando): el gate la vuelve a pedir cada "
+        "pocos segundos (mientras, no se puede comprobar el código de ninguna cuenta)",
+    "its network {net} is the one {who} logs in from, and too many of its addresses attack at once: most likely a machine inside that network is compromised. New SSH connections from the whole network are slowed down in the kernel, with one limit, for {d}; the exact addresses of the baseline and of the administration sessions and logins get in as always · to lift it: «Undo», or  arx unblock {net}":
+        "su red {net} es desde la que entra {who}, y demasiadas de sus direcciones atacan a la vez: lo más probable es que haya una máquina comprometida dentro de esa red. Las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite, durante {d}; las direcciones exactas de la base y de las sesiones y accesos de administración entran como siempre · para levantarlo: «Deshacer», o  arx unblock {net}",
+    "someone who administers this server":
+        "alguien que administra este servidor",
+    "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
+        "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
+    "Those limits are not valid for {unit} ({why}): memory at least {mem}M, tasks at least {tasks}, and never below "
+    "what it uses now.":
+        "Esos topes no valen para {unit} ({why}): la memoria, al menos {mem}M, las tareas, al menos {tasks}, y nunca por "
+        "debajo de lo que ocupa ahora.",
+    "the gate did not take the limits kept for {units}: they are below what those units need; they keep the ones "
+    "their unit declares":
+        "el gate no tomó los topes guardados para {units}: están por debajo de lo que necesitan esas unidades; se quedan "
+        "con los que declara su unidad",
+    "only arx protect limits writes them, and it never accepts them that low: look at who wrote the gate's state":
+        "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
+    " (done without an answer from the gate)":
+        " (hecho sin respuesta del gate)",
 }
