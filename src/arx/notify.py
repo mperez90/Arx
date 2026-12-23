@@ -153,7 +153,8 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             if ch == "telegram":
                 token = config.load_secrets()["telegram_bot_token"]
                 url = f"{n.get('telegram_api') or 'https://api.telegram.org'}/bot{token}/sendMessage"
-                body = {"chat_id": n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
+                from arx.modules import telegram as _tg   # el chat en vigor: el de un grupo que pasó a supergrupo
+                body = {"chat_id": _tg.chat_id({"notify": n}) or n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
                         "disable_web_page_preview": True}
                 if kb:
                     body["reply_markup"] = kb
@@ -172,6 +173,14 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             try:
                 _deliver(attempt, channel_deadline)
             except urllib.error.HTTPError as e:
+                moved = _migrated_to(e) if ch == "telegram" else None
+                if moved:   # el grupo pasó a supergrupo: Telegram da el id nuevo; Arx sigue en él
+                    from arx.modules import telegram as _tg
+                    _tg.note_migration({"notify": n}, n.get("telegram_chat_id"), moved)
+                    again = {**body, "chat_id": moved}
+                    _deliver(lambda: attempt(again), channel_deadline)
+                    results[ch] = "ok"
+                    continue
                 # Telegram rechaza los botones (400: callback_data, teclado mal formado): el aviso sale sin ellos
                 if not (400 <= e.code < 500 and e.code != 429 and "reply_markup" in body):
                     raise
@@ -187,6 +196,19 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             failed_with[ch] = type(e).__name__
     _record_results(results, failed_with)
     return results
+
+
+def _migrated_to(e) -> str | None:
+    """El id nuevo que da Telegram en un 400 «group chat was upgraded to a supergroup chat» (parameters.migrate_to_chat_id),
+    o None."""
+    if getattr(e, "code", None) != 400:
+        return None
+    try:
+        body = json.loads((e.read() or b"{}").decode("utf-8", "replace"))
+    except (OSError, ValueError, AttributeError):
+        return None
+    new = ((body.get("parameters") or {}) if isinstance(body, dict) else {}).get("migrate_to_chat_id")
+    return str(new) if isinstance(new, int) or (isinstance(new, str) and new.lstrip("-").isdigit()) else None
 
 
 def _status_path():

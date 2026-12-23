@@ -395,6 +395,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart", "self_restarted", "self_stopped",
     "self_tamper", "sensor_down", "sensor_recovered", "session_closed", "sigma_imported", "sigma_removed",
     "state_corrupt", "story_step_accepted", "sweep_failed", "sweep_recovered", "telegram_command",
+    "telegram_migrated",
     "tier2_authorized", "tier2_executed", "tier2_superseded", "trust_confirmed", "trusttime_mark",
     "vaccine_applied", "vaccine_error", "vaccine_rejected", "vaccine_removed", "vaccine_revoked",
     "vaccine_rolled_back", "vaccine_rule_quarantined", "vault_rotated", "witness_line_skipped", "witness_pair",

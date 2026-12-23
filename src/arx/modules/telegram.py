@@ -71,6 +71,35 @@ def _save(st: dict) -> None:
 # «telegram:<id>», una persona con su propia cuenta) y su id de Telegram
 _WHO: contextvars.ContextVar[dict | None] = contextvars.ContextVar("arx_telegram_who", default=None)
 TOLD_AGAIN_S = 24 * 3600   # a quien no puede mandar se le explica cómo, como mucho una vez al día
+SETUP_CODE_TTL_S = 300     # T2: el código de `arx setup` vale estos segundos
+
+
+def chat_id(cfg: dict) -> str:
+    """El chat de Telegram en vigor: el configurado o, si ese grupo pasó a supergrupo, el id nuevo que dio Telegram
+    (telegram.json, solo mientras la configuración siga nombrando el de antes)."""
+    configured = str((cfg.get("notify") or {}).get("telegram_chat_id") or "")
+    m = _load().get("migrated") or {}
+    return str(m.get("to")) if isinstance(m, dict) and m.get("from") == configured and m.get("to") else configured
+
+
+def note_migration(cfg: dict, old, new) -> bool:
+    """Telegram dice que el grupo configurado (`old`) es ahora el supergrupo `new` (migrate_to_chat_id en un mensaje
+    del grupo, migrate_from_chat_id en el primero del supergrupo, o la respuesta de sendMessage). Arx sigue en el nuevo
+    y lo dice una vez. True si es nuevo."""
+    configured = str((cfg.get("notify") or {}).get("telegram_chat_id") or "")
+    old, new = str(old or ""), str(new or "")
+    if not configured or old != configured or not new.lstrip("-").isdigit() or new == configured:
+        return False
+    st = _load()
+    if (st.get("migrated") or {}).get("to") == new:
+        return False
+    st["migrated"] = {"from": configured, "to": new, "at": time.time()}
+    _save(st)
+    from arx.modules import response
+    response.record({"kind": "telegram_migrated", "sev": "med", "detail": tr(
+        "the Telegram group of the alerts became a supergroup: Arx now uses its new id {new}; to keep it in the "
+        "configuration:  sudo arx setup", new=new)})
+    return True
 
 
 def _chan() -> str:
@@ -680,12 +709,21 @@ def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = PO
     res = _api(cfg, "getUpdates", {"offset": st.get("offset", 0), "timeout": timeout,
                                    "allowed_updates": ["message", "callback_query"]},
                post, timeout=timeout + 10)
-    allowed = str((cfg.get("notify") or {}).get("telegram_chat_id"))
+    configured = str((cfg.get("notify") or {}).get("telegram_chat_id"))
     handled = 0
     for up in res.get("result") or []:
         st = _load()
         st["offset"] = int(up.get("update_id", 0)) + 1  # antes de actuar: un mensaje nunca se atiende dos veces
         _save(st)
+        allowed = chat_id(cfg)
+        m = up.get("message") or {}
+        mchat = str((m.get("chat") or {}).get("id"))
+        if m.get("migrate_to_chat_id") and mchat == configured:      # el grupo pasa a supergrupo
+            note_migration(cfg, mchat, m["migrate_to_chat_id"])
+            continue
+        if m.get("migrate_from_chat_id") and str(m["migrate_from_chat_id"]) == configured:
+            note_migration(cfg, configured, mchat)
+            continue
         if up.get("callback_query"):
             try:
                 handled += _on_button(cfg, up["callback_query"], allowed, post, now)
@@ -779,6 +817,17 @@ def who_text(info: dict) -> str:
     where = tr("a private chat") if info.get("type") == "private" else \
         tr("the group «{t}»", t=info.get("title") or "?")
     return tr("{who}, Telegram user {id}, in {where}", who=who, id=info.get("from_id") or "?", where=where)
+
+
+def setup_code_problem(sent: str | None, typed: str, elapsed_s: float) -> str | None:
+    """T2: None si el código tecleado es el que se mandó y llega a tiempo (SETUP_CODE_TTL_S); si no, por qué."""
+    if not sent:
+        return tr("   The code could not be sent to that chat.")
+    if elapsed_s > SETUP_CODE_TTL_S:
+        return tr("   That code expired: it is valid for {m} minutes.", m=SETUP_CODE_TTL_S // 60)
+    if str(typed or "").strip() != sent:
+        return tr("   The code does not match.")
+    return None
 
 
 def send_setup_code(token: str, chat: str, post=_post, base: str = API) -> str | None:

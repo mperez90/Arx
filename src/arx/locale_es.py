@@ -10663,8 +10663,6 @@ ES = {
         "   Ha llegado un mensaje de {who}.",
     "   Type the code Arx has just sent to that chat":
         "   Teclea el código que Arx acaba de mandar a ese chat",
-    "   The code does not match (or could not be sent): that chat is not kept. Type the chat_id by hand.":
-        "   El código no coincide (o no se pudo mandar): ese chat no se guarda. Escribe el chat_id a mano.",
     "   It is a group: only {who} gives orders from it (more people:  sudo arx config set channels.telegram_people <ids>); the alerts go to everyone in it.":
         "   Es un grupo: desde él solo da órdenes {who} (más personas:  sudo arx config set channels.telegram_people <ids>); los avisos llegan a todos sus miembros.",
     "without Arx accounts, the Telegram user ids that may give orders when the alerts chat is a group (comma-separated); a private chat needs nothing here":
@@ -10681,4 +10679,14 @@ ES = {
         "alguien que administra este servidor",
     "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
         "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
+    "the Telegram group of the alerts became a supergroup: Arx now uses its new id {new}; to keep it in the configuration:  sudo arx setup":
+        "el grupo de Telegram de los avisos pasó a supergrupo: Arx usa ahora su id nuevo {new}; para dejarlo en la configuración:  sudo arx setup",
+    "   That code expired: it is valid for {m} minutes.":
+        "   Ese código caducó: vale {m} minutos.",
+    "   The code could not be sent to that chat.":
+        "   No se pudo mandar el código a ese chat.",
+    "   The code does not match.":
+        "   El código no coincide.",
+    "   That chat is not kept: type the chat_id by hand.":
+        "   Ese chat no se guarda: escribe el chat_id a mano.",
 }

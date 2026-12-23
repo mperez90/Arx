@@ -163,6 +163,50 @@ class OnlyAnAllowedPersonGivesOrdersInAGroup(TelegramBase):
         self.assertFalse(config_cli._hardens(spec, ["7"]))
 
 
+class AGroupThatBecomesASupergroup(TelegramBase):
+    """Telegram cambia el id de un grupo al pasarlo a supergrupo: Arx sigue en el nuevo, por lo que dice Telegram."""
+    NEW = -100999
+
+    def test_the_messages_of_the_supergroup_are_heard_after_the_migration(self):
+        self.c.save_config({**self.cfg, "channels": {"telegram_people": [str(self.BOSS)]}})
+        self.updates.append({"update_id": 1, "message": {"chat": {"id": self.GROUP, "type": "group"},
+                                                         "migrate_to_chat_id": self.NEW}})
+        self.poll()
+        self.assertEqual(self.t.chat_id(self.c.load_config()), str(self.NEW))
+        self.msg("/status", self.BOSS, chat=self.NEW, uid=2)
+        self.assertEqual(self.poll(), 1)
+        self.assertIn("Arx", self.texts()[-1])
+
+    def test_only_the_configured_group_can_move(self):
+        cfg = self.c.load_config()
+        self.assertFalse(self.t.note_migration(cfg, -123, self.NEW))
+        self.assertFalse(self.t.note_migration(cfg, self.GROUP, "abc"))
+        self.assertEqual(self.t.chat_id(cfg), str(self.GROUP))
+        self.assertTrue(self.t.note_migration(cfg, self.GROUP, self.NEW))
+        self.c.save_config({"notify": {"telegram_chat_id": "777", "telegram_interactive": True}})
+        self.assertEqual(self.t.chat_id(self.c.load_config()), "777")   # otra configuración: lo de antes no vale
+
+    def test_an_alert_to_the_old_group_goes_to_the_new_one(self):
+        import io
+        import urllib.error
+        from arx import notify
+        sent = []
+
+        def post(url, body, timeout=15):
+            sent.append(body["chat_id"])
+            if str(body["chat_id"]) == str(self.GROUP):
+                raise urllib.error.HTTPError(url, 400, "Bad Request", None, io.BytesIO(
+                    b'{"ok":false,"error_code":400,"description":"Bad Request: group chat was upgraded to a supergroup '
+                    b'chat","parameters":{"migrate_to_chat_id":-100999}}'))
+            return {"ok": True}
+        r = notify.send("aviso", self.c.load_config(), post=post)
+        self.assertEqual(r["telegram"], "ok")
+        self.assertEqual([str(x) for x in sent], [str(self.GROUP), str(self.NEW)])
+        sent.clear()
+        notify.send("otro", self.c.load_config(), post=post)
+        self.assertEqual([str(x) for x in sent], [str(self.NEW)])
+
+
 class PersonChannels(unittest.TestCase):
     def test_a_person_channel_is_a_channel_and_only_with_digits(self):
         from arx import accounts
@@ -194,6 +238,13 @@ class TheSetupChatIsConfirmedWithACode(unittest.TestCase):
         text = telegram.who_text(info)
         for part in ("Ana Pérez", "@ana", "42", "ops"):
             self.assertIn(part, text)
+
+    def test_the_code_must_match_and_be_on_time(self):
+        from arx.modules import telegram
+        self.assertIsNone(telegram.setup_code_problem("123456", " 123456 ", 10))
+        self.assertIn("no coincide", telegram.setup_code_problem("123456", "123457", 10))
+        self.assertIn("caducó", telegram.setup_code_problem("123456", "123456", telegram.SETUP_CODE_TTL_S + 1))
+        self.assertIn("No se pudo", telegram.setup_code_problem(None, "", 1))
 
     def test_the_code_goes_to_that_chat(self):
         from arx.modules import telegram

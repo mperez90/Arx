@@ -386,20 +386,25 @@ def _run() -> int:
         store["telegram_bot_token"] = tg_token
     elif tg_token:
         store["telegram_bot_token"] = tg_token
-        name = telegram.bot_name(tg_token)
+        api = (notify_cfg.get("telegram_api") or telegram.API)   # la API de la configuración (un proxy), o la de siempre
+        name = telegram.bot_name(tg_token, base=api)
         if name:
             print(tr("   ✓ Bot @{name}. Send it any message from your phone now (waiting 90 s)…",
                      name=name))
             who: dict = {}
-            chat = telegram.detect_chat_id(tg_token, info=who)
+            chat = telegram.detect_chat_id(tg_token, base=api, info=who)
             if chat:
                 # T2: quién escribió, y un código a ese chat que hay que teclear aquí: el chat que se queda es el de
                 # quien está en esta terminal, no el de quien escribió al bot a la vez
                 print(tr("   A message came from {who}.", who=telegram.who_text(who)))
-                sent = telegram.send_setup_code(tg_token, chat)
+                sent = telegram.send_setup_code(tg_token, chat, base=api)
+                sent_at = time.monotonic()
                 typed = _ask(tr("   Type the code Arx has just sent to that chat"), "", key="telegram_code") \
                     if sent else ""
-                if sent and typed.strip() == sent:
+                why = telegram.setup_code_problem(sent, typed, time.monotonic() - sent_at)
+                if why:
+                    print(why)
+                if not why:
                     notify_cfg["telegram_chat_id"] = chat
                     print(tr("   ✓ Your chat is {chat}. Only this chat can talk to Arx.", chat=chat))
                     if who.get("type") != "private" and who.get("from_id", "").isdigit() and not _acc_exist():
@@ -409,8 +414,7 @@ def _run() -> int:
                                  "set channels.telegram_people <ids>); the alerts go to everyone in it.",
                                  who=who.get("name") or who["from_id"]))
                 else:
-                    print(tr("   The code does not match (or could not be sent): that chat is not kept. Type the "
-                             "chat_id by hand."))
+                    print(tr("   That chat is not kept: type the chat_id by hand."))
             else:
                 print(tr("   No message arrived: type the chat_id by hand."))
         else:

@@ -837,7 +837,7 @@ class TelemetryTests(unittest.TestCase):
             def ask(p, d=None, key=None, a=answer):
                 return a if a and ("¿Te unes?" in p or "Join?" in p) else (d or "")
             with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), mock.patch.object(setup, "_superadmin_step", lambda cfg: None), \
-                    mock.patch.object(setup.telegram, "bot_name", lambda token: None), \
+                    mock.patch.object(setup.telegram, "bot_name", lambda token, **k: None), \
                     mock.patch("sys.stdout", new=io.StringIO()):
                 setup.run()
             self.assertEqual(self.t.consent(), expected)
