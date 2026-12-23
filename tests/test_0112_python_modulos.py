@@ -227,6 +227,21 @@ class TheBytecodePythonKept(_Tree):
         self.put("c/paq/sub/__pycache__/m.cpython-313.pyc", code="otra cosa")
         self.assertEqual(self.near(), ["a.py", "paq/sub/__pycache__/m.cpython-313.pyc", "paq/sub/m.py"])
 
+    def test_each_one_is_read_once(self):
+        self.compile()
+        digest, asked = pycache.digest, []
+        with mock.patch.object(pycache, "digest", lambda data: asked.append(data) or digest(data)):
+            self.assertEqual(self.near(), ["a.py"])
+            self.assertEqual((len(asked), len(set(asked))), (2, 2))            # el suyo, y el que sale de su fuente
+            asked.clear()
+            with mock.patch.object(pycache, "compiled_from", return_value=False):
+                self.near()
+            self.assertEqual(len(asked), 1)
+            asked.clear()                                                      # uno que no se entiende, ni se compila su fuente
+            with open(self.compile(), "r+b") as f:
+                f.truncate(pycache.HEAD + 9)
+            self.assertEqual((len(self.near()), len(asked)), (2, 1))
+
     def test_one_too_long_is_not_compared(self):
         at = os.path.relpath(self.compile(), self.d)
         with open(os.path.join(self.d, at), "rb") as f:
@@ -447,6 +462,27 @@ class TheComparison(unittest.TestCase):
         self.assertTrue(self.same(self.code))
         with mock.patch.object(pycache, "_CODE", ()):              # ni la de este Python: no se sabe si es el mismo
             self.assertFalse(self.same(self.code))
+
+    def test_so_many_parts_and_no_more(self):
+        of = lambda n: pycache.digest(self.HEAD + b"<" + struct.pack("<i", n) + b"N" * n)  # noqa: E731
+        self.assertTrue(of(pycache.MOST - 1))
+        self.assertIsNone(of(pycache.MOST))
+        refs = lambda n: b"(" + struct.pack("<i", n) + b"\xe9" + struct.pack("<i", 7) + (b"r" + bytes(4)) * (n - 1)  # noqa: E731
+        self.assertTrue(pycache.digest(self.HEAD + refs(pycache.MOST - 1)))
+        self.assertIsNone(pycache.digest(self.HEAD + refs(pycache.MOST)))
+
+    def test_all_of_it_says_the_same_path(self):
+        """Python la cambia al cargarlo solo donde pone la del módulo."""
+        raw, path = marshal.dumps(self.code, 2), b"/otra/ruta.py"  # sin referencias: la dice cada función
+        n = raw.count(path)
+        self.assertEqual(n, 5)
+        self.assertTrue(self.same(raw))
+        self.assertTrue(self.same(raw.replace(path, b"/otra/sitio.p")))
+        for i in range(n):
+            parts = raw.split(path)
+            one = path.join(parts[:i + 1]) + b"/otra/sitio.p" + path.join(parts[i + 1:])
+            self.assertIsNone(pycache.digest(self.HEAD + one), i)
+            self.assertFalse(self.same(one), i)
 
     def test_with_real_modules(self):
         for mod in (json.decoder, textwrap, tempfile, glob, inspect):

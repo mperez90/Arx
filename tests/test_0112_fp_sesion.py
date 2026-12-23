@@ -638,7 +638,7 @@ class FromWhichNetwork(_Devices):
             with mock.patch.object(sensors.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                     mock.patch.object(sensors, "JOURNAL_SOCKET", os.devnull), \
                     mock.patch.object(sensors, "sshd_exes_filter", lambda: {"/usr/sbin/sshd"}), \
-                    mock.patch.dict(sensors._VOUCHED, clear=True), \
+                    mock.patch.dict(sensors._VOUCHED, clear=True), mock.patch.dict(sensors._just, at=None), \
                     mock.patch.object(sensors.recon, "_run", return_value=text) as asked:
                 (f,) = self.sweep(sensors.login_finding("arx-admin@198.51.100.7"))
                 self.assertEqual((f["kind"], asked.call_count), (kind, 1), entries)
@@ -648,6 +648,7 @@ class FromWhichNetwork(_Devices):
                 self.sweep(self.login("198.51.100.7"), sensors.login_finding("arx-admin@198.51.100.7"))
                 asked.return_value = None                                      # no contesta: como siempre
                 self.assertEqual(asked.call_count, 0)
+                sensors._just["at"] = None
                 (f,) = self.sweep(sensors.login_finding("arx-admin@198.51.100.7"))
                 self.assertEqual(f["sev"], "high")
         for tool, sock in ((None, os.devnull), ("/usr/bin/journalctl", "/no/esta")):
@@ -655,6 +656,29 @@ class FromWhichNetwork(_Devices):
                     mock.patch.object(sensors.recon, "_run") as asked:
                 self.assertEqual(sensors.accesses_now("arx-admin@198.51.100.7"), [])
             asked.assert_not_called()
+
+    def test_the_sessions_of_a_sweep_ask_once(self):
+        line = "Accepted password for {} from 198.51.100.7 port 5 ssh2"
+        text = "\n".join(json.dumps({"_EXE": "/usr/sbin/sshd", "_COMM": "sshd", "_UID": "0", "_SYSTEMD_UNIT": "ssh.service",
+                                     "MESSAGE": line.format(who)}) for who in ("ana", "luis"))
+        clock = {"t": 50.0}
+        with mock.patch.object(sensors.runcmd, "tool", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(sensors, "JOURNAL_SOCKET", os.devnull), \
+                mock.patch.object(sensors, "sshd_exes_filter", lambda: {"/usr/sbin/sshd"}), \
+                mock.patch.dict(sensors._VOUCHED, clear=True), mock.patch.dict(sensors._just, at=None), \
+                mock.patch.object(sensors.time, "monotonic", lambda: clock["t"]), \
+                mock.patch.object(sensors.recon, "_run", return_value=text) as asked:
+            for who, n in (("ana", 1), ("luis", 1), ("eva", 0)):
+                got = sensors.accesses_now(f"{who}@198.51.100.7")
+                self.assertEqual([(a["user"], a["vouched"]) for a in got], [(who, True)] * n)
+                for a in got:
+                    a["vouched"] = False                                       # lo suyo no toca lo de las demás
+            self.assertTrue(sensors.accesses_now("ana@198.51.100.7")[0]["vouched"])
+            self.assertEqual(asked.call_count, 1)
+            for t, calls in ((50.9, 1), (51.0, 2), (52.1, 3), (10.0, 4)):      # en el barrido siguiente, otra vez
+                clock["t"] = t
+                sensors.accesses_now("ana@198.51.100.7")
+                self.assertEqual(asked.call_count, calls, t)
 
     def test_until_it_is_delivered(self):
         self.result = {"webhook": "error: no"}

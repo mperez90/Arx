@@ -4,7 +4,8 @@ Python carga `__pycache__/x.cpython-313.pyc` en lugar de `x.py` si la cabecera c
 sin comparar lo de dentro. Aquí se compila la fuente y se comparan los dos por su resumen: los números, las constantes, los
 nombres, las tablas y lo que ocupa la pila. No cuentan la ruta con la que se compiló, lo que se guarda por referencia ni el
 orden de un conjunto, que cambian de una vez a otra. El bytecode ajeno se lee como datos (`marshal.loads` no es para lo que
-otro escribió) y de cada parte solo se guarda su resumen: lo que cuesta va con lo que mide el fichero.
+otro escribió) y de cada parte solo se guarda su resumen: lo que cuesta va con lo que mide el fichero, y uno con más partes
+que MOST no se lee.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import re
 import warnings
 
 HEAD = 16                # la cabecera: la versión, y la fecha y el tamaño de la fuente
+MOST = 1 << 17           # las partes que se leen: el módulo más grande de la biblioteca estándar no llega a la mitad
 _REF = 0x80
 _UTF8 = "tu"
 _LATIN = {"A": 4, "a": 4, "z": 1, "Z": 1}                         # cómo dice cada uno lo que mide
@@ -30,7 +32,8 @@ class _Reader:
     """Lee un objeto de marshal, como Python, y da el resumen de lo que es."""
 
     def __init__(self, data: bytes, magic: bytes):
-        self.data, self.at, self.refs = data, 0, []
+        self.data, self.at, self.refs, self.left = data, 0, [], MOST
+        self.paths: set = set()            # con qué ruta dice cada función que se compiló
         n = int.from_bytes(magic[:2], "little")
         self.code = next(((lead, rest) for first, end, lead, rest in _CODE if first <= n < end), None)
 
@@ -52,6 +55,9 @@ class _Reader:
     def value(self) -> bytes:
         first = self.take(1)[0]
         kind = chr(first & ~_REF)
+        self.left -= 1
+        if self.left < 0:
+            raise ValueError("too much")
         if kind in _ONE:
             return _leaf(kind, b"")
         if kind == "r":
@@ -89,6 +95,7 @@ class _Reader:
         if kind == "c" and self.code:
             lead, rest = self.code
             every = [(what, _leaf("n", self.take(4)) if what == "n" else self.value()) for what in "n" * lead + rest]
+            self.paths.update(part for what, part in every if what == "-")
             return _node(kind, (part for what, part in every if what != "-"))
         raise ValueError(kind)
 
@@ -107,21 +114,23 @@ def _node(kind: str, parts) -> bytes:
 
 def digest(cache: bytes) -> str | None:
     """El resumen de lo que hay en un .pyc, el mismo cada vez que Python lo escribe de la misma fuente. None si no es
-    bytecode de una versión que se conozca."""
+    bytecode de una versión que se conozca, o no lo escribió Python: todo lo de una fuente dice la misma ruta."""
+    reader = _Reader(cache[HEAD:], cache)
     try:
-        return _leaf(cache[:4].hex(), _Reader(cache[HEAD:], cache).value()).hex()
+        got = reader.value()
     except _ERRORS:
         return None
+    return _leaf(cache[:4].hex(), got).hex() if len(reader.paths) < 2 else None
 
 
-def compiled_from(source: bytes, cache: bytes, name: str) -> bool:
-    """¿`cache` (un .pyc entero, que se llama `name`) es lo que sale de compilar `source` con este Python? False también si
-    no se puede saber."""
+def compiled_from(source: bytes, cache: bytes, name: str, mark: str | None = None) -> bool:
+    """¿`cache` (un .pyc entero, que se llama `name`) es lo que sale de compilar `source` con este Python? `mark`: su
+    resumen, si ya se tiene. False también si no se puede saber."""
     magic = importlib.util.MAGIC_NUMBER
     if cache[:4] != magic:
         return False
     level = re.search(r"\.opt-([12])\.pyc$", name)
-    got = digest(cache)
+    got = mark or digest(cache)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")

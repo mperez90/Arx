@@ -167,10 +167,12 @@ def _caches(folder: str, names: list[str], until: float) -> list | None:
         _got, data = _do({"op": "read", "path": path, "limit": CACHE_CAP})   # cortado o sin leer, no se entiende
         src, code = _do({"op": "read", "path": os.path.join(folder, source), "limit": SOURCE_CAP + 1})
         _beat()
-        if src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name):
+        mark = pycache.digest(data)
+        _beat()
+        if mark and src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name, mark):
             continue
         mine = _module(path)               # se firma después de leerlo: uno que cambie entre medias no se reconoce
-        mine[2] = mine[2] and (pycache.digest(data) or mine[2])
+        mine[2] = mine[2] and (mark or mine[2])
         out.append(mine)
     return out
 
