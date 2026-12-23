@@ -3570,6 +3570,16 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             f = kshield.valuable_tree_moved_finding(e)
             groups[(f["fp_key"],)] = f
             continue
+        if action == "valuable_tree_unresolved":   # una carpeta de antes, en btrfs y sin su subvolumen: no se carga
+            from arx.modules import kshield
+            f = kshield.valuable_unresolved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_btrfs_blind":   # sin el BTF de btrfs: el freno no distingue los subvolúmenes
+            from arx.modules import kshield
+            f = kshield.valuable_btrfs_blind_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
         if action == "valuable_dir":     # un directorio que no salió de un árbol valioso, o salió con una ventana
             from arx.modules import kshield
             for f in kshield.valuable_dir_findings(e):

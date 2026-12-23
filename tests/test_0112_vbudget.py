@@ -23,7 +23,7 @@ T = "/srv/datos"
 
 
 def learner(boot="b1"):
-    return vbudget.Learner(boot=boot)
+    return vbudget.Learner({"started": True}, boot=boot)   # (no la primera vez: lo de antes no aprende)
 
 
 def windows(actors=(), totals=()):
@@ -58,11 +58,23 @@ class Learning(unittest.TestCase):
         self.assertEqual(budgets, {})                              # lo que no aprendió: el general
         self.assertEqual(actors, {(T, 1000): 600, (T, 0): 200})   # 2 × pico, entre el general y el techo
 
-    def test_the_learned_budget_stays_between_the_general_and_the_ceiling(self):
+    def test_the_learned_budget_stays_between_the_general_and_below_near_the_ceiling(self):
+        lr = learner()
+        lr.plan([T], {}, 1000)
+        evs = run_days(lr, 7.01, [(1000, 3000), (0, 40)], floor=1000)
+        cap = int(vbudget.SUSPECT * vbudget.CEILING) - 1                # cerca del techo, solo con la orden
+        self.assertEqual(lr.plan([T], {}, 1000)[1], {(T, 1000): cap, (T, 0): 1000})
+        (fixed,) = [e for e in evs if e["action"] == "valuable_budget_fixed"]
+        self.assertEqual((fixed["capped"], fixed["cap"]), ({"1000": 6000}, cap))
+        f = kshield.valuable_fixed_finding(fixed)
+        self.assertIn("sudo arx config tree-budget /srv/datos 6000", f["why"])
+        self.assertNotIn("tree-budget", kshield.valuable_fixed_finding({**fixed, "capped": {}})["why"])
+
+    def test_learning_fixes_at_most_twice_what_was_seen(self):
         lr = learner()
         lr.plan([T], {}, 200)
-        run_days(lr, 7.01, [(1000, 3000)])
-        self.assertEqual(lr.plan([T], {}, 200)[1], {(T, 1000): vbudget.CEILING})
+        run_days(lr, 7.01, [(1000, 700)])
+        self.assertEqual(lr.plan([T], {}, 200)[1], {(T, 1000): 1400})
 
     def test_after_fixing_it_never_rises_by_itself(self):
         lr = learner()
@@ -87,10 +99,22 @@ class Learning(unittest.TestCase):
 class NotLearned(unittest.TestCase):
     def test_a_window_near_the_ceiling_is_not_learned_and_is_said(self):
         lr = learner()
-        lr.plan([T], {}, 200)
-        evs = lr.observe(windows([(T, 1000, 4000, 5)]), 1, [T], {}, 200, W)
+        lr.plan([T], {}, 1000)
+        evs = lr.observe(windows([(T, 1000, 4000, 5)]), 1, [T], {}, 1000, W)
         self.assertEqual([(e["action"], e["why"]) for e in evs], [("valuable_learning_peak", "near")])
         self.assertEqual(lr.state["trees"][T]["tops"], {})
+
+    def test_above_five_times_the_general_is_high_with_the_command_to_accept_it(self):
+        lr = learner()
+        lr.plan([T], {}, 200)
+        evs = lr.observe(windows([(T, 1000, 1000, 5), (T, 1001, 1001, 5)]), 1, [T], {}, 200, W)
+        self.assertEqual([(e["uid"], e["why"]) for e in evs], [(1001, "high")])   # 5 veces, aún se aprende
+        self.assertEqual(list(lr.state["trees"][T]["tops"]), ["1000"])
+        f = kshield.valuable_learning_finding({**evs[0], "user": "kafka"})
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("sudo arx config tree-budget /srv/datos 2002", f["why"])
+        self.assertIn("5 veces el presupuesto general (200)", f["detail"])
+        self.assertEqual(kshield.valuable_learning_finding({**evs[0], "why": "near"})["sev"], "med")
 
     def test_all_accounts_at_once_near_the_ceiling_is_not_learned_either(self):
         lr = learner()
@@ -113,6 +137,34 @@ class NotLearned(unittest.TestCase):
         self.assertEqual(vbudget.peak(lr.state["trees"][T]["tops"]["1000"]), 100)
         lr.observe(windows([(T, 1000, 350, 1001 * W)]), 1, [T], {}, 200, W)  # crecer sin saltar, sí
         self.assertEqual(vbudget.peak(lr.state["trees"][T]["tops"]["1000"]), 350)
+
+
+class Upgrade(unittest.TestCase):
+    """Lo que ya estaba la primera vez que corre el aprendiz (al actualizar) sigue con el general: no aprende."""
+
+    def test_the_trees_already_there_keep_the_general_budget(self):
+        lr = vbudget.Learner(boot="b1")
+        self.assertEqual(lr.plan([T], {"/b": 900}, 200, {T: ["aa"]}), ({}, {}))
+        self.assertTrue(lr.decisive and lr.state["started"])
+        self.assertEqual(lr.status([T], {}, 200), [{"tree": T, "mode": "general", "budget": 200}])
+        self.assertEqual(run_days(lr, 8, [(1000, 900)]), [])              # ni aprende ni avisa
+        self.assertEqual(lr.plan([T, "/nuevo"], {}, 200)[0], {"/nuevo": vbudget.CEILING})   # lo nuevo, sí
+        self.assertEqual(lr.plan([T + "/sub"], {}, 200)[0], {T + "/sub": 200})   # dentro de uno de antes: su general
+        clean = vbudget._clean(json.loads(json.dumps(lr.state)))
+        self.assertTrue(clean["started"] and clean["trees"][T]["legacy"])
+        self.assertEqual(vbudget.Learner(clean).plan([T], {}, 200), ({}, {}))
+
+    def test_starting_with_no_trees_still_marks_it(self):
+        lr = vbudget.Learner(boot="b1")
+        lr.plan([], {}, 200)
+        self.assertTrue(lr.state["started"] and lr.decisive)
+        self.assertEqual(lr.plan([T], {}, 200)[0], {T: vbudget.CEILING})
+
+    def test_doctor_says_it(self):
+        from arx.modules import doctor
+        with mock.patch.object(vbudget, "status_from_disk", return_value=[{"tree": T, "mode": "general",
+                                                                            "budget": 200}]):
+            self.assertIn("presupuesto general, 200", doctor.check_valuable({"cfg": {}})["detail"])
 
 
 class NewTrees(unittest.TestCase):
@@ -160,6 +212,20 @@ class Sealed(unittest.TestCase):
         self.assertEqual(vbudget.merge(self.state(), fixed)["trees"][T]["phase"], "fixed")
         m = vbudget.merge(self.state("fixed", budgets={"1000": 4000, "1001": 5000}), fixed)["trees"][T]
         self.assertEqual(m["budgets"], {"1000": 600})
+        low = self.state()
+        low["trees"][T]["ceiling"] = 600
+        self.assertEqual(vbudget.merge(self.state(), low)["trees"][T]["ceiling"], 600)   # el techo más bajo
+        self.assertEqual(vbudget.merge(low, self.state())["trees"][T]["ceiling"], 600)
+        legacy = self.state("fixed")
+        legacy["trees"][T]["legacy"] = True
+        self.assertTrue(vbudget.merge(self.state("fixed"), {**legacy, "started": True})["trees"][T]["legacy"])
+        self.assertTrue(vbudget.merge({}, {**legacy, "started": True})["started"])
+
+    def test_folder_keys_keep_the_one_with_its_subvolume(self):
+        k16, k24 = "ab" * 16, "ab" * 16 + "29" + "00" * 7
+        self.assertEqual(vbudget._keys([k16, k24, "cd" * 16, "zz" * 16, 7]), sorted([k24, "cd" * 16]))
+        m = vbudget.merge({"roots": {T: [k16]}}, {"roots": {T: [k24]}})
+        self.assertEqual(m["roots"], {T: [k24]})
 
     def test_load_uses_the_log_when_the_file_is_gone_or_forged(self):
         with tempfile.TemporaryDirectory() as d, mock.patch("arx.config.state_dir", return_value=__import__(
@@ -222,11 +288,13 @@ class Keeper(unittest.TestCase):
         from arx.modules import selfprotect
         k = types.SimpleNamespace(lock=threading.Lock(), events=[], windows=[], kc=kc)
         for name in ("_vlearner", "_vlearn_seal", "_valuable_learn", "_valuable_sync", "_valuable_window_closed",
-                     "_valuable_windows", "_event", "_vt_resume_load"):
+                     "_valuable_windows", "_event", "_vt_resume_load", "_window_session_ended"):
             setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._vlearn = learner()
         k._vt_resume = {}
         k._vlearn_sealed = 0.0
+        k.unlocked_until = k.mod_unlocked_until = 0.0
+        k.sg = None
         return k
 
     def kc(self, done=None, used=None):
@@ -310,6 +378,108 @@ class Keeper(unittest.TestCase):
                 self.assertFalse(selfprotect._session_alive(w))
                 os.unlink(os.path.join(d, "5"))
                 self.assertFalse(selfprotect._session_alive(w))
+
+
+class SessionWindows(unittest.TestCase):
+    """Al acabar la sesión que abrió una ventana de cuenta acaba la ventana: para el freno, para opwrites y, si es la
+    abierta ahora, para todo el gate; también la de módulos. En tmux, la sesión es la de su panel."""
+
+    def test_the_session_ending_closes_every_clock_of_its_window(self):
+        import time
+        from arx.modules import opwrites, selfprotect
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        hooks, unlocked = [], []
+        k.on_window = lambda: hooks.append(1)
+        k.sg = types.SimpleNamespace(unlock=lambda v: unlocked.append(v))
+        until = time.time() + 300
+        k.unlocked_until = until
+        k.windows = [{"account": "ana", "loginuid": 1000, "ses": 7, "until": until,
+                      "b_until": opwrites.boot_now() + 300, "anchor": [os.getpid(), -5]}]
+        k._valuable_windows(kc)
+        now = time.time()
+        self.assertLessEqual((k.windows[0]["until"], k.unlocked_until), (now, now))
+        self.assertLessEqual(k.windows[0]["b_until"], opwrites.boot_now())
+        self.assertEqual((hooks, unlocked), ([1], [0]))
+        self.assertEqual([(e["action"], e.get("why")) for e in k.events], [("self_lock", "session")])
+        self.assertEqual(selfprotect._session_alive(k.windows[0]), False)
+
+    def test_an_older_window_does_not_close_the_current_one(self):
+        import time
+        kc, _calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k.unlocked_until = time.time() + 600                             # la de ahora, de otra apertura
+        k.windows = [{"account": "ana", "loginuid": 1000, "ses": 7, "until": time.time() + 300,
+                      "anchor": [os.getpid(), -5]}]
+        k._valuable_windows(kc)
+        self.assertGreater(k.unlocked_until, time.time() + 500)
+
+    def test_the_modules_window_ends_with_its_session(self):
+        import time
+        kc, _calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        synced = []
+        k._sync_modules = lambda procs=None: synced.append(1)
+        k.mod_unlocked_until = time.time() + 300
+        k.mod_window = {"account": "ana", "loginuid": 1000, "ses": 7, "anchor": [os.getpid(), -5]}
+        k._valuable_windows(kc)
+        self.assertLessEqual(k.mod_unlocked_until, time.time())
+        self.assertEqual((synced, k.mod_window), ([1], None))
+        k.mod_unlocked_until = time.time() + 300                         # con la palabra: sin sesión que la cierre
+        k._valuable_windows(kc)
+        self.assertGreater(k.mod_unlocked_until, time.time())
+
+    def test_the_modules_window_remembers_its_session(self):
+        import threading
+        from arx import config
+        from arx.modules import selfprotect
+        k = types.SimpleNamespace(lock=threading.Lock(), events=[], mod_unlocked_until=0.0, word={})
+        k._grant = lambda g, pid, use=None: {"full": True, "perm": "maintain", "account": "ana"}
+        k._sync_modules = lambda procs=None: None
+        with mock.patch.object(selfprotect, "_session_of", return_value=(1000, 7)), \
+                mock.patch.object(selfprotect, "_session_anchor", return_value={"anchor": [5, 6]}):
+            r = selfprotect.Keeper._unlock_account(k, {"grant": "g", "scope": "modules", "minutes": 5}, 99)
+        self.assertTrue(r["ok"])
+        self.assertEqual(k.mod_window, {"account": "ana", "loginuid": 1000, "ses": 7, "anchor": [5, 6]})
+        with mock.patch.object(config, "verify_word", return_value=True):
+            selfprotect.Keeper._unlock_modules(k, "w", 5, 99)
+        self.assertIsNone(k.mod_window)                                  # con la palabra, sin sesión
+
+    def test_in_tmux_it_lives_while_its_shell_lives_even_if_logind_closes(self):
+        from arx.modules import selfprotect
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "5"), "w") as f:
+                f.write("UID=1000\nAUDIT=7\nSTATE=closing\n")
+            with mock.patch.object(selfprotect, "LOGIND_SESSIONS", d), \
+                    mock.patch.object(selfprotect, "_start_time", side_effect=lambda p: 77 if p == 200 else None):
+                self.assertTrue(selfprotect._session_alive({"anchor": [200, 77], "logind": "5"}))
+                self.assertFalse(selfprotect._session_alive({"anchor": [201, 77], "logind": "5"}))
+                self.assertFalse(selfprotect._session_alive({"logind": "5"}))
+
+    def test_the_anchor_is_the_terminals_shell_not_sudo(self):
+        from arx.modules import selfprotect
+        sid = {500: 400, 300: 200}                  # arx (en la sesión de sudo) · sudo (en la del shell)
+        comm = {400: "sudo", 200: "bash"}
+        ppid = {400: 300}
+        ses = {400: 7, 200: 7}
+        with mock.patch.object(selfprotect, "_sid", side_effect=sid.get), \
+                mock.patch.object(selfprotect, "_comm", side_effect=comm.get), \
+                mock.patch.object(selfprotect, "_ppid", side_effect=ppid.get), \
+                mock.patch.object(selfprotect, "_audit_ses", side_effect=ses.get), \
+                mock.patch.object(selfprotect, "_start_time", side_effect=lambda p: 1000 + p), \
+                mock.patch.object(selfprotect, "LOGIND_SESSIONS", "/nonexistent"):
+            self.assertEqual(selfprotect._session_anchor(500, 7), {"anchor": [200, 1200]})
+            ses[200] = 9                                         # el shell es de otra sesión de auditoría: no
+            self.assertEqual(selfprotect._session_anchor(500, 7), {})
+            ses[200], comm[200] = 7, "su"
+            self.assertEqual(selfprotect._session_anchor(500, 7), {})
+
+    def test_sid_and_parent_from_stat(self):
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "_stat_fields", return_value=["S", "10", "11", "12"] + ["0"] * 20):
+            self.assertEqual((selfprotect._ppid(1), selfprotect._sid(1)), (10, 12))
+        with mock.patch.object(selfprotect, "_stat_fields", return_value=None):
+            self.assertIsNone(selfprotect._sid(1))
 
 
 class Findings(unittest.TestCase):

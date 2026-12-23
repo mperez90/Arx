@@ -78,10 +78,12 @@ class BTF:
               12: lambda v: 0, 13: lambda v: 8 * v, 14: lambda v: 4, 15: lambda v: 12 * v, 16: lambda v: 0,
               17: lambda v: 4, 18: lambda v: 0, 19: lambda v: 12 * v}
 
-    def __init__(self, data: bytes, str_base: int = 0, type_base: int = 0):
+    def __init__(self, data: bytes, str_base: int = 0, type_base: int = 0, base_strs: bytes | None = None):
         """`str_base` y `type_base`: en el BTF de un módulo (dividido), dónde acaban los nombres y los tipos del núcleo
-        (los suyos siguen a esos)."""
+        (los suyos siguen a esos). `base_strs`: los nombres del núcleo, que el módulo reutiliza (un miembro «root» o
+        «vfs_inode» lleva el nombre que ya estaba en vmlinux)."""
         self.str_base, self.type_base = int(str_base), max(0, int(type_base) - 1)
+        self.base_strs = base_strs
         if len(data) < 24:
             raise ValueError("not BTF")
         magic, _ver, _flags, hdr_len, type_off, type_len, str_off, str_len = struct.unpack_from("<HBBIIIII", data, 0)
@@ -103,12 +105,16 @@ class BTF:
         self._by_name: dict[tuple[int, str], int] = {}
 
     def name(self, off: int) -> str:
+        strs = self.strs
         if self.str_base:
             if off < self.str_base:
-                return ""        # un nombre del núcleo: no hace falta aquí
-            off -= self.str_base
-        end = self.strs.find(b"\0", off)
-        return self.strs[off:end if end >= 0 else None].decode("ascii", "replace")
+                if self.base_strs is None:
+                    return ""
+                strs = self.base_strs    # un nombre que ya tenía el núcleo
+            else:
+                off -= self.str_base
+        end = strs.find(b"\0", off)
+        return strs[off:end if end >= 0 else None].decode("ascii", "replace")
 
     def find(self, kind: int, name: str) -> int | None:
         if not self._by_name:

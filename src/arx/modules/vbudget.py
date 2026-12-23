@@ -5,12 +5,17 @@ reinicio sigue donde iba; ni un apagado ni cambiar la hora del sistema lo alarga
 tiene un techo (CEILING). El núcleo cuenta por cuenta y por árbol en cada ventana, y también lo de todas a la vez; aquí
 se leen las ventanas que acaban y se guardan las más altas de cada cuenta.
 
-Al terminar, cada cuenta que se vio queda en 2 × su pico, entre el presupuesto general y CEILING; la que no se vio, el
-general. Después no sube solo: si una carga legítima pasa de lo aprendido, el aviso del freno dice cuánto llegó a hacer y
-la orden para fijar el del árbol.
+Al terminar, cada cuenta que se vio queda en 2 × su pico, entre el presupuesto general y lo que queda por debajo de
+SUSPECT del techo (cerca del techo solo se fija con la orden de una cuenta); la que no se vio, el general. Después no
+sube solo: si una carga legítima pasa de lo aprendido, el aviso del freno dice cuánto llegó a hacer y la orden para fijar
+el del árbol.
 
-No se aprende de una ventana (y se avisa, en medio: puede ser un cifrador) que llega a SUSPECT del techo, la de una cuenta
-o la de todas a la vez, ni de una que multiplica por más de JUMP lo que esa cuenta ya hacía.
+No se aprende de una ventana (y se avisa: puede ser un cifrador) de una cuenta que pasa de HIGH_X veces el presupuesto
+general (alto, con la orden para aceptarla), ni de una que llega a SUSPECT del techo, la de una cuenta o la de todas a la
+vez, ni de una que multiplica por más de JUMP lo que esa cuenta ya hacía (medio).
+
+Los árboles que ya estaban la primera vez que corre el aprendiz (al actualizar a esta versión) no aprenden: se quedan con
+el presupuesto general, como antes.
 
 Un árbol que se añade dentro o encima de uno ya fijado (o el mismo, por otra ruta o con su carpeta sustituida) no vuelve
 a empezar con el techo: aprende con el presupuesto de ese como techo.
@@ -24,6 +29,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import time
 
@@ -31,6 +37,7 @@ LEARN_S = 7 * 86400
 CEILING = 5000
 SUSPECT = 0.8
 JUMP = 4
+HIGH_X = 5               # una ventana de una cuenta por encima de HIGH_X × el general, aprendiendo: alto
 JUMP_MIN = 25            # lo que una cuenta tiene que haber hecho antes para que un salto se mire
 JUMP_AFTER_S = 86400     # y desde cuándo (el primer día, todo es nuevo)
 TICK_MAX_S = 120.0       # lo que cuenta como vigilado entre dos lecturas, como mucho (un gate parado no aprende)
@@ -53,11 +60,12 @@ def _now_boot() -> str:
 def _clean(state) -> dict:
     """Lo que vale de un estado leído (de un fichero o del registro): nada que no sea de la forma esperada."""
     out: dict = {"v": 1, "trees": {}, "roots": {}}
+    if isinstance(state, dict) and state.get("started") is True:
+        out["started"] = True
     roots = (state or {}).get("roots") if isinstance(state, dict) else None
     for name, keys in (roots or {}).items() if isinstance(roots, dict) else ():
         if isinstance(name, str) and name.startswith("/") and isinstance(keys, list):
-            good = sorted({k for k in keys if isinstance(k, str) and len(k) == 32
-                           and all(c in "0123456789abcdef" for c in k)})[:8]
+            good = _keys(keys)
             if good:
                 out["roots"][name] = good
     trees = (state or {}).get("trees") if isinstance(state, dict) else None
@@ -69,6 +77,7 @@ def _clean(state) -> dict:
             continue
         try:
             st = {"phase": phase, "watched_s": max(0.0, float(t.get("watched_s") or 0)),
+                  **({"legacy": True} if t.get("legacy") is True and phase == "fixed" else {}),
                   "ceiling": max(1, min(CEILING, int(t.get("ceiling") or CEILING))),
                   "keys": sorted({str(k) for k in (t.get("keys") or []) if isinstance(k, str)})[:8],
                   "tops": {}, "total": [], "budgets": {}}
@@ -83,6 +92,14 @@ def _clean(state) -> dict:
             continue
         out["trees"][path] = st
     return out
+
+
+def _keys(keys) -> list:
+    """Las claves de las carpetas de un árbol en hex: (ino, s_dev) y su subvolumen de btrfs (24 bytes; las de 16, de
+    antes, solo si no está la misma con su subvolumen)."""
+    good = {k for k in keys if isinstance(k, str) and len(k) in (32, 48) and all(c in "0123456789abcdef" for c in k)}
+    full = {k[:32] for k in good if len(k) == 48}
+    return sorted(k for k in good if len(k) == 48 or k not in full)[:8]
 
 
 def _top(x):
@@ -107,9 +124,9 @@ def merge(a: dict | None, b: dict | None) -> dict:
     vigilado, el techo más bajo y, de cada cuenta, lo menos aprendido (una cuenta que solo trae uno no cuenta: se le
     queda el general); fijado, lo más bajo de cada cuenta."""
     a, b = _clean(a), _clean(b)
-    out = {"v": 1, "trees": {}, "roots": {}}
+    out = {"v": 1, "trees": {}, "roots": {}, **({"started": True} if a.get("started") or b.get("started") else {})}
     for name in sorted(set(a["roots"]) | set(b["roots"])):   # las carpetas de cada árbol: las de los dos
-        out["roots"][name] = sorted(set(a["roots"].get(name, [])) | set(b["roots"].get(name, [])))[:8]
+        out["roots"][name] = _keys(set(a["roots"].get(name, [])) | set(b["roots"].get(name, [])))
     for path in sorted(set(a["trees"]) | set(b["trees"])):
         x, y = a["trees"].get(path), b["trees"].get(path)
         if x is None or y is None:
@@ -126,6 +143,8 @@ def merge(a: dict | None, b: dict | None) -> dict:
         m["total"] = copy.deepcopy(min(x["total"], y["total"], key=peak))
         for uid in set(x["budgets"]) & set(y["budgets"]):
             m["budgets"][uid] = min(x["budgets"][uid], y["budgets"][uid])
+        if x.get("legacy") or y.get("legacy"):
+            m["legacy"] = True
         out["trees"][path] = m
     return out
 
@@ -146,6 +165,14 @@ class Learner:
         árbol con `budget` propio manda ese; aprendiendo, su techo; fijado, lo de cada cuenta (las demás, el general)."""
         budgets, actors = {}, {}
         keys = keys or {}
+        if not self.state.get("started"):   # la primera vez: lo que ya estaba sigue con el general
+            for t in trees:
+                if t not in explicit and t not in self.state["trees"]:
+                    self.state["trees"][t] = {"phase": "fixed", "watched_s": 0.0, "ceiling": max(1, int(floor)),
+                                              "keys": sorted(set(keys.get(t) or []))[:8], "tops": {}, "total": [],
+                                              "budgets": {}, "legacy": True}
+            self.state["started"] = True
+            self.dirty = self.decisive = True
         for t in trees:
             if t in explicit:
                 budgets[t] = int(explicit[t])
@@ -226,11 +253,11 @@ class Learner:
             top = [int(n), int(start), self.boot]
             if self._overlaps(t, top, window_ns):
                 continue
-            why = "near" if n >= SUSPECT * st["ceiling"] else \
+            why = "high" if n > HIGH_X * int(floor) else "near" if n >= SUSPECT * st["ceiling"] else \
                 "jump" if st["watched_s"] >= JUMP_AFTER_S and prev >= JUMP_MIN and n > JUMP * prev else None
             if why:
                 out.append({"action": "valuable_learning_peak", "tree": t, "uid": int(uid), "n": int(n),
-                            "ceiling": st["ceiling"], "why": why, "peak": prev})
+                            "ceiling": st["ceiling"], "why": why, "peak": prev, "floor": int(floor)})
                 continue
             st["tops"][key] = sorted(st["tops"].get(key, []) + [top], key=lambda x: -x[0])[:TOPS]
             if len(st["tops"]) > ACTORS_MAX:   # las que más hicieron
@@ -248,12 +275,17 @@ class Learner:
                    for t, s, w in self.flagged_totals)
 
     def _fix(self, tree: str, st: dict, floor: int) -> dict:
-        lo, hi = max(1, int(floor)), max(int(floor), st["ceiling"])
-        st["budgets"] = {uid: max(lo, min(hi, 2 * peak(tops))) for uid, tops in st["tops"].items()}
+        """2 × el pico de cada cuenta, entre el general y lo que queda por debajo de SUSPECT del techo: lo que pasaría
+        de ahí se queda en eso y el aviso da la orden para fijar más."""
+        lo = max(1, int(floor))
+        hi = max(lo, min(st["ceiling"], math.ceil(SUSPECT * st["ceiling"]) - 1))
+        want = {uid: 2 * peak(tops) for uid, tops in st["tops"].items()}
+        st["budgets"] = {uid: max(lo, min(hi, n)) for uid, n in want.items()}
         st["phase"] = "fixed"
         self.dirty = self.decisive = True
+        capped = {uid: n for uid, n in want.items() if n > hi}
         return {"action": "valuable_budget_fixed", "tree": tree, "budgets": dict(st["budgets"]), "floor": lo,
-                "total": peak(st["total"])}
+                "total": peak(st["total"]), **({"capped": capped, "cap": hi} if capped else {})}
 
     # ── lo que se enseña ──────────────────────────────────────────────────────
     def status(self, trees, explicit: dict, floor: int) -> list[dict]:
@@ -265,6 +297,8 @@ class Learner:
                 out.append({"tree": t, "mode": "explicit", "budget": int(explicit[t])})
             elif st is None:
                 out.append({"tree": t, "mode": "new"})
+            elif st.get("legacy") and not st["budgets"]:
+                out.append({"tree": t, "mode": "general", "budget": int(floor)})
             elif st["phase"] == "learning":
                 out.append({"tree": t, "mode": "learning", "day": min(7, int(st["watched_s"] // 86400) + 1),
                             "of": int(LEARN_S // 86400), "ceiling": st["ceiling"]})
@@ -288,6 +322,13 @@ def status_from_disk(cfg: dict | None = None) -> list[dict]:
     st = config.read_json(config.state_dir() / STATE, {})
     body = {k: x for k, x in (st or {}).items() if k != "tpm"} if isinstance(st, dict) else {}
     return Learner(body).status(v["trees"], v.get("budgets") or {}, v["budget"])
+
+
+def btrfs_blind(trees) -> list[str]:
+    """Los árboles en btrfs, si el núcleo no describe btrfs (sin su BTF): el freno no distingue su subvolumen."""
+    from arx.modules import kshield
+    on = [t for t in trees if kshield.subvol_dev(t)]
+    return on if on and not kshield._vt_subvol_ready(kshield.btrfs_offsets()) else []
 
 
 def save(learner: Learner) -> dict:

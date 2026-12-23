@@ -40,11 +40,12 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "s_magic": 24}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18,
-       "vabudget": 19, "vtotal": 20, "vwinused": 21, "vstopped": 22, "vdenyw": 23, "vcgc": 24, "vself": 25}
+       "vabudget": 19, "vtotal": 20, "vwinused": 21, "vstopped": 22, "vcgc": 24, "vself": 25, "vcgdeep": 26,
+       "vtsub": 27, "vansub": 28}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4, 19: 8,
-       20: 4, 21: 16, 22: 4, 23: 4, 24: 16, 25: 4}
+       20: 4, 21: 16, 22: 4, 24: 16, 25: 4, 26: 8, 27: 16, 28: 16}
 VALUE = {3: 8, 4: 8, 5: 32, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 8, 17: 56, 18: 8, 19: 8,
-         20: 32, 21: 8, 22: 16, 23: 16, 24: 16, 25: 16}
+         20: 32, 21: 8, 22: 16, 24: 16, 25: 16, 26: 4, 27: 8, 28: 8}
 BIRTH = 777 * 10_000_000                                     # el nacimiento del proceso que escribe (ns)
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
@@ -184,8 +185,8 @@ class VM:
             if self.signal_rc == 0:
                 self.signals.append((self.tgid, r[1]))       # a quien llama, y a nadie más
             return self.signal_rc & M64
-        if n == kshield.HELPER_ANCESTOR_CGROUP:
-            return self.cg
+        if n == kshield.HELPER_ANCESTOR_CGROUP:   # (self.cgs: {nivel: id}; sin él, self.cg)
+            return getattr(self, "cgs", {}).get(r[1], self.cg)
         if n == kshield.HELPER_PROBE_READ_USER:
             self.write(r[1], self.read(r[3], r[2]))
             return 0
@@ -746,31 +747,58 @@ class Mappings(unittest.TestCase):
         self.assertEqual({struct.unpack_from("<Q", fs.vm.value(17, k))[0] >> 32 for k in fs.vm.maps[17]}, {1001})
 
     def test_a_service_that_spent_little_of_its_accounts_budget_is_not_stopped(self):
-        fs = Fs(budget=10)
+        fs = Fs(budget=100)
         fs.vm.cg = 500                                                # otro servicio de la misma cuenta lo gasta
-        [fs.unlink(fs.dentry(fs.tree)) for _ in range(10)]
+        [fs.unlink(fs.dentry(fs.tree)) for _ in range(100)]
         fs.vm.cg = 600
         fs.vm.tgid = 31
-        fs.mkwrite(fs.dentry(fs.tree))                                # su primera página: 1 de 11, menos del 10 %
+        [fs.mkwrite(fs.dentry(fs.tree)) for _ in range(9)]           # sus páginas: menos de un décimo (10)
         self.assertEqual(fs.vm.signals, [])
+        fs.mkwrite(fs.dentry(fs.tree))                                # la décima, ya sí: lo suyo cuenta
+        self.assertEqual(fs.vm.signals, [(31, kshield.SIGSTOP)])
         fs.vm.cg = 500
         fs.vm.tgid = 32
-        fs.mkwrite(fs.dentry(fs.tree))                                # el que gastó, sí
-        self.assertEqual(fs.vm.signals, [(32, kshield.SIGSTOP)])
+        fs.mkwrite(fs.dentry(fs.tree))                                # el que gastó, a la primera
+        self.assertEqual(fs.vm.signals[-1], (32, kshield.SIGSTOP))
 
-    def test_the_first_process_of_a_container_is_not_stopped_its_next_write_is_refused(self):
+    def test_refused_attempts_of_another_cgroup_do_not_dilute_it(self):
+        fs = Fs(budget=100)
+        fs.vm.cg = 500
+        [fs.unlink(fs.dentry(fs.tree)) for _ in range(100)]
+        self.assertEqual([fs.unlink(fs.dentry(fs.tree)) for _ in range(2000)].count(-bpflsm.EPERM), 2000)
+        fs.vm.cg = 600
+        fs.vm.tgid = 31
+        [fs.mkwrite(fs.dentry(fs.tree)) for _ in range(10)]           # lo negado no le cuenta a nadie
+        self.assertEqual(fs.vm.signals, [(31, kshield.SIGSTOP)])
+        self.assertEqual(struct.unpack("<QQ", fs.vm.value(24, struct.pack("<QQ", 500, (UID << 32) | 1)))[1], 100)
+
+    def test_many_small_cgroups_together_get_no_more_than_a_tenth(self):
+        fs = Fs(budget=100)
+        fs.vm.cg = 500
+        [fs.unlink(fs.dentry(fs.tree)) for _ in range(100)]
+        for i in range(12):                                           # 12 cgroups de 1 página cada uno
+            fs.vm.cg, fs.vm.tgid = 1000 + i, 40 + i
+            fs.mkwrite(fs.dentry(fs.tree))
+        self.assertEqual(fs.vm.signals, [(50, kshield.SIGSTOP), (51, kshield.SIGSTOP)])   # pasan 10, no más
+
+    def test_under_kubernetes_the_pod_counts_not_the_qos_class(self):
+        fs = Fs(budget=100)
+        fs.vm.cgs = {kshield.VT_CG_LEVEL: 300, 3: 700}                # kubepods-burstable.slice / el pod
+        fs.vm.update(26, struct.pack("<Q", 300), struct.pack("<I", 3))
+        fs.unlink(fs.dentry(fs.tree))
+        self.assertIsNotNone(fs.vm.value(24, struct.pack("<QQ", 700, (UID << 32) | 1)))
+        self.assertIsNone(fs.vm.value(24, struct.pack("<QQ", 300, (UID << 32) | 1)))
+        fs.vm.cgs = {kshield.VT_CG_LEVEL: 301, 3: 701}                # fuera de los pods: su nivel 2
+        fs.unlink(fs.dentry(fs.tree))
+        self.assertIsNotNone(fs.vm.value(24, struct.pack("<QQ", 301, (UID << 32) | 1)))
+
+    def test_the_first_process_of_a_pid_namespace_is_stopped_like_any_other(self):
         fs = Fs(budget=1)
         fs.in_container(nr=1)
         [fs.mkwrite(fs.dentry(fs.tree)) for _ in range(2)]
-        self.assertEqual(fs.vm.signals, [])
-        self.assertEqual(struct.unpack_from("<QQQ", fs.vm.value(17, struct.pack("<II", 4321, 1)), 32)[2], 0)
-        self.assertEqual(fs.write(fs.dentry(fs.outside)), 0)          # fuera de todo árbol, nada
-        self.assertEqual(fs.write(fs.dentry(fs.tree)), -bpflsm.EPERM)  # su siguiente en un árbol
-        self.assertEqual(fs.vm.maps[23], {})
-        fs2 = Fs(budget=1)
-        fs2.in_container(nr=7)                                        # otro proceso del contenedor, sí
-        [fs2.mkwrite(fs2.dentry(fs2.tree)) for _ in range(2)]
-        self.assertEqual(fs2.vm.signals, [(4321, kshield.SIGSTOP)])
+        self.assertEqual(fs.vm.signals, [(4321, kshield.SIGSTOP)])
+        fs.mkwrite(fs.dentry(fs.tree))                                # y si sigue, SIGKILL
+        self.assertEqual(fs.vm.signals[-1], (4321, kshield.SIGKILL))
 
 
 class StopGuard(unittest.TestCase):
@@ -798,12 +826,37 @@ class StopGuard(unittest.TestCase):
 
     def test_the_gate_and_a_window_session_may(self):
         fs = self.stopped()
-        fs.vm.update(25, struct.pack("<I", 0), struct.pack("<QQ", 4321, BIRTH // kshield.NSEC_PER_TICK))
-        self.assertEqual(self.kill(fs), 0)                            # el gate (su tgid y su nacimiento)
         fs.vm.update(25, struct.pack("<I", 0), struct.pack("<QQ", 4321, 1))
         self.assertEqual(self.kill(fs), -bpflsm.EPERM)                # otro con su pid
+        fs.vm.update(25, struct.pack("<I", 0), struct.pack("<QQ", 4321, BIRTH // kshield.NSEC_PER_TICK))
+        self.assertEqual(self.kill(fs), 0)                            # el gate (su tgid y su nacimiento)
+        fs = self.stopped()
+        fs.window(300)
+        self.assertEqual(self.kill(fs), 0)                            # una sesión con ventana
+
+    def test_resumed_by_who_may_it_is_no_longer_held(self):
+        fs = self.stopped()
         fs.window(300)
         self.assertEqual(self.kill(fs), 0)
+        self.assertEqual(struct.unpack("<QQ", fs.vm.value(22, struct.pack("<I", 4321))), (BIRTH, 0))
+        self.assertEqual(struct.unpack_from("<Q", fs.vm.value(17, struct.pack("<II", 4321, 1)), 40)[0], 0)
+        fs.vm.maps[12].clear()                                        # sin ventana: otro SIGCONT, ya nada que negar
+        self.assertEqual(self.kill(fs), 0)
+        fs.mkwrite(fs.dentry(fs.tree))                                # su página siguiente: detenido, no terminado
+        self.assertEqual(fs.vm.signals[-1], (4321, kshield.SIGSTOP))
+
+    def test_resumed_by_the_gate_it_is_no_longer_held_either(self):
+        fs = self.stopped()
+        fs.vm.update(25, struct.pack("<I", 0), struct.pack("<QQ", 4321, BIRTH // kshield.NSEC_PER_TICK))
+        self.assertEqual(self.kill(fs), 0)
+        self.assertEqual(struct.unpack("<QQ", fs.vm.value(22, struct.pack("<I", 4321))), (BIRTH, 0))
+
+    def test_a_refused_sigcont_releases_nothing(self):
+        fs = self.stopped()
+        self.assertEqual(self.kill(fs), -bpflsm.EPERM)
+        self.assertNotEqual(struct.unpack("<QQ", fs.vm.value(22, struct.pack("<I", 4321)))[1], 0)
+        fs.mkwrite(fs.dentry(fs.tree))
+        self.assertEqual(fs.vm.signals[-1], (4321, kshield.SIGKILL))
 
     def test_another_process_with_that_pid_is_not_held(self):
         fs = self.stopped()
@@ -996,9 +1049,10 @@ class StoppedReport(unittest.TestCase):
         k = kshield.valuable_stopped_finding({**e, "sig": kshield.SIGKILL})
         self.assertIn("terminó", k["detail"])
         self.assertNotIn("detuvo", k["detail"])
-        c = kshield.valuable_stopped_finding({**e, "sig": 0})
-        self.assertIn("primer proceso de un contenedor", c["detail"])
-        self.assertNotIn("detuvo", c["detail"])
+        for x in (f, k):                                          # lo primero: cómo subir el presupuesto
+            self.assertIn("sudo arx config tree-budget /srv/d 400", x["why"])
+            self.assertLess(x["why"].index("tree-budget"), x["why"].index("sudo arx protect unlock"))
+        self.assertLess(f["why"].index("tree-budget"), f["why"].index("kill -CONT"))
 
     def test_the_keeper_and_the_gate_carry_it(self):
         import threading
@@ -1321,7 +1375,8 @@ class TheTreeStays(unittest.TestCase):
         calls = []
         kc = types.SimpleNamespace(valuable=vb, set_valuable=lambda *a, **k: calls.append(k))
         from arx.modules import vbudget
-        k = types.SimpleNamespace(windows=[], lock=threading.Lock(), events=[], _vlearn=vbudget.Learner())
+        k = types.SimpleNamespace(windows=[], lock=threading.Lock(), events=[],
+                                  _vlearn=vbudget.Learner({"started": True}))
         for name in ("_vlearner", "_vlearn_seal", "_event", "_vt_resume_load"):
             setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._vt_resume = {}
@@ -1340,13 +1395,14 @@ class TheTreeStays(unittest.TestCase):
         import time
         k.windows = [{"account": "ana", "loginuid": 1000, "ses": 1, "since": time.time(), "until": time.time() + 60}]
         config.load_config = lambda: {"kernel": {"valuable": {"trees": ["/srv/datos"]}}}
+        vbudget.save = lambda lr: {"state": {}, "root": "r"}     # (nada al estado de verdad)
         try:
             selfprotect.Keeper._valuable_sync(k, kc)
             self.assertEqual(calls[-1]["accept"], set())          # una ventana abierta no acepta nada
             k._vt_accept = {"/srv/datos"}                         # la orden de una cuenta (tree-accept)
             selfprotect.Keeper._valuable_sync(k, kc)
         finally:
-            config.load_config = orig[0]
+            config.load_config, vbudget.save = orig
         self.assertEqual(calls[-1]["accept"], {"/srv/datos"})
         self.assertEqual(k._vt_accept, set())                     # una vez
         f = kshield.valuable_tree_moved_finding(next(e for e in k.events if e["action"] == "valuable_tree_moved"))
@@ -1526,6 +1582,69 @@ class BtrfsSubvolumes(unittest.TestCase):
         self.subvol(fs, other, 42)
         fs.unlink(fs.dentry(other))
         self.assertEqual(fs.spent(), 1)
+
+    def test_one_key_in_several_subvolumes_counts_each_in_its_tree(self):
+        fs = self.fs()
+        root = kshield.BTRFS_FIRST_FREE_OBJECTID
+        dirs = {41: fs.tree, 42: fs.dir(fs.root), 43: fs.dir(fs.root)}    # tres raíces de subvolumen: el inodo 256
+        for sv, d in dirs.items():
+            fs.vm.put(fs.vm.get(d + OFF["d_inode"], 8) + OFF["i_ino"], 8, root)
+            self.subvol(fs, d, sv)
+        fs.vm.maps[3].clear()
+        fs.vm.update(3, struct.pack("<QQ", root, DEV), struct.pack("<II", 1, kshield.VT_SUB_MANY))
+        for sv, tree in ((41, 1), (42, 2)):
+            fs.vm.update(27, struct.pack("<QQ", root, DEV | sv << 32), struct.pack("<II", tree, sv))
+        for d in dirs.values():
+            fs.unlink(fs.dentry(d))
+        per_tree = {t: struct.unpack_from("<QQ", fs.vm.value(5, struct.pack("<Q", (UID << 32) | t)) or bytes(16))[1]
+                    for t in (1, 2)}
+        self.assertEqual(per_tree, {1: 1, 2: 1})                        # el de 43, en ninguno
+        self.assertEqual(fs.vm.value(3, struct.pack("<QQ", root, DEV))[4:], struct.pack("<I", kshield.VT_SUB_MANY))
+        d = fs.dir(dirs[42])                                             # (la clave vuelve intacta tras buscar)
+        fs.unlink(fs.dentry(d))
+        self.assertEqual(struct.unpack_from("<QQ", fs.vm.value(5, struct.pack("<Q", (UID << 32) | 2)))[1], 2)
+
+    def test_a_tree_root_shared_by_subvolumes_moves_only_with_a_window(self):
+        fs = self.fs()
+        root = kshield.BTRFS_FIRST_FREE_OBJECTID
+        mine, other = fs.dir(fs.root), fs.dir(fs.root)
+        for d, sv in ((mine, 42), (other, 43)):
+            fs.vm.put(fs.vm.get(d + OFF["d_inode"], 8) + OFF["i_ino"], 8, root)
+            self.subvol(fs, d, sv)
+        fs.vm.update(3, struct.pack("<QQ", root, DEV), struct.pack("<II", 1, kshield.VT_SUB_MANY))
+        for sv in (41, 42):
+            fs.vm.update(27, struct.pack("<QQ", root, DEV | sv << 32), struct.pack("<II", 1, sv))
+        self.assertEqual(fs.rename(mine, fs.free(fs.outside)), -bpflsm.EPERM)   # la raíz del árbol en 42
+        self.assertEqual(fs.rename(other, fs.free(fs.outside)), 0)              # la de 43, no es del árbol
+
+    def test_after_looking_in_vtsub_the_key_for_vanc_is_intact(self):
+        fs = self.fs()
+        x = fs.dir(fs.root)
+        ino = fs.vm.get(fs.vm.get(x + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        self.subvol(fs, x, 43)
+        fs.vm.update(3, struct.pack("<QQ", ino, DEV), struct.pack("<II", 2, kshield.VT_SUB_MANY))   # raíz en 41 y 42
+        for sv in (41, 42):
+            fs.vm.update(27, struct.pack("<QQ", ino, DEV | sv << 32), struct.pack("<II", 2, sv))
+        fs.vm.update(16, struct.pack("<QQ", ino, DEV), struct.pack("<II", 1, 43))   # y encima de un árbol en 43
+        self.assertEqual(fs.rename(x, fs.free(fs.outside)), -bpflsm.EPERM)
+
+    def test_a_folder_above_in_several_subvolumes_too(self):
+        fs = self.fs()
+        up = fs.dir(fs.root)
+        ino = fs.vm.get(fs.vm.get(up + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        twin = fs.dir(fs.root)
+        fs.vm.put(fs.vm.get(twin + OFF["d_inode"], 8) + OFF["i_ino"], 8, ino)
+        self.subvol(fs, up, 41)
+        self.subvol(fs, twin, 42)
+        other = fs.dir(fs.root)
+        fs.vm.put(fs.vm.get(other + OFF["d_inode"], 8) + OFF["i_ino"], 8, ino)
+        self.subvol(fs, other, 43)
+        fs.vm.update(16, struct.pack("<QQ", ino, DEV), struct.pack("<II", 1, kshield.VT_SUB_MANY))
+        for sv in (41, 42):
+            fs.vm.update(28, struct.pack("<QQ", ino, DEV | sv << 32), struct.pack("<II", 1, sv))
+        self.assertEqual(fs.rename(up, fs.free(fs.outside)), -bpflsm.EPERM)
+        self.assertEqual(fs.rename(twin, fs.free(fs.outside)), -bpflsm.EPERM)
+        self.assertEqual(fs.rename(other, fs.free(fs.outside)), 0)
 
 
 class SetEdges(unittest.TestCase):
@@ -1903,6 +2022,451 @@ class BrakeRenameFilter(unittest.TestCase):
         self.assertFalse(self.regular(S_IFLNK, None))
         self.assertFalse(self.regular(S_IFLNK, S_IFLNK))
         self.assertFalse(self.regular(S_IFDIR, S_IFDIR))
+
+
+
+def _brake_maps(case, fds=(3, 4, 15, 16)):
+    """Un freno sin núcleo: sus mapas, en diccionarios."""
+    vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+    vb.vtrees, vb.vstate, vb.vsb, vb.vanc = 3, 4, 15, 16
+    vb._sb_dev = lambda path: 9
+    maps = {fd: {} for fd in fds}
+    orig = (bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items)
+    bpflsm.map_update = lambda fd, k, v: maps[fd].__setitem__(k, v)
+    bpflsm.map_delete = lambda fd, k: maps[fd].pop(k, None) is not None
+    bpflsm.map_items = lambda fd, ks, vs, limit=0: dict(maps[fd])
+    case.addCleanup(lambda: setattr(bpflsm, "map_update", orig[0]) or setattr(bpflsm, "map_delete", orig[1])
+                    or setattr(bpflsm, "map_items", orig[2]))
+    return vb, maps
+
+
+class BtrfsAcrossGates(unittest.TestCase):
+    """La carpeta de antes de un árbol se recuerda con su subvolumen de btrfs: un gate nuevo no la carga sin él."""
+    BTRFS = "1 0 0:9 / / rw - btrfs /dev/x rw\n"
+    EXT4 = "1 0 0:9 / / rw - ext4 /dev/x rw\n"
+
+    def test_the_keys_carry_the_subvolume_and_a_new_gate_loads_it(self):
+        import tempfile
+        from unittest import mock
+
+        from arx.modules import kguard
+        vb, maps = _brake_maps(self)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(kshield, "subvol_dev", return_value=41):
+            vb.set([d], 10, 60, mountinfo=self.BTRFS)
+            kc = kguard.KernelCover.__new__(kguard.KernelCover)
+            kc.valuable = vb
+            keys = kc.valuable_tree_keys()
+            (h,), = keys.values()
+            self.assertEqual((len(h), struct.unpack("<Q", bytes.fromhex(h)[16:])[0]), (48, 41))
+            old = struct.pack("<QQ", 555, 9)                              # la de antes, en el subvolumen 42
+            vb2, maps2 = _brake_maps(self)
+            vb2.set([d], 10, 60, mountinfo=self.BTRFS, roots={d: [h, (old + struct.pack("<Q", 42)).hex()]})
+        self.assertEqual(struct.unpack("<II", maps2[3][old]), (1, 42))
+        self.assertEqual((vb2.unresolved, list(vb2.lost)), ([], [d]))
+
+    def test_a_btrfs_key_without_its_subvolume_is_not_loaded_and_is_said(self):
+        import tempfile
+        from unittest import mock
+        vb, maps = _brake_maps(self)
+        old = struct.pack("<QQ", 555, 9)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(kshield, "subvol_dev", return_value=41):
+            vb.set([d], 10, 60, mountinfo=self.BTRFS, roots={d: [old.hex()]})
+            self.assertNotIn(old, maps[3])                              # valdría en todo el disco
+            self.assertEqual(vb.unresolved, [(d, old)])
+            self.assertEqual(len(maps[3]), 1)                           # lo de la ruta, sí (con su subvolumen)
+            self.assertEqual(struct.unpack("<II", next(iter(maps[3].values()))), (1, 41))
+            vb2, maps2 = _brake_maps(self)
+            vb2.set([d], 10, 60, mountinfo=self.EXT4, roots={d: [old.hex()]})   # fuera de btrfs, la de antes vale
+        self.assertEqual(struct.unpack("<II", maps2[3][old]), (1, 0))
+        self.assertEqual(vb2.unresolved, [])
+
+    def test_a_snapshot_mounted_over_the_path_keeps_both_subvolumes(self):
+        import tempfile
+        from unittest import mock
+        vb, maps = _brake_maps(self, fds=(3, 4, 15, 16, 27, 28))
+        vb.vtsub, vb.vansub = 27, 28
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(kshield, "subvol_dev", return_value=41):
+                vb.set([d], 10, 60, mountinfo=self.BTRFS)
+            with mock.patch.object(kshield, "subvol_dev", return_value=42):   # el mismo inodo, otro subvolumen
+                vb.set([d], 10, 60, mountinfo=self.BTRFS)
+            self.assertEqual(list(vb.lost), [d])                           # se dice
+            (k,) = maps[3]
+            self.assertEqual(struct.unpack("<II", maps[3][k])[1], kshield.VT_SUB_MANY)
+            self.assertEqual({struct.unpack("<QQ", x)[1] >> 32 for x in maps[27]}, {41, 42})
+            self.assertEqual({struct.unpack("<II", v) for v in maps[27].values()}, {(1, 41), (1, 42)})
+            with mock.patch.object(kshield, "subvol_dev", return_value=42):
+                vb.set([d], 10, 60, mountinfo=self.BTRFS, accept=True)    # aceptado: solo el de ahora
+            self.assertEqual((struct.unpack("<II", maps[3][k]), maps[27]), ((1, 42), {}))
+            self.assertEqual(len(vb.released), 1)
+
+    def test_what_the_live_brake_knows_rules_over_the_sealed_state(self):
+        import tempfile
+        vb, maps = _brake_maps(self)
+        with tempfile.TemporaryDirectory() as d:
+            vb.set([d], 10, 60, mountinfo=self.EXT4)
+            stale = struct.pack("<QQQ", 777, 9, 0)
+            vb.set([d], 10, 60, mountinfo=self.EXT4, roots={d: [stale.hex()]})   # (lo sellado va por detrás)
+        self.assertNotIn(stale[:16], maps[3])
+        self.assertEqual(vb.lost, {})
+
+    def test_put_keyed_without_the_second_map_takes_one(self):
+        vb, maps = _brake_maps(self)
+        k = struct.pack("<QQ", 256, 9)
+        vb._put_keyed(3, None, {k + struct.pack("<Q", 41): 1, k + struct.pack("<Q", 42): 2}, 32, 32)
+        self.assertEqual(struct.unpack("<II", maps[3][k]), (1, 41))
+
+    def test_a_key_from_before_that_is_the_folder_at_the_path_is_taken_with_its_subvolume(self):
+        import tempfile
+        from unittest import mock
+        vb, maps = _brake_maps(self)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(kshield, "subvol_dev", return_value=41):
+            cur = struct.pack("<QQ", os.stat(d).st_ino, 9)
+            vb.set([d], 10, 60, mountinfo=self.BTRFS, roots={d: [cur.hex()]})
+        self.assertEqual((vb.unresolved, vb.lost), ([], {}))
+        self.assertEqual(struct.unpack("<II", maps[3][cur]), (1, 41))
+
+    def test_btrfs_devices_from_mountinfo(self):
+        mi = ("1 0 0:31 / / rw - btrfs /dev/a rw\n2 1 8:2 / /boot rw - ext4 /dev/b rw\n"
+              "3 1 0:45 /@home /home rw - btrfs /dev/a rw\nbad line\n")
+        self.assertEqual(kshield._btrfs_devs(mi), {31, 45})
+
+    def test_the_gate_says_it_once(self):
+        kc = types.SimpleNamespace(set_valuable=lambda *a, **kw: {}, valuable=None,
+                                   valuable_unresolved=lambda: [("/srv/d", "ab" * 16)],
+                                   valuable_btrfs_blind=lambda: ["/srv/d"])
+        k = _keeper(kc)
+        for _ in range(2):
+            _sync(k, kc)
+        acts = [e["action"] for e in k.events if e["action"] != "valuable_budget_sealed"]
+        self.assertEqual(acts, ["valuable_tree_unresolved", "valuable_btrfs_blind"])
+        f = kshield.valuable_unresolved_finding(k.events[0])
+        self.assertEqual((f["sev"], f["kind"]), ("med", "valuable_tree_unresolved"))
+        self.assertIn("sudo arx protect tree-accept /srv/d", f["why"])
+        g = kshield.valuable_btrfs_blind_finding(next(e for e in k.events if e["action"] == "valuable_btrfs_blind"))
+        self.assertEqual((g["sev"], g["kind"]), ("med", "valuable_btrfs_blind"))
+        self.assertIn("/srv/d", g["detail"])
+        from arx.modules import gate
+        self.assertEqual({x["kind"] for x in gate.findings(k.events)} >= {"valuable_tree_unresolved",
+                                                                           "valuable_btrfs_blind"}, True)
+
+
+class BtrfsDescribed(unittest.TestCase):
+    """Sin el BTF de btrfs el freno no distingue subvolúmenes: se dice. Y de dónde salen sus desplazamientos."""
+
+    def test_without_btrfs_btf_trees_on_btrfs_are_named(self):
+        import tempfile
+        from unittest import mock
+        vb, maps = _brake_maps(self)
+        vb.subvol_ready = False
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as c:
+            with mock.patch.object(kshield, "subvol_dev", side_effect=lambda p, st=None: 41 if p == a else 0):
+                vb.set([a, c], 10, 60)
+            self.assertEqual(vb.btrfs_blind, [a])
+            vb.subvol_ready = True
+            with mock.patch.object(kshield, "subvol_dev", side_effect=lambda p, st=None: 41 if p == a else 0):
+                vb.set([a, c], 10, 60)
+        self.assertEqual(vb.btrfs_blind, [])
+
+    def test_subvol_dev_is_only_for_btrfs(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            st = os.stat(d)
+            with mock.patch.object(kshield, "_mount_of", return_value=("/", "ext4", "/dev/x")):
+                self.assertEqual(kshield.subvol_dev(d), 0)
+            with mock.patch.object(kshield, "_mount_of", return_value=("/", "btrfs", "/dev/x")):
+                self.assertEqual(kshield.subvol_dev(d), (os.major(st.st_dev) << 20) | os.minor(st.st_dev))
+            with mock.patch.object(kshield, "_mount_of", return_value=None):
+                self.assertEqual(kshield.subvol_dev(d), 0)
+
+    def btf(self, builtin: bool):
+        sys.path.insert(0, os.path.dirname(__file__))
+        from test_060_bpflsm import BTFBuilder
+        base = BTFBuilder()
+        u64 = base.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))
+        inode = base.struct_("inode", 600, [("i_ino", u64, 64 * 8)])
+        if builtin:
+            root = base.struct_("btrfs_root", 512, [("anon_dev", u64, 300 * 8)])
+            base.struct_("btrfs_inode", 1024, [("root", root, 8 * 8), ("vfs_inode", inode, 200 * 8)])
+            return base.blob(), None
+        base.struct_("ext4_inode_info", 900, [("root", u64, 0), ("vfs_inode", inode, 64 * 8)])   # nombres de vmlinux
+        mod = BTFBuilder()                                     # dividido: sus nombres y tipos siguen a los del núcleo
+        sb = len(base.strs)
+        mod.strs = b""
+
+        def s(name):
+            if not name:
+                return 0
+            at = base.strs.find(b"\0" + name.encode() + b"\0")
+            if at >= 0:
+                return at + 1                                  # el que ya tenía el núcleo: se reutiliza
+            off = sb + len(mod.strs)
+            mod.strs += name.encode() + b"\0"
+            return off
+        mod.s = s
+        mod.struct_("btrfs_root", 512, [("anon_dev", u64, 304 * 8)])
+        mod.struct_("btrfs_inode", 1024, [("root", base.n + 1, 16 * 8), ("vfs_inode", inode, 208 * 8)])
+        return base.blob(), mod.blob()
+
+    def test_btrfs_offsets_from_the_kernel_or_from_its_module(self):
+        import tempfile
+        vml, _ = self.btf(True)
+        self.assertEqual(kshield.btrfs_offsets(vml, module_path="/nonexistent"),
+                         {"btrfs_vfs_inode": 200, "btrfs_root": 8, "btrfs_anon_dev": 300})
+        vml, mod = self.btf(False)
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(mod)
+        self.addCleanup(os.unlink, f.name)
+        self.assertEqual(kshield.btrfs_offsets(vml, module_path=f.name),
+                         {"btrfs_vfs_inode": 208, "btrfs_root": 16, "btrfs_anon_dev": 304})
+        base = bpflsm.BTF(vml)
+        blind = bpflsm.BTF(mod, str_base=len(base.strs), type_base=len(base.types))   # sin los nombres del núcleo
+        self.assertIsNone(blind.member("btrfs_inode", "vfs_inode"))
+        self.assertEqual(kshield.btrfs_offsets(vml, module_path="/nonexistent"),
+                         {"btrfs_vfs_inode": None, "btrfs_root": None, "btrfs_anon_dev": None})
+        self.assertFalse(kshield._vt_subvol_ready(kshield.btrfs_offsets(vml, module_path="/nonexistent")))
+
+    def test_set_takes_the_subvolume_of_the_tree_and_of_what_is_above(self):
+        import tempfile
+        from unittest import mock
+        vb, maps = _brake_maps(self)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(kshield, "subvol_dev", return_value=41):
+            vb.set([os.path.join(d)], 10, 60)
+        self.assertEqual({struct.unpack("<II", v)[1] for v in maps[3].values()}, {41})
+        self.assertTrue(maps[16])
+        self.assertEqual({struct.unpack("<II", v)[1] for v in maps[16].values()}, {41})
+
+    def test_a_folder_above_counts_only_in_its_subvolume(self):
+        boff = BtrfsSubvolumes.BOFF
+        fs = Fs()
+        fs.code = {name: kshield.valuable_program(boff, FDS, kind, arg)
+                   for name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items()}
+        def sub(_self, fs_, d, anon):
+            BtrfsSubvolumes.subvol(BtrfsSubvolumes, fs_, d, anon)
+        up = fs.dir(fs.root)
+        ino = fs.vm.get(fs.vm.get(up + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        fs.vm.update(16, struct.pack("<QQ", ino, DEV), struct.pack("<II", 1, 41))   # encima del árbol, subvolumen 41
+        sub(None, fs, up, 41)
+        self.assertEqual(fs.rename(up, fs.free(fs.outside)), -bpflsm.EPERM)
+        other = fs.dir(fs.root)                                         # el mismo inodo en el subvolumen 42
+        fs.vm.put(fs.vm.get(other + OFF["d_inode"], 8) + OFF["i_ino"], 8, ino)
+        sub(None, fs, other, 42)
+        self.assertEqual(fs.rename(other, fs.free(fs.outside)), 0)
+
+    def test_doctor_says_it(self):
+        from unittest import mock
+
+        from arx.modules import doctor, vbudget
+        rows = [{"tree": "/srv/d", "mode": "new"}]
+        with mock.patch.object(vbudget, "status_from_disk", return_value=rows), \
+                mock.patch.object(vbudget, "btrfs_blind", return_value=["/srv/d"]):
+            r = doctor.check_valuable({"cfg": {}})
+        self.assertEqual(r["status"], doctor.WARN)
+        self.assertIn("btrfs", r["detail"])
+        with mock.patch.object(vbudget, "status_from_disk", return_value=rows), \
+                mock.patch.object(vbudget, "btrfs_blind", return_value=[]):
+            self.assertEqual(doctor.check_valuable({"cfg": {}})["status"], doctor.OK)
+        with mock.patch.object(kshield, "subvol_dev", side_effect=lambda p, st=None: 41 if p == "/a" else 0), \
+                mock.patch.object(kshield, "btrfs_offsets", return_value={"btrfs_vfs_inode": None}):
+            self.assertEqual(vbudget.btrfs_blind(["/a", "/b"]), ["/a"])
+        with mock.patch.object(kshield, "subvol_dev", return_value=41), \
+                mock.patch.object(kshield, "btrfs_offsets", return_value={"btrfs_vfs_inode": 1, "btrfs_root": 2,
+                                                                          "btrfs_anon_dev": 3}):
+            self.assertEqual(vbudget.btrfs_blind(["/a"]), [])
+
+
+def _keeper(kc, grant=None):
+    import threading
+
+    from arx.modules import selfprotect, vbudget
+    k = types.SimpleNamespace(lock=threading.Lock(), events=[], windows=[], kc=kc,
+                              _vlearn=vbudget.Learner({"started": True}), _vt_resume={}, _vlearn_sealed=0.0)
+    for name in ("_vlearner", "_vlearn_seal", "_event", "_vt_resume_load", "_valuable_sync", "_tree_accept"):
+        setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
+    k._grant = lambda g, pid, use=None: grant if use == "tree_accept" else None
+    return k
+
+
+def _sync(k, kc, cfg=None):
+    from unittest import mock
+
+    from arx import config
+    from arx.modules import vbudget
+    with mock.patch.object(config, "load_config", return_value=cfg or {"kernel": {"valuable": {"trees": ["/srv/d"]}}}), \
+            mock.patch.object(vbudget, "save", return_value={"state": {}, "root": "r"}):
+        k._valuable_sync(kc)
+
+
+class TreeAcceptAtTheGate(unittest.TestCase):
+    """`arx protect tree-accept`: solo con un pase «configure» de esa orden y ese árbol; la ruta como se escriba; y un
+    error si no es un árbol o no había nada que soltar."""
+    T = "/srv/datos"
+
+    def kc(self, releases=True):
+        state = {"accept": set()}
+        kc = types.SimpleNamespace(valuable=None,
+                                   set_valuable=lambda *a, **kw: state.update(accept=set(kw.get("accept") or ())) or {},
+                                   valuable_released=lambda: [(self.T, "aa" * 16)]
+                                   if releases and self.T in state["accept"] else [])
+        return kc
+
+    def ask(self, tree, grant, releases=True, cfg=None):
+        from unittest import mock
+
+        from arx import config
+        from arx.modules import vbudget
+        kc = self.kc(releases)
+        k = _keeper(kc, grant)
+        with mock.patch.object(config, "load_config", return_value=cfg or {"kernel": {"valuable": {"trees": [self.T]}}}), \
+                mock.patch.object(vbudget, "save", return_value={"state": {}, "root": "r"}):
+            r = k._tree_accept({"tree": tree, "grant": "g"}, None)
+        return r, k
+
+    def grant(self, tree, perm="configure", full=True):
+        from arx import accounts
+        return {"full": full, "perm": perm, "op": accounts._slug(f"protect tree-accept {tree}"), "account": "ana"}
+
+    def test_the_right_pass_releases_and_says_who(self):
+        r, k = self.ask(self.T + "/", self.grant(self.T + "/"))       # otra grafía de la misma ruta
+        self.assertEqual(r, {"ok": True, "tree": self.T})
+        (e,) = [e for e in k.events if e["action"] == "valuable_tree_released"]
+        self.assertEqual((e["tree"], e["account"]), (self.T, "ana"))
+
+    def test_a_pass_for_another_tree_or_order_is_refused(self):
+        r, k = self.ask(self.T, self.grant("/srv/otro"))
+        self.assertEqual(r, {"ok": False, "why": "grant"})
+        self.assertEqual([e["action"] for e in k.events], ["self_auth_refused"])
+        from arx import accounts
+        r, _k = self.ask(self.T, {**self.grant(self.T), "op": accounts._slug(f"protect unlock {self.T}")})
+        self.assertEqual(r["why"], "grant")
+
+    def test_a_maintain_pass_or_half_a_pass_is_refused(self):
+        self.assertEqual(self.ask(self.T, self.grant(self.T, perm="maintain"))[0]["why"], "grant")
+        self.assertEqual(self.ask(self.T, self.grant(self.T, full=False))[0]["why"], "grant")
+        self.assertEqual(self.ask(self.T, None)[0]["why"], "grant")
+
+    def test_not_a_tree_or_nothing_to_release(self):
+        self.assertEqual(self.ask("/srv/otro", self.grant("/srv/otro"))[0], {"ok": False, "why": "not_tree"})
+        self.assertEqual(self.ask("datos", self.grant("datos"))[0]["why"], "not_tree")
+        self.assertEqual(self.ask(self.T, self.grant(self.T), releases=False)[0],
+                         {"ok": False, "why": "nothing", "tree": self.T})
+
+    def test_the_command_says_each_answer(self):
+        from unittest import mock
+
+        from arx import accounts
+        from arx.modules import selfprotect
+        creds = types.SimpleNamespace(gate={"grant": "g"})
+        for why, words in (("not_tree", "kernel.valuable"), ("nothing", "nada que aceptar"), ("grant", "no lo tomó")):
+            out = []
+            with mock.patch.object(accounts, "authorize_creds", return_value=creds), \
+                    mock.patch.object(selfprotect, "ask_gate", return_value={"ok": False, "why": why}), \
+                    mock.patch("builtins.print", side_effect=lambda *a, **k: out.append(" ".join(map(str, a)))):
+                self.assertEqual(selfprotect.tree_accept_cmd(self.T), 1)
+            self.assertIn(words, out[-1])
+
+    def test_releasing_with_the_path_gone_releases_nothing(self):
+        import tempfile
+        vb, maps = _brake_maps(self)
+        with tempfile.TemporaryDirectory() as d:
+            t = os.path.join(d, "datos")
+            os.mkdir(t)
+            vb.set([t], 10, 60)
+            first = set(maps[3])
+            os.rmdir(t)
+            vb.set([t], 10, 60, accept=True)                            # sin carpeta en la ruta: nada que soltar
+        self.assertEqual((vb.released, set(maps[3])), ([], first))
+
+
+class Round6Survivors(unittest.TestCase):
+    """Lo que las mutaciones de la revisión dejaban vivo."""
+
+    def test_unreadable_v2_arguments_count_as_by_id(self):
+        fs = Fs()
+        args = fs.vm.alloc(64)
+        orig = fs.vm.helper
+
+        def helper(n, r):
+            return (-14) & M64 if n == kshield.HELPER_PROBE_READ_USER else orig(n, r)
+        fs.vm.helper = helper
+        self.assertEqual(fs.call("vt_ioctl", fs.file(fs.dir(fs.outside), 3), Ioctls.SNAP_DESTROY_V2, args),
+                         -bpflsm.EPERM)
+
+    def test_inode_256_on_a_disk_that_is_not_btrfs_is_no_subvolume(self):
+        fs = Fs()
+        d = fs.dir(fs.outside)
+        fs.vm.put(fs.vm.get(d + OFF["d_inode"], 8) + OFF["i_ino"], 8, kshield.BTRFS_FIRST_FREE_OBJECTID)
+        fs.vm.put(fs.sb + OFF["s_magic"], 8, 0xEF53)                    # ext4
+        self.assertEqual(fs.ioctl(d, Ioctls.SNAP_DESTROY), 0)
+
+    def test_a_reused_pid_is_reported_again(self):
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.trees, vb.vstop, vb.budget, vb.window_s = {"/srv/d": 1}, 17, 200, 60
+        k = struct.pack("<II", 4321, 1)
+
+        def val(birth):
+            return struct.pack("<QQ", (UID << 32) | 1, 1) + b"pg".ljust(16, b"\0") + struct.pack("<QQQ", birth, 9, 19)
+        items = {k: val(5)}
+        orig = bpflsm.map_items
+        bpflsm.map_items = lambda fd, ks, vs, limit=0: dict(items)
+        self.addCleanup(setattr, bpflsm, "map_items", orig)
+        self.assertEqual([a["birth"] for a in vb.stops()], [5])
+        items[k] = val(6)                                               # otro proceso con ese pid, su primera vez
+        self.assertEqual([a["birth"] for a in vb.stops()], [6])
+
+    def test_a_stopped_list_from_another_boot_is_ignored(self):
+        import tempfile
+        import threading
+        from unittest import mock
+
+        from arx import config
+        from arx.modules import selfprotect, vbudget
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "state_dir",
+                                                                   return_value=__import__("pathlib").Path(d)):
+            config.write_json(config.state_dir() / selfprotect.STOPPED_STATE, {"boot": "otro", "items": [[1, 2, 3]]})
+            k = types.SimpleNamespace(lock=threading.Lock(), events=[], _vt_resume=None)
+            selfprotect.Keeper._vt_resume_load(k)
+            self.assertEqual(k._vt_resume, {})
+            config.write_json(config.state_dir() / selfprotect.STOPPED_STATE,
+                              {"boot": vbudget._now_boot(), "items": [[1, 2, 3]]})
+            k._vt_resume = None
+            selfprotect.Keeper._vt_resume_load(k)
+            self.assertEqual(k._vt_resume, {(1, 2): 3})
+
+    def test_the_gate_passes_its_birth(self):
+        from unittest import mock
+        got = []
+        kc = types.SimpleNamespace(set_valuable=lambda *a, **kw: {}, valuable=None,
+                                   valuable_set_self=lambda t, s: got.append((t, s)))
+        k = _keeper(kc)
+        with mock.patch.object(kshield, "start_ticks", side_effect=lambda pid: 4242 if pid == os.getpid() else None):
+            _sync(k, kc)
+        self.assertEqual(got, [(os.getpid(), 4242)])
+
+    def test_the_gate_gives_the_pod_levels(self):
+        from unittest import mock
+        got = []
+        kc = types.SimpleNamespace(set_valuable=lambda *a, **kw: {}, valuable=None,
+                                   valuable_set_cgdeep=lambda lv: got.append(lv))
+        k = _keeper(kc)
+        with mock.patch.object(kshield, "pod_levels", return_value={300: 3}):
+            _sync(k, kc)
+        self.assertEqual(got, [{300: 3}])
+
+    def test_pod_levels_and_the_map(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "kubepods.slice", "kubepods-burstable.slice"))
+            os.makedirs(os.path.join(d, "kubepods", "besteffort"))
+            got = kshield.pod_levels(d)
+            self.assertEqual(sorted(got.values()), [3, 3])
+            self.assertIn(os.stat(os.path.join(d, "kubepods", "besteffort")).st_ino, got)
+        vb, maps = _brake_maps(self, fds=(26,))
+        vb.vcgdeep = 26
+        maps[26][struct.pack("<Q", 1)] = struct.pack("<I", 3)
+        vb.set_cgdeep({300: 3})
+        self.assertEqual(maps[26], {struct.pack("<Q", 300): struct.pack("<I", 3)})
 
 
 if __name__ == "__main__":

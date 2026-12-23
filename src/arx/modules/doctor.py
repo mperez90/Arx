@@ -1147,8 +1147,17 @@ def check_valuable(c: dict) -> dict:
         elif r["mode"] == "fixed":
             parts.append(tr("{tree}: fixed at up to {n} ({a} account(s); any other, {floor})", tree=r["tree"],
                             n=r["budget"], a=r["actors"], floor=r["floor"]))
+        elif r["mode"] == "general":
+            parts.append(tr("{tree}: the general budget, {n}", tree=r["tree"], n=r["budget"]))
         else:
             parts.append(tr("{tree}: starts learning when the service takes it", tree=r["tree"]))
+    blind = vbudget.btrfs_blind([r["tree"] for r in rows])
+    if blind:
+        return _check("valuable", WARN, "; ".join(parts) + ". " +
+                      tr("this kernel does not describe btrfs to Arx (no BTF for it): for {trees}, files of the other "
+                         "subvolumes of the same disk count as files of the tree", trees=", ".join(blind)),
+                      tr("load the btrfs module with its BTF (a kernel of your distribution has it) or give each of "
+                         "those trees its own disk"))
     return _check("valuable", OK, "; ".join(parts))
 
 

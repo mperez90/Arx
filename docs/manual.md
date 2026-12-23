@@ -2552,10 +2552,10 @@ minutes, also the one a rename replaces (temporary and new files do not, also th
 verified package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree.
 
 Writing through a shared memory mapping counts too, also one made earlier. Past the budget, the process that writes
-is stopped (SIGSTOP) when its service or container did a good part of what that account spent there, and Arx resumes
-it when the window ends; until then only a session with an Arx account window open can resume it, and if it keeps
-writing once stopped, or is being debugged, it is ended. The first process of a container is not stopped: its next
-write in the tree is refused. A high alert says which process (its pid and since when it runs) and what to do. Requests
+is stopped (SIGSTOP), and Arx resumes it when the window ends; until then only a session with an Arx account window
+open can resume it (from then on it is no longer held), and if it keeps writing once stopped, or is being debugged, it
+is ended. A high alert says which process (its pid and since when it runs), the command to raise that tree's budget
+and how to resume it. Requests
 that swap or move blocks between two files (`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`,
 `F2FS_IOC_MOVE_RANGE`…) count in an account of their own on a disk with a tree. Deleting a btrfs subvolume inside a
 tree, from a folder above one, or by its id on a disk with a tree needs a window, and so does a bcachefs one on a disk
@@ -2567,15 +2567,16 @@ mounted on top, a disk that is not seen mounted), Arx keeps protecting both, acr
 so. Only `sudo arx protect tree-accept <tree>` (an account with configure) makes it take what is at the path now, and
 letting the old folder go is always reported.
 
-**The budget learns.** A tree without a `budget` of its own spends its first 7 days of watching (the time Arx is
-running; a restart carries on, and changing the clock does not shorten or lengthen it) with a ceiling of 5000 per
-account, while Arx keeps each account's peak per window. Then each account it saw stays at twice its peak, between
-`budget` (the one for every account it did not see) and 5000, and it never rises by itself again. A window that comes
-close to the ceiling, or that jumps far above what that account did before, is not learned from and is a medium alert:
-it may be an encryptor. A tree added inside or above one that already learned (or the same folder by another path)
+**The budget learns.** A tree you add without a `budget` of its own spends its first 7 days of watching (the time Arx
+is running; a restart carries on, and changing the clock does not shorten or lengthen it) learning, while Arx keeps
+each account's peak per window. Then each account it saw stays at twice its peak, never below `budget` (the one for
+every account it did not see), and it never rises by itself again. A window that jumps far above what that account did
+before is not learned from and is a medium alert, and one far above `budget` is a high alert with the command to
+accept it: it may be an encryptor. The trees you already had when you updated keep `budget`. A tree added inside or above one that already learned (or the same folder by another path)
 starts from what that one learned. What was learned is kept sealed and in the chained log: a changed or deleted file
-does not raise a budget or restart the learning. `arx doctor` says where each tree is (learning, day n of 7; fixed). A
-tree's own budget always rules: `sudo arx config tree-budget /var/lib/kafka 5000` (or `auto` to go back to the
+does not raise a budget or restart the learning. `arx doctor` says where each tree is (learning, day n of 7; fixed;
+the general budget). A tree's own budget always rules: `sudo arx config tree-budget /var/lib/kafka 2000` (or `auto` to
+go back to the
 learned one; raising it asks for your Arx account). With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
 dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).

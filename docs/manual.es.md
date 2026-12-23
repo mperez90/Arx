@@ -2585,11 +2585,10 @@ los nuevos no, tampoco los hechos con `O_TMPFILE`), y un gestor de paquetes veri
 sistema (`/etc`, `/usr`, `/var/log`…) no se toma como árbol.
 
 Escribir por una proyección compartida en memoria también cuenta, aunque se hiciera antes. Pasado el presupuesto, el
-proceso que escribe se detiene (SIGSTOP) cuando su servicio o su contenedor hizo buena parte de lo que gastó esa cuenta
-ahí, y Arx lo reanuda al acabar la ventana; hasta entonces solo lo puede reanudar una sesión con la ventana de una
-cuenta de Arx abierta, y si sigue escribiendo una vez detenido, o lo están depurando, se termina. El primer proceso de
-un contenedor no se detiene: se niega su siguiente escritura en el árbol. Una alerta alta dice qué proceso (su pid y
-desde cuándo corre) y qué hacer. Las peticiones que intercambian o mueven bloques entre dos ficheros
+proceso que escribe se detiene (SIGSTOP), y Arx lo reanuda al acabar la ventana; hasta entonces solo lo puede reanudar
+una sesión con la ventana de una cuenta de Arx abierta (desde ahí ya no se retiene), y si sigue escribiendo una vez
+detenido, o lo están depurando, se termina. Una alerta alta dice qué proceso (su pid y desde cuándo corre), la orden
+para subir el presupuesto de ese árbol y cómo reanudarlo. Las peticiones que intercambian o mueven bloques entre dos ficheros
 (`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`, `F2FS_IOC_MOVE_RANGE`…) cuentan en una cuenta propia
 en un disco con árbol. Borrar un subvolumen de btrfs dentro de un árbol, desde una carpeta de encima o por su id en un
 disco con árbol pide una ventana, y también uno de bcachefs en un disco con árbol. Por el servidor NFS del núcleo, la
@@ -2601,15 +2600,17 @@ montado), Arx sigue protegiendo las dos, también tras reiniciarse, y un aviso m
 tree-accept <árbol>` (una cuenta con configure) hace que tome lo que hay ahora en la ruta, y soltar la de antes siempre
 se avisa.
 
-**El presupuesto aprende.** Un árbol sin `budget` propio pasa sus primeros 7 días de vigilancia (el tiempo que Arx
-está en marcha: un reinicio sigue donde iba, y cambiar la hora no lo acorta ni lo alarga) con un techo de 5000 por
-cuenta, mientras Arx guarda el pico de cada cuenta por ventana. Después, cada cuenta que vio queda en el doble de su
-pico, entre `budget` (el de toda cuenta que no vio) y 5000, y ya no sube solo. Una ventana que se acerca al techo, o que
-se dispara muy por encima de lo que esa cuenta hacía, no se aprende y es un aviso medio: puede ser un cifrador. Un árbol
+**El presupuesto aprende.** Un árbol que añades sin `budget` propio pasa sus primeros 7 días de vigilancia (el tiempo
+que Arx está en marcha: un reinicio sigue donde iba, y cambiar la hora no lo acorta ni lo alarga) aprendiendo, mientras
+Arx guarda el pico de cada cuenta por ventana. Después, cada cuenta que vio queda en el doble de su pico, nunca por
+debajo de `budget` (el de toda cuenta que no vio), y ya no sube solo. Una ventana que se dispara muy por encima de lo
+que esa cuenta hacía no se aprende y es un aviso medio, y una muy por encima de `budget` es un aviso alto con la orden
+para aceptarla: puede ser un cifrador. Los árboles que ya tenías al actualizar se quedan con `budget`. Un árbol
 que se añade dentro o encima de uno que ya aprendió (o la misma carpeta por otra ruta) parte de lo que aprendió ese. Lo
 aprendido se guarda sellado y en el registro encadenado: un fichero cambiado o borrado no sube un presupuesto ni vuelve
-a empezar el aprendizaje. `arx doctor` dice en qué punto está cada árbol (aprendiendo, día n de 7; fijado). El
-presupuesto propio de un árbol siempre manda: `sudo arx config tree-budget /var/lib/kafka 5000` (o `auto` para volver a
+a empezar el aprendizaje. `arx doctor` dice en qué punto está cada árbol (aprendiendo, día n de 7; fijado; el
+presupuesto general). El presupuesto propio de un árbol siempre manda: `sudo arx config tree-budget /var/lib/kafka
+2000` (o `auto` para volver a
 lo aprendido; subirlo pide tu cuenta de Arx). Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
 un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
 

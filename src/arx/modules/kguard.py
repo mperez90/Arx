@@ -1418,9 +1418,25 @@ class KernelCover:
         return [(t, k.hex()) for t, k in (getattr(vb, "released", None) or [])]
 
     def valuable_tree_keys(self) -> dict:
-        """{nombre del árbol: las claves (ino, s_dev) de las carpetas que el freno protege por él ahora}."""
+        """{nombre del árbol: las claves de las carpetas que el freno protege por él ahora, en hex: (ino, s_dev) y su
+        subvolumen de btrfs (0: no es btrfs), 24 bytes}."""
         vb = getattr(self, "valuable", None)
         return {t: sorted(k.hex() for k in keys) for t, keys in (getattr(vb, "roots", None) or {}).items()}
+
+    def valuable_unresolved(self) -> list:
+        """[(árbol, clave en hex)]: carpetas de antes, en btrfs y sin su subvolumen, que la última puesta no cargó."""
+        vb = getattr(self, "valuable", None)
+        return [(t, k.hex()) for t, k in (getattr(vb, "unresolved", None) or [])]
+
+    def valuable_btrfs_blind(self) -> list:
+        """Los árboles en btrfs cuyo subvolumen el freno no distingue (sin el BTF de btrfs)."""
+        vb = getattr(self, "valuable", None)
+        return list(getattr(vb, "btrfs_blind", None) or [])
+
+    def valuable_set_cgdeep(self, levels: dict) -> None:
+        vb = getattr(self, "valuable", None)
+        if vb is not None and hasattr(vb, "set_cgdeep"):
+            vb.set_cgdeep(levels)
 
     def valuable_stops(self) -> list[dict]:
         vb = getattr(self, "valuable", None)

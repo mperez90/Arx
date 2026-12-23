@@ -9572,22 +9572,38 @@ ES = {
         "Arx terminó el proceso {comm} (pid {pid}, en marcha desde {since}) de la cuenta {user}: siguió escribiendo "
         "ficheros de {tree} por una proyección compartida pasado su presupuesto ({budget} en {window} s) una vez "
         "detenido, o mientras lo depuraban",
-    "if it was yours, start it again from a session with an Arx account window open (sudo arx protect unlock): that session is not braked":
-        "si era tuyo, vuelve a lanzarlo desde una sesión con la ventana de una cuenta de Arx abierta (sudo arx protect "
-        "unlock): esa sesión no se frena",
+    "if it was yours, raise this tree's budget (it asks for your Arx account):  {cmd}  and start it again; or start it from a session with an Arx account window open (sudo arx protect unlock), which is not braked":
+        "si era tuyo, sube el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}  y vuelve a lanzarlo; o lánzalo "
+        "desde una sesión con la ventana de una cuenta de Arx abierta (sudo arx protect unlock), que no se frena",
     "Arx stopped process {comm} (pid {pid}, running since {since}) of account {user}: it was writing files of {tree} through a shared mapping past its budget ({budget} in {window} s). Arx resumes it when the window ends":
         "Arx detuvo el proceso {comm} (pid {pid}, en marcha desde {since}) de la cuenta {user}: escribía ficheros de "
         "{tree} por una proyección compartida pasado su presupuesto ({budget} en {window} s). Arx lo reanuda al acabar "
         "la ventana",
-    "until then, only a session with an Arx account window open resumes it:  sudo arx protect unlock  and  kill -CONT {pid} ; with the window open, that session is not braked":
-        "hasta entonces, solo lo reanuda una sesión con la ventana de una cuenta de Arx abierta:  sudo arx protect "
-        "unlock  y  kill -CONT {pid} ; con la ventana abierta, esa sesión no se frena",
-    "{comm} (pid {pid}, running since {since}), the first process of a container, was writing files of {tree} through a shared mapping past the budget of account {user}: it is not stopped, and its next write in the tree is refused":
-        "{comm} (pid {pid}, en marcha desde {since}), el primer proceso de un contenedor, escribía ficheros de {tree} "
-        "por una proyección compartida pasado el presupuesto de la cuenta {user}: no se detiene, y su siguiente "
-        "escritura en el árbol se niega",
-    "stopping it would stop the whole container; look at what runs in it":
-        "detenerlo pararía el contenedor entero; mira qué corre en él",
+    "if it is yours, raise this tree's budget (it asks for your Arx account):  {cmd} ; to resume it now, from a session with an Arx account window open (sudo arx protect unlock):  kill -CONT {pid}":
+        "si es tuyo, sube el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd} ; para reanudarlo ya, desde una "
+        "sesión con la ventana de una cuenta de Arx abierta (sudo arx protect unlock):  kill -CONT {pid}",
+    "the folder that {tree} protected before (on btrfs) is no longer protected: Arx does not know its subvolume, and without it the brake would count files of every subvolume of that disk":
+        "la carpeta que {tree} protegía antes (en btrfs) ya no se protege: Arx no sabe su subvolumen, y sin él el freno "
+        "contaría ficheros de todos los subvolúmenes de ese disco",
+    "the tree keeps protecting what its path leads to now. If the folder was replaced or rolled back and it was not you, look at it; to stop this alert, have the tree take what is at its path now (it asks for your Arx account):  sudo arx protect tree-accept {tree}":
+        "el árbol sigue protegiendo aquello a lo que lleva su ruta ahora. Si la carpeta se sustituyó o se volvió atrás y "
+        "no fuiste tú, mírala; para que no se avise más, haz que el árbol tome lo que hay en su ruta ahora (pide tu "
+        "cuenta de Arx):  sudo arx protect tree-accept {tree}",
+    "this kernel does not describe btrfs to Arx (no BTF for it): for {trees}, files of the other subvolumes of the same disk count as files of the tree":
+        "este núcleo no le describe btrfs a Arx (no tiene su BTF): para {trees}, los ficheros de los demás subvolúmenes "
+        "del mismo disco cuentan como del árbol",
+    "their brake may refuse or stop work of other subvolumes. Load the btrfs module with its BTF (a kernel of your distribution has it) or give each of those trees its own disk; arx doctor shows it":
+        "su freno puede negar o detener trabajo de otros subvolúmenes. Carga el módulo de btrfs con su BTF (lo trae un "
+        "núcleo de tu distribución) o da a cada uno de esos árboles su propio disco; arx doctor lo enseña",
+    "load the btrfs module with its BTF (a kernel of your distribution has it) or give each of those trees its own disk":
+        "carga el módulo de btrfs con su BTF (lo trae un núcleo de tu distribución) o da a cada uno de esos árboles su "
+        "propio disco",
+    "{tree}: the general budget, {n}":
+        "{tree}: el presupuesto general, {n}",
+    "{tree} is not a valuable tree of the configuration (kernel.valuable): nothing changed.":
+        "{tree} no es un árbol valioso de la configuración (kernel.valuable): no cambió nada.",
+    "{tree} protects only the folder its path leads to: there was nothing to accept.":
+        "{tree} solo protege la carpeta a la que lleva su ruta: no había nada que aceptar.",
     "take the folder a valuable tree's path leads to now, and stop protecting the one from before (an account with configure)":
         "tomar la carpeta a la que lleva ahora la ruta de un árbol valioso, y dejar de proteger la de antes (una cuenta "
         "con configure)",
@@ -9655,6 +9671,15 @@ ES = {
         "la cuenta {user}",
     "while {tree} learns its budget, {who} changed {n} files in one window (the ceiling is {ceiling})":
         "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana (el techo es {ceiling})",
+    "while {tree} learns its budget, {who} changed {n} files in one window, more than {x} times the general budget ({floor})":
+        "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana, más de {x} veces el "
+        "presupuesto general ({floor})",
+    "it may be an encryptor: Arx does not learn from that window. If that load is yours, accept it by setting this tree's budget (it asks for your Arx account):  {cmd}":
+        "puede ser un cifrador: Arx no aprende de esa ventana. Si esa carga es tuya, acéptala fijando el presupuesto de "
+        "este árbol (pide tu cuenta de Arx):  {cmd}",
+    ". {n} account(s) did more and stay at {cap}: if that load is yours, set it (it asks for your Arx account):  {cmd}":
+        ". {n} cuenta(s) hicieron más y se quedan en {cap}: si esa carga es tuya, fíjalo (pide tu cuenta de Arx):  "
+        "{cmd}",
     "while {tree} learns its budget, {who} changed {n} files in one window, more than {x} times what it did before ({peak})":
         "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana, más de {x} veces lo que "
         "hacía antes ({peak})",
