@@ -1,0 +1,175 @@
+"""0.1.2 · la salida del gate: sus programas del núcleo se sueltan a la vez.
+
+  · al cerrar, los enlaces de los programas (lo que hace al núcleo rehacer el trampolín de cada gancho) se cierran
+    varios a la vez y antes que el resto; cada descriptor, una sola vez; sin hilos, uno tras otro;
+  · los programas del núcleo, los de módulos y los del freno cierran así los suyos;
+  · el tope de la parada (STOP_TOTAL_S) y el TimeoutStopSec de la unidad casan con lo que tarda."""
+import os
+import re
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import bpflsm, gate, kbrake, kguard, modguard, selfprotect  # noqa: E402
+
+BASE = 1 << 20   # números de descriptor que este proceso no tiene abiertos
+
+
+class _Closes:
+    """os.close de mentira para los números de BASE en adelante (los demás, al de verdad)."""
+
+    def __init__(self, block=(), hold: threading.Event | None = None):
+        self.real = os.close
+        self.seen: list[int] = []
+        self.threads: dict[int, str] = {}
+        self.block, self.hold = set(block), hold
+        self.lock = threading.Lock()
+
+    def __call__(self, fd):
+        if fd < BASE:
+            return self.real(fd)
+        with self.lock:
+            self.seen.append(fd)
+            self.threads[fd] = threading.current_thread().name
+        if fd in self.block and self.hold is not None:
+            self.hold.wait(5)
+        return None
+
+
+class TheLinksGoTogether(unittest.TestCase):
+
+    def test_links_first_then_the_rest_from_the_last(self):
+        links = [BASE + 1, BASE + 3]
+        fds = [BASE + 0, BASE + 1, BASE + 2, BASE + 3, BASE + 4]
+        c = _Closes()
+        with mock.patch.object(bpflsm.os, "close", c):
+            bpflsm.close_fds(fds, links=links)
+        self.assertEqual(sorted(c.seen[:2]), links)
+        self.assertEqual(c.seen[2:], [BASE + 4, BASE + 2, BASE + 0])
+
+    def test_each_number_once(self):
+        c = _Closes()
+        with mock.patch.object(bpflsm.os, "close", c):
+            bpflsm.close_fds([BASE + 1, BASE + 2, BASE + 2, -1], links=[BASE + 1, BASE + 1, BASE + 5])
+        self.assertEqual(sorted(c.seen), [BASE + 1, BASE + 2, BASE + 5])
+
+    def test_the_links_are_closed_at_the_same_time(self):
+        links = [BASE + i for i in range(6)]
+        hold = threading.Event()
+        c = _Closes(block=links, hold=hold)
+        t = threading.Thread(target=bpflsm.close_fds, args=(links,), kwargs={"links": links, "width": 3})
+        with mock.patch.object(bpflsm.os, "close", c):
+            t.start()
+            for _ in range(300):
+                if len(c.seen) >= 3:
+                    break
+                time.sleep(0.01)
+            self.assertGreaterEqual(len(c.seen), 3)     # tres empezaron sin esperar a que acabe el primero
+            hold.set()
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(sorted(c.seen), links)
+        self.assertTrue(all(n == "arx-close-links" for n in c.threads.values()))
+
+    def test_without_threads_one_after_another(self):
+        links = [BASE + i for i in range(4)]
+        c = _Closes()
+
+        def no_thread(self_):
+            raise RuntimeError("can't start new thread")
+        with mock.patch.object(bpflsm.os, "close", c), mock.patch.object(threading.Thread, "start", no_thread):
+            bpflsm.close_fds(links + [BASE + 9], links=links)
+        self.assertEqual(sorted(c.seen[:4]), links)
+        self.assertEqual(c.seen[4:], [BASE + 9])
+        self.assertTrue(all(n == threading.current_thread().name for n in c.threads.values()))
+
+    def test_a_link_that_takes_long_does_not_hold_the_rest(self):
+        hold = threading.Event()
+        c = _Closes(block=[BASE + 1], hold=hold)
+        t0 = time.monotonic()
+        with mock.patch.object(bpflsm.os, "close", c):
+            bpflsm.close_fds([BASE + 1, BASE + 2, BASE + 7], links=[BASE + 1, BASE + 2], wait=0.2)
+            took = time.monotonic() - t0
+            hold.set()
+        self.assertLess(took, 2.0)
+        self.assertIn(BASE + 7, c.seen)
+
+    def test_one_link_in_this_thread(self):
+        c = _Closes()
+        with mock.patch.object(bpflsm.os, "close", c):
+            bpflsm.close_fds([BASE + 1], links=[BASE + 1])
+        self.assertEqual(c.threads, {BASE + 1: threading.current_thread().name})
+
+    def test_real_descriptors_are_closed(self):
+        r, w = os.pipe()
+        bpflsm.close_fds([r, w], links=[w])
+        for fd in (r, w):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+
+class TheProgramsCloseTheirLinksTogether(unittest.TestCase):
+
+    def test_the_kernel_cover(self):
+        kc = object.__new__(kguard.KernelCover)
+        kc.lineage, kc.armed = None, False
+        kc.fds = [BASE + 0, BASE + 1, BASE + 2, BASE + 3]
+        kc.links = [("a", BASE + 0, BASE + 1, "t", 1), ("b", BASE + 2, BASE + 3, "t", 2), ("c", 9, BASE + 9, "t", 3)]
+        got = []
+        with mock.patch.object(bpflsm, "close_fds", lambda fds, links=(): got.append((list(fds), list(links)))):
+            kc.close()
+            kc.close()
+        self.assertEqual(got[0], ([BASE + 0, BASE + 1, BASE + 2, BASE + 3], [BASE + 1, BASE + 3]))
+        self.assertEqual(got[1], ([], []))     # cerrado ya: ningún número otra vez
+        self.assertEqual(kc.fds, [])
+
+    def test_the_module_guard(self):
+        mg = object.__new__(modguard.ModGuard)
+        mg.fds, mg.links = [BASE + 0, BASE + 1], [BASE + 1]
+        got = []
+        with mock.patch.object(bpflsm, "close_fds", lambda fds, links=(): got.append((list(fds), list(links)))):
+            mg.close()
+        self.assertEqual(got, [([BASE + 0, BASE + 1], [BASE + 1])])
+        self.assertEqual((mg.fds, mg.links), ([], []))
+
+    def test_the_brake(self):
+        br = object.__new__(kbrake.Brake)
+        br.stop = None
+        br.fds, br.links = [BASE + 0, BASE + 2], {"file_permission": BASE + 1}
+        got = []
+        with mock.patch.object(bpflsm, "close_fds", lambda fds, links=(): got.append((list(fds), list(links)))), \
+                mock.patch.object(kbrake.config, "write_json", lambda *a, **k: None):
+            br.close()
+        self.assertEqual(got, [([BASE + 0, BASE + 2], [BASE + 1])])
+        self.assertEqual((br.fds, br.links), ([], {}))
+
+    def test_the_threads_fit_in_the_gates_tasks(self):
+        # a la vez: los hilos de los tres que sueltan enlaces (núcleo, módulos, freno), los seis del Keeper y los del
+        # gate, por debajo de su TasksMax
+        self.assertLessEqual(3 * bpflsm.CLOSE_WIDTH + 6 + 16, gate.GATE_TASKS_MAX)
+        self.assertLess(bpflsm.CLOSE_WAIT_S, gate.STOP_TOTAL_S)
+
+
+class TheStopFitsTheUnit(unittest.TestCase):
+
+    def test_the_unit_gives_the_stop_its_time(self):
+        unit = gate.unit_text("/usr/bin/arx")
+        timeout = float(re.search(r"^TimeoutStopSec=(\d+)s$", unit, re.M).group(1))
+        self.assertEqual(timeout, 15.0)
+        self.assertEqual(gate.STOP_TOTAL_S, 12.0)
+        self.assertLess(gate.STOP_TOTAL_S + gate.LEAVE_GRACE_S, timeout)
+
+    def test_a_watchdog_restart_fits_in_the_guards_grace(self):
+        unit = gate.unit_text("/usr/bin/arx")
+        n = {k: float(re.search(rf"^{k}=(\d+)s?$", unit, re.M).group(1))
+             for k in ("WatchdogSec", "TimeoutStopSec", "RestartSec", "TimeoutStartSec")}
+        self.assertGreaterEqual(selfprotect.GATE_SILENT_GRACE_S - sum(n.values()), 10.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

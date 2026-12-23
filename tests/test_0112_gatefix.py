@@ -214,7 +214,7 @@ class StopSignal(unittest.TestCase):
 
     def test_the_unit_waits_little_for_a_clean_stop(self):
         u = gate.unit_text("/usr/bin/arx")
-        self.assertIn("TimeoutStopSec=5s", u)
+        self.assertIn("TimeoutStopSec=15s", u)
         self.assertIn("WatchdogSignal=SIGKILL", u)   # congelado, sin volcado de memoria: el núcleo lo suelta ya
         # lo que impide a sudo leer sudoers dentro del gate sigue así: el arreglo no lo afloja
         self.assertIn("NoNewPrivileges=true", u)

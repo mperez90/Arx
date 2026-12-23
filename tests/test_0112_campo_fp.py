@@ -446,12 +446,12 @@ class B111a_AShortGateRestartIsNotAStoppedGate(unittest.TestCase):
         self.assertLessEqual(delay, self.sp.GATE_SILENT_GRACE_S + 1)
 
     def test_the_grace_covers_a_normal_restart(self):
-        # el del watchdog: WatchdogSec=10 + parar (TimeoutStopSec=5s) + RestartSec=2 + arrancar (TimeoutStartSec=30)
+        # el del watchdog: WatchdogSec=10 + parar (TimeoutStopSec=15s) + RestartSec=2 + arrancar (TimeoutStartSec=30)
         from arx.modules import gate
         unit = gate.unit_text("/usr/bin/arx")
-        for line in ("WatchdogSec=10s", "TimeoutStopSec=5s", "RestartSec=2", "TimeoutStartSec=30"):
+        for line in ("WatchdogSec=10s", "TimeoutStopSec=15s", "RestartSec=2", "TimeoutStartSec=30"):
             self.assertIn(line, unit)
-        self.assertGreater(self.sp.GATE_SILENT_GRACE_S, 10 + 5 + 2 + 30)
+        self.assertGreater(self.sp.GATE_SILENT_GRACE_S, 10 + 15 + 2 + 30)
 
     def test_a_gate_back_within_the_grace_gives_no_down_alert(self):
         self.assertEqual(self.sp.gate_restart_findings(None), [])
