@@ -47,7 +47,9 @@ class _Signed(_Gate):
         self.addCleanup(logchain._gate_changed)
         for p in (mock.patch.object(gatesign, "proc_started", lambda pid: STARTED.get(pid)),
                   mock.patch.object(gatesign, "_boot_id", lambda: BOOT),
-                  mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: pid == STOP),
+                  mock.patch.object(selfprotect, "verified_stop_post",
+                                    lambda pid, pidfd=None, accepted=None: pid == STOP),
+                  mock.patch.object(config, "_degrade", [True]),      # el proceso de las pruebas hace de guardián
                   mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: GUARD
                                     if unit == "arx.service" else None),
                   mock.patch.object(tpmseal, "available", lambda: False)):
@@ -266,6 +268,11 @@ class TheLogIsSealedByTheGate(_Signed):
         r = self.ask({"op": "lc_seal", "data": {"ep": ep, "seq": st["seq"], "head": st["head"], "kd2": st.get("kd2"),
                                                 "items": [[{"kind": "x"}, None]]}})
         self.assertTrue(r["ok"], r)
+        self.assertTrue(self.ask({"op": "lc_state"})["ok"])
+        for op, extra in (("lc_evolve", {"ep": ep}), ("lc_genesis", {}), ("lc_rekey", {"ep": ep}),
+                          ("lc_sign_start", {"ep": ep + 1}), ("lc_promote", {"ep": ep, "next": "ab" * 32}),
+                          ("lc_discard", {}), ("lc_cert", {"id": "a", "seq": 0, "head": "h", "ep": 1, "keep": "k"})):
+            self.assertEqual(self.ask({"op": op, **extra})["why"], "who", op)   # la parada solo sella
 
     def test_the_anchor_for_the_cli_needs_configure(self):
         logchain.append(self.path, {"kind": "incident", "sev": "low"})
@@ -659,6 +666,13 @@ class WhatTheWitnessSaw(_Signed):
                 out.append((e.get("sev"), e.get("text")))
         return out
 
+    def test_a_removal_is_vouched_for_only_by_a_beat_its_gate_signed(self):
+        r = self.paired()
+        rem = {"what": "remove", "who": "mperez", "used_at": 1.0, "boot_id": BOOT}
+        self.w.beat(self.stopped("uninstall", removed=rem))          # sin «signer: gate»
+        self.assertNotIn("removed", self.w.agents[r["agent"]])
+        self.assertNotIn("mperez", " ".join(t for _s, t in self.sevs()))
+
     def test_a_removal_its_gate_did_not_vouch_for_is_critical(self):
         r = self.paired()
         self.w.beat(self.stopped("uninstall", signer="gate"))
@@ -714,8 +728,12 @@ class WhatTheWitnessSaw(_Signed):
         seen = {"status": "uninstalled", "permit": True}
         st = {"ctx": gatesign.SEEN_CTX, "code": "AB", "pub": pub, "pin": "cd" * 32, "host": "h", "seen": seen}
         good = ed25519.sign(ws.sign_key(self.base), gatesign.seen_statement("AB", pub, "cd" * 32, "h", seen)).hex()
-        req = {"op": "sign_seen", "wkey": ws.sign_public(self.base), "pin": "cd" * 32, "sig": good, "statement": st,
-               **gatesign._AUTH}
+        req = {"op": "sign_seen", "pin": "cd" * 32, "sig": good, "statement": st, **gatesign._AUTH}
+        self.k.auth_seal = "previous"
+        self.assertEqual(self.ask(req)["why"], "unpaired")       # sin la llave que guardó el gate al emparejar
+        self.k.signer._anchor_witness("cd" * 32, ws.sign_public(self.base))
+        self.k.signer._anchor_witness("ef" * 32, ws.sign_public(self.base))
+        self.assertEqual(self.ask({**req, "wkey": "00" * 32})["verdict"], "reinstalled")   # la de la petición no cuenta
         self.k.auth_seal = "previous"
         self.assertEqual(self.ask({**req, "pin": "ef" * 32})["why"], "bound")
         self.assertEqual(self.ask({**req, "sig": "00" * 64})["why"], "sig")
@@ -775,6 +793,265 @@ class TheCliAsksForThePermission(unittest.TestCase):
                 mock.patch("sys.stdout"):
             self.assertEqual(peers.cli(["sync"]), 1)
         self.assertEqual(self.asked, [("configure", "network sync")])
+
+
+class TheStopOfTheUnit(unittest.TestCase):
+    """verified_stop_post: the ExecStopPost of Arx in a stop of arx.service, asked to systemd at that moment."""
+
+    OWN = "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; }"
+    ARGV = ["/usr/bin/python3", "-I", "-S", "/usr/lib/arx/arx.pyz", "service", "stopped"]
+
+    def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True):
+        shown = {"ControlPID": "4321", "SubState": "stop-post", "DropInPaths": "", "ExecStopPost": self.OWN,
+                 **(props or {})}
+        with mock.patch("arx.sdbus.show_many", lambda units, ps, path=None: {"arx.service": shown}), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service" if cgroup
+                                  else "/user.slice"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, root=None: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_exe_argv", lambda pid: (exe, argv or self.ARGV)), \
+                mock.patch.object(selfprotect, "_pid_still", lambda pid, fd: alive):
+            return selfprotect.verified_stop_post(4321, 9)
+
+    def test_only_arx_in_the_stop_post_of_its_own_unit(self):
+        self.assertTrue(self.check())
+        self.assertFalse(self.check({"ControlPID": "4322"}))
+        self.assertFalse(self.check({"SubState": "reload"}))
+        self.assertFalse(self.check({"SubState": "running"}))
+        self.assertFalse(self.check({"DropInPaths": "/etc/systemd/system/arx.service.d/zz.conf"}))
+        self.assertFalse(self.check({"ExecReload": "{ path=/bin/sh ; argv[]=/bin/sh -c x ; }"}))
+        self.assertFalse(self.check({"ExecStopPost": "{ path=/bin/sh ; argv[]=/bin/sh -c x ; }"}))
+        self.assertFalse(self.check(argv=["/usr/bin/python3", "/usr/lib/arx/arx.pyz", "service", "down"]))
+        self.assertFalse(self.check(exe="/usr/bin/perl"))
+        self.assertFalse(self.check(alive=False))
+        self.assertFalse(self.check(cgroup=False))
+
+
+class TheGateVouchesForTheReason(_Signed):
+    def stop(self, why, **extra):
+        return self.sign(self.beat(pid=STOP, source="stop", state="stopped", why=why, **extra), pid=STOP)
+
+    def test_what_it_sees_itself(self):
+        with mock.patch.object(selfprotect, "shutting_down", lambda run=None: False), \
+                mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: []), \
+                mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": False):
+            for why in ("shutdown", "upgrade", "memory", "restart", "pause", "uninstall", "killed"):
+                self.assertIs(self.stop(why)["add"]["vouched"], False, why)
+            self.k.shutdown = True
+            self.assertIs(self.stop("shutdown")["add"]["vouched"], True)
+            self.k.package_stop_until = time.monotonic() + 60
+            self.assertIs(self.stop("upgrade")["add"]["vouched"], True)
+            self.k.mem_confirmed_at = time.monotonic()
+            self.assertIs(self.stop("memory")["add"]["vouched"], True)
+        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: [("arx.service", "restart")]):
+            self.assertIs(self.stop("restart")["add"]["vouched"], True)
+
+    def test_a_pause_another_command_carried_is_not_vouched_for(self):
+        pause = {"since": time.time() - 5, "until": time.time() + 600, "reason": "x"}
+        self.pid = CLI
+        self.grant("maintain", "witness test")
+        self.assertTrue(self.sign(self.beat(pid=CLI, source="cli", pause=pause), pid=CLI)["ok"])
+        self.assertIs(self.stop("pause", pause=pause)["add"]["vouched"], False)
+
+    def test_the_pause_it_signed(self):
+        pause = {"since": time.time() - 5, "until": time.time() + 600, "reason": "x"}
+        self.pid = CLI
+        self.grant("maintain", "witness pause")
+        self.assertTrue(self.sign(self.beat(pid=CLI, source="cli", pause=pause), pid=CLI)["ok"])
+        self.assertIs(self.stop("pause", pause=pause)["add"]["vouched"], True)
+        other = {**pause, "since": pause["since"] - 100}
+        self.assertIs(self.stop("pause", pause=other)["add"]["vouched"], False)
+
+    def test_the_witness_takes_a_reason_not_vouched_for_as_unplanned(self):
+        base = Path(self.tmp) / "w2"
+        w = ws.Witness(base, notify_fn=lambda t: None, quiet=True)
+        pub = self.k.signer.pub(gatesign.WITNESS)
+        aid = witness.agent_id(pub)
+        w.agents[aid] = {"id": aid, "pub": pub, "host": "h", "chain": {}, "hseq": 0, "alerted": {}, "last": {},
+                         "status": "ok", "copy_lines": 0}
+        sec = self.k.signer.seed(gatesign.WITNESS)
+        b = {**self.beat(pid=STOP, source="stop", state="stopped", why="shutdown"), "agent": aid, "hseq": 1,
+             "signer": "gate", "vouched": False}
+        w.beat({"agent": aid, "sealed": consensus.seal(b, sec)})
+        self.assertEqual(w.agents[aid]["expect"]["why"], "unplanned")
+        self.assertIn('"crit"', (base / "events.jsonl").read_text(encoding="utf-8"))
+        b2 = {**b, "hseq": 2, "pid": STOP + 1, "vouched": True}
+        w.beat({"agent": aid, "sealed": consensus.seal(b2, sec)})
+        self.assertEqual(w.agents[aid]["expect"]["why"], "shutdown")
+
+
+class ANewKeyGoesToTheSetFirst(_Signed):
+    def test_the_empty_file_is_listed_before_the_key_is_written(self):
+        added = []
+        self.k.sec = mock.Mock()
+        tmp = Path(os.environ["ARX_STATE_DIR"]) / f".node.key.{os.getpid()}.tmp"
+        self.k.sec.add_file = lambda d, i, g=0: added.append((i, os.stat(tmp).st_size))
+        self.k.signer.cache.clear()
+        with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 3), \
+                mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev):
+            self.k.signer.seed(gatesign.NODE)
+        self.assertEqual([size for _i, size in added], [0])
+
+    def test_a_set_that_refuses_it_leaves_no_key(self):
+        def refuse(*a):
+            raise OSError(1, "no")
+        self.k.sec = mock.Mock(add_file=refuse)
+        self.k.signer.cache.clear()
+        with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 3), \
+                mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev):
+            r = self.k.signer.answer("sign_keys", {}, None)
+        self.assertFalse(r["ok"])
+        self.assertEqual([n for n in os.listdir(os.environ["ARX_STATE_DIR"]) if "witness.key" in n or "node.key" in n],
+                         [])
+
+    def test_a_key_that_disappears_comes_back_from_memory_and_is_said(self):
+        self.pid = GUARD
+        path = Path(os.environ["ARX_STATE_DIR"])
+        logchain.append(path / "incidents.jsonl", {"kind": "incident", "sev": "low"})
+        seed = self.k.signer.seed(gatesign.WITNESS)
+        log = (path / "logchain.key").read_bytes()
+        (path / "witness.key").unlink()
+        (path / "logchain.key").unlink()
+        self.k.signer.tick()
+        self.assertEqual(bytes.fromhex((path / "witness.key").read_text(encoding="ascii").strip()), seed)
+        self.assertEqual((path / "logchain.key").read_bytes(), log)
+        self.assertEqual([e.get("key") for e in self.k.events if e["action"] == "self_key_restored"],
+                         ["witness.key", "logchain.key"])
+        found = selfprotect.findings([e for e in self.k.events if e["action"] == "self_key_restored"])
+        self.assertEqual({f["sev"] for f in found}, {"crit"})
+
+
+class WhatTheGuardianWroteUnsealed(_Signed):
+    def setUp(self):
+        super().setUp()
+        self.pid = GUARD
+        self.path = Path(os.environ["ARX_STATE_DIR"]) / "incidents.jsonl"
+        self.addCleanup(logchain._own_unsealed.clear)
+        logchain._own_unsealed.clear()
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+
+    def test_bound_as_it_was_even_with_other_lines_between(self):
+        logchain.append_unsealed(self.path, {"kind": "incident", "sev": "high", "n": 1}, "gate: not sealing")
+        with mock.patch.object(config, "_degrade", [False]):
+            logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
+        logchain.append_unsealed(self.path, {"kind": "incident", "sev": "high", "n": 2}, "gate: not sealing")
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        self.assertNotIn(b"log_tamper", self.path.read_bytes())
+        self.assertEqual(logchain._own_unsealed, [])
+
+    def test_changed_before_it_was_bound_is_said(self):
+        logchain.append_unsealed(self.path, {"kind": "incident", "sev": "high", "n": 1}, "gate: not sealing")
+        raw = self.path.read_bytes().replace(b'"sev": "high"', b'"sev": "low"')
+        self.path.write_bytes(raw)
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        self.assertIn(b"log_tamper", self.path.read_bytes())
+
+    def test_the_late_line_says_what_it_wrote(self):
+        logchain._gate_wait.update(since=time.time() - 70, unsealed=1, waited=1)
+        self.addCleanup(logchain._gate_wait.update, since=None, unsealed=0, waited=0)
+        logchain.append_unsealed(self.path, {"kind": "incident", "sev": "high", "n": 1}, "gate: not sealing")
+        logchain._gate_back(self.path)
+        late = [json.loads(x) for x in self.path.read_bytes().split(b"\n") if b"log_gate_late" in x][-1]
+        self.assertEqual(late["unsealed_own"]["n"], 1)
+
+
+class WhatOnlyItsPermissionGets(_Signed):
+    def test_the_proof_of_a_pairing_and_the_anchor_need_configure(self):
+        self.pid = CLI
+        self.assertEqual(self.ask({"op": "sign_pair", "code": "AAAA", "url": "u"})["why"], "who")
+        self.grant("maintain", "witness test")
+        self.assertEqual(self.ask({"op": "sign_pair", "code": "AAAA", "url": "u", **gatesign._AUTH})["why"], "who")
+        self.grant("configure", "witness add")
+        r = self.ask({"op": "sign_pair", "code": "AAAA", "url": "u", "pin": "cd" * 32, "wkey": "ef" * 32,
+                      **gatesign._AUTH})
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.k.signer._witness_key("cd" * 32), "ef" * 32)   # el gate guarda la llave del testigo
+
+    def test_with_accounts_the_word_is_not_enough(self):
+        self.k.word = {"x": 1}
+        with mock.patch.object(config, "verify_word", lambda w, stored: True):
+            self.pid = CLI
+            r = self.ask({"op": "sign_beat", "word": "palabra", "data": {"beat": self.beat(pid=CLI, source="cli")}})
+        self.assertEqual(r["why"], "who")
+
+    def test_without_accounts_the_word_signs(self):
+        self.k.word = {"x": 1}
+        with mock.patch.dict(self.k.accts, {"accounts": {}}), \
+                mock.patch.object(config, "verify_word", lambda w, stored: w == "palabra"):
+            self.pid = CLI
+            r = self.ask({"op": "sign_beat", "word": "palabra", "data": {"beat": self.beat(pid=CLI, source="cli")}})
+            bad = self.ask({"op": "sign_beat", "word": "otra", "data": {"beat": self.beat(pid=CLI, source="cli")}})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(bad["why"], "who")
+
+    def test_who_may_send_a_body(self):
+        sg = self.k.signer
+        self.assertFalse(sg.body_ok("sign_beat", {}, CLI))
+        self.assertFalse(sg.body_ok("sign_node", {}, CLI))
+        self.assertTrue(sg.body_ok("lc_seal", {}, GUARD))
+        self.assertFalse(sg.body_ok("sign_keys", {}, GUARD))
+        self.pid = CLI
+        self.grant("maintain", "witness test")
+        self.assertTrue(sg.body_ok("sign_beat", dict(gatesign._AUTH), CLI))
+        self.assertFalse(sg.body_ok("sign_node", dict(gatesign._AUTH), CLI))
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False):
+            self.assertEqual(self.k._body_why({"op": "sign_beat", "body": 10}, CLI), "skip")
+            self.assertIsNone(self.k._body_why({"op": "sign_beat", "body": 10, **gatesign._AUTH}, CLI))
+
+    def test_the_client_checks_what_the_gate_signed(self):
+        self.pid = GUARD
+        good = self.ask
+        with mock.patch.object(selfprotect, "ask_gate",
+                               lambda req, timeout=3.0, path=None, limit=8192:
+                               {**good(req), "sig": "00" * 64} if req.get("op") == "sign_beat" else good(req)):
+            with self.assertRaises(gatesign.Unavailable):
+                gatesign.seal_beat(self.beat())
+
+
+class WhatTheLogOpsTake(_Signed):
+    def setUp(self):
+        super().setUp()
+        self.pid = GUARD
+        self.path = Path(os.environ["ARX_STATE_DIR"]) / "incidents.jsonl"
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        self.st = logchain._load_state()
+        self.ep = logchain._gate_state(fresh=True)["ep"]
+
+    def seal(self, items):
+        return self.ask({"op": "lc_seal", "data": {"ep": self.ep, "seq": self.st["seq"], "head": self.st["head"],
+                                                   "kd2": self.st.get("kd2"), "items": items}})
+
+    def test_lines_and_their_extras_as_they_come(self):
+        self.assertTrue(self.seal([[{"kind": "x"}, None]])["ok"])
+        self.assertEqual(self.seal([[{"kind": "x", logchain.FIELD: {"seq": 1}}, None]])["why"], "items")
+        self.assertEqual(self.seal([[{"kind": "x"}, {"mac": "0" * 64}]])["why"], "items")
+        self.assertEqual(self.seal([[{"kind": "x"}, {"cont": {}}]])["ok"], True)
+
+    def test_a_public_seal_is_not_started_twice(self):
+        self.assertEqual(self.ask({"op": "lc_sign_start", "ep": self.ep + 1})["why"], "exists")
+
+    def test_the_check_is_only_for_the_epoch_of_now(self):
+        line = logchain.parse(self.path.read_bytes().split(b"\n")[-2])
+        k = logchain._read_key_file()
+        other = {**line, logchain.FIELD: {**line[logchain.FIELD], "ep": k[0] + 1}}
+        other[logchain.FIELD]["mac"] = logchain.mac_of(k[1], other)
+        self.assertEqual(self.ask({"op": "lc_check", "data": {"bodies": [other]}})["checks"], [None])
+
+    def test_only_the_announced_key_is_promoted(self):
+        r = self.ask({"op": "lc_cert", "id": self.st["id"], "seq": self.st["seq"], "head": self.st["head"],
+                      "ep": self.ep + 1, "keep": self.st.get("keep") or ""})
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(self.ask({"op": "lc_promote", "ep": self.ep + 1, "next": "ab" * 32})["promoted"])
+        self.assertTrue(self.ask({"op": "lc_promote", "ep": self.ep + 1, "next": r["next"]})["promoted"])
+
+    def test_the_check_has_a_cap_for_everyone_together(self):
+        body = logchain.parse(self.path.read_bytes().split(b"\n")[-2])
+        self.k.signer.checks.clear()
+        with mock.patch.object(gatesign, "CHECK_ALL_PER_MIN", 3):
+            got = []
+            for pid in (CLI, CLI + 1, CLI + 2, CLI + 3):
+                self.pid = pid
+                got.append(self.ask({"op": "lc_check", "data": {"bodies": [body]}}).get("why"))
+        self.assertEqual(got[-1], "cap")
 
 
 if __name__ == "__main__":

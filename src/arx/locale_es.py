@@ -10762,4 +10762,14 @@ ES = {
         "{account} cambió los topes de {unit}: {limits}",
     "an Arx account with configure accepted them (arx protect limits)":
         "una cuenta de Arx con configure los aceptó (arx protect limits)",
+    "Arx STOPPED saying «{why}», but its gate does not vouch for that reason. If it wasn't you, someone may be blinding it.":
+        "Arx se DETUVO diciendo «{why}», pero su gate no avala ese motivo. Si no fuiste tú, alguien puede estar cegándolo.",
+    "Arx's key {key} disappeared while its gate was running; the gate put it back from memory":
+        "la llave {key} de Arx desapareció con su gate en marcha; el gate la repuso desde la memoria",
+    "nothing of Arx deletes it: someone with root may be trying to make Arx start over with a key they can read":
+        "nada de Arx la borra: alguien con root puede estar intentando que Arx empiece de nuevo con una llave que pueda "
+        "leer",
+    "lines Arx wrote unsealed (while its gate was not sealing) were changed or removed before they were bound":
+        "unas líneas que Arx escribió sin sellar (mientras su gate no sellaba) se cambiaron o se quitaron antes de "
+        "atarlas",
 }

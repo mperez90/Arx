@@ -30,6 +30,7 @@ so), the other processes never read them again, and a key the kernel refuses to 
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import threading
@@ -60,6 +61,9 @@ CLI_USES = {"beat": (("maintain", "configure"), ("witness-test", "witness-pause"
             "node": (("configure",), ("network-sync",)),
             "seen": (("configure",), ("witness-add",))}
 CHECK_PER_MIN = 240          # MAC checks (lines) per process and minute for anyone but the guardian
+CHECK_ALL_PER_MIN = 2400     # and for all of them together
+STOP_OPS = ("sign_beat", "lc_seal", "lc_state", "lc_check")   # what the ExecStopPost of a stop may ask for
+VOUCH_RECENT_S = 120.0       # a memory restart the ExecStopPost confirmed, for the reason of its last beat
 CHECK_MAX = 64               # lines per check request
 STARTED_TOL_S = 2.0          # a heartbeat's process start, against the one the gate reads from /proc
 STOP_OK_S = 10.0             # the gate trusts a ControlPID it asked systemd about for this long
@@ -268,15 +272,24 @@ def _read_hex(path) -> bytes:
     return key
 
 
-def _create_hex(path) -> bytes:
-    """A new key (0600), unless another one appeared meanwhile (then that one)."""
-    raw = os.urandom(32)
+def _create_hex(path, guard=None, raw: bytes | None = None) -> bytes:
+    """A new key (0600), unless another one appeared meanwhile (then that one). `guard(fd)`: the empty file goes to
+    the pinned set before the key is written into it (as the secrets file: Keeper._write_totp). `raw`: the key (a key
+    put back from memory)."""
+    raw = os.urandom(32) if raw is None else raw
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
     try:
+        if guard is not None:
+            guard(fd)
         os.write(fd, (raw.hex() + "\n").encode("ascii"))
         os.fsync(fd)
-    finally:
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    else:
         os.close(fd)
     try:
         os.link(tmp, path)
@@ -325,12 +338,67 @@ class Signer:
         self.checks: dict = {}
         self._stops: dict = {}
         self._pubs: dict[str, tuple[bytes, str]] = {}     # la pública de cada llave (calcularla cuesta milisegundos)
+        self.pause: dict | None = None                     # la pausa que firmó en un latido de la CLI (G2)
+        self.log_copy: dict[str, bytes] = {}               # lo último escrito de logchain.key y logchain.sign (G3)
         _SIGNER[0] = self
+        from arx.modules import logchain
+        logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written)
 
     def close(self) -> None:
         if _SIGNER[0] is self:
             _SIGNER[0] = None
+            from arx.modules import logchain
+            logchain._KEY_HOOKS.update(new=None, written=None)
         self.cache.clear()
+        self.log_copy.clear()
+
+    # G3: a new key file goes to the pinned set empty, before the key is written into it
+    def guard_new(self, fd: int) -> None:
+        """The pinned set lists this (still empty) file before anything is written into it. Without a set there is
+        nothing to wait for; with one that refuses, nothing is written (OSError)."""
+        k = self.keeper
+        sec = getattr(k, "sec", None) if k is not None else None
+        if sec is None:
+            return
+        from arx.modules import bpflsm
+        st = os.fstat(fd)
+        sec.add_file(bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino, bpflsm.file_generation(fd))
+
+    def _log_written(self, name: str, data: bytes) -> None:
+        self.log_copy[name] = bytes(data)
+
+    def tick(self) -> None:
+        """Every turn of the gate: a key file that disappeared while the gate runs is put back from memory (guarded,
+        as a new one), and it is said."""
+        for name in (WITNESS, NODE, X25519):
+            key = self.cache.get(name)
+            if key is None:
+                continue
+            path = config.state_dir() / FILES[name]
+            if not os.path.lexists(path):
+                try:
+                    _create_hex(path, self.guard_new, raw=key)
+                except OSError:
+                    continue
+                self._restored(FILES[name])
+        from arx.modules import logchain
+        for name, data in list(self.log_copy.items()):
+            path = config.state_dir() / name
+            if os.path.lexists(path):
+                continue
+            try:
+                logchain._put_back(path, data)
+            except OSError:
+                continue
+            self._restored(name)
+
+    def _restored(self, name: str) -> None:
+        k = self.keeper
+        if k is not None:
+            try:
+                k._event("self_key_restored", key=name)
+            except Exception:  # noqa: BLE001
+                pass
 
     # the witness and node keys
     def seed(self, name: str) -> bytes:
@@ -345,7 +413,7 @@ class Signer:
             except FileNotFoundError:
                 if self.waiting_for_set():
                     raise Waiting(name) from None   # una llave nueva iría fuera del conjunto que la guarda
-                key = _create_hex(path)
+                key = _create_hex(path, self.guard_new)
                 created = True
             except PermissionError:
                 self.waiting = name
@@ -416,7 +484,7 @@ class Signer:
             with lock if lock is not None else _Nolock():
                 g = k._grant(req.get("grant"), pid)
             if g and g.get("perm") in perms and any(str(g.get("op") or "").startswith(o) for o in ops):
-                return {"account": g.get("account")}
+                return {"account": g.get("account"), "op": str(g.get("op") or "")}
             return None
         if isinstance(req.get("word"), str) and not (getattr(k, "accts", None) or {}).get("accounts"):
             if getattr(k, "word", None) and config.verify_word(req["word"], k.word or {}):
@@ -435,7 +503,11 @@ class Signer:
         seen = self._stops.get(key)
         if seen is not None and time.monotonic() - seen < STOP_OK_S:
             return STOP
-        if selfprotect._stop_post_of_guard(pid):
+        k = self.keeper
+        pidfd = k._peer_pidfd_of(pid) if k is not None and hasattr(k, "_peer_pidfd_of") else None
+        accepted = (getattr(k, "auth", None) or {}).get("unit_limits") if k is not None else None
+        accepted = selfprotect.clean_unit_limits(accepted) if accepted else None
+        if selfprotect.verified_stop_post(pid, pidfd, accepted):
             self._stops = {k2: v for k2, v in self._stops.items() if time.monotonic() - v < STOP_OK_S}
             self._stops[key] = time.monotonic()
             return STOP
@@ -499,8 +571,9 @@ class Signer:
                 return {"ok": False, "why": "who"}
             got = logchain.gate_anchor_key()
             return {"ok": bool(got), **(got or {})}
-        if self.role(pid) is None:
-            return {"ok": False, "why": "who"}
+        role = self.role(pid)
+        if role is None or (role == STOP and op not in STOP_OPS):
+            return {"ok": False, "why": "who"}   # lo que mueve o rehace llaves, solo el guardián
         if op in ("lc_genesis", "lc_rekey", "lc_sign_start") and self.waiting_for_set():
             return {"ok": False, "why": "waiting"}   # llaves nuevas del registro, solo con el conjunto que las guarda
         out = logchain.gate_op(op, _content(req))
@@ -521,7 +594,8 @@ class Signer:
             with _checks_lock:
                 self.checks = {k: v for k, v in self.checks.items() if now - v[0] < 60.0}
                 start, n = self.checks.get(who, (now, 0))
-                if n + len(bodies) > CHECK_PER_MIN:
+                total = sum(v[1] for v in self.checks.values())
+                if n + len(bodies) > CHECK_PER_MIN or total + len(bodies) > CHECK_ALL_PER_MIN:
                     return {"ok": False, "why": "cap"}   # no «busy»: ask_gate lo reintentaría
                 self.checks[who] = (start, n + len(bodies))
         return {"ok": True, **logchain.gate_check(bodies)}
@@ -547,6 +621,12 @@ class Signer:
             removed = self.removed()
             if removed is not None:
                 add["removed"] = removed
+        if role == STOP:
+            add["vouched"] = self.vouched(beat, add)
+        if role == CLI and isinstance(beat.get("pause"), dict) and \
+                (grant or {}).get("op", "witness-pause").startswith("witness-pause"):
+            # la pausa que declara esa orden (`arx witness pause`), la que el gate firma y después avala
+            self._remember_pause({k2: beat["pause"].get(k2) for k2 in ("since", "until")})
         from arx import consensus
         sig = ed25519.sign(seed, consensus.canonical({**beat, **add})).hex()
         return {"ok": True, "sig": sig, "add": add, "agent": witness.agent_id(self.pub(WITNESS))}
@@ -587,6 +667,54 @@ class Signer:
             return "entries"
         return None
 
+    def vouched(self, beat: dict, add: dict) -> bool:
+        """Does the gate vouch for the reason of this last beat, with what it knows itself? A shutdown its policy sees,
+        a stop for the package the guardian announced, a memory restart the guardian announced (and its ExecStopPost
+        confirmed), a restart job of systemd, the pause it signed, a removal it signed. Anything else is not vouched
+        for: the witness takes it as an unplanned stop."""
+        from arx.modules import selfprotect
+        k = self.keeper
+        why = str(beat.get("why") or "")
+        try:
+            if why == "uninstall":
+                return "removed" in add
+            if why == "upgrade":
+                return k is not None and (time.monotonic() < float(getattr(k, "package_stop_until", 0.0) or 0.0)
+                                          or bool(selfprotect.package_transaction()))
+            if why == "memory":
+                m = getattr(k, "mem_restart", None) or {}
+                seen = float(getattr(k, "mem_confirmed_at", 0.0) or 0.0)
+                return bool(m.get("at")) or 0 <= time.monotonic() - seen < VOUCH_RECENT_S
+            if why == "shutdown":
+                return bool(getattr(k, "shutdown", False)) or selfprotect.shutting_down() is True
+            if why == "restart":
+                return any(u == "arx.service" and "restart" in str(t) for u, t in (selfprotect.systemd_jobs() or []))
+            if why == "pause":
+                p, mine = beat.get("pause"), self._signed_pause()
+                return isinstance(p, dict) and isinstance(mine, dict) and \
+                    (p.get("since"), p.get("until")) == (mine.get("since"), mine.get("until")) and \
+                    float(mine.get("until") or 0) > time.time()
+        except Exception:  # noqa: BLE001 - lo que no se puede comprobar no se avala
+            return False
+        return False
+
+    def _remember_pause(self, pause: dict) -> None:
+        self.pause = pause
+        k = self.keeper
+        if k is not None and isinstance(getattr(k, "auth", None), dict):
+            rec = k.auth.get("keys") if isinstance(k.auth.get("keys"), dict) else {}
+            k.auth["keys"] = {**rec, "pause": pause}
+            try:
+                k._persist_auth()
+            except Exception:  # noqa: BLE001 - en memoria vale
+                pass
+
+    def _signed_pause(self) -> dict | None:
+        k = self.keeper
+        rec = (getattr(k, "auth", None) or {}).get("keys") if k is not None else None
+        got = rec.get("pause") if isinstance(rec, dict) else None
+        return got if isinstance(got, dict) else getattr(self, "pause", None)
+
     def removed(self) -> dict | None:
         """Arx is being removed with a permit (cuentasfix4: Keeper._removed_with_permit), or, on a server without
         accounts, by root during a transaction of its package: what, who, when the permit was used and this boot."""
@@ -615,6 +743,9 @@ class Signer:
         if not code or len(code) > 64:
             return {"ok": False, "why": "code"}
         url = str(req.get("url") or "")[:300]
+        pin, wkey = str(req.get("pin") or "").lower(), str(req.get("wkey") or "").lower()
+        if _hex(pin, 64) and _hex(wkey, 64):
+            self._anchor_witness(pin, wkey)   # S1: la llave del testigo, con el permiso de este emparejamiento
         if not logchain.head():
             from arx.i18n import tr
             response.record({"kind": "witness_pair", "sev": "info", "detail": tr("pairing with a witness: {url}",
@@ -677,6 +808,27 @@ class Signer:
             isinstance(k.auth.get("keys"), dict) else {}
         return rec.get("lc") != ident
 
+    def _anchor_witness(self, pin: str, wkey: str) -> None:
+        k = self.keeper
+        if k is None or not isinstance(getattr(k, "auth", None), dict):
+            self._wkeys = {**getattr(self, "_wkeys", {}), pin: wkey}
+            return
+        rec = k.auth.get("keys") if isinstance(k.auth.get("keys"), dict) else {}
+        wit = dict(rec.get("witnesses") or {}) if isinstance(rec.get("witnesses"), dict) else {}
+        wit[pin] = wkey
+        k.auth["keys"] = {**rec, "witnesses": dict(list(wit.items())[-16:])}
+        try:
+            k._persist_auth()
+        except Exception:  # noqa: BLE001 - en memoria vale
+            pass
+
+    def _witness_key(self, pin: str) -> str | None:
+        k = self.keeper
+        rec = (getattr(k, "auth", None) or {}).get("keys") if k is not None else None
+        wit = rec.get("witnesses") if isinstance(rec, dict) else None
+        got = (wit or {}).get(pin) if isinstance(wit, dict) else (getattr(self, "_wkeys", None) or {}).get(pin)
+        return got if _hex(got, 64) else None
+
     def _unwrap(self, req: dict) -> dict:
         """The content key of a sample wrapped for this node: the gate opens the wrap with the node's X25519 key, for
         this node's public key (the caller does not name the juror)."""
@@ -698,10 +850,13 @@ class Signer:
         the pairing's permission, its pin and its key; the gate checks the signature and what it says."""
         if self._grant_ok(req, pid, "seen") is None:
             return {"ok": False, "why": "who"}
-        wkey, pin, sig = req.get("wkey"), str(req.get("pin") or "").lower(), req.get("sig")
+        pin, sig = str(req.get("pin") or "").lower(), req.get("sig")
         st = req.get("statement")
-        if not (_hex(wkey, 64) and _hex(pin, 64) and _hex(sig, 128) and isinstance(st, dict)):
+        wkey = self._witness_key(pin)   # S1: la que el gate guardó al emparejar con ese pin, no la de la petición
+        if not (_hex(pin, 64) and _hex(sig, 128) and isinstance(st, dict)):
             return {"ok": False, "why": "form"}
+        if wkey is None:
+            return {"ok": False, "why": "unpaired"}
         pub = self.pub(WITNESS)
         if st.get("ctx") != SEEN_CTX or st.get("pin") != pin or st.get("pub") != pub:
             return {"ok": False, "why": "bound"}

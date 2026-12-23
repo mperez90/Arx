@@ -886,7 +886,8 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
     got: dict = {}
     if held:
         try:
-            got = gatesign.ask("sign_pair", code=str(code).strip(), url=url, timeout=15.0)
+            got = gatesign.ask("sign_pair", code=str(code).strip(), url=url, pin=pin,
+                               **({"wkey": wkey} if wkey else {}), timeout=15.0)
         except gatesign.Unavailable as e:
             return {"ok": False, "error": tr("the gate did not sign the pairing ({why})", why=e.why)}
         pub, sec = str(got.get("pub") or ""), None
@@ -975,7 +976,7 @@ def _seen(resp: dict, code: str, pub: str, pin: str, wkey: str | None) -> dict |
         return None
     from arx.modules import gatesign
     try:
-        r = gatesign.ask("sign_seen", wkey=wkey, pin=pin, sig=sig, statement=st, timeout=10.0)
+        r = gatesign.ask("sign_seen", pin=pin, sig=sig, statement=st, timeout=10.0)
     except gatesign.Unavailable as e:
         return {"seen": st.get("seen"), "verdict": None, "checked": False, "why": e.why}
     return {"seen": st.get("seen"), "verdict": r.get("verdict"), "checked": True}

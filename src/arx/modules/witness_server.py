@@ -651,6 +651,15 @@ class Witness:
         if state == "stopped" and last.get("state") == "stopped" \
                 and (last.get("pid"), last.get("started"), str(last.get("why") or "")) == (p.get("pid"), p.get("started"), why):
             return notes  # la misma parada en otro lote (el último latido envía lo que quede del registro)
+        if state == "stopped" and p.get("signer") == "gate" and p.get("vouched") is False and why != "uninstall":
+            # 0.1.2 (gatesign): su gate no avala el motivo (no ve ese apagado, ese reinicio, esa actualización o esa
+            # pausa): una parada sin plan
+            a["status"] = "stopped"
+            a["expect"] = {"why": "unplanned", "until": now + RESTART_GRACE_S}
+            a["alerted"]["silent"] = now
+            self.alert(a, "crit", None, tr("Arx STOPPED saying «{why}», but its gate does not vouch for that reason. If "
+                                           "it wasn't you, someone may be blinding it.", why=printable(why or "?")[:60]))
+            return notes
         if state == "stopped":
             a["status"] = "stopped"
             if why == "restart":

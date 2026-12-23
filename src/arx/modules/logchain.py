@@ -348,17 +348,52 @@ def _read_key_file() -> tuple[int, bytes] | None:
     return int.from_bytes(raw[4:12], "big"), raw[12:]
 
 
+# 0.1.2 (gatesign): en el gate, un fichero de llave nuevo pasa vacío al conjunto fijado antes de escribirle nada
+# («new»), y lo último escrito se guarda en memoria («written»: lo repone si desaparece con el gate en marcha)
+_KEY_HOOKS: dict = {"new": None, "written": None}
+
+
+def _key_file_open(path: Path) -> int:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
+    try:
+        if os.fstat(fd).st_size == 0 and _KEY_HOOKS["new"] is not None:
+            _KEY_HOOKS["new"](fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _key_file_written(path: Path, data: bytes) -> None:
+    if _KEY_HOOKS["written"] is not None:
+        _KEY_HOOKS["written"](path.name, data)
+
+
+def _put_back(path: Path, data: bytes) -> None:
+    """Un fichero de llave que desapareció, otra vez con lo último que se escribió (guardado como uno nuevo)."""
+    fd = _key_file_open(path)
+    try:
+        os.fchmod(fd, 0o600)
+        os.pwrite(fd, data, 0)
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _write_key(ep: int, key: bytes) -> None:
     """En su sitio (no un fichero nuevo y un rename): en ext4/xfs el bloque de la llave anterior queda sobrescrito."""
-    fd = os.open(_key_path(), os.O_RDWR | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
+    fd = _key_file_open(_key_path())
     try:
         os.fchmod(fd, 0o600)
         _nocow(fd)
-        os.pwrite(fd, KEY_MAGIC + ep.to_bytes(8, "big") + key, 0)
+        data = KEY_MAGIC + ep.to_bytes(8, "big") + key
+        os.pwrite(fd, data, 0)
         os.ftruncate(fd, KEY_LEN)
         os.fsync(fd)
     finally:
         os.close(fd)
+    _key_file_written(_key_path(), data)
 
 
 # ── el sello público (L3-2) ──────────────────────────────────────────────────
@@ -412,12 +447,13 @@ def _nocow(fd: int) -> None:
 
 def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None) -> None:
     """En su sitio, como la llave del sello: lo anterior queda sobrescrito (una sola escritura de 76 bytes)."""
-    fd = os.open(_sign_path(), os.O_RDWR | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
+    fd = _key_file_open(_sign_path())
     try:
         os.fchmod(fd, 0o600)
         _nocow(fd)
         buf = bytearray(SIGN_MAGIC + ep.to_bytes(8, "big")) + bytearray(seed) + bytearray(nxt or bytes(32))
         os.pwrite(fd, buf, 0)
+        _key_file_written(_sign_path(), bytes(buf))
         _wipe(buf)
         os.ftruncate(fd, SIGN_LEN)
         os.fsync(fd)
@@ -655,6 +691,12 @@ def _evolve_key(k: tuple, kd2, head: str) -> tuple:
     key = step_key(key, ep, kd2, head)
     _write_key(ep + 1, key)
     return ep + 1, key
+
+
+def _may_move_keys() -> bool:
+    """¿Puede este proceso mover las llaves del registro (avanzar la época, certificarla, empezar o sustituir la
+    cadena)? Con las llaves en el gate, solo el guardián; el ExecStopPost de una parada solo sella."""
+    return not _held() or config.in_service()
 
 
 def _rekey_wanted() -> bool:
@@ -895,7 +937,7 @@ def _tamper(what: str, st: dict, found: dict) -> dict:
             "found": found, "fp_key": "log_tamper"}
 
 
-def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int) -> tuple[list[dict], dict | None]:
+def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int, path=None) -> tuple[list[dict], dict | None]:
     """Bytes que aparecieron tras lo último que Arx anotó. Tres casos:
       · líneas selladas que siguen la cadena con la llave de ahora: Arx las escribió y murió antes de anotar el estado
         (se adoptan);
@@ -914,6 +956,7 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int) -> tuple[list[d
     parts = data.split(b"\n")
     if parts and parts[-1] == b"":
         parts.pop()
+    seen_unsealed: list[bytes] = []
     for i, raw in enumerate(parts):
         partial = i == len(parts) - 1 and not data.endswith(b"\n")
         obj = None if partial else parse(raw)
@@ -921,6 +964,7 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int) -> tuple[list[d
         if isinstance(chain, dict) and set(chain) == {"error"}:
             unsealed += 1
             raw_unsealed.update(raw + b"\n")
+            seen_unsealed.append(raw)
             continue
         if (isinstance(chain, dict) and not unsealed and chain.get("seq") == st["seq"] + 1
                 and chain.get("prev") == st["head"] and chain.get("ep") == ep
@@ -929,6 +973,10 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int) -> tuple[list[d
             continue
         return [_tamper(tr("lines were added to the incident log by something other than Arx"), st,
                         {"size": size, "line": raw[:200].decode("utf-8", "replace")})], None
+    own = _own_of(path) if path is not None else []
+    if own and not _is_subsequence(own, seen_unsealed):
+        return [_tamper(tr("lines Arx wrote unsealed (while its gate was not sealing) were changed or removed before "
+                           "they were bound"), st, {"size": size, "own": len(own), "found": len(seen_unsealed)})], None
     if unsealed:
         return [], {"unsealed": {"n": unsealed, "sha256": raw_unsealed.hexdigest()}}
     return [], None
@@ -960,8 +1008,12 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 return {}            # sin cadena todavía: la primera línea la empieza
             if st and k is not None and st.get("rotating"):
                 st = _finish_rotation(st, fst, path)
-            if st and k is not None:
+            movers = _may_move_keys()
+            if st and k is not None and movers:
                 _reconcile_sign(fd, size)
+            if (not st or k is None) and not movers:
+                from arx.modules import gatesign
+                raise gatesign.Unavailable("genesis")   # una cadena nueva solo la empieza el guardián (o sin gate)
             if not st or k is None:
                 lines, st, k, extra = _genesis(fd, size, st, now)
                 out += lines
@@ -977,7 +1029,7 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     tampers.append(_tamper(tr("the incident log was cut: it is {a} bytes shorter than Arx left it",
                                               a=expected - size), st, found))
                 elif size > expected:
-                    tampers, extra = _foreign(fd, st, k, size)
+                    tampers, extra = _foreign(fd, st, k, size, path)
                 else:
                     last = parse(_last_line(fd, size) or b"")
                     if last is None or head_of(last) != st.get("head"):
@@ -992,7 +1044,7 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 tampers += _check_rotated(st, path)
                 rot_dirty = json.dumps(st.get("rotated"), sort_keys=True) != listed
             before = (st.get("seq"), st.get("ep_at"))
-            if st.get("seq") == seq_loaded:
+            if st.get("seq") == seq_loaded and movers:
                 # sin líneas selladas propias por anotar (04-A1): si se acaban de adoptar, la llave avanzaría desde una
                 # cabeza que el estado del disco aún no tiene, y si el estado no cabe, la siguiente escritura las haría
                 # pasar por ajenas. Las sin sellar no cuentan (no llevan sello; las ata la siguiente sellada)
@@ -1062,6 +1114,7 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                     pass
                 raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends"))
             config._note_written(path)   # el registro vuelve a caber (para «disco lleno», por ruta)
+            _own_unsealed[:] = [x for x in _own_unsealed if x[0] != str(path)]   # G4: atadas por lo de ahora
             if certs:
                 _promote_sign(certs)
                 _skeleton_add([parse(x) for x in out if b'"log_epoch"' in x])
@@ -1085,13 +1138,32 @@ def append_unsealed(path: Path, entry: dict, error: str) -> None:
     """Si la cadena falla, el incidente se escribe igual (perderlo es peor) y la siguiente línea sellada lo ata."""
     entry = normalize(entry)
     entry[FIELD] = {"error": str(error)[:200]}
+    line = _line_bytes(entry)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | NOFOLLOW | CLOEXEC, 0o600)
     try:
-        _write_all(fd, _line_bytes(entry))
+        _write_all(fd, line)
     finally:
         os.close(fd)
+    if config.in_service() and len(_own_unsealed) < OWN_UNSEALED_MAX:
+        _own_unsealed.append((str(path), line.rstrip(b"\n")))   # 0.1.2 (gatesign, G4): lo que escribió sin sellar
     config._note_written(path)
     appended.notify()
+
+
+# 0.1.2 (gatesign, G4): las líneas que el guardián escribió sin sellar desde la última sellada, tal cual. Al atarlas,
+# lo que se lee del fichero tiene que llevarlas, en su orden (entre medias puede haber otras: las de la CLI); si no,
+# alguien las cambió o las quitó antes de atarlas: log_tamper
+_own_unsealed: list[tuple[str, bytes]] = []
+OWN_UNSEALED_MAX = 4096
+
+
+def _own_of(path) -> list[bytes]:
+    return [raw for p, raw in _own_unsealed if p == str(path)]
+
+
+def _is_subsequence(want: list[bytes], have: list[bytes]) -> bool:
+    it = iter(have)
+    return all(any(w == h for h in it) for w in want)
 
 
 # ── la cola en memoria (disco lleno) ─────────────────────────────────────────
@@ -1236,10 +1308,13 @@ def _gate_back(path: Path) -> None:
         return
     gone = _gate_wait.copy()
     _gate_wait.update(since=None, unsealed=0, waited=0)
+    mine = _own_of(path)
+    own = hashlib.sha256(b"".join(x + b"\n" for x in mine)).hexdigest() if mine else None
     try:
         append(path, {"at": _now_iso(), "kind": "log_gate_late", "sev": "med" if gone["unsealed"] else "low",
                       "fp_key": "log_gate_late", "seconds": int(max(0, time.time() - since)),
                       "waited": gone["waited"], "unsealed": gone["unsealed"],
+                      **({"unsealed_own": {"n": len(mine), "sha256": own}} if own else {}),
                       "detail": tr("the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} "
                                    "were written unsealed (the next sealed line binds them)",
                                    s=int(max(0, time.time() - since)), w=gone["waited"], u=gone["unsealed"])})
