@@ -981,6 +981,35 @@ el registro de incidentes con quién lo ordenó. Desde Telegram, `/contener depl
 `/contener deploy <código>` aplica lo marcado por defecto, con el código de la cuenta de Arx asociada al chat; los
 detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor.
 
+### 5.1.6 `arx users revert`: deshacer lo que hizo una cuenta
+
+```bash
+sudo arx users revert deploy                     # la lista: cada cosa que hizo y cómo se desharía
+sudo arx users revert deploy --apply             # lo marcado con [x] (tu cuenta de Arx, su clave y su código)
+sudo arx users revert deploy --apply --items a12,a40   # solo esto (también algo débil, por su id)
+sudo arx users revert deploy --undo              # vuelve a poner lo revertido
+```
+
+Primero contener, después mirar y al final revertir. La lista sale del registro de acciones (5.1.4): un elemento por
+cada cosa que tocó, con lo que hizo, cómo lo desharía Arx y con qué certeza lo sabe. Solo se marca lo atribuido con
+certeza y que sigue como lo dejó la cuenta. Todo lo demás se enseña con su motivo y solo se hace si lo nombras:
+
+- una línea débil (Arx dice por qué cree que fue esa cuenta);
+- algo que otro cambió después (Arx dice quién, y lo vuelve a comprobar justo antes de hacerlo);
+- un fichero que instaló un paquete, o lo que escribió el propio Arx;
+- un cambio de paquete que se llevaría otros paquetes (Arx lo simula antes con el gestor y los dice); uno que otros
+  paquetes necesitan, o una versión que ya no está en los repositorios, no se puede hacer y lo dice;
+- lo que dejaría sin nadie que administre el servidor y pueda entrar.
+
+Lo que hace: un programa o fichero dejado va a la bóveda; un fichero sensible vuelve a como estaba (de la copia que
+guardó el registro; con sudoers, `visudo -c` tiene que pasar); una línea de llave SSH sale (se guarda); una unidad se
+desactiva, se para y su fichero va a la bóveda; un paquete se quita, se vuelve a instalar o vuelve a su versión con el
+gestor de paquetes; una pertenencia a un grupo o una cuenta vuelven a como estaban, y una cuenta que creó se bloquea; lo
+que escucha en un puerto que abrió se para (antes se guarda su programa); un contenedor que arrancó se para,
+conservando la imagen. Antes de tocar nada, Arx guarda una copia de cómo está ahora. Cada paso entra en `arx undo`, y
+`--undo` lo vuelve a poner todo. Con `revert.double_approval`, quitar un paquete o volver a crear una cuenta necesita
+una segunda cuenta de Arx.
+
 ### 5.2 `arx recon`: el mapa del servidor
 
 ```bash
@@ -4516,7 +4545,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | lo que una intrusión dejó bloqueado sin plazo: mantener, permanente, compartir con la red, levantar (cuenta) |
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <fichero>] [--no-ai]` | lo que Arx encuentra en este servidor, en llano, y lo que está limpio (sección 5.1.2) |
-| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]`, `contain <cuenta> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4); contener una cuenta (sección 5.1.5) |
+| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]`, `contain <cuenta> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]`, `revert <cuenta> [--apply] [--items id,…] [--since AAAA-MM-DD] [--yes] [--undo] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4); contener una cuenta (sección 5.1.5); revertir lo que hizo (sección 5.1.6) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
 | `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |

@@ -960,6 +960,34 @@ incident log with who ordered it. From Telegram, `/contain deploy` shows what ki
 `/contain deploy <code>` applies the default items, with the code of the Arx account bound to the chat; the details,
 choosing items and what could lock you out are only on the server.
 
+### 5.1.6 `arx users revert`: undo what an account did
+
+```bash
+sudo arx users revert deploy                     # the list: each thing it did and how it would be undone
+sudo arx users revert deploy --apply             # the items marked [x] (your Arx account, its key and its code)
+sudo arx users revert deploy --apply --items a12,a40   # only these (also a weak one, by its id)
+sudo arx users revert deploy --undo              # put back what was reverted
+```
+
+First contain, then look, and revert at the end. The list comes from the account action log (5.1.4): one item per thing
+it touched, with what it did, how Arx would undo it and how sure Arx is. Only what is attributed with certainty, and is
+still as the account left it, is marked. Everything else is shown with its reason and is done only if you name it:
+
+- a weak line (Arx says why it thinks it was that account);
+- something someone else changed afterwards (Arx says who, and checks it again right before doing it);
+- a file a package installed, or what Arx itself wrote;
+- a package change that would take other packages with it (Arx simulates it first with the package manager and lists
+  them); one that other packages need, or a version no longer in the repositories, cannot be done and says so;
+- what would leave nobody who administers the server and can still get in.
+
+What it does: a dropped program or file goes to the vault; a sensitive file goes back to how it was (from the copy the
+action log kept; `visudo -c` must pass for sudoers); an SSH key line goes out (kept); a unit is disabled, stopped and
+its file goes to the vault; a package is removed, installed again or put back to its version with the package manager;
+a group membership or an account goes back to how it was, and an account it created is locked; what listens on a port
+it opened is stopped (its program is kept first); a container it started is stopped, keeping its image. Before touching
+anything, Arx keeps a copy of how it is now. Each step goes to `arx undo`, and `--undo` puts all of it back. With
+`revert.double_approval`, removing a package or creating an account again needs a second Arx account.
+
 ### 5.2 `arx recon`: map the server
 
 ```bash
@@ -4443,7 +4471,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | what an intrusion left blocked with no time limit: keep, make permanent, share with the network, lift (an account: section 7.12) |
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <file>] [--no-ai]` | what Arx finds on this server, in plain words, and what is clean (section 5.1.2) |
-| `arx users` | `[--all] [--json]`, `explain <account> [--no-ai] [--json]`, `actions [<account>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <address>] [-o <file>]`, `contain <account> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]` | who can log in or act, their danger level and their signals (section 5.1.3); what each account did and its retention (section 5.1.4); containing an account (section 5.1.5) |
+| `arx users` | `[--all] [--json]`, `explain <account> [--no-ai] [--json]`, `actions [<account>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <address>] [-o <file>]`, `contain <account> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]`, `revert <account> [--apply] [--items id,…] [--since YYYY-MM-DD] [--yes] [--undo] [--json]` | who can log in or act, their danger level and their signals (section 5.1.3); what each account did and its retention (section 5.1.4); containing an account (section 5.1.5); reverting what it did (section 5.1.6) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
 | `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
