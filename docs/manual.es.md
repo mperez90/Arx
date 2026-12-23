@@ -3543,7 +3543,9 @@ sudo arx protect off             # apagarla (cuenta)
 Con la autoprotección encendida, los topes de las unidades de Arx (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) son
 los que declaran, o los que aceptó una cuenta con `arx protect limits`: systemd solo aplica otros con la ventana de una
 cuenta, un drop-in que Arx no puso se quita, y un tope del slice de encima (system.slice) más bajo de lo que necesita
-Arx se repone. Cada una de esas cosas es un aviso crítico.
+Arx se repone. Cada una de esas cosas es un aviso crítico. Aceptar otros topes necesita cuentas de Arx, y cada unidad
+tiene un suelo por debajo del cual no se aceptan (lo que necesita para hacer su trabajo, y nunca menos de lo que ocupa
+ahora).
 
 Un intruso con root para primero al guardián. Con la autoprotección encendida, tiene tres paredes delante:
 

@@ -2469,9 +2469,10 @@ class HeldSliceLimits:
             self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
         if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
             return
-        self._key, self.at = key, now
-        self.floor = selfprotect.arx_floor(accepted)
-        self.skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        floor = selfprotect.arx_floor(accepted)
+        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        # la marca, después de calcular: un fallo no deja el suelo vacío hasta la vuelta de dentro de un minuto
+        self.floor, self.skip, self._key, self.at = floor, skip, key, now
 
     def close(self) -> None:
         for fd in self.fds.values():

@@ -343,7 +343,7 @@ class WhatTheGateDoesNotTakeIsSaid(_Sealing):
         with mock.patch.object(accounts, "untaken_findings", lambda now=None: [said]), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
                 mock.patch.object(selfprotect, "self_identity_findings", lambda env=None: []), \
-                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg: []):
+                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg, *a, **k: []):
             self.assertIn(said, selfprotect.keep_dropin({}))
 
 
