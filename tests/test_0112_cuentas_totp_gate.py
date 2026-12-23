@@ -753,8 +753,10 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
             self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
             self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
             self.assertFalse(selfprotect.totp_back_for("nope"))
-        with mock.patch("arx.__version__", "0.1.2rc4"):
-            self.assertFalse(selfprotect.totp_back_for("0.1.2rc4"))      # la que ya corre: los guarda el gate
+        for running in ("0.1.1.1", "0.1.2rc4", "0.1.2", "0.1.3"):   # solo cuenta la de destino, se llame como se llame
+            with mock.patch("arx.__version__", running):
+                self.assertTrue(selfprotect.totp_back_for("0.1.1.1"), running)
+                self.assertFalse(selfprotect.totp_back_for("0.1.2"), running)
 
     def test_without_the_permit_nobody_gets_them(self):
         self.held_and_scrubbed()

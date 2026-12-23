@@ -959,11 +959,15 @@ class TheSameVersionAgain(_Env):
         self.assertEqual(calls, ["downgrade"])
 
     def test_the_codes_secrets_stay_with_the_gate(self):
-        from arx import __version__
-        older = "0.1.0"
-        with mock.patch.object(selfprotect, "TOTP_IN_GATE_SINCE", "99.0"):
-            self.assertTrue(selfprotect.totp_back_for(older))
-            self.assertFalse(selfprotect.totp_back_for(__version__))
+        """Solo por la versión de destino: también cuando la que corre se llama como una anterior."""
+        with mock.patch.object(selfprotect, "TOTP_IN_GATE_SINCE", "0.1.2"), \
+                mock.patch("arx.__version__", "0.1.1.1"):
+            self.assertTrue(selfprotect.totp_back_for("0.1.0"))
+            self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
+            self.assertFalse(selfprotect.totp_back_for("0.1.2"))
+            self.assertFalse(selfprotect.totp_back_for("0.1.3"))
+            self.assertFalse(selfprotect.totp_back_for(None))
+            self.assertFalse(selfprotect.totp_back_for("rara"))
 
     def test_the_package_check_treats_it_like_going_back(self):
         from arx import __version__, accounts
