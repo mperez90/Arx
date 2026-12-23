@@ -226,7 +226,7 @@ class TelegramButtons(_State):
             "message": {"message_id": 9, "chat": {"id": chat or self.CHAT, "type": "private"}}}})
 
     def say(self, text, uid=2):
-        self.updates.append({"update_id": uid, "message": {"chat": {"id": self.CHAT}, "text": text}})
+        self.updates.append({"update_id": uid, "message": {"chat": {"id": self.CHAT, "type": "private"}, "text": text}})
 
     def replies(self):
         return [p["text"] for m, p in self.sent if m == "sendMessage"]

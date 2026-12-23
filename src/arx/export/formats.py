@@ -15,6 +15,7 @@ import os
 import re
 from datetime import datetime, timezone
 
+from arx import redact
 from arx import __version__
 from arx.export.schema import SEV_NUM, hostname
 
@@ -37,7 +38,7 @@ def _shrink(event: dict, limit: int) -> bytes:
             return body
     detail = str(ev.get("detail") or "")
     while detail and len(body) > limit:
-        detail = detail[: len(detail) // 2]
+        detail = redact.cut(detail, len(detail) // 2)
         ev["detail"] = detail + "…"
         body = json.dumps(ev, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
     if len(body) > limit:   # lo mínimo: quién, qué y cuánto
@@ -57,7 +58,7 @@ _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
 
 def _header_token(text, limit: int) -> str:
     """Un campo de cabecera de syslog: ASCII imprimible sin espacios, o «-» si queda vacío."""
-    t = _PRINTUSASCII.sub("_", str(text or ""))[:limit]
+    t = redact.cut(_PRINTUSASCII.sub("_", str(text or "")), limit)
     return t or "-"
 
 
@@ -107,12 +108,12 @@ def syslog_3164(event: dict, msg: bytes, facility: str = "auth", app: str = "arx
 # ── CEF ──────────────────────────────────────────────────────────────────────
 def _cef_head(text, limit: int = 512) -> str:
     t = str(text if text is not None else "").replace("\\", "\\\\").replace("|", "\\|")
-    return t.replace("\r", " ").replace("\n", " ")[:limit]
+    return redact.cut(t.replace("\r", " ").replace("\n", " "), limit)
 
 
 def _cef_ext(text, limit: int = 1023) -> str:
     t = str(text).replace("\\", "\\\\").replace("=", "\\=").replace("\r", "\\r").replace("\n", "\\n")
-    return t[:limit]
+    return redact.cut(t, limit)
 
 
 def cef(event: dict) -> bytes:
@@ -206,7 +207,7 @@ def slack(events: list[dict], extra: int = 0) -> dict:
         if (done := _what_done(ev)):
             fields.append(f"_{slack_escape(done)}_")
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"{ICON.get(ev.get('sev'), '')} "
-                                                   + "\n".join(fields)[:2900]}})
+                                                   + redact.cut("\n".join(fields), 2900)}})
         ctx = [f"`{slack_escape(ev['fp'])}`" if ev.get("fp") else None,
                ", ".join(slack_escape(t["id"]) for t in ev.get("mitre") or []) or None]
         if any(ctx):
@@ -224,14 +225,14 @@ def discord(events: list[dict], extra: int = 0) -> dict:
     for ev in events[:10]:
         fields = []
         if (done := _what_done(ev)):
-            fields.append({"name": "Action", "value": md_escape(done)[:1024], "inline": False})
+            fields.append({"name": "Action", "value": redact.cut(md_escape(done), 1024), "inline": False})
         if ev.get("mitre"):
-            fields.append({"name": "ATT&CK", "value": md_escape(", ".join(t["id"] for t in ev["mitre"]))[:1024],
+            fields.append({"name": "ATT&CK", "value": redact.cut(md_escape(", ".join(t["id"] for t in ev["mitre"])), 1024),
                            "inline": True})
         if ev.get("fp"):
-            fields.append({"name": "Details", "value": md_escape(f"arx explain {ev['fp']}")[:1024], "inline": True})
-        embed = {"title": md_escape(f"{ICON.get(ev.get('sev'), '')} {headline(ev)}")[:256],
-                 "description": md_escape(ev.get("detail"))[:4000], "color": COLOR.get(ev.get("sev"), 0x9E9E9E),
+            fields.append({"name": "Details", "value": redact.cut(md_escape(f"arx explain {ev['fp']}"), 1024), "inline": True})
+        embed = {"title": redact.cut(md_escape(f"{ICON.get(ev.get('sev'), '')} {headline(ev)}"), 256),
+                 "description": redact.cut(md_escape(ev.get("detail")), 4000), "color": COLOR.get(ev.get("sev"), 0x9E9E9E),
                  "fields": fields}
         if ev.get("at"):
             embed["timestamp"] = str(ev["at"])
@@ -248,8 +249,8 @@ def teams(events: list[dict], extra: int = 0) -> dict:
         body.append({"type": "TextBlock", "text": md_escape(f"{ICON.get(ev.get('sev'), '')} {headline(ev)}"),
                      "weight": "Bolder", "wrap": True,
                      "color": "Attention" if ev.get("sev") in ("crit", "high") else "Default"})
-        body.append({"type": "TextBlock", "text": md_escape(ev.get("detail"))[:2000], "wrap": True})
-        facts = [{"title": "Action", "value": md_escape(_what_done(ev))[:500]} if _what_done(ev) else None,
+        body.append({"type": "TextBlock", "text": redact.cut(md_escape(ev.get("detail")), 2000), "wrap": True})
+        facts = [{"title": "Action", "value": redact.cut(md_escape(_what_done(ev)), 500)} if _what_done(ev) else None,
                  {"title": "ATT&CK", "value": md_escape(", ".join(t["id"] for t in ev["mitre"]))}
                  if ev.get("mitre") else None,
                  {"title": "Details", "value": md_escape(f"arx explain {ev['fp']}")} if ev.get("fp") else None]
@@ -271,7 +272,7 @@ def mail_subject(events: list[dict], extra: int = 0) -> str:
     subject = f"[Arx] {headline(top)}: {top.get('detail') or ''}"
     if n > 1:
         subject = f"[Arx] {n} events on {top.get('host')} · worst: {str(top.get('sev')).upper()} {top.get('kind')}"
-    return re.sub(r"[\r\n\t]+", " ", subject)[:180]
+    return redact.cut(re.sub(r"[\r\n\t]+", " ", subject), 180)
 
 
 def mail_body(events: list[dict], extra: int = 0) -> str:

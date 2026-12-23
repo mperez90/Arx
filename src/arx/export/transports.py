@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from arx import redact
 from arx import __version__
 from arx.modules import safepath
 
@@ -45,7 +46,7 @@ class Permanent(Exception):
 
 
 def _short(e: BaseException) -> str:
-    return f"{type(e).__name__}: {e}"[:200]
+    return redact.cut(f"{type(e).__name__}: {e}", 200)
 
 
 def _write_check(path: str, fd: int) -> None:

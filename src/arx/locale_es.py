@@ -10879,6 +10879,58 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    "{c} no longer acts as the account {name}":
+        "{c} ya no actúa como la cuenta {name}",
+    "{c} no longer acts as the account {name}.":
+        "{c} ya no actúa como la cuenta {name}.",
+    "{c} was not linked to any account":
+        "{c} no estaba ligado a ninguna cuenta",
+    "Telegram only: the Telegram user id of one person, who then gives orders from a group with this account of their own":
+        "solo Telegram: el id de usuario de Telegram de una persona, que entonces da órdenes desde un grupo con esta cuenta suya",
+    "undo the link":
+        "deshacer la ligadura",
+    "--person is a Telegram user id (only digits), and only for telegram":
+        "--person es un id de usuario de Telegram (solo cifras), y solo para telegram",
+    "  Telegram user {id} gives orders from a group as {a}":
+        "  el usuario de Telegram {id} da órdenes desde un grupo como {a}",
+    "{who}, Telegram user {id}, in {where}":
+        "{who}, usuario de Telegram {id}, en {where}",
+    "someone":
+        "alguien",
+    "a private chat":
+        "un chat privado",
+    "the group «{t}»":
+        "el grupo «{t}»",
+    "Arx setup: type this code in the terminal to link this chat: {c}":
+        "arx setup: teclea este código en la terminal para ligar este chat: {c}",
+    "   A message came from {who}.":
+        "   Ha llegado un mensaje de {who}.",
+    "   Type the code Arx has just sent to that chat":
+        "   Teclea el código que Arx acaba de mandar a ese chat",
+    "   It is a group: only {who} gives orders from it (more people:  sudo arx config set channels.telegram_people <ids>); the alerts go to everyone in it.":
+        "   Es un grupo: desde él solo da órdenes {who} (más personas:  sudo arx config set channels.telegram_people <ids>); los avisos llegan a todos sus miembros.",
+    "without Arx accounts, the Telegram user ids that may give orders when the alerts chat is a group (comma-separated); a private chat needs nothing here":
+        "sin cuentas de Arx, los ids de usuario de Telegram que pueden dar órdenes cuando el chat de avisos es un grupo (separados por comas); un chat privado no necesita nada aquí",
+    "{p} is not a Telegram user id (only digits)":
+        "{p} no es un id de usuario de Telegram (solo cifras)",
+    "too many blocks asked from this console in the last hour":
+        "demasiados bloqueos pedidos desde esta consola en la última hora",
+    "its network {net} is the one {who} logs in from, and too many of its addresses attack at once: most likely a machine inside that network is compromised. New SSH connections from the whole network are slowed down in the kernel, with one limit, for {d}; the exact addresses of the baseline and of the administration sessions and logins get in as always · to lift it: «Undo», or  arx unblock {net}":
+        "su red {net} es desde la que entra {who}, y demasiadas de sus direcciones atacan a la vez: lo más probable es que haya una máquina comprometida dentro de esa red. Las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite, durante {d}; las direcciones exactas de la base y de las sesiones y accesos de administración entran como siempre · para levantarlo: «Deshacer», o  arx unblock {net}",
+    "someone who administers this server":
+        "alguien que administra este servidor",
+    "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
+        "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
+    "the Telegram group of the alerts became a supergroup: Arx now uses its new id {new}; to keep it in the configuration:  sudo arx setup":
+        "el grupo de Telegram de los avisos pasó a supergrupo: Arx usa ahora su id nuevo {new}; para dejarlo en la configuración:  sudo arx setup",
+    "   That code expired: it is valid for {m} minutes.":
+        "   Ese código caducó: vale {m} minutos.",
+    "   The code could not be sent to that chat.":
+        "   No se pudo mandar el código a ese chat.",
+    "   The code does not match.":
+        "   El código no coincide.",
+    "   That chat is not kept: type the chat_id by hand.":
+        "   Ese chat no se guarda: escribe el chat_id a mano.",
     "write over a program that may use the TPM":
         "escribir encima de un programa que puede usar el TPM",
     "a TPM user is what its signed package installed, unchanged: the package manager replaces it, nobody writes over it":
@@ -11045,6 +11097,26 @@ ES = {
         "▸ gate: parado en {s} s ({parts})",
     "  gate: the stop got through {parts}; it was in {now}":
         "  gate: la parada pasó por {parts}; estaba en {now}",
+    "{p} is a Telegram service account (an anonymous administrator, a channel or Telegram itself), not a person: it never gives orders to Arx":
+        "{p} es una cuenta de servicio de Telegram (un administrador anónimo, un canal o el propio Telegram), no una persona: nunca da órdenes a Arx",
+    " «checked quickly (out of time): {n} characters, HMAC {h}»":
+        " «revisado por encima (sin tiempo): {n} caracteres, HMAC {h}»",
+    " «checked quickly (out of time): {n} characters»":
+        " «revisado por encima (sin tiempo): {n} caracteres»",
+    "{who} cannot give orders to Arx from this group yet: only the alerts come here. Whoever administers the server sees how to allow it in  arx status":
+        "{who} aún no puede dar órdenes a Arx desde este grupo: aquí solo llegan los avisos. Quien administra el servidor ve cómo autorizarlo en  arx status",
+    "Telegram: the alerts go to a group and nobody can give orders from it (after the update, a group needs each person allowed). To let someone, on the server:  {cmd}":
+        "Telegram: los avisos van a un grupo y desde él no puede dar órdenes nadie (desde la actualización, en un grupo hay que autorizar a cada persona). Para autorizar a alguien, en el servidor:  {cmd}",
+    "Telegram: the alerts go to a group and nobody can give orders from it. To let someone:  {cmd}":
+        "Telegram: los avisos van a un grupo y desde él no puede dar órdenes nadie. Para autorizar a alguien:  {cmd}",
+    "Telegram: {who} (id {id}) wrote in the group without permission. To let them:  {cmd}":
+        "Telegram: {who} (id {id}) escribió en el grupo sin permiso. Para autorizarlo:  {cmd}",
+    "telegram: the alerts go to a group and nobody can give orders from it":
+        "telegram: los avisos van a un grupo y desde él no puede dar órdenes nadie",
+    "telegram: the bot API address is http://: the bot token and every alert travel unencrypted":
+        "telegram: la dirección de la API del bot es http://: el token del bot y cada aviso viajan sin cifrar",
+    "give notify.telegram_api an https:// address in the Arx configuration, or remove it to use api.telegram.org":
+        "pon una dirección https:// en notify.telegram_api de la configuración de Arx, o quítala para usar api.telegram.org",
     # rev-integra (S1)
     "secrets.json brings code secrets for {accounts} that are not the ones Arx's gate sealed: the gate does not take "
     "them, and those accounts' codes do not work":
@@ -11082,12 +11154,6 @@ ES = {
     "every few seconds (meanwhile no account code can be checked)":
         "  secretos TOTP   su llave espera al TPM, que no contestó (ocupado o arrancando): el gate la vuelve a pedir cada "
         "pocos segundos (mientras, no se puede comprobar el código de ninguna cuenta)",
-    "its network {net} is the one {who} logs in from, and too many of its addresses attack at once: most likely a machine inside that network is compromised. New SSH connections from the whole network are slowed down in the kernel, with one limit, for {d}; the exact addresses of the baseline and of the administration sessions and logins get in as always · to lift it: «Undo», or  arx unblock {net}":
-        "su red {net} es desde la que entra {who}, y demasiadas de sus direcciones atacan a la vez: lo más probable es que haya una máquina comprometida dentro de esa red. Las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite, durante {d}; las direcciones exactas de la base y de las sesiones y accesos de administración entran como siempre · para levantarlo: «Deshacer», o  arx unblock {net}",
-    "someone who administers this server":
-        "alguien que administra este servidor",
-    "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
-        "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
     "Those limits are not valid for {unit} ({why}): memory at least {mem}M, tasks at least {tasks}, and never below "
     "what it uses now.":
         "Esos topes no valen para {unit} ({why}): la memoria, al menos {mem}M, las tareas, al menos {tasks}, y nunca por "

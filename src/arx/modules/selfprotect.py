@@ -6202,17 +6202,22 @@ class Keeper:
 
     def _channel(self, req: dict, pid) -> str:
         """Por qué canal viene un intento. Lo decide el gate por el proceso que pregunta, no por lo que diga: Telegram y la
-        consola, solo del guardián comprobado; un equipo de `arx remote`, si está dado de alta para esa cuenta en la lista
-        que el gate da por buena y lo pide el guardián o la orden que atiende a ese equipo (`arx remote serve --device`, en
-        una sesión de la cuenta de `arx remote` del sshd del sistema: _serves_device). La terminal del servidor es la de
-        cualquier otro. Lo que no cuadra va al contador de los no reconocidos, aparte de los demás: llenarlo no cierra
-        ningún otro."""
+        consola, solo del guardián comprobado (una persona de Telegram, además, solo si está ligada a esa cuenta); un equipo
+        de `arx remote`, si está dado de alta para esa cuenta en la lista que el gate da por buena y lo pide el guardián o la
+        orden que atiende a ese equipo (`arx remote serve --device`, en una sesión de la cuenta de `arx remote` del sshd del
+        sistema: _serves_device). La terminal del servidor es la de cualquier otro. Lo que no cuadra va al contador de los no
+        reconocidos, aparte de los demás: llenarlo no cierra ningún otro."""
         from arx import accounts
         said = accounts.channel_of(req.get("channel"))
         if said in (accounts.LOCAL, accounts.UNKNOWN):
             return said
         if said in accounts.CHANNELS:
             return said if is_service_now(pid) else accounts.UNKNOWN
+        if accounts.TG_PERSON.fullmatch(said):
+            # una persona de Telegram: como Telegram, solo del guardián; y solo si ese id está ligado a esa cuenta en la
+            # foto del gate (lo liga un administrador con «configure»)
+            bound = (((getattr(self, "accts", None) or {}).get("doc") or {}).get("channels") or {}).get(said)
+            return said if bound == str(req.get("account") or "")[:32] and is_service_now(pid) else accounts.UNKNOWN
         if said not in self._remote_channels(str(req.get("account") or "")[:32]):
             return accounts.UNKNOWN
         own = _serves_device(pid, said.split(":", 1)[1]) and self._peer_is(pid)
@@ -6250,13 +6255,15 @@ class Keeper:
                     throttle.rebase(e, seen)
 
     def _tidy_fails(self) -> bool:
-        """Los fallos anotados en canales que no son de los de su cuenta, al contador de los no reconocidos. Sin saber aún
-        qué equipos hay (el estado sin comprobar), se quedan como están: se mira al comprobarlo."""
+        """Los fallos anotados en canales que no son de los de su cuenta (sus equipos, Telegram, la consola y las
+        personas de Telegram ligadas a ella), al contador de los no reconocidos. Sin saber aún qué equipos hay (el
+        estado sin comprobar), se quedan como están: se mira al comprobarlo."""
         from arx import accounts
         if _unknown((getattr(self, "files", None) or {}).get("remote")):
             return False
+        doc = (getattr(self, "accts", None) or {}).get("doc") or {}
         return accounts.tidy_fails(self.auth, lambda name: self._remote_channels(name, active=False)
-                                   | set(accounts.CHANNELS), self._seen_now())
+                                   | set(accounts.CHANNELS) | accounts.person_channels(doc, name), self._seen_now())
 
     def _authorize(self, req: dict, pid, code_only: bool = False) -> dict:
         from arx import accounts

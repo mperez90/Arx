@@ -15,6 +15,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 
+from arx import redact
 from arx import config
 from arx.textio import textlines, textread
 
@@ -98,7 +99,7 @@ def label_by_behavior(bfp: str, value: str, by: str) -> int:
 
 def verdicts_for(bfp: str, limit: int = 5) -> list[dict]:
     lab = labels()
-    out = [{"at": e.get("at", "")[:16], "verdict": e.get("verdict"), "certainty": e.get("certainty"),
+    out = [{"at": redact.cut(e.get("at", ""), 16), "verdict": e.get("verdict"), "certainty": e.get("certainty"),
             "action": e.get("decided"), "label": (lab.get(e.get("id")) or {}).get("label")}
            for e in entries(90) if e.get("bfp") == bfp]
     return out[-limit:]
