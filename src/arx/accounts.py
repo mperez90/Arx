@@ -887,6 +887,29 @@ def warning(cfg: dict | None = None) -> str | None:
 
 # ── canales: Telegram y la consola hablan como UNA cuenta ────────────────────
 CHANNELS = ("telegram", "console")
+# T1: en un grupo de Telegram manda cada persona con SU cuenta: el canal «telegram:<su id de Telegram>», ligado como los
+# otros a un subadmin activo (y en la foto del gate). El chat privado sigue siendo «telegram».
+TG_PERSON = re.compile(r"telegram:[1-9][0-9]{0,19}")
+TG_SERVICE_IDS = frozenset({"1087968824", "136817688", "777000"})   # el administrador anónimo, un canal, Telegram
+
+
+def is_channel(channel: str) -> bool:
+    """¿Es un canal que se liga a una cuenta (Telegram, la consola, o una persona de Telegram)?"""
+    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def person_channels(doc: dict, name: str) -> set[str]:
+    """Los canales de persona de Telegram («telegram:<id>») ligados a esa cuenta en un documento de cuentas."""
+    return {str(c) for c, n in ((doc or {}).get("channels") or {}).items() if n == name and TG_PERSON.fullmatch(str(c))}
+
+
+def telegram_people() -> dict[str, str]:
+    """T1: {id de Telegram: cuenta} de las personas ligadas a su propia cuenta (subadmin activo)."""
+    out = {}
+    for ch in ((load().get("channels") or {}) if exist() else {}):
+        if TG_PERSON.fullmatch(str(ch)) and (name := channel_account(ch)):
+            out[ch.partition(":")[2]] = name
+    return out
 
 
 def channel_account(channel: str) -> str | None:
@@ -914,8 +937,11 @@ def channel_hint(channel: str) -> str:
 def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     """Liga el canal a una cuenta activa. Quien lo pide ya pasó `authorize("configure", …)`. 0.1.2 (01-M2): solo a un
     subadmin (una cuenta dedicada al canal, con los permisos justos), nunca al superadmin ni a un admin."""
-    if channel not in CHANNELS:
+    if not is_channel(channel):
         return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    if TG_PERSON.fullmatch(channel) and channel.partition(":")[2] in TG_SERVICE_IDS:
+        return False, tr("{p} is a Telegram service account (an anonymous administrator, a channel or Telegram "
+                         "itself), not a person: it never gives orders to Arx", p=channel.partition(":")[2])
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
@@ -931,6 +957,22 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     _record("account_channel", "med", tr("{c} now acts as the account {name}", c=channel, name=name),
             account=name, channel=channel)
     return True, tr("{c} now acts as the account {name}: its codes and its permissions.", c=channel, name=name)
+
+
+def unbind_channel(channel: str) -> tuple[bool, str]:
+    """T1: deshace la ligadura de un canal (lo que quita no pide más que quien lo pide ya pasó «configure»)."""
+    if not is_channel(channel):
+        return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    with config.locked("accounts"):
+        d = load()
+        if channel not in (d.get("channels") or {}):
+            return True, tr("{c} was not linked to any account", c=channel)
+        name = d["channels"].pop(channel)
+        _save(d)
+        announce("accounts", [])
+    _record("account_channel", "med", tr("{c} no longer acts as the account {name}", c=channel, name=name),
+            account=name, channel=channel)
+    return True, tr("{c} no longer acts as the account {name}.", c=channel, name=name)
 
 
 def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
@@ -2351,10 +2393,26 @@ _REMOTE_CHANNEL = re.compile(r"remote:[0-9a-f]{8}")
 
 
 def channel_of(said) -> str:
-    """El canal que nombra una petición, con la forma de uno de los que hay (la terminal, Telegram, la consola o un equipo
-    de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo decide el gate (selfprotect.Keeper._channel)."""
+    """El canal que nombra una petición, con la forma de uno de los que hay (la terminal, Telegram, una persona de
+    Telegram «telegram:<id>», la consola o un equipo de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo
+    decide el gate (selfprotect.Keeper._channel)."""
     c = str(said or LOCAL)[:40]
-    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) else UNKNOWN
+    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) else UNKNOWN
+
+
+def is_telegram(channel: str) -> bool:
+    """¿Es un canal de Telegram (el chat privado o una persona de un grupo)?"""
+    return channel == "telegram" or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def _telegram_window(box: dict, now: float) -> dict:
+    """Los canales de Telegram de una cuenta como uno solo: sus fallos recientes, sumados; la racha y la espera, las
+    mayores (los no reconocidos van aparte)."""
+    total: dict = {}
+    for c, e in box.items():
+        if is_telegram(c) and isinstance(e, dict):
+            throttle.join(total, e, now)
+    return total
 
 
 def _fails_entry(box: dict, channel: str, now: float) -> dict:
@@ -2389,7 +2447,7 @@ def tidy_fails(state: dict, known, now: float | None = None) -> bool:
 
 
 def _code_only_allowed(snap: dict, a: dict, name: str, perm: str, channel: str) -> bool:
-    if channel in CHANNELS:
+    if is_channel(channel):
         return ((snap.get("doc") or {}).get("channels") or {}).get(channel) == name and a.get("role") == "subadmin" \
             and a.get("status") == "active" and perm in perms_of(a) and not needs_key(a, perm)
     if _REMOTE_CHANNEL.fullmatch(channel):
@@ -2436,17 +2494,25 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         with lock:
             if a is None:
                 return "denied", {"wait": 0}
-            _box, e = entry(a)
+            box, e = entry(a)
+            if is_telegram(channel):   # M1: la racha de todos sus canales de Telegram, no la de este solo
+                e["streak"] = int(_telegram_window(box, now).get("streak") or 0)
             wait = throttle.fail(e, now)
             if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
                 return "denied", {"wait": wait, "closed_now": True}
+            if is_telegram(channel) and throttle.recent(_telegram_window(box, now), now) == throttle.WINDOW_MAX:
+                return "denied", {"wait": wait, "closed_now": True}   # M1: el tope de todo Telegram, alcanzado ahora
             return "denied", {"wait": wait}
 
     with lock:
         a = (snap.get("accounts") or {}).get(name)
         if a is not None:
-            _box, e = entry(a)
+            box, e = entry(a)
             block = throttle.blocked(e, now, hard=channel != LOCAL)
+            if not block and is_telegram(channel):
+                # M1: los canales de Telegram de una cuenta (su chat privado y cada persona ligada) comparten un tope:
+                # ligar más ids no da más intentos
+                block = throttle.blocked(_telegram_window(box, now), now)
             prudent = float((state.get("prudent") or {}).get("until") or 0) if channel != LOCAL else 0.0
             if not block and now < prudent:
                 # tercera revisión de L3 (T9): el gate arrancó con un estado que no se pudo comprobar (reescrito, de
@@ -2542,8 +2608,12 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             counters[name] = counter
         factor = "totp"
     with lock:
-        _box, e = entry(a)
+        box, e = entry(a)
         throttle.ok(e)
+        if is_telegram(channel):   # M1: un acierto acaba la racha y la espera de todos sus canales de Telegram
+            for c, x in box.items():
+                if is_telegram(c) and isinstance(x, dict):
+                    throttle.ok(x)
     out = {"factor": factor, "pw": not code_only, "action": action, "prints": prints}
     if perm == "accounts" and factor == "totp" and require_key and action == FIRST_KEY_ACTION:
         out["first_key"] = True
