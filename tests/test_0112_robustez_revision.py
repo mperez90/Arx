@@ -756,6 +756,10 @@ SOFT_CALLS = {
     # 0.1.2 · refactors (05-B R2): el registro del estado pasa el soft de quien llama, y la nota de versiones es soft
     # (sin disco, sigue en memoria; perderla solo hace volver a pasar por migraciones idempotentes)
     "statefile.py:write", "statefile.py:_record",
+    # 0.1.3 (F2): el estado del colector del registro de acciones (cursores, la última vista de los ficheros, el índice
+    # por cuenta y lo recogido que aún no cupo en el registro): con el disco lleno sigue en memoria y se escribe al
+    # volver el sitio; perderlo en un corte con el disco lleno solo hace releer desde lo último guardado
+    "modules/actionlog.py:_save_state",
 }
 
 
