@@ -5426,6 +5426,8 @@ ES = {
         "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): la marca de la avalancha sigue. Repite  arx gate prevent  en un momento.",
     "⚠ gate: its state could not be written (another Arx process holds it)":
         "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
+    "  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back":
+        "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
@@ -7383,6 +7385,8 @@ ES = {
         'cuenta {name}: {n} intentos fallidos por {channel} en {d} días; ese canal queda cerrado para ella hasta que alguien lo reabra en el servidor',
     'account {name}: {n} failed attempts in a row through {channel}; next try in {t}':
         'cuenta {name}: {n} intentos fallidos seguidos por {channel}; el siguiente, dentro de {t}',
+    'account {name}: a failed attempt through {channel}, and the attempts without a wait were already used through its other ways in; next try in {t}':
+        'cuenta {name}: un intento fallido por {channel}, y los intentos sin espera ya se habían gastado por sus otras vías; el siguiente, dentro de {t}',
     'every channel':
         'todos los canales',
     'account {name}: {channel} reopened after failed attempts':
@@ -10747,6 +10751,16 @@ ES = {
         "el gate espera a que el guardián le pase el conjunto que guarda los secretos de los códigos de las cuentas ({state}): mientras, no se puede comprobar el código de ninguna cuenta",
     "look at  arx protect status":
         "mira  arx protect status",
+    "not checked here (Linux only)":
+        "aquí no se comprueba (solo Linux)",
+    "the gate cannot tell who holds the other end of its connections ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused":
+        "el gate no puede saber quién tiene el otro extremo de sus conexiones ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega",
+    "it needs pidfd_getfd (kernel 5.6 or later) and unix_diag:  modprobe unix_diag":
+        "hace falta pidfd_getfd (núcleo 5.6 o posterior) y unix_diag:  modprobe unix_diag",
+    "who is at the other end of each connection is checked; the last one that could not be: {why}":
+        "se comprueba quién está al otro lado de cada conexión; la última que no se pudo: {why}",
+    "who is at the other end of each connection of the gate is checked":
+        "se comprueba quién está al otro lado de cada conexión del gate",
     "the accounts' code secrets are guarded in the kernel only while the gate runs ({state})":
         "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state})",
     "mount bpffs at /sys/fs/bpf to keep them guarded when it stops":

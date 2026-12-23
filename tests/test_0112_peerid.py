@@ -41,14 +41,19 @@ class TheIdentityIsThePidfdOfTheConnection(unittest.TestCase):
         self.assertEqual(peerid.peer_pidfd(_Conn(peerpidfd=9), 1234), (9, None))
 
     def test_without_it_in_the_kernel_one_opened_when_accepting(self):
-        with mock.patch.object(peerid, "_syscall", lambda: lambda *a: 11):
-            for err in (errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP):
+        from arx.modules import opwrites
+        with mock.patch.object(opwrites, "_pidfd", lambda pid: 11):
+            for err in (errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP, 92):
                 self.assertEqual(peerid.peer_pidfd(_Conn(err=err), 1234), (11, None), err)
+        for bad in (None, -1):
+            with mock.patch.object(opwrites, "_pidfd", lambda pid, b=bad: b):
+                self.assertEqual(peerid.peer_pidfd(_Conn(err=errno.ENOPROTOOPT), 1234), (None, "pidfd_open"))
 
     def test_if_the_kernel_gives_it_and_it_fails_there_is_none(self):
         """El que conectó ya no existe: el número es ya de otro; no se abre por número."""
+        from arx.modules import opwrites
         opened = []
-        with mock.patch.object(peerid, "_syscall", lambda: lambda *a: opened.append(a) or 11):
+        with mock.patch.object(opwrites, "_pidfd", lambda pid: opened.append(pid) or 11):
             fd, why = peerid.peer_pidfd(_Conn(err=errno.ESRCH), 1234)
         self.assertEqual((fd, opened), (None, []))
         self.assertIn("ESRCH", why)
@@ -275,6 +280,121 @@ class WhatProcSays(unittest.TestCase):
             self.assertEqual(peerid.pidfd_pid(9), 500)
         with mock.patch("builtins.open", mock.mock_open(read_data="Pid:\t-1\n")):
             self.assertIsNone(peerid.pidfd_pid(9), "ya salió")
+
+
+class OnlyTheOtherEndIsAskedAbout(unittest.TestCase):
+    """El coste por petición: a sock_diag solo se le pregunta por el descriptor que es el otro extremo, no por cada
+    socket que el proceso tenga."""
+
+    def test_a_descriptor_of_another_socket_is_not_asked_about(self):
+        p = _Proc({5: (300, 9, True), 6: (200, 8, True)}, {(100, 7): 200, (200, 8): 100}, listed=False)
+        asked = []
+        ps = p.patches()
+        for x in ps:
+            x.start()
+        try:
+            real = peerid.diag_peer
+            with mock.patch.object(peerid, "diag_peer", lambda ino, ck: asked.append(ino) or real(ino, ck)):
+                self.assertIsNone(peerid.holds(_Conn(), 9))
+        finally:
+            for x in reversed(ps):
+                x.stop()
+        self.assertEqual(asked, [100, 200], "el suyo y el otro extremo; el de otro socket (300), no")
+
+
+class TheGateChecksItInEachRequest(unittest.TestCase):
+    """selfprotect: el papel de quien habla por una conexión del gate, solo si es de verdad el de esa conexión."""
+
+    def setUp(self):
+        from arx.modules import selfprotect
+        self.sp = selfprotect
+        self.addCleanup(lambda: setattr(selfprotect._PEER, "cur", None))
+
+    def verified(self, pidfd=9, of=500, holds=None, raises=None):
+        def h(conn, fd, cloexec=False):
+            if raises is not None:
+                raise raises
+            return holds
+        with mock.patch.object(peerid, "pidfd_pid", lambda fd: of), mock.patch.object(peerid, "holds", h):
+            return self.sp._conn_verified(object(), pidfd, 500)
+
+    def test_the_process_of_the_pidfd_holding_the_other_end(self):
+        self.assertTrue(self.verified())
+
+    def test_without_pidfd_another_process_or_not_holding_it_no(self):
+        self.assertFalse(self.verified(pidfd=None))
+        self.assertEqual(self.sp._peer_why["last"], "no pidfd")
+        self.assertFalse(self.verified(of=501))
+        self.assertEqual(self.sp._peer_why["last"], "another process")
+        self.assertFalse(self.verified(holds="does not hold it"))
+        self.assertEqual(self.sp._peer_why["last"], "does not hold it")
+
+    def test_without_how_to_check_it_no_and_it_is_said(self):
+        self.assertFalse(self.verified(raises=peerid.Unverifiable("sock_diag: x")))
+        self.assertIn("unverifiable", self.sp._peer_why["last"])
+        self.assertFalse(self.verified(raises=RuntimeError("x")))
+
+    def test_the_roles_are_checked_on_the_connection_being_answered(self):
+        calls = []
+        with mock.patch.object(self.sp, "_conn_verified",
+                               lambda c, fd, pid, cloexec=False: calls.append((c, fd, pid, cloexec)) or False):
+            self.assertTrue(self.sp._peer_ok(500), "fuera de una conexión del gate, lo de siempre")
+            self.sp._PEER.cur = (500, 9, "conn")
+            self.assertTrue(self.sp._peer_ok(501), "otro pid que el de la conexión: no es quien habla")
+            self.assertFalse(self.sp._peer_ok(500, cloexec=True))
+        self.assertEqual(calls, [("conn", 9, 500, True)])
+
+    def test_the_guardian_only_through_its_own_connection(self):
+        self.sp._PEER.cur = (500, 9, "conn")
+        with mock.patch.object(self.sp, "_procs_of", lambda unit: [500, 600]):
+            with mock.patch.object(self.sp, "_conn_verified", lambda *a, **kw: True):
+                self.assertTrue(self.sp.is_service(500))
+            with mock.patch.object(self.sp, "_conn_verified", lambda *a, **kw: False):
+                self.assertFalse(self.sp.is_service(500))
+            self.assertFalse(self.sp.is_service(600), "sus hijos no hablan por él")
+
+    def test_a_channel_of_a_device_needs_close_on_exec(self):
+        k = self.sp.Keeper.__new__(self.sp.Keeper)
+        k._tl = mock.Mock(peer=(500, 9, "conn"))
+        got = []
+        with mock.patch("signal.pidfd_send_signal", lambda fd, sig: None, create=True), \
+                mock.patch.object(self.sp, "_conn_verified", lambda c, fd, pid, cloexec=False: got.append(cloexec) or True):
+            self.assertTrue(k._peer_is(500))
+        self.assertEqual(got, [True])
+
+    def test_doctor_says_when_it_cannot_be_checked(self):
+        from arx.modules import doctor
+        with mock.patch.object(doctor.sys, "platform", "linux"), \
+                mock.patch.object(peerid, "available", lambda: "sock_diag: EPROTONOSUPPORT"), \
+                mock.patch.object(self.sp, "ask_gate", lambda req, **kw: {}):
+            got = doctor.check_peer_identity({})
+        self.assertEqual(got["status"], doctor.FAIL)
+        self.assertIn("EPROTONOSUPPORT", got["detail"])
+        self.assertIn("modprobe unix_diag", got["fix"])
+        with mock.patch.object(doctor.sys, "platform", "linux"), \
+                mock.patch.object(peerid, "available", lambda: None), \
+                mock.patch.object(self.sp, "ask_gate", lambda req, **kw: {"peer_why": "not close-on-exec"}):
+            got = doctor.check_peer_identity({})
+        self.assertEqual(got["status"], doctor.OK)
+        self.assertIn("not close-on-exec", got["detail"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and peerid.available() is None, "con un núcleo que lo dé")
+class OnARealKernel(unittest.TestCase):
+    def test_a_child_that_holds_its_end_and_one_that_passed_it_on(self):
+        import subprocess
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(a.close)
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE,
+                                 pass_fds=(b.fileno(),))
+        self.addCleanup(child.wait, 20)
+        self.addCleanup(child.stdin.close)
+        b.close()
+        fd, why = peerid.peer_pidfd(a, child.pid)
+        self.assertIsNotNone(fd, why)
+        self.addCleanup(os.close, fd)
+        self.assertIsNone(peerid.holds(a, fd), "lo tiene (heredado)")
+        self.assertEqual(peerid.holds(a, fd, cloexec=True), "not close-on-exec", "heredado: sin close-on-exec")
 
 
 if __name__ == "__main__":

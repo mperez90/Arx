@@ -1098,6 +1098,30 @@ def check_gate_pin(c: dict) -> dict:
 SECRETS_OLD = re.compile(r"^kernel \((?:old programs|not mended): (.*)\)$", re.S)
 
 
+def check_peer_identity(c: dict) -> dict:
+    """V1 (peerid): ¿puede el gate saber quién tiene de verdad el otro extremo de una conexión (pidfd, pidfd_getfd,
+    SO_COOKIE y unix_diag)? Sin ello, lo que solo puede pedir un proceso de Arx concreto (el guardián, la parada de su
+    unidad, el relevo, el canal de un equipo) se niega: se dice aquí, con la pieza que falta y lo último que el gate no
+    pudo comprobar."""
+    if not sys.platform.startswith("linux"):
+        return _check("peer_identity", OK, tr("not checked here (Linux only)"))
+    from arx.modules import peerid, selfprotect
+    try:
+        why = peerid.available()
+    except Exception as e:  # noqa: BLE001 - sin poder probarlo, se dice
+        why = f"{type(e).__name__}: {e}"
+    if why:
+        return _check("peer_identity", FAIL, tr("the gate cannot tell who holds the other end of its connections ({why}): "
+                                                "what only Arx's guardian, the stop of its unit or its relay may ask "
+                                                "is refused", why=why),
+                      tr("it needs pidfd_getfd (kernel 5.6 or later) and unix_diag:  modprobe unix_diag"))
+    last = (selfprotect.ask_gate({"op": "status"}) or {}).get("peer_why")
+    if last:
+        return _check("peer_identity", OK, tr("who is at the other end of each connection is checked; the last one that "
+                                              "could not be: {why}", why=last))
+    return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked"))
+
+
 def check_gate_secrets(c: dict) -> dict:
     """0.1.2 (gatepin): el conjunto que guarda en el núcleo los secretos de los códigos de las cuentas, según el gate
     (status.secrets): con los programas de ahora, esperando a que se lo pasen, o con los de un gate anterior que aún no
@@ -1301,7 +1325,8 @@ def check_samba(c: dict) -> dict:
                   "sudo arx proposals apply smb-auth-audit")
 
 
-CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets), ("exec_watch", check_exec_watch),
+CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
+          ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),

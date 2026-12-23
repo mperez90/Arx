@@ -34,6 +34,8 @@ NLM_F_REQUEST = 1
 UDIAG_SHOW_PEER, UNIX_DIAG_PEER = 0x04, 2
 NLMSG_ERROR = 2
 DIAG_TIMEOUT_S = 0.5
+# el núcleo no tiene SO_PEERPIDFD (< 6.5): ENOPROTOOPT, EINVAL o EOPNOTSUPP (con sus números de Linux)
+NO_PEERPIDFD = frozenset({errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP, 92, 22, 95})
 MAX_SCAN_FDS = 4096            # sin /proc (hidepid, ProtectProc): hasta aquí se miran los números de descriptor uno a uno
 _libc: list = []
 
@@ -60,17 +62,15 @@ def peer_pidfd(conn: socket.socket, pid: int | None) -> tuple[int | None, str | 
             return fd, None
         return None, "peerpidfd"
     except OSError as e:
-        if e.errno not in (errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP):
+        if e.errno not in NO_PEERPIDFD:
             return None, f"peerpidfd: {errno.errorcode.get(e.errno, e.errno)}"
-    if not isinstance(pid, int) or pid <= 0:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None, "pid"
-    try:
-        fd = _syscall()(ctypes.c_long(SYS_PIDFD_OPEN), ctypes.c_int(pid), ctypes.c_uint(0))
-    except (OSError, AttributeError):
+    from arx.modules import opwrites
+    fd = opwrites._pidfd(pid)        # el pidfd del proceso, con lo mismo que el resto del gate
+    if not isinstance(fd, int) or fd < 0:
         return None, "pidfd_open"
-    if fd < 0:
-        return None, f"pidfd_open: {errno.errorcode.get(ctypes.get_errno(), ctypes.get_errno())}"
-    return int(fd), None
+    return fd, None
 
 
 def pidfd_pid(pidfd: int) -> int | None:
