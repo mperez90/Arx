@@ -1316,7 +1316,7 @@ _ADMIN_FILES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
 # corre en su propio hilo (el barrido solo le avisa) y `sudo -l` es el último recurso: antes, los grupos (getgrouplist)
 # y lo que nombra /etc/sudoers*; y como mucho GATE_SUDO_PER_HOUR por hora. Sin respuesta, «sí administra» (el gate
 # nunca deniega a quien quizá administra).
-GATE_SUDO_PER_HOUR = 30
+GATE_SUDO_PER_HOUR = 60   # un cambio en passwd, group o sudoers pregunta dos veces: al verlo y ya asentado (statsig)
 _SUDOERS = ("/etc/sudoers", "/etc/sudoers.d")
 _sudoers_cache: dict = {"sig": None, "names": frozenset()}
 _sudo_runs: list[float] = []
@@ -1345,8 +1345,7 @@ def _sudoers_names() -> frozenset:
     sig = []
     for f in files:
         try:
-            st = os.stat(f)
-            sig.append((f, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            sig.append((f, statsig.settling(os.stat(f))))
         except OSError:
             continue
     sig = tuple(sig)
@@ -1495,20 +1494,15 @@ def _gate_admins_compute(now: float | None = None) -> bool:
     from arx.modules import gate
     now = time.monotonic() if now is None else now
     st = _gate_admins_state
-    sig = []
-    for p in _ADMIN_FILES:
-        try:
-            sig.append(os.stat(p).st_mtime_ns)
-        except OSError:
-            sig.append(None)
-    if tuple(sig) != st["sig"] or now - st["at"] >= GATE_ADMINS_EVERY_S:
+    sig = tuple(statsig.settling_at(p) for p in _ADMIN_FILES)
+    if sig != st["sig"] or now - st["at"] >= GATE_ADMINS_EVERY_S:
         base = set()
         for name in response._admin_accounts():
             try:
                 base.add(pwd.getpwnam(name).pw_uid)
             except KeyError:
                 continue
-        st.update(base=base, at=now, sig=tuple(sig), seen={})
+        st.update(base=base, at=now, sig=sig, seen={})
     active = set()
     try:
         for entry in os.listdir("/sys/fs/cgroup/user.slice"):
@@ -3349,9 +3343,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
     if not once and response._is_linux_root():   # gatepin: lo nuevo de un paquete del TPM, al gate sin esperar al barrido
-        from arx.modules import selfprotect as _sp, tpmusers as _tu
-        if any(os.path.exists(d) for d in _tu.DEVICES):
-            _spawn(_sp.guardian_tpm_watch, "arx-tpm-watch")
+        from arx.modules import selfprotect as _sp   # y sin TPM, en dpkg, los de WATCH_PKGS (kubelet)
+        _watch = _quietly(_sp.pkg_watch_mode, None)
+        if _watch:
+            _spawn(lambda: _sp.guardian_tpm_watch(tpm=_watch == "tpm"), "arx-tpm-watch")
     started_with = enforce
     _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
@@ -3448,6 +3443,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(response.note_clock, None)   # 04-M7: un salto del reloj mueve los plazos, no los vence de golpe
             _quietly(response.reconcile_intents, [])   # 03-H8: intenciones de un proceso que murió (la CLI, otro hilo)
             expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
+            _quietly(response.refresh_sshslow_ok, None)   # Y1: con un /64 frenado, lo legítimo de ahora sigue entrando
             if expired:
                 print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
             base = _quietly(lambda: _reload_base(base), None) or base  # `arx accept` vale sin reiniciar el servicio

@@ -109,7 +109,7 @@ BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del f
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
-STOP_TOTAL_S = 4.0             # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=5s)
+STOP_TOTAL_S = 12.0            # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=15s)
 WRITER_STOP_S = 1.0            # al parar, lo que se espera al escritor tras soltar los grupos (una vuelta: milisegundos)…
 FINAL_WRITES_S = 0.5           # …dejando esto, dentro de STOP_TOTAL_S, a lo último que escribe el hilo principal
 WRITER_RETRY_S = 5.0           # el estado que no se pudo guardar, otra vez como pronto a los 5 s (no en cada evento)
@@ -2469,9 +2469,10 @@ class HeldSliceLimits:
             self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
         if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
             return
-        self._key, self.at = key, now
-        self.floor = selfprotect.arx_floor(accepted)
-        self.skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        floor = selfprotect.arx_floor(accepted)
+        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        # la marca, después de calcular: un fallo no deja el suelo vacío hasta la vuelta de dentro de un minuto
+        self.floor, self.skip, self._key, self.at = floor, skip, key, now
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -3163,11 +3164,12 @@ def run_service(cfg: dict | None = None) -> int:
                     return
             _sd_notify("READY=1")
             ready["sent"] = True
-        ready_tick()
         # A1: ya en el bucle, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec), en el bucle
         # y en los hilos que atienden peticiones (sellan con el cerrojo del estado cogido, que el bucle también necesita):
-        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir
+        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir. N1 de rev-integra: antes del
+        # primer ready_tick (su keeper.sync también puede esperar al TPM)
         tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
+        ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
@@ -3307,7 +3309,7 @@ def run_service(cfg: dict | None = None) -> int:
         if (pol := getattr(g, "stop_policy", None)) is not None:
             pol.close()
         if keeper is not None:
-            keeper.close(clock)
+            keeper.close(clock, keep_self=True)
         if side is not None:
             side.join(max(0.0, _stop_deadline(g) - time.monotonic()))
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
@@ -3316,6 +3318,10 @@ def run_service(cfg: dict | None = None) -> int:
             with clock.part("writer"):
                 writer.finish()
         finally:
+            # rev-integra2 (G3): la autoprotección, lo último: el proceso que aún sale no queda sin la guarda del núcleo
+            if keeper is not None:
+                with contextlib.suppress(Exception):
+                    keeper.close_self(clock)
             print(tr("▸ gate: stopped in {s} s ({parts})", s=f"{clock.now() - clock.t0:.2f}", parts=clock.text()),
                   flush=True)
             g.finished.set()
@@ -3348,7 +3354,7 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     RELEASE_BUDGET_S y lo que viene después (esperar al escritor, lo último que se escribe) terminó dentro de los
     STOP_TOTAL_S de la parada. Si no suelta los grupos, los suelta él (el de permiso: nada queda pendiente) y sale; si
     lo último se cuelga, sale sin ello (los grupos ya están sueltos): así systemd nunca llega a su SIGKILL
-    (TimeoutStopSec=5s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
+    (TimeoutStopSec=15s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         finished = getattr(g, "finished", None)
         if finished is None:
@@ -3376,7 +3382,7 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
 
 
 LEAVE_RESERVE_S = 1.2          # con el conjunto aún sin dejar, lo que el vigía guarda de STOP_TOTAL_S para dejarlo…
-LEAVE_GRACE_S = 0.5            # …y lo que puede pasar de STOP_TOTAL_S haciéndolo (TimeoutStopSec=5s: queda margen)
+LEAVE_GRACE_S = 0.5            # …y lo que puede pasar de STOP_TOTAL_S haciéndolo (TimeoutStopSec=15s: queda margen)
 
 
 def _leave_secrets_before_exit(g) -> None:
@@ -3675,8 +3681,8 @@ TimeoutStartSec=30
 # Frozen or hung, systemd restarts it within 10 s.
 WatchdogSec=10s
 # SIGTERM: it answers everything pending and lets go of its groups in a safe order, in well under a second; its own
-# watchdog makes sure it is gone within 4 s, and any other way of ending is just as clean (the permission group first).
-TimeoutStopSec=5s
+# watchdog makes sure it is gone within 12 s, and any other way of ending is just as clean (the permission group first).
+TimeoutStopSec=15s
 WatchdogSignal=SIGKILL
 # A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
 CPUWeight=10000

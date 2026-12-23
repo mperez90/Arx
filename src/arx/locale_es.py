@@ -10981,4 +10981,59 @@ ES = {
         "▸ gate: parado en {s} s ({parts})",
     "  gate: the stop got through {parts}; it was in {now}":
         "  gate: la parada pasó por {parts}; estaba en {now}",
+    # rev-integra (S1)
+    "secrets.json brings code secrets for {accounts} that are not the ones Arx's gate sealed: the gate does not take "
+    "them, and those accounts' codes do not work":
+        "secrets.json trae secretos de códigos para {accounts} que no son los que selló el gate de Arx: el gate no los "
+        "toma, y los códigos de esas cuentas no valen",
+    "someone put them there while Arx was not running: whoever writes them would decide those accounts' codes.":
+        "alguien los puso con Arx parado: quien los escribe decidiría los códigos de esas cuentas.",
+    "Arx's gate does not take the code secrets that secrets.json brings for {accounts}: its own sealed state does not "
+    "check out, so nothing tells they are the accounts' own":
+        "el gate de Arx no toma los secretos de códigos que trae secrets.json para {accounts}: su propio estado sellado "
+        "no se puede comprobar, así que nada dice que sean los de esas cuentas",
+    "with its state and those secrets both put there while Arx was not running, whoever did it would decide the "
+    "accounts' codes.":
+        "con su estado y esos secretos puestos con Arx parado, quien lo hizo decidiría los códigos de las cuentas.",
+    "the secrets file of the Arx accounts' codes is gone, and Arx's gate had sealed it: the codes of {accounts} do not "
+    "work, and the gate does not take others for them from secrets.json":
+        "el fichero de los secretos de los códigos de las cuentas de Arx ya no está, y el gate de Arx lo había sellado: "
+        "los códigos de {accounts} no valen, y el gate no toma otros para ellas de secrets.json",
+    "someone deleted it while Arx was not running.":
+        "alguien lo borró con Arx parado.",
+    "the accounts' code secrets are guarded in the kernel; the previous gate, already out of its set as it left, "
+    "tried to open them {n} time(s) and the kernel refused it":
+        "los secretos de los códigos de las cuentas están guardados en el núcleo; el gate anterior, ya fuera de su "
+        "conjunto al irse, intentó abrirlos {n} vez/veces y el núcleo se lo negó",
+    "if it repeats, look at  journalctl -u arx-gate  around the last restart":
+        "si se repite, mira  journalctl -u arx-gate  en torno al último reinicio",
+    # rev-integra (N4)
+    "Arx's gate cannot open yet the key of the secrets of the accounts' codes: the TPM did not answer when it asked "
+    "(busy or still starting); it asks again every few seconds":
+        "el gate de Arx aún no puede abrir la llave de los secretos de los códigos de las cuentas: el TPM no contestó "
+        "cuando la pidió (ocupado o arrancando); vuelve a pedirla cada pocos segundos",
+    "while this lasts nobody can use an Arx account's code. If it goes on, look at who holds the TPM:  arx doctor":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Si sigue, mira quién tiene el TPM:  arx doctor",
+    "  code secrets   their key waits for the TPM, which did not answer (busy or still starting): the gate asks again "
+    "every few seconds (meanwhile no account code can be checked)":
+        "  secretos TOTP   su llave espera al TPM, que no contestó (ocupado o arrancando): el gate la vuelve a pedir cada "
+        "pocos segundos (mientras, no se puede comprobar el código de ninguna cuenta)",
+    "its network {net} is the one {who} logs in from, and too many of its addresses attack at once: most likely a machine inside that network is compromised. New SSH connections from the whole network are slowed down in the kernel, with one limit, for {d}; the exact addresses of the baseline and of the administration sessions and logins get in as always · to lift it: «Undo», or  arx unblock {net}":
+        "su red {net} es desde la que entra {who}, y demasiadas de sus direcciones atacan a la vez: lo más probable es que haya una máquina comprometida dentro de esa red. Las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite, durante {d}; las direcciones exactas de la base y de las sesiones y accesos de administración entran como siempre · para levantarlo: «Deshacer», o  arx unblock {net}",
+    "someone who administers this server":
+        "alguien que administra este servidor",
+    "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
+        "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
+    "Those limits are not valid for {unit} ({why}): memory at least {mem}M, tasks at least {tasks}, and never below "
+    "what it uses now.":
+        "Esos topes no valen para {unit} ({why}): la memoria, al menos {mem}M, las tareas, al menos {tasks}, y nunca por "
+        "debajo de lo que ocupa ahora.",
+    "the gate did not take the limits kept for {units}: they are below what those units need; they keep the ones "
+    "their unit declares":
+        "el gate no tomó los topes guardados para {units}: están por debajo de lo que necesitan esas unidades; se quedan "
+        "con los que declara su unidad",
+    "only arx protect limits writes them, and it never accepts them that low: look at who wrote the gate's state":
+        "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
+    " (done without an answer from the gate)":
+        " (hecho sin respuesta del gate)",
 }
