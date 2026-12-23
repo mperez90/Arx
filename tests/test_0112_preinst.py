@@ -313,10 +313,8 @@ exit 0
 
 def deb_script(name):
     text = read("packaging/build-deb.sh").split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
-    rescue = base64.encodebytes(read("packaging/gate-rescue.py").encode()).decode()
-    return (text + "\n").replace("@ARX_PKG_STOP@\n", read("packaging/pkg-stop.sh")) \
-        .replace("@ARX_GATE_RESCUE@\n", rescue).replace("@ARX_DEB_VERSION@", "0.1.3") \
-        .replace("@ARX_PY_VERSION@", "0.1.3")
+    from _pkg_scripts import inline
+    return inline(text + "\n").replace("@ARX_DEB_VERSION@", "0.1.3").replace("@ARX_PY_VERSION@", "0.1.3")
 
 
 def rpm_scriptlet(name, end):
@@ -326,7 +324,8 @@ def rpm_scriptlet(name, end):
            "GATE_RESCUE_B64": base64.encodebytes(b"raise SystemExit(1)\n").decode().rstrip()}
     spec = subprocess.run(["bash", "-c", "cat <<EOF\n" + spec + "\nEOF\n"], env=env, capture_output=True, text=True,
                           check=True).stdout
-    spec = spec.replace("@ARX_PKG_STOP@\n", read("packaging/pkg-stop.sh"))
+    from _pkg_scripts import inline
+    spec = inline(spec)
     body = spec.split(f"\n%{name}\n", 1)[1].split(f"\n%{end}\n", 1)[0].replace("%%", "%")
     return "#!/bin/sh\n" + body + "\n"
 

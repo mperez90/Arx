@@ -111,6 +111,15 @@ mkdir -p /run/arx 2>/dev/null && printf '%s\n' "@ARX_PY_VERSION@" > /run/arx/pac
 # impediría instalar justo la que lo arregla. Si la sonda (--help) tampoco contesta, cuenta como la consulta.
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+@ARX_RECOVERY_CHECK@
+if [ "$1" = "upgrade" ]; then
+  rc=0; arx_recovery_check || rc=$?
+  if [ "$rc" = 3 ]; then
+    echo "arx: nothing was changed: the installed Arx keeps running" >&2
+    rm -f /run/arx/package-transaction
+    exit 1
+  fi
+fi
 if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && ! { [ -n "$2" ] && dpkg --compare-versions "@ARX_DEB_VERSION@" gt "$2" 2>/dev/null; }; then
   rc=0; $T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1 || rc=$?
   if [ "$rc" = 0 ]; then
@@ -213,19 +222,27 @@ EOF
 sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst" \
   && rm -f "$PKG/DEBIAN/preinst.bak"
 # gatefix: el auxiliar que para un arx-gate anterior a 0.1.2, en base64 (líneas de 76: ni $ ni comillas ni %)
-# 0.1.2: y lo que para las unidades de Arx sin fiarse del código de `systemctl stop` (packaging/pkg-stop.sh)
-python3 - "$PKG/DEBIAN/preinst" "$ROOT/packaging/gate-rescue.py" "$ROOT/packaging/pkg-stop.sh" <<'PY'
-import base64, sys
-path, src, stop = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(src, "rb") as f:
-    b64 = base64.encodebytes(f.read()).decode()
-with open(stop, encoding="utf-8") as f:
-    helpers = f.read()
+# 0.1.2: y lo que para las unidades de Arx sin fiarse del código de `systemctl stop` (packaging/pkg-stop.sh), y lo que
+# dice antes de nada si las cuentas van a necesitar sus 12 palabras (packaging/pkg-recovery.sh y tpm-precheck.py)
+python3 - "$PKG/DEBIAN/preinst" "$ROOT/packaging" <<'PY'
+import base64, os, sys
+path, d = sys.argv[1], sys.argv[2]
+def b64(name):
+    with open(os.path.join(d, name), "rb") as f:
+        return base64.encodebytes(f.read()).decode()
+def text_of(name):
+    with open(os.path.join(d, name), encoding="utf-8") as f:
+        return f.read()
+recovery = text_of("pkg-recovery.sh")
+assert recovery.count("@ARX_TPM_PRECHECK_B64@\n") == 1
+recovery = recovery.replace("@ARX_TPM_PRECHECK_B64@\n", b64("tpm-precheck.py"))
 with open(path) as f:
     text = f.read()
-assert text.count("@ARX_GATE_RESCUE@\n") == 1 and text.count("@ARX_PKG_STOP@\n") == 1
+for mark in ("@ARX_GATE_RESCUE@\n", "@ARX_PKG_STOP@\n", "@ARX_RECOVERY_CHECK@\n"):
+    assert text.count(mark) == 1, mark
+text = text.replace("@ARX_GATE_RESCUE@\n", b64("gate-rescue.py")).replace("@ARX_PKG_STOP@\n", text_of("pkg-stop.sh"))
 with open(path, "w") as f:
-    f.write(text.replace("@ARX_GATE_RESCUE@\n", b64).replace("@ARX_PKG_STOP@\n", helpers))
+    f.write(text.replace("@ARX_RECOVERY_CHECK@\n", recovery))
 PY
 chmod 0755 "$PKG/DEBIAN/preinst"
 

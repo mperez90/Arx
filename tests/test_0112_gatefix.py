@@ -867,10 +867,8 @@ class GateRescue(unittest.TestCase):
         root = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(root, "packaging", "build-deb.sh")) as f:
             pre = f.read().split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0] + "\n"
-        with open(os.path.join(root, "packaging", "gate-rescue.py"), "rb") as f:
-            pre = pre.replace("@ARX_GATE_RESCUE@\n", base64.encodebytes(f.read()).decode())
-        with open(os.path.join(root, "packaging", "pkg-stop.sh"), encoding="utf-8") as f:
-            pre = pre.replace("@ARX_PKG_STOP@\n", f.read())     # como build-deb.sh
+        from _pkg_scripts import inline
+        pre = inline(pre)     # como build-deb.sh
         d = tempfile.mkdtemp(dir=_TMP)
         self.addCleanup(shutil.rmtree, d, True)
         pre = pre.replace("@ARX_DEB_VERSION@", "0.1.2").replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")

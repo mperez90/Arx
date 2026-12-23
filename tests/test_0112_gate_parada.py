@@ -874,8 +874,8 @@ exit 0
         self.put("state", guard)
         self.put("gate", gate)
         text = self.build.split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF", 1)[0]
-        with open(os.path.join(ROOT, "packaging", "pkg-stop.sh"), encoding="utf-8") as fh:
-            text = text.replace("@ARX_PKG_STOP@\n", fh.read())   # como build-deb.sh
+        from _pkg_scripts import inline
+        text = inline(text)   # como build-deb.sh
         for prefix in ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/"):
             text = text.replace(prefix, self.d + prefix)
         path = os.path.join(self.d, "preinst")

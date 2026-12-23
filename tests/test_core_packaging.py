@@ -575,8 +575,8 @@ exit 0
     def run_script(self, name, *args):
         import subprocess
         text = self.build.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF", 1)[0]
-        with open(os.path.join(os.path.dirname(__file__), "..", "packaging", "pkg-stop.sh"), encoding="utf-8") as fh:
-            text = text.replace("@ARX_PKG_STOP@\n", fh.read())   # como build-deb.sh
+        from _pkg_scripts import inline
+        text = inline(text)   # como build-deb.sh
         for prefix in ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/"):  # nada fuera del tmp, ni siquiera un purge
             text = text.replace(prefix, self.d + prefix)
         path = os.path.join(self.d, name)

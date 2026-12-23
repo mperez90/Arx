@@ -120,6 +120,15 @@ mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-tra
 # contesta cuenta como la consulta.
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+@ARX_RECOVERY_CHECK@
+if [ "\$1" -ge 2 ]; then
+  rc=0; arx_recovery_check || rc=\$?
+  if [ "\$rc" = 3 ]; then
+    echo "arx: nothing was changed: the installed Arx keeps running" >&2
+    rm -f /run/arx/package-transaction
+    exit 1
+  fi
+fi
 NEWER=""; OLDGATE=""
 if [ "\$1" -ge 2 ]; then
   OLD=\$(\$T rpm -q --qf '%%{VERSION}-%%{RELEASE}\\n' arx 2>/dev/null | tail -n 1) || OLD=""
@@ -333,17 +342,22 @@ EOF
 
 # 0.1.2: lo que para las unidades de Arx sin fiarse del código de `systemctl stop` (packaging/pkg-stop.sh), en %pre y
 # %preun (sin «%» ni comillas invertidas: va tal cual al spec)
-"$PY" - "$TOP/SPECS/arx.spec" "$ROOT/packaging/pkg-stop.sh" <<'PY'
-import sys
-path, stop = sys.argv[1], sys.argv[2]
-with open(stop, encoding="utf-8") as f:
-    helpers = f.read()
-assert "%" not in helpers and "`" not in helpers
+"$PY" - "$TOP/SPECS/arx.spec" "$ROOT/packaging" <<'PY'
+import base64, os, sys
+path, d = sys.argv[1], sys.argv[2]
+def text_of(name):
+    with open(os.path.join(d, name), encoding="utf-8") as f:
+        return f.read()
+helpers, recovery = text_of("pkg-stop.sh"), text_of("pkg-recovery.sh")
+with open(os.path.join(d, "tpm-precheck.py"), "rb") as f:
+    recovery = recovery.replace("@ARX_TPM_PRECHECK_B64@\n", base64.encodebytes(f.read()).decode())
+for t in (helpers, recovery):
+    assert "%" not in t and "`" not in t
 with open(path, encoding="utf-8") as f:
     text = f.read()
-assert text.count("@ARX_PKG_STOP@\n") == 2
+assert text.count("@ARX_PKG_STOP@\n") == 2 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
 with open(path, "w", encoding="utf-8") as f:
-    f.write(text.replace("@ARX_PKG_STOP@\n", helpers))
+    f.write(text.replace("@ARX_PKG_STOP@\n", helpers).replace("@ARX_RECOVERY_CHECK@\n", recovery))
 PY
 
 # 05-A7: el mismo .rpm con el mismo SOURCE_DATE_EPOCH (rpm ≥ 4.14): fecha de construcción y de los ficheros fijas, sin
