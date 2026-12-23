@@ -75,6 +75,15 @@ r = selfprotect.ask_gate({'op': 'attest', 'file': 'config'}, timeout=10) or {}
 sys.exit(0 if r.get('same') is $1 else 1)"
 }
 gate_state() { gate_q "(r.get('auth') or {}).get('state') == '$1'"; }   # cómo encontró su estado al arrancar
+state_now() { gate_q "print((r.get('auth') or {}).get('state'))" 2>/dev/null; }
+said_tail() { sed 's/^/    · /' <<<"$1" | tail -"${2:-4}"; }
+# con la autoprotección puesta, systemctl stop|restart del gate solo con la ventana de una cuenta (arx protect unlock)
+window_open() {
+    local r; r=$(acct "$CURKEY" protect unlock --minutes "${1:-5}")
+    grep -q 'Open for' <<<"$r" && return 0
+    said_tail "$r" >&2; return 1
+}
+window_close() { arx protect lock >/dev/null 2>&1 || true; }
 stopped_alerts() { grep -c "changed while Arx's gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null || true; }
 waitfor() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 
@@ -300,6 +309,7 @@ arx protect on >/dev/null 2>&1       # el conjunto fijado es de la autoprotecci�
 PINNED=0; waitfor 60 pinned && PINNED=1
 echo "    el conjunto del gate: $(gate_q "print(r.get('secrets'))" 2>/dev/null) · bpffs: $(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ')"
 R=$(acct "$CURKEY" authorize-upgrade --remove)
+grep -q "allowed removing Arx" <<<"$R" || { said_tail "$R"; echo "    estado del gate: $(state_now)"; }
 check "el permiso de quitar, con la cuenta" grep -q "allowed removing Arx" <<<"$R"
 if [ "$KIND" = deb ]; then
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
@@ -375,6 +385,7 @@ check "el gate la tiene puesta" gate_q "r.get('loaded') or not str(r.get('why') 
 
 echo "▸ escrito con el gate parado (la autoprotección apagada a mano)"
 BEFORE_STOP=$(stopped_alerts)
+window_open 5 || bad "la ventana, con la cuenta"
 systemctl stop arx-gate
 "$PY" - <<'PYSTOP'
 import json
@@ -385,6 +396,7 @@ d.setdefault("protect", {})["enabled"] = False         # la autoprotección, apa
 open(p, "w").write(json.dumps(d))
 PYSTOP
 systemctl start arx-gate
+window_close
 sleep 3
 check "arx-gate vuelve a arrancar" systemctl is-active --quiet arx-gate
 check "el gate no avala lo escrito con él parado" attest_same False
@@ -402,9 +414,12 @@ check "aviso crítico de «cambiado con el gate parado»" test "$seen" = 0
 
 echo "▸ el permiso de bajar consultado sin bajar, y un reinicio (Y3)"
 R=$(acct "$CURKEY" authorize-upgrade --to 0.1.1.1)
+grep -q "allowed going back to Arx" <<<"$R" || { said_tail "$R"; echo "    estado del gate: $(state_now)"; }
 check "el permiso, con la cuenta" grep -q "allowed going back to Arx" <<<"$R"
 arx authorize-upgrade --check upgrade --to 0.1.1.1 >/dev/null 2>&1   # lo que pregunta el gancho de dpkg; nadie baja
+window_open 5 || bad "la ventana, con la cuenta"
 systemctl restart arx-gate
+window_close
 check "arx-gate vuelve" waitfor 30 systemctl is-active --quiet arx-gate
 check "el arranque no toma el disco: sigue sin avalar la autoprotección apagada" waitfor 20 attest_same False
 check "y lo dice («el Arx instalado es el mismo»)" waitfor 120 \
@@ -414,9 +429,11 @@ echo "▸ el estado del gate borrado con el gate parado"
 gone_alerts() { grep -c "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl \
     2>/dev/null || true; }
 BEFORE_GONE=$(gone_alerts)
+window_open 5 || bad "la ventana, con la cuenta"
 systemctl stop arx-gate
 rm -f /var/lib/arx/gate-auth.json
 systemctl start arx-gate
+window_close
 sleep 3
 check "arx-gate vuelve a arrancar sin su estado" systemctl is-active --quiet arx-gate
 gone_more() { [ "$(gone_alerts)" -gt "$BEFORE_GONE" ]; }
@@ -431,10 +448,12 @@ fi
 # con TPM (ARX_MIG_TPM=1: uno simulado con swtpm), un estado que falta en una máquina que ya selló es «forged»
 GONE=gone; gate_q "(r.get('auth') or {}).get('tpm') or (r.get('auth') or {}).get('state') == 'forged'" && GONE=forged
 echo "▸ el estado y su llave borrados a mano con el gate parado, y una marca de «primera vez» puesta a mano (Y1)"
+window_open 5 || bad "la ventana, con la cuenta"
 systemctl stop arx-gate
 rm -f /var/lib/arx/gate-auth.json /var/lib/arx/arx-gate-auth.tpmkey   # el estado y su llave, a mano
 printf '0.1.2\n' > /var/lib/arx/.gate-first
 systemctl start arx-gate
+window_close
 check "arx-gate arranca" waitfor 30 systemctl is-active --quiet arx-gate
 check "la marca no decide nada: el estado es «$GONE»" waitfor 30 gate_state "$GONE"
 check "y sigue sin avalar la autoprotección apagada en el disco" attest_same False
