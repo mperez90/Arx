@@ -52,7 +52,14 @@ def _now_boot() -> str:
 
 def _clean(state) -> dict:
     """Lo que vale de un estado leído (de un fichero o del registro): nada que no sea de la forma esperada."""
-    out: dict = {"v": 1, "trees": {}}
+    out: dict = {"v": 1, "trees": {}, "roots": {}}
+    roots = (state or {}).get("roots") if isinstance(state, dict) else None
+    for name, keys in (roots or {}).items() if isinstance(roots, dict) else ():
+        if isinstance(name, str) and name.startswith("/") and isinstance(keys, list):
+            good = sorted({k for k in keys if isinstance(k, str) and len(k) == 32
+                           and all(c in "0123456789abcdef" for c in k)})[:8]
+            if good:
+                out["roots"][name] = good
     trees = (state or {}).get("trees") if isinstance(state, dict) else None
     for path, t in (trees or {}).items() if isinstance(trees, dict) else ():
         if not isinstance(path, str) or not path.startswith("/") or not isinstance(t, dict):
@@ -100,7 +107,9 @@ def merge(a: dict | None, b: dict | None) -> dict:
     vigilado, el techo más bajo y, de cada cuenta, lo menos aprendido (una cuenta que solo trae uno no cuenta: se le
     queda el general); fijado, lo más bajo de cada cuenta."""
     a, b = _clean(a), _clean(b)
-    out = {"v": 1, "trees": {}}
+    out = {"v": 1, "trees": {}, "roots": {}}
+    for name in sorted(set(a["roots"]) | set(b["roots"])):   # las carpetas de cada árbol: las de los dos
+        out["roots"][name] = sorted(set(a["roots"].get(name, [])) | set(b["roots"].get(name, [])))[:8]
     for path in sorted(set(a["trees"]) | set(b["trees"])):
         x, y = a["trees"].get(path), b["trees"].get(path)
         if x is None or y is None:
@@ -175,6 +184,13 @@ class Learner:
         self.state["trees"][path] = st
         self.dirty = self.decisive = True
         return st
+
+    def set_roots(self, roots: dict) -> None:
+        """Las carpetas que el freno protege por cada árbol ({nombre: [clave en hex]}), para un gate que empiece."""
+        clean = _clean({"roots": roots})["roots"]
+        if clean != self.state.get("roots"):
+            self.state["roots"] = clean
+            self.dirty = self.decisive = True
 
     # ── lo que se aprende ─────────────────────────────────────────────────────
     def observe(self, done: dict, dt_s: float, trees, explicit: dict, floor: int, window_ns: int) -> list[dict]:

@@ -2551,15 +2551,21 @@ folder created in the last 10 minutes (an unpacked archive, for example) moves f
 minutes, also the one a rename replaces (temporary and new files do not, also those made with `O_TMPFILE`), and a
 verified package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree.
 
-Writing through a shared memory mapping counts too, also one made earlier. Such a write cannot be refused, so past the
-budget the process that writes is stopped (SIGSTOP), unless its session has an Arx window open: a high alert names it
-and says how to resume it (`kill -CONT <pid>`); resumed without a window, its next page stops it again. Requests that
-swap or move blocks between two files (`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`,
-`F2FS_IOC_MOVE_RANGE`…) count one each on a filesystem with a tree, and deleting a btrfs or bcachefs subvolume there
-needs a window. On an NFS server each client counts on its own. The tree's folder and the folders above it are not
-renamed without a window either. A tree is the folder its path led to: if the path stops leading to it (renamed,
-replaced, something mounted on top), Arx keeps protecting both and a medium alert says so; with a window open, or once
-that disk is unmounted, it takes only what is at the path.
+Writing through a shared memory mapping counts too, also one made earlier. Past the budget, the process that writes
+is stopped (SIGSTOP) when its service or container did a good part of what that account spent there, and Arx resumes
+it when the window ends; until then only a session with an Arx account window open can resume it, and if it keeps
+writing once stopped, or is being debugged, it is ended. The first process of a container is not stopped: its next
+write in the tree is refused. A high alert says which process (its pid and since when it runs) and what to do. Requests
+that swap or move blocks between two files (`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`,
+`F2FS_IOC_MOVE_RANGE`…) count in an account of their own on a disk with a tree. Deleting a btrfs subvolume inside a
+tree, from a folder above one, or by its id on a disk with a tree needs a window, and so does a bcachefs one on a disk
+with a tree. Through the kernel's NFS server, the account each client presents counts on its own, apart from the local
+account with the same number. A tree that is a btrfs subvolume is that subvolume, not the rest of the disk. The tree's
+folder and the folders above it are not renamed without a window either. A tree is the folder its path led to (by the
+name you gave it, also through a link): if the path stops leading to it (renamed, replaced, a link changed, something
+mounted on top, a disk that is not seen mounted), Arx keeps protecting both, across restarts, and a medium alert says
+so. Only `sudo arx protect tree-accept <tree>` (an account with configure) makes it take what is at the path now, and
+letting the old folder go is always reported.
 
 **The budget learns.** A tree without a `budget` of its own spends its first 7 days of watching (the time Arx is
 running; a restart carries on, and changing the clock does not shorten or lengthen it) with a ceiling of 5000 per
@@ -4024,7 +4030,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx witness` | `add <URL> --pin <sha256> --code <code> [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | self-protection: nobody stops Arx without an account (section 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |

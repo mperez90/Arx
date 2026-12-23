@@ -9554,21 +9554,45 @@ ES = {
         "hay una ventana abierta desde otra sesión de {person}; solo vale para esa. ",
     "the window of {person} is closed. ":
         "la ventana de {person} está cerrada. ",
-    "Arx stopped process {comm} (pid {pid}) of account {user}: it was writing files of {tree} through a shared mapping past the budget ({budget} in {window} s; stopped {n} times). What it wrote until then is written":
-        "Arx detuvo el proceso {comm} (pid {pid}) de la cuenta {user}: escribía ficheros de {tree} por una proyección "
-        "compartida pasado el presupuesto ({budget} en {window} s; detenido {n} veces). Lo que escribió hasta entonces "
-        "está escrito",
-    "a write through mapped memory cannot be refused, so the process that writes is stopped (SIGSTOP, reversible). If it is yours: open a window with your Arx account (sudo arx protect unlock) from its session and resume it with  kill -CONT {pid} ; with the window open it is not stopped. Resumed without a window, its next page stops it again":
-        "una escritura por memoria proyectada no se puede negar: se detiene al proceso que escribe (SIGSTOP, "
-        "reversible). Si es tuyo: abre una ventana con tu cuenta de Arx (sudo arx protect unlock) desde su sesión y "
-        "reanúdalo con  kill -CONT {pid} ; con la ventana abierta no se detiene. Si se reanuda sin ventana, su página "
-        "siguiente lo vuelve a detener",
     "the path of the valuable tree {tree} no longer leads to its folder (renamed, replaced or something mounted on top): Arx keeps protecting that folder and what is at the path now":
         "la ruta del árbol valioso {tree} ya no lleva a su carpeta (renombrada, sustituida o con algo montado encima): "
         "Arx sigue protegiendo esa carpeta y lo que hay ahora en la ruta",
-    "if you changed it on purpose, open a window with your Arx account (sudo arx protect unlock): Arx then takes only what is at the path":
-        "si lo cambiaste a propósito, abre una ventana con tu cuenta de Arx (sudo arx protect unlock): Arx toma entonces "
-        "solo lo que hay en la ruta",
+    "if you changed it on purpose, have Arx take only what is at the path now (it asks for your Arx account):  sudo arx protect tree-accept {tree}":
+        "si lo cambiaste a propósito, haz que Arx tome solo lo que hay ahora en la ruta (pide tu cuenta de Arx):  sudo "
+        "arx protect tree-accept {tree}",
+    "the folder that {tree} protected before is no longer protected: {account} had the tree take what its path leads to now":
+        "la carpeta que protegía {tree} antes ya no se protege: {account} hizo que el árbol tome a la que lleva su ruta "
+        "ahora",
+    "for your records: only that account's command does it; if it was not you, put the folder back under the tree's path":
+        "para que conste: solo lo hace la orden de esa cuenta; si no fuiste tú, vuelve a poner la carpeta en la ruta del "
+        "árbol",
+    "{uid} through a kernel file server":
+        "{uid} por un servidor de ficheros del núcleo",
+    "Arx ended process {comm} (pid {pid}, running since {since}) of account {user}: it kept writing files of {tree} through a shared mapping past its budget ({budget} in {window} s) once stopped, or while being debugged":
+        "Arx terminó el proceso {comm} (pid {pid}, en marcha desde {since}) de la cuenta {user}: siguió escribiendo "
+        "ficheros de {tree} por una proyección compartida pasado su presupuesto ({budget} en {window} s) una vez "
+        "detenido, o mientras lo depuraban",
+    "if it was yours, start it again from a session with an Arx account window open (sudo arx protect unlock): that session is not braked":
+        "si era tuyo, vuelve a lanzarlo desde una sesión con la ventana de una cuenta de Arx abierta (sudo arx protect "
+        "unlock): esa sesión no se frena",
+    "Arx stopped process {comm} (pid {pid}, running since {since}) of account {user}: it was writing files of {tree} through a shared mapping past its budget ({budget} in {window} s). Arx resumes it when the window ends":
+        "Arx detuvo el proceso {comm} (pid {pid}, en marcha desde {since}) de la cuenta {user}: escribía ficheros de "
+        "{tree} por una proyección compartida pasado su presupuesto ({budget} en {window} s). Arx lo reanuda al acabar "
+        "la ventana",
+    "until then, only a session with an Arx account window open resumes it:  sudo arx protect unlock  and  kill -CONT {pid} ; with the window open, that session is not braked":
+        "hasta entonces, solo lo reanuda una sesión con la ventana de una cuenta de Arx abierta:  sudo arx protect "
+        "unlock  y  kill -CONT {pid} ; con la ventana abierta, esa sesión no se frena",
+    "{comm} (pid {pid}, running since {since}), the first process of a container, was writing files of {tree} through a shared mapping past the budget of account {user}: it is not stopped, and its next write in the tree is refused":
+        "{comm} (pid {pid}, en marcha desde {since}), el primer proceso de un contenedor, escribía ficheros de {tree} "
+        "por una proyección compartida pasado el presupuesto de la cuenta {user}: no se detiene, y su siguiente "
+        "escritura en el árbol se niega",
+    "stopping it would stop the whole container; look at what runs in it":
+        "detenerlo pararía el contenedor entero; mira qué corre en él",
+    "take the folder a valuable tree's path leads to now, and stop protecting the one from before (an account with configure)":
+        "tomar la carpeta a la que lleva ahora la ruta de un árbol valioso, y dejar de proteger la de antes (una cuenta "
+        "con configure)",
+    "✓ {tree} now protects the folder its path leads to; the one from before is no longer protected (it is reported).":
+        "✓ {tree} protege ahora la carpeta a la que lleva su ruta; la de antes ya no se protege (se avisa).",
     "kernel shield not active: {why}":
         "escudo del núcleo sin activar: {why}",
     "the gate did not load it":

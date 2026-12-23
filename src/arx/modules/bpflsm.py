@@ -78,7 +78,10 @@ class BTF:
               12: lambda v: 0, 13: lambda v: 8 * v, 14: lambda v: 4, 15: lambda v: 12 * v, 16: lambda v: 0,
               17: lambda v: 4, 18: lambda v: 0, 19: lambda v: 12 * v}
 
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, str_base: int = 0, type_base: int = 0):
+        """`str_base` y `type_base`: en el BTF de un módulo (dividido), dónde acaban los nombres y los tipos del núcleo
+        (los suyos siguen a esos)."""
+        self.str_base, self.type_base = int(str_base), max(0, int(type_base) - 1)
         if len(data) < 24:
             raise ValueError("not BTF")
         magic, _ver, _flags, hdr_len, type_off, type_len, str_off, str_len = struct.unpack_from("<HBBIIIII", data, 0)
@@ -100,6 +103,10 @@ class BTF:
         self._by_name: dict[tuple[int, str], int] = {}
 
     def name(self, off: int) -> str:
+        if self.str_base:
+            if off < self.str_base:
+                return ""        # un nombre del núcleo: no hace falta aquí
+            off -= self.str_base
         end = self.strs.find(b"\0", off)
         return self.strs[off:end if end >= 0 else None].decode("ascii", "replace")
 
@@ -135,6 +142,8 @@ class BTF:
 
     def _resolve(self, tid: int) -> int | None:
         for _ in range(10):
+            if self.type_base:
+                tid = tid - self.type_base if tid > self.type_base else 0   # un tipo del núcleo: no se recorre
             if tid <= 0 or tid >= len(self.types):
                 return None
             _n, kind, _v, size_type, _a, _f = self.types[tid]
@@ -944,9 +953,11 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 # el gate parado: el siguiente lo lee y avisa.
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
-             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock"}
+             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
+             "ioctl32": "bpf_lsm_file_ioctl_compat"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
-SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock")
+SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
+             "l_ioctl32")
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
@@ -955,12 +966,12 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
 # (sec_rename_program). Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
-SET_SCHEMA = 3
+SET_SCHEMA = 4             # 4: también file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
 #                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
 #                                                     reto y no atiende cuentas)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
@@ -1556,7 +1567,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"),
                 # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
                 ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
-                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
+                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"),
+                ("ioctl32", "l_ioctl32", sec_open_program, b"arx_sec_ioctl32"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""

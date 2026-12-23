@@ -2584,16 +2584,22 @@ ficheros con datos que no se crearon en los últimos 10 minutos, también el que
 los nuevos no, tampoco los hechos con `O_TMPFILE`), y un gestor de paquetes verificado no cuenta. Un directorio del
 sistema (`/etc`, `/usr`, `/var/log`…) no se toma como árbol.
 
-Escribir por una proyección compartida en memoria también cuenta, aunque se hiciera antes. Esa escritura no se puede
-negar: pasado el presupuesto se detiene al proceso que escribe (SIGSTOP), salvo si su sesión tiene una ventana de Arx
-abierta; una alerta alta lo nombra y dice cómo reanudarlo (`kill -CONT <pid>`), y si se reanuda sin ventana, su página
-siguiente lo vuelve a detener. Las peticiones que intercambian o mueven bloques entre dos ficheros
-(`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`, `F2FS_IOC_MOVE_RANGE`…) cuentan una cada una en un
-sistema de ficheros con árbol, y borrar ahí un subvolumen de btrfs o bcachefs pide una ventana. En un servidor NFS cada
-cliente cuenta aparte. La carpeta del árbol y las de encima tampoco se renombran sin ventana. Un árbol es la carpeta a
-la que llevaba su ruta: si la ruta deja de llevar a ella (renombrada, sustituida, algo montado encima), Arx sigue
-protegiendo las dos y un aviso medio lo dice; con una ventana abierta, o cuando ese disco ya no está montado, toma solo
-lo que hay en la ruta.
+Escribir por una proyección compartida en memoria también cuenta, aunque se hiciera antes. Pasado el presupuesto, el
+proceso que escribe se detiene (SIGSTOP) cuando su servicio o su contenedor hizo buena parte de lo que gastó esa cuenta
+ahí, y Arx lo reanuda al acabar la ventana; hasta entonces solo lo puede reanudar una sesión con la ventana de una
+cuenta de Arx abierta, y si sigue escribiendo una vez detenido, o lo están depurando, se termina. El primer proceso de
+un contenedor no se detiene: se niega su siguiente escritura en el árbol. Una alerta alta dice qué proceso (su pid y
+desde cuándo corre) y qué hacer. Las peticiones que intercambian o mueven bloques entre dos ficheros
+(`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`, `F2FS_IOC_MOVE_RANGE`…) cuentan en una cuenta propia
+en un disco con árbol. Borrar un subvolumen de btrfs dentro de un árbol, desde una carpeta de encima o por su id en un
+disco con árbol pide una ventana, y también uno de bcachefs en un disco con árbol. Por el servidor NFS del núcleo, la
+cuenta que presenta cada cliente cuenta aparte, también de la cuenta local con su número. Un árbol que es un
+subvolumen de btrfs es ese subvolumen, no el resto del disco. La carpeta del árbol y las de encima tampoco se renombran
+sin ventana. Un árbol es la carpeta a la que llevaba su ruta (por el nombre que le diste, también por un enlace): si la
+ruta deja de llevar a ella (renombrada, sustituida, un enlace cambiado, algo montado encima, un disco que no se ve
+montado), Arx sigue protegiendo las dos, también tras reiniciarse, y un aviso medio lo dice. Solo `sudo arx protect
+tree-accept <árbol>` (una cuenta con configure) hace que tome lo que hay ahora en la ruta, y soltar la de antes siempre
+se avisa.
 
 **El presupuesto aprende.** Un árbol sin `budget` propio pasa sus primeros 7 días de vigilancia (el tiempo que Arx
 está en marcha: un reinicio sigue donde iba, y cambiar la hora no lo acorta ni lo alarga) con un techo de 5000 por
@@ -4089,7 +4095,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx witness` | `add <URL> --pin <sha256> --code <código> [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |

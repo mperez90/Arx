@@ -370,7 +370,7 @@ _NO_PLAN = (
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
     "suid_scope_added", "unverified_change", "valuable_brake", "valuable_dir_moved", "valuable_dir_refused",
     "valuable_budget_fixed", "valuable_budget_sealed", "valuable_learning_peak", "valuable_stopped",
-    "valuable_tree_moved", "valuable_window_used",
+    "valuable_tree_moved", "valuable_tree_released", "valuable_window_used",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 

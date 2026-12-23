@@ -287,6 +287,7 @@ _ENTRIES = (
     StateFile("vaccine-rules.json", "vaccines"),
     StateFile("vaccines.json", "vaccines"),
     StateFile("valuable-budget.json", "vbudget"),
+    StateFile("valuable-stopped.json", "selfprotect"),
     StateFile("vault", "response", shape="dir"),
     StateFile("verdict_stats.json", "metrics", run_overlay=True),
     StateFile("vulns", "vulns", shape="dir"),

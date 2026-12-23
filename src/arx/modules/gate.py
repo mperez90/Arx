@@ -3538,6 +3538,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                  "detail": tr("valuable trees' budgets sealed: {n} tree(s)",
                                               n=len(state.get("trees") or {}))})
             continue
+        if action == "valuable_resumed":   # el gate reanudó lo que el freno había detenido: su aviso ya salió
+            continue
+        if action == "valuable_tree_released":   # la carpeta de antes de un árbol, soltada por la orden de una cuenta
+            from arx.modules import kshield
+            f = kshield.valuable_released_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
         if action == "valuable_learning_peak":
             from arx.modules import kshield
             f = kshield.valuable_learning_finding(e)

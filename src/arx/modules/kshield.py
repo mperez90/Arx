@@ -180,6 +180,7 @@ def offsets(btf: b.BTF) -> dict:
     out = {"bprm_file": m("linux_binprm", "file"), "bprm_cred": m("linux_binprm", "cred"),
            "bprm_executable": m("linux_binprm", "executable"),
            "f_path": m("file", "f_path"), "path_mnt": m("path", "mnt"), "mnt_flags": m("vfsmount", "mnt_flags"),
+           "task_flags": m("task_struct", "flags"), "task_ptrace": m("task_struct", "ptrace"),
            "i_nlink": m("inode", "i_nlink") if m("inode", "i_nlink") is not None else m("inode", "__i_nlink"),
            "i_flags": m("inode", "i_flags"), "i_size": m("inode", "i_size"),
            "i_generation": m("inode", "i_generation"), "task_sessionid": m("task_struct", "sessionid"),
@@ -207,6 +208,7 @@ def offsets(btf: b.BTF) -> dict:
            m("vfsmount", "mnt_userns")}
     out.update(_ctime(btf))
     out.update(_mkdir_proto(btf))
+    out.update(btrfs_offsets(btf.data) if getattr(btf, "data", None) else {})
     return out
 
 
@@ -732,7 +734,8 @@ TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_
                "bpf_lsm_socket_accept", "bpf_lsm_sk_free_security", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
                "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_lsm_file_open",
                "bpf_lsm_mmap_file", "vfs_mkdir", "bpf_lsm_file_permission", "bpf_lsm_inode_link",
-               "bpf_lsm_file_mprotect", "do_page_mkwrite", "bpf_lsm_file_ioctl")
+               "bpf_lsm_file_mprotect", "do_page_mkwrite", "bpf_lsm_file_ioctl", "bpf_lsm_file_ioctl_compat",
+               "bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
@@ -855,6 +858,7 @@ VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename
                   "vt_mmap": ("bpf_lsm_mmap_file", "mmap", 0),
                   "vt_mprotect": ("bpf_lsm_file_mprotect", "mprotect", 0),
                   "vt_ioctl": ("bpf_lsm_file_ioctl", "ioctl", 0),
+                  "vt_ioctl32": ("bpf_lsm_file_ioctl_compat", "ioctl", 0),
                   "vt_link": ("bpf_lsm_inode_link", "link", 0)}
 VM_SHARED = 0x8
 # f_mode: un fichero de respaldo (struct backing_file: overlayfs desde 6.6, y EL9). Su bit cambió entre versiones
@@ -868,13 +872,22 @@ FMODE_BACKING_ANY = (1 << 25) | (1 << 24)
 # carpeta).
 IOC_MASK = 0xC000FFFF
 IOC_ON_FILE = (0x00006611,            # EXT4_IOC_SWAP_BOOT
-               0x4000F514)            # F2FS_IOC_SEC_TRIM_FILE
+               0x4000F514,            # F2FS_IOC_SEC_TRIM_FILE
+               0x4000580A, 0x4000580B, 0x40005824, 0x40005825)   # XFS_IOC_ALLOCSP, FREESP y sus 64
 IOC_ON_FS = (0xC000660F,              # EXT4_IOC_MOVE_EXT
              0xC000586D,              # XFS_IOC_SWAPEXT
              0x40005881, 0x40005883,  # XFS_IOC_EXCHANGE_RANGE, XFS_IOC_COMMIT_RANGE
              0xC000F509)              # F2FS_IOC_MOVE_RANGE
-IOC_SUBVOL = (0x4000940F, 0x4000943F,  # BTRFS_IOC_SNAP_DESTROY y _V2
-              0x4000BC11)             # BCH_IOCTL_SUBVOLUME_DESTROY
+IOC_BTRFS_DESTROY, IOC_BTRFS_DESTROY_V2 = 0x4000940F, 0x4000943F   # BTRFS_IOC_SNAP_DESTROY y _V2
+IOC_BCH_DESTROY = 0x4000BC11          # BCH_IOCTL_SUBVOLUME_DESTROY
+IOC_SUBVOL = (IOC_BTRFS_DESTROY, IOC_BTRFS_DESTROY_V2, IOC_BCH_DESTROY)
+BTRFS_SUBVOL_SPEC_BY_ID = 1 << 4      # btrfs_ioctl_vol_args_v2.flags (en el byte 16): el subvolumen, por su id
+BTRFS_SUPER_MAGIC = 0x9123683E
+BTRFS_FIRST_FREE_OBJECTID = 256       # el inodo de la raíz de todo subvolumen de btrfs
+WHO_SWAP = 0xFFFFFFFE                 # la cuenta de los intercambios de bloques del disco (aparte de las de la gente)
+HELPER_PROBE_READ_USER = 112
+VT_IOCF = -504                        # 1: lo que se cuenta es un intercambio de bloques (su cuenta, WHO_SWAP)
+VT_VPTR, VT_SUB = -344, -336          # (al buscar la raíz: el valor hallado y el subvolumen leído; antes de contar)
 VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
 VT_TREES_MAX = 32
 VT_RECENT_S = 600                 # lo creado en los últimos 10 min no cuenta (temporales, lo que se está creando)
@@ -897,7 +910,9 @@ VT_OK = -176                      # la clave de vout: [-176, -152) (24 bytes)
 VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
 VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | árbol, loginuid, 0)
 VT_WHO = -232                     # cuenta: lo leído de las credenciales de quien escribe
-VT_SK, VT_SV = -240, -272         # la clave de vstop (tgid, árbol) y un valor nuevo: [-272, -240)
+PF_KTHREAD = 0x00200000           # task->flags: un hilo del núcleo
+WHO_KTHREAD = 0x80000000          # la cuenta (fsuid) que presenta un hilo del núcleo, aparte de la local
+VT_SK = -240                      # la clave de vstop (tgid, árbol)
 VT_BUD = -280                     # el presupuesto que vale para este árbol
 VT_WINF = -288                    # 1: quien escribe tiene la ventana de una cuenta (no se frena)
 VT_UK, VT_UV = -304, -312         # la clave de vwinused (16 bytes: loginuid, sesión, árbol, 0) y un valor nuevo
@@ -905,8 +920,18 @@ VT_TK = -316                      # la clave de vtotal (el árbol)
 VT_CV = -352                      # un valor nuevo de vcount: [-352, -320) (inicio, cuenta, la ventana anterior)
 VT_ACTORS_MAX = 4096              # los presupuestos aprendidos (por cuenta y árbol)
 VT_STOP_MAX = 1024                # los procesos detenidos que se recuerdan (por proceso y árbol)
-SIGSTOP = 19
-HELPER_PID_TGID, HELPER_COMM, HELPER_SEND_SIGNAL = 14, 16, 109
+SIGSTOP, SIGKILL, SIGCONT = 19, 9, 18
+HELPER_PID_TGID, HELPER_COMM, HELPER_SEND_SIGNAL, HELPER_ANCESTOR_CGROUP = 14, 16, 109, 123
+PTRACE_MODE_ATTACH = 0x02
+NSEC_PER_TICK = 10_000_000         # USER_HZ es 100 en Linux: el comienzo de /proc/<pid>/stat, en ticks
+VT_CG_LEVEL = 2                   # el cgroup que cuenta: el de su servicio o contenedor (system.slice/x.service)
+VT_CG_SHARE = 10                  # se detiene si su cgroup lleva al menos 1/10 de lo gastado por la cuenta
+VT_SV = -408                      # un valor nuevo de vstop: [-408, -352) (56 bytes)
+VT_GK, VT_GV = -424, -440         # la clave de vcgc (cgroup, cuenta << 32 | árbol) y un valor nuevo
+VT_BIRTH, VT_TMP, VT_NOW, VT_UNTIL = -448, -456, -464, -472
+VT_TGK = -476                     # la clave de vstopped y vdenyw (el tgid)
+VT_HV = -496                      # su valor: [-496, -480) (nacimiento, hasta)
+VT_STOP_VALUE = 56                # vstop: cuenta << 32 | árbol, veces, comm[16], nacimiento, hasta, señal
 VT_DIR_ALERTS_MAX = 6             # avisos distintos de carpetas negadas por cuenta, árbol y hora (más, se agrupan)
 DIR_REFUSED, DIR_MOVED = 0, 8     # los dos contadores de vdir
 S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
@@ -956,7 +981,7 @@ def valuable_settings(cfg: dict | None) -> dict:
         budget, window = VALUABLE_DEFAULTS["budget"], VALUABLE_DEFAULTS["window_s"]
     budgets = {real[t]: n for t, n in own.items() if valuable_tree_ok(real[t])}
     return {"trees": [t for t in trees if valuable_tree_ok(t)], "budget": budget, "window_s": window,
-            "budgets": budgets,
+            "budgets": budgets, "names": {real[t]: t for t in given},
             "snapshots": bool(v.get("snapshots", False)),
             "refused": [t for t in trees if not valuable_tree_ok(t)]}
 
@@ -971,7 +996,7 @@ def _vt_walk(off: dict, fds: dict, p: str, hit: str, miss: str) -> list:
                 b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, f"{p}up{i}"), b.ldx_w(2, 2, off["s_dev"]),
                 b.stx_dw(10, 2, -16),
                 b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
-                ("jne_imm", 0, 0, hit),
+                *(_vt_subvol(off, hit, f"{p}up{i}", f"{p}s{i}") if _vt_subvol_ready(off) else [("jne_imm", 0, 0, hit)]),
                 f"{p}up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, miss),
                 ("jeq_reg", 2, 7, f"{p}root" if _vt_loose(off, fds) else miss),
                 b.mov_reg(7, 2)]
@@ -986,6 +1011,57 @@ def _vt_walk(off: dict, fds: dict, p: str, hit: str, miss: str) -> list:
                 ("jeq_imm", 2, 0, miss), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -16),
                 b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
                 ("jne_imm", 0, 0, hit), ("ja", miss)]
+    return out
+
+
+def _vt_subvol_ready(off: dict) -> bool:
+    return all(off.get(k) is not None for k in ("btrfs_vfs_inode", "btrfs_root", "btrfs_anon_dev"))
+
+
+def _vt_subvol(off: dict, yes: str, no: str, tag: str) -> list:
+    """r0 = lo hallado en vtrees o vanc (o 0), r7 = el dentry: a `yes` si ese valor no pide subvolumen ([r0+4] = 0) o si
+    el inodo es de ese subvolumen de btrfs (btrfs_inode.root->anon_dev: en btrfs la raíz de todo subvolumen es el inodo
+    256 y el superbloque, uno para todo el disco); si no, a `no`. r0 sigue igual al saltar a `yes`; usa r1-r3, r7 no."""
+    return [("jeq_imm", 0, 0, no), b.ldx_w(2, 0, 4), ("jeq_imm", 2, 0, yes), b.stx_dw(10, 0, VT_VPTR),
+            b.ldx_dw(3, 7, off["d_inode"]), ("jeq_imm", 3, 0, no),
+            b.add_imm(3, off["btrfs_root"] - off["btrfs_vfs_inode"]), b.st_dw(10, VT_SUB, 0), *_probe(VT_SUB, 8, 3),
+            b.ldx_dw(3, 10, VT_SUB), ("jeq_imm", 3, 0, f"{tag}_no"), b.add_imm(3, off["btrfs_anon_dev"]),
+            b.st_dw(10, VT_SUB, 0), *_probe(VT_SUB, 4, 3),
+            b.ldx_dw(0, 10, VT_VPTR), b.ldx_w(1, 10, VT_SUB), b.ldx_w(2, 0, 4), ("jeq_reg", 1, 2, yes),
+            f"{tag}_no", ("ja", no)]
+
+
+def subvol_dev(path: str, st=None) -> int:
+    """El dispositivo del subvolumen de btrfs de esa carpeta (MKDEV del núcleo: lo que da stat), o 0 si no es btrfs."""
+    try:
+        m = _mount_of(os.path.realpath(path))
+        if not m or m[1] != "btrfs":
+            return 0
+        st = st or os.stat(path)
+        return (os.major(st.st_dev) << 20) | os.minor(st.st_dev)
+    except OSError:
+        return 0
+
+
+def btrfs_offsets(vmlinux: bytes | None = None, module_path: str = "/sys/kernel/btf/btrfs") -> dict:
+    """De btrfs_inode y btrfs_root, lo que hace falta para saber el subvolumen de un inodo: del BTF del núcleo si btrfs
+    va dentro, o del BTF de su módulo (dividido: sus nombres y tipos siguen a los del núcleo)."""
+    out = {"btrfs_vfs_inode": None, "btrfs_root": None, "btrfs_anon_dev": None}
+    try:
+        if vmlinux is None:
+            with open("/sys/kernel/btf/vmlinux", "rb") as f:
+                vmlinux = f.read()
+        base = b.BTF(vmlinux)
+        btfs = [base]
+        if base.find(b.BTF.KIND_STRUCT, "btrfs_inode") is None:
+            with open(module_path, "rb") as f:
+                btfs = [b.BTF(f.read(), str_base=len(base.strs), type_base=len(base.types))]
+        for btf in btfs:
+            out = {"btrfs_vfs_inode": btf.member("btrfs_inode", "vfs_inode"),
+                   "btrfs_root": btf.member("btrfs_inode", "root"),
+                   "btrfs_anon_dev": btf.member("btrfs_root", "anon_dev")}
+    except (OSError, ValueError):
+        pass
     return out
 
 
@@ -1072,18 +1148,37 @@ def _vt_counted(fds: dict, yes: str, no: str) -> list:
 
 
 def _vt_who(off: dict, tag: str) -> list:
-    """r0 = la cuenta que escribe << 32: el uid, o con uid 0 el fsuid (un servidor de ficheros del núcleo, como nfsd,
-    escribe como root con el fsuid de cada cliente: cada uno cuenta aparte). Usa r1-r3 y [VT_WHO]."""
+    """r0 = la cuenta que escribe << 32: el uid; o, en un hilo del núcleo con uid 0 (PF_KTHREAD: nfsd escribe así con el
+    fsuid de cada cliente), su fsuid con WHO_KTHREAD, aparte de la cuenta local del mismo número. Usa r1-r3 y
+    [VT_WHO]."""
     out = [b.call(b.HELPER_UID_GID), _lsh(0, 32)]
-    if off.get("task_cred") is None or off.get("cred_fsuid") is None:
+    if any(off.get(k) is None for k in ("task_cred", "cred_fsuid", "task_flags")):
         return out
     return out + [("jne_imm", 0, 0, f"{tag}_who"),
+                  b.call(HELPER_CURRENT_TASK), b.mov_reg(2, 0), b.add_imm(2, off["task_flags"]),
+                  b.st_dw(10, VT_WHO, 0), *_probe(VT_WHO, 4, 2),
+                  b.ldx_w(1, 10, VT_WHO), b.and_imm(1, PF_KTHREAD), b.mov_imm(0, 0), ("jeq_imm", 1, 0, f"{tag}_who"),
                   b.call(HELPER_CURRENT_TASK), b.mov_reg(2, 0), b.add_imm(2, off["task_cred"]),
                   b.st_dw(10, VT_WHO, 0), *_probe(VT_WHO, 8, 2),
                   b.ldx_dw(2, 10, VT_WHO), b.mov_imm(0, 0), ("jeq_imm", 2, 0, f"{tag}_who"),
                   b.add_imm(2, off["cred_fsuid"]), b.st_dw(10, VT_WHO, 0), *_probe(VT_WHO, 4, 2),
-                  b.ldx_w(0, 10, VT_WHO), _lsh(0, 32),
+                  b.ldx_w(0, 10, VT_WHO), b.insn(0x44, 0, 0, 0, WHO_KTHREAD - (1 << 32)), _lsh(0, 32),
                   f"{tag}_who"]
+
+
+def account_label(uid) -> str:
+    """El nombre de una cuenta del freno: la local, o la que un servidor de ficheros del núcleo presenta (WHO_KTHREAD)."""
+    try:
+        n = int(uid)
+    except (TypeError, ValueError):
+        return str(uid)
+    if n & WHO_KTHREAD:
+        return tr("{uid} through a kernel file server", uid=n & ~WHO_KTHREAD)
+    try:
+        import pwd
+        return pwd.getpwuid(n).pw_name
+    except (KeyError, ImportError, OverflowError):
+        return str(n)
 
 
 def _vt_record_created(off: dict, fds: dict, dirs: bool = False) -> list:
@@ -1202,25 +1297,155 @@ def _vt_unrecent(off: dict, fds: dict) -> list:
     return out + [("ja", "dirin_done")]
 
 
+def _vt_task_read(off: dict, path: tuple, slot: int, size: int = 8) -> list:
+    """[r10+slot] = current->path[0]->path[1]… (probe_read_kernel por cada salto; 0 si un puntero falta). Usa r0-r3."""
+    out = [b.call(HELPER_CURRENT_TASK), b.mov_reg(2, 0)]
+    for i, field in enumerate(path):
+        last = i == len(path) - 1
+        out += [b.add_imm(2, off[field]), b.st_dw(10, slot, 0), *_probe(slot, size if last else 8, 2)]
+        if not last:
+            out += [b.ldx_dw(2, 10, slot), ("jeq_imm", 2, 0, f"tr{slot}_{len(path)}_{path[0]}")]
+    return out + [f"tr{slot}_{len(path)}_{path[0]}"]
+
+
+def _vt_stop_ready(off: dict, fds: dict) -> bool:
+    return all(fds.get(m) is not None for m in ("vstop", "vstopped", "vdenyw")) and \
+        all(off.get(k) is not None for k in ("group_leader", "start_boottime"))
+
+
 def _vt_stop(off: dict, fds: dict) -> list:
-    """Pasado el presupuesto, una escritura por una proyección compartida no se puede negar (fentry): se detiene al
-    proceso que escribe (SIGSTOP al actual, a nadie más; reversible), salvo si su sesión tiene una ventana. vstop
-    [{tgid, árbol}] = {cuenta << 32 | árbol, veces, comm}. Reanudado sin ventana, la página siguiente lo vuelve a
-    parar. Acaba en «allow»: no cuenta como negado."""
-    if fds.get("vstop") is None:
+    """Pasado el presupuesto, quien escribe por una proyección compartida se detiene (SIGSTOP al actual, a nadie más),
+    salvo si su sesión tiene una ventana; y solo si su cgroup (el de su servicio o contenedor: el antepasado de
+    VT_CG_LEVEL) lleva al menos 1/VT_CG_SHARE de lo que gastó esa cuenta en ese árbol en la ventana. Al PID 1 de un
+    contenedor no se le detiene: se le niega su siguiente escritura (vdenyw). Si sigue escribiendo tras detenerlo (en la
+    misma llamada, o porque lo reanudó un depurador) o lo están depurando, SIGKILL. Se apunta solo si la señal salió:
+    vstop[{tgid, árbol}] = {cuenta << 32 | árbol, veces, comm, nacimiento, hasta, señal}, y vstopped[tgid] = {nacimiento,
+    hasta} para que nadie lo reanude antes (vt_kill, vt_ptrace). El gate lo reanuda al acabar la ventana. Acaba en
+    «allow»."""
+    if not _vt_stop_ready(off, fds):
         return [("ja", "allow")]
-    return [*_vt_window(off, fds, "allow", "stop"),
-            "stop",
-            b.call(HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, VT_SK), b.ldx_w(1, 10, -40),
-            b.stx_w(10, 1, VT_SK + 4),
+    out = [*_vt_window(off, fds, "allow", "stop"),
+           "stop",
+           b.call(HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, VT_SK), b.stx_w(10, 0, VT_TGK),
+           b.ldx_w(1, 10, -40), b.stx_w(10, 1, VT_SK + 4),
+           *_vt_task_read(off, ("group_leader", "start_boottime"), VT_BIRTH),
+           b.call(b.HELPER_KTIME), b.stx_dw(10, 0, VT_NOW),
+           b.st_w(10, -4, 2), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+           b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), b.ldx_dw(2, 10, VT_NOW),
+           b.insn(0x0F, 2, 1), b.stx_dw(10, 2, VT_UNTIL)]                     # hasta: ahora + una ventana
+    if all(off.get(k) is not None for k in ("thread_pid", "pid_level", "pid_numbers", "upid_nr")):
+        # el PID 1 de un contenedor (un espacio de pids que no es el del sistema): no se detiene
+        out += [*_vt_task_read(off, ("thread_pid",), VT_TMP), b.ldx_dw(6, 10, VT_TMP), ("jeq_imm", 6, 0, "s_host"),
+                b.mov_reg(2, 6), b.add_imm(2, off["pid_level"]), b.st_dw(10, VT_TMP, 0), *_probe(VT_TMP, 4, 2),
+                b.ldx_w(1, 10, VT_TMP), ("jeq_imm", 1, 0, "s_host"), b.and_imm(1, 0x3F), b.insn(0x67, 1, 0, 0, 4),
+                b.mov_reg(2, 6), b.insn(0x0F, 2, 1), b.add_imm(2, off["pid_numbers"] + off["upid_nr"]),
+                b.st_dw(10, VT_TMP, 0), *_probe(VT_TMP, 4, 2), b.ldx_w(1, 10, VT_TMP), ("jeq_imm", 1, 1, "s_pid1"),
+                "s_host"]
+    if fds.get("vcgc") is not None:   # su parte: el gasto de su cgroup frente al de la cuenta
+        out += [b.ld_map_fd(1, fds["vcgc"]), b.mov_reg(2, 10), b.add_imm(2, VT_GK), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "allow"), b.ldx_dw(6, 0, 8), b.insn(0x27, 6, 0, 0, VT_CG_SHARE),   # (mul)
+                b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 8), ("jgt_reg", 1, 6, "allow")]
+    out += [b.mov_imm(9, SIGSTOP),
             b.ld_map_fd(1, fds["vstop"]), b.mov_reg(2, 10), b.add_imm(2, VT_SK), b.call(b.HELPER_MAP_LOOKUP),
-            ("jeq_imm", 0, 0, "snew"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 8), ("ja", "ssig"),
-            "snew", b.ldx_dw(1, 10, -40), b.stx_dw(10, 1, VT_SV), b.st_dw(10, VT_SV + 8, 1),
+            b.mov_reg(7, 0), ("jeq_imm", 7, 0, "s_trace"),
+            b.ldx_dw(1, 7, 32), b.ldx_dw(2, 10, VT_BIRTH), ("jne_reg", 1, 2, "s_fresh"),     # otro proceso con ese pid
+            b.ldx_dw(1, 7, 40), b.ldx_dw(2, 10, VT_NOW), ("jgt_reg", 2, 1, "s_trace"),       # lo de antes ya acabó
+            b.mov_imm(9, SIGKILL), ("ja", "s_trace"),                                         # sigue escribiendo
+            "s_fresh", b.mov_imm(7, 0),
+            "s_trace"]
+    if off.get("task_ptrace") is not None:   # lo están depurando: un depurador lo puede reanudar sin señal
+        out += [*_vt_task_read(off, ("task_ptrace",), VT_TMP, 4), b.ldx_w(1, 10, VT_TMP),
+                ("jeq_imm", 1, 0, "s_send"), b.mov_imm(9, SIGKILL)]
+    out += ["s_send", b.mov_reg(1, 9), b.call(HELPER_SEND_SIGNAL), ("jne_imm", 0, 0, "allow"),   # solo si salió
+            "s_note",
+            ("jeq_imm", 7, 0, "s_new"), b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), b.ldx_dw(1, 10, VT_UNTIL),
+            b.stx_dw(7, 1, 40), b.stx_dw(7, 9, 48), ("ja", "s_held"),
+            "s_new", b.ldx_dw(1, 10, -40), b.stx_dw(10, 1, VT_SV), b.st_dw(10, VT_SV + 8, 1),
             b.st_dw(10, VT_SV + 16, 0), b.st_dw(10, VT_SV + 24, 0),
             b.mov_reg(1, 10), b.add_imm(1, VT_SV + 16), b.mov_imm(2, 16), b.call(HELPER_COMM),
+            b.ldx_dw(1, 10, VT_BIRTH), b.stx_dw(10, 1, VT_SV + 32), b.ldx_dw(1, 10, VT_UNTIL),
+            b.stx_dw(10, 1, VT_SV + 40), b.stx_dw(10, 9, VT_SV + 48),
             b.ld_map_fd(1, fds["vstop"]), b.mov_reg(2, 10), b.add_imm(2, VT_SK), b.mov_reg(3, 10),
             b.add_imm(3, VT_SV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-            "ssig", b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), ("ja", "allow")]
+            "s_held", ("jeq_imm", 9, 0, "s_deny_next"),
+            *_vt_hold(fds, "vstopped"), ("ja", "allow"),
+            "s_pid1", b.mov_imm(9, 0), b.mov_imm(7, 0),
+            b.ld_map_fd(1, fds["vstop"]), b.mov_reg(2, 10), b.add_imm(2, VT_SK), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "s_note"), b.mov_reg(7, 0), ("ja", "s_note"),
+            "s_deny_next", *_vt_hold(fds, "vdenyw"), ("ja", "allow")]
+    return out
+
+
+def _vt_hold(fds: dict, name: str) -> list:
+    """map[tgid de VT_TGK] = {nacimiento, hasta}. Usa r0-r4."""
+    return [b.ldx_dw(1, 10, VT_BIRTH), b.stx_dw(10, 1, VT_HV), b.ldx_dw(1, 10, VT_UNTIL), b.stx_dw(10, 1, VT_HV + 8),
+            b.ld_map_fd(1, fds[name]), b.mov_reg(2, 10), b.add_imm(2, VT_TGK), b.mov_reg(3, 10), b.add_imm(3, VT_HV),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
+
+
+def _vt_deny_next(off: dict, fds: dict) -> list:
+    """Al PID 1 de un contenedor que se pasó escribiendo por memoria: su siguiente escritura en un árbol, negada (y se
+    borra la marca). Usa r0-r4."""
+    if fds.get("vdenyw") is None or off.get("group_leader") is None or off.get("start_boottime") is None:
+        return []
+    return [b.call(HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, VT_TGK),
+            b.ld_map_fd(1, fds["vdenyw"]), b.mov_reg(2, 10), b.add_imm(2, VT_TGK), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "dn_go"), b.ldx_dw(1, 0, 0), b.stx_dw(10, 1, VT_HV),
+            *_vt_task_read(off, ("group_leader", "start_boottime"), VT_BIRTH),
+            b.ldx_dw(1, 10, VT_BIRTH), b.ldx_dw(2, 10, VT_HV), ("jne_reg", 1, 2, "dn_go"),
+            b.ld_map_fd(1, fds["vdenyw"]), b.mov_reg(2, 10), b.add_imm(2, VT_TGK), b.call(b.HELPER_MAP_DELETE),
+            ("ja", "deny"),
+            "dn_go"]
+
+
+def _vt_cg_count(fds: dict) -> list:
+    """vcgc[{cgroup de su servicio o contenedor, cuenta << 32 | árbol}] += 1 en su ventana: lo que gasta cada cgroup
+    de lo de la cuenta. El cgroup, el antepasado de VT_CG_LEVEL (uno hijo recién creado no estrena cuenta); si no hay,
+    el suyo. Usa r0-r7."""
+    if fds.get("vcgc") is None:
+        return []
+    return [b.mov_imm(1, VT_CG_LEVEL), b.call(HELPER_ANCESTOR_CGROUP), ("jne_imm", 0, 0, "cg_have"),
+            b.call(HELPER_CURRENT_CGROUP),
+            "cg_have", b.stx_dw(10, 0, VT_GK), b.ldx_dw(1, 10, -40), b.stx_dw(10, 1, VT_GK + 8),
+            b.st_w(10, -4, 2), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "cg_done"), b.ldx_dw(6, 0, 0),   # r6 = ventana (ns)
+            b.ld_map_fd(1, fds["vcgc"]), b.mov_reg(2, 10), b.add_imm(2, VT_GK), b.call(b.HELPER_MAP_LOOKUP),
+            b.mov_reg(7, 0), b.call(b.HELPER_KTIME), ("jeq_imm", 7, 0, "cg_new"),
+            b.mov_reg(2, 0), b.ldx_dw(3, 7, 0), b.insn(0x1F, 2, 3), ("jgt_reg", 2, 6, "cg_roll"),
+            b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), ("ja", "cg_done"),
+            "cg_roll", b.stx_dw(7, 0, 0), b.st_dw(7, 8, 1), ("ja", "cg_done"),
+            "cg_new", b.stx_dw(10, 0, VT_GV), b.st_dw(10, VT_GV + 8, 1),
+            b.ld_map_fd(1, fds["vcgc"]), b.mov_reg(2, 10), b.add_imm(2, VT_GK), b.mov_reg(3, 10), b.add_imm(3, VT_GV),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            "cg_done"]
+
+
+def valuable_guard_program(off: dict, fds: dict, kind: str) -> bytes:
+    """task_kill(p, info, sig, cred) y ptrace_access_check(child, mode): a un proceso que el freno detuvo (vstopped, el
+    mismo nacimiento y antes de «hasta») no lo reanuda nadie (SIGCONT) ni lo engancha un depurador, salvo el gate
+    (vself: su tgid y su nacimiento) o la sesión con la ventana de una cuenta. Lo negado se cuenta en vstopped (veces)."""
+    out = [b.mov_reg(6, 1)]
+    if kind == "kill":
+        out += [b.ldx_dw(2, 6, 16), ("jne32_imm", 2, SIGCONT, "allow")]
+    else:
+        out += [b.ldx_dw(2, 6, 8), b.and_imm(2, PTRACE_MODE_ATTACH), ("jeq_imm", 2, 0, "allow")]
+    out += [b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"), b.ldx_w(1, 7, off["tgid"]), b.stx_w(10, 1, VT_TGK),
+            b.ld_map_fd(1, fds["vstopped"]), b.mov_reg(2, 10), b.add_imm(2, VT_TGK), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "allow"), b.mov_reg(8, 0),
+            b.ldx_dw(1, 7, off["group_leader"]), ("jeq_imm", 1, 0, "allow"), b.ldx_dw(1, 1, off["start_boottime"]),
+            b.ldx_dw(2, 8, 0), ("jne_reg", 1, 2, "allow"),                     # otro proceso con ese pid
+            b.call(b.HELPER_KTIME), b.ldx_dw(1, 8, 8), ("jgt_reg", 0, 1, "allow"),   # ya pasó
+            # el gate
+            b.call(HELPER_PID_TGID), b.rsh_imm(0, 32), b.mov_reg(9, 0), b.st_w(10, -4, 0),
+            b.ld_map_fd(1, fds["vself"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "g_win"), b.ldx_dw(1, 0, 0), ("jne_reg", 1, 9, "g_win"), b.ldx_dw(6, 0, 8),
+            *_vt_task_read(off, ("group_leader", "start_boottime"), VT_BIRTH),
+            b.ldx_dw(1, 10, VT_BIRTH), b.insn(0x37, 1, 0, 0, NSEC_PER_TICK), ("jeq_reg", 1, 6, "allow"),
+            "g_win", *_vt_window(off, fds, "allow", "g_deny"),
+            "g_deny", b.mov_imm(0, -b.EPERM), b.exit_(),
+            "allow", b.mov_imm(0, 0), b.exit_()]
+    return b.assemble(out)
 
 
 def _vt_count_window(off: dict, fds: dict) -> list:
@@ -1318,9 +1543,12 @@ def _vt_is_root_or_above(off: dict, fds: dict) -> list:
             b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -24), b.ldx_dw(2, 1, off["i_sb"]),
             ("jeq_imm", 2, 0, "anc_no"), b.ldx_w(2, 2, off["s_dev"]), b.stx_dw(10, 2, -16),
             b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
-            ("jne_imm", 0, 0, "anc_yes"),
+            *(_vt_subvol(off, "anc_yes", "anc_up", "anc_s1") if _vt_subvol_ready(off) else
+              [("jne_imm", 0, 0, "anc_yes")]),
+            "anc_up",
             b.ld_map_fd(1, fds["vanc"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
-            ("jeq_imm", 0, 0, "anc_no"),
+            *(_vt_subvol(off, "anc_yes", "anc_no", "anc_s2") if _vt_subvol_ready(off) else
+              [("jeq_imm", 0, 0, "anc_no")]),
             "anc_yes", b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE), ("ja", "dirout"),
             "anc_no"]
 
@@ -1421,21 +1649,44 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
                 ("jeq_imm", 1, 0, "allow"), ("ja", "sdir"),
                 *_vt_dir_out(off, fds, src=0, dst=2, outside="allow", recent="allow")]
     elif kind == "ioctl":   # file_ioctl(file, cmd, arg)
-        out += [b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"), b.ldx_dw(2, 6, 8),
+        out += [b.st_dw(10, VT_IOCF, 0), b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"), b.ldx_dw(2, 6, 8),
                 b.insn(0x54, 2, 0, 0, IOC_MASK - (1 << 32))]               # and de 32 bits: sin el tamaño
         out += [("jeq32_imm", 2, c, "ioc_file") for c in IOC_ON_FILE]
         out += [("jeq32_imm", 2, c, "ioc_fs") for c in IOC_ON_FS]
-        out += [("jeq32_imm", 2, c, "ioc_sub") for c in IOC_SUBVOL]
+        out += [("jeq32_imm", 2, IOC_BTRFS_DESTROY_V2, "ioc_v2"), ("jeq32_imm", 2, IOC_BTRFS_DESTROY, "ioc_dir"),
+                ("jeq32_imm", 2, IOC_BCH_DESTROY, "ioc_sub")]
         out += [("ja", "allow"),
                 "ioc_file", *_vt_write_candidate(off, fds),
-                # el sistema de ficheros del fichero, si tiene árbol (su id en vsb): cuenta uno, o sale un subvolumen
-                "ioc_fs", b.mov_imm(9, 0), ("ja", "ioc_sb"),
+                # un intercambio de bloques en un disco con árbol (su id en vsb): uno, en su cuenta aparte; borrar un
+                # subvolumen de bcachefs o uno de btrfs por su id, en un disco con árbol: como una carpeta que sale
+                "ioc_fs", b.mov_imm(9, 0), b.st_dw(10, VT_IOCF, 1), ("ja", "ioc_sb"),
+                "ioc_v2", b.ldx_dw(3, 6, 16), b.add_imm(3, 16), b.st_dw(10, VT_TMP, 0),
+                b.mov_reg(1, 10), b.add_imm(1, VT_TMP), b.mov_imm(2, 8), b.call(HELPER_PROBE_READ_USER),
+                ("jne_imm", 0, 0, "ioc_sub"),                                     # sin poder leerlo: por id
+                b.ldx_dw(1, 10, VT_TMP), b.and_imm(1, BTRFS_SUBVOL_SPEC_BY_ID), ("jeq_imm", 1, 0, "ioc_dir"),
                 "ioc_sub", b.mov_imm(9, 1),
                 "ioc_sb", b.ldx_dw(1, 6, 0), b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, "allow"),
                 b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, "allow"), b.ldx_w(2, 2, off["s_dev"]),
                 b.stx_w(10, 2, -16), b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10), b.add_imm(2, -16),
                 b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), ("jeq_imm", 9, 0, "hit"),
-                b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE), ("ja", "dirout"),
+                "ioc_out", b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE), ("ja", "dirout"),
+                # por su nombre: la carpeta sobre la que se pide, si está en un árbol, encima de uno (también /) o es
+                # la raíz de un subvolumen de un disco con árbol
+                "ioc_dir", b.ldx_dw(1, 6, 0), b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"]),
+                ("jeq_imm", 7, 0, "allow"),
+                *([b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
+                   b.ldx_dw(2, 1, off["i_ino"]), ("jne_imm", 2, BTRFS_FIRST_FREE_OBJECTID, "ioc_nosub"),
+                   b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, "allow"), b.ldx_dw(3, 2, off["s_magic"]),
+                   ("jne32_imm", 3, BTRFS_SUPER_MAGIC - (1 << 32), "ioc_nosub"),
+                   b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -16), b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10),
+                   b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "ioc_out"),
+                   "ioc_nosub"] if off.get("s_magic") is not None else []),
+                *([b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"), b.ldx_dw(2, 1, off["i_ino"]),
+                   b.stx_dw(10, 2, -24), b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, "allow"),
+                   b.ldx_w(2, 2, off["s_dev"]), b.stx_dw(10, 2, -16),
+                   b.ld_map_fd(1, fds["vanc"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
+                   ("jne_imm", 0, 0, "ioc_out")] if fds.get("vanc") is not None else []),
+                *_vt_walk(off, fds, "io", "ioc_out", "allow"),
                 *_vt_dirout(off, fds)]
     elif kind in ("mprotect", "mkwrite"):
         # mprotect(PROT_WRITE) de una proyección compartida de un fichero (file_mprotect), o la primera escritura en
@@ -1473,12 +1724,17 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -32), b.call(b.HELPER_MAP_LOOKUP),
             ("jne_imm", 0, 0, "allow"),
             *exempt(off, fds, X_PKGMGR, "allow", "vp"),                         # un gestor de paquetes verificado
-            *_vt_who(off, "t"), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),       # cuenta << 32 | árbol
+            *(_vt_deny_next(off, fds) if kind != "mkwrite" else []),
+            *_vt_who(off, "t"),
+            *([b.ldx_dw(1, 10, VT_IOCF), ("jeq_imm", 1, 0, "t_iocf"), b.mov_imm(0, 0),
+               b.insn(0x44, 0, 0, 0, WHO_SWAP - (1 << 32)), _lsh(0, 32), "t_iocf"] if kind == "ioctl" else []),
+            b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),                            # cuenta << 32 | árbol
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 1, "count"),             # un directorio que sale del árbol
             *_vt_dir_note(off, fds, DIR_REFUSED, "dno"), ("ja", "deny"),
             "count",
             *_vt_count_window(off, fds),                                         # [VT_WINF]: su sesión tiene ventana
             *_vt_total(fds),
+            *_vt_cg_count(fds),
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "fresh"),
@@ -1566,8 +1822,8 @@ def valuable_tree_moved_finding(e: dict) -> dict:
             "detail": tr("the path of the valuable tree {tree} no longer leads to its folder (renamed, replaced or "
                          "something mounted on top): Arx keeps protecting that folder and what is at the path now",
                          tree=tree),
-            "why": tr("if you changed it on purpose, open a window with your Arx account (sudo arx protect unlock): Arx "
-                      "then takes only what is at the path"),
+            "why": tr("if you changed it on purpose, have Arx take only what is at the path now (it asks for your Arx "
+                      "account):  sudo arx protect tree-accept {tree}", tree=tree),
             "target": {"tree": tree},
             "fp_key": f"valuable_tree_moved|{tree}|{e.get('key')}"}
 
@@ -1582,6 +1838,33 @@ def suggested_budget(reached, budget) -> int:
         return max(int(budget or 0) + 1, min(VT_BUDGET_MAX, 2 * int(reached or 0)))
     except (TypeError, ValueError):
         return VALUABLE_DEFAULTS["budget"]
+
+
+def start_ticks(pid: int) -> int | None:
+    """El comienzo de un proceso en ticks (campo 22 de /proc/<pid>/stat), o None."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def resume_stopped(pid: int, birth_ns: int) -> bool:
+    """SIGCONT a ESE proceso (por pidfd, comprobado su nacimiento: un pid reutilizado no se toca). True si se mandó."""
+    import signal as _signal
+    try:
+        fd = os.pidfd_open(int(pid))
+    except (OSError, AttributeError):
+        return False
+    try:
+        if start_ticks(pid) != int(birth_ns) // NSEC_PER_TICK:
+            return False
+        _signal.pidfd_send_signal(fd, _signal.SIGCONT)
+        return True
+    except (OSError, AttributeError):
+        return False
+    finally:
+        os.close(fd)
 
 
 def valuable_learning_finding(e: dict) -> dict:
@@ -1625,21 +1908,49 @@ def valuable_window_used_finding(e: dict) -> dict:
 
 
 def valuable_stopped_finding(e: dict) -> dict:
-    """Alto: un proceso detenido (SIGSTOP) por escribir ficheros de un árbol valioso por una proyección compartida
-    pasado el presupuesto. Lo que escribió hasta detenerse está escrito: no se dice negado."""
+    """Alto: lo que hizo el freno con quien escribía por una proyección compartida pasado su presupuesto (sig): lo detuvo
+    (SIGSTOP; el gate lo reanuda al acabar la ventana), lo terminó (SIGKILL: siguió escribiendo una vez detenido, o lo
+    estaban depurando) o, al primer proceso de un contenedor, le negó la siguiente escritura. Lo escrito, escrito: no se
+    dice negado. El proceso, con su pid y desde cuándo corre (un pid reutilizado es otro)."""
     tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
-    pid, comm = e.get("pid"), str(e.get("comm") or "?")
+    pid, comm, sig = e.get("pid"), str(e.get("comm") or "?"), int(e.get("sig") or 0)
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(e["started"]))) if e.get("started") else "?"
+    budget, window = e.get("budget"), e.get("window_s")
+    if sig == SIGKILL:
+        detail = tr("Arx ended process {comm} (pid {pid}, running since {since}) of account {user}: it kept writing "
+                    "files of {tree} through a shared mapping past its budget ({budget} in {window} s) once stopped, "
+                    "or while being debugged", comm=comm, pid=pid, since=since, user=user, tree=tree, budget=budget,
+                    window=window)
+        why = tr("if it was yours, start it again from a session with an Arx account window open (sudo arx protect "
+                 "unlock): that session is not braked")
+    elif sig == SIGSTOP:
+        detail = tr("Arx stopped process {comm} (pid {pid}, running since {since}) of account {user}: it was writing "
+                    "files of {tree} through a shared mapping past its budget ({budget} in {window} s). Arx resumes it "
+                    "when the window ends", comm=comm, pid=pid, since=since, user=user, tree=tree, budget=budget,
+                    window=window)
+        why = tr("until then, only a session with an Arx account window open resumes it:  sudo arx protect unlock  and  "
+                 "kill -CONT {pid} ; with the window open, that session is not braked", pid=pid)
+    else:
+        detail = tr("{comm} (pid {pid}, running since {since}), the first process of a container, was writing files "
+                    "of {tree} through a shared mapping past the budget of account {user}: it is not stopped, and its "
+                    "next write in the tree is refused", comm=comm, pid=pid, since=since, tree=tree, user=user)
+        why = tr("stopping it would stop the whole container; look at what runs in it")
     return {"sev": "high", "kind": "valuable_stopped", "set": "valuable_stopped", "item": f"{user}|{tree}|{pid}",
-            "detail": tr("Arx stopped process {comm} (pid {pid}) of account {user}: it was writing files of {tree} "
-                         "through a shared mapping past the budget ({budget} in {window} s; stopped {n} times). What "
-                         "it wrote until then is written", comm=comm, pid=pid, user=user, tree=tree,
-                         budget=e.get("budget"), window=e.get("window_s"), n=e.get("n")),
-            "why": tr("a write through mapped memory cannot be refused, so the process that writes is stopped "
-                      "(SIGSTOP, reversible). If it is yours: open a window with your Arx account (sudo arx protect "
-                      "unlock) from its session and resume it with  kill -CONT {pid} ; with the window open it is not "
-                      "stopped. Resumed without a window, its next page stops it again", pid=pid),
-            "target": {"uid": e.get("uid"), "tree": tree, "pid": pid, "comm": comm, "snapshot": e.get("snapshot")},
-            "fp_key": f"valuable_stopped|{e.get('uid')}|{tree}|{pid}"}
+            "detail": detail, "why": why,
+            "target": {"uid": e.get("uid"), "tree": tree, "pid": pid, "comm": comm, "sig": sig,
+                       "snapshot": e.get("snapshot")},
+            "fp_key": f"valuable_stopped|{e.get('uid')}|{tree}|{pid}|{e.get('birth')}"}
+
+
+def valuable_released_finding(e: dict) -> dict:
+    """Medio: la carpeta de antes de un árbol valioso deja de protegerse (lo aceptó una cuenta con su orden)."""
+    tree = str(e.get("tree") or "?")
+    return {"sev": "med", "kind": "valuable_tree_released", "set": "valuable_tree_released", "item": tree,
+            "detail": tr("the folder that {tree} protected before is no longer protected: {account} had the tree take "
+                         "what its path leads to now", tree=tree, account=e.get("account") or "?"),
+            "why": tr("for your records: only that account's command does it; if it was not you, put the folder back "
+                      "under the tree's path"),
+            "target": {"tree": tree, "key": e.get("key")}, "fp_key": f"valuable_tree_released|{tree}|{e.get('key')}"}
 
 
 def valuable_finding(e: dict) -> dict:
@@ -1671,7 +1982,7 @@ class ValuableBrake:
         self.trees: dict[str, int] = {}
         self.seen: dict[bytes, int] = {}
         try:
-            self.vtrees = self._map(16, 4, VT_TREES_MAX, b"arx_vt_trees")
+            self.vtrees = self._map(16, 8, VT_TREES_MAX, b"arx_vt_trees")   # {árbol, su subvolumen de btrfs}
             self.vstate = self._map(4, 8, 4, b"arx_vt_state", b.BPF_MAP_TYPE_ARRAY)
             self.vcount = self._map(8, 32, 4096, b"arx_vt_count", 9)
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
@@ -1682,8 +1993,12 @@ class ValuableBrake:
             self.vout = self._map(24, 8, VT_OUT_MAX, b"arx_vt_out", 9)              # LRU, aparte de lo contado
             self.vcquota = self._map(8, 16, 4096, b"arx_vt_cquota", 9)
             self.vsb = self._map(4, 4, VT_TREES_MAX, b"arx_vt_sb")
-            self.vanc = self._map(16, 4, VT_ANC_MAX, b"arx_vt_anc")
-            self.vstop = self._map(8, 32, VT_STOP_MAX, b"arx_vt_stop", 9)            # LRU
+            self.vanc = self._map(16, 8, VT_ANC_MAX, b"arx_vt_anc")
+            self.vstop = self._map(8, VT_STOP_VALUE, VT_STOP_MAX, b"arx_vt_stop", 9)  # LRU
+            self.vstopped = self._map(4, 16, VT_STOP_MAX, b"arx_vt_stopped", 9)       # LRU
+            self.vdenyw = self._map(4, 16, VT_STOP_MAX, b"arx_vt_denyw", 9)           # LRU
+            self.vcgc = self._map(16, 16, 8192, b"arx_vt_cgc", 9)                     # LRU
+            self.vself = self._map(4, 16, 1, b"arx_vt_self", b.BPF_MAP_TYPE_ARRAY)
             self.vtbudget = self._map(4, 8, VT_TREES_MAX + 1, b"arx_vt_budget", b.BPF_MAP_TYPE_ARRAY)
             self.vabudget = self._map(8, 8, VT_ACTORS_MAX, b"arx_vt_abudget")
             self.vtotal = self._map(4, 32, VT_TREES_MAX + 1, b"arx_vt_total", b.BPF_MAP_TYPE_ARRAY)
@@ -1692,12 +2007,14 @@ class ValuableBrake:
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
                    "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "vanc": self.vanc, "vstop": self.vstop,
                    "vtbudget": self.vtbudget, "vabudget": self.vabudget, "vtotal": self.vtotal,
-                   "vwinused": self.vwinused, "arxcg": arxcg_fd,
+                   "vwinused": self.vwinused, "vstopped": self.vstopped, "vdenyw": self.vdenyw, "vcgc": self.vcgc,
+                   "vself": self.vself, "arxcg": arxcg_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
                 if tid is None:
-                    self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                    if name != "vt_ioctl32":   # (sin él, los de 32 bits pasan por file_ioctl)
+                        self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
                     continue
                 try:
                     fd = self._prog_load(name, kind, arg, off, fds, tid)
@@ -1710,6 +2027,7 @@ class ValuableBrake:
                 raise b.BpfError(0, self.why.get("vt_unlink", "?"))
             self._load_mkdir(off, fds)
             self._load_mkwrite(off, fds)
+            self._load_guards(off, fds)
         except BaseException:
             self.close()
             raise
@@ -1755,6 +2073,28 @@ class ValuableBrake:
         self._load_tracing("vt_mkwrite", "do_page_mkwrite", "mkwrite", b.BPF_TRACE_FENTRY, off, fds,
                            tr("the fentry on do_page_mkwrite did not load"))
 
+    def _load_guards(self, off: dict, fds: dict) -> None:
+        """Lo que el freno detuvo no lo reanuda nadie antes de tiempo: task_kill (SIGCONT) y ptrace_access_check."""
+        for name, func, kind in (("vt_kill", "bpf_lsm_task_kill", "kill"),
+                                 ("vt_ptrace", "bpf_lsm_ptrace_access_check", "ptrace")):
+            tid = (off.get("func_ids") or {}).get(func)
+            if tid is None or any(off.get(k) is None for k in ("tgid", "group_leader", "start_boottime")):
+                self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
+                continue
+            try:
+                fd, _log = b.prog_load(valuable_guard_program(off, fds, kind), tid, f"arx_{name}"[:15].encode())
+                self.fds.append(fd)
+                self.fds.append(b.attach(fd))
+                self.loaded[name] = True
+            except b.BpfError as e:
+                self.why[name] = str(e)[:200]
+
+    def set_self(self, tgid: int, start_ticks: int) -> None:
+        """El gate (su tgid y su nacimiento en ticks, como /proc/<pid>/stat): el único que reanuda lo detenido antes
+        de tiempo."""
+        if getattr(self, "vself", None) is not None:
+            b.map_update(self.vself, struct.pack("<I", 0), struct.pack("<QQ", int(tgid), int(start_ticks)))
+
     def set_windows(self, windows) -> None:
         """Las ventanas de Arx abiertas con una cuenta: [(loginuid, sesión de auditoría, hasta, en tiempo real)]."""
         want = {}
@@ -1797,67 +2137,85 @@ class ValuableBrake:
         self.fds.append(fd)
         return fd
 
-    def set(self, trees, budget: int, window_s: int, accept: bool = False, mountinfo: str | None = None,
-            budgets: dict | None = None, actor_budgets: dict | None = None) -> dict:
-        """Pone los árboles y el presupuesto. Devuelve {ruta: id}. Un árbol es la carpeta que su ruta daba: si la ruta
-        deja de llevar a ella (renombrada, sustituida, un montaje encima), se siguen protegiendo las dos y queda en
-        `lost` para el aviso, salvo con `accept` (una ventana de Arx abierta: el administrador la cambió) o si su sistema
-        de ficheros ya no está montado. Sus carpetas de encima van a vanc: moverlas es sacar el árbol."""
-        live = _mounted_sb_devs(mountinfo)
-        roots = getattr(self, "roots", {})
+    def set(self, trees, budget: int, window_s: int, accept=False, mountinfo: str | None = None,
+            budgets: dict | None = None, actor_budgets: dict | None = None, names: dict | None = None,
+            roots: dict | None = None) -> dict:
+        """Pone los árboles y el presupuesto. Devuelve {ruta: id}. Un árbol es la carpeta que su ruta daba, recordada por
+        el nombre que se le dio (`names`: {ruta real: la de la configuración}): si la ruta deja de llevar a ella
+        (renombrada, sustituida, un enlace cambiado, un montaje encima, un disco desmontado), se siguen protegiendo las
+        dos y queda en `lost` para el aviso. Solo `accept` (los nombres que una cuenta aceptó con su orden; True: todos)
+        suelta la de antes, y lo soltado queda en `released`. `roots`: lo de antes ({nombre: [clave en hex]}), para un
+        gate que empieza. Sus carpetas de encima van a vanc: moverlas es sacar el árbol."""
+        names = names or {}
+        known = getattr(self, "roots", None) or {}
+        for name, hexes in (roots or {}).items():   # lo que recordaba el estado sellado, si este freno no lo sabe
+            if name not in known:
+                known = {**known, name: {bytes.fromhex(h) for h in hexes if isinstance(h, str) and len(h) == 32}}
         want: dict[bytes, tuple[str, int]] = {}
         lost: dict[str, bytes] = {}
         kept: dict[str, set] = {}
+        released: list[tuple[str, bytes]] = []
+        subs = self.__dict__.setdefault("subvols", {})   # {clave: el subvolumen de btrfs de esa carpeta (0: no)}
         for i, t in enumerate(list(trees)[:VT_TREES_MAX], 1):
+            name = names.get(t, t)
             cur = None
             try:
                 st = os.stat(t)
                 dev = self._sb_dev(t)
                 if dev is not None and stat.S_ISDIR(st.st_mode):
                     cur = struct.pack("<QQ", st.st_ino, dev)
+                    subs[cur] = subvol_dev(t, st)
             except OSError:
                 pass
             keys = {cur} if cur else set()
-            for k in roots.get(t, set()):
-                if k == cur or accept or (live is not None and struct.unpack("<QQ", k)[1] not in live):
+            took = accept is True or name in (accept if isinstance(accept, (set, frozenset, list, tuple)) else ())
+            for k in known.get(name, set()):
+                if k == cur:
+                    continue
+                if took and cur is not None:
+                    released.append((t, k))
                     continue
                 keys.add(k)
                 lost[t] = k
-            kept[t] = keys
+            kept[name] = keys
             for k in keys:
                 want[k] = (t, i)
-        self.roots, self.lost = kept, lost
-        for k in list(b.map_items(self.vtrees, 16, 4, limit=VT_TREES_MAX)):
+        self.roots, self.lost, self.released = kept, lost, released
+        for k in list(b.map_items(self.vtrees, 16, 8, limit=VT_TREES_MAX)):
             if k not in want:
                 b.map_delete(self.vtrees, k)
         for k, (_t, i) in want.items():
-            b.map_update(self.vtrees, k, struct.pack("<I", i))
+            b.map_update(self.vtrees, k, struct.pack("<II", i, subs.get(k, 0)))
         b.map_update(self.vstate, struct.pack("<I", 1), struct.pack("<Q", int(budget)))
         b.map_update(self.vstate, struct.pack("<I", 2), struct.pack("<Q", int(window_s) * 1_000_000_000))
-        sbs = {}
-        for k, (_t, i) in want.items():   # el sistema de ficheros de cada árbol (para lo suelto o muy hondo), el primero
-            sbs.setdefault(struct.unpack("<QQ", k)[1] & 0xFFFFFFFF, i)
+        sbs: dict = {}
+        for k, (t, i) in want.items():   # el sistema de ficheros de cada árbol (para lo suelto o muy hondo): el de menos
+            dev = struct.unpack("<QQ", k)[1] & 0xFFFFFFFF
+            cap = int((budgets or {}).get(t) or budget)
+            if dev not in sbs or cap < sbs[dev][1]:
+                sbs[dev] = (i, cap)
+        sbs = {dev: i for dev, (i, _cap) in sbs.items()}
         for k in list(b.map_items(self.vsb, 4, 4, limit=VT_TREES_MAX)):
             if struct.unpack("<I", k)[0] not in sbs:
                 b.map_delete(self.vsb, k)
         for dev, i in sbs.items():
             b.map_update(self.vsb, struct.pack("<I", dev), struct.pack("<I", i))
         anc = {}
-        for i, t in enumerate(list(trees)[:VT_TREES_MAX], 1):   # las carpetas de encima de cada árbol, hasta /
-            up = os.path.dirname(t.rstrip("/") or "/")
-            while up and up != "/":
+        for i, t in enumerate(list(trees)[:VT_TREES_MAX], 1):   # las carpetas de encima de cada árbol, con /
+            up = os.path.dirname(t.rstrip("/") or "/") if t.rstrip("/") else ""
+            while up:
                 try:
                     st, dev = os.stat(up), self._sb_dev(up)
                 except OSError:
                     break
                 if dev is not None:
-                    anc.setdefault(struct.pack("<QQ", st.st_ino, dev), i)
-                up = os.path.dirname(up)
-        for k in list(b.map_items(self.vanc, 16, 4, limit=VT_ANC_MAX)):
+                    anc.setdefault(struct.pack("<QQ", st.st_ino, dev), (i, subvol_dev(up, st)))
+                up = "" if up == "/" else os.path.dirname(up)
+        for k in list(b.map_items(self.vanc, 16, 8, limit=VT_ANC_MAX)):
             if k not in anc:
                 b.map_delete(self.vanc, k)
-        for k, i in list(anc.items())[:VT_ANC_MAX]:
-            b.map_update(self.vanc, k, struct.pack("<I", i))
+        for k, (i, sub) in list(anc.items())[:VT_ANC_MAX]:
+            b.map_update(self.vanc, k, struct.pack("<II", i, sub))
         b.map_update(self.vstate, struct.pack("<I", 0), struct.pack("<Q", len(want)))
         own = {t: int(n) for t, n in (budgets or {}).items()}
         if getattr(self, "vtbudget", None) is not None:   # el presupuesto propio de cada árbol (0: el general)
@@ -1980,22 +2338,26 @@ class ValuableBrake:
         proyección compartida pasado el presupuesto (vstop). Una entrada que vuelve con menos, de nuevo."""
         names = {i: t for t, i in self.trees.items()}
         seen = self.__dict__.setdefault("stop_seen", {})
-        items = b.map_items(self.vstop, 8, 32, limit=VT_STOP_MAX) if getattr(self, "vstop", None) is not None else {}
-        out = []
+        items = b.map_items(self.vstop, 8, VT_STOP_VALUE, limit=VT_STOP_MAX) \
+            if getattr(self, "vstop", None) is not None else {}
+        out, live = [], set()
         for k, v in items.items():
             who, n = struct.unpack_from("<QQ", v)
-            old = seen.get(k, 0)
+            birth, until, sig = struct.unpack_from("<QQQ", v, 32)
+            sk = (k, birth)   # un pid reutilizado es otro proceso
+            live.add(sk)
+            old = seen.get(sk, 0)
             new = n - old if n >= old else n
             if new <= 0:
                 continue
-            seen[k] = n
+            seen[sk] = n
             pid = struct.unpack_from("<I", k)[0]
             tree = names.get(who & 0xFFFFFFFF, "?")
-            out.append({"uid": who >> 32, "tree": tree, "pid": pid,
+            out.append({"uid": who >> 32, "tree": tree, "pid": pid, "birth": birth, "until": until, "sig": int(sig),
                         "comm": v[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"), "n": new,
-                        "budget": self._budget_of(tree), "window_s": getattr(self, "window_s", None)})
-        for k in [k for k in seen if k not in items]:
-            seen.pop(k, None)
+                        "budget": self._budget_of(tree, who >> 32), "window_s": getattr(self, "window_s", None)})
+        for sk in [sk for sk in seen if sk not in live]:
+            seen.pop(sk, None)
         return out
 
     def close(self) -> None:

@@ -216,9 +216,10 @@ class Keeper(unittest.TestCase):
         from arx.modules import selfprotect
         k = types.SimpleNamespace(lock=threading.Lock(), events=[], windows=[], kc=kc)
         for name in ("_vlearner", "_vlearn_seal", "_valuable_learn", "_valuable_sync", "_valuable_window_closed",
-                     "_valuable_windows", "_event"):
+                     "_valuable_windows", "_event", "_vt_resume_load"):
             setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._vlearn = learner()
+        k._vt_resume = {}
         k._vlearn_sealed = 0.0
         return k
 
