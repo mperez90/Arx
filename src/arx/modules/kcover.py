@@ -114,6 +114,13 @@ def _read(path: str, limit: int = 1 << 20) -> str:
         return ""
 
 
+def tpm_origins_known() -> dict | None:
+    """En el guardián: lo último que se calculó del origen de los paquetes del TPM (lo que se le manda al gate en
+    kcover_state), para el relevo de un gate reiniciado; None si aún no se calculó."""
+    got = _state.get("tpm_origins")
+    return dict(got) if isinstance(got, dict) else None
+
+
 def _quiet(fn, default):
     try:
         return fn()
@@ -365,6 +372,7 @@ def _send_state(now: float) -> None:
     # gatepin: lo que diría `apt-cache policy` de los dueños de los ejecutables que pasan por el TPM (el gate no lo lanza)
     from arx.modules import tpmusers
     st["tpm_origins"] = _quiet(tpmusers.origins, {})
+    _state["tpm_origins"] = dict(st["tpm_origins"])   # rev-gatepin15 (Q1): lo último, para el relevo del gate
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
            tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())))

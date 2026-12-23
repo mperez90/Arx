@@ -3480,8 +3480,16 @@ sudo arx protect adopt           # make yours what was changed by hand in Arx's 
 sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts from before)
 sudo arx protect reseal          # before a firmware or Secure Boot change: the gate state's TPM key is renewed without a critical alert
 sudo arx protect tpm-sync        # (dpkg runs it after each operation) waits until the gate has the TPM users of now
+sudo arx protect limits          # the memory and task limits of Arx's units: as they declare them, accepted, and now
+sudo arx protect limits arx-gate MemoryMax=768M   # other limits for a unit (an account with configure); --default: back
 sudo arx protect off             # turn it off (account)
 ```
+
+With self-protection on, the limits of Arx's units (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) are the ones
+they declare, or the ones an account accepted with `arx protect limits`: systemd only applies other values with the
+window of an account, a drop-in Arx did not put is removed, and a limit on the slice above (system.slice) lower than
+what Arx needs is put back. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
+has a floor below which they are not accepted (what it needs to do its work, and never below what it uses now).
 
 An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
 

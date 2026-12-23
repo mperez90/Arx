@@ -474,9 +474,9 @@ class LoweredCap(StateDir):
         with open(os.path.join(cg, "pids.max")) as f:
             self.assertEqual(f.read().strip(), "256")
 
-    def test_systemd_may_write_the_caps_and_nobody_else(self):
-        """Revisión N1: los topes son atributos que systemd vuelve a aplicar (set-property, daemon-reload): el gate los
-        registra con el rol que pid 1 puede tocar; kill y freeze siguen con el de su unidad."""
+    def test_the_caps_have_their_own_role(self):
+        """Revisión N1: los topes de la unidad van con su propio rol (ROLE_LIMITS: Arx y, cuando puede con Arx, pid 1);
+        kill y freeze siguen con el de su unidad."""
         from arx.modules import bpflsm, selfprotect
         root = os.path.join(self.d, "cgroup")
         unit = os.path.join(root, "system.slice", "arx.service")
@@ -486,7 +486,7 @@ class LoweredCap(StateDir):
         got = selfprotect._arx_cgfiles(os.path.join(root, "system.slice"))
         role = {name: got.get(os.stat(os.path.join(unit, name)).st_ino) for name in os.listdir(unit)}
         self.assertEqual((role["cgroup.kill"], role["cgroup.freeze"]), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GUARD))
-        self.assertEqual((role["memory.high"], role["pids.max"]), (bpflsm.ROLE_GATE, bpflsm.ROLE_GATE))
+        self.assertEqual((role["memory.high"], role["pids.max"]), (bpflsm.ROLE_LIMITS, bpflsm.ROLE_LIMITS))
 
     def test_without_systemd_the_first_cap_it_saw(self):
         vitals.take_findings()
@@ -811,11 +811,11 @@ class CapsArxInstallsAndCapsAbove(StateDir):
                                                                  "pids.max")}
         self.assertNotIn(ino["memory.max"], got)                            # lo que kubelet escribe, no
         self.assertNotIn(ino["pids.max"], got)
-        self.assertEqual(got.get(ino["memory.high"]), bpflsm.ROLE_GATE)    # lo demás, sí
-        self.assertEqual(got.get(ino["memory.swap.max"]), bpflsm.ROLE_GATE)
-        self.assertEqual(got.get(os.stat(os.path.join(unit, "memory.max")).st_ino), bpflsm.ROLE_GATE)  # el suyo, sí
+        self.assertEqual(got.get(ino["memory.high"]), bpflsm.ROLE_SLICE_LIMITS)  # lo demás, sí
+        self.assertEqual(got.get(ino["memory.swap.max"]), bpflsm.ROLE_SLICE_LIMITS)
+        self.assertEqual(got.get(os.stat(os.path.join(unit, "memory.max")).st_ino), bpflsm.ROLE_LIMITS)  # el suyo, sí
         none = selfprotect._arx_cgfiles(sl, writer_mode="none")
-        self.assertEqual(none.get(ino["memory.max"]), bpflsm.ROLE_GATE)
+        self.assertEqual(none.get(ino["memory.max"]), bpflsm.ROLE_SLICE_LIMITS)
 
     def test_the_kernel_keeps_the_slice_caps_like_the_guards(self):
         from arx.modules import bpflsm, selfprotect
@@ -831,7 +831,7 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         role = {name: got.get(os.stat(os.path.join(sl, name)).st_ino) for name in os.listdir(sl)
                 if name != "arx.service"}
         self.assertEqual({role[n] for n in ("memory.high", "memory.max", "memory.swap.max", "pids.max")},
-                         {bpflsm.ROLE_GATE})                                     # solo pid 1 (y Arx)
+                         {bpflsm.ROLE_SLICE_LIMITS})                             # pid 1 (y Arx)
         self.assertEqual((role["cgroup.kill"], role["cgroup.freeze"]), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GUARD))
 
 

@@ -130,10 +130,17 @@ class _Gate(unittest.TestCase):
         self.records, self.sent, self.out = [], [], io.StringIO()
         accounts._forget_gate()
         self.addCleanup(accounts._forget_gate)      # lo que una prueba vio no lo hereda la siguiente (ni otro fichero)
+        # ni la llave de datos que dejara abierta otra prueba (selfprotect.prepare_gate): el Keeper la tomaría en vez
+        # de la suya (CI, con otro orden de las pruebas)
+        prepared = mock.patch.dict(selfprotect._PREPARED, {}, clear=True)
+        prepared.start()
+        self.addCleanup(prepared.stop)
         for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
                   mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
                   mock.patch.object(accounts, "_now", lambda: self.now),
                   mock.patch.object(selfprotect, "ask_gate", self.ask),
+                  # un gate que no contesta aquí es uno parado por la prueba: la orden no espera a que vuelva
+                  mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 0.0),
                   mock.patch.object(selfprotect, "_procs_of",
                                     lambda unit, root=None: [GUARD] if unit == "arx.service" else [GATE]),
                   mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": ""})):
@@ -153,8 +160,9 @@ class _Gate(unittest.TestCase):
 
     # ── el gate ──
     def start(self):
-        """Arranca el gate: su foto es lo que hay en disco AHORA."""
-        self.k = selfprotect.Keeper(config.load_config())
+        """Arranca el gate: su foto es lo que hay en disco AHORA (leído como lo lee el gate: el cargador estricto, sin tocar
+        el disco)."""
+        self.k = selfprotect.Keeper(selfprotect.read_config_capped())
         return self.k
 
     def ask(self, req, timeout=None, path=None, limit=None):

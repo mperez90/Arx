@@ -401,10 +401,10 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.sets, self.occupied = ["/sys/fs/bpf/arx-sec-1"], {"/sys/fs/bpf/arx-sec-1"}
         real = selfprotect.load_totp
 
-        def guarded(p=None, strict=False, key=None, open_key=True):
+        def guarded(p=None, strict=False, key=None, open_key=True, plain_ok=True, meta=None):
             if strict and not self.adopted:
                 raise selfprotect.TotpUnreadable("EPERM")
-            return real(p, strict, key, open_key)
+            return real(p, strict, key, open_key, plain_ok, meta)
         with mock.patch.object(selfprotect, "load_totp", guarded):
             self.start()
             self.assertTrue(self.k.totp_wait)
@@ -503,7 +503,8 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: True), \
                 mock.patch.object(selfprotect, "probe_outsider", lambda path: None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
-                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}):
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
             self.assertEqual(selfprotect.secrets_handover({"started": 5.0, "totp_wait": True}), [])
         self.assertEqual(calls, [(50, bpflsm.who_key(600, bpflsm.ROLE_GATE, 4000))])
         self.assertEqual([t["op"] for t in told if t["op"] != "secrets_state"],
@@ -522,9 +523,26 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 60 if p.endswith("/who") else 61), \
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: deleted.append(fd) or True), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n=0: {}), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
             selfprotect.guardian_leave_secrets()
         self.assertEqual(deleted, [60, 61])
+
+    def test_where_it_is_not_registered_it_asks_for_nothing_to_write(self):
+        """Lab de gatestop (reinstalar con permiso): el guardián sin registrar pedía «who» para escribir en cada vuelta y
+        el núcleo lo apuntaba como un intento ajeno (crítico). Ni para pasar el conjunto ni para dejar su registro."""
+        asked = []
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-9"]), \
+                mock.patch.object(bpflsm, "obj_get", lambda p, f=0: asked.append((p, f)) or 60), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: False), \
+                mock.patch.object(selfprotect, "_main_pid", lambda u: 600), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda u: ([], [])), \
+                mock.patch.object(selfprotect, "_gate_tampered", lambda pid: None), \
+                mock.patch.object(selfprotect, "_relay_holding", lambda: None), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            selfprotect.guardian_leave_secrets()
+            selfprotect._try_handover_locked({"started": 5.0, "totp_wait": True})
+        self.assertEqual([a for a in asked if not a[1]], [], "nada para escribir")
 
     def test_the_gate_down_with_the_file_there_is_critical(self):
         self.held_and_scrubbed()
@@ -658,11 +676,14 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertEqual(disk_secrets(), {})
 
     def test_a_version_that_keeps_them_in_the_gate_gets_nothing(self):
-        self.assertFalse(selfprotect.totp_back_for("0.1.2"))
-        self.assertFalse(selfprotect.totp_back_for("0.1.3"))
-        self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
-        self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
-        self.assertFalse(selfprotect.totp_back_for("nope"))
+        with mock.patch("arx.__version__", "0.1.2"):
+            self.assertFalse(selfprotect.totp_back_for("0.1.2"))
+            self.assertFalse(selfprotect.totp_back_for("0.1.3"))
+            self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
+            self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
+            self.assertFalse(selfprotect.totp_back_for("nope"))
+        with mock.patch("arx.__version__", "0.1.2rc4"):
+            self.assertFalse(selfprotect.totp_back_for("0.1.2rc4"))      # la que ya corre: los guarda el gate
 
     def test_without_the_permit_nobody_gets_them(self):
         self.held_and_scrubbed()
@@ -744,7 +765,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
-        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode"})   # tmpleak5
+        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para
@@ -877,7 +898,7 @@ class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):
         from arx.modules import gate
         text = gate.unit_text("/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz")
         for line in ("RuntimeDirectory=arx", "RuntimeDirectoryPreserve=yes", "ReadWritePaths=/var/lib/arx -/sys/fs/bpf",
-                     "TimeoutStopSec=5s", "WatchdogSignal=SIGKILL", "LimitMEMLOCK=infinity"):
+                     "TimeoutStopSec=15s", "WatchdogSignal=SIGKILL", "LimitMEMLOCK=infinity"):
             self.assertIn(line, text)
         self.assertNotIn("\nBindPaths=", text)
         self.assertNotIn("\nProtectKernelTunables=", text)

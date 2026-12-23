@@ -500,16 +500,18 @@ class TheGateRestarted(_Gate):
     def sweep(self):
         return selfprotect.keep_dropin(self.cfg)
 
-    def test_with_other_accounts_it_is_a_critical_alert(self):
+    def test_with_other_accounts_on_disk_it_keeps_its_own_and_warns(self):
         self.start()
         self.assertEqual([f["sev"] for f in self.sweep()], ["high"], "la primera vez: qué cuentas tomó (0.1.2, S3)")
         self.assertEqual(self.sweep(), [])
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
         self.assertEqual(self.sweep(), [], "el gate en marcha no la toma: nada que decir aquí (lo dice él)")
-        self.start().started += 5                       # systemctl restart arx-gate: foto nueva, la del disco
-        f = self.sweep()
-        self.assertEqual((f[0]["sev"], f[0]["kind"]), ("crit", "self_tamper"))
+        self.start().started += 5                       # systemctl restart arx-gate: sigue con las cuentas selladas
+        self.assertNotIn("intruso", self.k.accts["accounts"])
+        self.assertEqual([f["sev"] for f in self.sweep()], ["high"], "mismas cuentas que antes: el reinicio, en alto")
         self.assertEqual(self.sweep(), [], "una vez")
+        self.watch(after=selfprotect.START_GRACE_S + 1)
+        self.assertEqual([e["file"] for e in self.tampered() if e.get("while_stopped")], ["accounts"])
 
     def test_a_restart_with_the_same_accounts_is_high_not_critical(self):
         """Verificación S-N1: antes no decía nada; ahora un reinicio con el guardián corriendo se avisa en alto."""
