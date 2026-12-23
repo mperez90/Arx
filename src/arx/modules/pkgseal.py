@@ -990,9 +990,16 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     certs = anchor_certs(store, set(anchors))   # las de esta pasada (ya atadas: fijadas, selladas o aceptadas)
     _snap_certs[0] = certs
     _snap_left[0] = SNAPSHOT_PER_RUN
+    _apt_left[0] = APT_PER_RUN
+    _apt_ok[0] = status_path is None and STATUS == _REAL_STATUS and download
+    _nodeb.clear()
     wanted = {(inst[k]["name"], inst[k]["arch"], inst[k]["version"]) for k in todo}
     known: set = set()
-    records = aptchain.signed_records(certs, wanted, known) if todo and certs else {}
+    unsupported: dict = {}   # índices firmados en un formato que Arx no admite (se dice el repositorio, no el paquete)
+    records = aptchain.signed_records(certs, wanted, known, unsupported) if todo and certs else {}
+    if todo and certs:
+        store["indexes_unsupported"] = unsupported
+    served_by = {tuple(k): prefix for prefix, u in unsupported.items() for k in u.get("pkgs") or []}
     budget = _budget(store, now)
     verified = mismatched = 0
     before_recs = {k: pkgs[k] for k in todo}
@@ -1010,6 +1017,14 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         rec = dict(pkgs[key])
         rec["tried"] = int(now)
         changed = rec.pop("changed", None)
+        if lvl == "unavailable" and s["name"] in _nodeb:   # sin su .deb ni por apt: «sin comprobar», en el estado
+            rec["nodeb"] = _nodeb[s["name"]]
+        else:
+            rec.pop("nodeb", None)
+        if lvl is None and (s["name"], s["arch"], s["version"]) in served_by:
+            rec["idx"] = served_by[(s["name"], s["arch"], s["version"])]   # lo dice el aviso del índice, no el paquete
+        else:
+            rec.pop("idx", None)
         if lvl == "launchpad" and changed:
             # tercera revisión de L3 (T5): un manifiesto que cambió tras sellarse, sin cambiar de versión, solo se da
             # por bueno si es una reinstalación del .deb FIRMADO (lo que apt puede volver a bajar de un índice). Lo que
@@ -1143,13 +1158,24 @@ def update(record=None, now: float | None = None, download: bool = True, status_
 
 
 def waiting_lines(store: dict | None = None) -> list[str]:
-    """Lo que `arx status` dice al momento de las llaves que esperan a que su paquete se verifique (rev-pkgtofu2)."""
+    """Lo que `arx status` dice al momento de las llaves que esperan a que su paquete se verifique (rev-pkgtofu2) y de
+    los paquetes que siguen sin comprobar contra su .deb porque ni el espejo ni apt lo dieron."""
     store = load() if store is None else store
     out = []
     for fpr, info in sorted((store.get("keyring_wait") or {}).items()):
         files = ", ".join(info.get("files") or [])[:160]
         out.append(tr("package key    {fpr} waits for its package to be verified ({files}); until then Arx does not "
                       "use it", fpr=fpr[-16:], files=files))
+    for prefix, u in sorted((store.get("indexes_unsupported") or {}).items()):
+        if isinstance(u, dict):
+            out.append(tr("package index  {repo}: signed in a format Arx does not accept ({why}); what it installs is "
+                          "not checked against it", repo=u.get("repo") or prefix, why=u.get("why") or "?"))
+    nodeb = sorted((k, r.get("nodeb")) for k, r in (store.get("pkgs") or {}).items()
+                   if isinstance(r, dict) and r.get("nodeb") and r.get("lvl") in ("tofu", "pending"))
+    if nodeb:
+        out.append(tr("packages       {n} not checked against their .deb yet: neither the mirror nor apt gave it "
+                      "({why}): {pkgs}", n=len(nodeb), why=str(nodeb[0][1])[:120],
+                      pkgs=", ".join(k for k, _w in nodeb[:8]) + (" …" if len(nodeb) > 8 else "")))
     return out
 
 
@@ -1303,22 +1329,56 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
     except OSError:
         return "unavailable", None
     left = [budget[1]]
-    for r in recs:
-        dest = str(tmpdir / f"{r['sha256']}.deb")
-        got = aptchain.download(aptchain.release_urls(r["release"]), r["filename"], r["sha256"], r["size"], dest, left)
-        budget[1] = left[0]
-        if not got:
-            continue
-        try:
-            m = aptchain.deb_manifest(got)
-            if m and m["sha256"] == r["sha256"]:
-                return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
-        finally:
+    tries = [lambda r, dest: aptchain.download(aptchain.release_urls(r["release"]), r["filename"], r["sha256"],
+                                               r["size"], dest, left)]
+    if _apt_left[0] > 0 and _may_spawn():
+        # lo que el espejo no da (un repositorio con credenciales, como ESM): que lo baje apt, que es su dueño
+        tries.append(lambda r, dest: _apt_once(s, r, dest, left))
+    for attempt in tries:
+        for r in recs[:1] if attempt is not tries[0] else recs:
+            dest = str(tmpdir / f"{r['sha256']}.deb")
+            got = attempt(r, dest)
+            budget[1] = left[0]
+            if not got:
+                continue
             try:
-                os.unlink(got)
-            except OSError:
-                pass
+                m = aptchain.deb_manifest(got)
+                if m and m["sha256"] == r["sha256"]:
+                    _nodeb.pop(s["name"], None)
+                    return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+            finally:
+                try:
+                    os.unlink(got)
+                except OSError:
+                    pass
     return "unavailable", None
+
+
+APT_PER_RUN = 8                 # paquetes por pasada que se piden a apt (`apt-get download`) cuando el espejo no los da
+_apt_left = [APT_PER_RUN]
+_nodeb: dict = {}               # paquete → por qué no se pudo tener su .deb (ya pasado por redact), para el estado
+
+
+_apt_ok = [False]               # esta pasada es la del dpkg de esta máquina (update lo dice)
+
+
+def _may_spawn() -> bool:
+    """¿Se le puede pedir a apt? En el guardián (el gate no lanza procesos), como root y con el dpkg de esta máquina."""
+    try:
+        from arx.modules import pkgdb
+        return _apt_ok[0] and not pkgdb.NO_PROCESSES and hasattr(os, "geteuid") and os.geteuid() == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _apt_once(s: dict, r: dict, dest: str, left: list[int]) -> str | None:
+    from arx.modules import aptchain
+    _apt_left[0] -= 1
+    why: list = []
+    got = aptchain.apt_download(s["name"], s["version"], s["arch"], r["sha256"], r["size"], dest, left, why)
+    if not got:
+        _nodeb[s["name"]] = why[0] if why else "?"
+    return got
 
 
 def _self_statement(version: str, download: bool, rec: dict) -> tuple[str, tuple[bytes, str] | None]:
@@ -1678,8 +1738,8 @@ def findings(known=None) -> list[dict]:
                         "target": {"file": str(_path())}, "fp_key": "pkg_seal_tampered"})
     pending_old = []
     for key, rec in (store.get("pkgs") or {}).items():
-        if rec.get("lvl") == "pending" and not rec.get("bad") and isinstance(rec.get("at"), (int, float)) \
-                and time.time() - rec["at"] > PENDING_MAX_S:
+        if rec.get("lvl") == "pending" and not rec.get("bad") and not rec.get("idx") \
+                and isinstance(rec.get("at"), (int, float)) and time.time() - rec["at"] > PENDING_MAX_S:
             pending_old.append(key)
         bad = rec.get("bad") or {}
         item = _bad_item(key, rec)
@@ -1730,6 +1790,24 @@ def findings(known=None) -> list[dict]:
                         "why": tr("until then their checksum lists prove nothing; Arx needs their .deb (apt's cache, "
                                   "its spool or the mirror)"),
                         "target": {"packages": sorted(pending_old)[:50]}, "fp_key": "pkg_unverified"})
+    for prefix, u in sorted((store.get("indexes_unsupported") or {}).items()):
+        why = str(u.get("why") or "?")
+        item = f"index|{prefix}|{why}"
+        if item in known or not isinstance(u, dict):
+            continue
+        names = sorted({str(k[0]) for k in u.get("pkgs") or [] if k})
+        what = tr("OpenPGP v3 signatures") if why == "v3" else \
+            tr("signatures with {h}", h=why.partition(":")[2]) if why.startswith("hash:") else \
+            tr("{a} signatures", a=why.partition(":")[2]) if why.startswith("algo:") else why
+        out.append({"sev": "med", "kind": "pkg_index_unsupported", "set": "pkg_trust", "item": item,
+                    "detail": tr("the index of {repo} is signed with {what}, a format Arx does not accept: Arx does "
+                                 "not check against it what that repository installs{pkgs}", repo=u.get("repo") or prefix,
+                                 what=what, pkgs=(" (" + ", ".join(names[:8]) + ")" if names else "")),
+                    "why": tr("Arx accepts index signatures in the current OpenPGP format (v4 or v6, with SHA-2). Use "
+                              "a release of that repository signed that way (pkgs.k8s.io: a Kubernetes release stream "
+                              "that is still supported), or accept it with your account: arx accept"),
+                    "target": {"repo": u.get("repo") or prefix, "packages": names[:50]},
+                    "fp_key": f"pkg_index_unsupported|{prefix}"})
     for fpr, info in (store.get("untrusted_keys") or {}).items():
         if f"key|{fpr}" in known:
             continue

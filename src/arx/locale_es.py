@@ -9005,6 +9005,27 @@ ES = {
     "there to pass for another distribution)":
         "un servidor tiene las de su propia distribución; las demás quedan por mirar (una fuente añadida a mano, o "
         "llaves puestas ahí para pasar por otra distribución)",
+    "packages       {n} not checked against their .deb yet: neither the mirror nor apt gave it ({why}): {pkgs}":
+        "paquetes       {n} sin comprobar todavía contra su .deb: ni el espejo ni apt lo dieron ({why}): {pkgs}",
+    "package index  {repo}: signed in a format Arx does not accept ({why}); what it installs is not checked against it":
+        "índice         {repo}: firmado en un formato que Arx no admite ({why}); lo que instala no se comprueba "
+        "con él",
+    "OpenPGP v3 signatures":
+        "firmas OpenPGP v3",
+    "signatures with {h}":
+        "firmas con {h}",
+    "{a} signatures":
+        "firmas {a}",
+    "the index of {repo} is signed with {what}, a format Arx does not accept: Arx does not check against it what that "
+    "repository installs{pkgs}":
+        "el índice de {repo} está firmado con {what}, un formato que Arx no admite: Arx no comprueba con él lo que "
+        "instala ese repositorio{pkgs}",
+    "Arx accepts index signatures in the current OpenPGP format (v4 or v6, with SHA-2). Use a release of that "
+    "repository signed that way (pkgs.k8s.io: a Kubernetes release stream that is still supported), or accept it with "
+    "your account: arx accept":
+        "Arx admite firmas de índices en el formato actual de OpenPGP (v4 o v6, con SHA-2). Usa una versión de ese "
+        "repositorio firmada así (pkgs.k8s.io: una rama de Kubernetes que siga con soporte) o acéptalo con tu cuenta: "
+        "arx accept",
     "package key    {fpr} waits for its package to be verified ({files}); until then Arx does not use it":
         "llave de paquete {fpr} espera a que su paquete se verifique ({files}); hasta entonces Arx no la usa",
     "its package has not been verified against a signed index yet; Arx does not use it to verify anything until then, "
