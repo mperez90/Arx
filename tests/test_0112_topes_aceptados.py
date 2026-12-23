@@ -5,7 +5,7 @@
   · solo de un estado que se comprueba se toman;
   · su drop-in es de Arx solo con lo que aceptó el gate: lo ven así el guardián al barrer y el sello de las unidades;
   · el guardián mantiene sus propios topes con lo aceptado;
-  · el hilo de topes del gate respeta lo que escribe otro y solo actúa dentro de su unidad;
+  · el hilo de topes del gate quita los topes puestos al slice de Arx y solo actúa dentro de su unidad;
   · la orden espera a que systemd los aplique antes de cerrar la ventana."""
 import os
 import shutil
@@ -158,7 +158,7 @@ class TheGuardKeepsWhatWasAccepted(_Env):
                 mock.patch.object(selfprotect, "dropin_limits", self.at), \
                 mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: [os.path.dirname(self.at(unit))]), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([], [])), \
-                mock.patch.object(selfprotect, "keep_slices", lambda floor, **k: ([], [])), \
+                mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
                 mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
                 mock.patch.object(gate, "keep_own_limits", lambda limits, *a, **k: kept.append(limits) or []):
@@ -192,20 +192,20 @@ class TheGatesLimitsThread(_Env):
                 f.write(value)
             fd = os.open(path, os.O_RDWR)
             self.addCleanup(os.close, fd)
-            held.fds[("system.slice", name)] = fd
+            held.fds[("arx.slice", name)] = fd
         return held
 
     def read(self, name):
         with open(os.path.join(self.d, name), "rb") as f:
             return f.read().strip()
 
-    def test_what_another_writes_is_left(self):
+    def test_a_limit_on_arxs_slice_is_taken_off(self):
         held = self.files(("memory.high", "memory.max"))
-        want = 1 << 30
-        out = held.keep({"memory.high": want, "memory.max": want}, skip={"memory.high"})
-        self.assertEqual(out, ["system.slice/memory.max=1048576"])
-        self.assertEqual(self.read("memory.high"), b"1048576")
-        self.assertEqual(self.read("memory.max"), str(want).encode())
+        wrote = []
+        with mock.patch.object(gate.os, "pwrite", lambda fd, data, off: wrote.append(data) or len(data)):
+            out = held.keep()
+        self.assertEqual(sorted(out), ["arx.slice/memory.high=1048576", "arx.slice/memory.max=1048576"])
+        self.assertEqual(wrote, [b"max", b"max"])
 
     def keeper(self):
         return SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, auth={},
@@ -213,15 +213,15 @@ class TheGatesLimitsThread(_Env):
 
     def test_outside_its_unit_it_does_nothing(self):
         kept = []
-        held = SimpleNamespace(in_unit=False, floor={"memory.max": 1}, skip=set(),
-                               keep=lambda *a: self.fail("fuera de su unidad no repone"), refresh=lambda acc: None)
+        held = SimpleNamespace(in_unit=False, keep=lambda: self.fail("fuera de su unidad no repone"),
+                               refresh=lambda: None)
         with mock.patch.object(gate, "keep_own_limits", lambda *a, **k: kept.append(a) or ["x"]):
             self.assertEqual(gate._keep_limits(self.keeper(), held), [])
         self.assertEqual(kept, [])
 
     def test_inside_its_unit_it_keeps_them(self):
         kept = []
-        held = SimpleNamespace(in_unit=True, floor={}, skip=set(), keep=lambda *a: [], refresh=lambda acc: None)
+        held = SimpleNamespace(in_unit=True, keep=lambda: [], refresh=lambda: None)
         with mock.patch.object(gate, "keep_own_limits", lambda *a, **k: kept.append(a) or []):
             gate._keep_limits(self.keeper(), held)
         self.assertEqual(len(kept), 1)

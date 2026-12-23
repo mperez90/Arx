@@ -1546,8 +1546,9 @@ def in_unit_cgroup(cg: str | None, unit: str) -> bool:
     return cg == legacy and systemd_unit_cgroup(unit) == legacy
 
 
-def _unit_root(unit: str, root: str = CGROUP) -> str:
+def _unit_root(unit: str, root: str | None = None) -> str:
     """El slice en que está ahora esa unidad de Arx: el suyo o, mientras systemd la tiene ahí, system.slice."""
+    root = root or CGROUP
     if root == CGROUP and systemd_unit_cgroup(unit) == _unit_cgroup(unit, LEGACY_CGROUP):
         return LEGACY_CGROUP
     return root
