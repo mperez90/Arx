@@ -535,15 +535,16 @@ class ThePackage(unittest.TestCase):
         with open(os.path.join(ROOT, "packaging", name), encoding="utf-8") as f:
             return f.read()
 
-    def test_the_gate_stops_after_the_guard_and_with_its_drop_in_lifted(self):
+    def test_the_gate_stops_after_the_guard_with_its_drop_in_in_place(self):
         for name in ("build-deb.sh", "build-rpm.sh"):
             s = self.read(name)
             i_guard = s.index("guard_left=1")
             i_dropin = s.index("GD=/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf")
-            i_stop = s.index("systemctl stop arx-gate.service", i_dropin)
+            i_stop = s.index("arx_stop_unit arx-gate.service", i_dropin)
             self.assertLess(i_guard, i_dropin, name)
             self.assertLess(i_dropin, i_stop, name)
             self.assertIn("open the window first:  sudo arx protect unlock", s[i_dropin:i_stop])
+            self.assertNotIn("arx_dropin_off", s, name)       # el drop-in no se quita para parar
             self.assertIn("arx-gate.service.d/50-arx-protect.conf", s[s.index("arx-gate.service /etc/systemd"):])
 
     def test_needrestart_leaves_arxs_units_alone(self):
@@ -1053,13 +1054,13 @@ exit 0
     def test_with_the_guard_leaving_for_the_package_the_gate_goes_after_it(self):
         r, calls = self.preinst("active", "active")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(os.path.exists(self.gd))
+        self.assertTrue(os.path.exists(self.gd))                 # el drop-in no se quita nunca
         self.assertLess(calls.index("stop arx.service"), calls.index("stop arx-gate.service"))
 
     def test_a_gate_that_is_not_running_does_not_hold_it(self):
         r, calls = self.preinst("inactive", "inactive")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(os.path.exists(self.gd))
+        self.assertTrue(os.path.exists(self.gd))
 
     def test_needrestart_leaves_arxs_units_alone(self):
         import subprocess

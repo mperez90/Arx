@@ -224,9 +224,17 @@ case "$1" in
     u=$(unit "$last")
     case "$*" in
       *"-p ActiveState -p MainPID"*) echo "ActiveState=$(state "$u")"; echo "MainPID=$(cat "$FAKE/$u.main" 2>/dev/null || echo 0)" ;;
+      *"-p RefuseManualStop"*) [ -f "$FAKE/../etc/systemd/system/$u.d/50-arx-protect.conf" ] && echo yes || echo no ;;
       *) state "$u" ;;
     esac ;;
-  stop) for a in "$@"; do [ "$a" = stop ] || stop1 "$(unit "$a")"; done ;;
+  stop)
+    for a in "$@"; do
+      [ "$a" = stop ] && continue
+      u=$(unit "$a")
+      # como systemd: una parada a mano de una unidad con RefuseManualStop=yes se niega
+      if [ -f "$FAKE/../etc/systemd/system/$u.d/50-arx-protect.conf" ]; then echo "refused $u" >> "$FAKE/calls"; exit 1; fi
+      stop1 "$u"
+    done ;;
   start) for a in "$@"; do [ "$a" = start ] || echo active > "$FAKE/$(unit "$a").state"; done ;;
   disable)
     case "$*" in *--now*) for a in "$@"; do case "$a" in disable|--now) ;; *) stop1 "$(unit "$a")" ;; esac; done ;; esac ;;
@@ -242,6 +250,17 @@ case "$*" in
   "service uninstall") exit "$(cat "$FAKE/uninstall.rc" 2>/dev/null || echo 0)" ;;
   "authorize-upgrade --check upgrade"*) exit "$(cat "$FAKE/arx.check.rc" 2>/dev/null || echo 0)" ;;
 esac
+exit 0
+"""
+    SYSTEMD_RUN = r"""#!/bin/sh
+echo "systemd-run $*" >> "$FAKE/calls"
+for a in "$@"; do
+  case "$a" in Conflicts=*) u=${a#Conflicts=}
+    if [ -f "$FAKE/$u.refuse" ]; then echo failed > "$FAKE/$u.state"
+    else echo inactive > "$FAKE/$u.state"; rm -f "$FAKE/cg/system.slice/$u/cgroup.procs"; fi
+    echo "conflict-stop $u" >> "$FAKE/calls" ;;
+  esac
+done
 exit 0
 """
     DPKG = '#!/bin/sh\n[ "$1" = --compare-versions ] && [ "$3" = gt ] && exit 0\nexit 1\n'
@@ -272,7 +291,7 @@ exec "$REAL_PY" "$@"
             with open(p, "w") as f:
                 f.write("[Unit]\nRefuseManualStop=yes\n")
         for name, text in (("systemctl", self.SYSTEMCTL), ("arx", self.ARX), ("dpkg", self.DPKG),
-                           ("python3", self.PYTHON)):
+                           ("python3", self.PYTHON), ("systemd-run", self.SYSTEMD_RUN)):
             with open(os.path.join(self.bin, name), "w") as f:
                 f.write(text)
             os.chmod(os.path.join(self.bin, name), 0o755)
@@ -366,14 +385,22 @@ class TheDebUpgrade(_Scripts):
         self.assertFalse(self.exists("run/arx/package-transaction"))
         self.assertEqual(self.state("arx.service"), "active")
 
-    def test_an_accepted_upgrade_stops_the_guardian_and_then_the_gate(self):
+    def test_an_accepted_upgrade_stops_the_guardian_and_then_the_gate_without_removing_the_dropins(self):
         r, calls = self.preinst()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertLess(calls.index("arx authorize-upgrade --check stop"), calls.index("stop arx.service"))
-        self.assertLess(calls.index("stop arx.service"), calls.index("stop arx-gate.service"))
-        self.assertFalse(os.path.exists(self.dropin))
+        self.assertLess(calls.index("arx authorize-upgrade --check stop"), calls.index("conflict-stop arx.service"))
+        self.assertLess(calls.index("conflict-stop arx.service"), calls.index("conflict-stop arx-gate.service"))
+        self.assertTrue(os.path.exists(self.dropin) and os.path.exists(self.gdropin))   # nunca se quitan
+        self.assertFalse([c for c in calls if c.startswith("refused")], calls)
         self.assertTrue(self.exists("run/arx/package-upgrade-active"))
-        self.assertTrue(self.exists("run/arx/pkg-dropins/arx.service.d"))
+
+    def test_without_selfprotection_it_is_a_plain_stop(self):
+        os.unlink(self.dropin)
+        os.unlink(self.gdropin)
+        r, calls = self.preinst()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stop arx.service", calls)
+        self.assertFalse([c for c in calls if c.startswith("systemd-run")], calls)
 
     def test_a_guardian_left_in_its_cgroup_is_not_stopped(self):
         """systemctl stop vuelve con 0 y systemd da la unidad por parada, pero su proceso sigue en el cgroup."""
@@ -384,7 +411,7 @@ class TheDebUpgrade(_Scripts):
         self.assertIn("keeps running", r.stderr)
         self.assertTrue(os.path.exists(self.dropin), "la autoprotección vuelve tal cual")
         self.assertFalse(self.exists("run/arx/package-upgrade-active"))
-        self.assertNotIn("stop arx-gate.service", calls)
+        self.assertNotIn("conflict-stop arx-gate.service", calls)
 
     def test_a_main_process_that_is_still_there_is_not_stopped(self):
         self.put("arx.service.refuse", "")
@@ -407,14 +434,13 @@ class TheDebUpgrade(_Scripts):
         self.assertEqual(self.state("arx.service"), "active")
         self.assertFalse(self.exists("run/arx/package-upgrade-active"))
 
-    def test_postrm_puts_back_what_the_preinst_set_aside(self):
+    def test_after_an_aborted_upgrade_the_dropins_are_where_they_were(self):
         r, _calls = self.preinst()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(os.path.exists(self.dropin))
-        r, _calls = self.run_script(deb_script("postrm"), "abort-upgrade", "0.1.2")
+        r, calls = self.run_script(deb_script("postrm"), "abort-upgrade", "0.1.2")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(self.dropin) and os.path.exists(self.gdropin))
-        self.assertFalse(self.exists("run/arx/pkg-dropins"))
+        self.assertEqual(self.state("arx.service"), "active")
 
     def test_an_arx_that_does_not_know_the_question_is_not_asked(self):
         self.put("arx.help", "usage: arx authorize-upgrade [--check {upgrade,remove}]\n")
@@ -434,7 +460,7 @@ class TheDebUpgrade(_Scripts):
         r, calls = self.preinst()
         self.assertEqual(r.returncode, 1)
         self.assertIn("governed by Arx accounts", r.stderr)
-        self.assertNotIn("stop arx.service", calls)
+        self.assertNotIn("conflict-stop arx.service", calls)
 
     def test_a_stop_already_under_way_has_to_end_for_real(self):
         self.put("arx.service.state", "deactivating")
@@ -470,7 +496,7 @@ class TheTwelveWordsAreSaidBefore(_Scripts):
         self.put("tpm", "counter")
         r, calls = self.preinst(tty="n\n")
         self.assertEqual(r.returncode, 1)
-        self.assertNotIn("stop arx.service", calls)
+        self.assertNotIn("conflict-stop arx.service", calls)
         with open(os.path.join(self.d, "tty")) as f:
             self.assertIn("Go on with the upgrade?", f.read())
         self.setUp()
@@ -478,14 +504,14 @@ class TheTwelveWordsAreSaidBefore(_Scripts):
         self.put("tpm", "counter")
         r, calls = self.preinst(tty="y\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("stop arx.service", calls)
+        self.assertIn("conflict-stop arx.service", calls)
 
     def test_said_and_accepted_beforehand_it_goes_on_without_a_terminal(self):
         self.governed()
         self.put("tpm", "counter")
         r, calls = self.preinst(env_extra={"ARX_UPGRADE_RECOVER": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("stop arx.service", calls)
+        self.assertIn("conflict-stop arx.service", calls)
 
     def test_nothing_is_said_when_it_is_not_the_case(self):
         for tpm in ("none", "sealed", "unknown"):
@@ -620,8 +646,8 @@ class TheRpmUpgrade(_Scripts):
     def test_an_accepted_upgrade_stops_the_guardian_and_then_the_gate(self):
         r, calls = self.pre()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertLess(calls.index("arx authorize-upgrade --check stop"), calls.index("stop arx.service"))
-        self.assertLess(calls.index("stop arx.service"), calls.index("stop arx-gate.service"))
+        self.assertLess(calls.index("arx authorize-upgrade --check stop"), calls.index("conflict-stop arx.service"))
+        self.assertLess(calls.index("conflict-stop arx.service"), calls.index("conflict-stop arx-gate.service"))
 
     def test_a_guardian_left_in_its_cgroup_is_not_stopped(self):
         self.put("arx.service.refuse", "")
@@ -629,7 +655,7 @@ class TheRpmUpgrade(_Scripts):
         r, calls = self.pre()
         self.assertEqual(r.returncode, 1)
         self.assertTrue(os.path.exists(self.dropin))
-        self.assertNotIn("stop arx-gate.service", calls)
+        self.assertNotIn("conflict-stop arx-gate.service", calls)
 
     def test_a_gate_that_keeps_running_starts_the_guardian_again_here(self):
         """En rpm no hay vuelta atrás que lo arranque: lo que el %pre paró, lo vuelve a arrancar él."""

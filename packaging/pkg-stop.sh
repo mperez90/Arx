@@ -2,7 +2,6 @@
 # build-deb.sh and build-rpm.sh in place of their placeholder line: POSIX sh, no percent sign, no backquote.
 # systemctl stop exits 0 also when a process refused the stop and keeps running (systemd gives up and calls the
 # unit stopped): what counts is what is left, never that exit code.
-ARX_DROPINS_SAVED=/run/arx/pkg-dropins
 
 # arx_unit_gone UNIT: 0 if systemd does not have it running, it has no main process and nothing is left in its cgroup
 # (nor in the cgroups below it); what cannot be read does not count as stopped
@@ -21,35 +20,20 @@ arx_unit_gone() {
   return 0
 }
 
-# arx_stop_unit UNIT: stop it and say whether it really stopped
+# arx_stop_unit UNIT: stop it and say whether it really stopped. Under self-protection the unit refuses a manual stop
+# (RefuseManualStop=yes, its drop-in), and the drop-in is never removed for this: the stop goes through a dependency, a
+# transient unit that conflicts with it (systemd stops it as for any conflict, ExecStop and ExecStopPost included), and
+# the running process decides as always (the package's window, vouched by the gate). Bounded in time.
 arx_stop_unit() {
-  systemctl stop "$1" 2>/dev/null || true
+  arx_to=""; command -v timeout >/dev/null 2>&1 && arx_to="timeout -k 5 330"
+  if [ "$(systemctl show -p RefuseManualStop --value "$1" 2>/dev/null)" = yes ] && command -v systemd-run >/dev/null 2>&1
+  then
+    $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
+      -p DefaultDependencies=no -p Conflicts="$1" -p After="$1" /bin/true 2>/dev/null || true
+  else
+    $arx_to systemctl stop "$1" 2>/dev/null || true
+  fi
   arx_unit_gone "$1"
-}
-
-# arx_dropin_off FILE: the self-protection drop-in, set aside (a copy in /run/arx) so that a stop can go through
-arx_dropin_off() {
-  [ -f "$1" ] || return 0
-  mkdir -p "$ARX_DROPINS_SAVED"
-  cp -p "$1" "$ARX_DROPINS_SAVED/$(basename "$(dirname "$1")")"
-  rm -f "$1"
-  systemctl daemon-reload 2>/dev/null || true
-}
-
-# arx_dropins_back: the drop-ins set aside, back where they were (an upgrade that does not go on leaves things as they
-# were)
-arx_dropins_back() {
-  [ -d "$ARX_DROPINS_SAVED" ] || return 0
-  for arx_f in "$ARX_DROPINS_SAVED"/*; do
-    [ -f "$arx_f" ] || continue
-    arx_t="/etc/systemd/system/$(basename "$arx_f")/50-arx-protect.conf"
-    if [ ! -f "$arx_t" ]; then
-      mkdir -p "$(dirname "$arx_t")"
-      cp -p "$arx_f" "$arx_t"
-    fi
-  done
-  rm -rf "$ARX_DROPINS_SAVED"
-  systemctl daemon-reload 2>/dev/null || true
 }
 
 # arx_stop_verdict: before stopping anything, what the running guardian will decide when this package asks

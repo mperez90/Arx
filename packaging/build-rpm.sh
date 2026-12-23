@@ -181,10 +181,9 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
       mkdir -p /run/arx
       : > "\$MARK"
       : > /run/arx/planned-stop
-      arx_dropin_off /etc/systemd/system/arx.service.d/50-arx-protect.conf
+      # la autoprotección niega `systemctl stop` y su drop-in no se quita nunca: arx_stop_unit para por un conflicto
       if ! arx_stop_unit arx.service; then
         rm -f "\$MARK"
-        arx_dropins_back
         refuse "arx: Arx's guardian did not stop for this upgrade and keeps running: nothing was replaced"
       fi
       rm -f /run/arx/planned-stop
@@ -198,7 +197,6 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
     if [ "\$guard_left" != 1 ] && [ "\$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
       refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
-    arx_dropin_off "\$GD"
   fi
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
@@ -207,11 +205,10 @@ $GATE_RESCUE_B64
 ARXRESCUE
   then :
   else
-    systemctl stop arx-gate.service 2>/dev/null || true
+    arx_stop_unit arx-gate.service || true
   fi
   if ! arx_unit_gone arx-gate.service; then
     # el gate sigue (negó su parada): nada se sustituye, y el guardián que se paró aquí vuelve a arrancar aquí
-    arx_dropins_back
     if [ "\$guard_left" = 1 ]; then
       systemctl start arx-gate.service 2>/dev/null || true
       systemctl start arx.service 2>/dev/null && rm -f "\$MARK"

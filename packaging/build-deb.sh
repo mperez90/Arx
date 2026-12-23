@@ -182,12 +182,10 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
       mkdir -p /run/arx
       : > "$MARK"
       : > /run/arx/planned-stop
-      # B4: la autoprotección niega `systemctl stop`; para actualizar se aparta (refresh-maintenance la devuelve; si
-      # la actualización no sigue, vuelve tal cual) y el guardián acepta la parada al ver la marca y la transacción
-      arx_dropin_off /etc/systemd/system/arx.service.d/50-arx-protect.conf
+      # B4: la autoprotección niega `systemctl stop` y su drop-in no se quita nunca: arx_stop_unit para la unidad por
+      # un conflicto, y el guardián acepta la parada al ver la marca y la transacción (que avala el gate)
       if ! arx_stop_unit arx.service; then
         rm -f "$MARK"
-        arx_dropins_back
         refuse "arx: Arx's guardian did not stop for this upgrade and keeps running: nothing was replaced"
       fi
       # stop es síncrono: si ExecStopPost no la consumió (auto-restart), no puede tragarse una parada posterior.
@@ -203,7 +201,6 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
     if [ "$guard_left" != 1 ] && [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
       refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
-    arx_dropin_off "$GD"
   fi
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
@@ -212,11 +209,10 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
 ARXRESCUE
   then :
   else
-    systemctl stop arx-gate.service 2>/dev/null || true
+    arx_stop_unit arx-gate.service || true
   fi
   if ! arx_unit_gone arx-gate.service; then
     # el gate sigue (negó su parada): nada se sustituye; el guardián que se paró vuelve con el postrm (abort-upgrade)
-    arx_dropins_back
     echo "arx: Arx's gate did not stop for this upgrade and keeps running: nothing was replaced" >&2
     rm -f /run/arx/package-transaction
     exit 1
@@ -393,8 +389,7 @@ set -e
 # así que se vuelve a arrancar el Arx que corría. Al venir de ≤0.0.8, su postinst abort-upgrade no lo haría.
 @ARX_PKG_STOP@
 case "$1" in abort-upgrade|abort-install) rm -f /run/arx/package-transaction /run/arx/planned-stop ;; esac
-# 0.1.2: lo que el preinst apartó para parar (los drop-ins de la autoprotección), de vuelta tal cual
-if [ "$1" = "abort-upgrade" ]; then arx_dropins_back || true; fi
+# 0.1.2: el Arx que se paró para la actualización, otra vez en marcha (los drop-ins de la autoprotección no se quitan)
 if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d /run/systemd/system ]; then
   # el gate antes que el guardián, como al arrancar
   [ -f /etc/systemd/system/arx-gate.service ] && systemctl start arx-gate.service 2>/dev/null || true
