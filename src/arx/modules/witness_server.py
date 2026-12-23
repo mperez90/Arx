@@ -331,6 +331,7 @@ class Witness:
             if public:
                 a["public"] = public
             self.agents[aid] = a
+            seen = self._seen_before(aid, host[:128])
             self._save()
             self.alert(a, "med", None, tr("now under this witness (paired{again})",
                                           again=tr(" again") if old else ""))
@@ -354,8 +355,33 @@ class Witness:
             if public and public.get("ok") and not public.get("complete"):
                 self.event(a, tr("checking the incident log history before this pairing: {n} of {t} certificates",
                                  n=public.get("checked_n", 0), t=public.get("total", 0)))
-        return 200, {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness",
-                     **({"console": True} if self.console is not None else {})}
+        out = {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness",
+               **({"console": True} if self.console is not None else {})}
+        if seen is not None:
+            # 0.1.2 (gatesign): lo que este testigo vio del Arx anterior de ese host, firmado con su llave propia y atado a
+            # este emparejamiento (código, la pública nueva y el pin de este testigo)
+            try:
+                from arx import ed25519
+                from arx.modules import gatesign
+                own_pin = pin_of(tls_paths(self.base)[0])
+                statement = {"ctx": gatesign.SEEN_CTX, "code": str(body.get("code") or "").strip().upper(), "pub": pub,
+                             "pin": own_pin, "host": host[:128], "seen": seen}
+                msg = gatesign.seen_statement(statement["code"], pub, own_pin, host[:128], seen)
+                out["seen"], out["seen_sig"] = statement, ed25519.sign(sign_key(self.base), msg).hex()
+            except (OSError, ValueError):
+                pass
+        return 200, out
+
+    def _seen_before(self, aid: str, host: str) -> dict | None:
+        """The last agent with that host name that is not this one: what this witness saw of it (and of its end)."""
+        prev = [v for x, v in self.agents.items() if x != aid and isinstance(v, dict) and v.get("host") == host]
+        if not prev:
+            return None
+        last = max(prev, key=lambda v: float(v.get("last_rx") or 0))
+        rem = last.get("removed") if isinstance(last.get("removed"), dict) else {}
+        return {"agent": last.get("id"), "status": last.get("status"), "permit": rem.get("permit") is True,
+                "who": rem.get("who"), "at": rem.get("at"), "last_rx": last.get("last_rx"),
+                "witness": os.uname().nodename if hasattr(os, "uname") else "witness"}
 
     def _public_history(self, body: dict) -> dict | None:
         """L3-2 y revisión C1/A6: lo anterior a emparejarse. Con la pública inicial del sello público (`public`) y sus
@@ -644,8 +670,26 @@ class Witness:
                 self.event(a, tr("Arx stopped during the declared pause"))
             elif why == "uninstall":
                 a["status"] = "uninstalled"
-                self.alert(a, "med", None, tr("Arx was uninstalled. If it wasn't you, someone with root on that "
-                                              "server is removing its defense."))
+                rem = p.get("removed") if isinstance(p.get("removed"), dict) else None
+                if rem is not None and p.get("signer") == "gate":
+                    # 0.1.2 (gatesign): el gate de ese servidor firmó que se quita con permiso (o, sin cuentas, que lo
+                    # quita root con su paquete)
+                    a["removed"] = {"permit": True, "who": printable(str(rem.get("who") or ""))[:32] or None,
+                                    "used_at": rem.get("used_at"), "boot_id": rem.get("boot_id"), "at": _iso(now)}
+                    if rem.get("who"):
+                        self.alert(a, "med", None, tr("Arx was uninstalled with the permit of {who}.",
+                                                      who=printable(str(rem.get("who")))[:32]))
+                    else:
+                        self.alert(a, "med", None, tr("Arx was uninstalled. If it wasn't you, someone with root on "
+                                                      "that server is removing its defense."))
+                elif p.get("signer") == "gate":
+                    # su gate firma los latidos y no dio ese permiso: una retirada sin permiso
+                    a["removed"] = {"permit": False, "at": _iso(now)}
+                    self.alert(a, "crit", None, tr("Arx was UNINSTALLED without a permit: its gate did not vouch for "
+                                                   "the removal. Someone with root may be removing its defense."))
+                else:
+                    self.alert(a, "med", None, tr("Arx was uninstalled. If it wasn't you, someone with root on that "
+                                                  "server is removing its defense."))
             elif why == "witness_removed":
                 a["status"] = "removed"
                 self.alert(a, "med", None, tr("it stopped using this witness (arx witness remove)"))
@@ -1314,7 +1358,40 @@ def ensure_cert(base: Path | None = None) -> str:
             raise RuntimeError(tr("could not create the witness certificate with openssl: {e}",
                                   e=(r.stderr or "").strip()[:200]))
         os.chmod(key, 0o600)
+    sign_key(base)   # 0.1.2 (gatesign): su llave propia, junto al certificado
     return pin_of(cert)
+
+
+def sign_key_path(base: Path | None = None) -> Path:
+    return (base or base_dir()) / "tls" / "sign.key"
+
+
+def sign_key(base: Path | None = None) -> bytes:
+    """0.1.2 (gatesign): the witness's own Ed25519 key (0600, made once): with it the witness signs what it saw of a
+    host's earlier Arx when that host pairs again. Its public half goes with the pin in `arx witness pair`."""
+    path = sign_key_path(base)
+    try:
+        with open(path, "rb") as f:
+            raw = bytes.fromhex(f.read().decode("ascii").strip())
+        if len(raw) == 32:
+            return raw
+    except (FileNotFoundError, ValueError, UnicodeDecodeError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = secrets.token_bytes(32)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write((raw.hex() + "\n").encode("ascii"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return raw
+
+
+def sign_public(base: Path | None = None) -> str:
+    from arx import ed25519
+    return ed25519.public_key(sign_key(base)).hex()
 
 
 def pin_of(cert: Path) -> str:
@@ -1645,10 +1722,11 @@ def print_pair(base: Path | None = None, url_hint: str | None = None) -> int:
         return 1
     code = new_code(base)
     pin = pin_of(cert)
+    key = sign_public(base)
     host = url_hint or f"https://{os.uname().nodename}:{DEFAULT_PORT}"
     print(tr("One-time pairing code (15 minutes): {code}", code=code))
     print(tr("On the server to protect, run:"))
-    print(f"  arx witness add {host} --pin {pin} --code {code}")
+    print(f"  arx witness add {host} --pin {pin} --code {code} --key {key}")
     print(tr("  (use the address at which that server reaches this one)"))
     return 0
 

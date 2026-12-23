@@ -1,0 +1,544 @@
+"""0.1.2 · gatesign: the signing keys of Arx (witness.key, node.key, logchain.key, logchain.sign) live with the gate.
+The gate signs for the guardian, for the ExecStopPost of arx.service and for the CLI with an account permission, only the
+kinds of message it expects and with their fields checked; the pinned set lists the keys; the incident log waits for
+the gate and loses nothing; the witness tells a removal with a permit from one without it and vouches for it when the
+host pairs again.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import base64  # noqa: E402
+import json  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import config, consensus, ed25519, statefile, tpmseal  # noqa: E402
+from arx.modules import gatesign, logchain, peers, response, selfprotect, witness  # noqa: E402
+from arx.modules import witness_cli as wcli  # noqa: E402
+from arx.modules import witness_server as ws  # noqa: E402
+from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
+
+STOP = 3333
+BOOT = "6c0b2f7e-1d2a-4c55-9a7e-6a1f0e2d3c4b"
+STARTED = {GUARD: 1_700_000_100.0, CLI: 1_700_000_200.0, STOP: 1_700_000_300.0}
+
+
+class _Signed(_Gate):
+    """A gate with its signer, its keys in a state directory of the test, and processes that ask it."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(gatesign._HELD.__setitem__, 0, gatesign._HELD[0])
+        gatesign._HELD[0] = True
+        self.addCleanup(gatesign._PUBS.clear)
+        self.addCleanup(gatesign._AUTH.clear)
+        gatesign._PUBS.clear()
+        gatesign._AUTH.clear()
+        logchain._gate_changed()
+        self.addCleanup(logchain._gate_changed)
+        for p in (mock.patch.object(gatesign, "proc_started", lambda pid: STARTED.get(pid)),
+                  mock.patch.object(gatesign, "_boot_id", lambda: BOOT),
+                  mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: pid == STOP),
+                  mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: GUARD
+                                    if unit == "arx.service" else None),
+                  mock.patch.object(tpmseal, "available", lambda: False)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.start()
+        self.k.signer = gatesign.Signer(self.k)
+        self.addCleanup(self.k.signer.close)
+
+    def beat(self, pid=GUARD, source="service", state="running", **extra):
+        pub = ed25519.public_key(self.k.signer.seed(gatesign.WITNESS)).hex()
+        return {"v": 1, "type": "beat", "agent": witness.agent_id(pub), "source": source, "pid": pid,
+                "started": STARTED[pid], "boot_id": BOOT, "state": state, "hseq": 1, "why": None, "entries": [],
+                **extra}
+
+    def sign(self, beat, pid=GUARD):
+        self.pid = pid
+        return self.ask({"op": "sign_beat", "data": {"beat": beat}, **gatesign._AUTH})
+
+    def grant(self, perm, action):
+        creds = self.login("mperez", KEY, perm=perm, action=action, creds=True)
+        self.assertIsNotNone(creds)
+        gatesign.set_auth(creds.gate)
+
+
+class TheGateSignsHeartbeats(_Signed):
+    def test_the_guardian_gets_its_beat_signed_over_what_the_gate_read(self):
+        b = self.beat()
+        r = self.sign(b)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["add"], {"signer": "gate"})
+        pub = bytes.fromhex(ed25519.public_key(self.k.signer.seed(gatesign.WITNESS)).hex())
+        self.assertTrue(ed25519.verify(pub, consensus.canonical({**b, **r["add"]}), bytes.fromhex(r["sig"])))
+
+    def test_through_the_client_the_beat_opens_with_the_public_key(self):
+        self.pid = GUARD
+        sealed = gatesign.seal_beat(self.beat())
+        got = consensus.unseal(sealed, gatesign.pubs()[gatesign.WITNESS])
+        self.assertEqual((got or {}).get("signer"), "gate")
+
+    def test_a_beat_that_is_not_the_callers_is_not_signed(self):
+        cases = {"pid": {**self.beat(), "pid": CLI}, "started": {**self.beat(), "started": 5.0},
+                 "boot": {**self.beat(), "boot_id": "otro"}, "source": self.beat(source="cli"),
+                 "state": self.beat(state="stopped"), "agent": {**self.beat(), "agent": "0" * 32},
+                 "hseq": {**self.beat(), "hseq": 0}, "entries": {**self.beat(), "entries": [1]}}
+        for why, b in cases.items():
+            r = self.sign(b)
+            self.assertFalse(r["ok"], why)
+            self.assertEqual(r["why"], why)
+
+    def test_what_only_the_gate_says_is_not_taken_from_the_caller(self):
+        for extra in ({"removed": {"what": "remove"}}, {"signer": "gate"}):
+            r = self.sign({**self.beat(), **extra})
+            self.assertEqual((r["ok"], r["why"]), (False, "beat"))
+
+    def test_a_process_with_no_role_and_no_permission_gets_nothing(self):
+        r = self.sign(self.beat(pid=CLI, source="cli"), pid=CLI)
+        self.assertEqual((r["ok"], r["why"]), (False, "who"))
+
+    def test_the_cli_signs_with_the_permission_of_its_own_command(self):
+        self.pid = CLI
+        self.grant("maintain", "witness test")
+        self.assertTrue(self.sign(self.beat(pid=CLI, source="cli"), pid=CLI)["ok"])
+        r = self.sign(self.beat(pid=CLI, source="cli", state="stopped", why="witness_removed"), pid=CLI)
+        self.assertEqual((r["ok"], r["why"]), (False, "who"))      # quitar un testigo pide «configure»
+        self.pid = CLI
+        self.grant("configure", "witness remove")
+        self.assertTrue(self.sign(self.beat(pid=CLI, source="cli", state="stopped", why="witness_removed"),
+                                  pid=CLI)["ok"])
+
+    def test_a_permission_for_another_command_does_not_sign_beats(self):
+        self.pid = CLI
+        self.grant("configure", "witness add")
+        r = self.sign(self.beat(pid=CLI, source="cli"), pid=CLI)
+        self.assertEqual((r["ok"], r["why"]), (False, "who"))
+
+    def test_the_last_beat_of_a_removal_with_a_permit_says_so(self):
+        self.k.permits["remove"] = {"what": "remove", "by": "mperez", "until": time.time() + 600,
+                                    "used_at": time.time() - 5}
+        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            r = self.sign(self.beat(pid=STOP, source="stop", state="stopped", why="uninstall"), pid=STOP)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["add"]["removed"]["who"], "mperez")
+            self.assertEqual(r["add"]["removed"]["boot_id"], BOOT)
+            other = self.sign(self.beat(pid=STOP, source="stop", state="stopped", why="shutdown"), pid=STOP)
+            self.assertNotIn("removed", other["add"])
+        self.k.permits["remove"]["used_at"] = None
+        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            r = self.sign(self.beat(pid=STOP, source="stop", state="stopped", why="uninstall"), pid=STOP)
+        self.assertNotIn("removed", r["add"])
+
+
+class TheGateSignsNodeMessages(_Signed):
+    def obj(self, **kw):
+        node = ed25519.public_key(self.k.signer.seed(gatesign.NODE)).hex()
+        return {"ctx": "arx-beat-v1", "net": "arx-net", "at": int(time.time()), "node": node, **kw}
+
+    def node(self, obj, pid=GUARD):
+        self.pid = pid
+        return self.ask({"op": "sign_node", "data": {"obj": obj}, **gatesign._AUTH})
+
+    def test_only_the_kinds_of_message_a_node_sends(self):
+        self.assertTrue(self.node(self.obj())["ok"])
+        self.assertEqual(self.node(self.obj(ctx="arx-witness-pair"))["why"], "ctx")
+        self.assertEqual(self.node(self.obj(node="ab" * 32))["why"], "node")
+        self.assertEqual(self.node(self.obj(at=int(time.time()) - 7200))["why"], "at")
+
+    def test_a_vote_is_signed_for_its_juror(self):
+        node = ed25519.public_key(self.k.signer.seed(gatesign.NODE)).hex()
+        v = {"ctx": "arx-vote-v1", "net": "arx-net", "at": int(time.time()), "juror": node}
+        self.assertTrue(self.node(v)["ok"])
+
+    def test_the_cli_needs_the_permission_of_a_sync(self):
+        self.assertEqual(self.node(self.obj(), pid=CLI)["why"], "who")
+        self.pid = CLI
+        self.grant("configure", "network sync")
+        self.assertTrue(self.node(self.obj(), pid=CLI)["ok"])
+
+    def test_through_consensus_the_seal_opens_with_the_node_key(self):
+        self.pid = GUARD
+        sealed = consensus.node_seal(self.obj())
+        self.assertIsNotNone(consensus.unseal(sealed, consensus.node_public()))
+        self.assertIsNone(peers.identity()["secret"])
+
+
+class TheLogIsSealedByTheGate(_Signed):
+    def setUp(self):
+        super().setUp()
+        self.pid = GUARD
+        self.path = Path(os.environ["ARX_STATE_DIR"]) / "incidents.jsonl"
+
+    def test_a_chain_sealed_by_the_gate_is_the_chain_its_key_verifies(self):
+        t = [time.time()]
+        with mock.patch.object(logchain.time, "time", lambda: t[0]):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": -1})
+            a = logchain.anchor()                     # el guardián: la llave de la época de ahora
+            for i in range(6):
+                t[0] += logchain.LINE_EPOCH_S + logchain.HOT_EPOCH_S + 1
+                logchain.append(self.path, {"kind": "incident", "sev": "high" if i % 2 else "low", "n": i})
+        kinds = [json.loads(x).get("kind") for x in self.path.read_bytes().split(b"\n") if x]
+        self.assertIn("log_epoch", kinds)
+        self.assertGreater(logchain._load_state()["ep"], a["ep"])
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            rep = logchain.verify(self.path, anchor_key=(a["id"], a["ep"], bytes.fromhex(a["key"])))
+            pub = logchain.verify_public(self.path, pk0=logchain.public_anchor()["pk0"])
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep["mac_ok"], rep["sealed"])
+        self.assertTrue(pub["ok"], pub)
+
+    def test_verify_here_asks_the_gate_for_the_epoch_of_now(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        rep = logchain.verify(self.path)
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertGreaterEqual(rep["mac_ok"], 1)
+        raw = self.path.read_bytes().replace(b'"sev": "low"', b'"sev": "info"')
+        self.path.write_bytes(raw)
+        rep = logchain.verify(self.path)
+        self.assertFalse(rep["ok"])
+
+    def test_only_the_guardian_or_the_stop_of_its_unit_move_the_keys(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        ep = logchain._gate_state(fresh=True)["ep"]
+        for pid in (CLI, 7777):
+            self.pid = pid
+            for op, extra in (("lc_seal", {"data": {"ep": ep, "seq": 0, "head": "0" * 64, "kd2": None,
+                                                    "items": [[{"kind": "x"}, None]]}}),
+                              ("lc_evolve", {"ep": ep}), ("lc_genesis", {}), ("lc_anchor", {}),
+                              ("lc_cert", {"id": "a", "seq": 0, "head": "h", "ep": 1, "keep": "k"})):
+                self.assertEqual(self.ask({"op": op, **extra})["why"], "who", (pid, op))
+        self.pid = STOP
+        st = logchain._load_state()
+        r = self.ask({"op": "lc_seal", "data": {"ep": ep, "seq": st["seq"], "head": st["head"], "kd2": st.get("kd2"),
+                                                "items": [[{"kind": "x"}, None]]}})
+        self.assertTrue(r["ok"], r)
+
+    def test_the_anchor_for_the_cli_needs_configure(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        self.pid = CLI
+        self.grant("maintain", "witness test")
+        self.assertEqual(logchain.anchor(), {})
+        self.pid = CLI
+        self.grant("configure", "log anchor")
+        a = logchain.anchor()
+        self.assertEqual(len(a.get("key") or ""), 64)
+
+    def test_the_check_is_open_to_anyone_with_a_cap(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        body = logchain.parse(self.path.read_bytes().split(b"\n")[-2])
+        self.pid = CLI
+        self.assertEqual(self.ask({"op": "lc_check", "data": {"bodies": [body]}})["checks"], [True])
+        forged = {**body, "sev": "crit"}
+        self.assertEqual(self.ask({"op": "lc_check", "data": {"bodies": [forged]}})["checks"], [False])
+        with mock.patch.object(gatesign, "CHECK_PER_MIN", 3):
+            self.k.signer.checks.clear()
+            got = [self.ask({"op": "lc_check", "data": {"bodies": [body]}}).get("why") for _ in range(4)]
+            self.assertEqual(got[-1], "cap")
+            self.pid = GUARD
+            self.assertTrue(all(self.ask({"op": "lc_check", "data": {"bodies": [body]}})["ok"] for _ in range(5)))
+
+    def test_a_seal_for_another_epoch_is_refused(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        st = logchain._load_state()
+        ep = logchain._gate_state(fresh=True)["ep"]
+        r = self.ask({"op": "lc_seal", "data": {"ep": ep + 1, "seq": st["seq"], "head": st["head"], "kd2": None,
+                                                "items": [[{"kind": "x"}, None]]}})
+        self.assertEqual((r["ok"], r["why"]), (False, "ep"))
+
+
+class NotReadOutsideTheGate(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        os.environ["ARX_STATE_DIR"] = str(self.d / "s")
+        os.environ["ARX_CONFIG_DIR"] = str(self.d / "c")
+        (self.d / "s").mkdir()
+        (self.d / "c").mkdir()
+        self.addCleanup(gatesign._HELD.__setitem__, 0, gatesign._HELD[0])
+        logchain._gate_changed()
+        self.addCleanup(logchain._gate_changed)
+
+    def test_a_key_the_kernel_does_not_let_open_is_not_a_missing_key(self):
+        path = self.d / "s" / "witness.key"
+        path.write_text("ab" * 32 + "\n", encoding="ascii")
+        signer = gatesign.Signer(None)
+        self.addCleanup(signer.close)
+        real = os.open
+
+        def denied(p, *a, **kw):
+            if str(p).endswith(("witness.key", "logchain.key")):
+                raise PermissionError(1, "Operation not permitted", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(gatesign.os, "open", denied):
+            with self.assertRaises(gatesign.Waiting):
+                signer.seed(gatesign.WITNESS)
+        self.assertEqual(path.read_text(encoding="ascii"), "ab" * 32 + "\n")
+        with mock.patch.object(logchain.os, "open", denied):
+            with self.assertRaises(PermissionError):
+                logchain._read_key_file()
+
+    def test_with_the_key_denied_here_the_log_does_not_start_over(self):
+        gatesign._HELD[0] = False
+        log = self.d / "s" / "incidents.jsonl"
+        logchain.append(log, {"kind": "incident", "sev": "low"})
+        chain = logchain._load_state()["id"]
+        real = os.open
+
+        def denied(p, *a, **kw):
+            if str(p).endswith("logchain.key"):
+                raise PermissionError(1, "Operation not permitted", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(logchain.os, "open", denied):
+            with self.assertRaises(PermissionError):
+                logchain.append(log, {"kind": "incident", "sev": "low"})
+        self.assertEqual(logchain._load_state()["id"], chain)
+        self.assertNotIn(b"log_chain_restart", log.read_bytes())
+
+    def test_held_where_the_gate_is_installed_or_says_so(self):
+        gatesign._HELD[0] = None
+        unit = self.d / "arx-gate.service"
+        with mock.patch.object(gatesign, "_gate_unit", lambda: str(unit)):
+            self.assertFalse(gatesign.held())
+            unit.write_text("[Unit]\n", encoding="ascii")
+            self.assertTrue(gatesign.held())
+            unit.unlink()
+            config.write_json(self.d / "s" / "gate-auth.json", {"keys": {"held": True}})
+            self.assertTrue(gatesign.held())
+            signer = gatesign.Signer(None)
+            try:
+                self.assertFalse(gatesign.held())    # el gate mismo las lee
+            finally:
+                signer.close()
+
+    def test_without_the_gate_no_beat_goes_out(self):
+        gatesign._HELD[0] = True
+        config.save_config({"witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32}]}})
+        sent = []
+        with mock.patch.object(selfprotect, "ask_gate", lambda *a, **kw: None), \
+                mock.patch.object(witness, "post", lambda *a, **kw: sent.append(a) or {"ok": True}):
+            out = witness.beat_once()
+        self.assertEqual(sent, [])
+        self.assertIn("gate", str(out["https://w.example:8445"].get("last_error")))
+
+
+class TheLogWaitsForTheGate(_Signed):
+    def setUp(self):
+        super().setUp()
+        self.pid = GUARD
+        self.path = Path(os.environ["ARX_STATE_DIR"]) / "incidents.jsonl"
+        p = mock.patch.object(config, "_degrade", [True])
+        p.start()
+        self.addCleanup(p.stop)
+        for name in ("_queue", "_qindex"):
+            v = getattr(logchain, name)
+            self.addCleanup(v.clear)
+            v.clear()
+        self.addCleanup(logchain._gate_wait.update, since=None, unsealed=0, waited=0)
+        response.record({"kind": "incident", "sev": "low", "n": -1})   # la cadena ya existe
+
+    def lines(self):
+        return [json.loads(x) for x in self.path.read_bytes().split(b"\n") if x]
+
+    def test_lines_wait_in_order_and_none_is_lost(self):
+        gate = self.k
+        self.k = None                                   # el gate no contesta
+        for i in range(3):
+            self.assertEqual(logchain.record(self.path, {"kind": "incident", "sev": "low", "n": i}), {"queued": True})
+        self.assertEqual([x.get("n") for x in self.lines() if x.get("kind") == "incident"], [-1])
+        t = time.time() + logchain.GATE_WAIT_S + 1
+        with mock.patch.object(logchain.time, "time", lambda: t):
+            response.record({"kind": "incident", "sev": "low", "n": 3})
+        unsealed = [x.get("n") for x in self.lines() if x.get("kind") == "incident" and
+                    set(x.get(logchain.FIELD) or {}) == {"error"}]
+        self.assertEqual(unsealed, [0, 1, 2])
+        self.k = gate                                   # vuelve
+        response.record({"kind": "incident", "sev": "low", "n": 4})
+        got = [x for x in self.lines() if x.get("kind") in ("incident", "log_gate_late")]
+        self.assertEqual([x.get("n") for x in got if x.get("kind") == "incident"], [-1, 0, 1, 2, 3, 4])
+        self.assertIn("log_gate_late", [x.get("kind") for x in got])
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            rep = logchain.verify(self.path)
+        self.assertTrue(rep["ok"], rep["problems"])
+
+    def test_more_than_the_queue_holds_goes_out_unsealed(self):
+        self.k = None
+        with mock.patch.object(logchain, "QUEUE_MAX", 2):
+            for i in range(5):
+                response.record({"kind": "incident", "sev": "low", "n": i})
+        self.assertLessEqual(len(logchain._queue), 2)
+        self.assertEqual([x.get("n") for x in self.lines() if x.get("kind") == "incident"][1:], [0, 1, 2])
+
+    def test_outside_the_service_a_line_does_not_wait(self):
+        self.k = None
+        with mock.patch.object(config, "_degrade", [False]):
+            response.record({"kind": "incident", "sev": "low", "n": 9})
+        last = self.lines()[-1]
+        self.assertEqual((last.get("n"), set(last.get(logchain.FIELD) or {})), (9, {"error"}))
+
+
+class TheSetListsTheKeys(_Signed):
+    def test_the_signing_keys_go_beside_the_secrets(self):
+        for name in gatesign.KEY_FILES:
+            (Path(os.environ["ARX_STATE_DIR"]) / name).write_bytes(b"x")
+        with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 7), \
+                mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev):
+            got = self.k._keys_guard()
+            self.assertEqual(len(got), 4)
+            self.assertTrue(got <= self.k._extra_guard())
+            calls = []
+            self.k.sec = mock.Mock(files=set(), set_files=lambda f: calls.append(set(f)))
+            self.k.totp_inode = None
+            with mock.patch.object(selfprotect.Keeper, "_registered", lambda s: True):
+                self.k._sync_extra()
+        self.assertTrue(calls and got <= calls[0])
+
+    def test_walkers_of_the_state_leave_them_alone(self):
+        for name in gatesign.KEY_FILES:
+            self.assertTrue(statefile._guarded_name(name), name)
+            self.assertTrue(statefile.lookup(name).kernel_guarded, name)
+
+
+class WhatTheWitnessSaw(_Signed):
+    def setUp(self):
+        super().setUp()
+        self.base = Path(self.tmp) / "w"
+        self.alerts = []
+        self.w = ws.Witness(self.base, notify_fn=self.alerts.append, quiet=True)
+        for p in (mock.patch.object(ws, "pin_of", lambda cert: "cd" * 32),
+                  mock.patch.object(witness, "post", self.route)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def route(self, url, pin, path, obj, timeout=10):
+        obj = json.loads(json.dumps(obj))
+        status, out = (self.w.pair(obj, "192.0.2.1") if path == "/v1/pair" else self.w.beat(obj))
+        return {**out, "_status": status, "ok": out.get("ok", status == 200)}
+
+    def stopped(self, why, **add):
+        sec = self.k.signer.seed(gatesign.WITNESS)
+        pub = ed25519.public_key(sec).hex()
+        p = {**self.beat(pid=STOP, source="stop", state="stopped", why=why), "hseq": 7, **add}
+        return {"agent": witness.agent_id(pub), "sealed": consensus.seal(p, sec)}
+
+    def paired(self):
+        self.pid = CLI
+        self.grant("configure", "witness add")
+        r = witness.pair("https://w.example:8445", "cd" * 32, ws.new_code(self.base), wkey=ws.sign_public(self.base))
+        self.assertTrue(r["ok"], r)
+        return r
+
+    def test_a_removal_the_gate_vouches_for_is_not_critical(self):
+        r = self.paired()
+        a = self.w.agents[r["agent"]]
+        a["last"] = {"pid": GUARD, "started": 1.0, "state": "running"}
+        rem = {"what": "remove", "who": "mperez", "used_at": 1.0, "boot_id": BOOT}
+        self.assertEqual(self.w.beat(self.stopped("uninstall", signer="gate", removed=rem))[0], 200)
+        self.assertTrue(self.w.agents[r["agent"]]["removed"]["permit"])
+        self.assertNotIn("SIN permiso", " ".join(self.alerts))
+
+    def test_a_removal_its_gate_did_not_vouch_for_is_critical(self):
+        r = self.paired()
+        self.w.beat(self.stopped("uninstall", signer="gate"))
+        self.assertFalse(self.w.agents[r["agent"]]["removed"]["permit"])
+        self.assertTrue(any("sin permiso" in t.lower() for t in self.alerts), self.alerts)
+
+    def test_pairing_again_the_witness_signs_what_it_saw(self):
+        r = self.paired()
+        self.w.agents[r["agent"]].update(status="uninstalled", removed={"permit": True, "who": "mperez",
+                                                                         "at": "2026-12-20T00:00:00+00:00"})
+        self.k.signer.cache.clear()
+        for name in ("witness.key", "node.key"):
+            (Path(os.environ["ARX_STATE_DIR"]) / name).unlink()   # una instalación nueva: llaves nuevas
+        gatesign._PUBS.clear()
+        self.k.auth_seal = "previous"
+        again = self.paired()
+        self.assertEqual((again.get("seen") or {}).get("verdict"), "reinstalled")
+        self.assertEqual(self.k.auth_seal, "reinstalled")
+        self.assertIn("self_state_reinstalled", self.events())
+
+    def test_the_gate_checks_what_the_witness_signed(self):
+        self.pid = CLI
+        self.grant("configure", "witness add")
+        pub = ed25519.public_key(self.k.signer.seed(gatesign.WITNESS)).hex()
+        seen = {"status": "uninstalled", "permit": True}
+        st = {"ctx": gatesign.SEEN_CTX, "code": "AB", "pub": pub, "pin": "cd" * 32, "host": "h", "seen": seen}
+        good = ed25519.sign(ws.sign_key(self.base), gatesign.seen_statement("AB", pub, "cd" * 32, "h", seen)).hex()
+        req = {"op": "sign_seen", "wkey": ws.sign_public(self.base), "pin": "cd" * 32, "sig": good, "statement": st,
+               **gatesign._AUTH}
+        self.k.auth_seal = "previous"
+        self.assertEqual(self.ask({**req, "pin": "ef" * 32})["why"], "bound")
+        self.assertEqual(self.ask({**req, "sig": "00" * 64})["why"], "sig")
+        self.assertEqual(self.ask({**req, "statement": {**st, "pub": "ab" * 32}})["why"], "bound")
+        self.assertEqual(self.k.auth_seal, "previous")
+        self.assertEqual(self.ask(req)["verdict"], "reinstalled")
+        self.assertEqual(self.ask({k: v for k, v in req.items() if k not in ("grant", "word")})["why"], "who")
+
+    def test_only_a_previous_installation_removed_with_a_permit_becomes_a_reinstall(self):
+        self.k.auth_seal = "previous"
+        self.assertEqual(self.k.witness_saw({"status": "uninstalled", "permit": False}), "previous")
+        self.assertEqual(self.k.witness_saw({"status": "stopped", "permit": True}), "previous")
+        self.k.auth_seal = "ok"
+        self.assertEqual(self.k.witness_saw({"status": "uninstalled", "permit": True}), "ok")
+        self.k.auth_seal = "previous"
+        self.assertEqual(self.k.witness_saw({"status": "uninstalled", "permit": True}), "reinstalled")
+
+
+class TheCliAsksForThePermission(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        os.environ["ARX_STATE_DIR"] = str(self.d / "s")
+        os.environ["ARX_CONFIG_DIR"] = str(self.d / "c")
+        (self.d / "s").mkdir()
+        (self.d / "c").mkdir()
+        config.save_config({"witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32}]}})
+        self.asked = []
+        p = mock.patch("arx.accounts.authorize_creds", lambda perm, action, **kw: self.asked.append((perm, action)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_cli(self, *argv):
+        import argparse
+        parser = argparse.ArgumentParser()
+        wcli.register(parser.add_subparsers(dest="cmd"))
+        args = parser.parse_args(list(argv))
+        with mock.patch.object(witness, "pair", side_effect=AssertionError("paired")), \
+                mock.patch.object(witness, "beat_once", side_effect=AssertionError("beat")), \
+                mock.patch("sys.stdout"):
+            return wcli.run(args) if argv[0] == "witness" else wcli.run_log(args)
+
+    def test_each_signing_command_asks_for_its_permission(self):
+        self.assertEqual(self.run_cli("witness", "add", "https://w.example:8445", "--pin", "ab" * 32,
+                                      "--code", "AAAA"), 1)
+        self.assertEqual(self.run_cli("witness", "test"), 1)
+        self.assertEqual(self.run_cli("log", "anchor"), 1)
+        self.assertEqual(self.asked, [("configure", "witness add"), ("maintain", "witness test"),
+                                      ("configure", "log anchor")])
+
+    def test_a_sync_now_with_the_keys_in_the_gate_asks_for_configure(self):
+        with mock.patch.object(gatesign, "_HELD", [True]), mock.patch.object(os, "geteuid", lambda: 0), \
+                mock.patch.object(peers, "participate", side_effect=AssertionError("synced")), \
+                mock.patch("sys.stdout"):
+            self.assertEqual(peers.cli(["sync"]), 1)
+        self.assertEqual(self.asked, [("configure", "network sync")])
+
+
+if __name__ == "__main__":
+    unittest.main()

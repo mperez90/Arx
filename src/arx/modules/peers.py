@@ -101,10 +101,10 @@ def x25519_secret() -> bytes:
 
 
 def identity() -> dict:
-    from arx import ed25519
-    sec = consensus.node_secret()
+    """The node's identity: its public key and its X25519 pair. 0.1.2 (gatesign): the node key itself is not read here
+    (the gate signs: consensus.node_seal); `secret` is None."""
     xs = x25519_secret()
-    return {"secret": sec, "node": ed25519.public_key(sec).hex(), "x_secret": xs,
+    return {"secret": None, "node": consensus.node_public(), "x_secret": xs,
             "x25519": sealbox.x25519(xs, sealbox.BASE).hex()}
 
 
@@ -164,7 +164,8 @@ def _http_get(url: str, timeout: int = TIMEOUT_S) -> bytes:
 
 def _send(s: dict, ident: dict, path: str, obj: dict, post=None) -> tuple[int, dict]:
     """Un sobre firmado al Worker: {node, payload, sig}."""
-    body = {"node": ident["node"], **consensus.seal(obj, ident["secret"])}
+    body = {"node": ident["node"], **(consensus.seal(obj, ident["secret"]) if ident.get("secret")
+                                      else consensus.node_seal(obj))}
     return (post or _http_post)(f"{s['worker']}/{path}", body)
 
 
@@ -223,7 +224,7 @@ def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None 
     if s["participate"]:   # 0.1.2 · lim-confianza (L3-3): el compromiso de las series que ve este host (beaconstats)
         try:
             from arx.modules import beacon
-            root = beacon.obs_commit(ident["secret"], int(now))
+            root = beacon.obs_commit(ident.get("secret"), int(now))
         except Exception:  # noqa: BLE001 - el latido sale igual sin compromiso
             root = None
         if root:
@@ -972,6 +973,16 @@ def cli(args: list[str]) -> int:
         if os.geteuid() != 0:
             print(tr("Needs root (sudo)."))
             return 1
+        from arx.modules import gatesign
+        if gatesign.held():
+            # 0.1.2 (gatesign): la llave de red la tiene el gate; firma por esta orden con el permiso de una cuenta
+            from arx import accounts
+            creds = accounts.authorize_creds("configure", "network sync")
+            if creds is None:
+                print(tr("The guardian syncs with the Arx network on its own cycle; a sync now needs an account with "
+                         "«configure»."))
+                return 1
+            gatesign.set_auth(creds.gate)
         if _running.is_set():
             return 0
         _running.set()

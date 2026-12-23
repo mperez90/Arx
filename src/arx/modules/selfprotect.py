@@ -72,7 +72,7 @@ REQUEST_SMALL = 16384      # lo que vale para cualquiera (revisión de gatefix, 
 # aparte. La cabecera (una línea de hasta REQUEST_SMALL) dice la operación, el pase y el tamaño; el gate comprueba el pase
 # y solo entonces pide el cuerpo. Un cuerpo cada vez (BODIES_MAX), de hasta BODY_MAX bytes y BODY_MIB de memoria una vez
 # leído (heavy_max la descuenta del MemoryMax de la unidad).
-BODY_OPS = ("base", "wrote")
+BODY_OPS = ("base", "wrote", "sign_beat", "sign_node", "lc_seal", "lc_check")   # 0.1.2 (gatesign): lo que firma el gate
 BODY_MAX = 16 << 20
 BODY_MIB = 64
 BODIES_MAX = 1
@@ -1903,6 +1903,9 @@ class Keeper:
         if self.totp_inode is not None:
             with contextlib.suppress(OSError):
                 self._sync_generation()
+        else:
+            with contextlib.suppress(OSError):
+                self._sync_extra()
         if self.totp_wait:
             self._load_held()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
@@ -2075,7 +2078,67 @@ class Keeper:
     def _extra_guard(self) -> set:
         """Lo que el conjunto fijado guarda además del fichero de los secretos (en cada set_files): tpm-auth.key (U2).
         Otras llaves del estado que solo lee el gate se suman aquí, con la misma forma (inodo, dispositivo, generación)."""
-        return self._auth_guard()
+        return self._auth_guard() | self._keys_guard()
+
+    def witness_saw(self, seen: dict, wkey: str | None = None, pin: str | None = None) -> str | None:
+        """0.1.2 (gatesign): a witness that watched the earlier Arx of this server says, signed with its own key (checked
+        by the signer), that it was removed with a permit. A start that found only «previous» (an earlier installation
+        it cannot check) becomes «reinstalled» (high); what it takes from the disk does not change (prudent stays).
+        The verdict now."""
+        verdict = getattr(self, "auth_seal", None)
+        if not (isinstance(seen, dict) and seen.get("status") == "uninstalled" and seen.get("permit") is True):
+            return verdict
+        if verdict != "previous":
+            return verdict
+        self.auth_seal = "reinstalled"
+        if isinstance(getattr(self, "sealed", None), dict):
+            self.sealed["verdict"] = "reinstalled"
+        self._event("self_state_reinstalled", file="gate-auth.json", by=str(seen.get("who") or "")[:32] or None,
+                    witness=str(seen.get("witness") or "")[:64] or None, wkey=str(wkey or "")[:64] or None,
+                    removed_at=seen.get("at"))
+        return "reinstalled"
+
+    def _keys_guard(self) -> set:
+        """0.1.2 (gatesign): the signing keys (witness.key, node.key, logchain.key, logchain.sign) in the pinned set:
+        only the registered gate (or the relay) opens them. {(device, inode, generation)} of those that exist; the
+        generation is read once per inode, with the file open (the gate reads it)."""
+        from arx.modules import bpflsm, gatesign
+        known = self.__dict__.setdefault("_keys_gen", {})
+        out = set()
+        for name in gatesign.KEY_FILES:
+            path = config.state_dir() / name
+            try:
+                st = os.stat(path, follow_symlinks=False)
+            except OSError:
+                known.pop(name, None)
+                continue
+            if st.st_mode & 0o170000 != 0o100000:   # un fichero normal, no un enlace ni otra cosa
+                continue
+            hit = known.get(name)
+            if hit and hit[0] == (st.st_dev, st.st_ino):
+                out.add(hit[1])
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            except OSError:
+                continue
+            try:
+                fst = os.fstat(fd)
+                key = (bpflsm.kernel_dev_of(fd, fst.st_dev), fst.st_ino, bpflsm.file_generation(fd))
+            finally:
+                os.close(fd)
+            known[name] = ((fst.st_dev, fst.st_ino), key)
+            out.add(key)
+        return out
+
+    def _sync_extra(self) -> None:
+        """0.1.2 (gatesign): without the accounts' secrets file, the set still lists what _extra_guard says (the
+        signing keys, tpm-auth.key), and follows a key file that is made anew."""
+        if self.sec is None or self.totp_inode is not None or not self._registered():
+            return
+        want = self._extra_guard()
+        if want and want != set(getattr(self.sec, "files", None) or ()):
+            self.sec.set_files(want)
 
     def _auth_guard(self) -> set:
         """rev-gatepin14 (U2): tpm-auth.key en el conjunto fijado (la abre solo el gate registrado o el relevo, también
@@ -4326,6 +4389,10 @@ class Keeper:
             return "body"
         if is_service(pid):
             return None
+        signer = getattr(self, "signer", None)
+        if req.get("op") in ("sign_beat", "sign_node", "lc_seal", "lc_check"):
+            # 0.1.2 (gatesign): el ExecStopPost de arx.service, o la CLI con el permiso de esa firma
+            return None if signer is not None and signer.body_ok(req.get("op"), req, pid) else "skip"
         with self.state_lock:
             return None if self._grant(req.get("grant"), pid) is not None else "skip"
 
@@ -4376,6 +4443,10 @@ class Keeper:
             # rev-gatepin14 (U2): el llavero de los cebos (canaryecho) lo sella y lo abre el gate, el único que lee
             # tpm-auth.key. Solo para el guardián; fuera del cerrojo del estado (el TPM tarda)
             reply = ring_answer(req) if is_service_now(pid) else {"ok": False, "why": "guardian"}
+        elif op in _SIGN_OPS and getattr(self, "signer", None) is not None:
+            # 0.1.2 (gatesign): las llaves que firman lo que Arx dice de sí mismo; el firmante decide quién y qué (fuera
+            # del cerrojo del estado: comprobar al ExecStopPost le pregunta a systemd)
+            reply = self.signer.answer(op, req, pid)
         elif op == "authored" and is_service(pid):
             # B101: el guardián pregunta por un inodo (fuera del cerrojo del estado: puede esperar a que el gate lea su
             # cola hasta el cierre de ese fichero)
@@ -4733,6 +4804,10 @@ class Keeper:
             self.auth["totp_prints"] = [p for p in d["totp_prints"] if isinstance(p, dict)][-2:]
         # tmpleak4: las llaves que aún tienen que reaprender su contador (de un arranque que no pudo recuperarlo); solo
         # endurece, así que vale también de un estado que no se puede comprobar
+        # 0.1.2 (gatesign): que el gate tiene las llaves que firman, y sus públicas: solo endurece (los demás procesos no
+        # vuelven a leerlas), así que vale también de un estado que no se puede comprobar
+        if isinstance(d.get("keys"), dict) and d["keys"].get("held") is True:
+            self.auth["keys"] = {k: v for k, v in d["keys"].items() if k in ("held", "witness", "node")}
         rl = d.get("sk_relearn")
         if isinstance(rl, dict):
             ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
@@ -5123,7 +5198,8 @@ class Keeper:
                      **({"tpm_origins": self.auth["tpm_origins"]} if isinstance(self.auth.get("tpm_origins"), dict)
                         else {}),
                      **({"totp_prints": self.auth["totp_prints"]} if isinstance(self.auth.get("totp_prints"), list)
-                        else {})}
+                        else {}),
+                     **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {})}
             nv = getattr(self, "_auth_nv", None)
             ending = nv is not None and getattr(self, "_nv_episode", False)
             d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
@@ -6139,6 +6215,9 @@ def reseal_cmd() -> int:
 RELAY_SOCK = "/run/arx/gate-relay.sock"
 # 0.1.2 (gatepin, revisión M5): sin gate que conteste, el relevo de una actualización atiende las cuentas con los secretos
 # que sujeta (el mismo verificador que el gate: selfprotect.Keeper, solo estas órdenes)
+_SIGN_OPS = frozenset(("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign_obs", "sign_seen", "lc_state",
+                       "lc_seal", "lc_check", "lc_evolve", "lc_genesis", "lc_sign_start", "lc_cert", "lc_promote",
+                       "lc_discard", "lc_anchor"))   # gatesign.OPS
 RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names",
              "grant_check", "secrets_state")
 RELAY_SERVED = RELAY_OPS + ("relay_proof",)   # lo que atiende el socket del relevo (relay_proof: el reto, R2)
@@ -8108,6 +8187,22 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("Arx's files change only through Arx. If it was you, make it yours:  sudo arx "
                                   "protect adopt  · if it was not:  sudo arx protect revert"),
                         "fp_key": f"self_tamper|state|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_state_reinstalled":   # 0.1.2 (gatesign): el testigo vio quitar el Arx anterior con permiso
+            out.append({"sev": "high", "kind": "self_tamper", "item": "gate-auth.json",
+                        "detail": tr("Arx was installed again on this server: the witness {w} saw the earlier Arx "
+                                     "removed with the permit of {by}; self-protection still takes from the disk only "
+                                     "what does not loosen it", w=e.get("witness") or "?", by=e.get("by") or "root"),
+                        "why": tr("if you reinstalled it, this is expected: make the configuration yours with  sudo "
+                                  "arx protect adopt"),
+                        "fp_key": f"self_tamper|reinstalled|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_key_replaced":   # 0.1.2 (gatesign): una llave que firma apareció distinta de la que tenía
+            out.append({"sev": "crit", "kind": "self_tamper", "item": str(e.get("key") or "?")[:40],
+                        "detail": tr("Arx's signing key {key} is not the one its gate held: it was deleted or "
+                                     "replaced, and the gate {how}", key=str(e.get("key") or "?")[:40],
+                                     how=tr("made a new one") if e.get("created") else tr("found another one")),
+                        "why": tr("the witnesses no longer recognize this server's signature (it has to be paired "
+                                  "again): someone with root may be trying to speak for Arx"),
+                        "fp_key": f"self_tamper|signkey|{e.get('key')}|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_state_key_lost":   # revisión de L3: la llave sellada al TPM ya no abre
             # R6: crítico salvo que alguien con cuenta lo preparara (arx protect reseal) antes de cambiar el arranque
             out.append({"sev": "high" if e.get("prepared") else "crit", "kind": "self_tamper",

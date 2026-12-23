@@ -10605,4 +10605,42 @@ ES = {
         "TPM{strict}: {paths}",
     " (with protect.tpm_strict)":
         " (con protect.tpm_strict)",
+    '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
+        '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
+    'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':
+        'el gate no selló el registro de incidentes durante {s} s: {w} línea(s) esperaron y {u} se escribieron sin sellar (las ata la siguiente línea sellada)',
+    'the incident log seals {n} line(s) other Arx commands wrote':
+        'el registro de incidentes sella {n} línea(s) que escribieron otras órdenes de Arx',
+    'not signed by the gate ({why})':
+        'sin la firma del gate ({why})',
+    'the witness key is 64 hex characters (as printed by arx witness pair)':
+        'la llave del testigo son 64 caracteres hexadecimales (como la imprime arx witness pair)',
+    'the gate did not sign the pairing ({why})':
+        'el gate no firmó el emparejamiento ({why})',
+    "the witness's own public key (printed by arx witness pair)":
+        'la llave pública propia del testigo (la imprime arx witness pair)',
+    '  ⓘ the witness saw the previous Arx of this server removed with a permit: self-protection now reports a reinstall (high), not an unchecked earlier installation':
+        '  ⓘ el testigo vio quitar con permiso el Arx anterior de este servidor: la autoprotección avisa ahora de una reinstalación (alto), no de una instalación anterior sin comprobar',
+    'The guardian syncs with the Arx network on its own cycle; a sync now needs an account with «configure».':
+        'El guardián se sincroniza con la red de Arx en su propio ciclo; sincronizar ahora pide una cuenta con «configure».',
+    'Arx was installed again on this server: the witness {w} saw the earlier Arx removed with the permit of {by}; self-protection still takes from the disk only what does not loosen it':
+        'Arx se instaló de nuevo en este servidor: el testigo {w} vio quitar el Arx anterior con el permiso de {by}; la autoprotección sigue tomando del disco solo lo que no la afloja',
+    'if you reinstalled it, this is expected: make the configuration yours with  sudo arx protect adopt':
+        'si lo reinstalaste tú, es lo esperado: haz tuya la configuración con  sudo arx protect adopt',
+    "Arx's signing key {key} is not the one its gate held: it was deleted or replaced, and the gate {how}":
+        'la llave de firma de Arx {key} no es la que tenía su gate: la borraron o la cambiaron, y el gate {how}',
+    'made a new one':
+        'hizo una nueva',
+    'found another one':
+        'encontró otra',
+    "the witnesses no longer recognize this server's signature (it has to be paired again): someone with root may be trying to speak for Arx":
+        'los testigos ya no reconocen la firma de este servidor (hay que emparejarlo de nuevo): alguien con root puede estar intentando hablar por Arx',
+    'Arx was uninstalled with the permit of {who}.':
+        'Arx se desinstaló con el permiso de {who}.',
+    'Arx was UNINSTALLED without a permit: its gate did not vouch for the removal. Someone with root may be removing its defense.':
+        'Arx se DESINSTALÓ sin permiso: su gate no respaldó la retirada. Alguien con root puede estar quitando su defensa.',
+    "  ⓘ the witness watched an earlier Arx of this server: {status}{permit}":
+        "  ⓘ el testigo vigiló un Arx anterior de este servidor: {status}{permit}",
+    ", removed with a permit":
+        ", quitado con permiso",
 }

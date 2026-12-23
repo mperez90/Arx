@@ -2458,9 +2458,12 @@ def _verifier_only(cfg: dict | None) -> int:
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    from arx.modules import gatesign
+    keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
     keeper.serve()
     keeper.start_follow()
     keeper.sync()
+    keeper.signer.note_held()
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
     _sd_notify("READY=1")
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
@@ -2729,11 +2732,10 @@ def run_service(cfg: dict | None = None) -> int:
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
             and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
-        if keeps_verifier():
-            return _verifier_only(cfg)
+        # 0.1.2 (gatesign): aunque lo demás esté apagado, el gate sigue: tiene las llaves que firman lo que Arx dice
+        # de sí mismo (los latidos al testigo, el registro sellado, la red de Arx)
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     _barriers()
     g = Gate(cfg, mode)
@@ -2750,10 +2752,7 @@ def run_service(cfg: dict | None = None) -> int:
             config.write_json(_state_path(), st)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
-        if keeps_verifier():
-            return _verifier_only(cfg)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
     keeper = None
     writer = _Writer(g)
     reload_trouble = _Trouble()
@@ -2765,6 +2764,8 @@ def run_service(cfg: dict | None = None) -> int:
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+        from arx.modules import gatesign
+        keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
@@ -2785,6 +2786,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.serve()
         keeper.start_follow()
         keeper.sync()
+        keeper.signer.note_held()
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()

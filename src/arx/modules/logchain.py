@@ -288,9 +288,55 @@ def key_at(key: bytes, ep: int, target: int, head: str, kd2: int | None = None) 
 
 
 # ── la llave: época y llave en una escritura, sobrescrita en su sitio ────────
+class _Remote:
+    """A key that lives with the gate (gatesign): here only its epoch is known, and the gate seals with it."""
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<gate key>"
+
+
+REMOTE = _Remote()
+_GATE_STATE: dict = {"at": float("-inf"), "st": None}   # what the gate said of its keys in this append (lc_state)
+GATE_STATE_S = 1.0
+
+
+def _held() -> bool:
+    """Do the keys of the log live with the gate (and not here)? gatesign.held."""
+    from arx.modules import gatesign
+    return gatesign.held()
+
+
+def _gate_state(fresh: bool = False) -> dict:
+    """The gate's epoch and public seal state (lc_state), asked once per append. gatesign.Unavailable if it does not
+    answer: that is never «there is no key»."""
+    if not fresh and _GATE_STATE["st"] is not None and time.monotonic() - _GATE_STATE["at"] < GATE_STATE_S:
+        return _GATE_STATE["st"]
+    from arx.modules import gatesign
+    r = gatesign.ask("lc_state")
+    _GATE_STATE.update(at=time.monotonic(), st=r)
+    return r
+
+
+def _gate_changed() -> None:
+    _GATE_STATE.update(at=float("-inf"), st=None)
+
+
 def _read_key() -> tuple[int, bytes] | None:
+    """(epoch, key) of now, or None if there is none. With the gate holding it: (epoch, REMOTE)."""
+    if _held():
+        r = _gate_state(fresh=True)
+        ep = r.get("ep")
+        return (ep, REMOTE) if type(ep) is int else None
+    return _read_key_file()
+
+
+def _read_key_file() -> tuple[int, bytes] | None:
+    """The key file. A key the kernel does not let this process open is not a missing key (PermissionError)."""
     try:
         fd = os.open(_key_path(), os.O_RDONLY | NOFOLLOW | CLOEXEC)
+    except PermissionError:
+        raise
     except OSError:
         return None
     try:
@@ -324,6 +370,8 @@ def _read_sign() -> tuple[int, bytes, bytes | None] | None:
     """(época, semilla de ahora, semilla siguiente o None) o None si no hay sello público (cadena de antes de 0.1.2)."""
     try:
         fd = os.open(_sign_path(), os.O_RDONLY | NOFOLLOW | CLOEXEC)
+    except PermissionError:
+        raise                       # no es «no hay sello público»: el núcleo no deja abrirla aquí
     except OSError:
         return None
     try:
@@ -398,14 +446,8 @@ def cert_ok(pk: str, chain_id: str, cert: dict) -> bool:
         return False
 
 
-def _reconcile_sign(fd: int, size: int) -> None:
-    """Un corte entre anunciar la llave siguiente y borrar la de antes: si la última línea anuncia la siguiente, se
-    promueve; si no llegó a escribirse, se descarta (la de ahora sigue)."""
-    s = _read_sign()
-    if s is None or s[2] is None:
-        return
-    ep, seed, nxt = s
-    want = public_of(nxt)
+def _announced(fd: int, size: int, want: str) -> dict | None:
+    """The `log_epoch` certificate near the end of the file that announces the public key `want`, or None."""
     # el certificado va delante de la entrada que lo provocó (y de lo que se escribió con él): se busca en la cola del
     # fichero, no solo en la última línea (si no, un corte tras escribir ambos rompía la cadena pública)
     tail = os.pread(fd, min(size, 256 * 1024), max(0, size - 256 * 1024)) if size else b""
@@ -415,9 +457,84 @@ def _reconcile_sign(fd: int, size: int) -> None:
         obj = parse(raw)
         cert = (obj or {}).get("cert") if isinstance(obj, dict) and obj.get("kind") == "log_epoch" else None
         if isinstance(cert, dict) and cert.get("next") == want:
-            _write_sign(int(cert.get("ep") or ep + 1), nxt)
+            return cert
+    return None
+
+
+def _reconcile_sign(fd: int, size: int) -> None:
+    """Un corte entre anunciar la llave siguiente y borrar la de antes: si la última línea anuncia la siguiente, se
+    promueve; si no llegó a escribirse, se descarta (la de ahora sigue)."""
+    if _held():
+        sign = _gate_state().get("sign")
+        if not isinstance(sign, dict) or not isinstance(sign.get("next"), str):
             return
+        from arx.modules import gatesign
+        cert = _announced(fd, size, sign["next"])
+        if cert is not None:
+            gatesign.ask("lc_promote", ep=int(cert.get("ep") or int(sign.get("ep") or 0) + 1), next=sign["next"])
+        else:
+            gatesign.ask("lc_discard")
+        _gate_changed()
+        return
+    s = _read_sign()
+    if s is None or s[2] is None:
+        return
+    ep, seed, nxt = s
+    cert = _announced(fd, size, public_of(nxt))
+    if cert is not None:
+        _write_sign(int(cert.get("ep") or ep + 1), nxt)
+        return
     _write_sign(ep, seed)
+
+
+def _sign_present() -> bool:
+    """Is there a public seal key (a chain of 0.1.2 or later)?"""
+    if _held():
+        return isinstance(_gate_state().get("sign"), dict)
+    s = _read_sign()
+    if s is None:
+        return False
+    for b in s[1:]:
+        _wipe(b)
+    return True
+
+
+def _sign_start(ep: int) -> str:
+    """A public seal starts at epoch `ep`: its first key, written in its place. Returns its public half."""
+    if _held():
+        from arx.modules import gatesign
+        r = gatesign.ask("lc_sign_start", ep=int(ep))
+        _gate_changed()
+        return str(r.get("pub") or "")
+    seed = secrets.token_bytes(32)
+    _write_sign(ep, seed)
+    return public_of(seed)
+
+
+def _sign_close(chain_id: str, seq: int, head: str, new_ep: int, keep: str) -> tuple[str, str]:
+    """The key of the active epoch signs where the chain is (epoch_statement) and the next key is kept beside it, ready
+    to be announced: (signature, next public key)."""
+    if _held():
+        from arx.modules import gatesign
+        r = gatesign.ask("lc_cert", id=chain_id, seq=int(seq), head=head, ep=int(new_ep), keep=keep)
+        _gate_changed()
+        return str(r.get("sig") or ""), str(r.get("next") or "")
+    return _sign_close_local(chain_id, seq, head, new_ep, keep)
+
+
+def _sign_close_local(chain_id: str, seq: int, head: str, new_ep: int, keep: str) -> tuple[str, str]:
+    s = _read_sign()
+    if s is None:
+        raise ValueError("no public seal key")
+    _ep, seed, _nxt = s
+    new_seed = bytearray(secrets.token_bytes(32))
+    nxt = public_of(new_seed)
+    sig = ed25519.sign(seed, epoch_statement(chain_id, seq, head, new_ep, nxt, keep)).hex()
+    _write_sign(_ep, seed, new_seed)          # la siguiente, guardada antes de anunciarla (corte: _reconcile_sign)
+    _wipe(seed)
+    _wipe(new_seed)
+    _wipe(_nxt)
+    return sig, nxt
 
 
 def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
@@ -425,13 +542,11 @@ def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
     toca: sin líneas desde el último certificado, o antes de HOT_EPOCH_S (si hay algo grave sin certificar) o de
     CERT_EVERY_S (si no) desde el anterior."""
     now = time.time() if now is None else now
-    s = _read_sign()
-    if s is None:
-        seed = secrets.token_bytes(32)
-        _write_sign(new_ep, seed)
+    if not _sign_present():
+        pub = _sign_start(new_ep)
         st["cert_seq"] = st["seq"] + 1
         st.setdefault("keep", keep_genesis(st["id"]))   # una cadena de antes: la de `keep` empieza aquí
-        cert = {"start": True, "ep": new_ep, "seq": st["seq"], "head": st["head"], "next": public_of(seed),
+        cert = {"start": True, "ep": new_ep, "seq": st["seq"], "head": st["head"], "next": pub,
                 "keep": st["keep"]}
         st["cert_at"] = now
         st["cert_last"] = {"seq": cert["seq"], "head": cert["head"], "keep": cert["keep"], "ep": new_ep,
@@ -459,14 +574,7 @@ def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
     if since < (hot_gap if hot else CERT_EVERY_S):
         return None
     st.setdefault("keep", keep_genesis(st["id"]))
-    _ep, seed, _nxt = s
-    new_seed = bytearray(secrets.token_bytes(32))
-    nxt = public_of(new_seed)
-    sig = ed25519.sign(seed, epoch_statement(st["id"], st["seq"], st["head"], new_ep, nxt, st["keep"])).hex()
-    _write_sign(_ep, seed, new_seed)          # la siguiente, guardada antes de anunciarla (corte: _reconcile_sign)
-    _wipe(seed)
-    _wipe(new_seed)
-    _wipe(_nxt)
+    sig, nxt = _sign_close(st["id"], st["seq"], st["head"], new_ep, st["keep"])
     st["cert_seq"] = st["seq"] + 1            # la propia línea del certificado cuenta como cubierta
     st["cert_at"] = now
     st["cert_last"] = {"seq": st["seq"], "head": st["head"], "keep": st["keep"], "ep": new_ep, "hot": hot}
@@ -478,6 +586,14 @@ def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
 
 def _promote_sign(entry_lines: list[dict]) -> None:
     """Tras escribir un certificado: la llave anunciada pasa a ser la de ahora y la vieja se borra en su sitio."""
+    if _held():
+        from arx.modules import gatesign
+        for e in entry_lines:
+            cert = e.get("cert") or {}
+            if isinstance(cert.get("next"), str) and type(cert.get("ep")) is int:
+                gatesign.ask("lc_promote", ep=cert["ep"], next=cert["next"])
+        _gate_changed()
+        return
     s = _read_sign()
     for e in entry_lines:
         cert = e.get("cert") or {}
@@ -517,11 +633,42 @@ def _maybe_evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, byte
         return k
     if "kd2" not in st and kd2_allowed():
         st["kd2"] = ep + 1            # R3: desde esta época, la derivación v2 (sin la cabeza); T3: si sus testigos la saben
-    key = step_key(key, ep, st.get("kd2"), st.get("head") or "")
-    _write_key(ep + 1, key)
+    k = _evolve_key(k, st.get("kd2"), st.get("head") or "")
     st["ep_at"] = now
     st["ep_seq"] = st.get("seq", -1)
+    st["ep"] = k[0]
+    return k
+
+
+def _evolve_key(k: tuple, kd2, head: str) -> tuple:
+    """The key of the next epoch, written over this one in its place (by the gate, if it holds it)."""
+    ep, key = k
+    if key is REMOTE:
+        from arx.modules import gatesign
+        r = gatesign.ask("lc_evolve", ep=int(ep), kd2=kd2 if type(kd2) is int else None, head=str(head or ""))
+        _gate_changed()
+        if r.get("ep") != ep + 1:
+            raise gatesign.Unavailable("evolve")
+        return ep + 1, REMOTE
+    key = step_key(key, ep, kd2, head)
+    _write_key(ep + 1, key)
     return ep + 1, key
+
+
+def _fresh_keys() -> tuple[tuple, str]:
+    """A new chain's keys: the HMAC key at epoch 0 and the first key of its public seal. ((0, key), public seal key)."""
+    if _held():
+        from arx.modules import gatesign
+        r = gatesign.ask("lc_genesis")
+        _gate_changed()
+        if r.get("ep") != 0 or not isinstance(r.get("pk"), str):
+            raise gatesign.Unavailable("genesis")
+        return (0, REMOTE), r["pk"]
+    k = (0, secrets.token_bytes(32))
+    _write_key(*k)
+    seed = secrets.token_bytes(32)          # L3-2: el sello público empieza con la cadena
+    _write_sign(0, seed)
+    return k, public_of(seed)
 
 
 def next_due(now: float | None = None) -> float | None:
@@ -606,6 +753,11 @@ def _write_all(fd: int, data: bytes) -> None:
 # ── sellar ───────────────────────────────────────────────────────────────────
 def _seal(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None) -> bytes:
     """`entry` como la siguiente de la cadena: actualiza st (seq, cabeza) y devuelve la línea."""
+    return _seal_all([(entry, extra)], st, k)[0]
+
+
+def _seal_body(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None) -> dict:
+    """The sealed body of `entry` as the next line of the chain (st advances)."""
     ep, key = k
     chain = {"seq": st["seq"] + 1, "ep": ep, "prev": st["head"], **(extra or {})}
     if isinstance(st.get("kd2"), int):
@@ -613,7 +765,46 @@ def _seal(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None
     body = {**entry, FIELD: chain}
     chain["mac"] = mac_of(key, body)
     _advance(st, body)
-    return _line_bytes(body)
+    return body
+
+
+def _seal_all(items: list, st: dict, k: tuple) -> list[bytes]:
+    """Several lines in a row ([(entry, extra)]): with the key here, one by one; with the gate's, in one request."""
+    if k[1] is not REMOTE:
+        return [_line_bytes(_seal_body(e, st, k, x)) for e, x in items]
+    from arx.modules import gatesign
+    sent = [(json.loads(json.dumps(e)), json.loads(json.dumps(x)) if x else None) for e, x in items]
+    kd2 = st.get("kd2") if isinstance(st.get("kd2"), int) else None
+    r = gatesign.ask("lc_seal", body={"ep": k[0], "seq": st["seq"], "head": st["head"], "kd2": kd2,
+                                      "items": [[e, x] for e, x in sent]})
+    chains = r.get("chains")
+    if not isinstance(chains, list) or len(chains) != len(sent):
+        raise gatesign.Unavailable("seal")
+    out = []
+    for (e, x), got in zip(sent, chains):
+        # el gate sella lo que se le mandó: la misma cadena que haría este proceso, con su sello
+        want = {"seq": st["seq"] + 1, "ep": k[0], "prev": st["head"], **(x or {})}
+        if kd2 is not None:
+            want["kd2"] = kd2
+        if not isinstance(got, dict) or set(got) != set(want) | {"mac"} or any(got[n] != v for n, v in want.items()) \
+                or not isinstance(got.get("mac"), str):
+            raise gatesign.Unavailable("seal")
+        body = {**e, FIELD: {**want, "mac": got["mac"]}}
+        _advance(st, body)
+        out.append(_line_bytes(body))
+    return out
+
+
+def _mac_matches(k: tuple, obj: dict) -> bool:
+    """Does this line carry the seal of the key `k`? (with the gate's key, the gate says; no answer raises)"""
+    if k[1] is REMOTE:
+        from arx.modules import gatesign
+        r = gatesign.ask("lc_check", body={"bodies": [obj]})
+        got = r.get("checks") if isinstance(r.get("checks"), list) else []
+        if not got or got[0] is None:
+            raise gatesign.Unavailable("check")
+        return got[0] is True
+    return hmac.compare_digest(str((obj.get(FIELD) or {}).get("mac") or ""), mac_of(k[1], obj))
 
 
 def _now_iso() -> str:
@@ -640,14 +831,11 @@ def _genesis(fd: int, size: int, prior: dict, now: float) -> tuple[list[bytes], 
         h.update(b"\n")
         off += 1
     chain_id = secrets.token_hex(16)
-    k = (0, secrets.token_bytes(32))
-    _write_key(*k)
-    seed = secrets.token_bytes(32)          # L3-2: el sello público empieza con la cadena
-    _write_sign(0, seed)
+    k, pk = _fresh_keys()
     st = {"v": 1, "id": chain_id, "seq": -1, "head": genesis_prev(chain_id), "ep_at": now, "cert_seq": -1,
-          "pk0": public_of(seed), "pk0_seq": 0, "pk0_head": genesis_prev(chain_id), "keep": keep_genesis(chain_id),
-          "ep_seq": -1, "cert_at": now, **({"kd2": 1} if kd2_allowed() else {})}
-    first = {"id": chain_id, "legacy_bytes": off, "legacy_sha256": h.hexdigest(), "pk": public_of(seed)}
+          "pk0": pk, "pk0_seq": 0, "pk0_head": genesis_prev(chain_id), "keep": keep_genesis(chain_id),
+          "ep_seq": -1, "cert_at": now, "ep": 0, **({"kd2": 1} if kd2_allowed() else {})}
+    first = {"id": chain_id, "legacy_bytes": off, "legacy_sha256": h.hexdigest(), "pk": pk}
     out = [b"\n"] if nl else []
     last = parse(_last_line(fd, size) or b"") if size else None
     previous = (last or {}).get(FIELD) if isinstance((last or {}).get(FIELD), dict) else None
@@ -684,7 +872,7 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int) -> tuple[list[d
                         {"size": size})], None
     data = os.pread(fd, n, start)
     unsealed, raw_unsealed = 0, hashlib.sha256()
-    ep, key = k
+    ep = k[0]
     parts = data.split(b"\n")
     if parts and parts[-1] == b"":
         parts.pop()
@@ -698,7 +886,7 @@ def _foreign(fd: int, st: dict, k: tuple[int, bytes], size: int) -> tuple[list[d
             continue
         if (isinstance(chain, dict) and not unsealed and chain.get("seq") == st["seq"] + 1
                 and chain.get("prev") == st["head"] and chain.get("ep") == ep
-                and hmac.compare_digest(str(chain.get("mac") or ""), mac_of(key, obj))):
+                and _mac_matches(k, obj)):
             _advance(st, obj)
             continue
         return [_tamper(tr("lines were added to the incident log by something other than Arx"), st,
@@ -721,6 +909,8 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
             fst = os.fstat(fd)
             size = fst.st_size
             st, k = _load_state(), _read_key()
+            if st and k is not None and k[1] is REMOTE:
+                st["ep"] = k[0]            # 0.1.2 (gatesign): la época de ahora, para head() sin preguntar al gate
             seq_loaded = st.get("seq")
             out: list[bytes] = []
             tampers: list[dict] = []
@@ -783,16 +973,13 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 info = _rotate(path, fd, st, k, entry, now, pre=[normalize(c) for c in certs])
                 if info is not None:
                     return info
-            for c in certs:
-                out.append(_seal(normalize(c), st, k, extra))
-                extra = None
-            for t in tampers:
-                out.append(_seal(t, st, k, extra))
-                extra = None
-            if entry is not None:
-                out.append(_seal(entry, st, k, extra))
+            todo = [normalize(c) for c in certs] + list(tampers) + ([entry] if entry is not None else [])
+            if todo:   # 0.1.2 (gatesign): con la llave del gate, todas en una sola petición
+                out += _seal_all([(x, extra if i == 0 else None) for i, x in enumerate(todo)], st, k)
                 extra = None
             info = {"seq": st["seq"], "head": st["head"], "ep": k[0], "id": st["id"], "tamper": bool(tampers)}
+            if extra is not None and isinstance(extra.get("unsealed"), dict):
+                info["unsealed_waiting"] = extra["unsealed"].get("n")
             if not any(x != b"\n" for x in out):
                 # solo comprobar y todo en orden. Si adoptó líneas propias (murió antes de anotarlas), se anota; si
                 # hay líneas sin sellar esperando, se dejan para la próxima sellada, que las ata
@@ -898,6 +1085,8 @@ def record(path: Path, entry: dict) -> dict:
     flush_queued(path)
     if (_queue or _spooled["on"]) and config.in_service():   # aún no cabe lo de antes: esto va detrás
         _enqueue(entry)
+        if _gate_wait["since"] is not None:
+            _gate_spill(path)
         return {"queued": True}
     return _record_one(path, entry)
 
@@ -905,7 +1094,10 @@ def record(path: Path, entry: dict) -> dict:
 def _record_one(path: Path, entry: dict) -> dict:
     service = config.in_service()
     try:
-        return append(path, entry)
+        out = append(path, entry)
+        if not _queue:
+            _gate_back(path)
+        return out
     except config.LockTimeout:
         if service:
             _enqueue(entry)
@@ -913,6 +1105,13 @@ def _record_one(path: Path, entry: dict) -> dict:
         raise
     except Exception as e:  # noqa: BLE001 - la cadena puede fallar por cualquier cosa; el incidente no se pierde
         first = e
+    if service and _gate_silent(first):
+        # 0.1.2 (gatesign): el gate no selló (se reinicia, o no contesta): la línea espera en la cola, en orden. Lo
+        # que espera más de GATE_WAIT_S, o lo que no cabe, se escribe sin sellar (la siguiente sellada lo ata)
+        _gate_wait_note()
+        _enqueue(entry)
+        _gate_spill(path)
+        return {"queued": True}
     if service and isinstance(first, OSError) and config.note_unwritable(path, first):
         _enqueue(entry)
         return {"queued": True}
@@ -929,11 +1128,87 @@ def _record_one(path: Path, entry: dict) -> dict:
         raise
 
 
+# 0.1.2 (gatesign): con las llaves del registro en el gate, lo que escribe el guardián mientras el gate no sella (un
+# reinicio suyo, unos segundos) espera en la cola, en orden. Nada se pierde: lo que lleva esperando GATE_WAIT_S, o lo
+# que no cabe en la cola, se escribe sin sellar (la siguiente línea sellada lo ata con su número y su sha256), y el
+# episodio queda dicho: en el diario al empezar y, sellado, al volver (log_gate_late).
+GATE_WAIT_S = 60.0
+_gate_wait: dict = {"since": None, "unsealed": 0, "waited": 0}
+
+
+def _gate_silent(err: BaseException) -> bool:
+    try:
+        from arx.modules import gatesign
+    except ImportError:
+        return False
+    return isinstance(err, gatesign.Unavailable)
+
+
+def _gate_wait_note() -> None:
+    if _gate_wait["since"] is None:
+        _gate_wait.update(since=time.time(), unsealed=0, waited=0)
+        print(tr("⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)",
+                 s=int(GATE_WAIT_S)), flush=True)
+    _gate_wait["waited"] += 1
+
+
+def _gate_spill(path: Path) -> None:
+    """Lo que espera al gate desde hace más de GATE_WAIT_S, o lo que pasa del tope de la cola, al fichero sin sellar,
+    del más viejo al más nuevo (lo de detrás sigue detrás)."""
+    now = time.time()
+    while True:
+        with _queue_lock:
+            item = _queue[0] if _queue else None
+            if item is None or (now - item["when"] < GATE_WAIT_S and len(_queue) <= QUEUE_MAX):
+                return
+            _queue.popleft()
+            _qindex.pop(item["key"], None)
+        line = {**item["entry"], "late": True, "late_s": int(max(0, now - item["when"]))}
+        if item["n"] > 1:
+            line.update(repeats=item["n"],
+                        last_at=datetime.fromtimestamp(item["last"], timezone.utc).isoformat(timespec="seconds"))
+        try:
+            with config.locked("logchain"):
+                append_unsealed(path, line, "gate: not sealing")
+            _gate_wait["unsealed"] += 1
+        except Exception:  # noqa: BLE001 - ni así: vuelve a la cabeza de la cola
+            with _queue_lock:
+                _queue.appendleft(item)
+                _qindex[item["key"]] = item
+            return
+
+
+def _gate_back(path: Path) -> None:
+    """El gate vuelve a sellar tras un episodio: queda dicho, sellado."""
+    since = _gate_wait["since"]
+    if since is None:
+        return
+    gone = _gate_wait.copy()
+    _gate_wait.update(since=None, unsealed=0, waited=0)
+    try:
+        append(path, {"at": _now_iso(), "kind": "log_gate_late", "sev": "med" if gone["unsealed"] else "low",
+                      "fp_key": "log_gate_late", "seconds": int(max(0, time.time() - since)),
+                      "waited": gone["waited"], "unsealed": gone["unsealed"],
+                      "detail": tr("the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} "
+                                   "were written unsealed (the next sealed line binds them)",
+                                   s=int(max(0, time.time() - since)), w=gone["waited"], u=gone["unsealed"])})
+    except Exception:  # noqa: BLE001 - se dirá con la siguiente
+        _gate_wait.update(gone)
+
+
 def _enqueue(entry: dict) -> None:
     now = time.time()
     key = _qkey(entry)
+    gate = _gate_wait["since"] is not None and not config.disk_resting()
+    if gate:
+        key = ("gate", next(_arrival))    # 0.1.2 (gatesign): esperando al gate, cada línea es suya (nada se agrupa)
     with _queue_lock:
-        hit = _qindex.get(key)
+        hit = None if gate else _qindex.get(key)
+        if gate:
+            item = {"when": now, "entry": dict(entry), "n": 1, "last": now, "key": key, "seq": next(_arrival)}
+            _queue.append(item)           # sin tope aquí: _gate_spill escribe sin sellar lo que no cabe
+            _qindex[key] = item
+            return
         if hit is not None:
             hit["n"] += 1
             hit["last"] = now
@@ -1032,7 +1307,13 @@ def flush_queued(path: Path) -> int:
     if not _flush_lock.acquire(blocking=False):
         return 0
     try:
-        return _flush(path)
+        n = _flush(path)
+        if _gate_wait["since"] is not None:
+            if _queue:
+                _gate_spill(path)
+            else:
+                _gate_back(path)
+        return n
     finally:
         _flush_lock.release()
 
@@ -1131,17 +1412,19 @@ def _spool_line(x: dict) -> dict:
 
 def _append_late(path: Path, line: dict) -> bool:
     """Una línea que esperaba: sellada, o sin sellar si la cadena falla por algo que no es el disco (R8). False si no se
-    pudo escribir (se para y se reintenta luego)."""
+    pudo escribir (se para y se reintenta luego). Si el gate no sella, también se para: espera en la cola (_gate_spill
+    escribe sin sellar lo que espera demasiado)."""
     try:
         append(path, line)
         return True
     except config.LockTimeout:
         return False
-    except OSError as err:
-        if config.note_unwritable(path, err):
+    except Exception as err:  # noqa: BLE001
+        if _gate_silent(err):
+            _gate_wait_note()
             return False
-        return _unsealed_or_stop(path, line, err)
-    except Exception as err:  # noqa: BLE001 - R8: un fallo de la cadena no deja la cola atascada para siempre
+        if isinstance(err, OSError) and config.note_unwritable(path, err):
+            return False
         return _unsealed_or_stop(path, line, err)
 
 
@@ -1239,6 +1522,9 @@ def _candidates(path: Path) -> list[Path]:
 def _mac_ok_now(obj: dict) -> bool:
     """R1: el sello de una línea de la época de la llave de ahora se comprueba (las de antes no se pueden: sus llaves ya
     no existen, y las cubre el sello público)."""
+    if _held():
+        from arx.modules import gatesign
+        return gatesign.lc_check([obj])[0] is not False   # la época de antes, o sin respuesta: no se puede
     k = _read_key()
     chain = obj.get(FIELD) or {}
     if k is None or chain.get("ep") != k[0]:
@@ -1254,7 +1540,13 @@ def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list
     path = Path(path)
     out: list[dict] = []
     needles = [json.dumps(k).encode() for k in kinds]
-    k = _read_key()
+    held = _held()
+    k = None if held else _read_key()
+    ask: list[dict] = []          # con la llave del gate: las de su época, comprobadas por él al final
+    try:
+        gate_ep = _gate_state().get("ep") if held else None
+    except Exception:  # noqa: BLE001 - sin respuesta del gate: como una época que ya no se puede comprobar
+        gate_ep = None
     prev_seq, prev_head = None, None
     scanned = 0
     for f in [*rotated_files(path), path]:
@@ -1277,9 +1569,15 @@ def records(path: Path, kinds: tuple, max_bytes: int = 64 * 1024 * 1024) -> list
                 if k is not None and chain.get("ep") == k[0] and not hmac.compare_digest(
                         str(chain.get("mac") or ""), mac_of(k[1], obj)):
                     continue
+                if held and type(gate_ep) is int and chain.get("ep") == gate_ep:
+                    ask.append(obj)
                 out.append(obj)
         except OSError:
             continue
+    if ask:
+        from arx.modules import gatesign
+        bad = {id(o) for o, ok in zip(ask, gatesign.lc_check(ask)) if ok is False}
+        out = [o for o in out if id(o) not in bad]
     return out
 
 
@@ -1426,7 +1724,7 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     tmp = path.with_name(f".{path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
     cont = {"id": st["id"], "file": rotated.name, "bytes": size, "sha256": _sha_of(fd, size)}
     todo = [*(pre or []), entry]   # L3-2: los cierres de época pendientes, delante (el primero lleva `cont`)
-    line = _seal(todo[0], draft, k, {"cont": cont}) + b"".join(_seal(e, draft, k) for e in todo[1:])
+    line = b"".join(_seal_all([(todo[0], {"cont": cont})] + [(e, None) for e in todo[1:]], draft, k))
     linked = False
     try:
         tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
@@ -2001,30 +2299,189 @@ def tick(now: float | None = None, path: Path | None = None) -> int | None:
         from arx.modules import response
         path = response._incidents_path()
     flush_queued(path)
+    if _gate_wait["since"] is not None and _queue:
+        _gate_spill(path)
     info = append(path, None, now)
     if info.get("tamper"):
         written.set()
+    if info.get("unsealed_waiting") and _held() and config.in_service() and not _queue:
+        # 0.1.2 (gatesign): lo que escribieron sin sellar otras órdenes de Arx (la CLI) se ata ya, no con el incidente
+        # siguiente (que puede tardar horas)
+        try:
+            append(path, {"at": _now_iso(), "kind": "log_unsealed_bound", "sev": "info", "fp_key": "log_unsealed_bound",
+                          "n": info["unsealed_waiting"],
+                          "detail": tr("the incident log seals {n} line(s) other Arx commands wrote",
+                                       n=info["unsealed_waiting"])})
+        except Exception:  # noqa: BLE001 - con la siguiente
+            pass
     return info.get("ep")
 
 
 def head() -> dict:
     """Dónde va la cadena: lo que el latido y el sello forense anclan."""
     st = _load_state()
-    k = _read_key()
     if not st:
         return {}
-    return {"id": st["id"], "seq": st["seq"], "head": st["head"], "ep": k[0] if k else None,
-            "size": st.get("size")}
+    if _held():   # 0.1.2 (gatesign): la época la anota quien la avanza; el latido no le pregunta al gate
+        ep = st.get("ep") if type(st.get("ep")) is int else None
+    else:
+        k = _read_key_quiet()
+        ep = k[0] if k else None
+    return {"id": st["id"], "seq": st["seq"], "head": st["head"], "ep": ep, "size": st.get("size")}
+
+
+def _read_key_quiet() -> tuple[int, bytes] | None:
+    try:
+        return _read_key_file()
+    except PermissionError:
+        return None
+
+
+def anchor_local() -> dict:
+    """anchor() with the key file of this process (the gate's)."""
+    with config.locked("logchain"):
+        st = _load_state()
+        k = _read_key_quiet()
+        if not st or k is None:
+            return {}
+        return {"id": st["id"], "ep": k[0], "key": k[1].hex(), "seq": st["seq"], "head": st["head"]}
 
 
 def anchor() -> dict:
     """La llave de ahora con su época y dónde va la cadena: con ella se verifica todo lo que se escriba desde ya. Para
     el testigo (al emparejar) o para guardarla fuera del servidor."""
     with config.locked("logchain"):
-        st, k = _load_state(), _read_key()
-        if not st or k is None:
+        st = _load_state()
+        if not st:
+            return {}
+        if _held():   # 0.1.2 (gatesign): la da el gate, solo al guardián o con el permiso de una cuenta
+            from arx.modules import gatesign
+            try:
+                got = gatesign.ask("lc_anchor")
+            except gatesign.Unavailable:
+                return {}
+            if type(got.get("ep")) is not int or not isinstance(got.get("key"), str):
+                return {}
+            return {"id": st["id"], "ep": got["ep"], "key": got["key"], "seq": st["seq"], "head": st["head"]}
+        k = _read_key_quiet()
+        if k is None:
             return {}
         return {"id": st["id"], "ep": k[0], "key": k[1].hex(), "seq": st["seq"], "head": st["head"]}
+
+
+# ── en el gate (0.1.2 · gatesign): lo que hace con las llaves del registro para quien se lo pide ──────────────────
+_SEAL_EXTRA = frozenset({"id", "legacy_bytes", "legacy_sha256", "pk", "cont", "unsealed"})
+_gate_lock = threading.Lock()
+
+
+def gate_state() -> dict:
+    """The epoch of the HMAC key and where the public seal is (public keys only): nothing secret."""
+    k = _read_key_file()
+    s = _read_sign()
+    sign = None
+    if s is not None:
+        ep, seed, nxt = s
+        sign = {"ep": ep, "next": public_of(nxt) if nxt is not None else None}
+        for b in (seed, nxt):
+            _wipe(b)
+    return {"ep": k[0] if k else None, "sign": sign}
+
+
+def gate_check(bodies: list) -> dict:
+    """For each line: True if it carries the seal of the key of now, False if it does not, None if it is of another
+    epoch (or not a sealed line)."""
+    k = _read_key_file()
+    out: list = []
+    for b in bodies:
+        chain = b.get(FIELD) if isinstance(b, dict) else None
+        if k is None or not isinstance(chain, dict) or chain.get("ep") != k[0] or not isinstance(chain.get("mac"), str):
+            out.append(None)
+            continue
+        try:
+            out.append(hmac.compare_digest(chain["mac"], mac_of(k[1], b)))
+        except (TypeError, ValueError):
+            out.append(None)
+    return {"ep": k[0] if k else None, "checks": out}
+
+
+def gate_anchor_key() -> dict | None:
+    k = _read_key_file()
+    return {"ep": k[0], "key": k[1].hex()} if k else None
+
+
+def _items(raw) -> list | None:
+    """[(entry, extra)] of a seal request, or None if it is not one."""
+    if not isinstance(raw, list) or not raw or len(raw) > 512:
+        return None
+    out = []
+    for it in raw:
+        if not (isinstance(it, list) and len(it) == 2 and isinstance(it[0], dict) and FIELD not in it[0]
+                and (it[1] is None or (isinstance(it[1], dict) and set(it[1]) <= _SEAL_EXTRA))):
+            return None
+        out.append((it[0], it[1]))
+    return out
+
+
+def gate_op(op: str, c: dict) -> dict:
+    """In the gate, for the guardian (or the ExecStopPost of its stop): seal lines, move the key to the next epoch,
+    start a chain's keys, and the public seal (start it, certify an epoch, promote or drop the announced key)."""
+    with _gate_lock:
+        if op == "lc_seal":
+            k = _read_key_file()
+            if k is None:
+                return {"ok": False, "why": "nokey"}
+            if c.get("ep") != k[0]:
+                return {"ok": False, "why": "ep", "ep": k[0]}
+            items = _items(c.get("items"))
+            kd2 = c.get("kd2")
+            if items is None or type(c.get("seq")) is not int or not isinstance(c.get("head"), str) or \
+                    (kd2 is not None and type(kd2) is not int):
+                return {"ok": False, "why": "items"}
+            st = {"seq": c["seq"], "head": c["head"], **({"kd2": kd2} if kd2 is not None else {})}
+            return {"ok": True, "chains": [_seal_body(e, st, k, x)[FIELD] for e, x in items]}
+        if op == "lc_evolve":
+            k = _read_key_file()
+            ep, kd2 = c.get("ep"), c.get("kd2")
+            if k is None or ep != k[0] or (kd2 is not None and type(kd2) is not int):
+                return {"ok": False, "why": "ep", "ep": k[0] if k else None}
+            _write_key(ep + 1, step_key(k[1], ep, kd2, str(c.get("head") or "")))
+            return {"ok": True, "ep": ep + 1}
+        if op == "lc_genesis":
+            k = (0, secrets.token_bytes(32))
+            _write_key(*k)
+            seed = secrets.token_bytes(32)
+            _write_sign(0, seed)
+            return {"ok": True, "ep": 0, "pk": public_of(seed)}
+        if op == "lc_sign_start":
+            ep = c.get("ep")
+            if type(ep) is not int:
+                return {"ok": False, "why": "ep"}
+            if _read_sign() is not None:
+                return {"ok": False, "why": "exists"}
+            seed = secrets.token_bytes(32)
+            _write_sign(ep, seed)
+            return {"ok": True, "pub": public_of(seed)}
+        if op == "lc_cert":
+            if not (isinstance(c.get("id"), str) and type(c.get("seq")) is int and isinstance(c.get("head"), str)
+                    and type(c.get("ep")) is int and isinstance(c.get("keep"), str)):
+                return {"ok": False, "why": "cert"}
+            try:
+                sig, nxt = _sign_close_local(c["id"], c["seq"], c["head"], c["ep"], c["keep"])
+            except ValueError:
+                return {"ok": False, "why": "nosign"}
+            return {"ok": True, "sig": sig, "next": nxt}
+        if op == "lc_promote":
+            s = _read_sign()
+            if s is None or s[2] is None or type(c.get("ep")) is not int or public_of(s[2]) != c.get("next"):
+                return {"ok": True, "promoted": False}
+            _write_sign(c["ep"], s[2])
+            return {"ok": True, "promoted": True}
+        if op == "lc_discard":
+            s = _read_sign()
+            if s is not None and s[2] is not None:
+                _write_sign(s[0], s[1])
+            return {"ok": True}
+    return {"ok": False, "why": "op"}
 
 
 # ── verificar ────────────────────────────────────────────────────────────────
@@ -2070,6 +2527,8 @@ class Verifier:
         self.restarts = 0
         self.certs_ok = 0
         self.kd2: int | None = None          # R3: la primera época con derivación v2 (la dice el sello de cada línea)
+        self.remote_ep: int | None = None    # 0.1.2 (gatesign): la época cuya llave tiene el gate (verify, en local)
+        self.remote: list = []               # sus líneas, que comprueba el gate (check_remote)
 
     def _problem(self, n: int, seq, what: str) -> None:
         if len(self.problems) < 200:
@@ -2201,7 +2660,10 @@ class Verifier:
         if isinstance(chain.get("kd2"), int) and (self.kd2 is None or chain["kd2"] <= self.kd2):
             self.kd2 = chain["kd2"]
         key = self._key(ep)
-        if key is None:
+        if key is None and self.remote_ep is not None and ep == self.remote_ep and \
+                (self.keys_for is None or self.keys_for == self.id):
+            self.remote.append((n, seq, obj))
+        elif key is None:
             self.mac_unknown += 1
         elif hmac.compare_digest(str(chain.get("mac") or ""), mac_of(key, obj)):
             self.mac_ok += 1
@@ -2250,6 +2712,20 @@ class Verifier:
                 self.certs_ok += 1
             self.pk, self.keep = nxt, (ck if ck is not None else self.keep)
         self.certified_to, self.cert_after = seq, 0
+
+    def check_remote(self) -> None:
+        """The lines of the epoch whose key the gate holds: the gate says whether each one carries its seal."""
+        if not self.remote:
+            return
+        from arx.modules import gatesign
+        todo, self.remote = self.remote, []
+        for (n, seq, _obj), ok in zip(todo, gatesign.lc_check([o for _n, _s, o in todo])):
+            if ok is True:
+                self.mac_ok += 1
+            elif ok is False:
+                self._problem(n, seq, tr("the seal does not match: this line was forged or changed"))
+            else:
+                self.mac_unknown += 1
 
     def finish(self) -> None:
         if self._pending:
@@ -2359,7 +2835,11 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
     try:
         if local:  # estado, llave, lista de ficheros y descriptores a la vez: ni una línea ni una rotación a medias
             with config.locked("logchain"):
-                st, k = _load_state(), _read_key()
+                st = _load_state()
+                try:
+                    k = _read_key()
+                except Exception:  # noqa: BLE001 - sin la llave de ahora (el gate no contesta): sin comprobar su época
+                    k = None
                 for f in (rotated_files(path) if history else []):
                     fd = _open(f)
                     if fd is not None:
@@ -2400,10 +2880,15 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
                 keys_for, keys = None, {}
             else:
                 keys[ep] = key
+        remote_ep = None
         if k and st and (keys_for in (None, st.get("id"))):
             keys_for = st.get("id")
-            keys.setdefault(k[0], k[1])
+            if k[1] is REMOTE:
+                remote_ep = k[0]            # 0.1.2 (gatesign): la época de ahora la comprueba el gate, al final
+            else:
+                keys.setdefault(k[0], k[1])
         v = Verifier(keys, keys_for=keys_for)
+        v.remote_ep = remote_ep
         v.key_steps = sorted(steps)
         prev = None
         prev_compacted = False
@@ -2426,6 +2911,7 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
                     prev = {"name": name, "bytes": c.get("orig_bytes"), "sha256": c.get("orig_sha256")}
         if cur_fd is None:
             v._problem(0, None, tr("there is no incident log"))
+        v.check_remote()
         v.finish()
     finally:
         for _name, fd in opened:
