@@ -269,17 +269,17 @@ class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
     pid pudo ser de otro), o pasado GATE_LEFT_S, se dice como siempre."""
     OLD, TICKS = 4242, 777
 
-    def keeper(self, anchors, n=1):
+    def keeper(self, anchors, n=1, sig=bpflsm.SECRET_MARK):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.sg = k.mg = k.kc = None
         k.events, k.lock = [], selfprotect.threading.Lock()
         k.sec = SimpleNamespace(
-            attempts=lambda: [{"sender": self.OLD, "sig": bpflsm.SECRET_MARK, "n": n, "target": 9, "comm": "python3"}],
+            attempts=lambda: [{"sender": self.OLD, "sig": sig, "n": n, "target": 9, "comm": "python3"}],
             anchors=lambda: anchors)
         return k
 
-    def denied(self, anchors, alive=None, n=1, k=None):
-        k = k or self.keeper(anchors, n)
+    def denied(self, anchors, alive=None, n=1, k=None, sig=bpflsm.SECRET_MARK):
+        k = k or self.keeper(anchors, n, sig)
         self.k = k
         with mock.patch.object(selfprotect, "_stat", lambda pid: alive if pid == self.OLD else None), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit: None), \
@@ -328,7 +328,23 @@ class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
 
     def test_a_note_from_the_future_does_not_count(self):
         mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() + 60, bytes(32))}
-        self.assertEqual(len(self.denied(mine, alive=(1, self.TICKS))), 1)
+        self.assertEqual(len(self.denied(mine, alive=(1, self.TICKS))), 1)          # el mismo proceso, vivo
+        self.assertEqual(self.counted, 0)
+
+    def test_an_old_note_does_not_count_even_with_the_same_process_alive(self):
+        old = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS):
+               (selfprotect._boot_clock() - selfprotect.GATE_LEFT_S - 1, bytes(32))}
+        self.assertEqual(len(self.denied(old, alive=(1, self.TICKS))), 1)
+        self.assertEqual(self.counted, 0)
+
+    def test_only_the_secrets_and_the_tpm_value_are_its_own(self):
+        """De las marcas, solo SECRET_MARK y ARXFILE_MARK: lo demás que intente el gate que se fue (ptrace, cgroups, lo
+        fijado, los mapas, el TPM) se dice siempre."""
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
+        alive = (1, self.TICKS)
+        self.assertEqual(self.denied(mine, alive=alive, sig=bpflsm.ARXFILE_MARK), [])
+        for mark in (bpflsm.PTRACE_MARK, bpflsm.CG_MARK, bpflsm.PIN_MARK, bpflsm.MAPW_MARK, bpflsm.DEV_MARK):
+            self.assertEqual(len(self.denied(mine, alive=alive, sig=mark)), 1, mark)
 
     def test_anyone_else_still_is(self):
         mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
