@@ -516,7 +516,7 @@ def _anchors_now() -> tuple:
         sets = bpflsm.secret_sets()
         entries = bpflsm.anchor_entries() if sets else []
         arx, doubt = _arx_sets_settled(sets)
-        return sets, entries, arx, _left_alone(arx + doubt), _out_of_sight_now()
+        return sets, entries, arx, _left_alone(arx + doubt, entries), _out_of_sight_now()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect._anchors_now", _err)
         return ["?"], None, [], [], False
@@ -569,15 +569,19 @@ def _purge_handoff(nv: int, seen_then: tuple | None = None) -> tuple[bool, bool]
     # pinroot (H1 de rev-cuentasfix4h): solo las anclas de un conjunto de Arx (sus programas por tag, gancho y mapas)
     if arx is None:
         arx, doubt = _arx_sets_settled(sets)
-        alone = _left_alone(arx + doubt)
+        alone = _left_alone(arx + doubt, entries)
     entries = [e for e in entries if e.get("set") in arx]
     seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
     want, soft = _purge_digest("remove", _boot_id(), nv), _soft_count()
     for e in entries:
         if e["kind"] == bpflsm.ANCHOR_PURGE_HANDOFF and e["aux"] == soft and e["id"] == int(nv) and \
                 hmac.compare_digest(e["digest"], want) and (e["aux"], e["id"], e["digest"]) not in seen:
-            if [p for p in alone if p != e["set"]]:
-                return False, True     # H1: con uno de Arx ocupado y sin nadie al lado, el traspaso no vale
+            beside = [p for p in alone if p != e["set"]]
+            if beside:
+                # H1: con uno de Arx de este arranque ocupado y sin nadie al lado, el traspaso no vale; P4: se dice, con
+                # la salida (reiniciar el servidor quita los dos)
+                _handoff["refused"] = sorted(os.path.basename(p) for p in beside)
+                return False, True
             _handoff["used"] = e
             return True, True
     return False, True
@@ -662,9 +666,27 @@ def _arx_sets_settled(sets, tries: int = 3) -> tuple[list, list]:
     return [p for p in sets if p in arx], [p for p in sets if p in doubt]
 
 
-def _left_alone(sets) -> list:
-    """Los conjuntos ocupados sin nadie vivo registrado (_set_holder «none»), de entre `sets`."""
-    return [p for p in sets if _set_occupied(p) and _set_holder(p) == "none"]
+def _left_alone(sets, entries=None) -> list:
+    """Los conjuntos ocupados sin nadie vivo registrado (_set_holder «none»), de entre `sets`. P4 (rev-pinancla): con
+    `entries` (las anclas), solo los que un gate de este arranque anotó en el propio conjunto al hacerlo (ANCHOR_SET_MADE):
+    uno que estaba antes del primer gate no lo hizo Arx en este arranque, y no estropea la reinstalación."""
+    out = [p for p in sets if _set_occupied(p) and _set_holder(p) == "none"]
+    if entries is None:
+        return out
+    made = _made_here(entries)
+    return [p for p in out if p in made]
+
+
+def _made_digest(boot: str | None, name: str) -> bytes:
+    return hashlib.sha256(f"arx-set-made|{boot}|{name}".encode()).digest()
+
+
+def _made_here(entries) -> set:
+    """Los conjuntos que llevan el ancla de su gate de este arranque (ANCHOR_SET_MADE, con este arranque y su nombre)."""
+    from arx.modules import bpflsm
+    boot, soft = _boot_id(), _soft_count()
+    return {e["set"] for e in entries or () if e.get("kind") == bpflsm.ANCHOR_SET_MADE and e.get("aux") == soft
+            and hmac.compare_digest(bytes(e.get("digest") or b""), _made_digest(boot, os.path.basename(str(e["set"]))))}
 
 
 def _orphans_besides(arx, path) -> list:
@@ -3115,6 +3137,18 @@ class Keeper:
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
 
+    @staticmethod
+    def _mark_made(sec) -> None:
+        """P4: en el propio conjunto, que lo hizo un gate de este arranque (lo cuenta _left_alone si se queda sin nadie)."""
+        from arx.modules import bpflsm
+        put = getattr(sec, "anchor_put", None)
+        path = getattr(sec, "path", None)
+        if put is None or not path:
+            return
+        with contextlib.suppress(OSError):
+            put(bpflsm.ANCHOR_SET_MADE, _soft_count(), 0, time.time(), _made_digest(_boot_id(), os.path.basename(path)),
+                only=True)
+
     def _sight_check(self) -> None:
         """P3 (rev-pinancla): cada SIGHT_EVERY_S, si lo que hay en /sys/fs/bpf es lo que hay en el núcleo. Un bpffs
         tapado por otro montaje, o un conjunto cargado sin directorio a la vista (desmontado en vacío) que sigue ahí en
@@ -3176,6 +3210,7 @@ class Keeper:
         except OSError:
             return                         # el sitio sigue guardado por otro: la vez siguiente, más tarde
         self._record_set(new)              # P1: anotado antes de que guarde nada
+        self._mark_made(new)
         try:
             new.set_files(set(old.files))
             for (kind, eid), (since, sha) in old.episodes().items():
@@ -3344,6 +3379,7 @@ class Keeper:
                 # P1 (rev-pinancla): anotado ANTES de que guarde nada: el guardián solo pasa el conjunto anotado, y uno que
                 # guardara los ficheros sin estarlo (el gate muerto entre medias) no lo pasaría nadie
                 self._record_set()
+                self._mark_made(self.sec)
             except OSError as e:
                 try:                       # sin bpffs donde fijarlo: con el gate, como antes
                     with self.creating():
@@ -3630,6 +3666,7 @@ class Keeper:
         why = recorded_set_ok(sec.path, self._trusted_record())
         if why is None:
             self._record_set()
+            self._mark_made(sec)             # P4: lo que hizo un gate de este arranque (uno de antes no lo lleva)
             return
         from arx.modules import bpflsm
         me = self._me()
@@ -6666,6 +6703,9 @@ class Keeper:
             # P3: un conjunto que sigue en el núcleo sin directorio a la vista (o un bpffs tapado por otro montaje)
             early.append({"at": time.time(), "action": "self_sets_out_of_sight", "why": _sight_told["start"]})
             _sight_told["start"] = None
+        if _handoff.get("refused"):
+            early.append({"at": time.time(), "action": "self_handoff_beside", "sets": list(_handoff["refused"])})
+            _handoff["refused"] = None
         prepared = False
         if verdict == "key_lost":
             prepared = _reseal_prepared()
@@ -11259,6 +11299,15 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("it happens after removing Arx while part of it could not leave in order; the kernel "
                                   "keeps that set until the server restarts, and it denies nothing to new files"),
                         "fp_key": f"self_tamper|set_orphan|{','.join(e.get('sets') or [])}"})
+        elif a == "self_handoff_beside":   # H1 y P4 (rev-pinancla)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate did not take this installation as a first time after a removal with a "
+                                     "permit: beside it there is a set that a gate of this boot made and left without "
+                                     "anybody ({sets})", sets=", ".join(e.get("sets") or []) or "?"),
+                        "why": tr("it happens when Arx was stopped by force in this boot. Way out: restart the server "
+                                  "(it clears both sets) and the accounts keep their codes; or each account makes its "
+                                  "code again with its 12 words:  sudo arx account recover <name>"),
+                        "fp_key": f"self_tamper|handoff_beside|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_sets_out_of_sight":   # P3 (rev-pinancla)
             covered = e.get("why") == "covered"
             out.append({"sev": "crit", "kind": "self_tamper",

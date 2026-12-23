@@ -10015,6 +10015,10 @@ ES = {
         "al gate de Arx le pasaron un conjunto que no es el anotado en su estado sellado para este arranque ({path}: {why}): lo soltó y guarda los secretos de los códigos en el suyo",
     "only the set the gate made in this boot is handed over; look at who made that one:  ls -l /sys/fs/bpf":
         "solo se pasa el conjunto que hizo el gate en este arranque; mira quién hizo ese:  ls -l /sys/fs/bpf",
+    "Arx's gate did not take this installation as a first time after a removal with a permit: beside it there is a set that a gate of this boot made and left without anybody ({sets})":
+        "el gate de Arx no tomó esta instalación como una primera vez tras una retirada con permiso: al lado hay un conjunto que hizo un gate de este arranque y se quedó sin nadie ({sets})",
+    "it happens when Arx was stopped by force in this boot. Way out: restart the server (it clears both sets) and the accounts keep their codes; or each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "pasa cuando Arx se paró a la fuerza en este arranque. Salida: reiniciar el servidor (quita los dos conjuntos) y las cuentas conservan sus códigos; o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>",
     "something is mounted over the bpffs where Arx pins the sets that guard the secrets of the accounts' codes: what is below is not seen":
         "hay algo montado encima del bpffs donde Arx fija los conjuntos que guardan los secretos de los códigos de las cuentas: lo de debajo no se ve",
     "a set that guards secrets of Arx's codes is still in the kernel without its directory in sight (the bpffs where it was pinned was unmounted or covered)":

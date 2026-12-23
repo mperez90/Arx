@@ -170,6 +170,18 @@ class ANameOfTheSetsInBpffs(_Kernel, unittest.TestCase):
     def test_its_registered_gate_makes_it(self):
         self.assertEqual(self.make(self.GATE), "allow")
 
+    def test_not_its_guardian_even_registered(self):
+        guard = 7780
+        self.v = vm = None
+        tables = self.tables()
+        tables["who"][bpflsm.who_key(guard, bpflsm.ROLE_GUARD, self.TICKS)] = struct.pack("<I", 1)
+        orig = self.tables
+        self.tables = lambda **kw: tables
+        try:
+            self.assertEqual(self.make(guard), "deny", "solo el gate registrado crea esos nombres")
+        finally:
+            self.tables = orig
+
     def test_other_names_and_other_filesystems_pass(self):
         for name in (b"cilium", b"arx-sec", b"arx-sex-1", b"xarx-sec-1", b"arx-se"):
             self.assertEqual(self.make(self.OUTSIDER, name=name), "allow", name)
@@ -415,14 +427,18 @@ class _ShapeKernel:
     """bpffs y el núcleo de mentira para set_shape_why: los mapas (id = 100 + su posición), sus enlaces y programas."""
     TAG = {}
 
-    def __init__(self, test, ids_value=None, drop=(), wrong_map=None, foreign=(), gone_in_use=None):
+    def __init__(self, test, ids_value=None, drop=(), wrong_map=None, foreign=(), gone_in_use=None, unlisted=None,
+                 no_rdonly=None, other_set=None, other_hook=None):
         self.t = test
         names = bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL
         self.id = {n: 100 + i for i, n in enumerate(names)}
         self.listed = {self.id[n]: (bpflsm.IDS_ANY_FD if n in bpflsm.SEC_ANY_FD else 1) for n in names}
         if ids_value is not None:
             self.listed[self.id["gone"]] = ids_value
+        if unlisted is not None:
+            self.listed.pop(self.id[unlisted])          # un mapa en su sitio que el conjunto no lista
         self.drop, self.wrong_map, self.foreign = set(drop), wrong_map, set(foreign)
+        self.no_rdonly, self.other_set, self.other_hook = no_rdonly, other_set, other_hook
         self.gone_in_use = gone_in_use or self.id["gone"]
         self.fds, self.next = {}, 300
 
@@ -444,7 +460,7 @@ class _ShapeKernel:
         if kind == "stand":
             return {"id": 900 + fd, "key": 0, "value": 0, "flags": 0}
         ks, vs, _n, _k = bpflsm.SEC_MAP_SPECS[name]
-        flags = bpflsm.BPF_F_RDONLY_PROG if name in bpflsm.SEC_RDONLY_PROG else 0
+        flags = bpflsm.BPF_F_RDONLY_PROG if name in bpflsm.SEC_RDONLY_PROG and name != self.no_rdonly else 0
         if name == self.wrong_map:
             vs += 1
         return {"id": self.id[name], "key": ks, "value": vs, "flags": flags}
@@ -460,7 +476,8 @@ class _ShapeKernel:
         hook = next(h for h, l_, _b, _k in bpflsm.SEC_PROGRAMS if l_ == link)
         pfd = self._fd(("prog", link))
         tag = b"F" * 8 if link in self.foreign else link.encode()[:8].ljust(8, b".")
-        return pfd, ("linfo", hook), ("pinfo", tag, hook)
+        at = self.other_hook if link == "l_open" and self.other_hook else hook   # el mismo programa, en otro gancho
+        return pfd, ("linfo", at), ("pinfo", tag, at)
 
     def prog_load(self, insns, btf_id, kname):
         return self._fd(("loaded", insns, btf_id)), ""
@@ -480,7 +497,8 @@ class _ShapeKernel:
             return [self.id["who"], self.id["tries"]] + ([self.stand_id] if b"GONE" in kind[1] else [])
         link = kind[1]
         uses_gone = link in ("l_free", "l_mkdir")
-        return [self.id["who"], self.id["tries"]] + ([self.gone_in_use] if uses_gone else [])
+        who = 777 if link == self.other_set else self.id["who"]   # el «who» de otro conjunto
+        return [who, self.id["tries"]] + ([self.gone_in_use] if uses_gone else [])
 
     def run(self):
         off = {h: 1000 + i for i, h in enumerate(bpflsm.SEC_HOOKS)}
@@ -520,6 +538,55 @@ class _ShapeKernel:
             return bpflsm.set_shape_why(SET)
 
 
+class WhatIsLookedAtAndRemembered(unittest.TestCase):
+    SET = "/sys/fs/bpf/arx-sec-70"
+
+    def setUp(self):
+        selfprotect._shape_cache.clear()
+        self.addCleanup(selfprotect._shape_cache.clear)
+
+    def test_the_shape_is_remembered_for_that_who_only(self):
+        calls = []
+        with mock.patch.object(bpflsm, "set_shape_why", lambda p: calls.append(p) or None):
+            selfprotect._set_shape_why(self.SET, 7)
+            selfprotect._set_shape_why(self.SET, 7)
+            selfprotect._set_shape_why(self.SET, 8)
+        self.assertEqual(len(calls), 2, "otro «who» en ese sitio: otro conjunto")
+
+    def test_only_the_maps_kept_from_who_is_not_registered_may_be_refused(self):
+        def obj_get(path, flags=0):
+            if os.path.basename(path) in refused:
+                raise bpflsm.BpfError(1, "EPERM")
+            return 5
+        with mock.patch.object(bpflsm, "obj_get", obj_get), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 9}), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            refused = set(bpflsm.SEC_ANY_FD)
+            self.assertNotIn("gone", selfprotect.set_ids(self.SET))
+            for name in [n for n in bpflsm.SEC_OPTIONAL if n not in bpflsm.SEC_ANY_FD][:1] + ["files"]:
+                refused = {name}
+                with self.assertRaises(OSError, msg=name):
+                    selfprotect.set_ids(self.SET)
+
+    def test_with_a_secrets_file_the_shape_still_counts(self):
+        with mock.patch.object(selfprotect, "_set_name_ok", lambda p: True), \
+                mock.patch.object(bpflsm, "obj_get", mock.Mock(side_effect=[bpflsm.BpfError(1, "EPERM"), 5])), \
+                mock.patch.object(selfprotect, "_guarded_idents", lambda: [("/var/lib/arx/gate-totp.json", (1, 2))]), \
+                mock.patch.object(bpflsm, "file_listed", lambda fd, d, i: True), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect.os, "open", mock.Mock(side_effect=PermissionError(1, "EPERM"))), \
+                mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: "foreign l_open"):
+            self.assertEqual(selfprotect.set_not_arx(self.SET, registered=False), "foreign l_open")
+
+    def test_ready_waits_also_while_systemd_does_not_tell(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec, k.sec_state = None, "waiting"
+        for holder, want in (("arx", True), ("unknown", True), ("none", False), ("other", False)):
+            with mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: [self.SET]), \
+                    mock.patch.object(selfprotect, "_set_holder", lambda p, h=holder: h):
+                self.assertEqual(k.ready_pending(), want, holder)
+
+
 class WhatAnArxSetLooksLikeFromOutside(unittest.TestCase):
     def test_an_arx_set(self):
         self.assertIsNone(_ShapeKernel(self).run())
@@ -543,6 +610,18 @@ class WhatAnArxSetLooksLikeFromOutside(unittest.TestCase):
         k = _ShapeKernel(self)
         k.gone_in_use = k.id["who"]
         self.assertEqual(k.run(), "foreign l_mkdir", "un mapa del conjunto en el sitio de `gone`")
+
+    def test_a_map_the_set_does_not_list(self):
+        self.assertEqual(_ShapeKernel(self, unlisted="files").run(), "map files")
+
+    def test_a_map_programs_could_write(self):
+        self.assertEqual(_ShapeKernel(self, no_rdonly="who").run(), "map who", "sin RDONLY_PROG")
+
+    def test_a_program_with_the_maps_of_another_set(self):
+        self.assertEqual(_ShapeKernel(self, other_set="l_open").run(), "foreign l_open")
+
+    def test_the_program_of_arx_on_another_hook(self):
+        self.assertEqual(_ShapeKernel(self, other_hook="kill").run(), "foreign l_open")
 
 
 class TheGateWaitsOnlyForArx(unittest.TestCase):
@@ -755,11 +834,15 @@ class AHandoffOnlyFromArxAndWithNoArxLeftBehind(unittest.TestCase):
     uno de Arx ocupado sin nadie vivo (lo que deja un Arx parado a la fuerza, que nadie quita hasta reiniciar)."""
     REAL, FAKE, ORPHAN = "/sys/fs/bpf/arx-sec-1", "/sys/fs/bpf/arx-sec-2", "/sys/fs/bpf/arx-sec-3"
 
-    def purge(self, sets, shape=None, occupied=(), holder="none"):
+    def purge(self, sets, shape=None, occupied=(), holder="none", made=True):
         nv = 7
         want = selfprotect._purge_digest("remove", "boot", nv)
         entries = [{"set": p, "kind": bpflsm.ANCHOR_PURGE_HANDOFF, "aux": 0, "id": nv, "at": 1.0, "digest": want}
                    for p in sets if p != self.ORPHAN]
+        if made:   # P4: el huérfano lo hizo un gate de este arranque y lo anotó en el propio conjunto
+            entries += [{"set": self.ORPHAN, "kind": bpflsm.ANCHOR_SET_MADE, "aux": 0, "id": 0, "at": 1.0,
+                         "digest": selfprotect._made_digest("boot", os.path.basename(self.ORPHAN))}]
+        self.refused = None
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(sets)), \
                 mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(entries)), \
                 mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: (shape or {}).get(path)), \
@@ -767,8 +850,10 @@ class AHandoffOnlyFromArxAndWithNoArxLeftBehind(unittest.TestCase):
                 mock.patch.object(selfprotect, "_set_holder", lambda path: holder), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
                 mock.patch.object(selfprotect, "_soft_count", lambda: 0), \
-                mock.patch.dict(selfprotect._handoff, {"used": None}):
-            return selfprotect._purge_handoff(nv)
+                mock.patch.dict(selfprotect._handoff, {"used": None, "refused": None}):
+            got = selfprotect._purge_handoff(nv)
+            self.refused = selfprotect._handoff.get("refused")
+        return got
 
     def test_a_real_handoff_is_taken(self):
         self.assertEqual(self.purge([self.REAL]), (True, True))
@@ -783,6 +868,28 @@ class AHandoffOnlyFromArxAndWithNoArxLeftBehind(unittest.TestCase):
         self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN},
                                     shape={self.ORPHAN: "foreign l_open"}), (True, True),
                          "uno que no es de Arx no dice nada")
+
+    def test_one_no_gate_of_this_boot_made_does_not_spoil_the_reinstall(self):
+        """P4 (rev-pinancla): uno puesto antes del primer gate (sin el ancla de su gate de este arranque) no cuenta."""
+        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}, made=False), (True, True))
+
+    def test_when_it_is_refused_it_says_which_and_the_way_out(self):
+        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}), (False, True))
+        self.assertEqual(self.refused, ["arx-sec-3"])
+        got = selfprotect.findings([{"at": 1.0, "action": "self_handoff_beside", "sets": ["arx-sec-3"]}])[0]
+        self.assertEqual(got["sev"], "crit")
+        self.assertIn("arx-sec-3", got["detail"])
+        self.assertIn("reiniciar el servidor", got["why"])
+
+    def test_the_gate_marks_the_set_it_makes(self):
+        sec = mock.Mock(path="/sys/fs/bpf/arx-sec-9")
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
+                mock.patch.object(selfprotect, "_soft_count", lambda: 2):
+            selfprotect.Keeper._mark_made(sec)
+        args = sec.anchor_put.call_args
+        self.assertEqual(args[0][:3], (bpflsm.ANCHOR_SET_MADE, 2, 0))
+        self.assertEqual(args[0][4], selfprotect._made_digest("boot", "arx-sec-9"))
+        self.assertTrue(args[1]["only"])
 
 
 class WhatTheKernelStoppedIsSaid(unittest.TestCase):
@@ -1143,14 +1250,18 @@ class TheHandoffAsItWasAtStart(unittest.TestCase):
     H, O = "/sys/fs/bpf/arx-sec-50", "/sys/fs/bpf/arx-sec-51"
 
     def test_the_snapshot_carries_what_is_arx_and_what_is_left_alone(self):
+        made = [{"set": self.O, "kind": bpflsm.ANCHOR_SET_MADE, "aux": 0, "id": 0, "at": 1.0,
+                 "digest": selfprotect._made_digest("boot", os.path.basename(self.O))}]
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.H, self.O]), \
-                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: []), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(made)), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
+                mock.patch.object(selfprotect, "_soft_count", lambda: 0), \
                 mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: None), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: p == self.O), \
                 mock.patch.object(selfprotect, "_set_holder", lambda p: "none"), \
                 mock.patch.object(selfprotect, "_out_of_sight_now", lambda: False):
             sets, entries, arx, alone, hidden = selfprotect._anchors_now()
-        self.assertEqual((sets, entries, arx, alone, hidden), ([self.H, self.O], [], [self.H, self.O], [self.O], False))
+        self.assertEqual((sets, entries, arx, alone, hidden), ([self.H, self.O], made, [self.H, self.O], [self.O], False))
 
     def test_one_out_of_sight_at_start_is_neither_a_first_time_nor_a_handoff(self):
         self.assertEqual(self.purge(([self.H], [self.entry()], [self.H], [], True)), (False, True))
@@ -1370,7 +1481,8 @@ class TheGateTriesToPinItAgain(unittest.TestCase):
         self.assertEqual(self.k.sec_state, "kernel")
         new.set_files.assert_called_once_with({(1, 2, 3)})
         new.episode_put.assert_called_once_with(1, 5, 2.0, "ab" * 32)
-        new.anchor_put.assert_called_once_with(5, 0, 7, 3.0, b"x" * 32)
+        new.anchor_put.assert_any_call(5, 0, 7, 3.0, b"x" * 32)
+        self.assertEqual(new.anchor_put.call_args_list[0][0][0], bpflsm.ANCHOR_SET_MADE, "y se anota que lo hizo él")
         self.assertEqual(order, ["new", "old"])
         self.assertEqual(self.recorded[0], new, "anotado antes de que guarde nada")
         self.assertEqual(self.k._attempts_carry, [{"sender": 9, "sig": 1, "n": 1, "target": 0}],

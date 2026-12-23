@@ -2328,6 +2328,8 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # retirada con permiso (3, y 4 ya usado)
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
+# (6: ANCHOR_PLACES, de la rama ancla)
+ANCHOR_SET_MADE = 7       # P4: el gate que hizo el conjunto lo anota en él al hacerlo: aux, la cuenta de soft-reboots
 
 
 def pin_root() -> str:
