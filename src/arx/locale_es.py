@@ -2775,6 +2775,10 @@ ES = {
         'con contraseña',
     '{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)':
         '{user} desde {origin} con un certificado de la CA {ca} (autorizada desde el sellado)',
+    'the key belongs to a device enrolled with arx remote: only the origin is new':
+        'la clave es de un equipo dado de alta con arx remote: solo el origen es nuevo',
+    '{user} from {origin} with the key of the arx remote device {name} ({fp})':
+        '{user} desde {origin} con la clave del equipo de arx remote {name} ({fp})',
     'the key is one the sealed authorized_keys already trusts: only the origin is new':
         'la clave es una que el authorized_keys sellado ya autoriza: solo el origen es nuevo',
     '{user} from {origin} with the key {fp} (known since sealing)':
@@ -9958,10 +9962,27 @@ ES = {
         "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
     "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
         "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
-    "the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx accounts' codes ({n} time(s))":
-        "el núcleo no dejó a {comm} (pid {pid}) leer {path}, los secretos de los códigos de las cuentas de Arx ({n} vez/veces)",
-    "{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from it: only Arx's gate reads it, and backups never carry those secrets (after restoring on another server, the accounts enrol their codes again). If {tool} is not yours, treat it as an attempt":
-        "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
+    "the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads ({n} time(s))":
+        "el núcleo no dejó a {tool} ({path}, pid {pid}) leer {file}, que solo lee el gate de Arx ({n} vez/veces)",
+    "{tool} (package {pkg}) walks /var/lib to back it up or scan it, and backups never carry those files (after "
+    "restoring on another server, the accounts enrol their codes again). To exclude them:  {line}":
+        "{tool} (paquete {pkg}) recorre /var/lib para copiarlo o analizarlo, y las copias nunca llevan esos ficheros (al "
+        "restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Para excluirlos:  {line}",
+    "{tool} is a program of the package {pkg}. If it walks /var/lib, exclude from it:  {line}":
+        "{tool} es un programa del paquete {pkg}. Si recorre /var/lib, exclúyele:  {line}",
+    "Or accept it (arx accept): the kernel keeps refusing it and Arx stops telling you while the program and its package "
+    "do not change. Until then, a reminder a week. If {tool} is not yours, treat it as an attempt":
+        "O acéptalo (arx accept): el núcleo se lo sigue negando y Arx deja de avisar mientras el programa y su paquete no "
+        "cambien. Hasta entonces, un recordatorio por semana. Si {tool} no es tuyo, trátalo como un intento",
+    "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}  · Or accept "
+    "it (arx accept): it is told again only if it changes":
+        "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}  · O acéptalo (arx "
+        "accept): solo se vuelve a avisar si cambia",
+    "only Arx reads the key of what it seals in the TPM":
+        "solo Arx lee la llave de lo que sella en el TPM",
+    "{path} ({n} time(s), last {at})": "{path} ({n} vez/veces, la última el {at})",
+    "refused without an alert, to the programs you accepted: {who}":
+        "negado sin aviso, a los programas que aceptaste: {who}",
     "only Arx's gate reads the secrets of the accounts' codes":
         "solo el gate de Arx lee los secretos de los códigos de las cuentas",
     # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos

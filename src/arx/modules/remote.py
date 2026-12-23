@@ -217,6 +217,27 @@ def remove_device(did: str) -> bool:
     return True
 
 
+def vouched_keys() -> dict[str, str]:
+    """{huella: nombre} de las llaves de los equipos dados de alta y activos, si se puede probar: el authorized_keys de la
+    cuenta es, byte a byte, el que sale de esa lista, y el gate reconoce la lista. Si no, ninguna."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    try:
+        with open(AUTH_KEYS, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        return {}
+    d = config.read_json(_registry_path(), {})
+    d = d if isinstance(d, dict) and isinstance(d.get("devices"), dict) else {"devices": {}}
+    if text != render_keys(d, _arx_path()):
+        return {}
+    r = selfprotect.ask_gate({"op": "base", "file": "remote", "content": accounts.base_view("remote", d)}, timeout=2.0)
+    if not (r.get("same") if r is not None else not accounts.governed()):
+        return {}
+    return {str(dev["fp"]): str(dev.get("name") or did) for did, dev in d["devices"].items()
+            if isinstance(dev, dict) and dev.get("fp") and not dev.get("disabled")}
+
+
 def _level_text(dev: dict) -> str:
     if dev.get("breakglass"):
         return tr("read and operate from anywhere; sensitive inside the network, or from outside with break-glass")

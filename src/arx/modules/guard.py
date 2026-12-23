@@ -1800,6 +1800,20 @@ def _how(access: dict, note: dict) -> str:
     return tr("with {method}", method=access.get("method") or "?")
 
 
+def _remote_device(user: str, access: dict | None) -> str | None:
+    """El nombre del equipo de `arx remote` con cuya llave se entró en la cuenta de `arx remote`; None si no es uno."""
+    import pwd
+
+    from arx.modules import remote
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return None
+    if home != remote.HOME or not (access or {}).get("fingerprint"):
+        return None
+    return remote.vouched_keys().get(access["fingerprint"])
+
+
 def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identities: dict) -> dict:
     """La severidad de un acceso nuevo (M4). Una clave —o un certificado de una CA— que el `authorized_keys` sellado
     de la cuenta ya autoriza, desde otro origen, es lo normal de un administrador: hallazgo `low` de otro tipo
@@ -1827,7 +1841,7 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
     note = _access_note(shown, keys, cas) if shown else None
     session = sensors.login_session(user, origin)
     if accessed and all(v == "low" for v in sevs):
-        out = sensors.known_login_finding(item, shown, note)
+        out = sensors.known_login_finding(item, shown, note, device=_remote_device(user, shown))
     else:
         out = dict(first)
         out["target"] = dict(first.get("target") or {})

@@ -104,10 +104,11 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx canaries echo` shows whether the echo works. A nightly backup that reads the canary key alerts: exclude
     `canary.keys` from it, or mark the backup program with `sudo arx canaries known-reader <program>`.
 13. **Backups and antivirus**: the accounts' code secrets move from `/etc/arx/secrets.json` to
-    `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsync,
-    clamscan, AIDE…) raises one alert a day (high for a program of a signed package, critical for any other, a Python
-    tool such as borg included): exclude that file. Backups do not need it; after restoring on
-    another server, the accounts enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
+    `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsnapshot,
+    clamscan, AIDE…) raises a high alert the first time, with the exact line that excludes that file from it: exclude
+    it, or accept the program with `arx accept` (until then, one reminder a week). A program of no package is critical
+    once, and again only if it changes. Backups do not need the file; after restoring on another server, the accounts
+    enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
     `arx/secrets.json`.
 14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
     of the log seal's key only when all its witnesses announce they know it, so a server updated first keeps working
@@ -141,7 +142,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   guess); older hashes are upgraded on the next valid login.
 - **The codes' secrets are the gate's alone.** The key each account's authenticator app uses moves from
   `/etc/arx/secrets.json` to the gate's own file, `/var/lib/arx/gate-totp.json`. With self-protection on and the bpf
-  LSM, the kernel refuses to open it to every other process, and each attempt is a critical alert; that guard is
+  LSM, the kernel refuses to open it to every other process, and Arx tells you which program tried (a Python or Perl
+  tool is known by its script and its package, not by the interpreter); that guard is
   pinned in the kernel, so it stays while the gate restarts, and a gate that comes back gets the secrets from the
   guard, which checks it first. The gate's memory never goes to swap, and where there is a TPM2 the file is encrypted
   with a key the TPM seals. A new key goes through `secrets.json` only until the gate takes it. Going back to a
@@ -495,7 +497,9 @@ every Arx.
 - **With the bpf LSM, the kernel refuses** becoming root through an abused capability to sessions that do not
   administer and to services (a capability learned in the baseline or installed by a verified package is let through),
   and taking a sensitive group (disk, docker, shadow, sudo…) or loading a BPF program to sessions that do not
-  administer. Containers with their own user namespace are never touched. Reading the memory of sshd, sudo or key
+  administer. What systemd does by itself when a session opens (its per-user manager asks the kernel which kinds of BPF
+  program it has) raises no alert: it is recognised by its executable, its package and its unit, never by a name.
+  Containers with their own user namespace are never touched. Reading the memory of sshd, sudo or key
   agents, writing a mounted disk and using another person's SSH agent are recorded; `kernel.strict: true` refuses them
   too. An SSH agent is recognised by who listens on its socket, whatever its path. Loosening any of it needs the window
   of an Arx account.
@@ -682,6 +686,8 @@ every Arx.
 - `arx recon` reports the effective `PasswordAuthentication` and `PermitRootLogin`; root with a key only (the OpenSSH
   default) is low, not high.
 - The snap takes its version from the code.
+- A device enrolled with `arx remote` that connects from a new place is recorded with its name, not alerted: its key is
+  the one in the list Arx keeps.
 
 ## Breaking changes
 

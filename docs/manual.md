@@ -1486,7 +1486,7 @@ asks, in addition, for an account with the `accounts` permission).
 
 **Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
 `/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM,
-the kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is
+the kernel refuses to open that file to every other process, and Arx tells you who tried. That guard is
 pinned in bpffs (`/sys/fs/bpf/arx-sec-…`) and stays when the gate stops. A gate that comes back gets the secrets from
 the guardian, which checks it first. Both units run with `python3 -I -S` and without `LD_PRELOAD` or `PYTHON*` in
 their environment. The gate's memory is locked (it never goes to swap), and where the server has a TPM2 the file is
@@ -1504,11 +1504,19 @@ takes it, and then Arx removes it from there. For what is critical, a key (`arx 
 code. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), your account's permit leaves that account's
 secret in `/etc/arx/secrets.json` right before the downgrade, and stores its key so that version can check it: with it
 you sign in to that version, and from there you enroll the other accounts again. If `/etc` is kept in a repository
-(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync,
-clamscan, AIDE…) runs into that file: Arx alerts once a day, and excluding it is enough. The alert is high if its
-executable is the one of a signed package, unchanged; if it is not, or if the tool is a Python or Perl program (borg, for
-example: what runs is the interpreter), it is critical and says how to exclude it too. Backups do not carry those
-secrets, and after restoring on another server the accounts enroll their code again.
+(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsnapshot,
+clamscan, AIDE…) runs into that file. The kernel always refuses it; the alert depends on which program it is, and a
+Python, Perl or shell program is its script and the package that installed it, not the interpreter:
+
+- **From a signed package, unchanged**: one high alert the first time, with the exact line that excludes Arx's files
+  from that tool (`--exclude …` in restic or borg, `exclude` in `rsnapshot.conf`…). Until you exclude it or accept it,
+  one reminder a week.
+- **From no package, or changed** (a script of yours, for example): critical once, and again only if the program changes.
+- **Accepted** (`sudo arx accept <id>`): the kernel keeps refusing it and Arx stops telling you while the program and its
+  package do not change. `arx doctor` counts the attempts.
+- **A bare command** (`cat`, `cp`…) that no script ran: critical each day, and it cannot be accepted.
+
+Backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
 
 What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
 that one process and for that one action (with a key, the action that was signed). The gate does not leave while
@@ -3683,6 +3691,8 @@ opening a shell on it. What you send is never run by a shell: it is only compare
 
 - `sudo arx remote init` creates a system account, `arx-admin`, with no password and no usable shell. Its
   `authorized_keys` belongs to root, so the account cannot change its own keys.
+- The first time an enrolled device connects from a new place is recorded with its name, without an alert: its key is the
+  one in the list Arx keeps.
 - Each enrolled device gets one line there with `restrict` (no port forwarding, agent, X11 or user rc) and a **forced
   command**. Whatever the device asks, SSH runs `sudo -n /usr/bin/arx remote serve --device <id>`, and Arx reads the
   request (`SSH_ORIGINAL_COMMAND`) as data, split into words.

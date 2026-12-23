@@ -455,7 +455,9 @@ def packaged_fcaps(now: float | None = None, scan=FCAP_SCAN) -> list[str]:
 
 
 # ── S5: quién cambia un loginuid ─────────────────────────────────────────────
+# systemd-executor: desde systemd 255, quien abre la sesión PAM de una unidad (user@<uid>.service, un PAMName=) es él
 PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "sshd-auth", "login", "cron", "crond", "atd", "systemd",
+                          "systemd-executor",
                           "gdm-session-worker", "gdm-session-wor", "lightdm", "sddm-helper", "xrdp-sesman",
                           "systemd-logind", "vsftpd", "proftpd", "pure-ftpd", "run0", "systemd-run", "cockpit-session",
                           "dovecot", "screen", "tmux", "runuser",

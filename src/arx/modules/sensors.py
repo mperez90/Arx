@@ -2145,14 +2145,18 @@ def access_severity(access: dict, known_keys, known_cas) -> str:
     return "low" if access["fingerprint"] in known_keys else "high"
 
 
-def known_login_finding(item: str, access: dict | None, note: dict | None = None) -> dict:
+def known_login_finding(item: str, access: dict | None, note: dict | None = None,
+                        device: str | None = None) -> dict:
     """El acceso de origen nuevo con una clave (o una CA) que el sellado ya autoriza: se registra y entra en el
     resumen, sin Tier 2 ni alerta. Es un tipo propio (`login_known`): nada de lo que actúa sobre un `login_users`
     —bloquear, preguntar al modelo, marcar los procesos de esa cuenta— lo ve. Mantiene `set`/`item` para que una
-    persona pueda aceptar ese origen como normal."""
+    persona pueda aceptar ese origen como normal. `device`: el equipo de `arx remote` dado de alta con esa llave."""
     user, _, origin = item.partition("@")
     cert = (access or {}).get("cert")
-    if cert:
+    if device and not cert:
+        detail = tr("{user} from {origin} with the key of the arx remote device {name} ({fp})", user=user, origin=origin,
+                    name=device, fp=access["fingerprint"])
+    elif cert:
         detail = tr("{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)",
                     user=user, origin=origin, ca=cert["ca_fingerprint"])
     elif access and access.get("fingerprint"):
@@ -2161,7 +2165,8 @@ def known_login_finding(item: str, access: dict | None, note: dict | None = None
     else:
         detail = tr("{user} from {origin} with a key known since sealing", user=user, origin=origin)
     return {"sev": "low", "kind": "login_known", "detail": detail,
-            "why": tr("the key is one the sealed authorized_keys already trusts: only the origin is new"),
+            "why": tr("the key belongs to a device enrolled with arx remote: only the origin is new") if device else
+            tr("the key is one the sealed authorized_keys already trusts: only the origin is new"),
             "target": {"user": item, **({"access": note} if note else {})}, "set": "login_users", "item": item,
             "fp_key": f"login_known|{item}"}
 

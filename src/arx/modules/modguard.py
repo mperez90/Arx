@@ -177,7 +177,19 @@ def offsets(btf: b.BTF) -> dict | None:
         out["arg"][hook] = params.index(want)
         if hook == "bpf":
             out["arg"]["attr"] = params.index("attr")
+    out["who"] = _who_fields(btf)
     return out if {"read", "load"} <= set(out["hooks"]) else None
+
+
+def _who_fields(btf: b.BTF) -> dict | None:
+    """Los campos con los que el propio núcleo dice qué proceso hizo una carga (`_who_loads`); None si falta alguno."""
+    from arx.modules import kshield
+    m = btf.member
+    out = {"mm": m("task_struct", "mm"), "exe_file": m("mm_struct", "exe_file"), "f_inode": m("file", "f_inode"),
+           "i_ino": m("inode", "i_ino"), "i_sb": m("inode", "i_sb"), "s_dev": m("super_block", "s_dev"),
+           "task_cred": m("task_struct", "cred"), "cap_effective": m("cred", "cap_effective"),
+           "real_parent": m("task_struct", "real_parent"), "tgid": m("task_struct", "tgid"), **kshield._ctime(btf)}
+    return None if any(v is None for v in out.values()) else out
 
 
 def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
@@ -256,10 +268,52 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
 # (bpftrace) se apuntan sin negar; lo que el programa hace (sus helpers) lo mira el guardián en cuanto lo ve
 # (rootcheck.check_bpf: necesita /proc/kallsyms con direcciones, que el gate no tiene).
 BPF_PROG_LOAD = 5
-LOADS_VALUE = 72         # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, tipo|instrucciones<<32, decisión, comm[16]
+# n, ktime, uid_gid, loginuid, cgroup de 2º nivel, tipo|instrucciones<<32, decisión, comm[16]; y quién fue, visto por el
+# núcleo en ese instante (_who_loads): la clave de su ejecutable (24), sus capacidades efectivas, su padre y su cgroup
+LOADS_VALUE = 120
+L_EXE, L_CAPS, L_PPID, L_CG = 72, 96, 104, 112
 LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown"}
 BPF_F_ENFORCE = 2
-LV = -216                # el valor del registro de una carga, en la pila: [LV, LV+72) (debajo de lo de kguard.classify)
+LV = -264                # el valor del registro de una carga, en la pila: [LV, LV+120) (debajo de lo de kguard.classify)
+# Lo que hace falta para cargar un programa que haga algo (cap_sys_admin, cap_bpf, cap_perfmon) o para engancharlo a la red
+# (cap_net_admin). Sin ninguna, el núcleo solo contesta si esa clase de programa existe
+BPF_CAPS = 1 << 12 | 1 << 21 | 1 << 38 | 1 << 39
+SESSION_MANAGERS = ("/usr/lib/systemd/systemd", "/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd",
+                    "/lib/systemd/systemd-executor")
+
+
+def _who_loads(off: dict) -> list:
+    """[LV+72, LV+120) = quién hace la carga: la clave de su ejecutable, sus capacidades efectivas, su padre y su cgroup.
+    El cgroup va el último: a cero, lo demás no se pudo leer entero y no vale. Usa r0-r2."""
+    f = off.get("who")
+    if not f:
+        return []
+    from arx.modules import kshield
+    return [*kshield.exe_key(f, LV + L_EXE, "who"),                  # r0 = la tarea
+            b.ldx_dw(1, 0, f["task_cred"]), ("jeq_imm", 1, 0, "who"),
+            b.ldx_dw(1, 1, f["cap_effective"]), b.stx_dw(10, 1, LV + L_CAPS),
+            b.ldx_dw(1, 0, f["real_parent"]), ("jeq_imm", 1, 0, "who"),
+            b.ldx_w(1, 1, f["tgid"]), b.stx_dw(10, 1, LV + L_PPID),
+            b.call(b.HELPER_CGROUP_ID), b.stx_dw(10, 0, LV + L_CG),
+            "who"]
+
+
+def session_manager(uid, loginuid, caps: int, ppid: int, cg: int, exe_key: bytes) -> str | None:
+    """La ruta de systemd si quien hizo la carga es el gestor de la sesión de esa cuenta (`systemd --user`), por lo que
+    apuntó el núcleo al hacerla: el propio programa de systemd (el mismo fichero: inodo, dispositivo y ctime), lanzado
+    por el PID 1 en su sitio (user@<uid>.service, él mismo o su init.scope), con la cuenta y la sesión de esa unidad y
+    sin capacidades para cargar nada. Al arrancar pregunta al núcleo qué clases de programa hay (cgroup_skb, para los
+    topes de red de sus unidades). Lo que él lanza no es él: va en otro cgroup o tiene otro padre. None si no lo es."""
+    from arx.modules import kshield, procid
+    if ppid != 1 or uid is None or uid != loginuid or caps & BPF_CAPS:
+        return None
+    unit = f"user.slice/user-{uid}.slice/user@{uid}.service"
+    if cg not in (b.cgroup_id(f"{unit}/init.scope"), b.cgroup_id(unit)):   # 0 (no se pudo leer) no es ninguno
+        return None
+    for path in SESSION_MANAGERS:
+        if procid.trusted_file(path) is not None and kshield.exe_key_of(path) == exe_key:
+            return path
+    return None
 
 
 def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq_fd: int) -> list:
@@ -280,6 +334,7 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
                 b.ldx_w(1, 0, lu), "lu", b.stx_dw(10, 1, LV + 24)]
     out += [b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, LV + 32),
             b.mov_reg(1, 10), b.add_imm(1, LV + 56), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
+            *_who_loads(off),
             b.mov_imm(7, 0)]
     if lu is not None and maps is not None:
         # revisión 0.1.2 (bloque 3): la misma clase que kguard. Se niega solo a quien se COMPROBÓ que no administra (o a
@@ -467,10 +522,15 @@ class ModGuard:
                 try:
                     if self.maps is None:
                         raise b.BpfError(0, "sin mapas de sesión")
-                    fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
-                                                       self.state_fd, self.maps.fds_dict(), self.loads_fd,
-                                                       self.seq_fd, self.hold_fd),
-                                           self.off["hooks"]["bpf"], b"arx_mod_bpf")
+                    args = (self.ids_fd, self.procs_fd, self.denied_fd, self.state_fd, self.maps.fds_dict(),
+                            self.loads_fd, self.seq_fd, self.hold_fd)
+                    try:
+                        fd, _log = b.prog_load(bpf_program(self.off, *args), self.off["hooks"]["bpf"], b"arx_mod_bpf")
+                    except b.BpfError:
+                        if not self.off.get("who"):
+                            raise
+                        self.off = {**self.off, "who": None}   # este núcleo no deja leer quién fue: sin ello
+                        fd, _log = b.prog_load(bpf_program(self.off, *args), self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     self.bpf_loads = True
                 except b.BpfError:   # sin lo de las cargas (un núcleo sin bpf_get_current_task_btf): lo de siempre
                     fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
@@ -528,7 +588,10 @@ class ModGuard:
         for k, v in b.map_items(self.loads_fd, 4, LOADS_VALUE, limit=MAX_LOG).items():
             b.map_delete(self.loads_fd, k)
             n, kt, ug, lu, cg, ti, dec = struct.unpack_from("<QQQQQQQ", v)
+            caps, ppid, own_cg = struct.unpack_from("<QQQ", v, L_CAPS)
+            manager = session_manager(int(ug & 0xFFFFFFFF), int(lu), caps, ppid, own_cg, v[L_EXE:L_EXE + 24])
             out.append({"pid": struct.unpack("<I", k)[0], "n": int(n), "kind": "bpf_load",
+                        **({"manager": manager} if manager else {}),
                         "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown"}.get(
                             int(dec), "service"),
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),
@@ -710,6 +773,13 @@ def findings(events: list[dict]) -> list[dict]:
     return out
 
 
+def manager_intact(path: str) -> bool:
+    """¿Ese programa de systemd es el que instaló su paquete? Cambiado, o de ningún paquete: no. Si el gestor de paquetes
+    no contesta (una actualización en marcha), basta con lo que ya comprobó el gate: un fichero de root en su sitio."""
+    from arx.modules import procid
+    return procid.package_state(path) not in ("modified", "foreign")
+
+
 def _bpf_load_finding(e: dict, who: str) -> dict | None:
     """0.1.2 (H11): una carga de programa BPF. Lo que hace el programa (sus helpers) lo mira el guardián al momento
     (`kcover.inspect_bpf_soon`); aquí, solo desde dónde se cargó."""
@@ -718,6 +788,8 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
         kcover.inspect_bpf_soon()
     except Exception:  # noqa: BLE001
         pass
+    if e.get("manager") and manager_intact(str(e["manager"])):
+        return None   # el gestor de la sesión, con lo suyo de cada arranque: el gate lo cuenta (session_probes)
     from arx.modules import rootcheck
     d = e.get("decision")
     kind = rootcheck.BPF_PROG_TYPES.get(int(e.get("prog_type") or 0), str(e.get("prog_type")))

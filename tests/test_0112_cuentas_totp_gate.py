@@ -227,7 +227,8 @@ class _Isolated(unittest.TestCase):
 
 class V0c8_BackupToolsAreHighNotCritical(_Isolated):
     """Verificación de 0c8abc4, punto 3: restic, borg, rsync, clamscan o AIDE recorren /var/lib y tropiezan con el
-    fichero de los secretos: el núcleo lo niega igual, pero el aviso es alto, uno por herramienta y con qué hacer."""
+    fichero de los secretos: el núcleo lo niega igual, pero el aviso es alto, uno por herramienta y con qué hacer (quién es
+    y cada cuánto se dice, en test_0112_lectores)."""
 
     def ev(self, comm, exe, sig=bpflsm.SECRET_MARK):
         return {"action": "self_denied", "sender": 4242, "comm": comm, "exe": exe, "uid": 0, "sig": sig, "n": 3,
@@ -255,13 +256,13 @@ class V0c8_BackupToolsAreHighNotCritical(_Isolated):
             self.assertEqual(f["sev"], "high", comm)
             self.assertEqual(f["kind"], "self_secrets_read")
             self.assertIn("gate-totp.json", f["detail"])
-            self.assertIn("Excluye", f["why"])
-            self.assertEqual(f["fp_key"], f"self_secrets_read|{exe}|0")
+            self.assertIn("Para excluirlos:", f["why"])
+            self.assertTrue(f["fp_key"].startswith(f"self_secrets_read|{exe}|paquete="), f["fp_key"])
 
-    def test_each_day_and_each_executable_is_told(self):
+    def test_each_week_and_each_executable_is_told(self):
         self.packaged()
         keys = [selfprotect.findings([{**self.ev("rsync", exe), "at": at}])[0]["fp_key"]
-                for exe, at in (("/usr/bin/rsync", 1000.0), ("/usr/bin/rsync", 80_000.0), ("/usr/bin/rsync", 90_000.0),
+                for exe, at in (("/usr/bin/rsync", 1000.0), ("/usr/bin/rsync", 90_000.0), ("/usr/bin/rsync", 700_000.0),
                                 ("/usr/bin/tar", 1000.0))]
         self.assertEqual(keys[0], keys[1])
         self.assertEqual(len(set(keys)), 3)

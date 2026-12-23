@@ -2322,6 +2322,16 @@ def seed_tries(fd: int) -> bool:
         return False
 
 
+def peek_tries(fd: int) -> list[tuple[int, int]]:
+    """[(pid, qué intentó)] de un mapa de intentos, sin sacar nada."""
+    out = []
+    for k, v in map_items(fd, 4, TRIES_VALUE).items():
+        key = struct.unpack("<I", k)[0]
+        if key != TRIES_LOST:
+            out.append((key & TRY_PID_MASK, int(struct.unpack_from("<Q", v, 8)[0])))
+    return out
+
+
 def drain_tries(fd: int, seen: dict) -> tuple[list[dict], int | None]:
     """Lo anotado en un mapa de intentos, leído y borrado (leído: fuera; un mapa lleno no anota los siguientes):
     ([{sender, n, sig, target, uid, comm}], cuántos no cupieron). `seen`: lo ya contado de lo que no se pudo borrar.
