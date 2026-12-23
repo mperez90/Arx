@@ -9733,6 +9733,16 @@ ES = {
         "el gate de Arx está parado y los secretos de los códigos de las cuentas ({path}) están en el disco: {state}",
     "the kernel still refuses them to everyone (pinned)":
         "el núcleo se los sigue negando a todos (fijado)",
+    "the view cannot be checked without crossing mounts":
+        "la vista no se puede comprobar sin cruzar montajes",
+    "what Arx's gate sees under /sys/fs/cgroup is not the cgroup tree it opened ({what}): it keeps protecting what it "
+    "protected before":
+        "lo que el gate de Arx ve en /sys/fs/cgroup no es el árbol de cgroups que abrió ({what}): sigue protegiendo lo "
+        "que protegía",
+    "something mounted over the cgroup tree, or the directory of a running Arx unit is not there. Look at:  findmnt -R "
+    "/sys/fs/cgroup":
+        "algo montado encima del árbol de cgroups, o falta el directorio de una unidad de Arx en marcha. Mira:  "
+        "findmnt -R /sys/fs/cgroup",
     "nothing guards them in the kernel now":
         "el núcleo no los guarda ahora",
     "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "

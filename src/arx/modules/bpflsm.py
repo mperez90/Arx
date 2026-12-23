@@ -767,6 +767,17 @@ def self_offsets(btf: BTF) -> dict | None:
     from arx.modules import kbrake
     params = kbrake.func_params(btf, SETATTR_HOOK) or []
     out["setattr_dentry"] = params.index("dentry") if "dentry" in params else None
+    # cgvista (M1): montar encima de lo de los cgroups de Arx (sb_mount: el destino es «path»; move_mount: «to_path»),
+    # desde el espacio de montajes de systemd o el de Arx; opcional
+    from arx.modules import kshield
+    out["p_dentry"] = btf.member("path", "dentry")
+    out["nsproxy"] = btf.member("task_struct", "nsproxy")
+    out["mnt_ns"] = btf.member("nsproxy", "mnt_ns")
+    out["mntns_inum"] = kshield._mntns_inum(btf)
+    for key, (hook, arg) in MOUNT_HOOKS.items():
+        names = kbrake.func_params(btf, hook) or []
+        out[key] = btf.find(BTF.KIND_FUNC, hook)
+        out[key + "_arg"] = names.index(arg) if arg in names else None
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -1203,6 +1214,64 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
     ])
 
 
+# 0.1.2 · cgvista (rev-lanzamiento2, M1, pieza 3): montajes sobre el árbol de cgroups de Arx. El gate lee el árbol
+# desde un descriptor de su raíz sin cruzar montajes; además, el núcleo niega a quien no es Arx montar (mount,
+# move_mount) sobre un inodo de `files` (los directorios de las unidades de Arx y sus ficheros de control) o de `mnts`
+# (la raíz de cgroup2 y system.slice, que no van en `files`: ahí crean cgroups docker o kubelet con su driver
+# cgroupfs, y mkdir_program los negaría), con las reglas de pid 1, pero solo desde los espacios de montajes que
+# importan (`mntns`: el de pid 1 y los de las unidades de Arx, que lo reciben por propagación). systemd prepara cada
+# unidad (ProtectControlGroups=, ReadOnlyPaths=…) en un espacio de montajes nuevo, y lo de un contenedor va en el suyo:
+# eso no se toca.
+MOUNT_HOOKS = {"mount": ("bpf_lsm_sb_mount", "path"), "move_mount": ("bpf_lsm_move_mount", "to_path")}
+MAX_MNTNS = 16
+MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
+
+
+def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int, mnts_fd: int,
+                  mntns_fd: int, arg: int) -> bytes:
+    """sb_mount(dev, path, …) o move_mount(from, to): el destino (`arg`: la posición del struct path) es un inodo de
+    `files` o de `mnts`, y quien monta está en un espacio de montajes de `mntns`. r8 = el inodo, r7 = CG_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(1, 1, off["mnt_ns"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["mntns_inum"]),
+        stx_w(10, 1, -44),
+        ld_map_fd(1, mntns_fd),
+        mov_reg(2, 10), add_imm(2, -44),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),            # otro espacio de montajes: el de una unidad que se prepara, un contenedor
+        ldx_dw(2, 6, 8 * arg),                 # struct path * del destino
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 2, off["p_dentry"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 2, off["d_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_dw(3, 3, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ld_map_fd(1, files_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "found"),
+        ld_map_fd(1, mnts_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        "found",
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol
+        mov_imm(7, CG_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
 # Revisión de L3 (R6): el TPM (/dev/tpmrm0, /dev/tpm0) solo para Arx. Quien sea root podía pedirle al TPM lo mismo que
 # el gate (abrir la llave sellada del estado del gate, subir el contador hasta dejar inservible el estado guardado).
 # file_open de un dispositivo de caracteres cuyo número (i_rdev, en el formato del núcleo) está en `devs`.
@@ -1570,6 +1639,27 @@ class SelfGuard:
                     self.mkdir_guarded = True
                 except BpfError:
                     self.mkdir_guarded = False
+            self.mounts_guarded: list[str] = []
+            self.mnts_fd = self.mntns_fd = None
+            if all(self.off.get(k) is not None for k in MOUNT_KEYS):
+                for key in MOUNT_HOOKS:
+                    if self.off.get(key) is None or self.off.get(key + "_arg") is None:
+                        continue
+                    try:   # cgvista (M1): si este núcleo no lo admite, sigue lo demás
+                        if self.mnts_fd is None:
+                            self.mnts_fd = map_create(8, 4, 16, b"arx_self_mnts")
+                            self.fds.append(self.mnts_fd)
+                            self.mntns_fd = map_create(4, 4, MAX_MNTNS, b"arx_self_mntns")
+                            self.fds.append(self.mntns_fd)
+                        fd, _log = prog_load(mount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                           self.files_fd, self.mnts_fd, self.mntns_fd,
+                                                           self.off[key + "_arg"]), self.off[key],
+                                             b"arx_self_" + key.encode()[:6])
+                        self.fds.append(fd)
+                        self.fds.append(attach(fd))
+                        self.mounts_guarded.append(key)
+                    except BpfError:
+                        continue
             self.setattr_guarded = False
             if all(self.off.get(k) is not None for k in ("setattr", "setattr_dentry", "d_inode")):
                 try:   # rev-lanzamiento (N2): si este núcleo no lo admite, sigue lo demás
@@ -1603,9 +1693,14 @@ class SelfGuard:
                 map_update(self.protect_fd, struct.pack("<I", p), struct.pack("<I", role))
             self.procs[p] = role
 
-    def protect_files(self, inodes: dict[int, int]) -> None:
-        """Exactamente esos ficheros de control de cgroup (inodo → rol de su unidad)."""
+    def protect_files(self, inodes: dict[int, int], keep: bool = False) -> None:
+        """Exactamente esos ficheros de control de cgroup (inodo → rol de su unidad). `keep` (cgvista, M1): la vista del
+        árbol no se pudo comprobar o le falta el directorio de una unidad en marcha: se añade lo que se ve y no se quita
+        nada (un inodo de cgroupfs no se reutiliza en un arranque: lo que sobra no protege a nadie más)."""
         want = dict(list(inodes.items())[:MAX_SELF])
+        if keep:
+            want = {**{i: r for i, r in self.cgfiles.items() if i not in want}, **want}
+            want = dict(list(want.items())[-MAX_SELF:])
         for i in [i for i in self.cgfiles if i not in want]:
             map_delete(self.files_fd, struct.pack("<Q", i))
             self.cgfiles.pop(i, None)
@@ -1613,6 +1708,29 @@ class SelfGuard:
             if self.cgfiles.get(i) != role:
                 map_update(self.files_fd, struct.pack("<Q", i), struct.pack("<I", role))
             self.cgfiles[i] = role
+
+    def protect_mounts(self, inodes: dict[int, int], namespaces) -> None:
+        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, system.slice) y
+        esos espacios de montajes (los inodos de /proc/<pid>/ns/mnt) desde los que se mira."""
+        if getattr(self, "mnts_fd", None) is None:
+            return
+        want = dict(list(inodes.items())[:16])
+        have = self.__dict__.setdefault("mnts", {})
+        for i in [i for i in have if i not in want]:
+            map_delete(self.mnts_fd, struct.pack("<Q", i))
+            have.pop(i, None)
+        for i, role in want.items():
+            if have.get(i) != role:
+                map_update(self.mnts_fd, struct.pack("<Q", i), struct.pack("<I", role))
+            have[i] = role
+        ns_want = {int(n) for n in list(namespaces)[:MAX_MNTNS] if n}
+        ns_have = self.__dict__.setdefault("mntns", set())
+        for n in [n for n in ns_have if n not in ns_want]:
+            map_delete(self.mntns_fd, struct.pack("<I", n))
+            ns_have.discard(n)
+        for n in sorted(ns_want - ns_have):
+            map_update(self.mntns_fd, struct.pack("<I", n), struct.pack("<I", 1))
+            ns_have.add(n)
 
     def protect_arx_files(self, files) -> None:
         """M1: exactamente esos ficheros que solo lee Arx [(dispositivo del núcleo, inodo)]."""

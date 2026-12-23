@@ -225,6 +225,8 @@ def sweep() -> tuple[list, list]:
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
+    for arg in (0, 1):
+        run(f"mount_program arg={arg}", lambda a=arg: bpflsm.mount_program(off, 3, 4, 5, 6, 7, 8, a))
     run("arxfile", lambda: bpflsm.arxfile_program(off, 3, 4, 5))
     for exes in (None, 7):
         run(f"devfile exes={exes}", lambda e=exes: bpflsm.devfile_program(off, 3, 4, 5, 6, e))
