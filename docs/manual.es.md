@@ -1899,7 +1899,9 @@ escribió y manda a ese chat un código que tecleas en la terminal. En un grupo,
 autorices (más abajo, «Un grupo»); al actualizar desde una versión anterior con el chat en un grupo, Arx avisa una vez
 de que desde él aún no manda nadie y `arx status` y `arx doctor` dan la orden para autorizar a cada persona. Si el grupo
 pasa a supergrupo, Telegram le cambia el id: Arx sigue en el nuevo, lo dice, y `sudo arx setup` lo deja en la
-configuración.
+configuración. Solo sigue ese paso, de tu grupo a su supergrupo: lo que llegue de otro grupo no se lleva los avisos. Si
+`notify.telegram_api` apunta a una dirección `http://` (un proxy), `arx doctor` avisa: el token del bot y cada aviso
+irían sin cifrar.
 
 Si Arx dice `⚠ No pude comprobar ese token ahora (¿es correcto? ¿hay conexión?). Se guarda
 igualmente.`, el token está mal copiado o el servidor no llega a `api.telegram.org` (puerto 443 de

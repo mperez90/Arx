@@ -243,7 +243,8 @@ class NobodyCanCommandFromTheGroup(TelegramBase):
 
 class AGroupThatBecomesASupergroup(TelegramBase):
     """Telegram cambia el id de un grupo al pasarlo a supergrupo: Arx sigue en el nuevo, por lo que dice Telegram."""
-    NEW = -100999
+    NEW = -1001234567890
+    ELSEWHERE = -1005555555555
 
     def test_the_messages_of_the_supergroup_are_heard_after_the_migration(self):
         self.c.save_config({**self.cfg, "channels": {"telegram_people": [str(self.BOSS)]}})
@@ -259,10 +260,59 @@ class AGroupThatBecomesASupergroup(TelegramBase):
         cfg = self.c.load_config()
         self.assertFalse(self.t.note_migration(cfg, -123, self.NEW))
         self.assertFalse(self.t.note_migration(cfg, self.GROUP, "abc"))
+        for elsewhere in (self.BOSS, -4444, "-100999", "-0", -1000000000000, "-2000000000000"):   # una persona, otro grupo…
+            self.assertFalse(self.t.note_migration(cfg, self.GROUP, elsewhere), elsewhere)
         self.assertEqual(self.t.chat_id(cfg), str(self.GROUP))
         self.assertTrue(self.t.note_migration(cfg, self.GROUP, self.NEW))
         self.c.save_config({"notify": {"telegram_chat_id": "777", "telegram_interactive": True}})
         self.assertEqual(self.t.chat_id(self.c.load_config()), "777")   # otra configuración: lo de antes no vale
+        for configured in ("777", str(self.ELSEWHERE), "-0"):   # solo un grupo básico pasa a supergrupo
+            cfg = {"notify": {"telegram_chat_id": configured}}
+            self.assertFalse(self.t.note_migration(cfg, configured, self.NEW), configured)
+
+    def test_the_migration_of_another_group_does_not_take_the_alerts(self):
+        """T8: el supergrupo que sale de OTRO grupo (migrate_from_chat_id) o el grupo de otro que pasa a supergrupo no
+        se llevan los avisos."""
+        from arx import notify
+        self.updates += [
+            {"update_id": 1, "message": {"chat": {"id": self.ELSEWHERE, "type": "supergroup"},
+                                         "migrate_from_chat_id": -4444}},
+            {"update_id": 2, "message": {"chat": {"id": -4444, "type": "group"}, "migrate_to_chat_id": self.ELSEWHERE}},
+            {"update_id": 3, "message": {"chat": {"id": self.ELSEWHERE, "type": "supergroup"},
+                                         "migrate_from_chat_id": self.BOSS}},
+        ]
+        self.poll()
+        cfg = self.c.load_config()
+        self.assertEqual(self.t.chat_id(cfg), str(self.GROUP))
+        sent = []
+        notify.send("aviso", cfg, post=lambda url, body, timeout=15: sent.append(body["chat_id"]) or {"ok": True})
+        self.assertEqual([str(x) for x in sent], [str(self.GROUP)])
+
+    def test_an_answer_that_points_to_a_chat_that_is_no_supergroup_is_not_followed(self):
+        import io
+        import urllib.error
+        from arx import notify
+        for configured, target in ((self.GROUP, self.BOSS), (self.GROUP, -4444), (self.ELSEWHERE, self.NEW)):
+            self.c.save_config({"notify": {"telegram_chat_id": str(configured), "telegram_interactive": True}})
+            sent = []
+
+            def post(url, body, timeout=15, target=target):
+                sent.append(body["chat_id"])
+                raise urllib.error.HTTPError(url, 400, "Bad Request", None, io.BytesIO(
+                    b'{"ok":false,"error_code":400,"parameters":{"migrate_to_chat_id":%d}}' % target))
+            r = notify.send("aviso", self.c.load_config(), post=post)
+            self.assertNotEqual(r["telegram"], "ok")
+            self.assertEqual([str(x) for x in sent], [str(configured)])
+            self.assertEqual(self.t.chat_id(self.c.load_config()), str(configured))
+
+    def test_doctor_warns_when_the_bot_api_goes_unencrypted(self):
+        from arx.modules import doctor
+        for api, warned in (("http://proxy.lan:8081", True), ("HTTP://x", True), ("https://proxy.lan", False), ("", False)):
+            cfg = {"notify": {**self.cfg["notify"], **({"telegram_api": api} if api else {})},
+                   "channels": {"telegram_people": [str(self.BOSS)]}}
+            with mock.patch("arx.notify.last_results", lambda: {}):
+                got = doctor.check_alerts({"cfg": cfg, "now": None, "opts": {}})
+            self.assertEqual((got["status"] == doctor.WARN, "http://" in got["detail"]), (warned, warned), api)
 
     def test_an_alert_to_the_old_group_goes_to_the_new_one(self):
         import io
@@ -275,7 +325,7 @@ class AGroupThatBecomesASupergroup(TelegramBase):
             if str(body["chat_id"]) == str(self.GROUP):
                 raise urllib.error.HTTPError(url, 400, "Bad Request", None, io.BytesIO(
                     b'{"ok":false,"error_code":400,"description":"Bad Request: group chat was upgraded to a supergroup '
-                    b'chat","parameters":{"migrate_to_chat_id":-100999}}'))
+                    b'chat","parameters":{"migrate_to_chat_id":-1001234567890}}'))
             return {"ok": True}
         r = notify.send("aviso", self.c.load_config(), post=post)
         self.assertEqual(r["telegram"], "ok")
@@ -302,6 +352,49 @@ class PersonChannels(unittest.TestCase):
             self.assertTrue(accounts._code_only_allowed(snap, a, "ana-ops", "decide", "telegram:4242"))
             self.assertFalse(accounts._code_only_allowed(snap, a, "ana-ops", "decide", "telegram:9090"))
             self.assertFalse(accounts._code_only_allowed(snap, a, "otro", "decide", "telegram:4242"))
+
+
+class TheTelegramChannelsOfAnAccountShareOneCap(unittest.TestCase):
+    """M1: los canales de Telegram de una cuenta (su chat privado y cada persona ligada) suman sus fallos recientes
+    contra un solo tope; los no reconocidos y los demás canales van aparte."""
+    NOW = 1_800_000_000.0
+
+    def setUp(self):
+        from arx import accounts, throttle, totp
+        self.a, self.th = accounts, throttle
+        self.snap = {"accounts": {"ana-ops": {"role": "subadmin", "status": "active", "perms": ["read", "operate"]}},
+                     "secrets": {"ana-ops": totp.new_secret()},
+                     "doc": {"channels": {"telegram": "ana-ops", "telegram:4242": "ana-ops", "telegram:5151": "ana-ops",
+                                          "console": "ana-ops"}}}
+        for patch in (mock.patch.object(accounts, "needs_key", lambda a, perm: False),
+                      mock.patch.object(accounts, "perms_of", lambda a: set(a["perms"]))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def state(self, **fails):
+        day = time.strftime("%Y%m%d", time.gmtime(self.NOW))
+        return {"fails": {"ana-ops": {c.replace("_", ":"): {"days": {day: n}} for c, n in fails.items()}}}
+
+    def ask(self, state, channel):
+        return self.a.verify_request(self.snap, state, {"account": "ana-ops", "perm": "read", "channel": channel,
+                                                       "mode": "code", "code": "000000"}, now=self.NOW)
+
+    def test_the_sum_of_its_telegram_channels_closes_all_of_them(self):
+        st = self.state(telegram=60, telegram_4242=40)
+        for channel in ("telegram", "telegram:4242", "telegram:5151"):
+            self.assertEqual(self.ask(st, channel)[0], "closed", channel)
+        self.assertEqual(self.ask(st, "console")[0], "denied")   # otro canal, su propio tope
+
+    def test_the_unknown_ones_do_not_count(self):
+        st = self.state(telegram=50, unknown=99, console=99)
+        self.assertEqual(self.ask(st, "telegram:4242")[0], "denied")
+
+    def test_the_failure_that_reaches_the_cap_closes_it_now(self):
+        st = self.state(telegram=60, telegram_4242=38)
+        self.assertNotIn("closed_now", self.ask(st, "telegram:5151")[1])
+        why, info = self.ask(st, "telegram:5151")
+        self.assertEqual((why, info.get("closed_now")), ("denied", True))
+        self.assertEqual(self.ask(st, "telegram")[0], "closed")
 
 
 class TheSetupChatIsConfirmedWithACode(unittest.TestCase):
@@ -419,20 +512,152 @@ class WitnessPairingFailuresAreBounded(unittest.TestCase):
 
 
 class TheRedactionOutOfTimeKeepsTheEvidence(unittest.TestCase):
-    def test_only_what_looks_secret_is_covered_and_the_original_is_named(self):
-        """S1: pasado el tope, un repaso barato tapa el valor tras un nombre de secreto y las tiras largas de alta
-        entropía, y conserva lo demás, con la longitud y el sha256 del original."""
+    def test_lines_with_nothing_to_cover_stay_and_the_original_is_named(self):
+        """S1: pasado el tope, las líneas en que no hay nada que tapar se quedan; cada una de las demás sale tapada
+        entera, y la siguiente también (el valor puede ir en ella); y queda la longitud y el sha256 del original."""
         import hashlib
         from arx import redact
-        text = "orden: curl -u ana:x https://h/ password=secreto123 aKz9Pq2LmN8xRt4VbW7yC1dE5fG3hJ6k fin de la línea"
+        text = ("orden de ana en el servidor web\ncurl -u ana:x https://h/ password=secreto123\n"
+                "aKz9Pq2LmN8xRt4VbW7yC1dE5fG3hJ6k\nla de detrás, por si lleva el valor\nfin de la línea")
         with mock.patch.object(redact, "SCRUB_BUDGET_S", -1.0):
             out = redact.scrub(text)
         self.assertNotIn("secreto123", out)
         self.assertNotIn("aKz9Pq2LmN8xRt4VbW7yC1dE5fG3hJ6k", out)
-        self.assertIn("fin de la línea", out)
-        self.assertIn("orden: curl", out)
+        self.assertNotIn("curl", out)
+        lines = out.split("\n")
+        self.assertEqual(lines[0], "orden de ana en el servidor web")
+        self.assertEqual(lines[1:4], [redact.redacted()] * 3)
+        self.assertTrue(lines[4].startswith("fin de la línea «"))
         self.assertIn(hashlib.sha256(text.encode()).hexdigest(), out)
         self.assertIn(str(len(text)), out)
+
+
+R = "\uE000"
+AWS_DEMO = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY"
+FORMS = [
+    "AKIA" + "IOSFODNN7EXAMPLE", "aws ASIA" + "Y34FZKBOKMUTVV7A ok", "git clone https://ana:Tr0ub4dor@github.com/x/y.git",
+    "ftp://u:p4ss@h/", "Authorization: Bearer abcd", "Authorization: Basic YWJj", "authorization = token abcd1234",
+    "mysql -u root -phunter2 db", "mysqldump -pS3cret x", "/usr/bin/mysql -pS3cret",
+    "SG." + "abcdefghijklmnopqrstuv.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopq",
+    "curl 'https://h/?a=1&q=pa%73sword%3Dhunter2xyz'", "pw%3DZx81Qp0LmA7tK2", "x=token%3DAb12Cd34Ef56Gh78",
+    "ghp_" + "a" * 36, "github_pat_" + "a1" * 41, "password = hunter2", "DB_PASS=hunter2",
+    "\"password\": \"hunter 2\"", "{\\\"token\\\": \\\"abc123def\\\"}", "echo 'hunter2' | sudo -S apt update",
+    "echo root:pw1 | chpasswd", "printf '%s\\n' hunter2 | kinit ana", "cryptsetup open /dev/x y <<< 'hunter2'",
+    "sudo -S true <<< hunter2",
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nQyNTUxOQAAACDx\n"
+    "-----END OPENSSH PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAx7\nabcdEFGH",
+    "https://api.telegram.org/bot123456789:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1/getMe",
+    "123456789:" + "ABHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1", "7712345678:" + "AAHOzNgwUZ9aoZPcKoPx_x-AbCdEfGhIjK-",
+    AWS_DEMO, "id AKIA" + "IOSFODNN7EXAMPLE y " + AWS_DEMO + ".",
+    "sshpass -p hunter2 ssh x", "redis-cli -a hunter2 ping", "htpasswd -b f ana pw2", "openssl enc -k pw2 -in x",
+    "net user ana Pw123 /add", "expect -c 'send hunter2\\r'", "az login -u x -p pw2", "docker login -u x -p pw2 r.io",
+    "lftp -u ana,pw2 host", "7z a -ppw2 x.7z", "zip -P pw2 a.zip f", "ssh-keygen -N pw2 -f k",
+    "vault kv put secret/x password=pw2", "heroku config:set X=pw2", "ldapsearch -w pw2 -x", "mongo -p pw2 db",
+    "openssl passwd -6 pw2", "MAILGUN_KEY=8f2a9c1d7e4b6a3f", "https://h/x?sig=Zx81Qp0LmA7tK2", "--auth Xy7#pQ2!mn",
+    "Cookie: session=abcdef123", "-U ana%hunter2", "--password hunter2", "--token=abc123xyz", "sk-ant-" + "abcdefghijklmnop12",
+    "xoxb-" + "1234567890-abcdefghij", "AIza" + "SyA1234567890abcdefghijklmnopqrstuv", "glpat-" + "abcdefghijklmnopqrst",
+    "npm_" + "abcdefghijklmnopqrstuvwxyz0123456789", "dckr_pat_" + "abcdefghijklmnopqrstuvwxyz1", "hf_" + "abcdefghijklmnopqrstuvwxyzabcdefgh",
+    "sk_live_" + "abcdefghij1234", "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij12", "s.abcdefghijklmnopqrstuvwx",
+    "hvs." + "abcdefghijklmnopqrstuv", "key-" + "0123456789abcdefghijklmnopqrstuv", "export API_KEY='Zx81Qp0LmA7tK2aa'",
+    "aws configure set aws_secret_access_key " + AWS_DEMO,
+    "client_secret: 9f8e7d6c5b4a3a2b1c0d", "credentials=AbCd1234EfGh",
+]
+PLAIN = ["Failed password for root from 203.0.113.9 port 22 ssh2", "systemd[1]: Started nginx.service", "ls -la /etc",
+         "todo bien", "GET /index.html 200", "", "   ", "|", "=", "cat /var/log/syslog | grep x", "echo hola |",
+         "nombre: ana", "ruta: /usr/lib/x86_64-linux-gnu", "version 1.2.3-4ubuntu1"]
+
+
+def _split(form: str, rng: random.Random) -> str:
+    """La misma forma con saltos de línea donde el completo los cruza: entre el nombre, el separador y el valor."""
+    out = []
+    for ch in form:
+        if ch in " \t" and rng.random() < 0.35:
+            out.append(rng.choice(["\n", "\n\n", " \n ", "\n|\n"]))
+        elif rng.random() < 0.03:
+            out.append(ch + rng.choice(["\n", "\r\n", "\n\t"]))
+        elif ch in "=:|" and rng.random() < 0.3:
+            out.append(rng.choice(["\n" + ch + "\n", ch + "\n", "\n" + ch]))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class TheQuickPassNeverCoversLessThanTheFullOne(unittest.TestCase):
+    def setUp(self):
+        from arx import redact
+        self.redact = redact
+        for patch in (mock.patch.object(redact, "redacted", lambda: R), mock.patch.object(redact, "known_secrets",
+                                                                                           lambda: [])):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def hidden_by_full(self, text: str) -> set:
+        import bisect
+        import difflib
+        full = self.redact.structural(text)
+        starts, at = [], 0
+        for line in text.split("\n"):
+            starts.append(at)
+            at += len(line) + 1
+        hidden = set()
+        for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, text, full, autojunk=False).get_opcodes():
+            if tag != "equal":
+                hidden |= {bisect.bisect_right(starts, p) - 1 for p in range(max(0, min(i1, i2 - 1)), max(i1 + 1, i2))}
+        return hidden
+
+    def shown_by_quick(self, text: str) -> list:
+        out = self.redact.covered(text)
+        lines = out[:out.rindex(" «")].split("\n")
+        self.assertEqual(len(lines), len(text.split("\n")))
+        for got, line in zip(lines, text.split("\n")):
+            self.assertIn(got, (R, line))
+        return lines
+
+    def check(self, text: str) -> set:
+        hidden = self.hidden_by_full(text)
+        quick = self.shown_by_quick(text)
+        self.assertEqual([i for i in sorted(hidden) if quick[i] != R], [], repr(text))
+        return hidden
+
+    def test_each_form_the_full_pass_covers_is_covered_by_the_quick_one(self):
+        for form in FORMS:
+            with self.subTest(form=form[:40]):
+                self.assertTrue(self.check(f"inicio\n{form}\nfin"), "el completo la tapa")
+                self.check(form)
+
+    def test_also_with_the_name_and_the_value_on_different_lines(self):
+        rng = random.Random(20261223)
+        for _ in range(400):
+            text = "\n".join(_split(rng.choice(FORMS), rng) if rng.random() < 0.6 else rng.choice(PLAIN)
+                             for _k in range(rng.randint(1, 6)))
+            self.check(text)
+
+    def test_the_lines_with_nothing_to_cover_stay(self):
+        text = "\n".join(PLAIN[1:5] + ["", "nombre: ana"])
+        self.assertEqual(self.shown_by_quick(text), text.split("\n"))
+
+
+class TheFullPassCoversLooseKeys(unittest.TestCase):
+    def test_a_loose_aws_secret_and_a_bot_token_in_its_url(self):
+        """Un secreto de AWS sin nombre delante, y el token de un bot también dentro de la URL de la API y acabado en
+        «-», salen tapados; una huella, un hash de git y una ruta, no."""
+        from arx import redact
+        with mock.patch.object(redact, "known_secrets", lambda: []):
+            for text in (AWS_DEMO, "x " + AWS_DEMO + ".",
+                         "https://api.telegram.org/bot123456789:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1/getMe",
+                         "123456789:" + "ABHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1", "7712345678:" + "AAHOzNgwUZ9aoZPcKoPx_x-AbCdEfGhIjK-"):
+                with self.subTest(text=text[:30]):
+                    out = redact.scrub(text)
+                    self.assertIn(redact.redacted(), out)
+                    self.assertNotIn("HdqTcvCH1vGWJxfSeofSAs0K5", out)
+                    self.assertNotIn("XUtnFEMI", out)
+                    self.assertNotIn("AbCdEfGhIjK", out)
+            for text in ("commit 9fceb02d0ae598e95dc970b74767f19372d61af8", "id aB3dE5f7A9c1B2d4E6f8a0C2e4F6b8D0f1A3c5E7",
+                         "ruta /usr/lib/python3/dist/Abc1def2Gh3ijk4567", "SHA256:" + AWS_DEMO,
+                         "x Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", "AAAAk3Zq9Lp2Wm7Xr4Tn8Vb1Yc6Hd5Jf0Gs3Ke2Q",
+                         "12345:A corto", "ip 10.0.0.1:80"):
+                with self.subTest(text=text[:30]):
+                    self.assertEqual(redact.scrub(text), text)
 
 
 class TheWebSignatureStaysBeneathItsRoot(unittest.TestCase):

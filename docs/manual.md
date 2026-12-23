@@ -1886,7 +1886,9 @@ it and sends that chat a code you type in the terminal. In a group, Arx only tak
 (below, «A group»); when you upgrade from an earlier version with the chat in a group, Arx warns once that nobody can
 give orders from it yet, and `arx status` and `arx doctor` give the command to allow each person. If the group becomes
 a supergroup, Telegram changes its id: Arx follows the new one, says so, and `sudo arx setup` keeps it in the
-configuration.
+configuration. It only follows that step, from your group to its supergroup: what comes from another group does not
+take the alerts. If `notify.telegram_api` points to an `http://` address (a proxy), `arx doctor` warns: the bot token
+and every alert would travel unencrypted.
 
 If Arx says `⚠ Could not check that token now (is it right? is there a connection?). Saving it
 anyway.`, the token was mistyped or the server cannot reach `api.telegram.org` (port 443 outbound).

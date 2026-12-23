@@ -173,7 +173,7 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             try:
                 _deliver(attempt, channel_deadline)
             except urllib.error.HTTPError as e:
-                moved = _migrated_to(e) if ch == "telegram" else None
+                moved = _migrated_to(e) if ch == "telegram" and tg_basic_group(body.get("chat_id")) else None
                 if moved:   # el grupo pasó a supergrupo: Telegram da el id nuevo; Arx sigue en él
                     from arx.modules import telegram as _tg
                     _tg.note_migration({"notify": n}, n.get("telegram_chat_id"), moved)
@@ -198,9 +198,24 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     return results
 
 
+# Los ids de chat de Telegram: un supergrupo es -100 y el id del canal (por debajo de -10¹²); un grupo básico, negativo
+# por encima. Solo un grupo básico pasa a supergrupo.
+TG_SUPERGROUP_BELOW = -10 ** 12
+
+
+def tg_supergroup(cid) -> bool:
+    s = str(cid if cid is not None else "")
+    return s.startswith("-100") and s[1:].isdigit() and int(s) < TG_SUPERGROUP_BELOW
+
+
+def tg_basic_group(cid) -> bool:
+    s = str(cid if cid is not None else "")
+    return s.startswith("-") and s[1:].isdigit() and TG_SUPERGROUP_BELOW < int(s) < 0
+
+
 def _migrated_to(e) -> str | None:
     """El id nuevo que da Telegram en un 400 «group chat was upgraded to a supergroup chat» (parameters.migrate_to_chat_id),
-    o None."""
+    si es el de un supergrupo; si no, None."""
     if getattr(e, "code", None) != 400:
         return None
     try:
@@ -208,7 +223,7 @@ def _migrated_to(e) -> str | None:
     except (OSError, ValueError, AttributeError):
         return None
     new = ((body.get("parameters") or {}) if isinstance(body, dict) else {}).get("migrate_to_chat_id")
-    return str(new) if isinstance(new, int) or (isinstance(new, str) and new.lstrip("-").isdigit()) else None
+    return str(new) if isinstance(new, (int, str)) and not isinstance(new, bool) and tg_supergroup(new) else None
 
 
 def _status_path():

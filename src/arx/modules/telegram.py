@@ -85,10 +85,11 @@ def chat_id(cfg: dict) -> str:
 def note_migration(cfg: dict, old, new) -> bool:
     """Telegram dice que el grupo configurado (`old`) es ahora el supergrupo `new` (migrate_to_chat_id en un mensaje
     del grupo, migrate_from_chat_id en el primero del supergrupo, o la respuesta de sendMessage). Arx sigue en el nuevo
-    y lo dice una vez. True si es nuevo."""
+    y lo dice una vez. Solo de un grupo básico a un supergrupo, que es lo único que Telegram migra. True si es nuevo."""
     configured = str((cfg.get("notify") or {}).get("telegram_chat_id") or "")
     old, new = str(old or ""), str(new or "")
-    if not configured or old != configured or not new.lstrip("-").isdigit() or new == configured:
+    if not configured or old != configured or new == configured or not notify.tg_basic_group(configured) \
+            or not notify.tg_supergroup(new):
         return False
     st = _load()
     if (st.get("migrated") or {}).get("to") == new:

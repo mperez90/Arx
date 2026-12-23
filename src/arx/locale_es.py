@@ -11047,4 +11047,8 @@ ES = {
         "Telegram: {who} (id {id}) escribió en el grupo sin permiso. Para autorizarlo:  {cmd}",
     "telegram: the alerts go to a group and nobody can give orders from it":
         "telegram: los avisos van a un grupo y desde él no puede dar órdenes nadie",
+    "telegram: the bot API address is http://: the bot token and every alert travel unencrypted":
+        "telegram: la dirección de la API del bot es http://: el token del bot y cada aviso viajan sin cifrar",
+    "give notify.telegram_api an https:// address in the Arx configuration, or remove it to use api.telegram.org":
+        "pon una dirección https:// en notify.telegram_api de la configuración de Arx, o quítala para usar api.telegram.org",
 }

@@ -2385,6 +2385,20 @@ def channel_of(said) -> str:
     return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) else UNKNOWN
 
 
+def is_telegram(channel: str) -> bool:
+    """¿Es un canal de Telegram (el chat privado o una persona de un grupo)?"""
+    return channel == "telegram" or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def _telegram_window(box: dict, now: float) -> dict:
+    """Los fallos recientes de todos los canales de Telegram de una cuenta, sumados (los no reconocidos van aparte)."""
+    total: dict = {}
+    for c, e in box.items():
+        if is_telegram(c) and isinstance(e, dict):
+            throttle.join(total, {"days": e.get("days")}, now)
+    return total
+
+
 def _fails_entry(box: dict, channel: str, now: float) -> dict:
     """El contador de ese canal en los de una cuenta (`box`), nuevo si no lo había. Con FAILS_MAX, sobran primero los que
     no llevan ningún fallo reciente ni una espera; si aun así no cabe, el de los no reconocidos."""
@@ -2464,17 +2478,23 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         with lock:
             if a is None:
                 return "denied", {"wait": 0}
-            _box, e = entry(a)
+            box, e = entry(a)
             wait = throttle.fail(e, now)
             if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
                 return "denied", {"wait": wait, "closed_now": True}
+            if is_telegram(channel) and throttle.recent(_telegram_window(box, now), now) == throttle.WINDOW_MAX:
+                return "denied", {"wait": wait, "closed_now": True}   # M1: el tope de todo Telegram, alcanzado ahora
             return "denied", {"wait": wait}
 
     with lock:
         a = (snap.get("accounts") or {}).get(name)
         if a is not None:
-            _box, e = entry(a)
+            box, e = entry(a)
             block = throttle.blocked(e, now, hard=channel != LOCAL)
+            if not block and is_telegram(channel):
+                # M1: los canales de Telegram de una cuenta (su chat privado y cada persona ligada) comparten un tope:
+                # ligar más ids no da más intentos
+                block = throttle.blocked(_telegram_window(box, now), now)
             prudent = float((state.get("prudent") or {}).get("until") or 0) if channel != LOCAL else 0.0
             if not block and now < prudent:
                 # tercera revisión de L3 (T9): el gate arrancó con un estado que no se pudo comprobar (reescrito, de

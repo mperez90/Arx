@@ -29,6 +29,7 @@ from __future__ import annotations
 import base64
 import bisect
 import contextvars
+import functools
 import math
 import re
 import secrets
@@ -65,10 +66,13 @@ _PREFIX_PATTERNS = [(m, re.compile(rx)) for m, rx in (
     ("SG.", r"\bSG\.[\w-]{22}\.[\w-]{43}\b"),                                              # SendGrid
     ("hv", r"\bhv[sbr]\.[A-Za-z0-9_-]{20,}"),                                              # Vault (nuevos)
     ("s.", r"\bs\.[A-Za-z0-9]{24}\b"),                                                    # Vault (de antes)
-    (":AA", r"\b\d{5,16}:AA[A-Za-z0-9_-]{33}\b"),                                         # bot de Telegram
+    (":A", r"(?<![0-9])\d{5,16}:A[A-Za-z0-9_-]{34}(?![A-Za-z0-9_-])"),                    # bot de Telegram
     ("ey", r"\bey[A-Za-z0-9_-]{17,}\.ey[A-Za-z0-9_/\\-]{17,}\.[A-Za-z0-9_/\\-]{10,}"),    # JWT
 )]
 _AWS = ("AKIA", "ASIA", "ABIA", "ACCA", "A3T")
+# el secreto de una llave de AWS, suelto: 40 de base64 con mayúsculas, minúsculas y cifras, muy disperso, que no es una
+# huella, una llave pública ni una ruta (`_aws_secret`)
+_AWS_SECRET = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=_-])")
 # Un bloque de clave privada, entero o cortado (el expediente acota cada valor a 400 caracteres). Con su END más
 # próximo (≤ 16 KiB) o, si no lo hay, hasta donde siga el cuerpo en base64; en tiempo lineal: un texto con miles de
 # BEGIN sin END no puede volverlo cuadrático (`_private_keys`)
@@ -112,7 +116,7 @@ _PCT_HEX = re.compile(r"%[0-9A-Fa-f]{2}")
 _TRIGGERS = ("pass", "pwd", "secret", "token", "key", "auth", "cred", "cookie", "sess", "private", "://", "sk-",
              "sk_", "rk_", "whsec", "akia", "asia", "abia", "acca", "a3t", "gh", "github_pat", "hooks.slack", "glpat",
              "xox", "xapp", "aiza", "npm_",
-             "hf_", "dop_v1", "sg.", ":aa", "eyj", "hvs.", "hvb.", "hvr.", "-u", "-a ", "-w ", "-k ", "-b ", "-p",
+             "hf_", "dop_v1", "sg.", ":a", "eyj", "hvs.", "hvb.", "hvr.", "-u", "-a ", "-w ", "-k ", "-b ", "-p",
              "chpasswd", "%", "polar_")
 _VAULT_OLD = re.compile(r"\bs\.[A-Za-z0-9]{24}\b")
 # dónde puede empezar una asignación: el nombre del secreto (se busca este y se mira hacia atrás, en vez de probar
@@ -120,6 +124,7 @@ _VAULT_OLD = re.compile(r"\bs\.[A-Za-z0-9]{24}\b")
 _KW = re.compile(r"(?i)passw|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth[_-]?key|"
                  r"client[_-]?secret|credential|pass|pwd")
 _NAMECH = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+_NAME_RUN = re.compile(r"[A-Za-z0-9_.-]+")   # una tira seguida de esos caracteres (un nombre posible)
 # lo que, escrito como valor, no es un secreto (con «:» y sin comillas, un valor que solo tiene letras tampoco:
 # «passwd: password updated» de la propia herramienta)
 _NOT_SECRET = {"", "none", "null", "nil", "true", "false", "yes", "no", "on", "off", "required", "optional", "unset",
@@ -410,18 +415,27 @@ def _segment(seg: str) -> str:
     return "".join(parts)
 
 
-def _private_keys(text: str) -> str:
+def _private_key_spans(text: str) -> list[tuple[int, int]]:
     if "PRIVATE KEY" not in text:
-        return text
+        return []
     ends = [m.end() for m in _PK_END.finditer(text)]
-    out, pos = [], 0
+    spans, pos = [], 0
     for m in _PK_BEGIN.finditer(text):
         if m.start() < pos:
             continue
         k = bisect.bisect_left(ends, m.end())
-        stop = ends[k] if k < len(ends) and ends[k] - m.end() <= 16384 else _PK_BODY.match(text, m.end()).end()
-        out += [text[pos:m.start()], redacted()]
-        pos = stop
+        pos = ends[k] if k < len(ends) and ends[k] - m.end() <= 16384 else _PK_BODY.match(text, m.end()).end()
+        spans.append((m.start(), pos))
+    return spans
+
+
+def _private_keys(text: str) -> str:
+    out, pos = [], 0
+    for a, b in _private_key_spans(text):
+        out += [text[pos:a], redacted()]
+        pos = b
+    if not out:
+        return text
     out.append(text[pos:])
     return "".join(out)
 
@@ -429,16 +443,30 @@ def _private_keys(text: str) -> str:
 def _triggered(text: str) -> bool:
     low = text.lower()
     return any(t in low for t in _TRIGGERS) or ("s." in text and bool(_VAULT_OLD.search(text))) or \
-        any(t in low for t in _CTX_TRIGGERS) or any(m in text for m in _MORE_MARKERS)
+        any(t in low for t in _CTX_TRIGGERS) or any(m in text for m in _MORE_MARKERS) or \
+        bool(_AWS_SECRET.search(text))
+
+
+def _aws_secret(m: re.Match) -> str:
+    v = m.group(0)
+    if not (any(c.isupper() for c in v) and any(c.islower() for c in v) and any(c.isdigit() for c in v)) \
+            or re.fullmatch(r"[0-9A-Fa-f]+", v) or entropy(v) < BLOB_MIN_ENTROPY or v.startswith("AAAA"):
+        return v
+    if v.count("/") >= 2 and any(len(p) >= 3 and p.isalpha() and p.islower() for p in v.split("/")):
+        return v   # una ruta (/usr/lib/…), no una llave
+    if _EVIDENCE_BEFORE.search(m.string[max(0, m.start() - 40):m.start()]):
+        return v   # una huella o una llave pública
+    return redacted()
 
 
 def _assign_all(text: str) -> str:
     """`_ASSIGN` anclado en cada nombre de secreto que aparece (mirando hacia atrás hasta el inicio del nombre)."""
-    out, pos = [], 0
+    out, pos, run_end = [], 0, -1
     for k in _KW.finditer(text):
         _tick()
-        if k.start() < pos:
-            continue
+        if k.start() < pos or k.start() < run_end:
+            continue   # en la misma tira que la anterior: la asignación empieza donde empieza la tira, y ya se miró
+        run_end = _NAME_RUN.match(text, k.start()).end()
         st = k.start()
         while st > 0 and text[st - 1] in _NAMECH and k.start() - st < 40:
             st -= 1
@@ -614,30 +642,43 @@ def _looks_random(value: str) -> bool:
     return entropy(v) >= 3.0
 
 
+@functools.lru_cache(maxsize=2048)
+def _ctx_strength(bare: str) -> int:
+    """La fuerza de un nombre para `_contextual` (0 si es el de una caché o un id): un texto que repite el mismo nombre
+    miles de veces lo calcula una."""
+    if _NOT_SECRET_NAME.search(bare):
+        return 0   # revisión L4 (B8): la clave de una caché o de idempotencia es evidencia
+    return _strength(_name_parts(bare))
+
+
 def _contextual(text: str) -> str:
     """Un valor tras un nombre o una opción de secreto, si el contexto y su forma lo dicen (ver arriba)."""
-    out, pos, n = [], 0, len(text)
+    out, pos = [], 0
+    run_start, run_end = 0, -1
     for k in _CTX_KW.finditer(text):
         _tick()
         if k.start() < pos:
             continue
-        st, en = k.start(), k.end()
-        while st > 0 and text[st - 1] in _CTX_NAMECH and k.start() - st < 60:
-            st -= 1
-        while en < n and text[en] in _CTX_NAMECH and en - st < 90:
-            en += 1
+        if k.start() >= run_end:   # otra tira de caracteres de nombre: dónde empieza (hasta 60 atrás) y dónde acaba
+            st = k.start()
+            while st > 0 and text[st - 1] in _CTX_NAMECH and k.start() - st < 60:
+                st -= 1
+            run_start = st if not (st > 0 and text[st - 1] in _CTX_NAMECH) else -1
+            run_end = _NAME_RUN.match(text, k.start()).end()
+        st = max(run_start, k.start() - 60) if run_start >= 0 else k.start() - 60
+        en = min(run_end, st + 90)
+        if en < run_end:
+            continue   # el nombre que se mira acaba dentro de la tira: tras él no viene ningún separador
         if st > 0 and text[st - 1] in "/\\@:":
             continue   # parte de una ruta, de un correo o de algo ya separado por «:»
+        sep = _CTX_SEP.match(text, en)
+        if not sep:
+            continue
         name = text[st:en]
         bare = name.lstrip("-")
         option = len(bare) < len(name)
-        if _NOT_SECRET_NAME.search(bare.rstrip(".-")):
-            continue   # revisión L4 (B8): la clave de una caché o de idempotencia es evidencia
-        strength = _strength(_name_parts(bare.rstrip(".-")))
+        strength = _ctx_strength(bare.rstrip(".-"))
         if not strength:
-            continue
-        sep = _CTX_SEP.match(text, en)
-        if not sep:
             continue
         if sep.group(2) is not None and not option and strength < 2:
             continue   # «session opened», «key 7EA0…» de gpg: una raíz débil suelta no es una asignación
@@ -710,6 +751,8 @@ def _structural(text: str, decode_urls: bool = True) -> str:
         if marker in text:
             _tick()
             text = pat.sub(red, text)
+    _tick()
+    text = _AWS_SECRET.sub(_aws_secret, text)
     _tick()
     if "PRIVATE KEY" in text:
         text = _private_keys(text)
@@ -786,28 +829,99 @@ def _tick() -> None:
         raise _Overtime()
 
 
-_FAST_VALUE = re.compile(r"[\s\"':=]{0,4}([^\s\"'&;,]{1,300})")
-_FAST_LONG = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+# S1: el repaso rápido, pasado el tope. Nunca tapa menos que el completo: tapa la LÍNEA entera en que el completo
+# podría tapar algo, y conserva las demás. Cada regla del completo necesita en la línea una marca, y aquí se busca:
+#   · los nombres y opciones de secreto (las raíces de `_KW`, `_FLAG`, `_CTX_KW`, Authorization, Cookie), «://» de una
+#     URL con usuario y clave, y quien lee una clave de la entrada (sudo -S, kinit…, `<<<`);
+_QUICK_WORDS = re.compile(r"(?i)pass|pwd|pw|secret|token|key|auth|cred|cookie|sess|sig|salt|hmac|licen|bearer|sudo|"
+                          r"kinit|cryptsetup|vault|stdin|<<<|://")
+#   · una herramienta que lleva la clave en sus opciones (`_segment`), -U/--user de `_USER_PCT` y cualquier -p<valor>;
+_QUICK_TOOLS = re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(re.escape(t) for t in sorted(_ALL_TOOLS, key=len,
+                                                                                          reverse=True)) +
+                          r")(?![A-Za-z0-9_-])|(?<!\S)-U|--user|(?<![^\s\"'`])-[pP]\S")
+#   · una tira de ≥ 16 que mezcla letras y cifras (una llave sin forma conocida, el secreto de AWS suelto…).
+_QUICK_MIXED = re.compile(r"(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*?[A-Za-z])(?=[A-Za-z0-9+/=_-]*?[0-9])"
+                          r"[A-Za-z0-9+/=_-]{16}")
+# Lo que el completo encuentra cruzando líneas también: tras la línea marcada, la primera con algo más que blancos,
+# separadores y el esquema de Authorization (`password=` y la clave en la siguiente); antes, la que acaba (o sigue) en «|» (`echo clave |` y en la
+# siguiente `sudo -S`); y las líneas de un bloque de clave privada.
+_QUICK_GAP = re.compile(r"(?:[\s\"'\\:=>]|(?i:bearer|basic|token|digest|negotiate|ntlm|apikey|sso-key|key)(?![^\s\"'\\]))*")
+_QUICK_PIPE_GAP = re.compile(r"[\s|]*")
+
+
+def _quick_any(s: str) -> bool:
+    if _QUICK_WORDS.search(s) or _QUICK_TOOLS.search(s) or _QUICK_MIXED.search(s) or _AWS_SECRET.search(s):
+        return True
+    return any((marker in s or (not marker and any(a in s for a in _AWS))) and pat.search(s)
+               for marker, pat in _PREFIX_PATTERNS + _MORE_PREFIXES)
+
+
+def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
+    hit = bytearray(len(lines))
+
+    def mark(pat: re.Pattern) -> None:
+        pos = 0
+        while True:
+            m = pat.search(text, pos)
+            if not m:
+                return
+            i = bisect.bisect_right(starts, m.start()) - 1
+            hit[i] = 1
+            if i + 1 >= len(starts):
+                return
+            pos = starts[i + 1]
+
+    for pat in (_QUICK_WORDS, _QUICK_TOOLS, _QUICK_MIXED, _AWS_SECRET):
+        mark(pat)
+    for marker, pat in _PREFIX_PATTERNS + _MORE_PREFIXES:   # los prefijos de llave, con su forma exacta
+        if marker in text or (not marker and any(a in text for a in _AWS)):
+            mark(pat)
+    for i, line in enumerate(lines):   # lo URL-codificado, decodificado (como `_urlenc`)
+        if not hit[i] and "%" in line and _PCT_HEX.search(line):
+            try:
+                plain = urllib.parse.unquote_plus(line)
+            except Exception:  # noqa: BLE001
+                hit[i] = 1
+                continue
+            if plain != line and _quick_any(plain):
+                hit[i] = 1
+    cover = bytearray(hit)
+    for a, b in _private_key_spans(text):
+        for i in range(bisect.bisect_right(starts, a) - 1, bisect.bisect_right(starts, max(a, b - 1))):
+            cover[i] = 1
+    n = len(lines)
+    for i in range(n):
+        if not hit[i]:
+            continue
+        j = i + 1   # adelante: los separadores y blancos, y la primera línea con algo
+        while j < n and _QUICK_GAP.fullmatch(lines[j]):
+            cover[j] = 1
+            j += 1
+        if j < n:
+            cover[j] = 1
+        j, piped = i - 1, lines[i].lstrip().startswith("|")   # atrás: el valor que va por «|» a esta línea
+        while j >= 0 and _QUICK_PIPE_GAP.fullmatch(lines[j]):
+            piped = piped or "|" in lines[j]
+            cover[j] = 1
+            j -= 1
+        if j >= 0 and (piped or lines[j].rstrip().endswith("|")):
+            cover[j] = 1
+    return cover
 
 
 def covered(text: str) -> str:
-    """S1: lo que sale de un texto que la redacción no pudo revisar entera a tiempo: un repaso barato, en una pasada,
-    que tapa solo lo sospechoso (el valor tras un nombre de secreto y las tiras largas de alta entropía; los secretos
-    conocidos ya salieron antes) y conserva lo demás; con la longitud y el sha256 del original, para que la prueba no se
-    pierda en el registro sellado."""
+    """S1: lo que sale de un texto que la redacción no pudo revisar entera a tiempo: las líneas sin nada que el completo
+    pudiera tapar, tal cual; cada una de las demás, tapada entera. Con la longitud y el sha256 del original, para que la
+    prueba no se pierda en el registro sellado."""
     import hashlib
+    lines = text.split("\n")
+    starts, at = [], 0
+    for line in lines:
+        starts.append(at)
+        at += len(line) + 1
+    cover = _quick_lines(text, lines, starts)
     red = redacted()
-    out, pos = [], 0
-    for k in _KW.finditer(text):
-        if k.start() < pos:
-            continue
-        m = _FAST_VALUE.match(text, k.end())
-        if m and m.group(1):
-            out.append(text[pos:m.start(1)])
-            out.append(red)
-            pos = m.end(1)
-    rest = "".join(out) + text[pos:]
-    rest = _FAST_LONG.sub(lambda m: red if entropy(m.group(0)) >= BLOB_MIN_ENTROPY else m.group(0), rest)
+    rest = "\n".join(red if c else line for c, line in zip(cover, lines))
     digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
     return rest + tr(" «checked quickly (out of time): {n} characters, sha256 {h}»", n=len(text), h=digest)
 
