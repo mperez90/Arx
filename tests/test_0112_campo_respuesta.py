@@ -39,6 +39,7 @@ from arx.modules import dnswatch, netnew, proposals, response, selfnet, sensors 
 T0 = 1_800_000_000.0
 _REAL_NFT_SETUP = response.nft._nft_setup
 _REAL_SSHSLOW_NET = response.nft._nft_setup_sshslow_net
+_REAL_SSHSLOW = response.nft._nft_setup_sshslow
 
 
 class Isolated(unittest.TestCase):
@@ -273,7 +274,7 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         out = response.handle(brute("77.239.124.99"), enforce=True, cfg={}, now=now)
         self.assertIn("77.239.124.0/24", out["status"])   # su /24, densa y sin nada legítimo: bloqueada entera
         response._save_blocks([])
-        self.patch(response, "_known_origins", lambda: {"77.239.125.10"})
+        self.patch(response, "_legit_origins", lambda: {"77.239.125.10"})   # Y2: lo que protege la red entera
         for i in range(3):
             response.handle(brute(f"77.239.125.{20 + i}"), enforce=True, cfg={}, now=now)
         self.calls.clear()
@@ -307,7 +308,7 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
     def setup_script(self, listing="table inet arx {\n}\n", handles=""):
         """Lo que _nft_setup_sshslow_net manda a `nft -f` con esta tabla."""
         self.calls.clear()
-        self.patch(response.nft, "_nft_setup_sshslow", lambda: True)
+        self.patch(response.nft, "_nft_setup_sshslow", _REAL_SSHSLOW)   # las reglas por dirección también
         self.patch(response.nft, "_table_listing", lambda: listing)
         scripts = []
 
@@ -332,29 +333,44 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         self.patch(response, "_legit_origins", lambda: {"2a01:4f8:aa:2::99", "203.0.113.5"})
         text = self.setup_script()
         self.assertIn("add set inet arx sshslow_ok6n { type ipv6_addr; flags interval;", text)
-        self.assertIn("add element inet arx sshslow_ok6n { 2a01:4f8:aa:2::/64 }", text)
-        rule = next(x for x in text.splitlines() if "@sshslow6n" in x)
-        self.assertLess(rule.index("!= @sshslow_ok6n"), rule.index("meter arx_sshm6"))
+        self.assertIn("add element inet arx sshslow_ok6n { 2a01:4f8:aa:2::99 }", text)   # Y1: la dirección exacta
+        rule = next(x for x in text.split("\n") if "@sshslow6n" in x)
+        self.assertLess(rule.index("!= @sshslow_ok6n"), rule.index("meter arx_sshw6"))
+        # Y4: los tres medidores con techo y plazo
+        for meter in ("arx_ssht4", "arx_ssht6", "arx_sshw6"):
+            line = next(x for x in text.split("\n") if f"meter {meter} " in x)
+            self.assertRegex(line, rf"meter {meter} size 65536 {{ .* timeout 10m limit rate over ")
 
     def test_the_brake_rule_of_before_is_replaced(self):
-        """X2: la regla de antes (sin excepción, o con el set por dirección) se quita por su handle, y el set viejo
-        después, en la misma transacción."""
+        """X2/Y4: las reglas de antes (la del /64 sin excepción o con el set por dirección, las de cada dirección sin
+        plazo en su medidor) se quitan por su handle, y el set viejo después, en la misma transacción. Los medidores
+        nuevos no se llaman como los de antes: nft no crea uno con el nombre de otro que aún está."""
         self.patch(response, "_legit_origins", lambda: set())
+        old4 = ("ct state new tcp dport @sshports ip saddr @sshslow4 meter arx_sshs4 { ip saddr limit rate over "
+                "2/minute } drop")
+        old6 = old4.replace("ip saddr", "ip6 saddr").replace("sshslow4", "sshslow6").replace("sshs4", "sshs6")
+        old64 = ("ct state new tcp dport @sshports ip6 saddr @sshslow6n ip6 saddr != @sshslow_ok6 meter arx_sshn6 { ip6 "
+                 "saddr & ffff:ffff:ffff:ffff:: limit rate over 2/minute } drop")
         listing = ("table inet arx {\n\tset sshslow6n {\n\t\ttype ipv6_addr\n\t}\n\tset sshslow_ok6 {\n\t\ttype ipv6_addr\n"
-                   "\t}\n\tchain input {\n\t\tct state new tcp dport @sshports ip6 saddr @sshslow6n ip6 saddr != "
-                   "@sshslow_ok6 meter arx_sshn6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 2/minute } drop\n"
-                   "\t}\n}\n")
-        handles = ("table inet arx {\n\tchain input { # handle 3\n\t\tct state new tcp dport @sshports ip6 saddr "
-                   "@sshslow6n ip6 saddr != @sshslow_ok6 meter arx_sshn6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate "
-                   "over 2/minute } drop # handle 17\n\t}\n}\n")
-        lines = self.setup_script(listing, handles).splitlines()
-        self.assertIn("delete rule inet arx input handle 17", lines)
+                   f"\t}}\n\tchain input {{\n\t\t{old4}\n\t\t{old6}\n\t\t{old64}\n\t}}\n}}\n")
+        handles = (f"table inet arx {{\n\tchain input {{ # handle 3\n\t\t{old4} # handle 15\n\t\t{old6} # handle 16\n"
+                   f"\t\t{old64} # handle 17\n\t}}\n}}\n")
+        lines = self.setup_script(listing, handles).split("\n")
+        for h in (15, 16, 17):
+            self.assertIn(f"delete rule inet arx input handle {h}", lines)
         self.assertIn("delete set inet arx sshslow_ok6", lines)
         self.assertLess(lines.index("delete rule inet arx input handle 17"), lines.index("delete set inet arx sshslow_ok6"))
-        # el medidor nuevo no se llama como el de la regla de antes: nft no crea uno con el nombre de otro que aún está
-        self.assertTrue([x for x in lines if x.startswith("add rule") and "!= @sshslow_ok6n" in x
-                         and "meter arx_sshm6" in x])
+        adds = [x for x in lines if x.startswith("add rule")]
+        self.assertEqual(sorted(m for x in adds for m in ("arx_ssht4", "arx_ssht6", "arx_sshw6") if f"meter {m} " in x),
+                         ["arx_ssht4", "arx_ssht6", "arx_sshw6"])
+        self.assertTrue([x for x in adds if "!= @sshslow_ok6n" in x and "meter arx_sshw6" in x])
+        self.assertFalse([x for x in adds if "arx_sshs4" in x or "arx_sshn6" in x or "arx_sshm6" in x])
         self.assertNotIn("add element inet arx sshslow_ok6n", "\n".join(lines))   # sin nada legítimo: vacío
+        # ya cambiadas: solo se rehace el contenido del set
+        new = "\n".join(f"\t\t{x.removeprefix('add rule inet arx input ')}" for x in adds)
+        again = self.setup_script("table inet arx {\n\tset sshslow6n {\n\t}\n\tset sshslow_ok6n {\n\t}\n"
+                                  f"\tchain input {{\n{new}\n\t}}\n}}\n")
+        self.assertFalse([x for x in again.split("\n") if x.startswith(("add rule", "delete rule", "delete set"))])
 
     def test_only_legitimate_origins_and_admin_sessions_are_spared(self):
         """X2: de la base sellada, solo los orígenes con alguna cuenta que aún les da crédito (una contenida o
@@ -404,6 +420,102 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         self.assertTrue(all(o["revert"]["tool"] == "nft_sshslow" for o in outs), [o["status"] for o in outs[:3]])
         with self.assertRaises(ValueError):
             response.nft._net64_of({"net": "2a01:4f8:aa::/48"})
+
+    def legit64(self, ip="2a01:4f8:aa:2::99"):
+        self.patch(response, "_known_origins", lambda: {ip})
+        self.patch(response, "_legit_origins", lambda: {ip})
+
+    def test_rotating_inside_a_legitimate_64_with_the_ceiling_full_is_capped(self):
+        """Y1: en un /64 con algo legítimo dentro, frenos por dirección solo hasta NET64_ADDR_MAX; la siguiente
+        dirección frena el /64 entero (menos las direcciones exactas de lo legítimo) y lo demás queda cubierto. Antes,
+        cada dirección nueva traía sus intentos gratis y un solo /64 llenaba los frenos de todos."""
+        self.full()
+        self.legit64()
+        outs = self.rotate("2a01:4f8:aa:2::", n=30)
+        tools = [o["revert"]["tool"] for o in outs]
+        cap = response.NET64_ADDR_MAX
+        self.assertEqual(tools[:cap], ["nft_sshslow"] * cap)
+        self.assertEqual(tools[cap], "nft_sshslownet", outs[cap]["status"])
+        self.assertIn("las direcciones exactas", outs[cap]["status"])
+        self.assertTrue(all("ya frenada" in o["status"] for o in outs[cap + 1:]))
+        self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
+        self.assertEqual(sum(1 for b in response._load_blocks()
+                             if (b.get("revert") or {}).get("tool") == "nft_sshslow"), cap)
+
+    def test_the_brake_of_a_crowded_legitimate_64_is_the_whole_64(self):
+        """Y1: también al esperar con el techo lleno (_when_full), un /64 legítimo con NET64_ADDR_MAX direcciones ya
+        frenadas se frena entero."""
+        self.patch(response, "_nft_setup_sshslow", lambda: True)
+        self.patch(response, "_nft_setup_sshslow_net", lambda: True)
+        self.legit64()
+        now = datetime.now(timezone.utc)
+        for i in range(1, response.NET64_ADDR_MAX + 1):
+            response.register_block(brute(f"2a01:4f8:aa:2::{i:x}"), {"tool": "nft_sshslow", "ip": f"2a01:4f8:aa:2::{i:x}"},
+                                    ttl_min=60, now=now)
+        status, rv = response.netmem._when_full(brute("2a01:4f8:aa:2::ff"), "2a01:4f8:aa:2::ff", {}, now)
+        self.assertEqual(rv["tool"], "nft_sshslownet", status)
+
+    def test_rotating_inside_a_legitimate_64_with_room_does_not_fill_the_blocks(self):
+        """Y1: con el techo libre, lo mismo con los bloqueos por dirección: pasado el tope, el freno del /64 entero."""
+        self.patch(response, "_nft_setup_sshslow", lambda: True)
+        self.patch(response, "_nft_setup_sshslow_net", lambda: True)
+        self.patch(response, "_nft_setup_net", lambda: True)
+        self.legit64()
+        outs = self.rotate("2a01:4f8:aa:2::", n=20)
+        cap = response.NET64_ADDR_MAX
+        self.assertEqual([o["revert"]["tool"] for o in outs[:cap]], ["nft_ip"] * cap)
+        self.assertEqual(outs[cap]["revert"]["tool"], "nft_sshslownet", outs[cap]["status"])
+        self.assertTrue(all("ya frenada" in o["status"] for o in outs[cap + 1:]))
+        self.assertEqual(sum(1 for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "nft_ip"), cap)
+
+    def test_another_service_inside_a_legitimate_64_keeps_its_block_and_spends_quota_per_address(self):
+        """Y1: el freno del /64 es de SSH; contra otro servicio (SMB) cada dirección sigue con su bloqueo, y en un /64
+        que no se bloquea entero cada dirección gasta su cupo (fuera, el /64 cuenta una vez)."""
+        self.patch(response, "_nft_setup_sshslow_net", lambda: True)
+        self.legit64()
+        cap = response.NET64_ADDR_MAX
+        outs = [response.handle(brute(f"2a01:4f8:aa:2::{i:x}", service="smb"), enforce=True, cfg={},
+                                now=datetime.now(timezone.utc)) for i in range(1, cap + 4)]
+        self.assertTrue(all(o["revert"]["tool"] == "nft_ip" for o in outs), [o["status"] for o in outs[-2:]])
+        entries = [{"cls": "ip", "origin": f"ip:2a01:4f8:aa:2::{i:x}"} for i in range(1, 6)] + \
+                  [{"cls": "ip", "origin": f"ip:2a01:4f8:bb:3::{i:x}"} for i in range(1, 6)]
+        self.assertEqual(response.blocking._used(entries, "ip"), 5 + 1)
+
+    def test_only_the_exact_legitimate_addresses_skip_the_brake_of_their_64(self):
+        """Y1: la excepción del freno del /64 son las direcciones exactas de lo legítimo, no su /64; con un /64 frenado,
+        se pone al día en cada barrido (una sesión de administración que empieza después) y solo si cambió."""
+        legit = {"2a01:4f8:aa:2::99"}
+        self.patch(response, "_legit_origins", lambda: set(legit))
+        self.assertEqual(response.nft._sshslow_ok6(), ["2a01:4f8:aa:2::99"])
+        self.assertIsNone(response.refresh_sshslow_ok())   # sin ningún /64 frenado, nada
+        response.register_block(brute("2a01:4f8:aa:2::5"), {"tool": "nft_sshslownet", "net": "2a01:4f8:aa:2::/64"},
+                                ttl_min=60)
+        scripts = []
+
+        def run(argv, **kw):
+            if list(argv[:2]) == ["nft", "-f"]:
+                scripts.append(kw.get("input") or "")
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        self.patch(response.subprocess, "run", run)
+        response.nft._OK6_APPLIED.clear()
+        self.assertTrue(response.refresh_sshslow_ok())
+        self.assertTrue(response.refresh_sshslow_ok())   # igual: no se reescribe
+        legit.add("2a01:4f8:aa:2::77")                    # la dirección temporal de una sesión nueva
+        self.assertTrue(response.refresh_sshslow_ok())
+        self.assertEqual(len(scripts), 2, scripts)
+        self.assertIn("add element inet arx sshslow_ok6n { 2a01:4f8:aa:2::77, 2a01:4f8:aa:2::99 }", scripts[-1])
+
+    def test_a_network_is_protected_only_by_what_is_still_legitimate(self):
+        """Y2: la red entera se protege con lo mismo que exime del freno (_legit_origins): el origen de una cuenta ya
+        contenida, o de una base sin sellar, ya no la salva de bloquearse entera."""
+        self.patch(response, "VERIFIED_ACTIVE_MAX", 3)
+        self.patch(response, "_nft_setup_net", lambda: True)
+        self.patch(response, "_known_origins", lambda: {"77.239.127.10"})
+        self.patch(response, "_legit_origins", lambda: set())
+        now = datetime.now(timezone.utc)
+        for i in range(3):
+            out = response.handle(brute(f"77.239.127.{20 + i}"), enforce=True, cfg={}, now=now)
+        self.assertIn("77.239.127.0/24", out["status"])
 
     def test_the_brakes_per_address_have_their_own_ceiling(self):
         """V1: llenos los frenos por dirección, en IPv6 se frena el /64 de la nueva; en IPv4 queda vigilada."""
@@ -713,6 +825,10 @@ class KnownOrigins(Isolated):
             self.calls.append(list(argv))
             if list(argv[:3]) == ["ufw", "status", "numbered"]:
                 return R(listing)
+            if list(argv[:3]) == ["ufw", "app", "info"]:   # los perfiles que trae el paquete de OpenSSH, y uno propio
+                ports = {"OpenSSH": "22/tcp", "MiSSH": "22,2222/tcp"}.get(argv[3])
+                return R(f"Profile: {argv[3]}\nTitle: x\nDescription: x\n\nPorts:\n  {ports}\n") if ports else \
+                    type("E", (), {"stdout": "", "stderr": "ERROR: Could not find a profile matching", "returncode": 1})()
             if list(argv[:3]) == ["ufw", "status", "verbose"]:
                 return R(f"Status: active\nLogging: on (low)\nDefault: {incoming} (incoming), allow (outgoing), "
                          "disabled (routed)\nNew profiles: skip\n")
@@ -751,7 +867,7 @@ class KnownOrigins(Isolated):
         # el perfil OpenSSH abre el 22, no el 2222: un `limit` en el 2222 lo abriría
         from arx.modules.response import actuators
         rules = [{"n": 1, "to": "OpenSSH", "action": "ALLOW", "from": "Anywhere", "comment": None, "v6": False}]
-        self.assertEqual(actuators.ufw_limit_position("203.0.113.63", 22, rules), 1)
+        self.assertEqual(actuators.ufw_limit_position("203.0.113.63", 22, rules), 1)   # su perfil: `ufw app info`
         self.assertIsNone(actuators.ufw_limit_position("203.0.113.63", 2222, rules))
 
     def test_a_limit_of_the_administrator_counts_as_an_allow(self):
@@ -798,6 +914,49 @@ class KnownOrigins(Isolated):
         self.assertEqual([c for c in self.calls if c[:2] == ["ufw", "delete"]],
                          [["ufw", "delete", "limit", "proto", "tcp", "from", "203.0.113.70", "to", "any", "port", p,
                            "comment", "arx"] for p in ("22", "2222")])
+
+    def where(self, rules, port=22, incoming="deny", ip="203.0.113.80"):
+        from arx.modules.response import actuators
+        self.ufw([])
+        rows = [{"n": i, "to": to, "action": act.split()[0], "dir": (act.split() + ["IN"])[1], "from": frm,
+                 "comment": None, "v6": False} for i, (to, act, frm) in enumerate(rules, 1)]
+        return actuators.ufw_limit_where(ip, port, rows, incoming)
+
+    def test_the_limit_goes_before_the_first_rule_that_can_open_the_port(self):
+        """Y3: listas, rangos, una interfaz, una dirección del host y perfiles (`ufw app info`) abren el puerto: el
+        limit va delante de la primera, y detrás de lo que el administrador deniega."""
+        deny = ("Anywhere", "DENY IN", "198.51.100.0/24")
+        self.assertEqual(self.where([deny, ("22,2222/tcp", "ALLOW IN", "Anywhere")], 2222), 2)
+        self.assertEqual(self.where([deny, ("2000:3000/tcp", "ALLOW IN", "203.0.113.0/24")], 2222), 2)
+        self.assertEqual(self.where([("MiSSH", "ALLOW IN", "Anywhere")], 2222), 1)
+        self.assertEqual(self.where([("22/tcp on eth0", "ALLOW IN", "Anywhere"), ("22/tcp", "ALLOW IN", "Anywhere")]), 1)
+        self.assertEqual(self.where([("10.0.0.5 22/tcp", "ALLOW IN", "Anywhere"), ("Anywhere", "ALLOW IN", "Anywhere")]),
+                         1)
+        # lo que no abre ese puerto tcp a esa dirección no cuenta
+        self.assertEqual(self.where([("22/udp", "ALLOW IN", "Anywhere"), ("22/tcp", "ALLOW OUT", "Anywhere"),
+                                     ("22/tcp", "ALLOW IN", "198.51.100.7"), ("22/tcp", "ALLOW IN", "Anywhere")]), 4)
+
+    def test_a_limit_never_opens_what_a_narrower_rule_left_closed(self):
+        """Y3: un limit también acepta. Delante de una regla que solo abre una parte (una interfaz) no se pone si lo
+        demás acabaría denegado (la política en deny, o un deny del administrador detrás); con la política en allow,
+        sí: no abre nada nuevo."""
+        eth0 = ("22/tcp on eth0", "ALLOW IN", "Anywhere")
+        self.assertIsNone(self.where([eth0]))
+        self.assertEqual(self.where([eth0], incoming="allow"), 1)
+        self.assertIsNone(self.where([eth0, ("Anywhere", "DENY IN", "203.0.113.80"), ("22/tcp", "ALLOW IN", "Anywhere")],
+                                     incoming="allow"))
+
+    def test_with_a_rule_arx_does_not_understand_it_does_not_say_it_slows(self):
+        """Y3: un perfil que ufw no conoce, por medio: no se pone el limit ni se dice que ufw frena; queda el bloqueo
+        corto de siempre."""
+        self.assertIsNone(self.where([("Raro", "ALLOW IN", "Anywhere"), ("22/tcp", "ALLOW IN", "Anywhere")]))
+        self.assertIsNone(self.where([("Raro", "ALLOW IN", "Anywhere")], incoming="allow"))
+        self.ufw([("Raro", "ALLOW IN", "Anywhere", None), ("22/tcp", "ALLOW IN", "Anywhere", None)], incoming="allow")
+        out = response.handle(vol("203.0.113.68", users=("root",), known=True, key_users=["ana"]), enforce=True,
+                              cfg={}, now=self.now)
+        self.assertNotEqual((out.get("revert") or {}).get("tool"), "ufw_limit", out["status"])
+        self.assertNotIn("frena", out["status"])
+        self.assertFalse([c for c in self.calls if c[:2] == ["ufw", "insert"] or c[1:2] == ["limit"]])
 
     def test_an_identical_rule_of_the_administrator_is_never_adopted(self):
         """W2: una regla igual del administrador (sin el comentario de Arx) no se toca ni se registra: ufw le pondría

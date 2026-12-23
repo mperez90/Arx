@@ -10568,4 +10568,6 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    "too many addresses of its network {net} attack at once, and someone this server knows logs in from it: new SSH connections from the whole network are slowed down in the kernel, with one limit ({d}); the exact addresses of the administration sessions and of the baseline get in as always":
+        "demasiadas direcciones de su red {net} atacan a la vez, y desde ella entra alguien que este servidor conoce: las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite ({d}); las direcciones exactas de las sesiones de administración y de la base entran como siempre",
 }

@@ -474,6 +474,44 @@ def _legit_in(net) -> bool:
     return any(_in(ip, net) for ip in _legit_origins())
 
 
+def _legit_nets64() -> set[str]:
+    """Y1: los /64 con algo legítimo dentro (_legit_origins), los que nunca se bloquean enteros."""
+    out = set()
+    for ip in _legit_origins():
+        try:
+            a = ipaddress.ip_address(str(ip))
+        except ValueError:
+            continue
+        if a.version == 6 and not a.ipv4_mapped:
+            out.add(str(ipaddress.ip_network(f"{a}/64", strict=False)))
+    return out
+
+
+# Y1: en un /64 con algo legítimo dentro, como mucho estas direcciones a la vez con su propio bloqueo o freno; la
+# siguiente frena el /64 entero (menos las direcciones exactas de lo legítimo). Un equipo no tiene a la vez más
+# direcciones que estas: la estable y una temporal por día de las que siguen válidas (RFC 8981: una nueva cada día,
+# válida hasta 7). Más direcciones de un mismo /64 atacando a la vez son alguien que rota para no gastar cupo.
+NET64_ADDR_MAX = 8
+
+
+def _addr_actions_in(net64, now) -> int:
+    """Y1: los bloqueos y frenos por dirección vigentes dentro de este /64."""
+    n = 0
+    for b in blocking._blocks_for_reading():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        exp = _base._parse_dt(b.get("expires_at"))
+        if rv.get("tool") in ("nft_ip", "ufw_ip", "nft_sshslow", "ufw_limit") and (exp is None or exp > now) \
+                and _in(rv.get("ip"), net64):
+            n += 1
+    return n
+
+
+def _ssh_finding(finding: dict) -> bool:
+    """¿Es contra SSH? (lo de otro servicio, SMB o lo de authsvc, lleva su `service`)."""
+    svc = str(((finding or {}).get("target") or {}).get("service") or "ssh").lower()
+    return svc in ("ssh", "sshd")
+
+
 def _net_protected(net: str, cfg: dict | None) -> str | None:
     n = ipaddress.ip_network(net)
 
@@ -490,7 +528,7 @@ def _net_protected(net: str, cfg: dict | None) -> str | None:
         return tr("an address of this host, of the operator or one Arx itself needs is in it")
     if any(inside(x) for x in policy._out_of_bounds(cfg if cfg is not None else config.load_config())):
         return tr("it is marked out-of-bounds")
-    if any(inside(ip) for ip in _known_origins()):
+    if any(inside(ip) for ip in _legit_origins()):   # Y2: lo mismo que exime del freno del /64
         return tr("someone this server knows logged in from it")
     return None
 
@@ -586,11 +624,11 @@ def _slow_ssh(finding: dict, a, now, net=None) -> dict | None:
 
 
 def _ufw_limit(finding: dict, ip: str, now) -> dict | None:
-    """V2/W2/W3/X1: sin nftables, el freno de SSH con ufw (`limit` por dirección de origen hacia los puertos de SSH),
-    con el mismo plazo corto y fijo. Cada regla va en el sitio de la primera ALLOW o LIMIT que dejaría entrar a esa
-    dirección por ese puerto (un `limit` también acepta: delante de un deny del administrador lo saltaría); sin ninguna,
-    con la política de entrada en allow, al final; si no, no se pone (lo abriría). Una regla igual del administrador no
-    se toca ni se registra. La reversión, o None si no se pudo."""
+    """V2/W2/W3/X1/Y3: sin nftables, el freno de SSH con ufw (`limit` por dirección de origen hacia los puertos de SSH),
+    con el mismo plazo corto y fijo. Cada regla va donde dice actuators.ufw_limit_where: delante de la primera regla
+    que abriría ese puerto a esa dirección y detrás de lo que el administrador deniega; si no hay un sitio así (un
+    `limit` también acepta y lo abriría) o Arx no entiende alguna regla de por medio, no se pone ni se dice que frena.
+    Una regla igual del administrador no se toca ni se registra. La reversión, o None si no se pudo."""
     if not (runcmd.tool("ufw") and nft._ufw_active()):
         return None
     ports = sorted(p for p in policy.ssh_ports() if isinstance(p, int) and 0 < p < 65536)[:8] or [22]
@@ -601,17 +639,16 @@ def _ufw_limit(finding: dict, ip: str, now) -> dict | None:
     mine = [p for p in ports if not actuators.ufw_foreign_same(ip, p, rules)]
     if not mine:   # el administrador ya la limita en todos: nada que poner ni registrar
         return {**rv, "existing": True}
-    incoming = None if all(actuators.ufw_limit_position(ip, p, rules) is not None for p in mine) \
-        else actuators.ufw_default_incoming()
-    if any(actuators.ufw_limit_where(ip, p, rules, incoming or "") is None for p in mine):
-        return None   # SSH no está abierto por ufw para ella: un `limit` lo abriría
+    incoming, apps = actuators.ufw_default_incoming() or "", {}
+    if any(actuators.ufw_limit_where(ip, p, rules, incoming, apps) is None for p in mine):
+        return None   # SSH no está abierto por ufw para ella (un `limit` lo abriría), o Arx no entiende sus reglas
     rv["ports"] = mine
     with intents._write_ahead(finding, rv, _base.SSHSLOW_TTL_MIN) as w:
         if not w.ok:
             return None
         done = []
         for port in mine:
-            pos = actuators.ufw_limit_where(ip, port, None, incoming or "")   # las posiciones cambian con cada regla
+            pos = actuators.ufw_limit_where(ip, port, None, incoming, apps)   # las posiciones cambian con cada regla
             if pos is None:
                 break
             where = [] if pos == "end" else ["insert", str(pos)]
@@ -652,16 +689,24 @@ def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | Non
 
 
 def _slow_one(finding: dict, a, now) -> tuple[str, dict | None]:
-    """El freno de su /64 entero o el de su dirección. X2: un /64 con algo legítimo dentro (un origen que la base
-    conoce, una sesión de administración) nunca comparte un límite: se frena por dirección, porque las direcciones
-    temporales del portátil de quien administra rotan dentro de ese /64 y caerían en el cubo del atacante."""
+    """El freno de su /64 entero o el de su dirección.
+      · Un /64 sin nada legítimo dentro se frena entero con varias frenadas en él o los frenos por dirección llenos.
+      · X2/Y1: en un /64 con algo legítimo dentro (un origen de la base, una sesión de administración), por
+        dirección, porque las direcciones temporales de quien administra rotan dentro de él; pero solo hasta
+        NET64_ADDR_MAX direcciones con su bloqueo o freno (o los frenos llenos): pasado eso, el /64 entero, menos las
+        direcciones exactas de lo legítimo (sshslow_ok6n). Quien rota direcciones ya no llena los techos ni ataca sin
+        límite."""
     slows = _active_slows(now)
     per_ip = [rv for rv in slows if rv.get("tool") == "nft_sshslow"]
     net64 = ipaddress.ip_network(f"{a}/64", strict=False) if a.version == 6 else None
     same = sum(1 for rv in per_ip if net64 is not None and _in(rv.get("ip"), net64))
     full = len(per_ip) >= _base.SSHSLOW_ACTIVE_MAX
-    if net64 is not None and (same >= _base.NET_AGG_MIN - 1 or full) and not _legit_in(net64) \
-            and (rv := _slow_ssh(finding, a, now, net64)):
+    legit = net64 is not None and _legit_in(net64)
+    wide = net64 is not None and (full or (_addr_actions_in(net64, now) >= NET64_ADDR_MAX if legit
+                                           else same >= _base.NET_AGG_MIN - 1))
+    if wide and (rv := _slow_ssh(finding, a, now, net64)):
+        if legit:
+            return _net64_slowed_text(net64), rv
         return tr("automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network "
                   "{net} are slowed down in the kernel, with one limit for the whole network ({d})", net=str(net64),
                   d=_span_text(_base.SSHSLOW_TTL_MIN)), rv
@@ -669,6 +714,34 @@ def _slow_one(finding: dict, a, now) -> tuple[str, dict | None]:
         return tr("automatic blocks are at their ceiling with stronger evidence: new SSH connections from this "
                   "address are slowed down in the kernel ({d})", d=_span_text(_base.SSHSLOW_TTL_MIN)), rv
     return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet"), None
+
+
+def _net64_slowed_text(net64) -> str:
+    return tr("too many addresses of its network {net} attack at once, and someone this server knows logs in from it: "
+              "new SSH connections from the whole network are slowed down in the kernel, with one limit ({d}); the "
+              "exact addresses of the administration sessions and of the baseline get in as always", net=str(net64),
+              d=_span_text(_base.SSHSLOW_TTL_MIN))
+
+
+def _crowded_legit64(finding: dict, ip: str, now) -> tuple[str, dict] | None:
+    """Y1: un bloqueo verificado más en un /64 con algo legítimo dentro (no se bloquea entero) que ya tiene
+    NET64_ADDR_MAX direcciones con su bloqueo o freno. Contra SSH, en vez de otro bloqueo por dirección (cada
+    dirección nueva traería sus intentos gratis), el freno del /64 entero menos lo legítimo; lo de otro servicio
+    sigue con su bloqueo (y cada dirección gasta su cupo). None si no toca."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    if a.version != 6 or a.ipv4_mapped or not _ssh_finding(finding):
+        return None
+    net64 = ipaddress.ip_network(f"{a}/64", strict=False)
+    if not _legit_in(net64) or _addr_actions_in(net64, now) < NET64_ADDR_MAX:
+        return None
+    if (done := _slowed(a, now)):
+        return done
+    if (rv := _slow_ssh(finding, a, now, net64)):
+        return _net64_slowed_text(net64), rv
+    return None
 
 
 def _in(ip, net) -> bool:
@@ -732,6 +805,8 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
         ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
     if finding.get("kind") == "auth_bruteforce" and blocking.verified_origin(finding) \
             and not nft._already_blocked(ip, ttl_min):
+        if (crowded := _crowded_legit64(finding, ip, now)):   # Y1
+            return crowded
         # N1: lo automático por volumen y verificado es lo único que cuenta para el techo y se puede desalojar; lleva
         # su fuerza. Con el techo lleno de prueba igual o más fuerte, se agrega a su red o espera
         strength = blocking.proof_strength(finding)

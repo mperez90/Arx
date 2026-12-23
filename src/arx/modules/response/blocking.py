@@ -961,9 +961,10 @@ def brake_class(finding: dict | None) -> str:
     return cls
 
 
-def _quota_key(origin: str) -> str:
+def _quota_key(origin: str, legit64=frozenset()) -> str:
     """M1: una dirección cuenta una vez en el cupo «ip», y en IPv6 cuenta su /64 (de un mismo sitio, y barato de
-    multiplicar)."""
+    multiplicar). Y1: salvo un /64 con algo legítimo dentro (`legit64`, netmem._legit_nets64), que nunca se bloquea
+    entero: ahí cada dirección gasta su cupo, y quien rota direcciones dentro de él acaba frenado."""
     ip = str(origin or "").removeprefix("ip:")
     try:
         a = ipaddress.ip_address(ip)
@@ -972,7 +973,8 @@ def _quota_key(origin: str) -> str:
     if a.version == 6:
         if a.ipv4_mapped:
             return str(a.ipv4_mapped)
-        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+        net = str(ipaddress.ip_network(f"{a}/64", strict=False))
+        return str(a) if net in legit64 else net
     return str(a)
 
 
@@ -1015,7 +1017,9 @@ def recent_actions(now=None, budget: str = "") -> list[str]:
 
 def _used(entries: list[dict], cls: str) -> int:
     if cls == "ip":
-        return len({_quota_key(e.get("origin")) for e in entries if e.get("cls") == "ip"})
+        origins = [e.get("origin") for e in entries if e.get("cls") == "ip"]
+        legit64 = netmem._legit_nets64() if any(":" in str(o) for o in origins) else frozenset()
+        return len({_quota_key(o, legit64) for o in origins})
     return sum(1 for e in entries if e.get("cls") == cls)
 
 
