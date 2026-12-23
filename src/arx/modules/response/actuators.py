@@ -1026,10 +1026,84 @@ _NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True}, "nft
               "nft_c2s": {"never_lifts": True},
               # la marca de una inundación la gobierna el kernel: cae cuando PARA y Arx no la renueva ni la repone
               "nft_flood": {"renewable": False}}
+_UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|scope)$")
+_TIMER_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.timer$")
+_NEVER_UNITS = ("arx", "systemd-", "dbus", "ssh", "sshd", "getty@", "serial-getty@", "user@", "init.scope")
+
+
+def _unit_ok(unit, rx) -> bool:
+    return isinstance(unit, str) and bool(rx.fullmatch(unit)) and not unit.startswith(_NEVER_UNITS) \
+        and ".." not in unit
+
+
+class _UnitFreeze(Actuator):
+    """0.1.3 (F3): what a unit runs, frozen whole (cgroup.freeze of system.slice/<unit>): a unit that a contained
+    account launched or enabled as root. Never Arx's, systemd's, D-Bus, sshd or a user manager."""
+    tool = "unit_freeze"
+
+    @staticmethod
+    def _path(rv) -> str | None:
+        unit = rv.get("unit")
+        if not _unit_ok(unit, _UNIT_RE):
+            return None
+        return f"{freezer.CGROUP_FS}/system.slice/{unit}/cgroup.freeze"
+
+    def _write(self, rv, on: bool) -> bool:
+        p = self._path(rv)
+        if p is None or not os.path.exists(p):
+            return False
+        try:
+            with open(p, "w", newline="\n") as f:
+                f.write("1" if on else "0")
+            return True
+        except OSError:
+            return False
+
+    def apply(self, rv) -> bool:
+        return self._write(rv, True)
+
+    def revert(self, rv):
+        return tr("{unit} thawed", unit=rv.get("unit")) if self._write(rv, False) else None
+
+    def applied(self, b, rv, view=None):
+        p = self._path(rv)
+        if p is None:
+            return None, rv
+        try:
+            with open(p, encoding="ascii", newline="\n") as f:
+                return f.read(4).strip() == "1", rv
+        except OSError:
+            return False, rv
+
+
+class _UnitStop(Actuator):
+    """0.1.3 (F3): a timer a contained account created or enabled, stopped (systemctl stop); started again on undo."""
+    tool = "unit_stop"
+
+    def _systemctl(self, verb: str, rv) -> bool:
+        unit = rv.get("unit")
+        if not _unit_ok(unit, _TIMER_RE) or not runcmd.tool("systemctl"):
+            return False
+        try:
+            r = runcmd.run(["systemctl", verb, unit], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        return self._systemctl("stop", rv)
+
+    def revert(self, rv):
+        return tr("{unit} started again", unit=rv.get("unit")) if self._systemctl("start", rv) else None
+
+    def applied(self, b, rv, view=None):
+        return None, rv
+
+
 REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
                                                   _UfwIp(), _UfwLimit(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
                                                   _CtrFreeze(), _PkgRollback(), _Usermod(), _UserFreeze(), _Gpasswd(),
-                                                  _Linger())})
+                                                  _Linger(), _UnitFreeze(), _UnitStop())})
 _PERSISTENT_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.persistent)
 _LIFTABLE_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.liftable)
 
