@@ -33,7 +33,7 @@ import signal
 from arx import config
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, freezer, intents, policy, tier1
+from arx.modules.response import _base, actuators, blocking, confinement, freezer, intents, policy, tier1
 
 ACTOR_UNKNOWN = "?"
 ACTOR_UID_MIN = 1000      # por debajo, cuentas del sistema: nunca se congelan enteras

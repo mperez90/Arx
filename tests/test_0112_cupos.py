@@ -17,7 +17,6 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import config  # noqa: E402
 from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable  # noqa: E402
 from arx.modules import response as r  # noqa: E402
 from arx.modules.response import actors  # noqa: E402

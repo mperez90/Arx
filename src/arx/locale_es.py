@@ -10399,8 +10399,6 @@ ES = {
         "el contenedor {name}",
     "the service {name}":
         "el servicio {name}",
-    "account {name}":
-        "la cuenta {name}",
     "the address {ip}":
         "la dirección {ip}",
     "the share of the AI that {who} can use in a day is used up ({pct}% of the daily cap): what it does still gets Arx's usual response, and the incidents of others still go to the model":
