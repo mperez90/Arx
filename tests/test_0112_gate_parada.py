@@ -269,17 +269,18 @@ class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
     pid pudo ser de otro), o pasado GATE_LEFT_S, se dice como siempre."""
     OLD, TICKS = 4242, 777
 
-    def keeper(self, anchors):
+    def keeper(self, anchors, n=1):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.sg = k.mg = k.kc = None
         k.events, k.lock = [], selfprotect.threading.Lock()
         k.sec = SimpleNamespace(
-            attempts=lambda: [{"sender": self.OLD, "sig": bpflsm.SECRET_MARK, "n": 1, "target": 9, "comm": "python3"}],
+            attempts=lambda: [{"sender": self.OLD, "sig": bpflsm.SECRET_MARK, "n": n, "target": 9, "comm": "python3"}],
             anchors=lambda: anchors)
         return k
 
-    def denied(self, anchors, alive=None):
-        k = self.keeper(anchors)
+    def denied(self, anchors, alive=None, n=1, k=None):
+        k = k or self.keeper(anchors, n)
+        self.k = k
         with mock.patch.object(selfprotect, "_stat", lambda pid: alive if pid == self.OLD else None), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit: None), \
                 mock.patch.object(selfprotect, "_exe", lambda pid: None), \
@@ -289,7 +290,7 @@ class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
         return got
 
     def test_the_gate_that_left_is_counted_without_a_notice(self):
-        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (time.time() - 3, bytes(32))}
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
         self.assertEqual(self.denied(mine, alive=(1, self.TICKS)), [])             # aún se está yendo
         self.assertEqual(self.counted, 1)
 
@@ -303,16 +304,64 @@ class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
             k._leave_held(sec, "window")
         self.assertEqual(order, [("anchor", bpflsm.ANCHOR_GATE_LEFT), ("vacate", bpflsm.ROLE_GATE), "close"])
 
+    def test_only_a_few_and_then_the_usual_notice(self):
+        """rev-integra2 (G1): ya no abre esos ficheros (lo esperado es cero); hasta GATE_LEFT_QUIET por gate se cuenta,
+        por encima se dice con su n."""
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
+        alive = (1, self.TICKS)
+        many = self.denied(mine, alive=alive, n=selfprotect.GATE_LEFT_QUIET + 1)
+        self.assertEqual([e["n"] for e in many], [selfprotect.GATE_LEFT_QUIET + 1])
+        k = self.keeper(mine, n=5)
+        self.assertEqual(self.denied(mine, alive=alive, k=k), [])
+        self.assertEqual([e["n"] for e in self.denied(mine, alive=alive, k=k)], [5])   # 5 + 5 pasa del tope
+        self.assertEqual(k.left_gate_tries, 5)
+
+    def test_doctor_shows_it_when_it_is_not_zero(self):
+        from arx.modules import doctor
+        base = {"secrets": "kernel", "secrets_pinned": True}
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: dict(base)):
+            self.assertEqual(doctor.check_gate_secrets({})["status"], doctor.OK)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {**base, "left_gate_tries": 3}):
+            got = doctor.check_gate_secrets({})
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertIn("3", got["detail"])
+
+    def test_a_note_from_the_future_does_not_count(self):
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() + 60, bytes(32))}
+        self.assertEqual(len(self.denied(mine, alive=(1, self.TICKS))), 1)
+
     def test_anyone_else_still_is(self):
-        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (time.time() - 3, bytes(32))}
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
         self.assertEqual(len(self.denied({})), 1)
         self.assertEqual(len(self.denied(mine)), 1)                                  # ya no vive: pudo ser otro
         self.assertEqual(self.counted, 0)
         self.assertEqual(len(self.denied(mine, alive=(1, self.TICKS + 1))), 1)     # otro proceso con ese pid
-        old = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (time.time() - selfprotect.GATE_LEFT_S - 1, bytes(32))}
+        old = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - selfprotect.GATE_LEFT_S - 1, bytes(32))}
         self.assertEqual(len(self.denied(old)), 1)
-        other = {(bpflsm.ANCHOR_PURGE_HANDOFF, self.OLD, self.TICKS): (time.time(), bytes(32))}
+        other = {(bpflsm.ANCHOR_PURGE_HANDOFF, self.OLD, self.TICKS): (selfprotect._boot_clock(), bytes(32))}
         self.assertEqual(len(self.denied(other)), 1)
+
+
+class TheSelfProtectionGoesLast(unittest.TestCase):
+    """rev-integra2 (G3): la autoprotección del núcleo se cierra lo último, tras el hilo del backend y el escritor: el
+    proceso que aún sale (con las semillas en memoria) no queda sin la guarda del núcleo."""
+
+    def test_close_can_keep_it_and_close_self_closes_it_once(self):
+        closed = []
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sg = SimpleNamespace(close=lambda: closed.append("sg"))
+        k.close_self()
+        k.close_self()
+        self.assertEqual(closed, ["sg"])
+        self.assertIsNone(k.sg)
+
+    def test_the_gate_closes_it_after_its_writer(self):
+        import inspect
+        from arx.modules import gate
+        src = inspect.getsource(gate.run_service)
+        self.assertIn("keeper.close(clock, keep_self=True)", src)
+        self.assertLess(src.index("side.join("), src.index("keeper.close_self(clock)"))
+        self.assertLess(src.index("writer.finish()"), src.index("keeper.close_self(clock)"))
 
 
 class TheLimitsSystemdReapplies(unittest.TestCase):

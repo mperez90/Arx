@@ -10962,6 +10962,12 @@ ES = {
         "los códigos de {accounts} no valen, y el gate no toma otros para ellas de secrets.json",
     "someone deleted it while Arx was not running.":
         "alguien lo borró con Arx parado.",
+    "the accounts' code secrets are guarded in the kernel; the previous gate, already out of its set as it left, "
+    "tried to open them {n} time(s) and the kernel refused it":
+        "los secretos de los códigos de las cuentas están guardados en el núcleo; el gate anterior, ya fuera de su "
+        "conjunto al irse, intentó abrirlos {n} vez/veces y el núcleo se lo negó",
+    "if it repeats, look at  journalctl -u arx-gate  around the last restart":
+        "si se repite, mira  journalctl -u arx-gate  en torno al último reinicio",
     # rev-integra (N4)
     "Arx's gate cannot open yet the key of the secrets of the accounts' codes: the TPM did not answer when it asked "
     "(busy or still starting); it asks again every few seconds":

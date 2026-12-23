@@ -958,6 +958,16 @@ UNRESOLVED_RECHECK_S = 1.5     # sin nadie (unidad parada, o rearrancando), cada
 LINEAGE_DEPTH = 16
 
 
+def _boot_clock() -> float:
+    """Segundos desde el arranque, con la suspensión (CLOCK_BOOTTIME): el mismo en todos los procesos y nadie lo pone a
+    mano (rev-integra2, G2). Sin él (fuera de Linux), el monotónico."""
+    clk = getattr(time, "CLOCK_BOOTTIME", None)
+    if clk is not None:
+        with contextlib.suppress(OSError):
+            return time.clock_gettime(clk)
+    return time.monotonic()
+
+
 def _stat(pid: int) -> tuple[int, int] | None:
     """(ppid, comienzo en ticks) de /proc/<pid>/stat, o None si ya no existe."""
     try:
@@ -3635,7 +3645,7 @@ class Keeper:
                 put = getattr(sec, "anchor_put", None)
                 if put is not None:
                     with contextlib.suppress(OSError):   # aún registrado: lo que este gate intente ya sin registro, suyo
-                        put(bpflsm.ANCHOR_GATE_LEFT, me[0], me[1], time.time(), bytes(32), only=True)
+                        put(bpflsm.ANCHOR_GATE_LEFT, me[0], me[1], _boot_clock(), bytes(32), only=True)
                 sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
         except OSError:
             pass
@@ -5306,13 +5316,14 @@ class Keeper:
         except OSError:
             return False
 
-    def _gates_that_left(self, now: float | None = None) -> set:
-        """Los pid de los gates que dejaron su registro en este conjunto al irse (ANCHOR_GATE_LEFT: el mapa de las anclas
-        solo lo escribe quien está registrado) hace menos de GATE_LEFT_S y que siguen siendo ese mismo proceso (su
-        comienzo). Uno que ya no vive no cuenta: ese pid pudo ser de otro después (lo suyo, como siempre, se dice)."""
+    def _gates_that_left(self, now: float | None = None) -> dict:
+        """{pid: comienzo} de los gates que dejaron su registro en este conjunto al irse (ANCHOR_GATE_LEFT: el mapa de
+        las anclas solo lo escribe quien está registrado) hace menos de GATE_LEFT_S (CLOCK_BOOTTIME) y que siguen siendo
+        ese mismo proceso (su comienzo). Uno que ya no vive no cuenta: ese pid pudo ser de otro después (lo suyo, como
+        siempre, se dice)."""
         from arx.modules import bpflsm
-        now = time.time() if now is None else now
-        out = set()
+        now = _boot_clock() if now is None else now
+        out: dict = {}
         try:
             anchors = self.sec.anchors()
         except (OSError, AttributeError):
@@ -5324,7 +5335,7 @@ class Keeper:
                 continue
             st = _stat(pid)
             if st is not None and st[1] == ticks:
-                out.add(pid)
+                out[pid] = ticks
         return out
 
     def poll(self) -> list[dict]:
@@ -5348,7 +5359,7 @@ class Keeper:
             except OSError:
                 got = []
             guard = _main_pid("arx.service") if got else None
-            left = self._gates_that_left() if got else set()
+            left = self._gates_that_left() if got else {}
             # revisión R3: las sondas del guardián antes de irse (las trae el relevo) se descuentan una vez, la primera
             # vez que se lee lo acumulado, y la lista se vacía: un pid que se vuelva a ocupar no queda sin aviso
             probes, self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()), set()
@@ -5368,9 +5379,14 @@ class Keeper:
                     continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos
                 if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.ARXFILE_MARK) and a["sender"] in left:
                     # el gate anterior, aún el mismo proceso, ya sin registro al irse (lo anotó él, registrado aún): se
-                    # cuenta en el estado sin avisar
-                    self.left_gate_tries = int(getattr(self, "left_gate_tries", 0) or 0) + int(a.get("n") or 1)
-                    continue
+                    # cuenta en el estado sin avisar, hasta GATE_LEFT_QUIET por gate (rev-integra2, G1: ya no abre esos
+                    # ficheros, lo esperado es cero); por encima, el aviso de siempre con su n
+                    quiet = self.__dict__.setdefault("_left_quiet", {})
+                    who, n = (a["sender"], left[a["sender"]]), int(a.get("n") or 1)
+                    if quiet.get(who, 0) + n <= GATE_LEFT_QUIET:
+                        quiet[who] = quiet.get(who, 0) + n
+                        self.left_gate_tries = int(getattr(self, "left_gate_tries", 0) or 0) + n
+                        continue
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
@@ -7949,8 +7965,9 @@ class Keeper:
                 self._server.close()
             self._server = None
 
-    def close(self, clock=None) -> None:
-        """`clock` (gate.StopClock): lo que tarda cada tramo, para el diario de la parada."""
+    def close(self, clock=None, keep_self: bool = False) -> None:
+        """`clock` (gate.StopClock): lo que tarda cada tramo, para el diario de la parada. `keep_self`: la
+        autoprotección (sg) se queda hasta close_self (el gate que sale la cierra lo último, tras su escritor)."""
         def part(name):
             return clock.part(name) if clock is not None else contextlib.nullcontext()
         _dns_known["gate"] = None
@@ -7973,15 +7990,22 @@ class Keeper:
                 work.append((name, obj.close))
         with part("programs"):
             close_together(work, clock)
-        if self.sg is not None:
-            sg, self.sg = self.sg, None
-            with part("self"):
-                sg.close()
+        if not keep_self:
+            self.close_self(clock)
         if self._server is not None:
             try:
                 self._server.close()
             except OSError:
                 pass
+
+    def close_self(self, clock=None) -> None:
+        """La autoprotección del núcleo (sg), la última: mientras el proceso del gate vive (con las semillas en
+        memoria), el núcleo lo guarda (rev-integra2, G3)."""
+        if self.sg is None:
+            return
+        sg, self.sg = self.sg, None
+        with (clock.part("self") if clock is not None else contextlib.nullcontext()):
+            sg.close()
 
     def _close_epoch(self) -> None:
         """Parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver. Una
@@ -9903,7 +9927,8 @@ TPM_KEEP_MAX_S = 600.0    # lo de antes de una actualización que PID 1 sigue us
                           # llega en segundos, en el postinst de systemd)
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
-GATE_LEFT_S = 120.0        # lo que el gate anterior intente ya sin registro al irse, suyo durante esto
+GATE_LEFT_S = 120.0        # lo que el gate anterior intente ya sin registro al irse, suyo durante esto…
+GATE_LEFT_QUIET = 8        # …y hasta tantas veces por gate; por encima, el aviso de siempre
 AUTH_RECHECK_S = 10.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 10 s (con el TPM
 #                            que no contesta, tpmseal no le vuelve a preguntar en BUSY_TTL_S: lo de en medio no espera)
 AUTH_HANDOVER_S = 60.0     # U2: lo que se espera el conjunto que le deja leer tpm-auth.key antes de decir que no se
