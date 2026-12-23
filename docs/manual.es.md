@@ -945,14 +945,18 @@ elemento con lo que toca:
 - se cierra la ventana de cambios de una cuenta de Arx abierta desde una de sus sesiones (solo esa);
 - sus sesiones y sus servicios de usuario se congelan tal como están (también lo que corre en ellas como root con sudo),
   para poder analizarlos; lo que lanzó fuera de ellas se para;
+- lo que puso en marcha como root fuera de sus sesiones, según el registro de acciones: las unidades que lanzó con
+  `systemd-run` o que creó o activó se congelan, sus temporizadores se paran y las tareas de cron que creó van a la
+  bóveda (lo que el registro solo le da por cercanía, y una unidad de un paquete, solo si lo nombras; un crontab
+  compartido que cambió se dice);
 - su contraseña se bloquea y la cuenta caduca (no entra ni con contraseña ni con llave SSH);
 - sus llaves SSH van a la bóveda, nunca se borran (por un enlace, solo si lleva a un fichero de la cuenta en su
   home; cualquier otro enlace se dice);
 - sale de cada grupo con poder (sudo, wheel, docker…), y un fichero de sudoers.d cuyas reglas son todas suyas va a la
   bóveda (`visudo -c` tiene que seguir pasando); un fichero con reglas que también nombran a otros se dice, no se edita;
 - se olvidan sus credenciales de sudo en caché;
-- se bloquean las direcciones desde las que entró hace poco (reversible, con caducidad), nunca la tuya ni una red de
-  confianza;
+- se bloquean las direcciones desde las que entró hace poco (reversible, con caducidad), nunca la de tu sesión ni una
+  red de confianza; una dirección que también usaron otras cuentas (una oficina, una VPN), solo si la nombras;
 - se pausan sus contenedores, conservando la imagen: Docker, Podman (con o sin root) y containerd con nerdctl, cada
   uno por lo que prueba que es de la cuenta (su propia slice de usuario, la identidad de inicio de sus procesos o el
   registro de acciones);
@@ -960,15 +964,22 @@ elemento con lo que toca:
 - terminar sus procesos va aparte y nunca se hace por defecto: primero el análisis.
 
 Lo que podría dejarte fuera nunca entra en el plan por defecto, y el plan lo dice con palabras claras: la última cuenta
-que puede administrar el servidor, tu propia cuenta o la sesión desde la que lo pides. Aun así puedes elegirlo por su
+que puede administrar el servidor y aún entrar (según sshd de verdad: a quién deja entrar, root, contraseñas y llaves;
+se vuelve a comprobar al aplicarlo), tu propia cuenta o la sesión desde la que lo pides. Aun así puedes elegirlo por su
 nombre, con `--accept-lockout`. Root y las cuentas con las que corren servicios no se contienen (el plan dice qué
 servicio mirar en su lugar), ni las cuentas de sistema que no pueden iniciar sesión. En el modo de prueba de Arx
 (`observe_only`) no se aplica nada.
 
-Cada elemento entra por separado en `arx undo`, y `--undo` vuelve a poner todo lo que siga en vigor. Cada paso queda en
-el registro de incidentes con quién lo ordenó. Desde Telegram, `/contener deploy` enseña el plan y `/contener deploy
-<código>` aplica lo marcado por defecto, con el código de la cuenta de Arx asociada al chat; elegir elementos, y lo que
-podría dejarte fuera, solo se hace en el servidor.
+El plan dice también qué deja sudo ejecutar a la cuenta (como lo dice `sudo -l`, la nombre como la nombre: un alias, su
+uid, un grupo, un include) y las reglas que Arx no edita; al aplicarlo se vuelve a preguntar a sudo, y el informe nunca
+da por quitado lo que sudo aún permite.
+
+Cada elemento entra por separado en `arx undo`, y `--undo` vuelve a poner todo lo que siga en vigor: un fichero de
+sudoers solo si sudo sigue funcionando con él, y lo que no se pudo deshacer queda para otro `--undo`. Contener otra vez
+suma a lo ya contenido; lo que ya estaba parado o pausado sigue así. Cada paso queda en
+el registro de incidentes con quién lo ordenó. Desde Telegram, `/contener deploy` enseña qué tipo de elementos tiene el plan (nunca direcciones, llaves ni rutas) y
+`/contener deploy <código>` aplica lo marcado por defecto, con el código de la cuenta de Arx asociada al chat; los
+detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor.
 
 ### 5.2 `arx recon`: el mapa del servidor
 
