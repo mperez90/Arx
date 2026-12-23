@@ -2665,6 +2665,9 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
     if state == "silent":
         print("⛔ " + gate_silent_text())
         return None
+    if _PRE and state == "rules":   # una sesión de `arx remote` ya autenticada: su pase, como en `authorize`
+        who = authorize(perm, action)
+        return Creds(who, None, None, {"grant": _PRE[-1][1]}) if who else None
     if state == "rules":
         name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
         why, r = _gate_auth(name, perm, action, ask, ask_secret)

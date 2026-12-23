@@ -3,6 +3,7 @@ fallos y los que no reconoce comparten una.
 
 Con el gate de mentira de _cuentas_fake: nada de esto toca el núcleo ni systemd.
 """
+import ipaddress
 import os
 import sys
 import unittest
@@ -290,6 +291,24 @@ class RemoteFromEndToEnd(_Gate):
                 mock.patch("builtins.print"):
             rc = remote.handle(["mode", "protect"], dev, DEV, "203.0.113.9", {}, code=self.code("mperez"), nets=[])
         self.assertEqual((rc, ran), (0, [["mode", "protect"]]))
+
+    def test_a_trusted_one_opens_the_window(self):
+        """protect unlock: la clave y el código de la cuenta, una vez, y la orden abre con ese pase sin preguntar más."""
+        import contextlib
+        import io
+        self.enrol(DEV, "mperez", trusted=True)
+        self.start()
+        dev = remote.load()["devices"][DEV]
+        nets = [ipaddress.ip_network("192.0.2.0/24")]
+        out = io.StringIO()
+        with self.serving(DEV), mock.patch.object(remote, "_notify", lambda *a, **k: None), \
+                mock.patch.object(remote, "_record", lambda *a, **k: None), \
+                mock.patch.object(selfprotect, "ask_relaying", self.ask), contextlib.redirect_stdout(out):
+            rc = remote.handle(["protect", "unlock"], dev, DEV, "192.0.2.7", {}, code=self.code("mperez"), nets=nets,
+                               stdin=io.StringIO(KEY + "\n"))
+        self.assertGreater(self.k.unlocked_until, 0, out.getvalue())
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual([e["account"] for e in self.k.events if e["action"] == "self_unlock"], ["mperez"])
 
 
 if __name__ == "__main__":
