@@ -157,6 +157,53 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.assertEqual(sealed.get("photos"), before.get("photos"))                # no lo provisional de ahora
         self.assertEqual(sealed.get("accounts_photo"), before.get("accounts_photo"))
 
+    def test_a_tpm_that_stays_silent_is_said_in_critical_with_who_has_it_open(self):
+        """A1-b: pasados UNCHECKED_CRIT_S, crítico (con quién tiene abierto el TPM), cada hora; lo remoto sigue esperando."""
+        from arx.modules import tpmusers
+        self._restart_silent()
+        t0 = float(self.k.started)
+        with mock.patch.object(tpmusers, "holders", lambda skip=None: [{"pid": 77, "comm": "holder", "exe": "x"}]):
+            self.k._recheck_auth(now=t0 + 60)
+            self.assertEqual(self._said("self_state_still_unchecked"), [])            # aún no
+            self.k._recheck_auth(now=t0 + selfprotect.UNCHECKED_CRIT_S + 1)
+            self.k._recheck_auth(now=t0 + selfprotect.UNCHECKED_CRIT_S + 120)        # dentro de la hora: no se repite
+            self.k._recheck_auth(now=t0 + selfprotect.UNCHECKED_CRIT_S + selfprotect.UNCHECKED_EVERY_S + 2)
+        ev = self._said("self_state_still_unchecked")
+        self.assertEqual(len(ev), 2)
+        found = selfprotect.findings(ev[:1])
+        self.assertEqual([x["sev"] for x in found], ["crit"])
+        self.assertIn("holder (pid 77)", found[0]["detail"])
+        from arx import throttle
+        self.assertGreaterEqual(self.k.auth["prudent"]["until"],
+                                t0 + selfprotect.UNCHECKED_CRIT_S + selfprotect.UNCHECKED_EVERY_S + throttle.CAP_S - 1)
+
+    def test_the_accounts_meanwhile_are_those_of_the_summary(self):
+        """c24: con el estado sin comprobar, las cuentas del disco se miran como sin referencia (frente al resumen)."""
+        self.start()
+        self.k.close()
+        T._keys.clear()
+        self.net.down = True
+        seen = []
+        real = selfprotect.Keeper._accounts_without_reference
+
+        def spy(k):
+            seen.append(k.sealed.get("verdict"))
+            return real(k)
+        with mock.patch.object(selfprotect.Keeper, "_accounts_without_reference", spy):
+            self.start()
+        self.assertEqual(seen, ["unavailable"])
+
+    def test_every_thread_of_the_gate_waits_less_once_it_runs(self):
+        """N1: el plazo corto vale también para los hilos que atienden peticiones."""
+        import threading
+        with mock.patch.object(T, "RETRY_BUDGET_S", 10.0), mock.patch.dict(T._budget_all, {"s": None}):
+            T.set_budget(2.0, everywhere=True)
+            got = []
+            t = threading.Thread(target=lambda: got.append(T.retry_budget()))
+            t.start()
+            t.join()
+            self.assertEqual(got, [2.0])
+
     def test_the_watcher_waits_for_the_check_before_telling(self):
         self._restart_silent()
         t0 = time.monotonic()

@@ -231,16 +231,23 @@ RC_WARN_TRANSIENT = frozenset({0x901, 0x902, 0x903, 0x904, 0x905, 0x906, 0x908, 
 RC_FMT1_DEFINITIVE = frozenset({0x09D, 0x09F, 0x08B, 0x08E, 0x0A2})
 RETRY_BUDGET_S = 10.0      # un TPM en autoprueba (TESTING) tarda unos segundos al arrancar
 _budget = threading.local()
+_budget_all: dict = {"s": None}
 
 
-def set_budget(seconds: float | None) -> None:
-    """Lo que espera, como mucho, un comando del TPM en este hilo (None: RETRY_BUDGET_S). El bucle del gate pone menos
-    que su WatchdogSec: un TPM que no contesta no lo deja sin latir."""
-    _budget.s = seconds
+def set_budget(seconds: float | None, everywhere: bool = False) -> None:
+    """Lo que espera, como mucho, un comando del TPM en este hilo (None: RETRY_BUDGET_S); con `everywhere`, en todos
+    los hilos del proceso que no pongan el suyo. El gate, ya en marcha, pone menos que su WatchdogSec: un TPM que no
+    contesta no lo deja sin latir, tampoco un hilo que lo espera con el cerrojo del estado cogido (N1)."""
+    if everywhere:
+        _budget_all["s"] = seconds
+    else:
+        _budget.s = seconds
 
 
 def retry_budget() -> float:
     own = getattr(_budget, "s", None)
+    if own is None:
+        own = _budget_all["s"]
     return min(own, RETRY_BUDGET_S) if own is not None else RETRY_BUDGET_S
 RETRY_FIRST_S = 0.05
 
@@ -938,9 +945,12 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
         _key, kind = _state_key(name, create=False)
         if kind == "unavailable":
             return "unavailable", body
-        if kind in ("tpm2", "lost") or (nv_read() or 0) > 0:
+        if kind in ("tpm2", "lost"):
             return "forged", body
-        return "unsealed", body
+        seen = _nv_seen()                # rev-cuentasfix4h (H4): se mira sin crear el contador
+        if seen is None:
+            return "unavailable", body
+        return ("forged" if seen > 0 else "unsealed"), body
     key, kind = _state_key(name, create=False)
     if kind == "unavailable":
         return "unavailable", body   # A1: no se sabe AHORA (el TPM no contesta): ni bueno ni falsificado

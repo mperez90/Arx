@@ -7544,6 +7544,24 @@ ES = {
         "{pkg})",
     "▸ gate: Arx removed with a permit: the pinned set stays, vacant, for the next gate of this boot":
         "▸ gate: Arx quitado con permiso: el conjunto fijado se queda, vacante, para el gate siguiente de este arranque",
+    "the TPM has not answered for {m} minutes: the gate's state is still unchecked; self-protection takes from the "
+    "disk only what does not loosen it and the remote channels wait. Processes with the TPM open: {who}":
+        "el TPM lleva {m} minutos sin contestar: el estado del gate sigue sin comprobar; la autoprotección solo toma del "
+        "disco lo que no la afloja y los canales remotos esperan. Procesos con el TPM abierto: {who}",
+    "a TPM busy for this long is not a self-test: check the TPM device and those processes; an account at the "
+    "server's terminal can still act":
+        "un TPM ocupado tanto tiempo no es una autoprueba: revisa el dispositivo del TPM y esos procesos; una cuenta en "
+        "la terminal del servidor puede seguir actuando",
+    "this server's TPM already had a counter before this installation: an earlier installation of Arx, even if its "
+    "counter was removed, or another program that uses TPM counters; it cannot be checked how it went: "
+    "self-protection takes from the disk only what does not loosen it":
+        "el TPM de este servidor ya tenía un contador antes de esta instalación: una instalación anterior de Arx, "
+        "aunque se quitara su contador, u otro programa que usa contadores del TPM; no se puede comprobar cómo fue: la "
+        "autoprotección solo toma del disco lo que no la afloja",
+    "if another program uses this TPM, or you removed Arx yourself and installed it again, this is expected: make the "
+    "configuration yours with  sudo arx protect adopt":
+        "si otro programa usa este TPM, o quitaste tú Arx y lo volviste a instalar, es lo esperado: haz tuya la "
+        "configuración con  sudo arx protect adopt",
     "there was an earlier installation of Arx on this server and it cannot be checked whether it was removed with a "
     "permit: self-protection takes from the disk only what does not loosen it":
         "había una instalación anterior de Arx en este servidor y no se puede comprobar si se quitó con permiso: la "

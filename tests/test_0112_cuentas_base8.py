@@ -88,12 +88,16 @@ class V2WhatWasSealedWithoutTheTpm(_Restart):
             self.assertEqual(tpmseal.state_open(selfprotect.GATE_SEAL, state)[0], "forged")
         with mock.patch.object(tpmseal, "available", lambda: True), \
                 mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
-                mock.patch.object(tpmseal, "nv_read", lambda: 3):
+                mock.patch.object(tpmseal, "_nv_seen", lambda: 3):
             self.assertEqual(tpmseal.state_open(selfprotect.GATE_SEAL, state)[0], "forged")
         with mock.patch.object(tpmseal, "available", lambda: True), \
                 mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
-                mock.patch.object(tpmseal, "nv_read", lambda: 0):
+                mock.patch.object(tpmseal, "_nv_seen", lambda: 0):
             self.assertEqual(tpmseal.state_open(selfprotect.GATE_SEAL, state)[0], "unsealed")   # de antes de sellar
+        with mock.patch.object(tpmseal, "available", lambda: True), \
+                mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
+                mock.patch.object(tpmseal, "_nv_seen", lambda: None):
+            self.assertEqual(tpmseal.state_open(selfprotect.GATE_SEAL, state)[0], "unavailable")  # el TPM no contesta
 
     def test_with_the_tpm_a_state_without_its_seal_is_not_believed(self):
         self.sealed_once(tpm=True)

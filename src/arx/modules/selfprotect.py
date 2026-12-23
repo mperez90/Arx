@@ -359,7 +359,20 @@ def _missing_verdict() -> str:
             return "empty"
         if sets:
             return "forged" if tpmseal.available() else "gone"
+    elif verdict == "unavailable":
+        _handoff["snapshot"] = _anchors_now()   # A1-c: lo de bpffs al arrancar, para cuando se pueda leer el contador
     return verdict
+
+
+def _anchors_now() -> tuple:
+    """(conjuntos, anclas) de bpffs ahora (anclas None si alguno no se puede leer)."""
+    from arx.modules import bpflsm
+    try:
+        sets = bpflsm.secret_sets()
+        return sets, (bpflsm.anchor_entries() if sets else [])
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._anchors_now", _err)
+        return ["?"], None
 
 
 _handoff: dict = {"used": None}    # el traspaso de este arranque que tomó este gate (se da por usado en su conjunto)
@@ -383,16 +396,20 @@ def _purge_digest(what: str, boot: str | None, nv: int) -> bytes:
     return hashlib.sha256(f"arx-purge|{what}|{boot}|{int(nv)}".encode()).digest()
 
 
-def _purge_handoff(nv: int) -> tuple[bool, bool]:
+def _purge_handoff(nv: int, seen_then: tuple | None = None) -> tuple[bool, bool]:
     """(¿hay un traspaso de una retirada con permiso de este arranque que casa con el contador `nv` y nadie usó?, ¿hay
-    algún conjunto fijado?). Los conjuntos fijados no pasan de un arranque a otro (un soft-reboot sí: va su cuenta)."""
+    algún conjunto fijado?). Los conjuntos fijados no pasan de un arranque a otro (un soft-reboot sí: va su cuenta).
+    `seen_then`: lo de bpffs de antes ((conjuntos, anclas), de _anchors_now), en vez de mirarlo ahora."""
     from arx.modules import bpflsm
-    try:
-        sets = bpflsm.secret_sets()
-        entries = bpflsm.anchor_entries() if sets else []
-    except Exception as _err:  # noqa: BLE001 - sin poder leerlos, como si hubiera conjunto y ningún traspaso
-        vitals.swallowed("selfprotect._purge_handoff", _err)
-        return False, True
+    if seen_then is not None:
+        sets, entries = seen_then
+    else:
+        try:
+            sets = bpflsm.secret_sets()
+            entries = bpflsm.anchor_entries() if sets else []
+        except Exception as _err:  # noqa: BLE001 - sin poder leerlos, como si hubiera conjunto y ningún traspaso
+            vitals.swallowed("selfprotect._purge_handoff", _err)
+            return False, True
     if not sets:
         return False, False
     if entries is None:
@@ -5490,6 +5507,31 @@ class Keeper:
             self._persist_auth()
             if self._auth_nv is not None:
                 tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
+        if first:
+            self._first_counter(early)
+
+    def _first_counter(self, early: list) -> None:
+        """H3: el contador recién creado no empieza en 1 si en este TPM hubo antes otro contador NV (la especificación lo
+        hace nacer por encima del mayor que hubo, también de uno ya quitado). Se vuelve a guardar el estado con el valor
+        que tiene, para que el arranque siguiente no lo dé por restaurado. Y (H3-b) si nació por encima de 1, esto no es
+        una primera vez: en este TPM hubo un contador antes (una instalación anterior de Arx, aunque se quitara su
+        índice, u otro programa)."""
+        from arx import tpmseal
+        got = tpmseal._nv_seen()          # sin crearlo, si no llegó a crearse
+        if not got or got == self._auth_nv:
+            return
+        self._auth_nv = got
+        self._persist_auth()
+        if got > 1:
+            self.auth_seal = "previous"
+            if isinstance(getattr(self, "sealed", None), dict):
+                self.sealed["verdict"] = "previous"
+            early.append({"at": time.time(), "action": "self_state_previous", "file": "gate-auth.json",
+                          "counter": int(got)})
+            from arx import throttle
+            self.auth["prudent"] = {"until": time.time() + throttle.CAP_S, "why": "previous"}
+            self._relearn_keys()
+            self.cfg_refresh = True
 
     def _recheck_auth(self, now: float | None = None) -> None:
         """A1: el estado que no se pudo comprobar al arrancar (el TPM no contestaba), otra vez, cada AUTH_RECHECK_S.
@@ -5505,31 +5547,48 @@ class Keeper:
         if raw:
             verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
         else:
-            # sin estado al arrancar y sin rastros suyos: queda el contador. El gate no lo sube mientras espera (su
-            # época llega después de esto), así que lo que diga es de antes de él
+            # sin estado al arrancar y sin rastros suyos: el contador (el gate no lo sube mientras espera: su época
+            # llega después de esto) y (A1-c) el traspaso, con lo que había en bpffs al arrancar (el conjunto de este
+            # gate, creado mientras espera, no cuenta)
             seen = tpmseal._nv_seen()
-            verdict, d = ("unavailable" if seen is None else "previous" if seen > 0 else "empty"), {}
+            if seen is None:
+                verdict = "unavailable"
+            else:
+                matched, sets = _purge_handoff(seen, _handoff.get("snapshot") or ([], []))
+                verdict = "empty" if matched else ("forged" if tpmseal.available() else "gone") if sets else \
+                    "previous" if seen > 0 else "empty"
+                if matched and self.sec is not None and _handoff.get("used"):
+                    used = _handoff["used"]
+                    from arx.modules import bpflsm
+                    with contextlib.suppress(Exception):
+                        self.sec.anchor_put(bpflsm.ANCHOR_PURGE_SEEN, used["aux"], used["id"], time.time(),
+                                            used["digest"])
+            d = {}
         if verdict == "unavailable":
             if getattr(self, "_auth_handover", False) and \
                     time.monotonic() - getattr(self, "_auth_handover_at", 0.0) > AUTH_HANDOVER_S:
                 self._auth_handover = False
                 with self.lock:
                     self.events.append({"at": now, "action": "self_state_unchecked", "file": "gate-auth.json"})
+            self._still_unchecked(now)
             return
         self._auth_recheck = None
         self.auth_seal = verdict
         if isinstance(getattr(self, "sealed", None), dict):
             self.sealed["verdict"] = verdict     # lo que dice el resumen (el testigo, el estado), también si es malo
         if not raw:
-            if verdict == "previous":
+            if verdict in ("previous", "forged", "gone"):
+                ev = {"at": now, "action": "self_state_previous", "file": "gate-auth.json"} if verdict == "previous" \
+                    else {"at": now, "action": "self_state_gone", "file": "gate-auth.json", "tpm": verdict == "forged",
+                          "while_stopped": True}
                 with self.lock:
-                    self.events.append({"at": now, "action": "self_state_previous", "file": "gate-auth.json"})
+                    self.events.append(ev)
                 self.auth["prudent"] = {"until": now + throttle.CAP_S, "why": verdict}
                 self._relearn_keys()
         if verdict not in ("forged", "rolled_back", "key_lost"):
             self._tpm_exes_at = 0.0      # la lista del TPM, con lo del estado ya comprobado, sin esperar a otra vuelta
         mark, self._mark_recheck = getattr(self, "_mark_recheck", None), None
-        if verdict in ("forged", "rolled_back", "key_lost"):
+        if raw and verdict in ("forged", "rolled_back", "key_lost"):   # sin estado, ya dicho arriba
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
                   "by": None} if verdict != "key_lost" else \
                 {"at": now, "action": "self_state_key_lost", "file": "gate-auth.json", "prepared": _reseal_prepared()}
@@ -5539,7 +5598,7 @@ class Keeper:
             if not ev.get("prepared"):
                 self.auth["prudent"] = {"until": now + throttle.CAP_S, "why": verdict}
             self._relearn_keys()          # tmpleak5: sin los contadores de las llaves de ese estado
-        elif verdict != "previous":
+        elif verdict not in NO_REFERENCE:
             v = d.get("sk_counters")
             if isinstance(v, dict):
                 self.auth.setdefault("sk_counters", {}).update(v)
@@ -5565,6 +5624,31 @@ class Keeper:
         self._persist_auth()
         if getattr(self, "_auth_nv", None) is not None:
             tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
+
+    def _still_unchecked(self, now: float) -> None:
+        """A1-b: el estado sigue sin poder comprobarse. Lo remoto sigue esperando mientras dure (lo levanta una cuenta en
+        la terminal, como siempre) y, pasados UNCHECKED_CRIT_S, se dice en crítico, otra vez cada UNCHECKED_EVERY_S, con
+        quién tiene abierto el TPM."""
+        from arx import throttle
+        pr = self.auth.get("prudent") or {}
+        if pr.get("why") in (None, "unavailable"):
+            self.auth["prudent"] = {"until": max(float(pr.get("until") or 0), now + throttle.CAP_S),
+                                    "why": "unavailable"}
+        since = self.__dict__.setdefault("_unchecked_since", float(getattr(self, "started", None) or now))
+        told = getattr(self, "_unchecked_told", None)
+        if now - since < UNCHECKED_CRIT_S or (told is not None and now - told < UNCHECKED_EVERY_S):
+            return
+        self._unchecked_told = now
+        try:
+            from arx.modules import tpmusers
+            held = tpmusers.holders(skip={os.getpid()})[:8]
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._still_unchecked", _err)
+            held = []
+        with self.lock:
+            self.events.append({"at": now, "action": "self_state_still_unchecked", "file": "gate-auth.json",
+                                "minutes": int((now - since) // 60),
+                                "holders": [{k: h.get(k) for k in ("pid", "comm")} for h in held]})
 
     def _after_waiting(self, verdict: str, d: dict, now: float) -> None:
         """El estado que no se pudo comprobar al arrancar ya se comprobó y es bueno: lo que se tomó del disco sin aflojar
@@ -7112,7 +7196,7 @@ class Keeper:
             self._persist_auth()
             tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
         except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
-            vitals.swallowed("selfprotect.Keeper.close", _err)
+            vitals.swallowed("selfprotect.Keeper._close_epoch", _err)
 
 
 def _user(uid) -> str | None:
@@ -8970,6 +9054,8 @@ MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pu
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
 AUTH_HANDOVER_S = 60.0     # U2: lo que se espera el conjunto que le deja leer tpm-auth.key antes de decir que no se
+UNCHECKED_CRIT_S = 600.0   # A1-b: el estado sin comprobar pasado esto (el TPM sigue sin contestar) se dice en crítico
+UNCHECKED_EVERY_S = 3600.0  # y otra vez cada hora mientras dure
                            # comprobó
 
 
@@ -9041,6 +9127,17 @@ def findings(events: list[dict]) -> list[dict]:
                                   "do; protect.tpm_strict makes the kernel deny it"),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|tpm|{e.get('exe')}"})
+            continue
+        if a == "self_state_still_unchecked":
+            # A1-b: el TPM sigue sin contestar y el estado del gate, sin comprobar
+            who = ", ".join(f"{h.get('comm')} (pid {h.get('pid')})" for h in (e.get("holders") or [])[:8]) or "—"
+            out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
+                        "detail": tr("the TPM has not answered for {m} minutes: the gate's state is still unchecked; "
+                                     "self-protection takes from the disk only what does not loosen it and the remote "
+                                     "channels wait. Processes with the TPM open: {who}", m=e.get("minutes"), who=who),
+                        "why": tr("a TPM busy for this long is not a self-test: check the TPM device and those "
+                                  "processes; an account at the server's terminal can still act"),
+                        "fp_key": f"self_tamper|still_unchecked|{int(float(e.get('at') or 0)) // 3600}"})
             continue
         if a == "self_state_unchecked":
             # A1: el TPM no contestó al arrancar el gate (se vuelve a mirar); mientras, del disco solo lo que no afloja
@@ -9298,6 +9395,15 @@ def findings(events: list[dict]) -> list[dict]:
                                      "installed Arx is the same one: self-protection compares with what it sealed, as "
                                      "always"),
                         "fp_key": f"self_tamper|reseal|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_state_previous" and e.get("counter"):   # H3-b: el contador nuevo nació por encima de 1
+            out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
+                        "detail": tr("this server's TPM already had a counter before this installation: an earlier "
+                                     "installation of Arx, even if its counter was removed, or another program that "
+                                     "uses TPM counters; it cannot be checked how it went: self-protection takes from "
+                                     "the disk only what does not loosen it"),
+                        "why": tr("if another program uses this TPM, or you removed Arx yourself and installed it "
+                                  "again, this is expected: make the configuration yours with  sudo arx protect adopt"),
+                        "fp_key": f"self_tamper|previous|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_state_previous":   # sin estado; el TPM dice que hubo aquí una instalación de Arx antes
             out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
                         "detail": tr("there was an earlier installation of Arx on this server and it cannot be checked "

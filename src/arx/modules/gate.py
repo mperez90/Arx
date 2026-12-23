@@ -2590,6 +2590,7 @@ def _verifier_only(cfg: dict | None) -> int:
     _limits_watch(keeper, limits_stop)
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
     _sd_notify("READY=1")
+    tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # ya en marcha: el TPM, menos que el watchdog
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
           flush=True)
     try:
@@ -2990,9 +2991,10 @@ def run_service(cfg: dict | None = None) -> int:
         if waited:
             keeper.sync()
         _sd_notify("READY=1")
-        # A1: en el bucle, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec): un TPM sin
-        # sesiones libres deja su estado por comprobar, no al gate sin latir
-        tpmseal.set_budget(LOOP_TPM_BUDGET_S)
+        # A1: ya en marcha, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec), en el bucle y
+        # en los hilos que atienden peticiones (sellan con el cerrojo del estado cogido, que el bucle también necesita):
+        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir
+        tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)

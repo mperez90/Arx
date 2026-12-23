@@ -27,11 +27,14 @@ RC_RETRY = 0x922
 
 class FakeTPM:
     """Lo justo de un TPM 2.0 para el contador de Arx: NV_ReadPublic, NV_DefineSpace, NV_Increment y NV_Read, sobre los
-    bytes que manda NVCounter. Con `down`, no contesta (TPM_RC_RETRY)."""
+    bytes que manda NVCounter. Con `down`, no contesta (TPM_RC_RETRY). Como la especificación (y swtpm, medido): el
+    primer incremento de un contador recién definido parte del mayor valor que tuvo cualquier contador de este TPM,
+    también uno ya quitado (`highest`)."""
 
     def __init__(self):
         self.nv: dict[int, dict] = {}
         self.down = False
+        self.highest = 0
 
     def xfer(self, cmd: bytes):
         _tag, size, cc = struct.unpack(">HII", cmd[:10])
@@ -58,7 +61,8 @@ class FakeTPM:
             return 0x18B, b""
         slot = self.nv[idx]
         if cc == tpmseal.CC_NV_INCREMENT:
-            slot["value"] = (slot["value"] or 0) + 1
+            slot["value"] = (slot["value"] if slot["value"] is not None else self.highest) + 1
+            self.highest = max(self.highest, slot["value"])
             return 0, b""
         if cc == tpmseal.CC_NV_READ:
             if slot["value"] is None:
@@ -126,6 +130,13 @@ class TheTPMSaysWhetherArxWasHereBefore(_WithTPM):
         self.assertEqual(tpmseal.state_missing(selfprotect.GATE_SEAL), "unavailable")
         with mock.patch.object(tpmseal.NVCounter, "_xfer", mock.Mock(side_effect=OSError("busy"))):
             self.assertIsNone(tpmseal._nv_seen())
+
+    def test_judging_a_state_without_seal_does_not_create_the_counter(self):
+        """H4: un estado de antes de sellar, en un TPM que Arx nunca usó: «unsealed», y el contador sigue sin crear."""
+        self.assertEqual(tpmseal.state_open(selfprotect.GATE_SEAL, {"counters": {}})[0], "unsealed")
+        self.assertEqual(self.tpm.nv, {})
+        self.sealed()
+        self.assertEqual(tpmseal.state_open(selfprotect.GATE_SEAL, {"counters": {}})[0], "forged")
 
     def test_without_a_device_there_is_no_counter_to_read(self):
         with mock.patch.object(tpmseal.NVCounter, "__init__", lambda c, index=0, device=None: (
@@ -304,6 +315,15 @@ class TheAnchorsMap(unittest.TestCase):
             self.assertIsNone(bpflsm.anchor_entries())
             self.assertTrue(selfprotect._holds_handoff("/sys/fs/bpf/arx-sec-1"))   # sin leerlo, no se descarta
 
+    def test_an_anchors_pin_denied_on_opening_is_not_a_set_without_the_map(self):
+        """c38: un error al abrirlo que no es «no está» (EPERM) no es «un conjunto de antes sin el mapa»."""
+        self.fs.make("/sys/fs/bpf/arx-sec-1")
+        real = bpflsm.obj_get
+        with mock.patch.object(bpflsm, "obj_get",
+                               lambda path, flags=0: (_ for _ in ()).throw(bpflsm.BpfError(errno.EPERM, "denied"))
+                               if path.endswith("anchors") else real(path, flags)):
+            self.assertIsNone(bpflsm.anchor_entries())
+
     def test_pruning_ids_keeps_the_optional_maps_of_the_set(self):
         g = self.fs.make("/sys/fs/bpf/arx-sec-1")
         g.ids = {"who": 1, "files": 2, "episode": 7, "anchors": 8, "l_old": 30}
@@ -414,6 +434,46 @@ class TheNextGateOfThisBoot(_WithTPM, _Gate):
         self.assertEqual(self.k.auth_seal, "forged")
         self.assertEqual(self._said("self_state_gone"), ["self_state_gone"])
 
+    def test_with_the_tpm_silent_at_the_start_the_handoff_counts_once_it_answers(self):
+        """A1-c: retirada con permiso, instalación en el mismo arranque con el TPM callado justo al arrancar."""
+        self._removed()
+        self.tpm.down = True
+        self._restart()
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        self.tpm.down = False
+        tpmseal._busy["until"] = 0.0
+        self.k.sec = self.fs.make("/sys/fs/bpf/arx-sec-2")                  # el suyo, creado mientras esperaba
+        self.k._recheck_auth(now=time.time() + 3600)
+        self.assertEqual(self.k.auth_seal, "empty")
+        self.assertEqual(self.fs.anchors("/sys/fs/bpf/arx-sec-2", bpflsm.ANCHOR_PURGE_SEEN)[0][0],
+                         bpflsm.ANCHOR_PURGE_SEEN)
+        self.assertEqual(self._said("self_state_previous", "self_state_gone"), [])
+
+    def test_the_gate_that_takes_the_handoff_marks_it_used_in_its_own_set(self):
+        """c13: lo marca el propio gate al crear su conjunto (no la prueba)."""
+        self._removed()
+        self._restart()
+        self.assertIsNotNone(selfprotect._handoff["used"])
+        mine = self.fs.make("/sys/fs/bpf/arx-sec-3")
+        with mock.patch.object(bpflsm.SecretGuard, "create", classmethod(lambda cls, me, *a, **k: mine)), \
+                mock.patch.object(selfprotect, "_set_occupied", lambda p: p != self.SET), \
+                mock.patch.object(self.k, "_load_held", lambda: None), \
+                mock.patch.object(self.k, "_record_set", lambda: None), \
+                mock.patch.object(self.k, "_totp_guard_key", lambda: (1, 2, 0)), \
+                mock.patch.object(self.k, "_extra_guard", lambda: set(), create=True):
+            self.k.sec = None
+            self.k.totp_inode = (1, 2)
+            self.k._establish_secrets()
+        self.assertEqual([k[0] for k in self.fs.anchors("/sys/fs/bpf/arx-sec-3", bpflsm.ANCHOR_PURGE_SEEN)],
+                         [bpflsm.ANCHOR_PURGE_SEEN])
+
+    def test_an_unreadable_anchors_map_is_a_set_with_no_handoff(self):
+        """c7: sin poder leer las anclas, como un conjunto sin traspaso (nunca como «no hay conjuntos»)."""
+        self._removed()
+        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: None):
+            self._restart()
+        self.assertEqual(self.k.auth_seal, "forged")
+
     def test_without_any_set_it_is_the_counter_that_says(self):
         self._removed()
         self.fs.sets.clear()                                              # otro arranque: bpffs vacío
@@ -500,6 +560,45 @@ class TheGateWithATPM(_WithTPM, _Gate):
         self.assertEqual(self._said("self_state_previous", "self_state_gone", "self_state_tampered"), [])
         self.assertEqual(self.counter.read(), 1)                # creado después de escribir su estado
 
+    def _sealing_key(self):
+        """La llave del estado como la del TPM, desde que el gate la crea (sin ella, «no hay llave»): así el arranque
+        siguiente compara el contador con el del estado."""
+        made = []
+
+        def key(name, create):
+            if create:
+                made.append(1)
+            return (b"k" * 32, "tpm2") if made else (None, "plain")
+        p = mock.patch.object(tpmseal, "_state_key", key)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_on_a_tpm_without_counters_the_first_counter_is_one_and_it_is_a_first_time(self):
+        self._sealing_key()
+        self._restart()
+        self.assertEqual((self.k.auth_seal, self.counter.read()), ("empty", 1))
+        self.k.close()
+        self._restart()
+        self.assertEqual(self.k.auth_seal, "ok")
+
+    def test_a_counter_born_above_one_is_an_earlier_counter_of_this_tpm(self):
+        """H3-b: el contador de Arx se quitó (o otro programa usó contadores): el nuevo nace por encima del mayor."""
+        self._sealing_key()
+        self.tpm.highest = 5
+        self._loosen()
+        self._restart()
+        self.assertEqual(self.k.auth_seal, "previous")
+        ev = [e for e in self.k.events if e["action"] == "self_state_previous"]
+        self.assertEqual([e.get("counter") for e in ev], [6])
+        found = selfprotect.findings(ev)
+        self.assertEqual([x["sev"] for x in found], ["crit"])
+        self.assertIn("otro programa", found[0]["detail"])
+        self.assertIs(self.k.files["config"]["protect"]["enabled"], True)        # nada que afloje
+        self.assertEqual(json.loads((config.state_dir() / accounts.GATE_STATE).read_text())["tpm"]["nv"], 6)
+        self.k.close()
+        self._restart()
+        self.assertEqual(self.k.auth_seal, "ok")                                  # H3: ni «rolled_back» después
+
     def test_a_first_start_cut_before_its_counter_is_still_a_first_time_after(self):
         with mock.patch.object(tpmseal, "state_commit", lambda obj: None):
             self._restart()                                      # el estado escrito; el contador, sin crear
@@ -524,6 +623,21 @@ class TheGateWithATPM(_WithTPM, _Gate):
         self.assertEqual(self.k.sealed["verdict"], "previous")
         self.assertEqual(self._said("self_state_previous"), ["self_state_previous"])
         self.assertEqual(self.k.auth["prudent"]["why"], "previous")              # lo remoto sigue esperando
+
+    def test_an_earlier_installation_checked_late_stays_strict(self):
+        """c21: sin estado, el TPM callado al arrancar y después «previous»: del disco sigue sin tomarse lo que afloja."""
+        self.counter.ensure()
+        self.counter.increment()
+        self._loosen()
+        self.tpm.down = True
+        self._restart()
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        self.tpm.down = False
+        tpmseal._busy["until"] = 0.0
+        self.k._recheck_auth(now=time.time() + 3600)
+        self.assertEqual(self.k.auth_seal, "previous")
+        self.assertIs(self.k.files["config"]["protect"]["enabled"], True)
+        self.assertNotIn("previous", [x for x in (self.k.sealed or {}).get("photos") or {}])
 
     def test_a_tpm_silent_at_the_start_and_never_used_is_a_first_time_once_it_answers(self):
         self.tpm.down = True
