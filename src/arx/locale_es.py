@@ -5430,6 +5430,8 @@ ES = {
         "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
     "⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the configuration without what loosens":
         "⚠ el gate de Arx no contesta y este proceso nunca tuvo lo que avaló: sigue con la configuración sin lo que afloja",
+    "  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now (it takes the new mode within 15 s; a new backend, the next time it starts).":
+        "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
@@ -7387,6 +7389,8 @@ ES = {
         'cuenta {name}: {n} intentos fallidos por {channel} en {d} días; ese canal queda cerrado para ella hasta que alguien lo reabra en el servidor',
     'account {name}: {n} failed attempts in a row through {channel}; next try in {t}':
         'cuenta {name}: {n} intentos fallidos seguidos por {channel}; el siguiente, dentro de {t}',
+    'account {name}: a failed attempt through {channel}, and the attempts without a wait were already used through its other ways in; next try in {t}':
+        'cuenta {name}: un intento fallido por {channel}, y los intentos sin espera ya se habían gastado por sus otras vías; el siguiente, dentro de {t}',
     'every channel':
         'todos los canales',
     'account {name}: {channel} reopened after failed attempts':
