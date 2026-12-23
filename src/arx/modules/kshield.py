@@ -184,7 +184,7 @@ def offsets(btf: b.BTF) -> dict:
            "i_flags": m("inode", "i_flags"), "i_size": m("inode", "i_size"),
            "i_generation": m("inode", "i_generation"), "task_sessionid": m("task_struct", "sessionid"),
            "vma_flags": m("vm_area_struct", "vm_flags"), "vma_file": m("vm_area_struct", "vm_file"),
-           "vmf_vma": m("vm_fault", "vma"), "d_flags": m("dentry", "d_flags"),
+           "vmf_vma": m("vm_fault", "vma"), "d_flags": m("dentry", "d_flags"), "f_flags": m("file", "f_flags"),
            "dcache_disconnected": enum_values(btf, "dentry_flags").get("DCACHE_DISCONNECTED", DCACHE_DISCONNECTED),
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
@@ -877,6 +877,7 @@ VT_WRITTEN_MAX = 16384            # los ficheros de un árbol ya contados en est
 VT_OUT_MAX = 16384                # los ficheros vistos fuera de todo árbol (por inodo y directorio), aparte
 MAY_WRITE = 0x2
 FMODE_CREATED = 0x100000          # f_mode: el open que creó el fichero
+O_TMPFILE_BIT = 0o20000000        # f_flags: __O_TMPFILE (un fichero sin nombre, recién creado; FMODE_CREATED no va)
 FMODE_WRITE = 0x2
 VT_WK = -104                      # la clave de vwritten: [-104, -88) (16 bytes)
 VT_SRC_TREE, VT_DIROUT = -72, -80  # el árbol de un directorio que se mueve; 1: negar, 2: con permiso
@@ -1271,8 +1272,10 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
       · `rename`, inode_rename(old_dir, old_dentry, new_dir, new_dentry): cuenta el fichero que se mueve o, si ese no
         cuenta, el que había en el destino y el renombre sustituye; una vez por llamada. Un directorio de dentro de un
         árbol que sale de él (o va a otro árbol) se niega; dentro del mismo árbol cuenta uno.
-      · `open` (file_open): lo que el open crea se apunta en vcreated; abrir para escribir un fichero que no se creó
-        hace poco cuenta, una vez por fichero y ventana. `mmap` (mmap_file) con escritura compartida, igual."""
+      · `open` (file_open): lo que el open crea (también con O_TMPFILE) se apunta en vcreated. Escribir un fichero
+        que no se creó hace poco (file_permission con MAY_WRITE, mmap_file y file_mprotect con escritura compartida, la
+        primera escritura en una página limpia: do_page_mkwrite) cuenta una vez por fichero y ventana; los ioctl que
+        sustituyen contenido (file_ioctl), también."""
     write = kind in ("perm", "mmap", "mprotect", "mkwrite")
     if kind in ("mprotect", "mkwrite") and any(off.get(k) is None for k in ("vma_flags", "vma_file", "vmf_vma")):
         raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
@@ -1287,7 +1290,10 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
     if kind == "open":   # solo lo que el open crea; escribir cuenta en file_permission
         return b.assemble([b.mov_reg(6, 1), *vstate,
                            b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"),
-                           b.ldx_w(2, 1, off["f_mode"]), ("jset_imm", 2, FMODE_CREATED, "created"), ("ja", "allow"),
+                           b.ldx_w(2, 1, off["f_mode"]), ("jset_imm", 2, FMODE_CREATED, "created"),
+                           *([b.ldx_w(2, 1, off["f_flags"]), ("jset_imm", 2, O_TMPFILE_BIT, "created")]
+                             if off.get("f_flags") is not None else []),
+                           ("ja", "allow"),
                            "created", b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "allow"),
                            b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
                            *_vt_record_created(off, fds),
@@ -1411,7 +1417,7 @@ def valuable_dir_findings(e: dict) -> list[dict]:
                      person=person) + how
         elif e.get("window") == "closed":
             how = tr("the window of {person} is closed. ", person=person) + how
-        key = (f"valuable_dir_refused|{e.get('uid')}|{tree}|capped|{hour}" if e.get("capped") else
+        key = (f"valuable_dir_refused|{e.get('uid')}|{tree}|{e.get('loginuid')}|capped|{hour}" if e.get("capped") else
                f"valuable_dir_refused|{e.get('uid')}|{tree}|{e.get('loginuid')}|{e.get('window')}|"
                f"{e.get('window_since')}|{hour}")
         out.append({"sev": "med", "kind": "valuable_dir_refused", "set": "valuable_dir_refused",
@@ -1429,7 +1435,7 @@ def valuable_dir_findings(e: dict) -> list[dict]:
                                  n=e.get("moved")),
                     "why": tr("for your records: a window opened with an Arx account allowed it"),
                     "target": {"uid": e.get("uid"), "tree": tree, "loginuid": e.get("loginuid")},
-                    "fp_key": f"valuable_dir_moved|{e.get('uid')}|{tree}|{hour}"})
+                    "fp_key": f"valuable_dir_moved|{e.get('uid')}|{tree}|{e.get('loginuid')}|{hour}"})
     return out
 
 
@@ -1548,15 +1554,13 @@ class ValuableBrake:
     def _load_mkdir(self, off: dict, fds: dict) -> None:
         """Los directorios nuevos, en un fexit de vfs_mkdir (no hay gancho LSM con el inodo creado)."""
         self._load_tracing("vt_mkdir", "vfs_mkdir", "mkdir", b.BPF_TRACE_FEXIT, off, fds,
-                           tr("without fexit on vfs_mkdir: new folders are not recorded as new and every folder "
-                              "counts as older"))
+                           tr("the fexit on vfs_mkdir did not load"))
 
     def _load_mkwrite(self, off: dict, fds: dict) -> None:
         """La primera escritura en una página limpia de una proyección compartida (fentry de do_page_mkwrite): cuenta
-        como escribir, también en una proyección hecha antes. Un fentry no niega: pasado el presupuesto, se apunta."""
+        como escribir, también en una proyección hecha antes; pasado el presupuesto, detiene a quien escribe (vstop)."""
         self._load_tracing("vt_mkwrite", "do_page_mkwrite", "mkwrite", b.BPF_TRACE_FENTRY, off, fds,
-                           tr("without fentry on do_page_mkwrite: writing through a shared mapping made earlier "
-                              "counts only when it is made"))
+                           tr("the fentry on do_page_mkwrite did not load"))
 
     def set_windows(self, windows) -> None:
         """Las ventanas de Arx abiertas con una cuenta: [(loginuid, sesión de auditoría, hasta, en tiempo real)]."""
@@ -1578,16 +1582,21 @@ class ValuableBrake:
         con una ventana, por cuenta, árbol y la persona que entró (loginuid; None sin él)."""
         names = {i: t for t, i in self.trees.items()}
         out = []
-        for k, v in b.map_items(self.vdir, 16, 16, limit=1024).items():
+        items = b.map_items(self.vdir, 16, 16, limit=1024)
+        for k in [k for k in self.dir_seen if k not in items]:
+            self.dir_seen.pop(k, None)
+        for k, v in items.items():
             refused, moved = struct.unpack("<QQ", v)
             old_r, old_m = self.dir_seen.get(k, (0, 0))
+            if refused < old_r or moved < old_m:   # salió del LRU y volvió: todo es nuevo
+                old_r, old_m = 0, 0
             if refused <= old_r and moved <= old_m:
                 continue
             self.dir_seen[k] = (refused, moved)
             key, lu, _pad = struct.unpack("<QII", k)
             out.append({"uid": key >> 32, "tree": names.get(key & 0xFFFFFFFF, "?"),
                         "loginuid": None if lu == 0xFFFFFFFF else lu,
-                        "refused": max(0, refused - old_r), "moved": max(0, moved - old_m)})
+                        "refused": refused - old_r, "moved": moved - old_m})
         return out
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
@@ -1664,9 +1673,13 @@ class ValuableBrake:
         """[{uid, tree, n (negados nuevos), budget, window_s}]"""
         names = {i: t for t, i in self.trees.items()}
         out = []
-        for k, v in b.map_items(self.vbraked, 8, 8, limit=1024).items():
+        items = b.map_items(self.vbraked, 8, 8, limit=1024)
+        for k in [k for k in self.seen if k not in items]:
+            self.seen.pop(k, None)
+        for k, v in items.items():
             n = struct.unpack("<Q", v)[0]
-            new = n - self.seen.get(k, 0)
+            old = self.seen.get(k, 0)
+            new = n - old if n >= old else n
             if new <= 0:
                 continue
             self.seen[k] = n
@@ -2137,8 +2150,7 @@ class PinStore:
     def pin(self, fd: int, name: str) -> bool:
         """Clava `fd` con ese nombre, sustituyendo lo que hubiera (al soltar el viejo, su enlace se desengancha: el nuevo
         ya está enganchado, así que no hay hueco). Primero a un nombre temporal y rename; si bpffs no lo admite, borrar
-        y clavar. El temporal, sin punto: bpffs niega los nombres con punto (EPERM), y con él siempre se borraba antes de
-        clavar (un gate que muriera entre las dos cosas dejaba sin clavar el rastreador)."""
+        y clavar. El temporal, sin punto: bpffs niega los nombres con punto (EPERM)."""
         final, tmp = self.path(name), self.path(f"{name}-new")
         try:
             if os.path.lexists(tmp):

@@ -3547,14 +3547,17 @@ class Keeper:
                 ev["window"], ev["window_since"] = ("elsewhere" if open_ else "closed"), int(float(w.get("since") or 0))
         elif lu is not None:
             ev["person"] = _user(lu)
-        if a.get("refused"):
+        if a.get("refused"):   # el tope: avisos distintos por cuenta, persona, árbol y hora
             told = self.__dict__.setdefault("_vdir_told", {})
-            k = (a["uid"], a.get("tree"), int(now) // 3600)
-            told[k] = told.get(k, 0) + 1
-            for old in [x for x in told if x[2] < int(now) // 3600 - 1]:
+            hour = int(now) // 3600
+            for old in [x for x in told if x[3] < hour - 1]:
                 told.pop(old, None)
-            if told[k] > kshield.VT_DIR_ALERTS_MAX:
+            seen = told.setdefault((a["uid"], lu, a.get("tree"), hour), set())
+            alert = (ev.get("window"), ev.get("window_since"))
+            if alert not in seen and len(seen) >= kshield.VT_DIR_ALERTS_MAX:
                 ev["capped"] = True
+            else:
+                seen.add(alert)
         return ev
 
     def _valuable_windows(self, kc=None) -> None:

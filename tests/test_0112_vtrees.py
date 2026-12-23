@@ -32,7 +32,8 @@ from arx.modules import bpflsm, kshield  # noqa: E402
 OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_size": 80, "i_generation": 88,
        "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
-       "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20}
+       "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20,
+       "f_flags": 48}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8}
@@ -260,6 +261,14 @@ class Fs:
         self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, d)
         self.vm.put(f + OFF["f_inode"], 8, self.vm.get(d + OFF["d_inode"], 8))
         return f
+
+    def tmpfile(self, parent):
+        """open(O_TMPFILE) en `parent`: un fichero nuevo sin nombre (sin FMODE_CREATED)."""
+        d = self.dentry(parent)
+        f = self.file(d, 0x2)
+        self.vm.put(f + OFF["f_flags"], 4, kshield.O_TMPFILE_BIT | 0o200000 | 0o2)   # O_TMPFILE | O_RDWR
+        self.assertzero(self.call("vt_open", f))
+        return d
 
     def ioctl(self, d, cmd):
         return self.call("vt_ioctl", self.file(d, 0x3), cmd, 0)
@@ -644,6 +653,118 @@ class Mappings(unittest.TestCase):
         self.assertEqual({struct.unpack_from("<Q", fs.vm.value(17, k))[0] >> 32 for k in fs.vm.maps[17]}, {1001})
 
 
+class KernelConnection(unittest.TestCase):
+    """Lo que une estos programas al núcleo: los campos y funciones que se buscan en su BTF, y con qué se carga cada
+    programa (función, tipo y enganche). Un nombre mal puesto aquí no lo vería ninguna otra prueba."""
+
+    FUNCS = ("do_page_mkwrite", "vfs_mkdir", "bpf_lsm_file_mprotect", "bpf_lsm_file_ioctl", "bpf_lsm_mmap_file",
+             "bpf_lsm_file_open", "bpf_lsm_file_permission", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
+             "bpf_lsm_inode_link", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate")
+
+    def btf(self, flags_enum=None):
+        import struct as st
+        sys.path.insert(0, os.path.dirname(__file__))
+        from test_060_bpflsm import BTFBuilder
+        bb = BTFBuilder()
+        u64 = bb.add("unsigned long", 1, 0, 8, st.pack("<I", 64))
+        ptr = bb.add("", 2, 0, u64)
+        bb.struct_("vm_area_struct", 200, [("vm_start", u64, 0), ("vm_flags", u64, 32 * 8), ("vm_file", ptr, 136 * 8)])
+        bb.struct_("vm_fault", 64, [("vma", ptr, 0)])
+        bb.struct_("dentry", 200, [("d_flags", u64, 4 * 8), ("d_parent", ptr, 24 * 8), ("d_inode", ptr, 48 * 8)])
+        bb.struct_("file", 256, [("f_mode", u64, 20 * 8), ("f_flags", u64, 56 * 8), ("f_inode", ptr, 40 * 8)])
+        bb.struct_("task_struct", 4096, [("cred", ptr, 1800 * 8)])
+        bb.struct_("cred", 200, [("uid", u64, 4 * 8), ("fsuid", u64, 20 * 8)])
+        if flags_enum is not None:
+            bb.add("dentry_flags", 6, 1, 4, st.pack("<Ii", bb.s("DCACHE_DISCONNECTED"), flags_enum))
+        proto = bb.add("", 13, 0, 0)
+        for f in self.FUNCS:
+            bb.add(f, 12, 0, proto)
+        return bpflsm.BTF(bb.blob())
+
+    def test_the_fields_and_functions_are_found_by_their_kernel_names(self):
+        from arx.modules import kguard
+        off = kguard.offsets(self.btf())
+        self.assertEqual((off["vma_flags"], off["vma_file"], off["vmf_vma"], off["d_flags"]), (32, 136, 0, 4))
+        self.assertEqual(off["dcache_disconnected"], 0x20)    # sin el enum (hasta 6.12): el valor del núcleo
+        self.assertEqual((off["f_flags"], off["task_cred"], off["cred_fsuid"]), (56, 1800, 20))
+        need = {f for f, _k, _a in kshield.VALUABLE_HOOKS.values()} | {"do_page_mkwrite", "vfs_mkdir"}
+        self.assertEqual({f for f in need if off["func_ids"].get(f) is None}, set())
+        self.assertEqual(kguard.offsets(self.btf(flags_enum=0x4000))["dcache_disconnected"], 0x4000)
+
+    def test_each_program_loads_on_its_function_with_its_type(self):
+        import itertools
+        from unittest import mock
+        ids = {f: 500 + i for i, f in enumerate(self.FUNCS)}
+        loads, fds = [], itertools.count(100)
+        with mock.patch.object(bpflsm, "map_create", side_effect=lambda *a, **k: next(fds)), \
+                mock.patch.object(bpflsm, "prog_load",
+                                  side_effect=lambda code, tid, name, *rest: loads.append((name, tid, rest))
+                                  or (next(fds), "")), \
+                mock.patch.object(bpflsm, "attach", side_effect=lambda fd: next(fds)), \
+                mock.patch("os.close"):
+            vb = kshield.ValuableBrake({**OFF, "func_ids": ids}, 7)
+        got = {name.decode(): (tid, rest) for name, tid, rest in loads}
+        lsm = {f"arx_{n}"[:15]: (ids[f], ()) for n, (f, _k, _a) in kshield.VALUABLE_HOOKS.items()}
+        self.assertEqual({k: got.get(k) for k in lsm}, lsm)
+        self.assertEqual(got["arx_vt_mkwrite"],
+                         (ids["do_page_mkwrite"], (0, bpflsm.BPF_PROG_TYPE_TRACING, bpflsm.BPF_TRACE_FENTRY)))
+        self.assertEqual(got["arx_vt_mkdir"],
+                         (ids["vfs_mkdir"], (0, bpflsm.BPF_PROG_TYPE_TRACING, bpflsm.BPF_TRACE_FEXIT)))
+        self.assertEqual(set(vb.loaded), set(kshield.VALUABLE_HOOKS) | {"vt_mkwrite", "vt_mkdir"})
+        self.assertEqual(vb.why, {})
+
+    def test_a_program_that_does_not_load_is_named_in_why(self):
+        import itertools
+        from unittest import mock
+        ids = {f: 500 + i for i, f in enumerate(self.FUNCS)}
+        fds = itertools.count(100)
+
+        def load(code, tid, name, *rest):
+            if name in (b"arx_vt_mkwrite", b"arx_vt_mkdir"):
+                raise bpflsm.BpfError(22, "Invalid argument")
+            return next(fds), ""
+        with mock.patch.object(bpflsm, "map_create", side_effect=lambda *a, **k: next(fds)), \
+                mock.patch.object(bpflsm, "prog_load", side_effect=load), \
+                mock.patch.object(bpflsm, "attach", side_effect=lambda fd: next(fds)), mock.patch("os.close"):
+            vb = kshield.ValuableBrake({**OFF, "func_ids": ids}, 7)
+        self.assertIn("do_page_mkwrite", vb.why["vt_mkwrite"])
+        self.assertIn("vfs_mkdir", vb.why["vt_mkdir"])
+
+
+class Counters(unittest.TestCase):
+    """Lo leído de los mapas: un contador que baja (salió del LRU y volvió) es nuevo; lo que ya no está se olvida."""
+
+    def maps(self, vb, fd, items):
+        orig = bpflsm.map_items
+        bpflsm.map_items = lambda f, ks, vs, limit=0: dict(items) if f == fd else {}
+        self.addCleanup(setattr, bpflsm, "map_items", orig)
+
+    def test_refused_writes(self):
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vbraked, vb.trees, vb.seen = 6, {"/srv/d": 1}, {}
+        k, items = struct.pack("<Q", (1000 << 32) | 1), {}
+        self.maps(vb, 6, items)
+        items[k] = struct.pack("<Q", 5)
+        self.assertEqual([a["n"] for a in vb.attempts()], [5])
+        items[k] = struct.pack("<Q", 2)
+        self.assertEqual([a["n"] for a in vb.attempts()], [2])
+        items.clear()
+        self.assertEqual((vb.attempts(), vb.seen), ([], {}))
+
+    def test_folders(self):
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vdir, vb.trees, vb.dir_seen = 11, {"/srv/d": 1}, {}
+        k, items = struct.pack("<QII", (0 << 32) | 1, 1000, 0), {}
+        self.maps(vb, 11, items)
+        items[k] = struct.pack("<QQ", 4, 1)
+        got = vb.dir_attempts()
+        self.assertEqual([(a["refused"], a["moved"], a["loginuid"]) for a in got], [(4, 1, 1000)])
+        items[k] = struct.pack("<QQ", 1, 0)
+        self.assertEqual([(a["refused"], a["moved"]) for a in vb.dir_attempts()], [(1, 0)])
+        items.clear()
+        self.assertEqual((vb.dir_attempts(), vb.dir_seen), ([], {}))
+
+
 class StoppedReport(unittest.TestCase):
     """Lo detenido llega como aviso alto propio: quién, cómo reanudarlo, y que lo escrito está escrito."""
 
@@ -780,6 +901,27 @@ class TheTreeRootAndDepth(unittest.TestCase):
         self.reparent(fs, old, new)
         fs.vm.put(dst + OFF["d_inode"], 8, fs.vm.get(old + OFF["d_inode"], 8))
         self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
+
+
+class TmpFiles(unittest.TestCase):
+    def test_a_file_made_with_o_tmpfile_is_new(self):
+        fs = Fs()
+        d = fs.tmpfile(fs.tree)
+        self.assertEqual(fs.write(d), 0)
+        self.assertEqual(fs.link(d, fs.free(fs.tree)), 0)    # linkat: le da nombre
+        self.assertEqual(fs.unlink(d), 0)
+        self.assertEqual(fs.spent(), 0)
+        fs.write(fs.dentry(fs.tree))                          # uno de antes, sí
+        self.assertEqual(fs.spent(), 1)
+
+    def test_other_open_flags_are_not_new(self):
+        fs = Fs()
+        d = fs.dentry(fs.tree)
+        f = fs.file(d, 0x2)
+        fs.vm.put(f + OFF["f_flags"], 4, 0o200000 | 0o1000 | 0o2)   # O_DIRECTORY | O_TRUNC | O_RDWR
+        fs.call("vt_open", f)
+        fs.write(d)
+        self.assertEqual(fs.spent(), 1)
 
 
 class Ioctls(unittest.TestCase):
@@ -1054,13 +1196,26 @@ class TheGateAndItsWindows(unittest.TestCase):
         e = k.event({**a, "loginuid": None}, now)
         self.assertNotIn("person", e)
 
-    def test_past_the_cap_refusals_are_grouped(self):
-        k = self.keeper([])
-        evs = [k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "moved": 0, "loginuid": 1000}, 7200.0)
-               for _ in range(kshield.VT_DIR_ALERTS_MAX + 2)]
+    def test_past_the_cap_distinct_refusals_of_a_person_are_grouped(self):
+        k, now, evs = self.keeper([]), 7200.0, []
+        for i in range(kshield.VT_DIR_ALERTS_MAX + 2):        # una ventana cerrada distinta cada vez: avisos distintos
+            k.windows = [{"account": "ana", "loginuid": 1000, "ses": i, "since": now - 100 - i, "until": now - 50}]
+            evs.append(k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "moved": 0, "loginuid": 1000}, now))
         self.assertEqual([bool(e.get("capped")) for e in evs], [False] * kshield.VT_DIR_ALERTS_MAX + [True, True])
-        e = k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "moved": 0, "loginuid": 1000}, 7200.0 + 3600)
+        k.windows = [{"account": "ana", "loginuid": 1000, "ses": 0, "since": now - 100, "until": now - 50}]
+        self.assertFalse(k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "loginuid": 1000}, now).get("capped"))
+        k.windows = []
+        self.assertFalse(k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "loginuid": 1001}, now).get("capped"))
+        e = k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "moved": 0, "loginuid": 1000}, now + 3600)
         self.assertFalse(e.get("capped"))                     # otra hora
+        self.assertEqual({x[3] for x in k._vdir_told}, {2, 3})
+        k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "loginuid": 1000}, now + 3 * 3600)
+        self.assertEqual({x[3] for x in k._vdir_told}, {5})   # lo de horas pasadas se va
+
+    def test_one_person_insisting_is_one_alert_and_does_not_spend_the_cap(self):
+        k = self.keeper([])
+        evs = [k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "loginuid": 1000}, 7200.0) for _ in range(20)]
+        self.assertFalse(any(e.get("capped") for e in evs))
 
     def test_the_alert_key_changes_with_the_window_and_the_hour(self):
         base = {"uid": 0, "user": "root", "tree": "/srv/d", "refused": 1, "loginuid": 1000, "person": "ana",
@@ -1069,9 +1224,17 @@ class TheGateAndItsWindows(unittest.TestCase):
                 for extra in ({}, {"window": "elsewhere", "window_since": 1}, {"window": "closed", "window_since": 1},
                               {"at": 7200.0 + 3600})}
         self.assertEqual(len(keys), 4)
+        two = {kshield.valuable_dir_findings({**base, **extra})[0]["fp_key"]
+               for extra in ({}, {"loginuid": 1001, "person": "bob"})}
+        self.assertEqual(len(two), 2)                         # cada persona, su aviso
         capped = [kshield.valuable_dir_findings({**base, "capped": True, **extra})[0]["fp_key"]
                   for extra in ({}, {"window": "closed", "window_since": 1})]
         self.assertEqual(len(set(capped)), 1)
+        other = kshield.valuable_dir_findings({**base, "capped": True, "loginuid": 1001, "person": "bob"})[0]
+        self.assertNotIn(other["fp_key"], capped)             # el agrupado, de cada persona
+        moved = {kshield.valuable_dir_findings({**base, "refused": 0, "moved": 1, **extra})[0]["fp_key"]
+                 for extra in ({}, {"loginuid": 1001, "person": "bob"})}
+        self.assertEqual(len(moved), 2)
         f = kshield.valuable_dir_findings({**base, "window": "elsewhere", "window_since": 1})[0]
         self.assertIn("ana", f["detail"])
         self.assertIn("otra sesión de ana", f["why"])
@@ -1131,6 +1294,23 @@ class TheTreesFilesystems(unittest.TestCase):
             bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items = orig
         self.assertEqual([(k, v) for fd, k, v in calls if fd == 15],
                          [(struct.pack("<I", 9), struct.pack("<I", 1))])     # el primero de ese sistema de ficheros
+
+    def test_a_filesystem_without_trees_leaves_vsb(self):
+        import tempfile
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vtrees, vb.vstate, vb.vsb, vb.vanc = 3, 4, 15, 16
+        vb._sb_dev = lambda path: 9
+        maps = {3: {}, 4: {}, 15: {struct.pack("<I", 7): struct.pack("<I", 2)}, 16: {}}
+        orig = (bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items)
+        bpflsm.map_update = lambda fd, k, v: maps[fd].__setitem__(k, v)
+        bpflsm.map_delete = lambda fd, k: maps[fd].pop(k, None) is not None
+        bpflsm.map_items = lambda fd, ks, vs, limit=0: dict(maps[fd])
+        try:
+            with tempfile.TemporaryDirectory() as a:
+                vb.set([a], 10, 60)
+        finally:
+            bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items = orig
+        self.assertEqual(maps[15], {struct.pack("<I", 9): struct.pack("<I", 1)})   # el disco 7 ya no tiene árbol
 
 
 class BrakeRenameFilter(unittest.TestCase):
