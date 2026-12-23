@@ -54,6 +54,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("the gate denied the exec; the service that tried deserves a look (arx explain)")),
     "gate_would_deny": (0, N_("log (the gate is observing)"), True,
                         N_("in prevent mode this would have been denied; if it is legitimate: arx gate allow")),
+    "gate_pending": (0, N_("it ran, and it waits for you: alert"), True,
+                     N_("a service in its first week ran something that not only root could put there; it is blocked after that "
+                        "week unless you accept it")),
     "gate_avalanche": (0, N_("log and alert"), True,
                        N_("too many denials in a minute: the gate went back to observing so it breaks nothing")),
     "integrity": (2, N_("revert the critical file to a known good copy"), True,
@@ -397,6 +400,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "self_restarted", "self_restored", "self_stopped",
     "self_tamper", "sensor_down", "sensor_recovered", "session_closed", "sigma_imported", "sigma_removed",
     "state_corrupt", "story_step_accepted", "sweep_failed", "sweep_recovered", "telegram_command",
+    "telegram_migrated", "telegram_nobody",
     "tier2_authorized", "tier2_executed", "tier2_superseded", "trust_confirmed", "trusttime_mark",
     "vaccine_applied", "vaccine_error", "vaccine_rejected", "vaccine_removed", "vaccine_revoked",
     "vaccine_rolled_back", "vaccine_rule_quarantined", "vault_rotated", "witness_line_skipped", "witness_pair",

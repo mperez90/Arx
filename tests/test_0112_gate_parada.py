@@ -150,12 +150,234 @@ class TheGateSaysItIsAlive(unittest.TestCase):
         self.assertEqual(bpflsm.STATE_VALUE, 24)
         self.assertLess(bpflsm.GATE_STALE_NS, 10 * 10**9)        # antes de que venza el WatchdogSec=10s del gate
 
+    def _sg(self, wrote):
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.state_fd, sg.unlock_until_ns, sg.pid1_ok, sg.gate_stale_ns = 7, 0, False, 0
+        p = mock.patch.object(bpflsm, "map_update", lambda fd, k, v: wrote.append(struct.unpack("<QQQ", v)))
+        p.start()
+        self.addCleanup(p.stop)
+        return sg
+
+    def test_once_it_decides_to_leave_its_beat_is_over_at_once(self):
+        """Una parada que el gate aceptó: su latido vence ya (pid 1 puede con él si la salida pasa del TimeoutStopSec
+        de la unidad) y no vuelve a renovarse."""
+        wrote = []
+        sg = self._sg(wrote)
+        sg.gate_alive(1_000)
+        sg.leaving()
+        sg.gate_alive(2_000)
+        sg.leaving()
+        self.assertEqual(wrote, [(0, 0, 1_000 + bpflsm.GATE_STALE_NS), (0, 0, 1)])
+
+    def test_the_beat_is_over_only_once_the_set_is_left(self):
+        """Lo que hace el vigía al pasar del tope: primero deja el conjunto (leave_secrets) y después vence el latido;
+        un SIGKILL antes lo dejaría sin nadie vivo."""
+        from arx.modules import gate
+        order, wrote = [], []
+        sg = self._sg(wrote)
+        real = sg._state
+        sg._state = lambda: (order.append("beat"), real())
+        keeper = SimpleNamespace(sg=sg, sec=object())
+        keeper.leave_secrets = lambda: (order.append("leave"), setattr(keeper, "sec", None))
+        g = SimpleNamespace(stop=gate.threading.Event(), keeper=keeper)
+        g.stop.at = time.monotonic()
+        gate._leave_secrets_before_exit(g)
+        gate._leave_secrets_before_exit(g)
+        self.assertEqual(order, ["leave", "beat"])
+        self.assertEqual(wrote, [(0, 0, 1)])
+
+    def test_the_orderly_exit_leaves_the_set_before_the_beat_is_over(self):
+        import inspect
+        from arx.modules import gate
+        src = inspect.getsource(gate.run_service)
+        self.assertLess(src.index("keeper.leave_secrets()"), src.index("_decided_to_leave(g)"))
+        self.assertLess(src.index("_decided_to_leave(g)"), src.index("g.bpf_exit(reason)"))
+
+    def test_the_rule_it_relies_on_is_pid_1_on_a_stale_gate(self):
+        """La regla del núcleo que lo deja pasar: pid 1, destino con el papel del gate, latido distinto de 0 y vencido."""
+        tail = bpflsm._self_tail(3, 4, 5, pid1_rules=True)
+        i = tail.index(("jne_imm", 4, bpflsm.ROLE_GATE, "record"))
+        self.assertEqual(tail[i + 2], ("jeq_imm", 1, 0, "record"))
+        self.assertEqual(tail[i + 4], ("jgt_reg", 2, 1, "allow"))
+
     def test_the_keeper_says_it_each_round(self):
         calls = []
         k = SimpleNamespace(sg=SimpleNamespace(gate_alive=lambda: calls.append(1)))
         selfprotect.Keeper.alive(k)
         self.assertEqual(calls, [1])
         selfprotect.Keeper.alive(SimpleNamespace(sg=None))
+
+
+class NothingOfTheGateOpensTheSecretsAsItLeaves(unittest.TestCase):
+    """Lab de cgvista2: al parar, el gate viejo abría el fichero de los secretos ya sin registro en su conjunto, el núcleo
+    se lo negaba y salía como un intento ajeno. Desde que se va (leave_secrets sin razón), nada suyo lo abre."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d}),):
+            p.start()
+            self.addCleanup(p.stop)
+        (selfprotect._totp_path()).write_text("{}")
+        self.opened = []
+        real = os.open
+
+        def opening(path, flags, *a, **k):
+            if str(path) == str(selfprotect._totp_path()):
+                self.opened.append(flags)
+            return real(path, flags, *a, **k)
+        p = mock.patch.object(selfprotect.os, "open", opening)
+        p.start()
+        self.addCleanup(p.stop)
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec, k.totp_inode, k.totp_wait, k.totp_wait_why = None, (1, 2), True, "kernel"
+        k.ops, k.proof_sets = ("relay_proof",), ["/sys/fs/bpf/arx-sec-1"]
+        self.k = k
+
+    def test_after_leaving_it_opens_nothing(self):
+        self.k.leave_secrets()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        with mock.patch.object(selfprotect, "set_fd_guarded", lambda p: True):
+            self.k._relay_proof(b)
+        self.assertEqual(json.loads(a.recv(4096).decode()), {"ok": False, "why": "leaving"})
+        self.assertEqual(self.k._totp_guard_key(), (1, 2, 0))
+        self.k._load_held()
+        self.assertTrue(self.k.totp_wait)
+        self.assertFalse(self.k._write_totp({}))
+        self.assertEqual(self.opened, [])
+
+    def test_while_it_stays_the_proof_opens_the_file(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        with mock.patch.object(selfprotect, "set_fd_guarded", lambda p: True), \
+                mock.patch.object(selfprotect.socket, "send_fds", lambda c, msgs, fds: c.sendall(msgs[0])):
+            self.k._relay_proof(b)
+        self.assertNotEqual(json.loads(a.recv(4096).decode()).get("why"), "leaving")
+        self.assertEqual(len(self.opened), 1)                  # lo intenta (O_NO_ACCESS: solo en Linux)
+
+    def test_turning_the_protection_off_is_not_leaving(self):
+        self.k.leave_secrets("off")
+        self.assertFalse(getattr(self.k, "_exiting", False))
+
+
+class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
+    """Lo que el gate anterior intentara ya sin registro al irse, mientras siga siendo ese proceso (lo anotó él en el
+    conjunto, registrado aún: ANCHOR_GATE_LEFT), se cuenta sin avisar; otro proceso con ese pid, uno que ya no vive (el
+    pid pudo ser de otro), o pasado GATE_LEFT_S, se dice como siempre."""
+    OLD, TICKS = 4242, 777
+
+    def keeper(self, anchors, n=1, sig=bpflsm.SECRET_MARK):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sg = k.mg = k.kc = None
+        k.events, k.lock = [], selfprotect.threading.Lock()
+        k.sec = SimpleNamespace(
+            attempts=lambda: [{"sender": self.OLD, "sig": sig, "n": n, "target": 9, "comm": "python3"}],
+            anchors=lambda: anchors)
+        return k
+
+    def denied(self, anchors, alive=None, n=1, k=None, sig=bpflsm.SECRET_MARK):
+        k = k or self.keeper(anchors, n, sig)
+        self.k = k
+        with mock.patch.object(selfprotect, "_stat", lambda pid: alive if pid == self.OLD else None), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit: None), \
+                mock.patch.object(selfprotect, "_exe", lambda pid: None), \
+                mock.patch.object(selfprotect, "_comm", lambda pid: "python3"):
+            got = [e for e in k.poll() if e["action"] == "self_denied"]
+        self.counted = getattr(k, "left_gate_tries", 0)
+        return got
+
+    def test_the_gate_that_left_is_counted_without_a_notice(self):
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
+        self.assertEqual(self.denied(mine, alive=(1, self.TICKS)), [])             # aún se está yendo
+        self.assertEqual(self.counted, 1)
+
+    def test_it_says_so_while_still_registered(self):
+        order = []
+        sec = SimpleNamespace(anchor_put=lambda kind, aux, aid, at, digest, only=False: order.append(("anchor", kind)),
+                              vacate=lambda who: order.append(("vacate", who[1])), close=lambda: order.append("close"))
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        with mock.patch.object(selfprotect.Keeper, "_leave_to_guard", lambda self, sec: None), \
+                mock.patch.object(selfprotect.Keeper, "_me", lambda self: (4242, 777)):
+            k._leave_held(sec, "window")
+        self.assertEqual(order, [("anchor", bpflsm.ANCHOR_GATE_LEFT), ("vacate", bpflsm.ROLE_GATE), "close"])
+
+    def test_only_a_few_and_then_the_usual_notice(self):
+        """rev-integra2 (G1): ya no abre esos ficheros (lo esperado es cero); hasta GATE_LEFT_QUIET por gate se cuenta,
+        por encima se dice con su n."""
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
+        alive = (1, self.TICKS)
+        many = self.denied(mine, alive=alive, n=selfprotect.GATE_LEFT_QUIET + 1)
+        self.assertEqual([e["n"] for e in many], [selfprotect.GATE_LEFT_QUIET + 1])
+        k = self.keeper(mine, n=5)
+        self.assertEqual(self.denied(mine, alive=alive, k=k), [])
+        self.assertEqual([e["n"] for e in self.denied(mine, alive=alive, k=k)], [5])   # 5 + 5 pasa del tope
+        self.assertEqual(k.left_gate_tries, 5)
+
+    def test_doctor_shows_it_when_it_is_not_zero(self):
+        from arx.modules import doctor
+        base = {"secrets": "kernel", "secrets_pinned": True}
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: dict(base)):
+            self.assertEqual(doctor.check_gate_secrets({})["status"], doctor.OK)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {**base, "left_gate_tries": 3}):
+            got = doctor.check_gate_secrets({})
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertIn("3", got["detail"])
+
+    def test_a_note_from_the_future_does_not_count(self):
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() + 60, bytes(32))}
+        self.assertEqual(len(self.denied(mine, alive=(1, self.TICKS))), 1)          # el mismo proceso, vivo
+        self.assertEqual(self.counted, 0)
+
+    def test_an_old_note_does_not_count_even_with_the_same_process_alive(self):
+        old = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS):
+               (selfprotect._boot_clock() - selfprotect.GATE_LEFT_S - 1, bytes(32))}
+        self.assertEqual(len(self.denied(old, alive=(1, self.TICKS))), 1)
+        self.assertEqual(self.counted, 0)
+
+    def test_only_the_secrets_and_the_tpm_value_are_its_own(self):
+        """De las marcas, solo SECRET_MARK y ARXFILE_MARK: lo demás que intente el gate que se fue (ptrace, cgroups, lo
+        fijado, los mapas, el TPM) se dice siempre."""
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
+        alive = (1, self.TICKS)
+        self.assertEqual(self.denied(mine, alive=alive, sig=bpflsm.ARXFILE_MARK), [])
+        for mark in (bpflsm.PTRACE_MARK, bpflsm.CG_MARK, bpflsm.PIN_MARK, bpflsm.MAPW_MARK, bpflsm.DEV_MARK):
+            self.assertEqual(len(self.denied(mine, alive=alive, sig=mark)), 1, mark)
+
+    def test_anyone_else_still_is(self):
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - 3, bytes(32))}
+        self.assertEqual(len(self.denied({})), 1)
+        self.assertEqual(len(self.denied(mine)), 1)                                  # ya no vive: pudo ser otro
+        self.assertEqual(self.counted, 0)
+        self.assertEqual(len(self.denied(mine, alive=(1, self.TICKS + 1))), 1)     # otro proceso con ese pid
+        old = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (selfprotect._boot_clock() - selfprotect.GATE_LEFT_S - 1, bytes(32))}
+        self.assertEqual(len(self.denied(old)), 1)
+        other = {(bpflsm.ANCHOR_PURGE_HANDOFF, self.OLD, self.TICKS): (selfprotect._boot_clock(), bytes(32))}
+        self.assertEqual(len(self.denied(other)), 1)
+
+
+class TheSelfProtectionGoesLast(unittest.TestCase):
+    """rev-integra2 (G3): la autoprotección del núcleo se cierra lo último, tras el hilo del backend y el escritor: el
+    proceso que aún sale (con las semillas en memoria) no queda sin la guarda del núcleo."""
+
+    def test_close_can_keep_it_and_close_self_closes_it_once(self):
+        closed = []
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sg = SimpleNamespace(close=lambda: closed.append("sg"))
+        k.close_self()
+        k.close_self()
+        self.assertEqual(closed, ["sg"])
+        self.assertIsNone(k.sg)
+
+    def test_the_gate_closes_it_after_its_writer(self):
+        import inspect
+        from arx.modules import gate
+        src = inspect.getsource(gate.run_service)
+        self.assertIn("keeper.close(clock, keep_self=True)", src)
+        self.assertLess(src.index("side.join("), src.index("keeper.close_self(clock)"))
+        self.assertLess(src.index("writer.finish()"), src.index("keeper.close_self(clock)"))
 
 
 class TheLimitsSystemdReapplies(unittest.TestCase):
@@ -212,9 +434,93 @@ class ProtectOn(_Env):
         ran = []
         with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: ran.append(argv) or
                                mock.Mock(returncode=0, stdout="")), \
-                mock.patch.object(selfprotect, "write_dropin", lambda: True), mock.patch("sys.stdout"):
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: None), mock.patch("sys.stdout"):
             selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
         return ran
+
+    def _in_force(self, replies, lsm=True, accounts_exist=True):
+        from arx import accounts
+        asked = []
+
+        def ask(req, timeout=None):
+            asked.append(1)
+            return replies(len(asked))
+        with mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(bpflsm, "available", lambda: (lsm, "")), \
+                mock.patch.object(accounts, "exist", lambda: accounts_exist), \
+                mock.patch.object(accounts, "gate_fix", lambda: "sudo systemctl start arx-gate"):
+            return selfprotect._protect_in_force(timeout=0.3, sleep=lambda s: None), len(asked)
+
+    def test_it_is_only_on_once_the_gate_has_it_and_the_accounts(self):
+        """Nunca un ✓ sin que el gate diga que la tiene puesta en el núcleo y, con cuentas, que ya tiene sus cuentas y
+        los secretos de sus códigos."""
+        good = {"loaded": True, "accounts": "x", "totp_wait": False}
+        self.assertEqual(self._in_force(lambda n: good if n >= 3 else {**good, "totp_wait": True}), (None, 3))
+        self.assertEqual(self._in_force(lambda n: good if n >= 2 else {**good, "loaded": False}), (None, 2))
+
+    def test_what_it_says_when_it_is_not(self):
+        why, _ = self._in_force(lambda n: {})
+        self.assertIn("no contesta", why)
+        why, _ = self._in_force(lambda n: {"loaded": False, "why": "off (arx protect on)", "why_code": "off",
+                                           "accounts": "x"})
+        self.assertIn("arx protect adopt", why)
+        why, _ = self._in_force(lambda n: {"loaded": False, "why": "OSError: no bpf", "accounts": "x"})
+        self.assertIn("no la puso en el núcleo", why)
+        why, _ = self._in_force(lambda n: {"loaded": True, "accounts": "x", "totp_wait": True, "totp_wait_why": "kernel"})
+        self.assertIn("aún está tomando", why)
+
+    def test_it_is_decided_by_the_gates_state_not_by_its_text(self):
+        """El texto del gate va en su idioma: «apagada (arx protect on)» en español. Lo decide el campo why_code, en los
+        dos idiomas."""
+        from arx import i18n
+        self.addCleanup(i18n.set_lang, None)
+        for lang in ("en", "es"):
+            i18n.set_lang(lang)
+            off = {"loaded": False, "why": i18n.tr("off (arx protect on)"), "why_code": "off", "accounts": "x"}
+            self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0], lang)
+            self.assertIn("adopt", self._in_force(lambda n: off)[0], lang)
+
+    def test_the_code_wins_over_the_text(self):
+        off = {"loaded": False, "why": "something else", "why_code": "off", "accounts": "x"}
+        self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0])
+        on = {"loaded": False, "why": "off (arx protect on)", "why_code": None, "accounts": "x"}
+        self.assertIsNone(self._in_force(lambda n: on, lsm=False)[0])
+
+    def test_while_it_waits_it_says_so_once(self):
+        out = []
+        replies = lambda n: {"loaded": n >= 4, "why": None, "why_code": None, "accounts": "x"}  # noqa: E731
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertIsNone(self._in_force(replies)[0])
+        self.assertEqual([line for line in out if "esperando a que el gate" in line], [
+            "  esperando a que el gate de Arx la ponga…"])
+
+    def test_a_gate_that_does_not_give_its_code_yet_is_read_in_either_language(self):
+        """Durante una actualización, el gate de antes aún no da why_code: su texto vale en inglés y en español, lo
+        escriba en el idioma que lo escriba y lo lea quien lo lea."""
+        from arx import i18n
+        self.addCleanup(i18n.set_lang, None)
+        for written in ("en", "es"):
+            i18n.set_lang(written)
+            off = {"loaded": False, "why": i18n.tr("off (arx protect on)"), "accounts": "x"}
+            for read in ("en", "es"):
+                i18n.set_lang(read)
+                self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0], (written, read))
+        self.assertIsNone(self._in_force(lambda n: {"loaded": False, "why": None, "accounts": "x"}, lsm=False)[0])
+
+    def test_without_the_bpf_lsm_the_drop_in_level_is_enough(self):
+        self.assertEqual(self._in_force(lambda n: {"loaded": False, "why": None, "accounts": "x"}, lsm=False)[0], None)
+
+    def test_a_failed_check_is_not_a_tick(self):
+        config.write_json(config.config_path(), {})
+        out = []
+        with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=0, stdout="")), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: "⚠ no"), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            rc = selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
+        self.assertEqual((rc, out[-1]), (1, "⚠ no"))
+        self.assertFalse(any(line.startswith("✓") for line in out))
 
     def test_turning_it_on_restarts_them_before_the_drop_in(self):
         ran = self.run_on({})
@@ -1140,6 +1446,83 @@ class TheLoopSaysItIsAlive(_Env):
         self.assertIn("WATCHDOG=1", r["calls"])
         self.assertTrue(beats)
 
+
+
+class TheStopSaysWhatItTook(_Env):
+    """La parada del gate dice al diario lo que tardó cada tramo (o, si sale por el tope, hasta dónde llegó)."""
+
+    def test_the_clock(self):
+        from arx.modules import gate
+        ticks = iter([0.0, 0.0, 0.5, 0.5, 2.0])
+        c = gate.StopClock(now=lambda: next(ticks))
+        with c.part("backend"):
+            self.assertEqual(c.current, "backend")
+        with c.part("cover"):
+            pass
+        self.assertIsNone(c.current)
+        self.assertEqual(c.text(), "backend 0.50 s, cover 1.50 s")
+
+    def test_the_keeper_times_each_thing_it_closes(self):
+        from arx.modules import gate
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        closed = []
+        for attr in ("kc", "lin", "maps", "bt", "mg", "sg"):
+            setattr(k, attr, SimpleNamespace(close=lambda a=attr: closed.append(a)))
+        clock = gate.StopClock()
+        with mock.patch.object(k, "leave_secrets", lambda: None):
+            k.close(clock)
+        self.assertEqual(sorted(closed[:-1]), ["bt", "kc", "lin", "maps", "mg"])   # a la vez
+        self.assertEqual(closed[-1], "sg")                                        # la autoprotección, la última
+        names = [n for n, _d in clock.parts]
+        self.assertEqual(names[:2], ["secrets", "state"])
+        self.assertEqual(sorted(names[2:7]), ["bind", "cover", "lineage", "maps", "modules"])
+        self.assertEqual(names[7:], ["programs", "self"])
+        self.assertIsNone(k.sg)
+
+    def test_closing_together_overlaps_the_waits(self):
+        import threading
+        import time as _time
+        started, release = [], threading.Event()
+
+        def slow(name):
+            def close():
+                started.append(name)
+                release.wait(2)
+            return close
+        t = threading.Thread(target=selfprotect.close_together, args=([(n, slow(n)) for n in "abc"],))
+        t.start()
+        for _ in range(200):
+            if len(started) == 3:
+                break
+            _time.sleep(0.01)
+        self.assertEqual(sorted(started), ["a", "b", "c"])     # los tres empezaron sin esperar al anterior
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
+    def test_run_service_says_it_when_it_leaves(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_0112_tmpleak as tl
+
+        def loop_once(g):
+            g.stop.set()
+        r = tl._serve(loop_once)
+        self.assertIsNone(r["err"])
+        self.assertIn("▸ gate: parado en", r["out"])
+        self.assertIn("fanotify", r["out"])
+
+    def test_leaving_by_the_deadline_it_says_where_it_was(self):
+        from arx.modules import gate
+        out = []
+        g = SimpleNamespace(stop_clock=gate.StopClock())
+        with g.stop_clock.part("backend"):
+            pass
+        g.stop_clock.current = "cover"
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            gate._say_where(g)
+        self.assertEqual(len(out), 1)
+        self.assertIn("backend", out[0])
+        self.assertIn("cover", out[0])
 
 
 class TheLimitsHaveAFloorPerUnit(_Env):

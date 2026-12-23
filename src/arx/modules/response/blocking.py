@@ -9,10 +9,11 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, obstime, runcmd, statefile
+from arx import config, i18n, obstime, runcmd, statefile
 from arx.i18n import N_, tr
 from arx.modules import vitals
 from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
+from arx.statelock import serialized
 
 
 # ── bloqueos activos con auto-expiración (Tier 1 reversible) ──────────────────
@@ -731,6 +732,7 @@ def lift_blocks(ref: str, by: str, now=None) -> tuple[bool, str]:
     return ok_all, " · ".join(msgs)
 
 
+@serialized("block_decisions", soft=True)
 def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
     """Una vez por semana, mientras haya bloqueos sin plazo esperando: un aviso con lo que espera y sus botones."""
     pend = pending_decisions()
@@ -752,6 +754,16 @@ def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
             "fp_key": f"block_decisions|{now:%Y-%W}"}
 
 
+def _query_net(query) -> str | None:
+    """Z1: «arx unblock <red>»: la red en su forma canónica si `query` es una (con su prefijo), o None."""
+    if "/" not in str(query):
+        return None
+    try:
+        return str(ipaddress.ip_network(str(query), strict=False))
+    except ValueError:
+        return None
+
+
 def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> tuple[bool, str]:
     """Levanta YA un bloqueo temporal por IP exacta o por huella (prefijo, como accept; `exact`: la huella entera,
     como la pide el operador IA, 02-H9).
@@ -759,13 +771,16 @@ def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> t
     now = now or _base._now()
     with config.locked():
         blocks = _load_blocks()
+        net = None
         try:
             ip = str(ipaddress.ip_address(str(query)))
             hits = [b for b in blocks if _liftable(b)
                     and isinstance(b.get("revert"), dict) and str(b["revert"].get("ip") or "") == ip]
         except ValueError:
+            net = _query_net(query)
             hits = [b for b in blocks if _liftable(b)
-                    and (str(b.get("fp") or "") == str(query) if exact
+                    and (isinstance(b.get("revert"), dict) and str(b["revert"].get("net") or "") == net if net
+                         else str(b.get("fp") or "") == str(query) if exact
                          else str(b.get("fp") or "").startswith(str(query)))]
         if not hits:
             held = [b for b in blocks if not _liftable(b)
@@ -775,7 +790,7 @@ def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> t
                 return False, tr("that one does not expire on its own: lift it with arx unlock "
                                  "(account) or arx accept (confinement)")
             return False, tr("no block in force matches {q}", q=query)
-        if len({b.get("fp") for b in hits}) > 1:
+        if len({b.get("fp") for b in hits}) > 1 and not net:   # una red: todo lo de esa red, que es un solo elemento
             return False, tr("several blocks match {q}: be more specific", q=query)
         # B85: un hallazgo puede tener varias acciones (el canal C2 y la suspensión de una reverse shell, las dos
         # direcciones de un contenedor aislado): levantarlo es levantarlas todas, no quedarse a medias
@@ -792,6 +807,9 @@ def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> t
             blocks.remove(b)
         _save_blocks(blocks)
         _drop_permanent(lifted)
+        for b in lifted:   # Z1: el freno de un /64 levantado no lo vuelven a poner los fallos de antes
+            if (b.get("revert") or {}).get("tool") == "nft_sshslownet":
+                netmem.note_lifted64(str(b["revert"].get("net")), b.get("ips") or [], now)
         _note_reverted(lifted, by)
         st = findings_store.load_findings()
         if lifted[0].get("fp") in st:
@@ -885,7 +903,7 @@ def undo(ref: str, now=None) -> tuple[bool, str]:
     it = hits[0]
     if it["kind"] == "quarantine":
         done = quarantine.restore_quarantined(it["id"])
-        ok = bool(done) and done.startswith(tr("restored"))
+        ok = quarantine.restore_done(done)
         return ok, str(done)
     if it["kind"] == "account":
         done = accounts_lock.unlock_account(it["user"])
@@ -961,9 +979,10 @@ def brake_class(finding: dict | None) -> str:
     return cls
 
 
-def _quota_key(origin: str) -> str:
+def _quota_key(origin: str, legit64=frozenset()) -> str:
     """M1: una dirección cuenta una vez en el cupo «ip», y en IPv6 cuenta su /64 (de un mismo sitio, y barato de
-    multiplicar)."""
+    multiplicar). Y1: salvo un /64 con algo legítimo dentro (`legit64`, netmem._legit_nets64), que nunca se bloquea
+    entero: ahí cada dirección gasta su cupo, y quien rota direcciones dentro de él acaba frenado."""
     ip = str(origin or "").removeprefix("ip:")
     try:
         a = ipaddress.ip_address(ip)
@@ -972,7 +991,8 @@ def _quota_key(origin: str) -> str:
     if a.version == 6:
         if a.ipv4_mapped:
             return str(a.ipv4_mapped)
-        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+        net = str(ipaddress.ip_network(f"{a}/64", strict=False))
+        return str(a) if net in legit64 else net
     return str(a)
 
 
@@ -1015,7 +1035,9 @@ def recent_actions(now=None, budget: str = "") -> list[str]:
 
 def _used(entries: list[dict], cls: str) -> int:
     if cls == "ip":
-        return len({_quota_key(e.get("origin")) for e in entries if e.get("cls") == "ip"})
+        origins = [e.get("origin") for e in entries if e.get("cls") == "ip"]
+        legit64 = netmem._legit_nets64() if any(":" in str(o) for o in origins) else frozenset()
+        return len({_quota_key(o, legit64) for o in origins})
     return sum(1 for e in entries if e.get("cls") == cls)
 
 
@@ -1121,5 +1143,5 @@ def undecide_blocks(ref: str) -> tuple[bool, str]:
 
 
 def revert_failed(done: str | None) -> bool:
-    """¿El revert dice que no pudo? Todo mensaje de ese fallo empieza por este texto."""
-    return bool(done) and done.startswith(tr("could not"))
+    """¿El revert dice que no pudo? Todo mensaje de ese fallo empieza por este texto (en los dos idiomas)."""
+    return i18n.starts(done, "could not")

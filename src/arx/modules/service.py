@@ -23,6 +23,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, provenance
 from arx.textio import textlines, textread
+from arx.statelock import serialized
 
 UNIT_PATH = "/etc/systemd/system/arx.service"
 EARLY_UNIT_PATH = "/etc/systemd/system/arx-firewall.service"
@@ -426,6 +427,7 @@ def _auto_texts() -> tuple[str, str]:
     return svc, tmr
 
 
+@serialized("self_seal")
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
     from arx.modules import integrity
@@ -704,6 +706,7 @@ def _install_dnsearly(exec_start: str) -> bool:
         return False
 
 
+@serialized("self_seal")
 def refresh_maintenance() -> int:
     """Una actualización instala el slice sin rearrancar ni resellar units que no escribió."""
     if not (_systemd_available() and _is_root()):
@@ -918,6 +921,7 @@ def _sha(path: str) -> str | None:
         return None
 
 
+@serialized("self_seal")
 def _seal_units() -> None:
     """La huella de las units que Arx acaba de escribir: otra cosa en su lugar es manipulación.
 
@@ -1451,8 +1455,10 @@ def _own_dropin(path: str) -> bool:
     if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
         # los topes que aceptó una cuenta (arx protect limits), con el contenido que guarda el gate
         unit = os.path.basename(os.path.dirname(path))[:-2]
-        st = selfprotect.ask_gate({"op": "status"}) or {}
-        return selfprotect.own_limits_dropin(unit, selfprotect.clean_unit_limits(st.get("unit_limits")), path)
+        accepted = selfprotect.accepted_limits(selfprotect.ask_gate({"op": "status"}))
+        if accepted is None:   # F1-b: sin respuesta del gate ni nada recordado: se juzga cuando conteste
+            return selfprotect.plausible_limits(unit, path) is not None
+        return selfprotect.own_limits_dropin(unit, accepted, path)
     if path not in own:
         return False
     try:

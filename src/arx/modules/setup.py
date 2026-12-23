@@ -139,6 +139,11 @@ def _ask(prompt: str, default: str | None = None, key: str | None = None) -> str
         return default or ""
 
 
+def _acc_exist() -> bool:
+    from arx import accounts
+    return accounts.exist()
+
+
 def _ask_secret(prompt: str, key: str | None = None) -> str:
     if _ANSWERS is not None:
         v = _from_answers(key, "")
@@ -381,14 +386,35 @@ def _run() -> int:
         store["telegram_bot_token"] = tg_token
     elif tg_token:
         store["telegram_bot_token"] = tg_token
-        name = telegram.bot_name(tg_token)
+        api = (notify_cfg.get("telegram_api") or telegram.API)   # la API de la configuración (un proxy), o la de siempre
+        name = telegram.bot_name(tg_token, base=api)
         if name:
             print(tr("   ✓ Bot @{name}. Send it any message from your phone now (waiting 90 s)…",
                      name=name))
-            chat = telegram.detect_chat_id(tg_token)
+            who: dict = {}
+            chat = telegram.detect_chat_id(tg_token, base=api, info=who)
             if chat:
-                notify_cfg["telegram_chat_id"] = chat
-                print(tr("   ✓ Your chat is {chat}. Only this chat can talk to Arx.", chat=chat))
+                # T2: quién escribió, y un código a ese chat que hay que teclear aquí: el chat que se queda es el de
+                # quien está en esta terminal, no el de quien escribió al bot a la vez
+                print(tr("   A message came from {who}.", who=telegram.who_text(who)))
+                sent = telegram.send_setup_code(tg_token, chat, base=api)
+                sent_at = time.monotonic()
+                typed = _ask(tr("   Type the code Arx has just sent to that chat"), "", key="telegram_code") \
+                    if sent else ""
+                why = telegram.setup_code_problem(sent, typed, time.monotonic() - sent_at)
+                if why:
+                    print(why)
+                if not why:
+                    notify_cfg["telegram_chat_id"] = chat
+                    print(tr("   ✓ Your chat is {chat}. Only this chat can talk to Arx.", chat=chat))
+                    if who.get("type") != "private" and who.get("from_id", "").isdigit() and not _acc_exist():
+                        # T1: en un grupo manda una persona; por omisión, quien escribió aquí
+                        cfg.setdefault("channels", {})["telegram_people"] = [who["from_id"]]
+                        print(tr("   It is a group: only {who} gives orders from it (more people:  sudo arx config "
+                                 "set channels.telegram_people <ids>); the alerts go to everyone in it.",
+                                 who=who.get("name") or who["from_id"]))
+                else:
+                    print(tr("   That chat is not kept: type the chat_id by hand."))
             else:
                 print(tr("   No message arrived: type the chat_id by hand."))
         else:

@@ -12,6 +12,7 @@
 set -u
 KIND=$1; OLD=$2; NEW=$3; DOWN=${4:-}
 ACCT=labadmin
+LABLANG=en   # el idioma del servidor (setup); protect-loop-es lo pone en español
 KEY="una clave larga del laboratorio"
 NEWKEY="otra clave larga del laboratorio, la de la otra versión"
 CURKEY=$KEY
@@ -26,10 +27,14 @@ remove_arx() {
     pkill -9 -f "[a]rx.pyz" 2>/dev/null
     rm -rf /etc/arx /var/lib/arx /etc/systemd/system/arx*.service /etc/systemd/system/arx*.timer \
         /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.service.d /run/arx
+    # con la autoprotección puesta y sin códigos que abran la ventana (un estado que no se puede creer), los scripts del
+    # paquete no paran a Arx: el lab lo quita sin ellos (lo demás de este arranque se va al reiniciar la VM)
     if [ "$KIND" = deb ]; then
-        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1 || {
+            rm -f /var/lib/dpkg/info/arx.prerm /var/lib/dpkg/info/arx.postrm
+            dpkg --purge --force-all arx >/dev/null 2>&1; }
     else
-        dnf -y -q remove arx >/dev/null 2>&1
+        dnf -y -q remove arx >/dev/null 2>&1 || rpm -e --noscripts --nodeps arx >/dev/null 2>&1
     fi
     rm -rf /usr/lib/arx; nft delete table inet arx 2>/dev/null; systemctl daemon-reload
 }
@@ -110,8 +115,8 @@ swtpm_restart() {   # otro arranque del TPM simulado; con «new», un TPM nuevo 
 SWTPM=0; [ -e /dev/tpmrm0 ] && pgrep -f "swtpm chardev" >/dev/null && SWTPM=1
 fresh_install() {   # el paquete nuevo, de cero: setup con el superadmin y el servicio
     install_pkg "$NEW" >/tmp/arxlab-mig-fresh.log 2>&1
-    ( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
-        "$ACCT" "$KEY" > /root/answers.json )
+    ( umask 077; printf '{"lang": "%s", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+        "$LABLANG" "$ACCT" "$KEY" > /root/answers.json )
     arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-win
     arx service install >/dev/null 2>&1
     CURKEY=$KEY
@@ -133,8 +138,51 @@ earlier_alert() {   # el aviso crítico de una instalación anterior, sin el del
 }
 gone_said() { grep -q "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null; }
 pinned() { gate_q "r.get('loaded') and r.get('secrets_pinned')"; }
+# la autoprotección, apagada en el gate: por su código (el texto va en el idioma del servidor); un gate de antes sin él,
+# por su texto en cualquiera de los dos idiomas
+OFF="(r.get('why_code') == 'off' if 'why_code' in r else str(r.get('why') or '').startswith(('off (arx protect on)', 'apagada (arx protect on)')))"
 
 PHASE=${5:-main}   # main: hasta la purga · rest: lo demás, en un arranque nuevo · after-boot: el último arranque
+if [ "${PHASE#protect-loop}" != "$PHASE" ]; then
+    # protect-loop-es: lo mismo con el servidor en español (el gate, el guardián y la CLI)
+    [ "$PHASE" = protect-loop-es ] && LABLANG=es
+    # arx protect off con la cuenta y arx protect on, ARX_MIG_LOOPS veces (10), con la CPU ocupada: cada vez el guardián y
+    # el gate se reinician con el conjunto recién puesto; el gate nuevo lo recibe, los códigos valen, systemd no se
+    # queda esperando a un gate que ya se va y el guardián no dice que no pudo pasarle los secretos
+    N=${ARX_MIG_LOOPS:-10}
+    echo "▸ la autoprotección apagada y puesta otra vez, $N veces, con la CPU ocupada"
+    rm -rf /etc/arx /var/lib/arx
+    fresh_install
+    check "arx-gate activo" waitfor 60 systemctl is-active --quiet arx-gate
+    check "el gate tiene las cuentas" waitfor 30 gate_q "r.get('accounts')"
+    BUSY=""
+    for _ in $(seq "$(nproc)"); do ( while :; do :; done ) & BUSY="$BUSY $!"; done
+    # shellcheck disable=SC2064
+    trap "kill $BUSY 2>/dev/null" EXIT
+    for i in $(seq "$N"); do
+        T0=$(date '+%Y-%m-%d %H:%M:%S')
+        R=$(acct "$CURKEY" protect off)
+        if ! grep -q "Self-protection off" <<<"$R"; then said_tail "$R"; bad "vuelta $i: apagarla con la cuenta"; continue; fi
+        check "vuelta $i ($LABLANG): arx protect on lo da por puesto tras preguntárselo al gate" \
+            bash -c 'arx protect on >/tmp/arxlab-mig-pon.log 2>&1 || { tail -3 /tmp/arxlab-mig-pon.log >&2; exit 1; }'
+        check "vuelta $i: el gate nuevo con su conjunto" waitfor 90 pinned
+        check "vuelta $i: los códigos valen (la ventana, con la cuenta)" unlock_with "$CURKEY"
+        sleep 2
+        J=$(journalctl -u arx-gate -u arx --since "$T0" --no-pager 2>/dev/null)
+        check "vuelta $i: systemd no se queda esperando a un gate que se va" \
+            bash -c '! grep -qE "stop-sigterm. timed out|Failed to kill main process" <<<"$1"' _ "$J"
+        check "vuelta $i: el guardián pasa los secretos al gate nuevo" \
+            bash -c '! grep -qE "could not hand them over|no pudo pasárselos" <<<"$1"' _ "$J"
+        grep -hE "gate: stopped in|its last writes took too long|stopping took too long" <<<"$J" \
+            | sed 's/^.*python3[^:]*: /      /' | head -3
+    done
+    # shellcheck disable=SC2086
+    kill $BUSY 2>/dev/null
+    remove_arx
+    echo "migrate-upgrade ($KIND, protect on ×$N, $LABLANG): $PASS bien, $FAIL mal"
+    [ "$FAIL" = 0 ]
+    exit
+fi
 if [ "$PHASE" = after-boot ]; then
     # otro arranque de la máquina: bpffs vacío; el TPM simulado, el mismo (con su contador)
     echo "▸ otro arranque de la máquina: una instalación de cero"
@@ -146,7 +194,7 @@ if [ "$PHASE" = after-boot ]; then
         check "con TPM: el contador dice que hubo una instalación anterior: «previous»" waitfor 30 gate_state previous
         check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
         check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
-            gate_q "not str(r.get('why') or '').startswith('off')"
+            gate_q "not $OFF"
         GONE=forged
     else
         check "sin TPM: una primera vez" waitfor 30 gate_state empty
@@ -162,7 +210,7 @@ if [ "$PHASE" = after-boot ]; then
         check "su estado: «$GONE»" waitfor 30 gate_state "$GONE"
         check "aviso crítico del estado desaparecido" waitfor 90 gone_said
         check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
-            gate_q "not str(r.get('why') or '').startswith('off')"
+            gate_q "not $OFF"
     else
         echo "  (sin conjunto fijado: $(gate_q "print(r.get('secrets'), r.get('loaded'), r.get('why'))" 2>/dev/null); no se prueba)"
     fi
@@ -336,7 +384,7 @@ if [ "$PINNED" = 0 ] && { [ "$SWTPM" = 1 ] || ls -d /sys/fs/bpf/arx-sec-* >/dev/
     check "sin traspaso: no es una primera vez («previous», «forged» o «gone»)" waitfor 30 not_first
     check "aviso crítico de la instalación anterior o del estado desaparecido" waitfor 90 first_said
     check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
-        gate_q "not str(r.get('why') or '').startswith('off')"
+        gate_q "not $OFF"
 else
     check "su estado: una primera vez (ni «forged» ni «gone» ni «previous»)" waitfor 30 gate_state empty
     sleep 20
@@ -381,7 +429,7 @@ arx protect on >/dev/null 2>&1
 check "el gate avala la configuración con la autoprotección puesta" waitfor 60 attest_same True
 sleep 5
 if gate_q "r.get('loaded')"; then KERNEL=1; else KERNEL=0; fi
-check "el gate la tiene puesta" gate_q "r.get('loaded') or not str(r.get('why') or '').startswith('off')"
+check "el gate la tiene puesta" gate_q "r.get('loaded') or not $OFF"
 
 echo "▸ escrito con el gate parado (la autoprotección apagada a mano)"
 BEFORE_STOP=$(stopped_alerts)
@@ -403,7 +451,7 @@ check "el gate no avala lo escrito con él parado" attest_same False
 if [ "$KERNEL" = 1 ]; then
     check "el gate arranca con la autoprotección en el núcleo" waitfor 20 gate_q "r.get('loaded')"
 else
-    check "el gate arranca con la autoprotección puesta" waitfor 20 gate_q "not str(r.get('why') or '').startswith('off')"
+    check "el gate arranca con la autoprotección puesta" waitfor 20 gate_q "not $OFF"
 fi
 seen=1
 for _ in $(seq 60); do
@@ -447,7 +495,7 @@ check "sigue sin avalar la autoprotección apagada en el disco" attest_same Fals
 if [ "$KERNEL" = 1 ]; then
     check "sigue con la autoprotección en el núcleo" waitfor 20 gate_q "r.get('loaded')"
 else
-    check "sigue con la autoprotección puesta" waitfor 20 gate_q "not str(r.get('why') or '').startswith('off')"
+    check "sigue con la autoprotección puesta" waitfor 20 gate_q "not $OFF"
 fi
 rm -f /var/lib/arx/.gate-first
 

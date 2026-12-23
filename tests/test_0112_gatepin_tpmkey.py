@@ -170,7 +170,8 @@ class AGateThatCannotReadItYet(_Gate):
                 mock.patch.object(selfprotect, "_auth_denied", lambda: True), \
                 mock.patch.object(tpmseal, "state_seal", unsealable), mock.patch("sys.stdout"):
             self.start()
-            self.assertTrue(unsealable.called, "lo intentó")
+            # rev-integra (L1): con el estado sin comprobar, ni lo intenta (veredicto antes que sello)
+            self.assertFalse(unsealable.called, "sin comprobar, no se sella")
             run = selfprotect._unsaved_paths()[0]
             self.assertIsNone(getattr(self.k, "auth_unsaved", None))
             self.assertFalse(run and os.path.exists(run))
@@ -182,7 +183,8 @@ class AGateThatCannotReadItYet(_Gate):
         self.assertTrue(run and os.path.exists(run))
 
     def test_a_tpm_that_does_not_answer_still_leaves_the_mark(self):
-        """Mutante m22: sin conjunto que esperar (el TPM no contesta, A1), lo que no se pudo guardar se marca."""
+        """Mutante m22: sin conjunto que esperar (el TPM no contesta, A1), lo que no se pudo guardar se marca. rev-integra
+        (L1): sin comprobar el estado no se sella nada; lo cambiado desde que lo leyó (un código usado), sí se marca."""
         self.start()
         self.k.close()
         with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
@@ -190,6 +192,9 @@ class AGateThatCannotReadItYet(_Gate):
                 mock.patch.object(tpmseal, "state_seal", mock.Mock(side_effect=tpmseal.SealUnavailable("tpm"))), \
                 mock.patch("sys.stdout"):
             self.start()
+            self.assertIsNone(getattr(self.k, "auth_unsaved", None), "lo que leyó, igual: nada que marcar")
+            self.k.auth.setdefault("counters", {})["mperez"] = int(self.k.auth["counters"].get("mperez", 0)) + 3
+            self.assertFalse(self.k._persist_auth())
         self.assertIsNotNone(getattr(self.k, "auth_unsaved", None))
 
     def test_without_a_print_of_what_it_read_it_is_not_unchanged(self):

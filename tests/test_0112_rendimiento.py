@@ -981,8 +981,10 @@ class AdminsBySignature(unittest.TestCase):
     def write(self, path, text):
         with open(path, "w") as f:
             f.write(text)
+        # cada escritura, con su mtime: dos del mismo tamaño en el mismo tic del kernel también dan firmas distintas
+        self.writes = getattr(self, "writes", 0) + 1
         st = os.stat(path)
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000 * (len(text) + 1)))
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000 * self.writes))
 
     def test_all_local_the_answer_lasts_while_nothing_changes(self):
         self.assertFalse(admins.account_is_admin("bob"))

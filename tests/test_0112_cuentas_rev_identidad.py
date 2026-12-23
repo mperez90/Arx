@@ -620,6 +620,20 @@ class VF_N3_ThreadsCount(unittest.TestCase):
 
 class VF_N3_ForeignLinesInArxUnits(unittest.TestCase):
     def setUp(self):
+        # el Keeper de verdad, en un directorio de estado y de configuración suyos y sin llaves del estado en memoria:
+        # lo que deja otra prueba (un gate-auth.json, la llave del MAC abierta) no le llega (la suite, en otro orden,
+        # daba «gate-auth.json forged» aquí)
+        from arx import tpmseal
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(tmp, "s"), "ARX_CONFIG_DIR": os.path.join(tmp, "c")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.makedirs(os.environ["ARX_STATE_DIR"])
+        os.makedirs(os.environ["ARX_CONFIG_DIR"])
+        keys = mock.patch.dict(tpmseal._keys, {}, clear=True)
+        keys.start()
+        self.addCleanup(keys.stop)
         self.show = {"arx.service": {}, "arx-gate.service": {}}
         p = mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: dict(self.show[unit]))
         p.start()

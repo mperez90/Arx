@@ -27,6 +27,7 @@ import ctypes
 import os
 import platform
 import struct
+import threading
 import time
 
 from arx.i18n import tr
@@ -194,6 +195,14 @@ def st_dw(dst, off, imm):
 
 def atomic_add_dw(dst, src, off):
     return insn(0xDB, dst, src, off, 0)
+
+
+def lsh_imm(dst, imm):
+    return insn(0x67, dst, 0, 0, imm)
+
+
+def or_reg(dst, src):
+    return insn(0x4F, dst, src)
 
 
 def rsh_imm(dst, imm):
@@ -493,6 +502,57 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
 def attach(prog_fd: int) -> int:
     """El enlace (un fd): mientras viva, el programa decide; al cerrarse, se suelta."""
     return _sys(BPF_RAW_TRACEPOINT_OPEN, _attr([(0, "Q", 0), (8, "I", prog_fd)]))
+
+
+CLOSE_WIDTH = 8        # los hilos que sueltan enlaces a la vez (cuentan en el TasksMax de la unidad)
+CLOSE_WAIT_S = 8.0     # lo que se espera, como mucho, a que los suelten
+
+
+def close_fds(fds, links=(), width: int = CLOSE_WIDTH, wait: float = CLOSE_WAIT_S) -> None:
+    """Cierra los descriptores, cada número una vez: primero los enlaces, varios a la vez (soltar uno hace al núcleo
+    rehacer el trampolín de su gancho; en serie, lo que tarda cada uno se suma), y después el resto, del último al
+    primero. Sin hilos, uno tras otro, en este."""
+    seen: set[int] = set()
+
+    def once(seq) -> list[int]:
+        out = []
+        for fd in seq:
+            if isinstance(fd, int) and fd >= 0 and fd not in seen:
+                seen.add(fd)
+                out.append(fd)
+        return out
+    first = once(links)
+    rest = once(reversed(list(fds)))
+    _close_together(first, width, wait)
+    _close_each(rest)
+
+
+def _close_each(fds: list[int]) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _close_together(fds: list[int], width: int, wait: float) -> None:
+    n = min(max(1, int(width)), len(fds))
+    if n <= 1:
+        _close_each(fds)
+        return
+    threads = []
+    for i in range(n):
+        share = fds[i::n]
+        t = threading.Thread(target=_close_each, args=(share,), name="arx-close-links", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:   # sin hilos (TasksMax): los suyos, aquí
+            _close_each(share)
+            continue
+        threads.append(t)
+    end = time.monotonic() + wait
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
 
 
 BPF_OBJ_PIN, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD = 6, 7, 15
@@ -814,6 +874,70 @@ def self_offsets(btf: BTF) -> dict | None:
     return out
 
 
+# La clave de `tries` lleva el tgid en los 22 bits de abajo (PID_MAX_LIMIT es 2^22) y encima la clase del intento (r7: la
+# señal o la marca): lo que un proceso intenta de una clase no tapa lo de otra. La clave 0 (ningún intento la da: la señal
+# 0 no se niega) cuenta los que no cupieron: la pone quien crea o adopta el mapa. Hasta el esquema 3 la clave era el tgid
+# solo: el mapa es el mismo y quien lee entiende las dos (drain_tries).
+TRY_CLASS_SHIFT = 22
+TRY_PID_MASK = (1 << TRY_CLASS_SHIFT) - 1
+TRIES_LOST = 0
+
+
+def try_key(tgid: int, kind: int) -> bytes:
+    """La clave de `tries` de lo que ese proceso intentó de esa clase (una señal o una marca)."""
+    return struct.pack("<I", int(tgid) | int(kind) << TRY_CLASS_SHIFT)
+
+
+def _note_try(tries_fd: int, slot: int, label: str | None = "record") -> list:
+    """Anota un intento negado, con el tgid de quien lo hace en [r10+slot], su clase en r7 y el destino en r8; sigue en la
+    etiqueta «deny». Gasta r1-r6, [r10+slot] y [r10-88, r10-40)."""
+    return ([label] if label else []) + [
+        ldx_w(1, 10, slot),
+        mov_reg(2, 7),
+        lsh_imm(2, TRY_CLASS_SHIFT),
+        or_reg(1, 2),
+        stx_w(10, 1, slot),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, slot),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "new"),
+        mov_reg(6, 0),                          # r6 (el ctx ya no hace falta) = el valor del mapa
+        mov_imm(1, 1),
+        atomic_add_dw(6, 1, 0),
+        stx_dw(6, 7, 8),
+        stx_dw(6, 8, 16),
+        call(HELPER_UID_GID),
+        stx_dw(6, 0, 24),
+        mov_reg(1, 6), add_imm(1, 32),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ("ja", "deny"),
+        "new",
+        st_dw(10, -88, 1),
+        stx_dw(10, 7, -80),
+        stx_dw(10, 8, -72),
+        call(HELPER_UID_GID),
+        stx_dw(10, 0, -64),
+        mov_reg(1, 10), add_imm(1, -56),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, slot),
+        mov_reg(3, 10), add_imm(3, -88),
+        mov_imm(4, BPF_ANY),
+        call(HELPER_MAP_UPDATE),
+        ("jeq_imm", 0, 0, "deny"),
+        st_w(10, slot, TRIES_LOST),             # no cupo: se cuenta aparte
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, slot),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "deny"),
+        mov_imm(1, 1),
+        atomic_add_dw(0, 1, 0),
+        "deny",
+    ]
+
+
 def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True,
                strict_slot: int | None = None, target_is_task: bool = True) -> list:
     """Lo común tras saber que el destino (r8) es de Arx, con r7 = señal (o PTRACE_MARK) y el rol en [r10-8].
@@ -870,41 +994,9 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             ldx_dw(2, 10, -24),
             ("jgt_reg", 2, 1, "allow"),
         ]
-    # tries[quién] = {veces, señal, destino, uid/gid, comm[16]}: el nombre y la cuenta se toman aquí, en el núcleo (un
-    # `kill` dura milisegundos: cuando el gate lo lee de /proc ya no está)
-    out += [
-        "record",
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        mov_reg(6, 0),                          # r6 (el ctx ya no hace falta) = el valor del mapa
-        mov_imm(1, 1),
-        atomic_add_dw(6, 1, 0),
-        stx_dw(6, 7, 8),
-        stx_dw(6, 8, 16),
-        call(HELPER_UID_GID),
-        stx_dw(6, 0, 24),
-        mov_reg(1, 6), add_imm(1, 32),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ("ja", "deny"),
-        "new",
-        st_dw(10, -88, 1),
-        stx_dw(10, 7, -80),
-        stx_dw(10, 8, -72),
-        call(HELPER_UID_GID),
-        stx_dw(10, 0, -64),
-        mov_reg(1, 10), add_imm(1, -56),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        mov_reg(3, 10), add_imm(3, -88),
-        mov_imm(4, BPF_ANY),
-        call(HELPER_MAP_UPDATE),
-        "deny",
-    ]
+    # tries[{quién, clase}] = {veces, señal, destino, uid/gid, comm[16]}: el nombre y la cuenta se toman aquí, en el núcleo
+    # (un `kill` dura milisegundos: cuando el gate lo lee de /proc ya no está)
+    out += _note_try(tries_fd, -12)
     if strict_slot is not None:
         out += [ldx_w(1, 10, strict_slot), ("jeq_imm", 1, 0, "allow")]
     out += [
@@ -988,8 +1080,9 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
 # Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
-# (sec_rename_program). Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
-SET_SCHEMA = 3
+# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try). Un gate que adopta uno de
+# esquema menor pone sus programas encima (upgrade_programs)
+SET_SCHEMA = 4
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
@@ -1046,37 +1139,7 @@ def _sec_vacant(occupied_fd: int, yes: str) -> list:
 def _sec_tail(tries_fd: int) -> list:
     """r7 = marca, r8 = destino; el tgid en [r10-16]. Cuenta en `tries` y niega."""
     return [
-        "record",
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -16),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        mov_reg(6, 0),
-        mov_imm(1, 1),
-        atomic_add_dw(6, 1, 0),
-        stx_dw(6, 7, 8),
-        stx_dw(6, 8, 16),
-        call(HELPER_UID_GID),
-        stx_dw(6, 0, 24),
-        mov_reg(1, 6), add_imm(1, 32),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ("ja", "deny"),
-        "new",
-        st_dw(10, -88, 1),
-        stx_dw(10, 7, -80),
-        stx_dw(10, 8, -72),
-        call(HELPER_UID_GID),
-        stx_dw(10, 0, -64),
-        mov_reg(1, 10), add_imm(1, -56),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -16),
-        mov_reg(3, 10), add_imm(3, -88),
-        mov_imm(4, BPF_ANY),
-        call(HELPER_MAP_UPDATE),
-        "deny",
+        *_note_try(tries_fd, -16),
         mov_imm(0, -EPERM),
         exit_(),
         "allow",
@@ -1147,36 +1210,7 @@ def arxfile_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) 
         ("jne_imm", 5, ROLE_CHILD, "allow"),   # el guardián o el gate
         "record",
         mov_imm(7, ARXFILE_MARK),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        mov_reg(6, 0),
-        mov_imm(1, 1),
-        atomic_add_dw(6, 1, 0),
-        stx_dw(6, 7, 8),
-        stx_dw(6, 8, 16),
-        call(HELPER_UID_GID),
-        stx_dw(6, 0, 24),
-        mov_reg(1, 6), add_imm(1, 32),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ("ja", "deny"),
-        "new",
-        st_dw(10, -88, 1),
-        stx_dw(10, 7, -80),
-        stx_dw(10, 8, -72),
-        call(HELPER_UID_GID),
-        stx_dw(10, 0, -64),
-        mov_reg(1, 10), add_imm(1, -56),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        mov_reg(3, 10), add_imm(3, -88),
-        mov_imm(4, BPF_ANY),
-        call(HELPER_MAP_UPDATE),
-        "deny",
+        *_note_try(tries_fd, -12, label=None),
         mov_imm(0, -EPERM),
         exit_(),
         "allow",
@@ -1782,6 +1816,7 @@ class SelfGuard:
             self.fds.append(self.state_fd)
             self.tries_fd = map_create(4, TRIES_VALUE, MAX_DENIED, b"arx_self_tries")
             self.fds.append(self.tries_fd)
+            seed_tries(self.tries_fd)
             self.files_fd = map_create(8, 4, MAX_SELF, b"arx_self_cgf")
             self.fds.append(self.files_fd)
             self.arxfiles_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_own")   # L3, M1
@@ -1867,6 +1902,7 @@ class SelfGuard:
         self.tpm_exes: dict[tuple[int, int], str] = {}
         self.tpm_strict = False
         self.seen: dict[int, int] = {}
+        self.lost: int | None = 0
         self.unlock_until_ns = 0
         self.pid1_ok = False
         self.gate_stale_ns = 0
@@ -2050,9 +2086,21 @@ class SelfGuard:
 
     def gate_alive(self, now_ns: int | None = None) -> None:
         """El gate sigue vivo (cada vuelta de su bucle): si deja de decirlo durante GATE_STALE_NS, systemd puede con él
-        (su WatchdogSec lo mata y lo vuelve a arrancar)."""
+        (su WatchdogSec lo mata y lo vuelve a arrancar). Una vez decidido irse (leaving), ya no lo dice."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
         now = (time.monotonic_ns() - getattr(self, "mono_offset_ns", 0)) if now_ns is None else int(now_ns)
         self.gate_stale_ns = now + GATE_STALE_NS
+        self._state()
+
+    def leaving(self) -> None:
+        """El gate ya decidió irse (una parada que aceptó él mismo): deja de decir que sigue vivo y su latido vence desde
+        ya, como el de un gate colgado. Si su salida pasa del TimeoutStopSec de la unidad, pid 1 puede con él; nadie
+        más (la regla es solo de pid 1, y este mapa solo lo escribe el gate)."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
+        self.leaving_since = time.monotonic()
+        self.gate_stale_ns = 1
         self._state()
 
     def allow_systemd(self, yes: bool) -> None:
@@ -2062,16 +2110,7 @@ class SelfGuard:
 
     def attempts(self) -> list[dict]:
         """Los intentos nuevos desde la última vez: [{sender, n, sig, target}] (sig 255: ptrace)."""
-        out = []
-        for k, v in map_items(self.tries_fd, 4, TRIES_VALUE).items():
-            sender = struct.unpack("<I", k)[0]
-            n, sig, target, ugid = struct.unpack_from("<QQQQ", v)
-            comm = v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")
-            new = n - self.seen.get(sender, 0)
-            if new > 0:
-                self.seen[sender] = n
-                out.append({"sender": sender, "n": new, "sig": int(sig), "target": int(target),
-                            "uid": int(ugid & 0xFFFFFFFF), "comm": comm})
+        out, self.lost = drain_tries(self.tries_fd, self.seen)
         return out
 
     def close(self) -> None:
@@ -2108,6 +2147,7 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # registrados; leer lo deja el núcleo a todos. Tipos: la parada por apagado (1, y 2 ya avisada) y el traspaso de una
 # retirada con permiso (3, y 4 ya usado)
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
+ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
 
 
 def pin_root() -> str:
@@ -2271,6 +2311,62 @@ def map_take(fd: int, key: bytes, value_size: int) -> bytes:
     got = _elem(BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * max(value_size, 8))
     _elem(BPF_MAP_DELETE_ELEM, fd, key)
     return got[:value_size]
+
+
+def seed_tries(fd: int) -> bool:
+    """Pone la clave de los intentos que no caben (TRIES_LOST), a cero. False si no se pudo (un mapa lleno: se vuelve a
+    intentar al leerlo, ya con sitio)."""
+    try:
+        map_update(fd, struct.pack("<I", TRIES_LOST), b"\0" * TRIES_VALUE)
+        return True
+    except OSError:
+        return False
+
+
+def drain_tries(fd: int, seen: dict) -> tuple[list[dict], int | None]:
+    """Lo anotado en un mapa de intentos, leído y borrado (leído: fuera; un mapa lleno no anota los siguientes):
+    ([{sender, n, sig, target, uid, comm}], cuántos no cupieron). `seen`: lo ya contado de lo que no se pudo borrar.
+    El segundo es None si el mapa estaba lleno y sin contador (los programas de un esquema anterior): no se sabe."""
+    import errno as _errno
+    out = []
+    items = map_items(fd, 4, TRIES_VALUE)
+    lost_key = struct.pack("<I", TRIES_LOST)
+    counter = items.pop(lost_key, None)
+    for k, v in items.items():
+        key = struct.unpack("<I", k)[0]
+        try:
+            v, before, taken = map_take(fd, k, TRIES_VALUE), seen.pop(key, 0), True
+        except OSError as e:
+            if e.errno == _errno.ENOENT:
+                continue                      # lo sacó otro (el relevo y el gate leen el mismo conjunto)
+            before, taken = seen.get(key, 0), False
+        n, sig, target, ugid = struct.unpack_from("<QQQQ", v)
+        if not taken:
+            seen[key] = n
+        if n > before:
+            out.append({"sender": key & TRY_PID_MASK, "n": n - before, "sig": int(sig), "target": int(target),
+                        "uid": int(ugid & 0xFFFFFFFF), "comm": v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")})
+    if counter is None:
+        seed_tries(fd)
+        return out, None if len(items) >= MAX_DENIED else 0
+    n = struct.unpack_from("<Q", counter)[0]
+    lost = max(0, n - seen.get(TRIES_LOST, 0))
+    if n:
+        seen[TRIES_LOST] = 0 if seed_tries(fd) else n
+    return out, lost
+
+
+def drain_counts(fd: int, seen: dict, limit: int) -> dict[int, int]:
+    """{tgid: cuántos nuevos} de un mapa de contadores por proceso, leído y borrado como drain_tries."""
+    out = {}
+    for k, v in map_items(fd, 4, 8, limit=limit).items():
+        tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
+        new = n - seen.pop(tgid, 0)
+        if not map_delete(fd, k):
+            seen[tgid] = n
+        if new > 0:
+            out[tgid] = new
+    return out
 
 
 def gate_map_fd(path: str, name: bytes, flags: int = BPF_F_RDONLY) -> int | None:
@@ -2453,6 +2549,7 @@ class SecretGuard:
         self.files: set[tuple[int, int]] = set()
         self.who: set[tuple[int, int, int]] = set()
         self.seen: dict[int, int] = {}
+        self.lost: int | None = 0            # los que no cupieron en `tries` desde la última lectura (drain_tries)
         self.unheld: dict[str, str] = {}     # enlaces fijados que no son el programa de ahora (hold_links)
         self.dir_fd: int | None = None       # O_PATH del directorio: sujeta el montaje de bpffs (set_dir_fd)
 
@@ -2480,6 +2577,7 @@ class SecretGuard:
                 map_update(fds["ids"], struct.pack("<I", mid), struct.pack("<I", 1))
             map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
+            seed_tries(fds["tries"])
             for hook, link, build, kname in SEC_PROGRAMS:
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
                     continue
@@ -2825,16 +2923,7 @@ class SecretGuard:
 
     def attempts(self) -> list[dict]:
         """Los intentos negados desde la última vez (también los de mientras el gate estaba parado)."""
-        out = []
-        for k, v in map_items(self.fds["tries"], 4, TRIES_VALUE).items():
-            sender = struct.unpack("<I", k)[0]
-            n, sig, target, ugid = struct.unpack_from("<QQQQ", v)
-            comm = v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")
-            new = n - self.seen.get(sender, 0)
-            if new > 0:
-                self.seen[sender] = n
-                out.append({"sender": sender, "n": new, "sig": int(sig), "target": int(target),
-                            "uid": int(ugid & 0xFFFFFFFF), "comm": comm})
+        out, self.lost = drain_tries(self.fds["tries"], self.seen)
         return out
 
     def close(self) -> None:

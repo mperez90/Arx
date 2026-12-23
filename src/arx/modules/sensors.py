@@ -33,6 +33,7 @@ from arx import config, redact, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
+from arx.statelock import serialized
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -169,6 +170,7 @@ def _rotated_copy(path: str, off: int, proof: str | None, n: int, since: float |
     return None
 
 
+@serialized("sensors_cursor", soft=True)
 def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     """(Líneas añadidas a `path` desde la última lectura, hubo_truncado).
 
@@ -2242,6 +2244,7 @@ def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:
             for name, uid in accounts if uid == 0 and name != "root" and name not in known]
 
 
+@serialized("sensors_cursor", soft=True)
 def _log_vanished(path: str | None) -> dict | None:
     """El log que se venía leyendo ya no está. Un rotado crea otro al instante; que no haya
     ninguno es que lo borraron. Se avisa una vez: el cursor se olvida para no repetirlo."""
@@ -3654,7 +3657,7 @@ def ssh_identity(exe: str) -> str | None:
         st = os.stat(exe)
     except OSError:
         return None
-    key = (exe, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (exe, statsig.settling(st))
     if key in _ssh_ids:
         return _ssh_ids[key]
     found = None
