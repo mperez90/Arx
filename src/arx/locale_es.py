@@ -9984,10 +9984,16 @@ ES = {
     "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "
     "arx-gate":
         "solo el gate guarda esos secretos. Si nadie lo paró a propósito, arráncalo y mira:  journalctl -u arx-gate",
-    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate that was running before, and the guardian could not hand them over ({why})":
-        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda para el gate que corría antes, y el guardián no pudo pasárselos ({why})",
-    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may carry foreign code. Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
-        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), o cuando el gate puede llevar código ajeno. Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them in a set this gate does not hold (the one of the gate that was running before, or one that is not Arx's), and the guardian could not hand it over ({why})":
+        "el gate de Arx no puede leer los secretos de los códigos de las cuentas: el núcleo los guarda en un conjunto que este gate no tiene (el del gate que corría antes, o uno que no es de Arx), y el guardián no pudo pasárselo ({why})",
+    "while this lasts nobody can use an Arx account's code. It happens when the gate came back while the guardian was not there to vouch for it (stopped, failed or killed), when the gate may carry foreign code, or when someone with root made a set that lists that file before Arx started (look at the critical about the sets in /sys/fs/bpf). Way out: restart the server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are then left behind)":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Pasa cuando el gate volvió sin el guardián allí para responder por él (parado, caído o muerto), cuando el gate puede llevar código ajeno, o cuando alguien con root hizo antes de que arrancara Arx un conjunto que lista ese fichero (mira el crítico sobre los conjuntos de /sys/fs/bpf). Salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras:  sudo arx account recover <nombre>  (los códigos de las demás se quedan atrás)",
+    "▸ gate: the accounts' code secrets are now in a pinned set ({path}): they stay guarded also with the gate stopped":
+        "▸ gate: los secretos de los códigos de las cuentas ya están en un conjunto fijado ({path}): siguen guardados también con el gate parado",
+    "Arx's gate now keeps the accounts' code secrets in a pinned set ({path}): they stay guarded also with the gate stopped. It could not pin it at first ({why})":
+        "el gate de Arx ya guarda los secretos de los códigos de las cuentas en un conjunto fijado ({path}): siguen guardados también con el gate parado. Al principio no pudo fijarlo ({why})",
+    "usually another process held the place of those sets when the gate started (look at the critical about the sets in /sys/fs/bpf); the gate tried again by itself":
+        "lo normal es que otro proceso guardara el sitio de esos conjuntos cuando arrancó el gate (mira el crítico sobre los conjuntos de /sys/fs/bpf); el gate lo volvió a intentar solo",
     "Arx's gate cannot open the secrets of the accounts' codes: the TPM does not open the key they are encrypted with (no TPM support, the TPM not ready yet, or another machine); nothing is overwritten":
         "el gate de Arx no puede abrir los secretos de los códigos de las cuentas: el TPM no abre la llave con que van cifrados (sin soporte de TPM, el TPM aún no listo, u otra máquina); no se sobrescribe nada",
     "while this lasts nobody can use an Arx account's code. If the TPM is back, restart the gate:  sudo systemctl restart arx-gate. If it is not coming back, each account makes its code again with its 12 words:  sudo arx account recover <name>":
@@ -10685,6 +10691,14 @@ ES = {
         "el gate espera a que el guardián le pase el conjunto que guarda los secretos de los códigos de las cuentas ({state}): mientras, no se puede comprobar el código de ninguna cuenta",
     "look at  arx protect status":
         "mira  arx protect status",
+    "the gate waits for the set that guards the accounts' code secrets, and nobody alive holds it ({sets}): nobody is going to hand it over, and meanwhile no account code can be checked":
+        "el gate espera el conjunto que guarda los secretos de los códigos de las cuentas, y nadie vivo lo sujeta ({sets}): nadie se lo va a pasar, y mientras no se puede comprobar el código de ninguna cuenta",
+    "way out: restart the server (keeps every code), or each account makes its code again with its 12 recovery words:  sudo arx account recover <name>":
+        "salida: reiniciar el servidor (conserva todos los códigos), o que cada cuenta rehaga su código con sus 12 palabras de recuperación:  sudo arx account recover <nombre>",
+    "the accounts' code secrets are guarded in the kernel only while the gate runs ({state}): another process held the place of those sets when it made its own; the gate tries again by itself":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state}): otro proceso guardaba el sitio de esos conjuntos cuando hizo el suyo; el gate lo vuelve a intentar solo",
+    "look at who made the sets:  ls -l /sys/fs/bpf  and the critical about them in  journalctl -u arx":
+        "mira quién hizo los conjuntos:  ls -l /sys/fs/bpf  y el crítico sobre ellos en  journalctl -u arx",
     "the accounts' code secrets are guarded in the kernel only while the gate runs ({state})":
         "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state})",
     "mount bpffs at /sys/fs/bpf to keep them guarded when it stops":

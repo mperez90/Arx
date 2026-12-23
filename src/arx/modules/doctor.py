@@ -1109,10 +1109,25 @@ def check_gate_secrets(c: dict) -> dict:
                                                "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
                       tr("if it lasts, look at  journalctl -u arx-gate"))
     if state.startswith("waiting"):
+        orphaned = selfprotect.secrets_orphaned()
+        if orphaned:   # pinroot (lab): nadie vivo lo sujeta, nadie se lo va a pasar
+            return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets, "
+                                                   "and nobody alive holds it ({sets}): nobody is going to hand it "
+                                                   "over, and meanwhile no account code can be checked",
+                                                   sets=", ".join(os.path.basename(p) for p in orphaned)),
+                          tr("way out: restart the server (keeps every code), or each account makes its code again "
+                             "with its 12 recovery words:  sudo arx account recover <name>"))
         return _check("gate_secrets", WARN, tr("the gate waits for the guardian to hand over the set that guards the "
                                                "accounts' code secrets ({state}): meanwhile no account code can be "
                                                "checked", state=state), tr("look at  arx protect status"))
     if state.startswith("unpinned"):
+        if "PermissionError" in state or "Errno 1]" in state:   # pinroot: otro guardaba el sitio al crearlo
+            return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the "
+                                                   "gate runs ({state}): another process held the place of those sets "
+                                                   "when it made its own; the gate tries again by itself",
+                                                   state=state),
+                          tr("look at who made the sets:  ls -l /sys/fs/bpf  and the critical about them in  "
+                             "journalctl -u arx"))
         return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the gate "
                                                "runs ({state})", state=state),
                       tr("mount bpffs at /sys/fs/bpf to keep them guarded when it stops"))

@@ -2792,6 +2792,8 @@ class Keeper:
             self._establish_secrets()
         if self.sec is None:
             return
+        if not self.sec.pinned and str(getattr(self, "sec_state", "") or "").startswith("unpinned"):
+            self._repin()
         me = self._me()
         want = {(me[0], bpflsm.ROLE_GATE, me[1])}
         guard = self._live_guard()
@@ -2815,6 +2817,51 @@ class Keeper:
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _repin(self) -> None:
+        """pinroot (lab): sin fijar porque otro guardaba el sitio al crearlo (un conjunto con su «lead» vivo) o sin bpffs,
+        se vuelve a intentar, con espera creciente y tope (REPIN_FIRST_S, el doble cada vez, hasta REPIN_MAX_S): sin
+        reintentarlo, el gate seguía sin fijar hasta reiniciarse aunque el otro ya no estuviera, y con el gate parado sus
+        secretos quedaban sin guarda. El nuevo guarda los mismos ficheros, con los episodios y anclas del de ahora, antes
+        de soltar el de ahora (sin hueco); lo negado en el de ahora se lee antes y no se pierde. Se dice una vez."""
+        from arx.modules import bpflsm
+        now = time.monotonic()
+        due = getattr(self, "_repin_at", None)
+        if due is None:
+            self._repin_wait = REPIN_FIRST_S
+            self._repin_at = now + REPIN_FIRST_S
+            return
+        if now < due:
+            return
+        self._repin_wait = min(REPIN_MAX_S, max(REPIN_FIRST_S, getattr(self, "_repin_wait", REPIN_FIRST_S) * 2))
+        self._repin_at = now + self._repin_wait
+        if bpflsm.pin_root_ok() is not True:
+            return                         # sin bpffs en su sitio: nada que intentar aún
+        old = self.sec
+        try:
+            with self.creating():
+                new = bpflsm.SecretGuard.create(self._me())
+        except OSError:
+            return                         # el sitio sigue guardado por otro: la vez siguiente, más tarde
+        try:
+            new.set_files(set(old.files))
+            for (kind, eid), (since, sha) in old.episodes().items():
+                new.episode_put(kind, eid, since, sha)
+            for (kind, aux, aid), (at, digest) in old.anchors().items():
+                new.anchor_put(kind, aux, aid, at, digest)
+        except OSError:
+            with contextlib.suppress(OSError):
+                new.unpin()
+            return
+        with contextlib.suppress(OSError):
+            self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
+        why = str(getattr(self, "sec_state", "") or "")[len("unpinned"):].strip(" ()")
+        self.sec, self.sec_state, self._repin_at = new, "kernel", None
+        old.close()
+        print(tr("▸ gate: the accounts' code secrets are now in a pinned set ({path}): they stay guarded also with the "
+                 "gate stopped", path=new.path), flush=True)
+        self._event("self_set_pinned", path=str(new.path)[:120], why=why[:160])
+        self._record_set()
 
     @staticmethod
     def _live_guard() -> tuple[int, int, int] | None:
@@ -2965,6 +3012,7 @@ class Keeper:
                     with self.creating():
                         self.sec = bpflsm.SecretGuard.create(me, pin=False)
                     self.sec_state = f"unpinned ({type(e).__name__}: {str(e)[:120]})"
+                    self._repin_at = None      # pinroot: se vuelve a intentar fijarlo (_repin)
                 except OSError as e2:
                     self.sec_state = f"error: {type(e2).__name__}: {str(e2)[:120]} ({type(e).__name__})"
                     return
@@ -5402,7 +5450,7 @@ class Keeper:
             out += _tries_full(self.sg)
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
-                got = self.sec.attempts()
+                got = self.__dict__.pop("_attempts_carry", []) + self.sec.attempts()
             except OSError:
                 got = []
             guard = _main_pid("arx.service") if got else None
@@ -10705,6 +10753,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("it happens after removing Arx while part of it could not leave in order; the kernel "
                                   "keeps that set until the server restarts, and it denies nothing to new files"),
                         "fp_key": f"self_tamper|set_orphan|{','.join(e.get('sets') or [])}"})
+        elif a == "self_set_pinned":   # pinroot (lab): sin fijar al principio, fijado al volver a intentarlo
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("Arx's gate now keeps the accounts' code secrets in a pinned set ({path}): they "
+                                     "stay guarded also with the gate stopped. It could not pin it at first ({why})",
+                                     path=os.path.basename(str(e.get("path") or "")) or "?", why=e.get("why") or "?"),
+                        "why": tr("usually another process held the place of those sets when the gate started (look at "
+                                  "the critical about the sets in /sys/fs/bpf); the gate tried again by itself"),
+                        "fp_key": f"self_tamper|set_pinned|{e.get('path')}"})
         elif a == "self_secrets_unlisted":   # rev-gatepin8 (G3): un fichero de secretos que ningún conjunto vivo guarda
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's gate found a secrets file that the set left by a previous gate does not "
@@ -12009,6 +12065,21 @@ def _set_holder(path: str) -> str:
     return next((v for v in ("arx", "unknown", "other") if v in seen), "none")
 
 
+def secrets_orphaned() -> list[str]:
+    """pinroot (lab), para arx doctor: los conjuntos de Arx ocupados que nadie vivo sujeta, si no hay otro de Arx que
+    sujete vivo el guardián o el relevo (o del que systemd no dice ahora quién lo sujeta): con el gate esperando, nadie
+    se lo va a pasar. Vacío si alguno de esos sí, o si no hay ninguno sin nadie."""
+    try:
+        sets = [p for p in _arx_sets(_secret_sets_quiet()) if _set_occupied(p)]
+        holder = {p: _set_holder(p) for p in sets}
+    except Exception as _err:  # noqa: BLE001 - sin poder mirarlo, nada que decir de más
+        vitals.swallowed("selfprotect.secrets_orphaned", _err)
+        return []
+    if any(v in ("arx", "unknown") for v in holder.values()):
+        return []
+    return [p for p, v in holder.items() if v == "none"]
+
+
 def _set_held_by_arx(path: str) -> bool:
     """¿Lo sujeta vivo el guardián o el relevo comprobados? (_set_holder)"""
     return _set_holder(path) == "arx"
@@ -12219,13 +12290,15 @@ def secrets_handover(st: dict) -> list[dict]:
                            "code again with its 12 words:  sudo arx account recover <name>"),
                  "fp_key": f"self_tamper|secrets_sealed|{st.get('started')}"}]
     return [{"sev": "crit", "kind": "self_tamper",
-             "detail": tr("Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them for the gate "
-                          "that was running before, and the guardian could not hand them over ({why})", why=why),
+             "detail": tr("Arx's gate cannot read the secrets of the accounts' codes: the kernel keeps them in a set this "
+                          "gate does not hold (the one of the gate that was running before, or one that is not Arx's), "
+                          "and the guardian could not hand it over ({why})", why=why),
              "why": tr("while this lasts nobody can use an Arx account's code. It happens when the gate came back while "
-                       "the guardian was not there to vouch for it (stopped, failed or killed), or when the gate may "
-                       "carry foreign code. Way out: restart the server (keeps every code), or each account makes its "
-                       "code again with its 12 words:  sudo arx account recover <name>  (the codes of the others are "
-                       "then left behind)"),
+                       "the guardian was not there to vouch for it (stopped, failed or killed), when the gate may carry "
+                       "foreign code, or when someone with root made a set that lists that file before Arx started "
+                       "(look at the critical about the sets in /sys/fs/bpf). Way out: restart the server (keeps every "
+                       "code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  "
+                       "(the codes of the others are then left behind)"),
              "fp_key": f"self_tamper|secrets_wait|{st.get('started')}"}]
 
 
@@ -12256,6 +12329,7 @@ def start_secrets_relay() -> None:
 
 GUARD_REGISTER_WAIT_S = 20.0   # `arx protect on`: lo más que espera a que el gate registre al guardián nuevo
 LEAVE_GUARD_WAIT_S = 1.0       # el gate que se va: lo más que espera a ver al guardián recién arrancado
+REPIN_FIRST_S, REPIN_MAX_S = 30.0, 600.0   # pinroot: volver a intentar fijar el conjunto (el doble cada vez, con tope)
 
 
 def _guard_in_sets(pid: int, start: int) -> bool | None:
