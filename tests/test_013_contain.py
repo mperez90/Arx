@@ -640,7 +640,7 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         self.cg = os.path.join(self.d, "cg")
-        for unit in ("job1.service", "web.service", "run-u55.service"):
+        for unit in ("job1.service", "web.service", "run-u55.service", "job2.service", "pkg.service"):
             os.makedirs(os.path.join(self.cg, "system.slice", unit))
             Path(self.cg, "system.slice", unit, "cgroup.procs").write_text("123\n")
         p = mock.patch.object(contain, "CGROUP_FS", self.cg)
@@ -659,13 +659,18 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
                          ("service_create", "strong", {"unit": "gone.service"}, T0),     # not running: nothing
                          ("service_run", "strong", {"unit": None}, born),
                          ("task_create", "strong", {"path": "/etc/cron.d/x"}, T0),
-                         ("task_change", "strong", {"path": "/var/spool/cron/crontabs/root"}, T0))
+                         ("task_change", "strong", {"path": "/var/spool/cron/crontabs/root"}, T0),
+                         ("service_create", "weak", {"unit": "job2"}, T0),          # made, but weak
+                         ("service_create", "strong", {"unit": "pkg.service"}, T0))  # made and strong, of a package
         notes = []
         with mock.patch.object(actionlog, "read", return_value=rows), \
-                mock.patch.object(contain, "_packaged_unit", side_effect=lambda u: u == "web.service"):
+                mock.patch.object(contain, "_packaged_unit", side_effect=lambda u: u in ("web.service", "pkg.service")):
             items = {i["id"]: i for i in contain._launched("alice", notes)}
         self.assertEqual(set(items), {"unit:job1.service", "unit:web.service", "timer:backup.timer",
-                                      "unit:run-u55.service", "task:/etc/cron.d/x"})
+                                      "unit:run-u55.service", "task:/etc/cron.d/x", "unit:job2.service",
+                                      "unit:pkg.service"})
+        self.assertFalse(items["unit:job2.service"]["default"])            # weak
+        self.assertFalse(items["unit:pkg.service"]["default"])             # a package's unit
         self.assertTrue(items["unit:job1.service"]["default"])
         self.assertFalse(items["unit:web.service"]["default"])            # a package's unit, even if strong
         self.assertFalse(items["unit:run-u55.service"]["default"])        # systemd-run without --unit: by when
@@ -815,7 +820,10 @@ class LastWayIn(unittest.TestCase):
 
     def test_in_but_unable_to_administer_is_no_door(self):
         shadow = ["admin", "!", "", "", "", "", "", "", ""]
-        self.assertFalse(self.gets_in("admin", {}, shadow, keys=[{"fingerprint": "f"}], sudo_ok=False))
+        self.assertFalse(self.gets_in("admin", {"passwordauthentication": "no"}, shadow, keys=[{"fingerprint": "f"}],
+                                      sudo_ok=False))
+        self.assertTrue(self.gets_in("admin", {"passwordauthentication": "no"}, shadow, keys=[{"fingerprint": "f"}],
+                                     sudo_ok=True))
         from arx.modules import users
         with mock.patch.object(users, "sudo_list", return_value="x"), \
                 mock.patch.object(users, "sudo_grants", return_value=[{"root": True, "nopasswd": False}]):
