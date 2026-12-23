@@ -710,7 +710,10 @@ def _arx_itself(off: dict, fds: dict, at: int, yes: str) -> list:
     """¿Lo pide Arx? Por su identidad (bpflsm.current_ident: el guardián y el gate comprobados, en el mapa `arxid`), nunca
     por el cgroup en el que corre. Con cargas directas (task_btf): estos programas ya piden la tarea con BTF y siguen sin
     pedir probe_read_kernel. Deja la clave en [r10+at, +16). Usa r0-r3."""
-    if "arxid" not in fds or off.get("group_leader") is None or off.get("start_boottime") is None:
+    if "arxid" not in fds:
+        return []
+    if off.get("group_leader") is None or off.get("start_boottime") is None:
+        vitals.swallowed("kshield._arx_itself", LookupError("task_struct.group_leader or start_boottime"))
         return []
     return [*b.current_ident({"group_leader": off["group_leader"], "start": off["start_boottime"]}, at, True),
             *b.is_ident(fds["arxid"], at, yes)]
@@ -2508,10 +2511,11 @@ def _live() -> list:
 
 
 def arx_ids() -> set[tuple[int, int]]:
-    """selfprotect.known_identity; vacío si no se puede saber (entonces nadie pasa por Arx)."""
+    """La identidad de Arx y este gate, que crea los mapas (selfprotect.Keeper._mine); vacío si no se puede saber
+    (entonces nadie pasa por Arx)."""
     try:
         from arx.modules import selfprotect
-        return selfprotect.known_identity()
+        return selfprotect.Keeper._mine()
     except Exception as _err:  # noqa: BLE001 - sin identidad, ninguna excepción
         vitals.swallowed("kshield.arx_ids", _err)
         return set()

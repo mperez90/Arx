@@ -130,6 +130,12 @@ def parse_tcp_info(info: bytes) -> dict:
     return out
 
 
+def cookie_int(raw: bytes) -> int:
+    """La cookie de inet_diag (dos u32, primero la mitad baja) como el número que da el núcleo."""
+    low, high = struct.unpack("=II", raw)
+    return low | high << 32
+
+
 def parse_dump(data: bytes) -> tuple[list[dict], bool]:
     """(sockets, ¿terminó?) de un bloque de respuestas de sock_diag."""
     out, done, off = [], False, 0
@@ -151,7 +157,7 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
         # compara con la que vio el vigía del DNS desde el arranque
         sock = {"family": fam, "state": state, "sport": struct.unpack("!H", sport)[0],
                 "dport": struct.unpack("!H", dport)[0], "src": _addr(fam, src), "dst": _addr(fam, dst),
-                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None}
+                "cookie": cookie_int(cookie), "uid": uid, "inode": inode, "mark": None}
         a = _MSG.size
         while a + 4 <= len(body):
             alen, atype = struct.unpack_from("=HH", body, a)
@@ -240,15 +246,12 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
     listening = _listening_ports() if listening is None else set(listening)
     seen, hits = set(), 0
     entries = []
-    own = None
     for s in socks or ():
         if s.get("mark") == selfnet.OWN_MARK:
             # revisión #1: la marca de Arx en un socket que no abrió Arx (CAP_NET_RAW basta para ponerla desde 5.17). De
-            # Arx es el que marcó este proceso (también si ya lo cerró: la descarga de un .deb, H11), no el que está en
-            # su cgroup
-            own = _own_socket_inodes() if own is None else own
-            if s.get("inode") and str(s["inode"]) not in own and not selfnet.opened(s["inode"]) \
-                    and len(_foreign_marks) < 64:
+            # Arx es el que marcó este proceso (también si ya lo cerró: la descarga de un .deb, H11), y se compara la
+            # cookie del socket, no su inodo ni su cgroup
+            if s.get("cookie") is not None and not selfnet.opened(s["cookie"]) and len(_foreign_marks) < 64:
                 _foreign_marks.append({"uid": s.get("uid"), "inode": s.get("inode"), "dst": s.get("dst"),
                                        "port": s.get("dport"), "netns": s.get("netns"), "cgroup": s.get("cgroup")})
             continue
@@ -435,21 +438,6 @@ def _dns_saw_opening(cookies, now: float | None = None) -> bool:
 _foreign_marks: list[dict] = []
 
 
-def _own_socket_inodes() -> set[str]:
-    out = set()
-    try:
-        for fd in os.listdir("/proc/self/fd"):
-            try:
-                t = os.readlink(f"/proc/self/fd/{fd}")
-            except OSError:
-                continue
-            if t.startswith("socket:["):
-                out.add(t[8:-1])
-    except OSError:
-        pass
-    return out
-
-
 def _overflow_findings(now: float) -> list[dict]:
     """Una cuenta con más conexiones de salida vivas que su cupo: lo nuevo no se sigue (se dice, una vez al día)."""
     from arx.i18n import tr
@@ -484,6 +472,7 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
     why = tr("only Arx's guardian marks its sockets, so that its channels survive its own blocks; anyone else doing it is "
              "trying to slip past them")
     from arx.modules import ownmark
+    out += ownmark.findings()
     n = ownmark.new_drops()
     if n and not ("dropped" in told and now - told["dropped"] < 3600):
         told["dropped"] = now

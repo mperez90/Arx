@@ -30,6 +30,7 @@ class IdentVM:
         self.full = set(full)
         self.calls: list[int] = []
         self.heap = 0x900000
+        self.given: list = []       # (dirección, tabla, clave, tamaño) de cada valor que dio una búsqueda
 
     def put(self, addr, size, value):
         for i in range(size):
@@ -91,6 +92,10 @@ class IdentVM:
             elif op == 0x85:
                 r[0] = self.helper(imm, r)
             elif op == 0x95:
+                for a, table, key, n in self.given:          # un valor es memoria del mapa: lo escrito en él, queda
+                    if key in table:
+                        table[key] = bytes(self.mem.get(a + i, 0) for i in range(n))
+                self.given.clear()
                 return r[0]
             else:
                 raise AssertionError(f"opcode {op:#x}")
@@ -128,6 +133,7 @@ class IdentVM:
             a, self.heap = self.heap, self.heap + 64
             for i, byte in enumerate(val):
                 self.mem[a + i] = byte
+            self.given.append((a, table, key, len(val)))
             return a
         if n == bpflsm.HELPER_MAP_UPDATE:
             if name in self.full and key not in table:

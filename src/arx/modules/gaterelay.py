@@ -63,7 +63,7 @@ PRELOAD = ("arx.config", "arx.i18n", "arx.locale_es", "arx.runcmd", "arx.modules
            "arx.modules.bpflsm", "arx.modules.selfprotect", "arx.modules.gate", "arx.modules.provenance",
            "arx.modules.pkgdb", "arx.modules.pkgseal", "arx.modules.aptchain", "arx.modules.fsworker",
            "arx.modules.statsig", "arx.modules.upgrade_permit", "arx.modules.service", "arx.modules.rpmtrust",
-           "arx.modules.rpmdb")
+           "arx.modules.rpmdb", "arx.modules.arxprog", "arx.modules.unitcheck", "arx.modules.procid")
 
 
 def read_state(path: str = STATE) -> dict:
@@ -162,35 +162,17 @@ def file_digest(path: str, algo: str) -> str | None:
     return h.hexdigest()
 
 
-def _same_file(a: str, b: str) -> bool:
-    try:
-        sa, sb = os.stat(a), os.stat(b)
-    except OSError:
-        return False
-    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
-
-
-def interpreter_ok(exe: str) -> str | None:
-    """El intérprete del gate nuevo: el mismo fichero que el del relevo (no cambió durante la transacción), o su resumen
-    (calculado aquí) es el de su paquete y ese manifiesto es el que Arx selló y verificó (pkgseal). None si vale."""
-    if _same_file(exe, sys.executable) or _same_file(exe, "/proc/self/exe"):
-        return None
-    from arx.modules import pkgseal, provenance
-    pkg = provenance.package_of(exe)
-    if not pkg:
-        return f"no proof: the interpreter {exe} is not from a package"
-    for sums in provenance._md5sums_files(pkg):
-        if not os.path.isfile(sums):
-            continue
-        if pkgseal.manifest_ok(pkg, sums) is not True:
-            return f"no proof: the manifest of {pkg} is not verified yet"
-        from arx.modules import aptchain
-        with open(sums, encoding="utf-8", errors="replace", newline="\n") as f:
-            parsed = aptchain.parse_md5sums(f.read()) or {}
-        for rel in {p.lstrip("/") for p in provenance._variants(exe)}:
-            if rel in parsed:
-                return None if file_digest(exe, "md5") == parsed[rel] else f"interpreter changed: {exe}"
-    return f"no proof: no manifest for {exe}"
+def runs_arx(pid: int) -> str | None:
+    """¿Corre el gate nuevo solo el programa de Arx (arxprog.why_not: su cuenta, su intérprete, lo que carga y lo que ve)?
+    El intérprete, el mismo fichero que el del relevo, o el de su paquete con el manifiesto que Arx selló y verificó. None
+    si vale; «no proof: …» si aún no hay con qué probarlo."""
+    from arx.modules import arxprog
+    why = arxprog.why_not(pid, strict=True)
+    if why == arxprog.PENDING:
+        return "no proof: the package of its interpreter is not verified yet"
+    if why == arxprog.REPLACED:
+        return "no proof: its interpreter was replaced after it started"
+    return why
 
 
 def parse_digest(spec: str | None) -> tuple[str, str] | str:
@@ -231,18 +213,15 @@ def _started_boot(pid: int) -> float | None:
 def code_ok(pid: int, expect, seen: tuple | None = None) -> str | None:
     """¿El proceso corre el programa de Arx del paquete aceptado, intacto? None si sí; si no, por qué («no proof: …»
     cuando falta con qué probarlo: entonces tampoco pasa). El .pyz, con el resumen calculado aquí contra el del paquete
-    que el guardián aceptó (`expect`); el intérprete, interpreter_ok; y el .pyz no cambió después de que arrancara el
+    que el guardián aceptó (`expect`); lo demás, runs_arx; y el .pyz no cambió después de que arrancara el
     proceso: `seen` = (identidad del fichero, desde cuándo la ve el relevo sin cambios, en el reloj de arranque). Revisión
     N4: por identidad y reloj de arranque, nunca el ctime contra la hora de pared (la pone root)."""
-    from arx.modules import selfprotect, service
-    argv = selfprotect._arx_argv(pid)
-    if not argv or service.PACKAGED_PYZ not in argv:
+    from arx.modules import arxprog, selfprotect, service
+    got = selfprotect._exe_argv(pid)
+    ran = arxprog.program_of(got[1]) if got else None
+    if ran is None or ran[0] != (service.PACKAGED_PYZ,) or not arxprog.is_role(ran[1], "arx-gate.service"):
         return "program"
-    try:
-        exe = os.readlink(f"/proc/{int(pid)}/exe")
-    except OSError:
-        return "exe"
-    why = interpreter_ok(exe)
+    why = runs_arx(pid)
     if why:
         return why
     if not isinstance(expect, tuple):
@@ -706,7 +685,7 @@ class Relay:
                     print(tr("⚠ {unit}: the gate that started ({pid}) was not handed the set: {why}", unit=UNIT,
                              pid=pid, why=why), flush=True)
                 self.state.update(why=why, gate=pid)
-                if why.startswith(("no proof", "program changed", "interpreter changed")):
+                if why.startswith(("no proof", "program changed", "interpreter", "environment", "code", "mounts")):
                     self.alarm("proof", tr("🔴 Arx's relay does not hand the protection to the gate that started after "
                                            "the update: {why}. It keeps holding it", why=why))
         return None
@@ -722,6 +701,8 @@ def run(paths, pyz_digest: str | None = None, probes: list | None = None) -> int
     paths = [paths] if isinstance(paths, str) else list(paths)
     cfg = config.load_config() or {}
     preload(cfg)
+    from arx.modules import fsworker
+    fsworker.forbid_processes()      # los resúmenes, en un hilo de este proceso: el archivo de Arx puede ser ya otro
     me = os.getpid()
     st = selfprotect._stat(me)
     if st is None or not paths:

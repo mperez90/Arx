@@ -86,7 +86,8 @@ def offsets(btf: b.BTF) -> dict | None:
     out = {"hooks": {}, "arg": {}, "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_mode": btf.member("inode", "i_mode"), "d_inode": btf.member("dentry", "d_inode"),
            "p_dentry": btf.member("path", "dentry"), "real_parent": btf.member("task_struct", "real_parent"),
-           "tgid": btf.member("task_struct", "tgid"), "start_boottime": btf.member("task_struct", "start_boottime"),
+           "tgid": btf.member("task_struct", "tgid"), "start_boottime": btf.member("task_struct", "start_boottime") or
+           btf.member("task_struct", "real_start_time"),
            "group_leader": btf.member("task_struct", "group_leader")}
     if any(out[k] is None for k in ("f_mode", "f_inode", "i_mode", "d_inode", "p_dentry", "real_parent", "tgid",
                                     "start_boottime", "group_leader")):

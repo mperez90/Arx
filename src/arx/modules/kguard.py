@@ -149,7 +149,8 @@ def offsets(btf: b.BTF) -> dict:
     m = btf.member
     out: dict = {"hooks": {}, "arg": {},
                  "loginuid": m("task_struct", "loginuid"), "tgid": m("task_struct", "tgid"),
-                 "group_leader": m("task_struct", "group_leader"), "start_boottime": m("task_struct", "start_boottime"),
+                 "group_leader": m("task_struct", "group_leader"), 
+                 "start_boottime": m("task_struct", "start_boottime") or m("task_struct", "real_start_time"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
                  "cred_fsuid": m("cred", "fsuid"), "cred_gid": m("cred", "gid"), "cred_egid": m("cred", "egid"),

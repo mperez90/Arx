@@ -23,7 +23,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import bpflsm, gate, gaterelay, modguard, selfprotect  # noqa: E402
+from arx.modules import arxprog, bpflsm, gate, gaterelay, modguard, selfprotect  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
 
@@ -591,8 +591,7 @@ class TheContract(unittest.TestCase):
         line = next(ln for ln in text.splitlines() if ln.startswith("ExecStart="))
         argv = line.split("=", 1)[1].split()
         from arx.modules import service
-        self.assertIn(service.PACKAGED_PYZ, argv)
-        self.assertTrue(all(w in argv for w in selfprotect._ROLE_ARGS["arx-gate.service"]))
+        self.assertEqual(arxprog.command_of(argv), ((service.PACKAGED_PYZ,), ["gate", "run"]))
 
     def test_a_probe_with_another_contract_is_refused(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -607,8 +606,8 @@ class StartRelay(unittest.TestCase):
     paquete aceptado (M3); el proceso comprobado, su registro en cada conjunto y que diga que los sujeta."""
     WHO = {SET: 31, SET2: 41}
 
-    def run_with(self, rc=0, argv=("python3", "/usr/lib/arx/arx.pyz", "gate", "relay"), cgroup=None, states=None,
-                 sets=(SET,)):
+    def run_with(self, rc=0, argv=("python3", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET), cgroup=None,
+                 states=None, sets=(SET,), other=None):
         k = _Maps()
         stopped, cmds = [], []
         states = list(states or [{"pid": 4242, "phase": "holding"}])
@@ -623,6 +622,7 @@ class StartRelay(unittest.TestCase):
                 mock.patch.object(selfprotect, "_systemd_main", lambda unit: 4242), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)), \
                 mock.patch.object(selfprotect, "_arx_argv", lambda pid: list(argv)), \
+                mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: other), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: cg), \
                 mock.patch.object(gaterelay, "read_state", lambda path=None: states.pop(0) if len(states) > 1
                                   else states[0]), \
@@ -645,8 +645,11 @@ class StartRelay(unittest.TestCase):
         self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "--set"], [SET, SET2])
 
     def test_not_registered_if_it_is_not_the_relay(self):
-        why, maps, stopped, _ = self.run_with(argv=("python3", "/tmp/x.py"))
-        self.assertEqual((why, maps.get(31, {}), bool(stopped)), ("unverified", {}, True))
+        for kw in ({"argv": ("python3", "/tmp/x.py")}, {"argv": ("python3", "/usr/lib/arx/arx.pyz", "gate", "relay")},
+                   {"argv": ("python3", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET, "--x", "1")},
+                   {"other": "environment: PYTHONPATH"}):
+            why, maps, stopped, _ = self.run_with(**kw)
+            self.assertEqual((why, maps.get(31, {}), bool(stopped)), ("unverified", {}, True), kw)
 
     def test_out_again_if_it_does_not_hold(self):
         why, maps, stopped, _ = self.run_with(states=[{"pid": 4242, "phase": "failed", "why": "hold: EPERM"}])
@@ -904,7 +907,8 @@ class RelayChecksTheGate(unittest.TestCase):
     IDENT = (1, 2, 3, 4, 5)
 
     def check(self, digest="ab", expect=("sha256", "ab"), interp=None, tampered=None, foreign=((), ()),
-              seen_since=150.0, started_ticks=20000, idents=None, seen=True, changed=True):
+              seen_since=150.0, started_ticks=20000, idents=None, seen=True, changed=True,
+              argv=("python3", "-I", "-S", PYZ, "gate", "run")):
         """`seen_since`: desde cuándo (reloj de arranque) ve el relevo el .pyz sin cambios; el gate nació a los
         started_ticks / 100 s del arranque. `idents`: las identidades que da el .pyz en cada stat (antes y después del
         resumen)."""
@@ -913,10 +917,8 @@ class RelayChecksTheGate(unittest.TestCase):
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit: foreign), \
                 mock.patch.object(selfprotect, "_gate_tampered", lambda pid: tampered), \
-                mock.patch.object(selfprotect, "_arx_argv",
-                                  lambda pid: ["python3", "-I", "-S", self.PYZ, "gate", "run"]), \
-                mock.patch.object(gaterelay.os, "readlink", lambda p: self.EXE), \
-                mock.patch.object(gaterelay, "interpreter_ok", lambda exe: interp), \
+                mock.patch.object(selfprotect, "_exe_argv", lambda pid: (self.EXE, list(argv))), \
+                mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: interp if strict else None), \
                 mock.patch.object(gaterelay, "file_digest", lambda path, algo: digest), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, started_ticks)), \
                 mock.patch.object(gaterelay.os, "sysconf", lambda name: 100), \
@@ -933,8 +935,18 @@ class RelayChecksTheGate(unittest.TestCase):
         self.assertEqual(self.check(expect="the package file is not known"), "no proof: the package file is not known")
 
     def test_an_interpreter_without_proof_does_not_pass(self):
-        self.assertEqual(self.check(interp="no proof: the manifest of python3.12-minimal is not verified yet"),
-                         "no proof: the manifest of python3.12-minimal is not verified yet")
+        self.assertEqual(self.check(interp=arxprog.PENDING),
+                         "no proof: the package of its interpreter is not verified yet")
+        self.assertEqual(self.check(interp=arxprog.REPLACED),
+                         "no proof: its interpreter was replaced after it started")
+        self.assertEqual(self.check(interp="interpreter: /usr/bin/python3.12 is not as its package installed it"),
+                         "interpreter: /usr/bin/python3.12 is not as its package installed it")
+
+    def test_nor_another_program_or_order(self):
+        for argv in (("python3", "-I", "-S", "/usr/lib/arx/arx.pyz.new", "gate", "run"),
+                     ("python3", "-c", "x", self.PYZ, "gate", "run"), ("python3", self.PYZ, "gate", "run", "--x"),
+                     ("python3", self.PYZ, "guard"), ()):
+            self.assertEqual(self.check(argv=argv), "program", argv)
 
     def test_program_swapped_after_the_gate_started(self):
         # el relevo ve la identidad de ahora desde los 500 s; el gate nació a los 200 s (con otro fichero)
@@ -984,28 +996,6 @@ class RelayChecksTheGate(unittest.TestCase):
                          "the package file is not known")
 
 
-class InterpreterOk(unittest.TestCase):
-    def test_the_same_file_as_the_relays(self):
-        self.assertIsNone(gaterelay.interpreter_ok(sys.executable))
-
-    def test_another_one_needs_a_verified_manifest(self):
-        import tempfile
-        from arx.modules import aptchain, pkgseal, provenance
-        with tempfile.TemporaryDirectory() as d:
-            exe, sums = os.path.join(d, "python3.12"), os.path.join(d, "p.md5sums")
-            open(exe, "wb").write(b"interprete")
-            open(sums, "w").write("x")
-            md5 = gaterelay.file_digest(exe, "md5")
-            for sealed, digest, want in ((True, md5, None), (None, md5, "no proof"), (True, "0" * 32, "changed")):
-                with mock.patch.object(provenance, "package_of", lambda p: "python3.12-minimal"), \
-                        mock.patch.object(provenance, "_md5sums_files", lambda pkg: [sums]), \
-                        mock.patch.object(provenance, "_variants", lambda p: [exe]), \
-                        mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None: sealed), \
-                        mock.patch.object(aptchain, "parse_md5sums", lambda text: {exe.lstrip("/"): digest}):
-                    got = gaterelay.interpreter_ok(exe)
-                self.assertTrue(got is None if want is None else want in got, (sealed, digest, got))
-
-
 class TheGateTakesItFromTheRelay(unittest.TestCase):
     def keeper(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -1015,9 +1005,11 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
         return k
 
     def test_only_the_main_process_of_the_relay_unit_registered_in_that_set(self):
-        reg = {bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)}
+        reg, other, asked = {bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)}, [None], []
         with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
-                mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["python3", "arx.pyz", "gate", "relay"]), \
+                mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["python3", "-I", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET]), \
+                mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: other[0]), \
+                mock.patch.object(selfprotect, "refresh_soon", lambda: asked.append(1)), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 3)), \
                 mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
                 mock.patch.object(bpflsm, "_elem", lambda cmd, fd, key, value=None, flags=0:
@@ -1026,6 +1018,10 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
             self.assertTrue(selfprotect.relay_sender(5150, SET))
             self.assertFalse(selfprotect.relay_sender(5151, SET))           # no es el proceso principal
             self.assertFalse(selfprotect.relay_sender(5150, "/tmp/x"))      # no es un conjunto
+            self.assertEqual(asked, [])
+            other[0] = arxprog.PENDING                                      # su intérprete, aún por comprobar
+            self.assertFalse(selfprotect.relay_sender(5150, SET))
+            self.assertEqual(asked, [1])
         with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
                 mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["/tmp/evil"]):
             self.assertFalse(selfprotect.relay_sender(5150, SET))
@@ -1344,9 +1340,9 @@ class EverythingLoadedBeforeThePackageChanges(unittest.TestCase):
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit: ([], [])), \
                 mock.patch.object(selfprotect, "_gate_tampered", lambda pid: None), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
-                mock.patch.object(selfprotect, "_arx_argv",
-                                  lambda pid: ["python3", "/usr/lib/arx/arx.pyz", "gate", "run"]), \
-                mock.patch.object(gaterelay.os, "readlink", lambda p: sys.executable), \
+                mock.patch.object(selfprotect, "_exe_argv",
+                                  lambda pid: ("/usr/bin/python3", ["python3", "/usr/lib/arx/arx.pyz", "gate", "run"])), \
+                mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: None), \
                 mock.patch.object(notify, "send", lambda *a, **kw: None), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(r.drain(), 1)

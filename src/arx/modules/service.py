@@ -966,6 +966,11 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         if extra:
             findings.append(_tamper(tr("someone added drop-ins to Arx's unit: {files}", files=", ".join(extra)),
                                     f"dropin|{d}|{','.join(extra)}"))
+    from arx.modules import binfmt, vitals
+    try:                                   # ¿ejecuta el sistema otra cosa cuando arranca a Arx?
+        findings += binfmt.findings()
+    except Exception as _err:  # noqa: BLE001 - no poder mirarlo no impide lo demás
+        vitals.swallowed("service.self_check", _err)
     if not _runs_from_package():
         # Instalado de otra forma (snap): dpkg verificaría unos ficheros que no son los que corren.
         return findings

@@ -171,19 +171,18 @@ class OwnMark(unittest.TestCase):
         flowwatch._foreign_marks.clear()
         self.addCleanup(flowwatch._foreign_marks.clear)
 
-    def sock(self, cgroup=None, inode=4242):
+    def sock(self, cgroup=None, inode=4242, cookie=0xA1):
         return {"mark": selfnet.OWN_MARK, "inode": inode, "uid": 0, "dst": "2a01:4ff:ff00::3:3", "dport": 443,
-                "cgroup": cgroup}
+                "cgroup": cgroup, "cookie": cookie}
 
     def test_a_socket_is_arxs_if_this_process_opened_it(self):
         self.addCleanup(selfnet._opened.clear)
-        with mock.patch.object(flowwatch, "_own_socket_inodes", lambda: {"4242"}), \
-                mock.patch.object(flowwatch, "_cgroup_path", lambda cg: {7: "system.slice/arx.service"}.get(cg)):
-            flowwatch.note([self.sock(cgroup=7)], listening=set())           # lo tiene abierto
-            selfnet._opened[4243] = True
-            flowwatch.note([self.sock(inode=4243)], listening=set())         # lo abrió, y ya está cerrado
+        with mock.patch.object(flowwatch, "_cgroup_path", lambda cg: {7: "system.slice/arx.service"}.get(cg)):
+            selfnet._opened[0xA1] = True
+            flowwatch.note([self.sock(cgroup=7), self.sock()], listening=set())     # lo abrió: abierto o ya cerrado
             self.assertEqual(flowwatch._foreign_marks, [])
-            flowwatch.note([self.sock(cgroup=7, inode=4244)], listening=set())   # no lo abrió, esté donde esté
+            # el inodo de uno de Arx que se cerró, ahora en otro socket: lo abrió otro, esté donde esté
+            flowwatch.note([self.sock(cgroup=7, cookie=0xA2)], listening=set())
             self.assertEqual(len(flowwatch._foreign_marks), 1)
             with mock.patch.object(flowwatch, "_owner_pid", lambda inode: None):
                 out = flowwatch.foreign_mark_findings(now=1.0)
@@ -192,26 +191,21 @@ class OwnMark(unittest.TestCase):
 
     def test_what_it_marked_is_remembered_after_closing_and_up_to_a_limit(self):
         self.addCleanup(selfnet._opened.clear)
-        inodes = {}
-
-        class Sock:
-            def __init__(self, fd, ino):
-                self.fd, inodes[fd] = fd, ino
-
-            def fileno(self):
-                return self.fd
-
-            def setsockopt(self, *a):
-                pass
-
-        with mock.patch.object(selfnet.os, "fstat", lambda fd: mock.Mock(st_ino=inodes[fd])), \
+        from arx.modules import ownmark
+        with mock.patch.object(ownmark, "grant", lambda s: True), mock.patch.object(ownmark, "cookie_of", lambda s: s.raw), \
                 mock.patch.object(selfnet, "OPENED_MAX", 2):
-            for fd, ino in ((5, 100), (6, 101)):
-                selfnet._set_mark(Sock(fd, ino))
-            self.assertTrue(selfnet.opened(100) and selfnet.opened("100"))
+            def mark(cookie):
+                selfnet._set_mark(mock.Mock(raw=cookie.to_bytes(8, sys.byteorder)))
+            mark(100)
+            mark(101 << 32 | 5)
+            self.assertTrue(selfnet.opened(101 << 32 | 5) and selfnet.opened(100))      # esta, la última que se vio en uso
             self.assertFalse(selfnet.opened(102) or selfnet.opened(None) or selfnet.opened("x"))
-            selfnet._set_mark(Sock(7, 102))
-        self.assertEqual([selfnet.opened(i) for i in (100, 101, 102)], [False, True, True])
+            mark(102)
+        self.assertEqual([selfnet.opened(i) for i in (101 << 32 | 5, 100, 102)], [False, True, True])
+
+    def test_the_cookie_of_a_listing_is_the_one_the_socket_gives(self):
+        import struct
+        self.assertEqual(flowwatch.cookie_int(struct.pack("=II", 5, 101)), 101 << 32 | 5)
 
     def test_whoever_owns_it_does_not_matter_if_arx_did_not_open_it(self):
         flowwatch._foreign_marks.append({"uid": os.geteuid(), "inode": 4242, "dst": "x", "port": 443, "cgroup": None})

@@ -452,7 +452,7 @@ class ModGuard:
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         if self.off is None:
-            raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the module guard needs"))
+            raise b.BpfError(0, tr("this kernel's BTF lacks the hooks or the fields the module guard needs"))
         self.maps = maps            # 0.1.2: los mapas de sesión de kguard (quién administra), compartidos
         self.fds: list[int] = []
         self.links: list[int] = []

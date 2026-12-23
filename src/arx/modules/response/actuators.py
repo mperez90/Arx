@@ -169,8 +169,8 @@ def _arx_cgroup_of(pid: int) -> str:
 
 
 def _spared(pid) -> bool:
-    """¿No se le puede parar? Lo de Arx, y lo que puede ser un servicio suyo que aún no se ha podido comprobar
-    (selfprotect.maybe_arx). Solo para actuar: quien está en duda se detecta y se avisa como cualquiera."""
+    """¿No se le puede parar? Lo de Arx, y un servicio suyo recién arrancado mientras se comprueba (selfprotect.maybe_arx,
+    segundos). Solo para actuar: quien se está comprobando se detecta y se avisa como cualquiera."""
     if _is_own_process(pid):
         return True
     if not isinstance(pid, int) or pid <= 1 or not _arx_cgroup_of(pid):

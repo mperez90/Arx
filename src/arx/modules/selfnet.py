@@ -30,6 +30,7 @@ import ipaddress
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -508,8 +509,8 @@ SO_MARK = getattr(socket, "SO_MARK", 36)
 OWN_MARK = 0x000030A5
 _mark_lock = threading.Lock()
 _opened_lock = threading.Lock()
-_opened: OrderedDict = OrderedDict()      # los inodos de los sockets que marcó este proceso (también los ya cerrados)
-OPENED_MAX = 4096
+_opened: OrderedDict = OrderedDict()      # las cookies de los sockets que marcó este proceso (también los ya cerrados)
+OPENED_MAX = 8192                         # las que caben en el mapa del núcleo (ownmark.GRANTS_MAX)
 
 
 def _set_mark(sock) -> None:
@@ -517,10 +518,10 @@ def _set_mark(sock) -> None:
     if not ownmark.grant(sock):
         return   # no se pudo apuntar como de Arx: sale sin marca, como cualquier otro
     try:
-        ino = os.fstat(sock.fileno()).st_ino
+        cookie = int.from_bytes(ownmark.cookie_of(sock), sys.byteorder)
         with _opened_lock:
-            _opened[ino] = True
-            _opened.move_to_end(ino)
+            _opened[cookie] = True
+            _opened.move_to_end(cookie)
             while len(_opened) > OPENED_MAX:
                 _opened.popitem(last=False)
         sock.setsockopt(socket.SOL_SOCKET, SO_MARK, OWN_MARK)
@@ -528,13 +529,17 @@ def _set_mark(sock) -> None:
         pass   # sin CAP_NET_ADMIN o fuera de Linux: el socket sale sin marca (lo de antes)
 
 
-def opened(inode) -> bool:
-    """¿Es de un socket que marcó este proceso (vivo o ya cerrado)?"""
-    try:
-        with _opened_lock:
-            return int(inode) in _opened
-    except (TypeError, ValueError):
+def opened(cookie) -> bool:
+    """¿Es de un socket que marcó este proceso (vivo o ya cerrado)? Por su cookie, que el núcleo no repite: el número de
+    inodo de uno cerrado se lo lleva el siguiente socket de cualquiera. Uno en uso se consulta en cada barrido y no
+    caduca."""
+    if not isinstance(cookie, int):
         return False
+    with _opened_lock:
+        if cookie not in _opened:
+            return False
+        _opened.move_to_end(cookie)
+        return True
 
 
 def mark_own_sockets(force: bool = False) -> bool:
@@ -605,27 +610,32 @@ def _mark_handles(listing: str) -> list[tuple[str, str, int]]:
             continue
         h = re.search(r"# handle (\d+)\s*$", raw)
         if h and chain:
-            if f"mark {mark} accept" in raw:
+            if f"socket mark {mark} " in raw and " accept" in raw:
                 out.append((chain, h.group(1), pos))
             pos += 1
     return out
 
 
+def exempted(ruleset: str, cgroup: str) -> bool:
+    """¿Tiene el listado la exención de hoy (la de ese cgroup, con la marca puesta también en el paquete)?"""
+    mark = f"0x{OWN_MARK:08x}"
+    return f'cgroupv2 level 2 "{cgroup}" socket mark {mark} meta mark set {mark} accept' in ruleset
+
+
 def mark_rules(ruleset: str, cgroup: str | None = None, handled: str | None = None,
                fresh: bool = False) -> list[list[str]]:
     """Las órdenes que dejan en CABEZA de input y output la exención de lo de Arx (marca del socket Y cgroup de su
-    servicio; la marca en un socket que no abrió el guardián la descarta ownmark).
+    servicio). La regla la pone también en el paquete: ownmark, que va después en los dos sentidos, juzga lo eximido.
     `handled`: el listado con handles (`nft -a`); con él, lo de antes que no esté en cabeza, o todo si `fresh` (un
     arranque del servicio: el id del cgroup cambió), se quita y se pone de nuevo. Sin cgroup propio, se quita."""
     mark = f"0x{OWN_MARK:08x}"
     cmds: list[list[str]] = []
     present = _mark_handles(handled) if handled else []
-    prefix = ["socket", "mark", mark]
+    prefix = ["socket", "mark", mark, "meta", "mark", "set", mark]
     for chain in ("output", "input"):
         mine = [(h, pos) for c, h, pos in present if c == chain]
-        ok = (cgroup and not fresh and len(mine) == 1 and mine[0][1] == 0 and
-              f'cgroupv2 level 2 "{cgroup}"' in ruleset) if handled else \
-            (cgroup and f"{' '.join(prefix)} accept" in ruleset and f'cgroupv2 level 2 "{cgroup}"' in ruleset)
+        ok = cgroup and exempted(ruleset, cgroup) and \
+            (not handled or not fresh and len(mine) == 1 and mine[0][1] == 0)
         if ok:
             continue
         cmds += [["nft", "delete", "rule", "inet", "arx", chain, "handle", h] for h, _p in mine]
