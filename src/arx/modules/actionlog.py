@@ -32,8 +32,8 @@ Only actions with an effect on the system are recorded, never each command typed
 with a counter. Retention: `actions.retention_days` (90 by default); every REMIND_EVERY_S Arx reminds the administrator
 that what is older will be deleted, so it can be extended; when it is reached, nothing is deleted until the
 administrator chooses to delete it, export it to a file or send it by mail (Arx asks for the address). A size cap
-(`actions.max_mb`) protects the disk: past it, the low-value lines (program runs, ports, container commands) of
-whoever went past its quota go first, then those of every account, then the days that reached their retention; what
+(`actions.max_mb`) protects the disk: past it, the programs accounts without privileges ran from where anyone can
+drop one go first (those of whoever went past its quota before anyone else's), then the days that reached their retention; what
 has high value and has not reached its retention never goes. Each step is recorded in the chain and the incident log.
 What an account does without privileges is rationed per account and day, so no account pushes out another's lines;
 what a source could not keep, and where the record has a hole (the guard started again, the log was turned off), is
@@ -657,6 +657,27 @@ def _sealed_removals(paths: list[Path]) -> tuple[dict[str, str], set]:
     return out, comp
 
 
+def _false_caps(paths: list[Path]) -> list[str]:
+    """The days a sealed line says the size cap took out while the log was under its cap (or without saying its size):
+    that is no size cap, it is someone removing days with Arx's own function."""
+    out = []
+    for p in paths:
+        for obj in _lines(p, b'"actions_'):
+            k = obj.get("kind")
+            if k == "actions_removed" and obj.get("how") == "size_cap":
+                t, c = obj.get("total"), obj.get("cap")
+                names = [str(g.get("name")) for g in obj.get("segments") or [] if isinstance(g, dict)]
+            elif k == "actions_compacted":
+                gs = [g for g in obj.get("segments") or [] if isinstance(g, dict)]
+                t, c = (gs[0].get("total"), gs[0].get("cap")) if gs else (None, None)
+                names = [str(g.get("name")) for g in gs]
+            else:
+                continue
+            if not (type(t) is int and type(c) is int and t > c):
+                out += names
+    return out
+
+
 def _comp_key(g: dict) -> tuple:
     return (str(g.get("name")), str(g.get("sha256") or ""), str(g.get("orig") or ""), str(g.get("head") or ""),
             g.get("last") if isinstance(g.get("last"), int) else None)
@@ -716,6 +737,8 @@ def verify(macs: bool = True, live: bool = True) -> dict:
     sealed_removed, sealed_comp = _sealed_removals(paths)
     inc_removed, anchors, last, inc_comp = _incident_view()
     comps = sealed_comp & inc_comp      # a compaction counts only if the chain AND the witness have it
+    for name in _false_caps(paths):
+        problems.append(tr("{name} was taken out «by the size cap» while the log was under its cap", name=name))
     n, head, seq, chain_id = 0, None, None, None
     heads: dict[int, str] = {}
     prev_name, prev_sha = None, None
@@ -1029,12 +1052,15 @@ _CTR_VERBS = frozenset({"run", "create", "start", "restart", "exec", "up", "pull
 
 
 HASH_BUDGET = 256 << 20     # bytes read to hash programs in one sweep; past it, a program goes by its inode
+HASH_ROOT_SHARE = 0.75      # of it, kept for what runs as root: programs of accounts cannot spend it
 HASH_CACHE_MAX = 4096
 _hash_cache: "collections.OrderedDict[tuple, str]" = collections.OrderedDict()
 _hash_left = [HASH_BUDGET]
+_hash_user_left = [int(HASH_BUDGET * (1 - HASH_ROOT_SHARE))]
 
 
-def _sha_of(path: str, dev: int | None = None, ino: int | None = None) -> tuple[str | None, bool, tuple | None, str | None]:
+def _sha_of(path: str, dev: int | None = None, ino: int | None = None,
+            root: bool = True) -> tuple[str | None, bool, tuple | None, str | None]:
     """(SHA-256, it is the inode that ran, (dev, ino) of what was read, why there is no hash) of the program at `path`.
     The path is held first without opening it and only a regular file is reopened (safepath): a directory on the way
     can be an account's, and a device in its place is never opened (opening some already acts). By its inode: the same
@@ -1055,9 +1081,11 @@ def _sha_of(path: str, dev: int | None = None, ino: int | None = None) -> tuple[
         if sha is not None:
             _hash_cache.move_to_end(key)
             return sha, same, ident, None
-        if fst.st_size > _hash_left[0]:
+        if fst.st_size > _hash_left[0] or (not root and fst.st_size > _hash_user_left[0]):
             return None, same, ident, "hash_budget"
         _hash_left[0] -= fst.st_size
+        if not root:
+            _hash_user_left[0] -= fst.st_size
         h = hashlib.sha256()
         while True:
             b = os.read(fd, 1 << 20)
@@ -1108,7 +1136,7 @@ def _from_execs(st: dict, now: float, out: list) -> None:
                 continue   # a file of a package (a login script of /etc/update-motd.d, a vendor tool in /opt)
             if _exec_seen(st, r["exe"], r.get("ino"), luid, ses, now):
                 continue
-            sha, same, _ident, skip = _sha_of(r["exe"], r.get("dev"), r.get("ino"))
+            sha, same, _ident, skip = _sha_of(r["exe"], r.get("dev"), r.get("ino"), root=r.get("euid") == 0)
             why = base_why + (["inode"] if sha and same else []) + ([skip] if skip else [])
             obj = {"path": r["exe"], "dev": r.get("dev"), "ino": r.get("ino"), "sha256": sha if same else None,
                    "size": r.get("size"), "args": _scrub(" ".join(argv[1:16]))[:400]}
@@ -1261,7 +1289,7 @@ def _from_audit(st: dict, now: float, out: list) -> None:
             ino = _aid(r.get("inode"))
             if _exec_seen(st, r["path"], ino, luid, ses, now):
                 continue
-            sha, _same, ident, skip = _sha_of(r["path"])
+            sha, _same, ident, skip = _sha_of(r["path"], root=_aid(r.get("euid")) == 0)
             bound = bool(sha) and ino is not None and ident is not None and ident[1] == ino
             who = who_session(luid, ses, uid=uid, euid=_aid(r.get("euid")), pid=pid, exe=r.get("exe"))
             out.append(action("exec_file", who, {"path": r["path"], "ino": ino, "sha256": sha if bound else None,
@@ -1699,21 +1727,6 @@ def _file_who(st: dict, path: str, before: dict | None, after: dict | None, grou
 _CTR_CGROUP = re.compile(r"(?:docker-|/docker/|libpod-|crio-|cri-containerd-|/containerd/|nerdctl-)")
 
 
-def _cgroup_of(pid: int | None) -> str | None:
-    """The cgroup of a process still alive (its unit, or its container scope); None if it is gone."""
-    if not pid:
-        return None
-    try:
-        with open(f"/proc/{int(pid)}/cgroup", "rb") as f:
-            raw = f.read(8192)
-    except (OSError, ValueError):
-        return None
-    for line in raw.split(b"\n"):
-        if line.startswith(b"0::"):
-            return line[3:].decode("utf-8", "replace")
-    return None
-
-
 def _no_login_who(st: dict, path: str, w: dict, since: float, now: float, t_w: float
                   ) -> tuple[dict, str, list, float]:
     """A write with no login session: a container (docker writes as root on behalf of whoever talked to its socket),
@@ -1726,7 +1739,7 @@ def _no_login_who(st: dict, path: str, w: dict, since: float, now: float, t_w: f
     if bound:
         x = max(bound, key=lambda x: float(x["t"]))
         return x["who"], WEAK, ["names_object", "via_container"], t_w
-    cg = _cgroup_of(pid) or ""
+    cg = str(w.get("cg") or "")      # read by sensors as the record came, if the pid still ran that program
     if ctrs and _CTR_CGROUP.search(cg):
         x = max(ctrs, key=lambda x: float(x["t"]))
         return x["who"], WEAK, ["near_command", "via_container"], t_w
@@ -2101,17 +2114,16 @@ def _index(st: dict, written: list) -> None:
 
 
 # ── what never gets lost, and what an account cannot use to push others out ─────────────────────────────────────
-# What changes the system (accounts, sudo, su, packages, root's persistence and keys, sensitive files) is always
-# written. What an account can do on its own without privileges is rationed per account and day: the low-value kinds
-# (a program run, a port, a container command) first per session and folder in a sweep (the rest of a burst is one line
-# with its count) and then to LOW_DAY_MAX; the rest of what it does to its own things (its crontab, its keys, its user
-# units), to OWN_DAY_MAX. Past its quota it is counted, and written as one line per hour. So nobody pushes out someone
-# else's lines, and one flooding account fills at most its own quota on the disk.
-LOW = frozenset({"exec_file", "port_open", "container_cmd"})
-NEVER_RATIONED = frozenset({"sudo", "su", "loginuid_change", "many"})
-BURST_MAX = 20          # low-value lines of one session and folder in a sweep before they go into one line
-LOW_DAY_MAX = 200       # low-value lines per account and day
-OWN_DAY_MAX = 1000      # other lines per account and day of what it did without privileges
+# Only one kind of line is rationed: a program an account WITHOUT privileges runs from where anyone can drop one
+# (/tmp, /var/tmp, /dev/shm…). Everything done as root (also through sudo), and whatever gives access or stays (keys,
+# tasks, units, ports, containers, accounts, packages, sensitive files) is always written, each line. The rationed
+# kind goes first per session and folder in a sweep (past BURST_MAX, one line with the count and the distinct paths
+# and SHA-256s, bounded) and then per account and day (past LOW_DAY_MAX, the same, once an hour). So a flood pushes
+# nobody else's lines out and hides nothing of value of its own.
+LOW = frozenset({"exec_file"})
+BURST_MAX = 20          # rationed lines of one session and folder in a sweep before they go into one line
+LOW_DAY_MAX = 200       # rationed lines per account and day
+MANY_KEEP = 20          # distinct paths and SHA-256s a «many» line keeps
 FLOOD_NOTE_S = 86400.0
 
 
@@ -2125,30 +2137,45 @@ def _folder(a: dict) -> str:
     return os.path.dirname(p) if p else str(o.get("tool") or o.get("port") or "?")
 
 
-def _unprivileged(a: dict) -> bool:
-    """Done by an account with no privileges (its effective uid is not root's): what it can do to its own things."""
+def rationable(a: dict) -> bool:
+    """A program run by an account without privileges (its effective uid known and not root's) from a folder where
+    anyone can drop one: the only kind of line a flood can be made of."""
+    from arx.modules import sessexec
     w = a.get("who") or {}
-    return a.get("what") not in NEVER_RATIONED and not w.get("service") and isinstance(w.get("euid"), int) \
-        and w["euid"] != 0
+    path = str((a.get("object") or {}).get("path") or "")
+    return a.get("what") in LOW and not w.get("service") and type(w.get("euid")) is int and w["euid"] != 0 \
+        and path.startswith(sessexec.DROP_ZONES)
 
 
-def _many(acct: str, who: dict, what: str, folder: str, n: int, first: dict, now: float, why: str) -> dict:
-    o = first.get("object") or {}
-    return action("many", dict(who), {"of": what, "folder": folder, "n": n, "first": o.get("path") or o.get("port")
-                                      or o.get("verb"), "why": why},
+def _distinct(acts: list, key: str, limit: int = MANY_KEEP) -> list:
+    out: list = []
+    for x in acts:
+        v = (x.get("object") or {}).get(key)
+        if v and v not in out:
+            out.append(v)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _many(acct: str, who: dict, what: str, folder: str, rest: list, now: float, why: str, n: int | None = None,
+          paths: list | None = None, shas: list | None = None) -> dict:
+    first = rest[0]
+    return action("many", dict(who), {"of": what, "folder": folder, "n": len(rest) if n is None else n,
+                                      "paths": (paths if paths is not None else _distinct(rest, "path"))[:MANY_KEEP],
+                                      "sha256": (shas if shas is not None else _distinct(rest, "sha256"))[:MANY_KEEP],
+                                      "why": why},
                   float((first.get("when") or {}).get("t") or now), first.get("certainty") or WEAK,
                   list(first.get("why") or []), None, src="ration", now=now)
 
 
 def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
-    """(the lines to write, the accounts that flooded today). What changes the system, always."""
-    out, bursts, own = [], {}, []
+    """(the lines to write, the accounts that flooded today). Only `rationable` lines are counted."""
+    out, bursts = [], {}
     for a in acts:
-        if a.get("what") in LOW:
+        if rationable(a):
             key = (_acct(a), (a.get("who") or {}).get("ses"), _folder(a), a.get("what"))
             bursts.setdefault(key, []).append(a)
-        elif _unprivileged(a):
-            own.append(a)
         else:
             out.append(a)
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
@@ -2160,30 +2187,32 @@ def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
     over = st.setdefault("quota_over", {})
     flooded: list = []
 
-    def take(a: dict, acct: str, cls: str, limit: int, folder: str) -> None:
-        k = f"{cls}|{acct}"
-        if int(used.get(k, 0)) < limit:
-            used[k] = int(used.get(k, 0)) + 1
-            out.append(a)
-            return
-        o = over.setdefault(k, {"n": 0, "since": now, "who": a.get("who") or {}, "first": a,
-                                "what": a.get("what"), "folder": folder})
-        o["n"] += 1
-        if acct not in flooded:
-            flooded.append(acct)
+    def keep_distinct(lst: list, v) -> None:
+        if v and v not in lst and len(lst) < MANY_KEEP:
+            lst.append(v)
 
     for (acct, _ses, folder, what), group in bursts.items():
         keep = group[:BURST_MAX]
         rest = group[BURST_MAX:]
         if rest:
-            out.append(_many(acct, keep[0].get("who") or {}, what, folder, len(rest), rest[0], now, "burst"))
+            out.append(_many(acct, keep[0].get("who") or {}, what, folder, rest, now, "burst"))
         for a in keep:
-            take(a, acct, "low", LOW_DAY_MAX, folder)
-    for a in own:
-        take(a, _acct(a), "own", OWN_DAY_MAX, _folder(a))
+            k = f"low|{acct}"
+            if int(used.get(k, 0)) < LOW_DAY_MAX:
+                used[k] = int(used.get(k, 0)) + 1
+                out.append(a)
+                continue
+            o = over.setdefault(k, {"n": 0, "since": now, "who": a.get("who") or {}, "first": a, "what": what,
+                                    "folder": folder, "paths": [], "sha256": []})
+            o["n"] += 1
+            keep_distinct(o.setdefault("paths", []), (a.get("object") or {}).get("path"))
+            keep_distinct(o.setdefault("sha256", []), (a.get("object") or {}).get("sha256"))
+            if acct not in flooded:
+                flooded.append(acct)
     for k, o in list(over.items()):   # once an hour: one line per account with what went past its quota
         if o["n"] and now - float(o.get("since") or now) >= 3600:
-            out.append(_many(k.partition("|")[2], o["who"], o["what"], o["folder"], o["n"], o["first"], now, "quota"))
+            out.append(_many(k.partition("|")[2], o["who"], o["what"], o["folder"], [o["first"]], now, "quota",
+                             n=o["n"], paths=list(o.get("paths") or []), shas=list(o.get("sha256") or [])))
             over.pop(k, None)
     return out, flooded
 
@@ -2196,9 +2225,9 @@ def _flood_findings(st: dict, flooded: list, now: float) -> list[dict]:
             continue
         seen[acct] = now
         out.append({"sev": "med", "kind": "actions_flood", "fp_key": f"actions_flood|{acct}|{int(now // 86400)}",
-                    "detail": tr("account {user} went past its daily quota in the action log ({n} program runs, or "
-                                 "{m} changes to its own things): Arx keeps counting the rest, in one line per hour; "
-                                 "what others do is never pushed out", user=acct, n=LOW_DAY_MAX, m=OWN_DAY_MAX),
+                    "detail": tr("account {user} went past its daily quota in the action log ({n} programs run from "
+                                 "where anyone can drop one): Arx keeps counting the rest, with their paths, in one "
+                                 "line per hour; what others do is never pushed out", user=acct, n=LOW_DAY_MAX),
                     "why": tr("a flood of small actions is how someone tries to push the record of an intrusion out"),
                     "target": {"user": acct}})
     return out
@@ -2274,6 +2303,7 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
     acts: list[dict] = []
     _exec_seen_prune(now)
     _hash_left[0] = HASH_BUDGET
+    _hash_user_left[0] = int(HASH_BUDGET * (1 - HASH_ROOT_SHARE))
     _secret_left[0] = SECRET_SCAN_S
     for fn in (_from_execs, _from_audit, _from_dpkg, _from_files, _from_accounts, _from_ports, _from_containers,
                _from_webroots):
@@ -2296,8 +2326,8 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
         except OSError as e:
             # a full disk or a lock that did not come: what was collected waits in the state for the next sweep, in
             # order; past PENDING_MAX the low-value lines go first, and what goes is counted in a sealed line
-            keep = [b for b in batch if b.get("what") not in LOW]
-            low = [b for b in batch if b.get("what") in LOW]
+            keep = [b for b in batch if not rationable(b)]
+            low = [b for b in batch if rationable(b)]
             room = max(0, PENDING_MAX - len(keep))
             st["pending"] = keep[-PENDING_MAX:] + low[:room]
             by: dict = {}
@@ -2551,12 +2581,15 @@ def _flooders(objs: list[dict]) -> set:
             and (o.get("object") or {}).get("why") == "quota"}
 
 
-def _compact(seg: dict, stage: str, now: float) -> dict | None:
+def _compact(seg: dict, stage: str, now: float, sizes: dict | None = None) -> dict | None:
     """Take low-value lines out of a closed day (stage «flood»: those of the accounts that went past their quota that
     day; «low»: those of every account), keeping its first line, every line that is not an action and everything of
     high value. The day keeps its name; a sealed line of the chain and an incident say which lines went (how many of
     each kind and account) and the SHA-256 before and after, so verify still walks it. None if nothing goes."""
     path = config.state_dir() / str(seg["name"])
+    if sizes is None:
+        stt = status(None, now)
+        sizes = {"total": int(stt["bytes"]), "cap": int(stt["max_bytes"])}
     with config.locked(LOCK):
         st = load_chain()
         cur = next((x for x in st.get("segs") or [] if x.get("name") == seg["name"]), None)
@@ -2576,7 +2609,7 @@ def _compact(seg: dict, stage: str, now: float) -> dict | None:
         for raw, obj in zip(raws, objs):
             if not raw:
                 continue
-            drop = (not first and obj is not None and obj.get("kind") == "action" and obj.get("what") in LOW
+            drop = (not first and obj is not None and obj.get("kind") == "action" and rationable(obj)
                     and (flood is None or _acct(obj) in flood))
             first = False
             if drop:
@@ -2597,7 +2630,7 @@ def _compact(seg: dict, stage: str, now: float) -> dict | None:
         os.replace(tmp, path)
         _fsync_dir(str(path.parent))
         after = hashlib.sha256(data).hexdigest()
-        info = {"name": cur["name"], "before": cur.get("sha256"), "sha256": after,
+        info = {"name": cur["name"], "before": cur.get("sha256"), "sha256": after, **sizes,
                 "orig": cur.get("orig") or cur.get("sha256"), "head": cur.get("head"), "last": cur.get("last"),
                 "bytes_before": len(data0), "bytes": len(data), "dropped": counts, "stage": stage}
         cur["orig"] = info["orig"]
@@ -2628,9 +2661,10 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
     segs = list(st.get("segs") or [])
     if total >= CAP_WARN * cap and not r.get("cap_warned") and segs:
         text = tr("Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the "
-                  "program runs of whoever floods go first, then those of every account, then the days that reached "
-                  "their retention; what has high value stays until its retention. To keep everything: raise the cap "
-                  "(arx config set actions.max_mb N) or take out what expired (arx users expired).",
+                  "programs accounts without privileges ran from where anyone can drop one go first (those of whoever "
+                  "floods before anyone else's), then the days that reached their retention; the rest stays until its "
+                  "retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what "
+                  "expired (arx users expired).",
                   mb=round(total / (1 << 20), 1), cap=cap >> 20, pct=int(100 * total / cap))
         _send(text, cfg or {}, notify_send)
         _rec({"kind": "actions_size_warning", "sev": "med", "detail": text,
@@ -2646,7 +2680,7 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
         for sg in segs:
             if total <= cap:
                 break
-            got = _compact(sg, stage, now)
+            got = _compact(sg, stage, now, {"total": int(total), "cap": int(cap)})
             if got:
                 total -= got["bytes_before"] - got["bytes"]
                 lines += sum(got["dropped"].values())
@@ -2661,9 +2695,9 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
         if victims:
             remove(victims, "size_cap", by="arx", now=now)
     if lines or victims:
-        text = tr("Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} low-value "
-                  "line(s) (program runs, ports, container commands) and {n} day(s) that had reached their {d} days "
-                  "of retention; what has high value stays. Which lines and days they were stays in the chain. To "
+        text = tr("Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} line(s) of "
+                  "programs run without privileges from where anyone can drop one, and {n} day(s) that had reached "
+                  "their {d} days of retention; the rest stays. Which lines and days they were stays in the chain. To "
                   "avoid it: arx config set actions.max_mb N", cap=cap >> 20, lines=lines, n=len(victims),
                   d=stt["days"])
         _send(text, cfg or {}, notify_send)
@@ -2682,12 +2716,31 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
     return changed
 
 
-def remove(segs: list[dict], how: str, to: str | None = None, by: str = "root", now: float | None = None) -> dict:
+def _grant_checked(grant: str | None, by: str) -> bool:
+    """Did the gate check, now, an authorization of the Arx account `by` (its key and its code) for this? Without a
+    gate that answers, or without that pass, no."""
+    if not grant:
+        return False
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "grant_check", "grant": grant, "perm": "configure"}) or {}
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(r.get("ok")) and r.get("account") == by
+
+
+def remove(segs: list[dict], how: str, to: str | None = None, by: str = "root", now: float | None = None,
+           grant: str | None = None) -> dict:
     """Remove closed days from the log: the files go, and a sealed line (and an incident) says which ones, with their
-    lines, size and SHA-256, how (deleted, exported to…, mailed to…, size cap) and who decided."""
+    lines, size and SHA-256, how (deleted, exported to…, mailed to…, size cap), who decided, and the size of the log
+    and its cap at that moment (a «size cap» under the cap is no size cap: verify says so). Deleting, exporting or
+    mailing without an authorization of an Arx account the gate checked is a high incident."""
     now = time.time() if now is None else now
     names = {s["name"] for s in segs}
     gone = []
+    stt = status(None, now)
+    sizes = {"total": int(stt["bytes"]), "cap": int(stt["max_bytes"])}
+    checked = how != "size_cap" and _grant_checked(grant, by)
     with config.locked(LOCK):
         st = load_chain()
         keep = []
@@ -2710,14 +2763,18 @@ def remove(segs: list[dict], how: str, to: str | None = None, by: str = "root", 
         st["removed"] = ((st.get("removed") or []) + gone)[-REMOVED_KEEP:]
         config.write_json(_chain_path(), st)
         if gone:
-            append([{"kind": "actions_removed", "when": when(now), "how": how, "by": by,
+            append([{"kind": "actions_removed", "when": when(now), "how": how, "by": by, **sizes,
+                     **({"checked": checked} if how != "size_cap" else {}),
                      **({"to": to} if to else {}), "segments": gone}], now)
     if gone:
-        _rec({"kind": "actions_removed", "sev": "med" if how == "size_cap" else "info", "chain": st.get("id"),
+        unchecked = how != "size_cap" and not checked
+        _rec({"kind": "actions_removed", "sev": "high" if unchecked else "med" if how == "size_cap" else "info",
+              "chain": st.get("id"),
               "fp_key": "actions_removed|" + ",".join(sorted(g["name"] for g in gone))[:300],
-              "detail": tr("account action log: {n} day(s) removed ({how})", n=len(gone), how=how),
+              "detail": tr("account action log: {n} day(s) removed ({how})", n=len(gone), how=how) +
+              ("; " + tr("without an authorization of an Arx account checked by the gate") if unchecked else ""),
               "segments": [{k: g.get(k) for k in ("name", "first", "last", "sha256", "bytes")} for g in gone],
-              "how": how, "by": by})
+              "how": how, "by": by, **sizes})
     return {"removed": gone}
 
 
@@ -2964,8 +3021,10 @@ def expired_cli(choice: str | None = None, to: str | None = None, output: str | 
     if not who:
         return 1
     by = who if isinstance(who, str) else "root"
+    from arx import accounts
+    grant = (getattr(accounts, "_GATE", None) or {}).get("grant")   # the pass the gate gave this authorization
     if choice == "delete":
-        remove(segs, "delete", by=by)
+        remove(segs, "delete", by=by, grant=grant)
         print(tr("✓ Deleted. The chain keeps which days they were, with their SHA-256."))
         return 0
     if choice == "export":
@@ -2987,7 +3046,7 @@ def expired_cli(choice: str | None = None, to: str | None = None, output: str | 
         finally:
             os.close(fd)
         _fsync_dir(os.path.dirname(path))
-        remove(segs, "export", to=path, by=by)
+        remove(segs, "export", to=path, by=by, grant=grant)
         print(tr("✓ Exported to {path} ({n} bytes, gzip) and removed from the log.", path=path, n=len(data)))
         return 0
     if mail_sink(cfg) is None:
@@ -3018,7 +3077,7 @@ def expired_cli(choice: str | None = None, to: str | None = None, output: str | 
         from arx.redact import printable, scrub
         print(tr("⚠ The mail could not be sent ({err}): nothing was removed.", err=printable(scrub(str(e)))[:200]))
         return 1
-    remove(segs, "mail", to=to, by=by)
+    remove(segs, "mail", to=to, by=by, grant=grant)
     print(tr("✓ Sent to {to} and removed from the log.", to=to))
     return 0
 

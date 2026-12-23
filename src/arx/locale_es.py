@@ -11536,10 +11536,6 @@ ES = {
         "{n} más del mismo tipo ({of}) en {folder}, contadas en una línea: {why}",
     "changed the login identity of process {pid} from {before} to {after}":
         "cambió la identidad de inicio de sesión del proceso {pid} de {before} a {after}",
-    "Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the program runs of whoever floods go first, then those of every account, then the days that reached their retention; what has high value stays until its retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).":
-        "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se van primero los programas que ejecutó quien inunda, luego los de todas las cuentas y luego los días que llegaron a su plazo; lo de alto valor se queda hasta su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
-    "Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} low-value line(s) (program runs, ports, container commands) and {n} day(s) that had reached their {d} days of retention; what has high value stays. Which lines and days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
-        "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB. Quitó {lines} línea(s) de poco valor (programas ejecutados, puertos, órdenes de contenedores) y {n} día(s) que habían llegado a sus {d} días de plazo; lo de alto valor se queda. Qué líneas y qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
     "Arx · account action log: it takes {mb} MiB, past its cap of {cap} MiB, with only lines of high value that have not reached their {d} days of retention. Arx keeps them (they never go on their own). Raise the cap (arx config set actions.max_mb N) or shorten the retention (arx users retention --days N).":
         "Arx · registro de acciones por cuenta: ocupa {mb} MiB, más que su tope de {cap} MiB, solo con líneas de alto valor que no han llegado a sus {d} días de plazo. Arx las guarda (nunca se van solas). Sube el tope (arx config set actions.max_mb N) o acorta el plazo (arx users retention --days N).",
     "the chain {old} that the incident log anchored is gone: this is another one ({new})":
@@ -11552,8 +11548,6 @@ ES = {
         "⚠ El servidor de correo de Arx está configurado sin cifrado (security none): Arx entrega el registro en claro al relé de este servidor y no puede saber si el relé lo reenvía con TLS.",
     "the incident log anchored line {n}, but the log ends at {m}: lines are missing":
         "el registro de incidentes ancló la línea {n}, pero el registro acaba en la {m}: faltan líneas",
-    "account {user} went past its daily quota in the action log ({n} program runs, or {m} changes to its own things): Arx keeps counting the rest, in one line per hour; what others do is never pushed out":
-        "la cuenta {user} pasó de su cupo diario en el registro de acciones ({n} programas ejecutados, o {m} cambios en lo suyo): Arx sigue contando el resto, en una línea por hora; lo que hacen las demás nunca se expulsa",
     "a flood of small actions is how someone tries to push the record of an intrusion out":
         "una inundación de acciones pequeñas es como alguien intenta echar fuera el registro de una intrusión",
     "Nothing was sent or removed.":
@@ -11586,4 +11580,14 @@ ES = {
         "(adonde lleva el enlace {link})",
     "pause the {runtime} container {name} it started, keeping the image":
         "pausar el contenedor de {runtime} {name} que arrancó, conservando la imagen",
+    "{name} was taken out «by the size cap» while the log was under its cap":
+        "{name} se quitó «por el tope de tamaño» con el registro por debajo de su tope",
+    "without an authorization of an Arx account checked by the gate":
+        "sin una autorización de una cuenta de Arx comprobada por el gate",
+    "account {user} went past its daily quota in the action log ({n} programs run from where anyone can drop one): Arx keeps counting the rest, with their paths, in one line per hour; what others do is never pushed out":
+        "la cuenta {user} pasó de su cupo diario en el registro de acciones ({n} programas ejecutados desde donde cualquiera puede dejar uno): Arx sigue contando el resto, con sus rutas, en una línea por hora; lo que hacen las demás nunca se expulsa",
+    "Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the programs accounts without privileges ran from where anyone can drop one go first (those of whoever floods before anyone else's), then the days that reached their retention; the rest stays until its retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).":
+        "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se van primero los programas que cuentas sin privilegios ejecutaron desde donde cualquiera puede dejar uno (los de quien inunda antes que los de nadie) y luego los días que llegaron a su plazo; el resto se queda hasta su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
+    "Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} line(s) of programs run without privileges from where anyone can drop one, and {n} day(s) that had reached their {d} days of retention; the rest stays. Which lines and days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
+        "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB. Quitó {lines} línea(s) de programas ejecutados sin privilegios desde donde cualquiera puede dejar uno y {n} día(s) que habían llegado a sus {d} días de plazo; el resto se queda. Qué líneas y qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
 }

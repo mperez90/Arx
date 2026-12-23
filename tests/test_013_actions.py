@@ -63,6 +63,7 @@ class Isolated(unittest.TestCase):
         actionlog._exec_seen_d.clear()
         actionlog._hash_cache.clear()
         actionlog._hash_left[0] = actionlog.HASH_BUDGET
+        actionlog._hash_user_left[0] = int(actionlog.HASH_BUDGET * (1 - actionlog.HASH_ROOT_SHARE))
         actionlog._secret_left[0] = actionlog.SECRET_SCAN_S
         actionlog._arx_did.clear()
         actionlog._process_started[0] = False
@@ -1319,7 +1320,7 @@ class Retention(Isolated):
         sealed = [x for p in actionlog.files() for x in actionlog._lines(p) if x.get("kind") == "actions_compacted"]
         self.assertTrue(sealed)
         self.assertEqual(sealed[0]["segments"][0]["dropped"], {"exec_file|bob": 40})
-        self.assertTrue(any("tope" in t and "línea(s) de poco valor" in t for t in sent), sent)   # never silently
+        self.assertTrue(any("tope" in t and "línea(s) de programas ejecutados sin privilegios" in t for t in sent), sent)
 
     def test_the_flooder_goes_first(self):
         """A day where bob went past its quota: bob's runs go before alice's."""
@@ -1327,8 +1328,8 @@ class Retention(Isolated):
         mk = lambda uid, ses, i: actionlog.action("exec_file", actionlog.who_session(uid, ses, euid=uid),  # noqa: E731
                                                   {"path": f"/tmp/f/x{i}", "args": "y" * 200}, t, "strong",
                                                   ["kernel_session"], None, src="test", now=t)
-        flood = actionlog._many("bob", actionlog.who_session(1001, 9), "exec_file", "/tmp/f", 5000,
-                                mk(1001, 9, 0), t, "quota")
+        flood = actionlog._many("bob", actionlog.who_session(1001, 9), "exec_file", "/tmp/f", [mk(1001, 9, 0)], t,
+                                "quota", n=5000)
         actionlog.append([mk(1000, 3, i) for i in range(20)] + [mk(1001, 9, i) for i in range(40)] + [flood], now=t)
         actionlog.append([self.act(t=T0 + DAY)], now=T0 + DAY)
         size = actionlog.status({}, now=T0 + DAY)["bytes"]
@@ -1390,7 +1391,7 @@ class Retention(Isolated):
             actionlog.retention_tick({}, now=T0 + 3 * DAY + 60, notify_send=sent.append)
         warn = [t for t in sent if "tope" in t]
         self.assertEqual(len(warn), 1, sent)                # once, not every sweep
-        self.assertIn("lo de alto valor se queda hasta su plazo", warn[0])
+        self.assertIn("el resto se queda hasta su plazo", warn[0])
         self.assertEqual(actionlog.load_chain().get("removed") or [], [])     # warned, nothing removed yet
         self.assertEqual([r["kind"] for r in self.recorded if r["kind"] == "actions_size_warning"],
                          ["actions_size_warning"])
