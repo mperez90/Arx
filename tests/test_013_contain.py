@@ -1,0 +1,426 @@
+"""0.1.3 · F3: contain an account (`arx users contain`), after seeing the list, everything reversible.
+
+  · the plan: what each item does, what is not available (root, system accounts, the accounts services run as, an
+    address Arx never blocks) and what could lock you out (the last administrator, your own account, your session),
+    never in the default choice;
+  · applying: each item through what Arx already has (the account lock, the vault, the kernel blocks, the container
+    freeze) or the new reversible tools (the user slice frozen, gpasswd, linger), each one in `arx undo`, in order;
+    sudoers that would break sudo comes back; observe_only applies nothing;
+  · undoing it all; the command; Telegram with the second factor (decision 4).
+Runs with:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import io  # noqa: E402
+import json  # noqa: E402
+import pwd  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from contextlib import redirect_stdout  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import contain  # noqa: E402
+from arx.modules.response import accounts_lock, actuators, blocking, quarantine  # noqa: E402
+
+T0 = 1_800_000_000.0
+PW = {"alice": (1001, 1001, "/home/alice", "/bin/bash"), "www-data": (33, 33, "/var/www", "/usr/sbin/nologin"),
+      "backup": (34, 34, "/var/backups", "/bin/bash"), "root": (0, 0, "/root", "/bin/bash"),
+      "admin": (1000, 1000, "/home/admin", "/bin/bash")}
+
+
+def fake_pw(name):
+    if name not in PW:
+        raise KeyError(name)
+    uid, gid, home, shell = PW[name]
+    return pwd.struct_passwd((name, "x", uid, gid, "", home, shell))
+
+
+class Isolated(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "state"),
+                                           "ARX_CONFIG_DIR": os.path.join(self.d, "cfg")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.makedirs(os.path.join(self.d, "state"), mode=0o700)
+        os.makedirs(os.path.join(self.d, "cfg"), mode=0o700)
+        self.recorded = []
+        self.services = {}
+        self.groups = {"docker": (999, ["alice"]), "sudo": (27, ["alice", "admin"]), "audio": (29, ["alice"])}
+        self.keys = [{"path": "/home/alice/.ssh/authorized_keys", "fingerprints": ["SHA256:a", "SHA256:b"]}]
+        self.last_admin = False
+        self.origins = ["203.0.113.9"]
+        self.protected = {}
+        patches = [
+            mock.patch("pwd.getpwnam", side_effect=fake_pw),
+            mock.patch("arx.modules.response._base.record", side_effect=lambda e: self.recorded.append(e)),
+            mock.patch.object(contain, "_services_of", side_effect=lambda n: self.services.get(n, [])),
+            mock.patch("arx.modules.users.read_groups", side_effect=lambda root="", wanted=None: self.groups),
+            mock.patch.object(contain, "_key_files", side_effect=lambda acc: list(self.keys)
+                              if acc["name"] == "alice" else []),
+            mock.patch.object(accounts_lock, "_leaves_no_admin", side_effect=lambda u: self.last_admin),
+            mock.patch.object(accounts_lock, "_login_shell", side_effect=lambda u: PW[u][3] == "/bin/bash"),
+            mock.patch.object(contain, "_origins_of", side_effect=lambda n, me, now: list(self.origins)),
+            mock.patch("arx.modules.response.policy.protected_reason",
+                       side_effect=lambda f, cfg: self.protected.get(f["target"]["ip"])),
+            mock.patch.object(contain, "_containers_of", return_value=[]),
+            mock.patch.object(contain, "_windows_of", return_value=[]),
+            mock.patch.object(contain, "_outside_pids", return_value={}),
+            mock.patch.object(contain, "_sudoers_of", return_value=(["/etc/sudoers.d/90-alice"], [])),
+            mock.patch.object(contain, "SUDO_TS_DIRS", (os.path.join(self.d, "ts"),)),
+            mock.patch.object(contain, "LINGER_DIR", os.path.join(self.d, "linger")),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "ts"))
+        Path(self.d, "ts", "alice").write_text("")
+        os.makedirs(os.path.join(self.d, "linger"))
+        Path(self.d, "linger", "alice").write_text("")
+
+    def plan(self, name="alice", me=None):
+        return contain.plan(name, {}, me=me or {"user": "admin", "loginuid": 1000, "ip": "198.51.100.1"}, now=T0)
+
+    def ids(self, pl, default_only=False):
+        return [i["id"] for i in pl["items"] if not default_only or (i["available"] and i["default"])]
+
+
+# ── the plan ─────────────────────────────────────────────────────────────────
+class Plan(Isolated):
+    def test_everything_of_an_ordinary_account_in_order(self):
+        pl = self.plan()
+        self.assertIsNone(pl["refusal"])
+        self.assertEqual(self.ids(pl), ["freeze", "lock", "keys:/home/alice/.ssh/authorized_keys", "group:docker",
+                                        "group:sudo", "sudoers:/etc/sudoers.d/90-alice", "sudo_cache",
+                                        "origin:203.0.113.9", "linger", "kill"])
+        self.assertEqual(self.ids(pl, True)[-1], "linger")    # ending its processes is never by default
+        self.assertNotIn("group:audio", self.ids(pl))         # only groups with power
+
+    def test_root_a_system_account_that_cannot_log_in_and_no_account(self):
+        for name, want in (("root", "uid 0"), ("www-data", "no puede entrar"), ("nobody", "no hay ninguna cuenta"),
+                           ("bad name!", "no es un nombre")):
+            with self.subTest(name):
+                self.assertIn(want, self.plan(name)["refusal"])
+
+    def test_an_account_services_run_as_is_not_frozen_or_locked(self):
+        self.services["alice"] = ["web.service"]
+        pl = self.plan()
+        by = {i["id"]: i for i in pl["items"]}
+        for k in ("freeze", "lock"):
+            self.assertFalse(by[k]["available"])
+            self.assertIn("web.service", by[k]["why_not"])
+        self.assertNotIn("kill", by)
+        self.assertNotIn("linger", by)
+        self.assertTrue(by["keys:/home/alice/.ssh/authorized_keys"]["available"])
+
+    def test_a_system_account_with_a_shell_keeps_its_processes(self):
+        pl = self.plan("backup")
+        by = {i["id"]: i for i in pl["items"]}
+        self.assertFalse(by["lock"]["available"])
+        self.assertIn("uid 34", by["lock"]["why_not"])
+
+    def test_the_last_administrator_is_said_and_never_chosen_by_default(self):
+        self.last_admin = True
+        pl = self.plan()
+        by = {i["id"]: i for i in pl["items"]}
+        self.assertEqual(by["lock"]["danger"], "last_admin")
+        self.assertEqual(by["group:sudo"]["danger"], "last_admin")
+        self.assertIsNone(by["group:docker"]["danger"])
+        self.assertNotIn("lock", self.ids(pl, True))
+        self.assertTrue(any("última cuenta" in n for n in pl["notes"]))
+
+    def test_your_own_account_and_your_session(self):
+        pl = self.plan(me={"user": "alice", "loginuid": 1001, "ip": None})
+        by = {i["id"]: i for i in pl["items"]}
+        self.assertEqual(by["freeze"]["danger"], "own_session")
+        self.assertEqual(by["lock"]["danger"], "self")
+        self.assertEqual(by["kill"]["danger"], "own_session")
+        self.assertTrue(any("estás usando" in n for n in pl["notes"]))
+
+    def test_an_address_arx_never_blocks_is_not_available(self):
+        self.origins = ["203.0.113.9", "10.0.0.5"]
+        self.protected = {"10.0.0.5": "it is a network you trust"}
+        by = {i["id"]: i for i in self.plan()["items"]}
+        self.assertTrue(by["origin:203.0.113.9"]["available"])
+        self.assertFalse(by["origin:10.0.0.5"]["available"])
+
+    def test_the_preview_says_it_all_and_changes_nothing(self):
+        self.last_admin = True
+        text = contain.preview_text(self.plan())
+        self.assertIn("no se ha cambiado nada", text)
+        self.assertIn("[ ] lock", text)
+        self.assertIn("[x] group:docker", text)
+        self.assertIn("--accept-lockout", text)
+        self.assertIn("no se puede deshacer", text)
+        self.assertEqual(self.recorded, [])
+
+
+class Choosing(Isolated):
+    def test_named_items_and_kinds(self):
+        pl = self.plan()
+        got, problems = contain.chosen(pl, ["keys", "group", "nothing"])
+        self.assertEqual([i["id"] for i in got], ["keys:/home/alice/.ssh/authorized_keys", "group:docker",
+                                                  "group:sudo"])
+        self.assertTrue(any("nothing" in p for p in problems))
+
+    def test_what_locks_you_out_needs_its_name_and_the_acceptance(self):
+        self.last_admin = True
+        pl = self.plan()
+        self.assertNotIn("lock", [i["id"] for i in contain.chosen(pl, None)[0]])
+        got, problems = contain.chosen(pl, ["lock"])
+        self.assertTrue(problems)
+        got, problems = contain.chosen(pl, ["lock"], accept_lockout=True)
+        self.assertEqual(([i["id"] for i in got], problems), (["lock"], []))
+
+    def test_what_is_not_available_cannot_be_named(self):
+        self.services["alice"] = ["web.service"]
+        got, problems = contain.chosen(self.plan(), ["lock"], accept_lockout=True)
+        self.assertEqual(got, [])
+        self.assertTrue(problems)
+
+
+# ── applying ─────────────────────────────────────────────────────────────────
+class Applying(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        kept = quarantine.Kept("/var/lib/arx/vault/q-1-authorized_keys")
+        kept.how = "moved"
+        patches = [
+            mock.patch.object(accounts_lock, "_lock_account",
+                              side_effect=lambda u, f, allow_uid0=False, allow_last_admin=False:
+                              self.calls.append(("lock", u, allow_last_admin)) or (True, "locked")),
+            mock.patch.object(quarantine, "quarantine_file",
+                              side_effect=lambda p, **k: self.calls.append(("quarantine", p)) or kept),
+            mock.patch.object(quarantine, "restore_quarantined",
+                              side_effect=lambda q: self.calls.append(("restore", q)) or "restaurado"),
+            mock.patch.object(actuators.REGISTRY["user_freeze"], "apply",
+                              side_effect=lambda rv: self.calls.append(("freeze", rv["slice"])) or True),
+            mock.patch.object(actuators.REGISTRY["gpasswd"], "apply",
+                              side_effect=lambda rv: self.calls.append(("gpasswd", rv["group"])) or True),
+            mock.patch.object(actuators.REGISTRY["linger"], "apply",
+                              side_effect=lambda rv: self.calls.append(("linger", rv["user"])) or True),
+            mock.patch.object(accounts_lock, "_block_origin",
+                              side_effect=lambda ip, u, cfg, **k: self.calls.append(("origin", ip)) or "bloqueada"),
+            mock.patch.object(contain, "_run", return_value=(True, "")),
+            mock.patch("arx.runcmd.tool", return_value="/usr/sbin/visudo"),
+            mock.patch.object(contain, "_refresh_gate", side_effect=lambda: self.calls.append(("gate",))),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_default_items_in_order_each_one_undoable(self):
+        pl = self.plan()
+        items, _p = contain.chosen(pl, None)
+        rep = contain.apply(pl, items, "mauricio", {}, now=T0)
+        self.assertTrue(all(d["ok"] for d in rep["done"]), rep)
+        self.assertEqual([c[0] for c in self.calls], ["freeze", "lock", "quarantine", "gpasswd", "gpasswd",
+                                                      "quarantine", "origin", "linger", "gate"])
+        self.assertFalse(os.path.exists(os.path.join(self.d, "ts", "alice")))
+        tools = sorted(b["revert"]["tool"] for b in blocking._load_blocks())
+        self.assertEqual(tools, ["gpasswd", "gpasswd", "linger", "user_freeze"])
+        rec = contain.load()["alice"]
+        self.assertEqual(rec["by"], "mauricio")
+        self.assertIn("quarantine:q-1-authorized_keys", rec["items"][2]["undo"])
+        self.assertEqual(self.recorded[-1]["kind"], "account_contained")
+        ids = {u["id"] for u in blocking.undoable()}
+        self.assertTrue(ids)                                    # in arx undo
+
+    def test_sudoers_that_breaks_sudo_comes_back_at_once(self):
+        pl = self.plan()
+        with mock.patch.object(contain, "_run", return_value=(False, "parse error")):
+            rep = contain.apply(pl, [i for i in pl["items"] if i["kind"] == "sudoers"], "m", {}, now=T0)
+        self.assertFalse(rep["done"][0]["ok"])
+        self.assertIn(("restore", "q-1-authorized_keys"), self.calls)
+
+    def test_the_last_admin_only_when_accepted(self):
+        self.last_admin = True
+        pl = self.plan()
+        items, _ = contain.chosen(pl, ["lock"], accept_lockout=True)
+        contain.apply(pl, items, "m", {}, now=T0)
+        self.assertIn(("lock", "alice", True), self.calls)
+
+    def test_one_item_failing_does_not_stop_the_rest(self):
+        pl = self.plan()
+        with mock.patch.object(actuators.REGISTRY["gpasswd"], "apply", side_effect=OSError("boom")):
+            rep = contain.apply(pl, contain.chosen(pl, None)[0], "m", {}, now=T0)
+        by = {d["id"]: d["ok"] for d in rep["done"]}
+        self.assertFalse(by["group:docker"])
+        self.assertTrue(by["linger"])
+
+    def test_undo_all_puts_back_what_is_in_force(self):
+        pl = self.plan()
+        contain.apply(pl, contain.chosen(pl, ["keys", "group", "lock"])[0], "m", {}, now=T0)
+        with mock.patch.object(accounts_lock, "unlock_account", side_effect=lambda u: self.calls.append(("unlock", u))
+                               or "usermod -U"), \
+                mock.patch.object(actuators, "_apply_revert", side_effect=lambda rv: self.calls.append(
+                    ("revert", rv["tool"], rv.get("group"))) or "ok"), \
+                mock.patch("arx.modules.response._base._is_linux_root", return_value=True):
+            out = contain.undo_all("alice", "m")
+        self.assertTrue(all(ok for _i, ok, _m in out), out)
+        self.assertIn(("unlock", "alice"), self.calls)
+        self.assertIn(("restore", "q-1-authorized_keys"), self.calls)
+        self.assertEqual(sorted(c[2] for c in self.calls if c[0] == "revert"), ["docker", "sudo"])
+        self.assertEqual(blocking._load_blocks(), [])
+        self.assertNotIn("alice", contain.load())
+        self.assertEqual(self.recorded[-1]["kind"], "account_released")
+
+
+# ── the new tools ────────────────────────────────────────────────────────────
+class Tools(Isolated):
+    def test_the_user_slice_freezes_and_thaws(self):
+        from arx.modules.response import freezer
+        fs = os.path.join(self.d, "cg")
+        os.makedirs(os.path.join(fs, "user.slice", "user-1001.slice"))
+        Path(fs, "user.slice", "user-1001.slice", "cgroup.freeze").write_text("0")
+        a = actuators.REGISTRY["user_freeze"]
+        rv = {"tool": "user_freeze", "uid": 1001, "slice": "user.slice/user-1001.slice"}
+        with mock.patch.object(freezer, "CGROUP_FS", fs):
+            self.assertTrue(a.apply(rv))
+            self.assertEqual(a.applied({}, rv)[0], True)
+            self.assertIn("1001", a.revert(rv))
+            self.assertEqual(Path(fs, "user.slice", "user-1001.slice", "cgroup.freeze").read_text(), "0")
+            for bad in ({**rv, "uid": 0, "slice": "user.slice/user-0.slice"}, {**rv, "slice": "system.slice"},
+                        {**rv, "slice": "user.slice/user-1001.slice/../../system.slice"}):
+                self.assertFalse(a.apply(bad))     # never the system's processes
+
+    def test_gpasswd_only_for_that_same_account(self):
+        a = actuators.REGISTRY["gpasswd"]
+        runs = []
+        with mock.patch("arx.runcmd.tool", return_value="/usr/bin/gpasswd"), \
+                mock.patch("arx.runcmd.run", side_effect=lambda argv, **k: runs.append(argv) or
+                           mock.Mock(returncode=0)), \
+                mock.patch.object(actuators, "note_own_write"):
+            self.assertTrue(a.apply({"tool": "gpasswd", "user": "alice", "uid": 1001, "group": "docker"}))
+            self.assertIn("docker", a.revert({"tool": "gpasswd", "user": "alice", "uid": 1001, "group": "docker"}))
+            self.assertFalse(a.apply({"tool": "gpasswd", "user": "alice", "uid": 999, "group": "docker"}))
+            self.assertFalse(a.apply({"tool": "gpasswd", "user": "alice; rm", "uid": 1001, "group": "docker"}))
+        self.assertEqual(runs, [["gpasswd", "-d", "alice", "docker"], ["gpasswd", "-a", "alice", "docker"]])
+
+    def test_linger_and_the_last_admin_lock(self):
+        runs = []
+        with mock.patch("arx.runcmd.tool", return_value="/usr/bin/loginctl"), \
+                mock.patch("arx.runcmd.run", side_effect=lambda argv, **k: runs.append(argv) or
+                           mock.Mock(returncode=0)):
+            a = actuators.REGISTRY["linger"]
+            self.assertTrue(a.apply({"tool": "linger", "user": "alice"}))
+            self.assertIn("alice", a.revert({"tool": "linger", "user": "alice"}))
+        self.assertEqual(runs, [["loginctl", "disable-linger", "alice"], ["loginctl", "enable-linger", "alice"]])
+
+    def test_the_account_lock_refuses_the_last_admin_unless_a_person_named_it(self):
+        self.last_admin = True
+        with mock.patch.object(accounts_lock, "_shadow_state", return_value=(False, "")), \
+                mock.patch("arx.runcmd.tool", return_value="/usr/sbin/usermod"), \
+                mock.patch("arx.modules.response.policy._out_of_bounds", return_value=set()):
+            ok, msg = accounts_lock._lock_account("alice", {"kind": "account_contained"})
+            self.assertFalse(ok)
+            self.assertIn("última", msg)
+            with mock.patch("arx.modules.response.policy._intend_block", return_value=None):
+                ok, msg = accounts_lock._lock_account("alice", {"kind": "account_contained"}, allow_last_admin=True)
+            self.assertNotIn("última", msg)        # past the check (here it stops at the record on disk)
+
+
+class Sudoers(unittest.TestCase):
+    def test_own_and_shared(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(f"{d}/etc/sudoers.d")
+        Path(d, "etc/sudoers").write_text("root ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n")
+        Path(d, "etc/sudoers.d/90-alice").write_text("# lab\nalice ALL=(ALL) NOPASSWD: ALL\n")
+        Path(d, "etc/sudoers.d/91-team").write_text("alice, bob ALL=(root) /usr/bin/apt\n")
+        Path(d, "etc/sudoers.d/92-bob").write_text("bob ALL=(ALL) ALL\n")
+        own, shared = contain._sudoers_of("alice", root=d)
+        self.assertEqual(own, [f"{d}/etc/sudoers.d/90-alice"])
+        self.assertEqual(shared, [f"{d}/etc/sudoers.d/91-team"])
+
+
+# ── the command and the channel ──────────────────────────────────────────────
+class Command(Isolated):
+    def run_cli(self, *a, **k):
+        out = io.StringIO()
+        with mock.patch.object(contain, "_is_root", return_value=True), redirect_stdout(out), \
+                mock.patch.object(contain, "requester", return_value={"user": "admin", "loginuid": 1000, "ip": None}):
+            rc = contain.cli(*a, **k)
+        return rc, out.getvalue()
+
+    def test_the_list_by_default_and_nothing_changes(self):
+        with mock.patch.object(contain, "apply") as ap:
+            rc, out = self.run_cli("alice")
+        self.assertEqual(rc, 0)
+        self.assertIn("no se ha cambiado nada", out)
+        ap.assert_not_called()
+
+    def test_apply_asks_and_needs_an_arx_account(self):
+        with mock.patch.object(contain, "apply") as ap:
+            rc, out = self.run_cli("alice", do_apply=True, ask=lambda q: "n", authorize=lambda p, a: "m")
+            self.assertEqual(rc, 1)
+            ap.assert_not_called()
+            rc, out = self.run_cli("alice", do_apply=True, yes=True, authorize=lambda p, a: None)
+            self.assertEqual(rc, 1)
+            ap.assert_not_called()
+            ap.return_value = {"done": [{"id": "lock", "ok": True, "done": "x"}], "stamp": "s"}
+            asked = []
+            rc, out = self.run_cli("alice", do_apply=True, ask=lambda q: "s",
+                                   authorize=lambda p, a: asked.append((p, a)) or "mauricio")
+        self.assertEqual(rc, 0)
+        self.assertEqual(asked[0][0], "decide")
+        self.assertIn("users contain alice", asked[0][1])
+        self.assertEqual(ap.call_args.args[2], "mauricio")
+
+    def test_observe_only_applies_nothing(self):
+        with mock.patch.object(contain, "apply") as ap:
+            rc, out = self.run_cli("alice", do_apply=True, yes=True, authorize=lambda p, a: "m",
+                                   cfg={"observe_only": True})
+        self.assertEqual(rc, 1)
+        self.assertIn("modo de prueba", out)
+        ap.assert_not_called()
+
+    def test_root_only_and_json(self):
+        with mock.patch.object(contain, "_is_root", return_value=False), redirect_stdout(io.StringIO()):
+            self.assertEqual(contain.cli("alice"), 2)
+        out = io.StringIO()
+        with mock.patch.object(contain, "_is_root", return_value=True), mock.patch("sys.stdout", out), \
+                mock.patch.object(contain, "requester", return_value={"user": None, "loginuid": None, "ip": None}):
+            contain.cli("alice", as_json=True)
+        self.assertEqual(json.loads(out.getvalue())["user"], "alice")
+
+    def test_the_parser(self):
+        from arx import cli
+        a = cli.build_parser().parse_args(["users", "contain", "alice", "--apply", "--items", "lock,keys",
+                                           "--accept-lockout"])
+        self.assertEqual((a.uaction, a.account, a.apply, a.items, a.accept_lockout), ("contain", "alice", True,
+                                                                                      "lock,keys", True))
+
+
+class Telegram(Isolated):
+    def test_the_plan_then_with_the_code(self):
+        from arx.modules import response, telegram
+        with mock.patch.object(response, "record"):
+            with mock.patch.object(contain, "apply") as ap:
+                text = telegram.handle_text("/contener alice", {})
+                self.assertIn("/contener alice <código>", text)
+                ap.assert_not_called()
+                with mock.patch.object(telegram, "_check_code", return_value="No se ha hecho nada: código."):
+                    self.assertIn("No se ha hecho", telegram.handle_text("/contain alice 123456", {}))
+                ap.assert_not_called()
+                ap.return_value = {"done": [{"id": "lock", "ok": True, "done": "x"}]}
+                with mock.patch.object(telegram, "_check_code", return_value=None) as cc, \
+                        mock.patch.object(telegram, "_may", return_value=None):
+                    text = telegram.handle_text("/contain alice 123456", {})
+                cc.assert_called_once()
+                self.assertEqual(cc.call_args.args[2], "decide")
+                self.assertIn("contenida", text)
+                ap.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

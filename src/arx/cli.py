@@ -828,6 +828,11 @@ def cmd_users(args: argparse.Namespace) -> int:
     ua = getattr(args, "uaction", None)
     if ua == "explain":
         return users.explain_cli(args.account, ai=not args.no_ai, as_json=getattr(args, "json", False))
+    if ua == "contain":   # 0.1.3 (F3): contain an account, after seeing the list, everything reversible
+        from arx.modules import contain
+        return contain.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes,
+                           accept_lockout=args.accept_lockout, undo=args.undo, as_json=getattr(args, "json", False),
+                           authorize=lambda perm, action: _account_ok(perm, action))
     if ua in ("actions", "retention", "expired"):   # 0.1.3 (F2): what each account did, and its retention
         from arx.modules import actionlog
         if ua == "actions" and args.verify:
@@ -1194,6 +1199,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ue.add_argument("account", help=tr("the account name"))
     p_ue.add_argument("--no-ai", action="store_true", help=tr("Arx's template, without asking the AI"))
     p_ue.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    # 0.1.3 (F3): contain an account
+    p_uc = usub.add_parser("contain", help=tr("contain an account: freeze its sessions, lock it, take its SSH keys, "
+                                              "groups and sudo rules away, block where it logs in from; shows the "
+                                              "list first and everything can be undone"))
+    p_uc.add_argument("account", help=tr("the account name"))
+    p_uc.add_argument("--apply", action="store_true", help=tr("do it (asks for your Arx account); without it, only "
+                                                              "the list"))
+    p_uc.add_argument("--items", default=None, metavar="ID,ID", help=tr("only these items of the list (their id or "
+                                                                        "their kind)"))
+    p_uc.add_argument("--yes", action="store_true", help=tr("do not ask for the confirmation (the Arx account, yes)"))
+    p_uc.add_argument("--accept-lockout", action="store_true",
+                      help=tr("also what could lock you out (the last administrator, your own account), if named"))
+    p_uc.add_argument("--undo", action="store_true", help=tr("put back what is still in force of its containment"))
+    p_uc.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
     # 0.1.3 (F2): the per-account action log
     p_ua = usub.add_parser("actions", help=tr("what an account did on this server, with how sure Arx is (strong or "
                                               "weak); without an account, a line per account"))

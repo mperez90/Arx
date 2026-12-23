@@ -34,6 +34,7 @@ HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
            "/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n"
+           "/contain <account>: what containing it would do · /contain <account> <code>: do it\n"
            "What loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from "
            "somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked "
            "from the console\n"
@@ -44,7 +45,7 @@ HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
 _ALIASES = {"/ayuda": "/help", "/estado": "/status", "/hallazgos": "/findings", "/pendientes": "/pending",
             "/informe": "/report", "/callar": "/mute", "/autorizar": "/authorize", "/desbloquear": "/unlock",
             "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume",
-            "/confirmar": "/confirm"}
+            "/confirmar": "/confirm", "/contener": "/contain"}
 _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True}
 
 
@@ -437,6 +438,17 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         if problem:
             return problem
         return confirm.run(args[0], via="telegram", by=_by(), now=now)[1]
+    if cmd == "/contain":   # 0.1.3 (F3, decision 4): contain an account from the chat, always with the second factor
+        from arx.modules import contain
+        if len(args) == 1:
+            return contain.telegram(args[0], None, _by(), cfg)
+        if len(args) != 2:
+            return tr("Usage: /contain <account> [<6-digit code>]")
+        problem = _check_code(args[1], now, "decide")
+        if problem:
+            return problem
+        response.record({"kind": "telegram_command", "detail": f"/contain {redact.printable(args[0])}", "by": _by()})
+        return contain.telegram(args[0], args[1], _by(), cfg)
     if cmd not in ("/authorize", "/unlock", "/accept", "/mode", "/pause"):
         return tr("I don't know that command. ") + tr(HELP)
     if len(args) != 2:

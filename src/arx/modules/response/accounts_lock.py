@@ -299,7 +299,7 @@ def _session_plan(reason: str) -> dict:
             "action": tr("block the origin IP and close that session (the account itself is not locked)")}
 
 
-def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[bool, str]:
+def _lock_account(user: str, finding: dict, allow_uid0: bool = False, allow_last_admin: bool = False) -> tuple[bool, str]:
     """Bloquea los accesos NUEVOS de una cuenta y devuelve (bloqueada, explicación).
 
     `usermod -L` solo bloquea la contraseña: una llave SSH sigue entrando (comprobado con
@@ -339,7 +339,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     if state is None:
         return False, tr("could not read the state of '{user}' in /etc/shadow: not locked",
                          user=user)
-    if _leaves_no_admin(user):
+    if _leaves_no_admin(user) and not allow_last_admin:   # 0.1.3 (F3): a person who was told and named it, yes
         return False, (tr("'{user}' is the last admin account with access: locking it would lock "
                           "you out of the server. Not locked", user=user))
     was_locked, expire = state
