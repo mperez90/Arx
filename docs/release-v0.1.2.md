@@ -174,7 +174,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   by accounts is now what the gate holds, and the 15-minute permit of `arx authorize-upgrade` lives in the gate's
   memory instead of a file signed with a key root could read. Upgrading still needs nothing.
 - **Wrong codes on one channel no longer lock the account everywhere.** Failures count per account and per channel
-  (per device for `arx remote`), with exponential backoff: three free tries, then 30 s, 1, 2, 4… up to 15 minutes. At
+  (per device for `arx remote`), with exponential backoff: three free tries (per account: the
+  terminal and its devices share them), then 30 s, 1, 2, 4… up to 15 minutes. At
   most 100 failures in 30 days per remote channel; then that channel closes for that account and
   `sudo arx account reopen <name> <channel>` reopens it. The server's own terminal never closes. The gate decides which
   channel an attempt belongs to, by the process that asks.
