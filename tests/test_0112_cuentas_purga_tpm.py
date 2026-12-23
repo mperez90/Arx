@@ -307,6 +307,24 @@ class TheAnchorsMap(unittest.TestCase):
         self.assertEqual(sorted(g.ids), ["anchors", "episode", "files", "who"])
 
 
+class ThePackageOfArxRunning(unittest.TestCase):
+    def test_dnf_run_by_its_interpreter_with_options_counts(self):
+        """AlmaLinux 10: `/usr/bin/python3 -s /bin/dnf -y -q remove arx`."""
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proc = os.path.join(d, "proc")
+        for pid, argv in ((30, ["/usr/bin/python3", "-s", "/bin/dnf", "-y", "-q", "remove", "arx"]),
+                          (31, ["/usr/bin/python3", "-s", "/tmp/dnf-like.py", "arx"])):
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), "cmdline"), "wb") as f:
+                f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+        self.assertTrue(selfprotect.package_transaction(proc))
+        shutil.rmtree(os.path.join(proc, "30"))
+        self.assertFalse(selfprotect.package_transaction(proc))                    # otro programa: no cuenta
+
+
 class TheNextGateOfThisBoot(_WithTPM, _Gate):
     """Sin estado, en el mismo arranque: el traspaso decide antes que el contador."""
 

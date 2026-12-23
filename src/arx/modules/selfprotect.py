@@ -7897,6 +7897,9 @@ def package_transaction(proc: str = "/proc") -> bool:
         if not argv:
             continue
         names = {os.path.basename(a) for a in argv[:2]}
+        if os.path.basename(argv[0]).startswith(("python", "platform-python")):
+            # dnf y yum en las de Red Hat: `python3 -s /usr/bin/dnf …` (el programa, tras las opciones del intérprete)
+            names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
         if not names & set(PKG_TOOLS):
             continue
         if any(re.search(r"(?:^|[/_\s])arx(?:[_.\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
