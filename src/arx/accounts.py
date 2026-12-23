@@ -34,9 +34,9 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import unicodedata
-from pathlib import Path
 
 from arx import config, obstime, sshsig, throttle, totp
 from arx.i18n import lang, tr
@@ -49,6 +49,8 @@ PW_MIN, PW_MAX = 12, 128
 DISPLAY_MAX = 64
 TOTP_FAILS_MAX = 5   # intentos de un código de alta antes de anular la invitación
 LOCAL = "local"      # el canal de la terminal del servidor (root): su propio contador, sin tope duro
+UNKNOWN = "unknown"  # todo canal que el gate no reconoce: un solo contador para todos, con el tope de los remotos
+FAILS_MAX = 64       # canales con contador propio por cuenta; los que pasen de ahí, al de los no reconocidos
 SEED_WORDS = 12
 TRANSFER_TTL_S = 24 * 3600
 EMERGENCY_WAIT_S = 72 * 3600
@@ -85,6 +87,9 @@ def load() -> dict:
 def _save(d: dict, vouch: bool = True) -> None:
     if vouch:
         vouch_base("accounts", d)
+    for a in (d.get("accounts") or {}).values():
+        if isinstance(a, dict) and ("fails" in a or "locked_until" in a):   # el bloqueo único de la 0.1.1.1
+            _settle(a, obstime.reading())
     config.write_json(_path(), d)
 
 
@@ -103,13 +108,13 @@ _BASE: dict = {}    # (fichero, id del diccionario que devolvió la lectura) →
 def read_with_base(path, default=None):
     """(config.read_json, los bytes leídos, ¿son los mismos de los que salió?)."""
     try:
-        raw = Path(path).read_bytes()
+        raw, size = config._read_bounded(path)
     except OSError:
-        raw = None
+        raw, size = None, None
     d = config.read_json(path, {} if default is None else default)
     try:
-        same = raw is None or config._parse(raw) == d
-    except ValueError:
+        same = raw is None or config._parse_for(path, raw, size) == d   # con el mismo cargador que read_json
+    except (ValueError, RecursionError):
         same = False
     return d, raw, same
 
@@ -211,6 +216,15 @@ def exist() -> bool:
     superadmin queda la marca `accounts_since` en la configuración: si accounts.json desaparece o se daña, esto sigue
     siendo verdad y no se autoriza nada (revisión rc14, pista D, B3: la palabra volvía a valer en silencio)."""
     return bool(load()["accounts"]) or bool((config.load_config() or {}).get("accounts_since"))
+
+
+def _no_account(name: str, active: bool = False) -> str:
+    """«No existe esa cuenta», o, si el fichero de cuentas no está o no se lee (dañado, o no escrito como lo lee Arx),
+    cómo volver a tenerlo desde lo que tiene el gate."""
+    if lost():
+        return tr("the accounts file is missing or cannot be read (/etc/arx/accounts.json): rebuild it from what "
+                  "self-protection holds:  sudo arx protect revert")
+    return tr("no active account {name}", name=name) if active else tr("no account {name}", name=name)
 
 
 def lost() -> bool:
@@ -370,6 +384,15 @@ class Unsaved(Exception):
     """No se pudo apuntar en disco algo que impide repetir o adivinar: lo que dependía de ello no se hace."""
 
 
+def _clocks(now: float | None, seen=None) -> tuple[float, tuple | float]:
+    """Los dos relojes de una comprobación: la hora de pared (códigos TOTP, desafíos e invitaciones, que llevan hora) y el
+    tiempo observado (las esperas y la ventana de fallos: arx.throttle), que un cambio de hora no mueve. Con `now` dado y
+    sin `seen`, ese número vale para los dos."""
+    if seen is None:
+        seen = obstime.reading() if now is None else now
+    return (_now() if now is None else now), seen
+
+
 def _persist(d: dict) -> bool:
     """Guarda accounts.json. False (y un aviso en el registro, si se puede) si el disco no lo acepta."""
     try:
@@ -465,7 +488,7 @@ def _mem_spend(name: str, counter: int) -> None:
     box[key] = max(int(box.get(key, -1)), int(counter))
 
 
-def _mem_fail(name: str, channel: str, now: float, saved: bool) -> None:
+def _mem_fail(name: str, channel: str, seen, saved: bool, a: dict) -> None:
     """Un fallo que el disco no aceptó se recuerda aquí; si el disco lo aceptó, manda el disco (y lo de aquí sobra:
     así `arx account reopen` reabre de verdad también en el proceso del guardián)."""
     box, key = _MEM["fails"], (_ident(name), channel)
@@ -474,11 +497,19 @@ def _mem_fail(name: str, channel: str, now: float, saved: bool) -> None:
         return
     if key not in box and len(box) >= MEM_MAX:
         box.pop(next(iter(box)))
-    throttle.fail(box.setdefault(key, {}), now)
+    e = box.setdefault(key, {})
+    # los intentos libres de la cuenta, con los que ya están apuntados en el disco
+    others = {**{c: x for c, x in (a.get("throttle") or {}).items() if c != channel},
+              **{f"mem|{c}": x for (who, c), x in box.items()
+                 if who == key[0] and not _keeps_its_own(c)}}
+    throttle.fail(e, seen, _free_spent(others, channel, e, seen))
 
 
-def _mem_blocked(name: str, channel: str, now: float) -> tuple[str, int] | None:
-    return throttle.blocked(_MEM["fails"].get((_ident(name), channel)), now, hard=channel != LOCAL)
+def _mem_blocked(name: str, channel: str, seen) -> tuple[str, int] | None:
+    e = _MEM["fails"].get((_ident(name), channel))
+    if e:
+        throttle.rebase(e, seen)
+    return throttle.blocked(e, seen, hard=channel != LOCAL)
 
 
 def _mem_ok(name: str, channel: str) -> None:
@@ -508,6 +539,42 @@ def _blocked_text(name: str, channel: str, block: tuple[str, int]) -> str:
               "from a known device is not waiting)", name=name, t=_wait_text(left))
 
 
+def _old_fails(a: dict, seen) -> dict | None:
+    """Los fallos de una cuenta de la 0.1.1.1 (uno para todos los canales: `fails` seguidos y `locked_until`), como una
+    entrada de ahora, o None si no lleva. `locked_until` es una hora de pared: lo que falte para ella, y como mucho CAP_S,
+    es lo que se espera en el tiempo de `seen`; la que ya pasó (la 0.1.1.1 la dejaba escrita) no espera."""
+    n, until = a.get("fails"), a.get("locked_until")
+    n = min(n, throttle.WINDOW_MAX) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+    left = until - _now() if isinstance(until, (int, float)) else 0
+    return throttle.fresh(seen, streak=n, wait=left) if n or left > 0 else None
+
+
+def _settle(a: dict, seen) -> bool:
+    """Los contadores de una cuenta, en el tiempo de ahora: lo que llevara de la 0.1.1.1 pasa a la terminal (la vía por la
+    que se entra al servidor) y sale del fichero; lo de otra época, throttle.rebase. True si cambió algo: hay que
+    guardarlo."""
+    old = _old_fails(a, seen)
+    changed = any([a.pop(k, None) is not None for k in ("fails", "locked_until")])
+    if old:
+        throttle.join(_entry(a, LOCAL), old, seen)
+    box = a.get("throttle")
+    for e in box.values() if isinstance(box, dict) else ():
+        if isinstance(e, dict) and throttle.rebase(e, seen):
+            changed = True
+    return changed
+
+
+def fails_in_file(a, seen) -> dict:
+    """Los contadores que una cuenta lleva en accounts.json (los de la 0.1.1.1 y los de un servidor sin gate), por canal y en
+    el tiempo de `seen`: para el gate que se hace cargo de ella sin estado suyo de antes."""
+    if not isinstance(a, dict):
+        return {}
+    mine = json.loads(json.dumps({k: a.get(k) for k in ("throttle", "fails", "locked_until")}, default=str))
+    _settle(mine, seen)
+    return {c: e for c, e in (mine.get("throttle") or {}).items()
+            if isinstance(e, dict) and (e.get("streak") or e.get("until") or e.get("days"))}
+
+
 def _entry(a: dict, channel: str) -> dict:
     """El estado de fallos de esa cuenta por ese canal (revisión 0.1.2, 01-M1: uno por canal, nunca compartido)."""
     box = a.get("throttle")
@@ -519,19 +586,40 @@ def _entry(a: dict, channel: str) -> dict:
     return e
 
 
-def _note_failure(name: str, channel: str, e: dict, now: float) -> list[tuple]:
+def _keeps_its_own(channel) -> bool:
+    """¿Un canal del guardián, con sus propios intentos libres? También si lleva detrás a quién («telegram:7»)."""
+    return str(channel).split(":", 1)[0] in CHANNELS
+
+
+def _free_spent(box: dict, channel: str, mine: dict, seen) -> int:
+    """Los intentos libres de una cuenta (`box`: sus contadores) que ya se gastaron por otro camino. Los comparten la
+    terminal, los equipos de `arx remote` y los canales que no se reconocen: una misma orden del servidor puede pasar por
+    los tres. Telegram y la consola, que atiende el guardián, llevan los suyos aparte."""
+    if _keeps_its_own(channel):
+        return 0
+    return throttle.free_spent([e for c, e in box.items() if e is not mine and not _keeps_its_own(c)], seen)
+
+
+def _note_failure(name: str, channel: str, a: dict, seen) -> list[tuple]:
     """Apunta un fallo. Devuelve lo que hay que registrar y avisar (fuera del cerrojo)."""
-    wait = throttle.fail(e, now)
+    _settle(a, seen)
+    e = _entry(a, channel)
+    waited = bool(e.get("until"))
+    wait = throttle.fail(e, seen, _free_spent(a["throttle"], channel, e, seen))
     out = []
-    if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
+    if channel != LOCAL and throttle.recent(e, seen) == throttle.WINDOW_MAX:
         out.append(("account_channel_closed", "crit",
                     tr("account {name}: {n} failed attempts through {channel} in {d} days; that channel is closed for "
                        "it until someone reopens it on the server", name=name, n=throttle.WINDOW_MAX, channel=channel,
                        d=throttle.WINDOW_DAYS), True))
-    elif wait and e.get("streak") in (throttle.FREE + 1, throttle.FREE + 6):   # la primera espera y la máxima
+    elif wait and (not waited or e["streak"] == throttle.FREE + 6):   # la primera espera y la máxima
         out.append(("account_locked_out", "high",
                     tr("account {name}: {n} failed attempts in a row through {channel}; next try in {t}", name=name,
-                       n=e.get("streak"), channel=channel, t=_wait_text(wait)), False))
+                       n=e.get("streak"), channel=channel, t=_wait_text(wait))
+                    if e["streak"] > throttle.FREE else
+                    tr("account {name}: a failed attempt through {channel}, and the attempts without a wait were already "
+                       "used through its other ways in; next try in {t}", name=name, channel=channel,
+                       t=_wait_text(wait)), False))
     return out
 
 
@@ -562,10 +650,10 @@ def _activate_if_pending(name: str) -> None:
 
 
 def check_code(name: str, code: str, now: float | None = None, channel: str = LOCAL,
-               perm: str | None = None) -> str | None:
+               perm: str | None = None, seen=None) -> str | None:
     """None si el código de esa cuenta vale (y lo gasta); si no, por qué. Los fallos cuentan por (cuenta, canal): un
-    canal en espera no afecta a los demás, y un código rechazado por la espera no se gasta."""
-    now = _now() if now is None else now
+    canal en espera no afecta a los demás, y un código rechazado por la espera no se gasta. `seen`: _clocks."""
+    now, seen = _clocks(now, seen)
     notes: list[tuple] = []
     state = gate_state()
     if state == "silent":
@@ -581,10 +669,17 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         a = d["accounts"].get(name)
         if not a:
             return tr("unknown account")
+        settled = _settle(a, seen)
         e = _entry(a, channel)
-        block = throttle.blocked(e, now, hard=channel != LOCAL) or _mem_blocked(name, channel, now)
+        block = throttle.blocked(e, seen, hard=channel != LOCAL) or _mem_blocked(name, channel, seen)
         if block:
+            if settled:
+                _persist(d)
             return _blocked_text(name, channel, block)
+        if not _secret_of(name):
+            # sin el secreto de su código aquí (lo tiene el gate, que no contesta como verificador): nada que comprobar
+            # ni que contar como fallo; se dice qué falta y la orden que lo arregla
+            return _gate_why(name, channel, {"ok": False, "why": "secret_absent"})
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
         if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name), _boot_counter(now)):
             # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo. Revisión B1: tampoco vale un código
@@ -592,7 +687,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
             return USED_TEXT()
         failed = counter is None
         if failed:
-            notes = _note_failure(name, channel, e, now)
+            notes = _note_failure(name, channel, a, seen)
         else:
             a["totp_counter"] = counter
             _mem_spend(name, counter)                 # gastado en este proceso, se pueda apuntar en disco o no
@@ -602,7 +697,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
                 a["status"] = "active"
         saved = _persist(d)
         if failed:
-            _mem_fail(name, channel, now, saved)
+            _mem_fail(name, channel, seen, saved, a)
     if failed:
         _tell(name, channel, notes)
         return tr("wrong or already used code")
@@ -619,7 +714,7 @@ def reopen(name: str, channel: str | None = None) -> tuple[bool, str]:
         d = load()
         a = d["accounts"].get(name)
         if not a:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         box = a.get("throttle") if isinstance(a.get("throttle"), dict) else {}
         gone = [c for c in box if channel is None or c == channel or _channel_kind(c) == channel]
         for c in gone:
@@ -692,7 +787,7 @@ def key_add(name: str, line: str, label: str = "", pin: bool = False) -> tuple[b
         d = load()
         a = d["accounts"].get(name)
         if not a or a.get("status") not in ("active", "pending"):
-            return False, tr("no active account {name}", name=name)
+            return False, _no_account(name, active=True)
         for other, oa in d["accounts"].items():
             if any(x.get("blob") == k["blob"] for x in keys_of(oa)):
                 return False, tr("that key is already enrolled (account {name})", name=other)
@@ -716,7 +811,7 @@ def key_remove(name: str, kid: str) -> tuple[bool, str]:
         d = load()
         a = d["accounts"].get(name)
         if not a:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         keep = [k for k in keys_of(a) if k.get("id") != kid]
         if len(keep) == len(keys_of(a)):
             return False, tr("the account {name} has no key {id}", name=name, id=kid)
@@ -872,6 +967,29 @@ def warning(cfg: dict | None = None) -> str | None:
 
 # ── canales: Telegram y la consola hablan como UNA cuenta ────────────────────
 CHANNELS = ("telegram", "console")
+# T1: en un grupo de Telegram manda cada persona con SU cuenta: el canal «telegram:<su id de Telegram>», ligado como los
+# otros a un subadmin activo (y en la foto del gate). El chat privado sigue siendo «telegram».
+TG_PERSON = re.compile(r"telegram:[1-9][0-9]{0,19}")
+TG_SERVICE_IDS = frozenset({"1087968824", "136817688", "777000"})   # el administrador anónimo, un canal, Telegram
+
+
+def is_channel(channel: str) -> bool:
+    """¿Es un canal que se liga a una cuenta (Telegram, la consola, o una persona de Telegram)?"""
+    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def person_channels(doc: dict, name: str) -> set[str]:
+    """Los canales de persona de Telegram («telegram:<id>») ligados a esa cuenta en un documento de cuentas."""
+    return {str(c) for c, n in ((doc or {}).get("channels") or {}).items() if n == name and TG_PERSON.fullmatch(str(c))}
+
+
+def telegram_people() -> dict[str, str]:
+    """T1: {id de Telegram: cuenta} de las personas ligadas a su propia cuenta (subadmin activo)."""
+    out = {}
+    for ch in ((load().get("channels") or {}) if exist() else {}):
+        if TG_PERSON.fullmatch(str(ch)) and (name := channel_account(ch)):
+            out[ch.partition(":")[2]] = name
+    return out
 
 
 def channel_account(channel: str) -> str | None:
@@ -899,13 +1017,16 @@ def channel_hint(channel: str) -> str:
 def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     """Liga el canal a una cuenta activa. Quien lo pide ya pasó `authorize("configure", …)`. 0.1.2 (01-M2): solo a un
     subadmin (una cuenta dedicada al canal, con los permisos justos), nunca al superadmin ni a un admin."""
-    if channel not in CHANNELS:
+    if not is_channel(channel):
         return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    if TG_PERSON.fullmatch(channel) and channel.partition(":")[2] in TG_SERVICE_IDS:
+        return False, tr("{p} is a Telegram service account (an anonymous administrator, a channel or Telegram "
+                         "itself), not a person: it never gives orders to Arx", p=channel.partition(":")[2])
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
         if not a or a.get("status") != "active":
-            return False, tr("no active account {name}", name=name)
+            return False, _no_account(name, active=True)
         if a.get("role") != "subadmin":
             return False, tr("a channel acts as a dedicated subadmin account with just the permissions it needs, never "
                              "as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo "
@@ -916,6 +1037,22 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     _record("account_channel", "med", tr("{c} now acts as the account {name}", c=channel, name=name),
             account=name, channel=channel)
     return True, tr("{c} now acts as the account {name}: its codes and its permissions.", c=channel, name=name)
+
+
+def unbind_channel(channel: str) -> tuple[bool, str]:
+    """T1: deshace la ligadura de un canal (lo que quita no pide más que quien lo pide ya pasó «configure»)."""
+    if not is_channel(channel):
+        return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    with config.locked("accounts"):
+        d = load()
+        if channel not in (d.get("channels") or {}):
+            return True, tr("{c} was not linked to any account", c=channel)
+        name = d["channels"].pop(channel)
+        _save(d)
+        announce("accounts", [])
+    _record("account_channel", "med", tr("{c} no longer acts as the account {name}", c=channel, name=name),
+            account=name, channel=channel)
+    return True, tr("{c} no longer acts as the account {name}.", c=channel, name=name)
 
 
 def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
@@ -1130,7 +1267,7 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
         d = load()
         actor, target = d["accounts"].get(actor_name), d["accounts"].get(name)
         if not target:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         if not actor or not can_manage(actor, target):
             return False, tr("{actor} cannot remove {name}", actor=actor_name, name=name)
         # K2: los avales de la orden, antes de su primera escritura (también el de sus equipos de arx remote)
@@ -1336,7 +1473,7 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
         d = load()
         a = d["accounts"].get(name)
         if not a:
-            return False, tr("no account {name}", name=name), None, None
+            return False, _no_account(name), None, None
         if ent is None or not verify_pw(ent.hex(), a.get("seed")):
             a["seed_fails"] = int(a.get("seed_fails") or 0) + 1
             _persist(d)
@@ -1371,7 +1508,7 @@ def passwd(name: str, new_pw: str) -> tuple[bool, str]:
     with config.locked("accounts"):
         d = load()
         if name not in d["accounts"]:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         d["accounts"][name]["pw"] = hash_pw(new_pw)
         _save(d)
         if (bad := _took([name])):
@@ -1521,6 +1658,10 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
         if sha256 is not None:
             req["sha256"] = sha256
     r = _ask_gate(req, timeout=10.0)
+    if r is None and req.get("grant") and not config.in_service():
+        r = _announce_again(req)   # el gate no contestó (se reiniciaba): esta orden se lo repite en cuanto vuelva
+    elif r is not None and r.get("why") == "grant" and req.get("grant") and not config.in_service():
+        r = _ask_gate({**req, "relay": True}, timeout=10.0)   # ya volvió: su pase es del gate de antes (Y5)
     if config.in_service():
         for wait in ANNOUNCE_RETRY_S:
             if r is None or r.get("ok") or r.get("why") != "grant":
@@ -1531,6 +1672,27 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
         for path in sent:
             config.forget_written(path)   # tomado: lo siguiente que se anuncie es lo que se escriba después
     return r
+
+
+ANNOUNCE_WAIT_S = 60.0     # lo que una orden espera a que vuelva un gate que se reiniciaba, para repetirle su anuncio
+_sleep = time.sleep
+
+
+def _announce_again(req: dict) -> dict | None:
+    """Y5: el gate no contestó al anuncio (se estaba reiniciando). La propia orden, que tiene el pase en memoria, espera
+    a que vuelva y se lo repite: el gate nuevo acepta un pase del anterior solo de este mismo proceso (pid y arranque
+    que dejó sellados con la huella del pase). Sin fichero intermedio."""
+    until = time.monotonic() + ANNOUNCE_WAIT_S
+    told = False
+    while time.monotonic() < until:
+        if not told:
+            print(tr("Arx's gate is restarting: waiting for it to take this change…"), file=sys.stderr, flush=True)
+            told = True
+        _sleep(1.0)
+        r = _ask_gate({**req, "relay": True}, timeout=10.0)
+        if r is not None:
+            return r
+    return None
 
 
 UNTAKEN_ALARM_S = 900.0   # revisión S2: tanto tiempo sin que el gate tome lo que el guardián tiene que escribir, se dice
@@ -1728,6 +1890,15 @@ def session_auth(name: str, perm: str, action: str, ask_code, ask_key, ask=None,
 _WATCHED = {"config.json": "config", "mode.json": "mode", "pause.json": "pause"}
 
 
+_ANNOUNCED: dict = {}   # lo que contestó el gate al último anuncio automático de cada fichero (para quien escribió)
+
+
+def last_announced(key: str, forget: bool = False) -> dict | None:
+    """La respuesta del gate al último anuncio automático de config, mode o pause de este proceso (`forget`: y se
+    olvida, antes de escribir otra vez)."""
+    return _ANNOUNCED.pop(key, None) if forget else _ANNOUNCED.get(key)
+
+
 def _on_write(path) -> None:
     """Cada escritura de config.json, mode.json o pause.json hecha por un proceso que habla con el gate se le anuncia
     (config._write_observers). Las de cuentas no pasan por aquí: cada operación declara qué cuentas tocó."""
@@ -1735,7 +1906,7 @@ def _on_write(path) -> None:
     if key and _GATE["seen"] and not _GATE.get("quiet"):
         try:
             if path.parent in (config.config_dir(), config.state_dir()):
-                announce(key)
+                _ANNOUNCED[key] = announce(key)
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass
 
@@ -1784,8 +1955,12 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
         return tr("Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)")
     why = r.get("why")
     if why in ("locked", "closed"):
-        return _blocked_text(name, _channel_kind(channel), ("closed" if why == "closed" else "wait",
-                                                              int(r.get("wait") or 1)))
+        return _blocked_text(name, _channel_kind(r.get("channel") or channel),
+                             ("closed" if why == "closed" else "wait", int(r.get("wait") or 1)))
+    if why == "channel":
+        return tr("Arx's gate does not see this request come from {channel}, so it did not check the code. If Arx has "
+                  "just started, try again in a few seconds; for arx remote, check on the server that the device is "
+                  "enrolled, active and of this account:  sudo arx remote status", channel=_channel_kind(channel))
     if why == "account":
         return tr("unknown or disabled account, or it has no permission for this")
     if why == "used":
@@ -1800,6 +1975,17 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
                   "again and sign the new challenge")
     if why == "shutting_down":
         return tr("a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled")
+    if why == "pending":
+        return tr("Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing "
+                  "was counted against the account; try again in a few seconds. If it lasts:  sudo arx protect status",
+                  name=name)
+    if why == "secret_missing":
+        return tr("Arx's gate does not have the code secret of {name} and something keeps it from taking it: nothing "
+                  "was counted against the account. Look at  sudo arx protect status  and  journalctl -u arx-gate",
+                  name=name)
+    if why == "secret_absent":
+        return tr("the code secret of {name} is not here (Arx's gate keeps it and it does not answer): {fix}  ·  if it "
+                  "is lost:  sudo arx account recover {name}", name=name, fix=gate_fix())
     if why == "disk_away":
         return tr("Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for "
                   "example:  sudo mount -a)")
@@ -1875,7 +2061,7 @@ def _lost_alarm(action: str) -> None:
 
 
 def authenticate(name: str, pw: str, code: str | None, now: float | None = None, channel: str = LOCAL,
-                 sig=None, challenge: dict | None = None, perm: str | None = None) -> str | None:
+                 sig=None, challenge: dict | None = None, perm: str | None = None, seen=None) -> str | None:
     """None si la cuenta, su clave y su segundo factor valen; si no, por qué. El segundo factor es siempre obligatorio:
     no existe (ni debe existir) un camino sin autenticador (0.1.1: fuera el parámetro `need_code`, que nadie usaba).
       · el código TOTP de la cuenta (lo gasta), o
@@ -1884,41 +2070,44 @@ def authenticate(name: str, pw: str, code: str | None, now: float | None = None,
 
     Revisión 0.1.2 (01-L1): un fallo de clave cuenta para la espera igual que uno de código (antes no contaba: se podía
     probar claves sin freno), y el mensaje es el mismo falle lo que falle (antes decía cuál de los dos)."""
-    now = _now() if now is None else now
+    now, seen = _clocks(now, seen)
     wrong = tr("wrong security key or code")
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
         if not a or a.get("status") == "disabled":
             return tr("unknown or disabled account")
+        settled = _settle(a, seen)
         e = _entry(a, channel)
-        block = throttle.blocked(e, now, hard=channel != LOCAL) or _mem_blocked(name, channel, now)
+        block = throttle.blocked(e, seen, hard=channel != LOCAL) or _mem_blocked(name, channel, seen)
         if block:   # antes de calcular nada: una cuenta en espera no gasta CPU en scrypt
+            if settled:
+                _persist(d)
             return _blocked_text(name, channel, block)
         stored = a.get("pw")
         with_key = sig is not None or needs_key(a, perm)
     if not verify_pw(pw, stored):   # fuera del cerrojo: scrypt tarda
-        _auth_failed(name, channel, now)
+        _auth_failed(name, channel, seen)
         return wrong
     if with_key:
-        if not _signature_ok(name, sig, challenge, perm, now, channel):
-            _auth_failed(name, channel, now, count=False)
+        if not _signature_ok(name, sig, challenge, perm, now, channel, seen):
+            _auth_failed(name, channel, seen, count=False)
             return wrong
-    elif (why := check_code(name, code or "", now, channel=channel)):
+    elif (why := check_code(name, code or "", now, channel=channel, seen=seen)):
         return why if why in (UNSAVED_TEXT(), USED_TEXT()) else wrong
     _rehash_if_weak(name, pw, stored)
     return None
 
 
-def _auth_failed(name: str, channel: str, now: float, count: bool = True) -> None:
+def _auth_failed(name: str, channel: str, seen, count: bool = True) -> None:
     notes: list[tuple] = []
     if count:
         with config.locked("accounts"):
             d = load()
             a = d["accounts"].get(name)
             if a:
-                notes = _note_failure(name, channel, _entry(a, channel), now)
-                _mem_fail(name, channel, now, _persist(d))
+                notes = _note_failure(name, channel, a, seen)
+                _mem_fail(name, channel, seen, _persist(d), a)
     _record("account_auth_failed", "high", tr("account {name}: failed authentication through {channel}", name=name,
                                               channel=channel), account=name, channel=channel)
     _tell(name, channel, notes)
@@ -1927,7 +2116,7 @@ def _auth_failed(name: str, channel: str, now: float, count: bool = True) -> Non
 NONCES_KEPT = 8
 
 
-def _signature_ok(name: str, sig, challenge: dict | None, perm: str | None, now: float, channel: str) -> bool:
+def _signature_ok(name: str, sig, challenge: dict | None, perm: str | None, now: float, channel: str, seen) -> bool:
     """¿La firma es de una llave de la cuenta, sobre ESE desafío, a tiempo y sin repetir? Apunta el fallo si no."""
     notes: list[tuple] = []
     ok = False
@@ -1959,10 +2148,10 @@ def _signature_ok(name: str, sig, challenge: dict | None, perm: str | None, now:
             if a.get("status") == "pending":
                 a["status"] = "active"
         else:
-            notes = _note_failure(name, channel, _entry(a, channel), now)
+            notes = _note_failure(name, channel, a, seen)
         saved = _persist(d)
         if not ok:
-            _mem_fail(name, channel, now, saved)
+            _mem_fail(name, channel, seen, saved, a)
     _tell(name, channel, notes)
     return ok and saved          # un desafío cuyo uso no quedó apuntado no vale: falla cerrado
 
@@ -2052,7 +2241,7 @@ def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | 
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):
-            print(tr("No authorization word configured. Run:  arx setup"))
+            print(tr("⛔ This needs an Arx account and there is none yet: create it first:  sudo arx setup"))
             return None
         if not config.verify_word(ask_secret(tr("Authorization word: ")), cfg.get("auth_word", {})):
             print(tr("Wrong word. Nothing was done."))
@@ -2286,8 +2475,62 @@ CODE_ONLY_REMOTE = ("read", "operate")
 _REMOTE_CHANNEL = re.compile(r"remote:[0-9a-f]{8}")
 
 
+def channel_of(said) -> str:
+    """El canal que nombra una petición, con la forma de uno de los que hay (la terminal, Telegram, una persona de
+    Telegram «telegram:<id>», la consola o un equipo de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo
+    decide el gate (selfprotect.Keeper._channel)."""
+    c = str(said or LOCAL)[:40]
+    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) else UNKNOWN
+
+
+def is_telegram(channel: str) -> bool:
+    """¿Es un canal de Telegram (el chat privado o una persona de un grupo)?"""
+    return channel == "telegram" or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def _telegram_window(box: dict, seen) -> dict:
+    """Los canales de Telegram de una cuenta como uno solo: sus fallos recientes, sumados; la racha y la espera, las
+    mayores (los no reconocidos van aparte)."""
+    total: dict = {}
+    for c, e in box.items():
+        if is_telegram(c) and isinstance(e, dict):
+            throttle.join(total, e, seen)
+    return total
+
+
+def _fails_entry(box: dict, channel: str, seen) -> dict:
+    """El contador de ese canal en los de una cuenta (`box`), nuevo si no lo había. Con FAILS_MAX, sobran primero los que
+    no llevan ningún fallo reciente ni una espera; si aun así no cabe, el de los no reconocidos."""
+    if channel not in box and len(box) >= FAILS_MAX:
+        for c in [c for c, e in box.items() if not isinstance(e, dict)
+                  or not (throttle.recent(e, seen) or throttle.blocked(e, seen))]:
+            box.pop(c, None)
+        if len(box) >= FAILS_MAX:
+            channel = UNKNOWN
+    e = box.get(channel) if isinstance(box.get(channel), dict) else {}
+    box[channel] = e
+    throttle.rebase(e, seen)
+    return e
+
+
+def tidy_fails(state: dict, known, seen) -> bool:
+    """Los contadores de canales que no son de los de esa cuenta (`known(cuenta)`: sus canales) pasan al de los no
+    reconocidos: los días, sumados (hasta el tope); la racha y la espera, la mayor. Los de sus canales no se tocan.
+    True si cambió algo."""
+    changed = False
+    for name, box in (state.get("fails") or {}).items():
+        if not isinstance(box, dict):
+            continue
+        keep = set(known(name)) | {LOCAL, UNKNOWN}
+        for c in [c for c in box if c not in keep]:
+            e, changed = box.pop(c), True
+            if isinstance(e, dict):
+                throttle.join(box.setdefault(UNKNOWN, {}), e, seen)
+    return changed
+
+
 def _code_only_allowed(snap: dict, a: dict, name: str, perm: str, channel: str) -> bool:
-    if channel in CHANNELS:
+    if is_channel(channel):
         return ((snap.get("doc") or {}).get("channels") or {}).get(channel) == name and a.get("role") == "subadmin" \
             and a.get("status") == "active" and perm in perms_of(a) and not needs_key(a, perm)
     if _REMOTE_CHANNEL.fullmatch(channel):
@@ -2298,11 +2541,14 @@ def _code_only_allowed(snap: dict, a: dict, name: str, perm: str, channel: str) 
 
 
 def verify_request(snap: dict, state: dict, req: dict, now: float | None = None, lock=None,
-                   require_key: bool = False) -> tuple[str | None, dict]:
+                   require_key: bool = False, seen=None) -> tuple[str | None, dict]:
     """La comprobación de una credencial contra la foto. `req`: account, perm, channel, action y lo escrito (key +
     code, o key + sig + nonce; con mode «code», solo el código; con perm «self», el código de alta o la semilla).
     Devuelve (None, {factor, pw, action, …}) si vale; si no, («account» | «denied» | «used» | «challenge» | «locked» |
-    «closed», {wait}).
+    «closed» | «channel», {wait}).
+
+    El canal es el que decidió el gate (Keeper._channel). Por uno que no reconoce (UNKNOWN), un código solo no se
+    comprueba («channel»): como no se mira ninguno, no es un fallo de nadie ni gasta los intentos de la cuenta.
 
     Lo que haya en disco en ese momento no cuenta, ni para dar ni para quitar. Hasta la 0.1.1 «el disco solo quitaba»:
     una cuenta borrada de accounts.json dejaba de valer en el acto. Eso servía para que un cambio de clave llegara al
@@ -2312,45 +2558,54 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
     `lock`: el cerrojo del estado del gate (atiende a varios a la vez). scrypt se calcula FUERA de él: una
     comprobación lenta no hace esperar a las demás (revisión, O5). `require_key`: accounts.require_key en la
     configuración que el gate tiene por buena: lo crítico pide firma también a quien no tiene llave (y entonces no
-    entra)."""
+    entra). `seen`: el tiempo observado del gate (_clocks), con el que van las esperas y la ventana."""
     import contextlib
     lock = lock if lock is not None else contextlib.nullcontext()
-    now = _now() if now is None else now
+    now, seen = _clocks(now, seen)
     name = str(req.get("account") or "")[:32]
     perm = str(req.get("perm") or "")[:16]
-    channel = str(req.get("channel") or LOCAL)[:40]
+    channel = channel_of(req.get("channel"))
     code_only = req.get("mode") == "code"
     action = _slug(str(req.get("action"))) if req.get("action") else ""
 
     def entry(a) -> tuple[dict, dict]:
         box = state.setdefault("fails", {}).setdefault(name, {})
-        e = box.get(channel) if isinstance(box.get(channel), dict) else {}
-        box[channel] = e
-        return box, e
+        return box, _fails_entry(box, channel, seen)
 
     def fail(a) -> tuple[str, dict]:
         """Apunta el fallo (bajo el cerrojo)."""
         with lock:
             if a is None:
                 return "denied", {"wait": 0}
-            _box, e = entry(a)
-            wait = throttle.fail(e, now)
-            if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
+            box, e = entry(a)
+            if is_telegram(channel):   # M1: la racha de todos sus canales de Telegram, no la de este solo
+                e["streak"] = int(_telegram_window(box, seen).get("streak") or 0)
+            wait = throttle.fail(e, seen, _free_spent(box, channel, e, seen))
+            if channel != LOCAL and throttle.recent(e, seen) == throttle.WINDOW_MAX:
                 return "denied", {"wait": wait, "closed_now": True}
+            if is_telegram(channel) and throttle.recent(_telegram_window(box, seen), seen) == throttle.WINDOW_MAX:
+                return "denied", {"wait": wait, "closed_now": True}   # M1: el tope de todo Telegram, alcanzado ahora
             return "denied", {"wait": wait}
 
     with lock:
         a = (snap.get("accounts") or {}).get(name)
         if a is not None:
-            _box, e = entry(a)
-            block = throttle.blocked(e, now, hard=channel != LOCAL)
-            prudent = float((state.get("prudent") or {}).get("until") or 0) if channel != LOCAL else 0.0
-            if not block and now < prudent:
+            box, e = entry(a)
+            block = throttle.blocked(e, seen, hard=channel != LOCAL)
+            if not block and is_telegram(channel):
+                # M1: los canales de Telegram de una cuenta (su chat privado y cada persona ligada) comparten un tope:
+                # ligar más ids no da más intentos
+                block = throttle.blocked(_telegram_window(box, seen), seen)
+            prudent = throttle.paused(state.get("prudent"), seen) if channel != LOCAL else 0
+            if not block and prudent:
                 # tercera revisión de L3 (T9): el gate arrancó con un estado que no se pudo comprobar (reescrito, de
                 # antes o con la llave del TPM perdida sin re-sellado preparado): todo canal remoto espera lo máximo
-                block = ("wait", int(prudent - now) + 1)
+                block = ("wait", prudent)
             if block:
                 return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
+    if code_only and channel == UNKNOWN and a is not None:
+        return "channel", {"wait": 0}
+    with lock:
         if perm != "self":
             if not a or a.get("status") not in ("active", "pending") \
                     or (perm not in ("accounts", "activate") and perm not in perms_of(a)):
@@ -2389,6 +2644,12 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             return (None, {"factor": "seed", "pw": False, "action": action}) if ok else fail(a)
         return "account", {}
     key = str(req.get("key") or "")
+    if ch is None and not secret:
+        # quien comprueba no tiene el secreto del código de esta cuenta (el gate lo está tomando): no se puede
+        # comprobar nada y nunca se cuenta como un fallo; antes de mirar la clave, para no decir si era buena. Una
+        # cuenta que no existe contesta como siempre («account», arriba). Pasado su tope (`no_pending`), «secret_missing»
+        # (quien comprueba lo dice en crítico)
+        return ("secret_missing" if req.get("no_pending") else "pending"), {}
     if not code_only and not verify_pw(key, stored):
         return fail(a)
     prints = [] if code_only else [_pw_print(stored)]     # lo que demostró (verificación final N2)
@@ -2430,8 +2691,12 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             counters[name] = counter
         factor = "totp"
     with lock:
-        _box, e = entry(a)
+        box, e = entry(a)
         throttle.ok(e)
+        if is_telegram(channel):   # M1: un acierto acaba la racha y la espera de todos sus canales de Telegram
+            for c, x in box.items():
+                if is_telegram(c) and isinstance(x, dict):
+                    throttle.ok(x)
     out = {"factor": factor, "pw": not code_only, "action": action, "prints": prints}
     if perm == "accounts" and factor == "totp" and require_key and action == FIRST_KEY_ACTION:
         out["first_key"] = True
@@ -2617,6 +2882,9 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
     if state == "silent":
         print("⛔ " + gate_silent_text())
         return None
+    if _PRE and state == "rules":   # una sesión de `arx remote` ya autenticada: su pase, como en `authorize`
+        who = authorize(perm, action)
+        return Creds(who, None, None, {"grant": _PRE[-1][1]}) if who else None
     if state == "rules":
         name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
         why, r = _gate_auth(name, perm, action, ask, ask_secret)
@@ -2632,7 +2900,7 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):
-            print(tr("No authorization word configured. Run:  arx setup"))
+            print(tr("⛔ This needs an Arx account and there is none yet: create it first:  sudo arx setup"))
             return None
         w = ask_secret(tr("Authorization word: "))
         if not config.verify_word(w, cfg.get("auth_word", {})):

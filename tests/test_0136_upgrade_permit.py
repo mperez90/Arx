@@ -84,10 +84,16 @@ class Permits(unittest.TestCase):
         config.write_json(up._path(), p)
         self.assertFalse(up.check("remove", now=now + up.TTL_S + 1)[0])
 
-    def test_no_permit_to_go_forward_or_to_the_same_version(self):
+    def test_no_permit_to_go_forward(self):
         self.assertFalse(up.issue("downgrade", "0.1.0", self.creds, cfg={})[0])
-        self.assertFalse(up.issue("downgrade", "0.1.0rc14", self.creds, cfg={})[0])
         self.assertFalse(up.issue("downgrade", "x; reboot", self.creds, cfg={})[0])
+
+    def test_the_same_version_again_has_its_permit_like_going_back(self):
+        """Instalar otra vez la versión que ya está pide lo mismo que volver a una anterior."""
+        ok, msg = up.issue("downgrade", "0.1.0rc14", self.creds, cfg={})
+        self.assertTrue(ok, msg)
+        self.assertIn("otra vez", msg)
+        self.assertTrue(up.check("upgrade", "0.1.0rc14")[0])
 
     def test_without_accounts_nothing_changes(self):
         with mock.patch.object(accounts, "exist", lambda: False):

@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx import accounts, config, ed25519, sshsig, totp  # noqa: E402
+from arx import accounts, config, ed25519, obstime, sshsig, totp  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
@@ -125,15 +125,25 @@ class _Gate(unittest.TestCase):
         self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
         accounts.SCRYPT_N = 2 ** 10
         self.now = time.time()
+        self.wall = 0.0                             # lo que se ha corrido la hora de pared respecto de lo que pasó
+        born = self.now - 5000.0
         self.k = None
         self.pid = CLI
         self.records, self.sent, self.out = [], [], io.StringIO()
         accounts._forget_gate()
         self.addCleanup(accounts._forget_gate)      # lo que una prueba vio no lo hereda la siguiente (ni otro fichero)
+        # ni la llave de datos que dejara abierta otra prueba (selfprotect.prepare_gate): el Keeper la tomaría en vez
+        # de la suya (CI, con otro orden de las pruebas)
+        prepared = mock.patch.dict(selfprotect._PREPARED, {}, clear=True)
+        prepared.start()
+        self.addCleanup(prepared.stop)
         for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
                   mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
-                  mock.patch.object(accounts, "_now", lambda: self.now),
+                  mock.patch.object(accounts, "_now", lambda: self.now + self.wall),
+                  mock.patch.object(obstime, "_readings", lambda: (self.now + self.wall, self.now - born, "arranque")),
                   mock.patch.object(selfprotect, "ask_gate", self.ask),
+                  # un gate que no contesta aquí es uno parado por la prueba: la orden no espera a que vuelva
+                  mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 0.0),
                   mock.patch.object(selfprotect, "_procs_of",
                                     lambda unit, root=None: [GUARD] if unit == "arx.service" else [GATE]),
                   mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": ""})):
@@ -153,8 +163,9 @@ class _Gate(unittest.TestCase):
 
     # ── el gate ──
     def start(self):
-        """Arranca el gate: su foto es lo que hay en disco AHORA."""
-        self.k = selfprotect.Keeper(config.load_config())
+        """Arranca el gate: su foto es lo que hay en disco AHORA (leído como lo lee el gate: el cargador estricto, sin tocar
+        el disco)."""
+        self.k = selfprotect.Keeper(selfprotect.read_config_capped())
         return self.k
 
     def ask(self, req, timeout=None, path=None, limit=None):
@@ -178,6 +189,11 @@ class _Gate(unittest.TestCase):
     def _serve(self, b, pid):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid):
             self.k._handle(b)
+
+    def day(self, ago=0):
+        """El día observado del gate, como lo guarda en los fallos."""
+        from arx import throttle
+        return throttle._day(self.k._seen_now()[1] - ago * throttle.DAY_S)
 
     def events(self):
         return [e["action"] for e in self.k.events]
@@ -212,6 +228,29 @@ class _Gate(unittest.TestCase):
 
     def as_guardian(self):
         return mock.patch.object(self, "pid", GUARD)
+
+    def from_package(self):
+        """Mientras dura, quien pregunta al gate lo hace desde un script del paquete (un hijo de dpkg)."""
+        from arx.modules import upgrade_permit
+        return mock.patch.object(upgrade_permit, "asking_manager", lambda pid: ("/usr/bin/dpkg", 900))
+
+    # ── los equipos de arx remote ──
+    def enrol(self, did, account, **extra):
+        """Un equipo en remote.json (el gate lo ve al arrancar: antes de start())."""
+        path = config.config_dir() / "remote.json"
+        d = config.read_json(path, {}) or {}
+        d.setdefault("devices", {})[did] = {"name": "equipo", "type": "ssh-ed25519", "blob": did, "fp": did,
+                                            "account": account, "trusted": False, "breakglass": False, **extra}
+        config.write_json(path, d)
+
+    def serving(self, did, pid=CLI):
+        """Mientras dura, `pid` es la orden que atiende a ese equipo (arx remote serve --device), en su sesión de SSH."""
+        argv = ["/usr/bin/env", "python3", "/usr/lib/arx/arx.pyz", "remote", "serve", "--device", did]
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.multiple(selfprotect, _arx_argv=lambda p: argv if p == pid else None,
+                                                  _in_remote_session=lambda p: p == pid))
+        patches.enter_context(mock.patch.object(selfprotect.Keeper, "_peer_is", lambda k, p: p == pid))
+        return patches
 
     def by_hand(self, fn):
         """Un cambio de accounts.json hecho a mano, sin pasar por ninguna cuenta."""

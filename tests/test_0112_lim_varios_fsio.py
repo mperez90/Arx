@@ -30,7 +30,8 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 RAW = {"open", "io.open", "os.open", "os.stat", "os.lstat", "os.listdir", "os.scandir", "os.walk", "os.access",
        "os.readlink", "os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.islink", "os.path.getsize",
        "os.path.getmtime", "os.path.realpath", "glob.glob", "shutil.copy", "shutil.copy2", "shutil.copyfile",
-       "pathlib.Path", "os.getxattr", "os.listxattr", "os.path.lexists", "os.statvfs"}   # ronda 2 (N8)
+       "pathlib.Path", "os.getxattr", "os.listxattr", "os.path.lexists", "os.statvfs",   # ronda 2 (N8)
+       "arx.modules.statsig.settling_at"}   # hace el os.stat de la ruta que recibe: cuenta como lectura directa
 GUARDED = ("ai/fingerprint.py", "ai/tools.py", "modules/provenance.py", "modules/sandbox.py", "modules/admins.py",
            "modules/execcaps.py")
 # (módulo, función) → por qué puede leer directamente: /proc del proceso (sin enlaces mágicos que se sigan) o ficheros

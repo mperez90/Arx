@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 from arx import __version__, config, redact
 from arx.i18n import tr
+from arx.statelock import serialized
 
 SEV_RANK = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
 _ICON = {"crit": "🔴", "high": "🟠", "med": "🟡", "low": "⚪", "info": "⚪"}
@@ -113,7 +114,7 @@ def keyboard(offers: list[dict] | None, cfg: dict | None = None) -> dict | None:
             rows.append(row)
             row = []
         last_fp = o.get("fp")
-        text = str(o.get("text") or actions.label(o["action"])) + (f" · {str(o.get('fp') or '')[:6]}" if many else "")
+        text = str(o.get("text") or actions.label(o["action"])) + (f" · {redact.cut(o.get('fp') or '', 6)}" if many else "")
         row.append({"text": text, "callback_data": "a:" + actions.issue(o)})
         if len(rows) >= MAX_BUTTON_ROWS:
             break
@@ -132,7 +133,7 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     """
     post = _post if post is None else post
     n = settings(cfg)
-    text = redact.scrub(text)[:3900]  # límite de Telegram: 4096
+    text = redact.cut(text, 3900)  # límite de Telegram: 4096
     host = socket.gethostname()
     results: dict = {}
     failed_with: dict = {}
@@ -153,7 +154,8 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             if ch == "telegram":
                 token = config.load_secrets()["telegram_bot_token"]
                 url = f"{n.get('telegram_api') or 'https://api.telegram.org'}/bot{token}/sendMessage"
-                body = {"chat_id": n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
+                from arx.modules import telegram as _tg   # el chat en vigor: el de un grupo que pasó a supergrupo
+                body = {"chat_id": _tg.chat_id({"notify": n}) or n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
                         "disable_web_page_preview": True}
                 if kb:
                     body["reply_markup"] = kb
@@ -172,6 +174,14 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
             try:
                 _deliver(attempt, channel_deadline)
             except urllib.error.HTTPError as e:
+                moved = _migrated_to(e) if ch == "telegram" and tg_basic_group(body.get("chat_id")) else None
+                if moved:   # el grupo pasó a supergrupo: Telegram da el id nuevo; Arx sigue en él
+                    from arx.modules import telegram as _tg
+                    _tg.note_migration({"notify": n}, n.get("telegram_chat_id"), moved)
+                    again = {**body, "chat_id": moved}
+                    _deliver(lambda: attempt(again), channel_deadline)
+                    results[ch] = "ok"
+                    continue
                 # Telegram rechaza los botones (400: callback_data, teclado mal formado): el aviso sale sin ellos
                 if not (400 <= e.code < 500 and e.code != 429 and "reply_markup" in body):
                     raise
@@ -189,10 +199,39 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     return results
 
 
+# Los ids de chat de Telegram: un supergrupo es -100 y el id del canal (por debajo de -10¹²); un grupo básico, negativo
+# por encima. Solo un grupo básico pasa a supergrupo.
+TG_SUPERGROUP_BELOW = -10 ** 12
+
+
+def tg_supergroup(cid) -> bool:
+    s = str(cid if cid is not None else "")
+    return s.startswith("-100") and s[1:].isascii() and s[1:].isdigit() and int(s) < TG_SUPERGROUP_BELOW
+
+
+def tg_basic_group(cid) -> bool:
+    s = str(cid if cid is not None else "")
+    return s.startswith("-") and s[1:].isascii() and s[1:].isdigit() and TG_SUPERGROUP_BELOW < int(s) < 0
+
+
+def _migrated_to(e) -> str | None:
+    """El id nuevo que da Telegram en un 400 «group chat was upgraded to a supergroup chat» (parameters.migrate_to_chat_id),
+    si es el de un supergrupo; si no, None."""
+    if getattr(e, "code", None) != 400:
+        return None
+    try:
+        body = json.loads((e.read() or b"{}").decode("utf-8", "replace"))
+    except (OSError, ValueError, AttributeError):
+        return None
+    new = ((body.get("parameters") or {}) if isinstance(body, dict) else {}).get("migrate_to_chat_id")
+    return str(new) if isinstance(new, (int, str)) and not isinstance(new, bool) and tg_supergroup(new) else None
+
+
 def _status_path():
     return config.state_dir() / "notify_status.json"
 
 
+@serialized("notify_status", soft=True)
 def _record_results(results: dict, failed_with: dict) -> None:
     """Qué pasó en la última entrega de cada canal, para `arx doctor`: ok o el TIPO del error, nunca su texto (puede
     llevar la URL con el token). Escribir esto nunca puede romper un aviso."""
@@ -249,16 +288,18 @@ def _deferred_path():
     return config.state_dir() / "deferred-alerts.json"
 
 
+@serialized("notify_deferred", soft=True)
 def defer_findings(items: list) -> None:
     """HZ#M7-1: guarda lo que no se avisa por las horas de silencio, para enviarlo al terminar la ventana y
     contarlo en el resumen. Acotado a 200."""
     cur = config.read_json(_deferred_path(), []) or []
     for f, o in items:
-        cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": str(f.get("detail", ""))[:200],
+        cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": redact.cut(f.get("detail", ""), 200),
                     "fp": o.get("fp")})
     config.write_json(_deferred_path(), cur[-200:], soft=True)
 
 
+@serialized("notify_deferred", soft=True)
 def take_deferred() -> list:
     """Devuelve y VACÍA lo diferido (al terminar las horas de silencio)."""
     cur = config.read_json(_deferred_path(), []) or []

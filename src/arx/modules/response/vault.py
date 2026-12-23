@@ -13,6 +13,7 @@ from arx.i18n import tr
 from arx.modules import vitals
 from arx.redact import printable
 from arx.modules.response import _base, actuators, quarantine, tier2
+from arx.statelock import serialized
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -27,6 +28,7 @@ def _vault_manifest_path():
     return _vault_dir() / "manifest.json"
 
 
+@serialized("state")
 def backup_critical(paths: dict[str, list[str]]) -> int:
     """Copia los ficheros cubiertos por integridad al vault (0600, solo root).
 

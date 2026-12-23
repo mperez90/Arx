@@ -71,6 +71,10 @@ class ByteVM:
                 r[dst] &= imm & self.M64
             elif op == 0x77:
                 r[dst] >>= imm
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & self.M64
+            elif op == 0x4F:
+                r[dst] |= r[src]
             elif op == 0x37:
                 r[dst] //= imm
             elif op in (0x79, 0x61):
@@ -89,6 +93,9 @@ class ByteVM:
                     pc += off
             elif op == 0x1D:
                 if r[dst] == r[src]:
+                    pc += off
+            elif op == 0x2D:
+                if r[dst] > r[src]:
                     pc += off
             elif op == 0x05:
                 pc += off
@@ -305,7 +312,8 @@ class GuardianLeavesTheRelay(unittest.TestCase):
                 (selfprotect, "probe_outsider", lambda path: self.fake.get(path)),
                 (selfprotect, "_set_not_arx_seen", lambda path, why: self.calls.append(("not arx", path))),
                 (selfprotect, "_release_gate_backend", lambda path: self.calls.append(("release", path))),
-                (selfprotect, "_relay_failed", lambda paths, why: self.calls.append(("failed", why)))):
+                (selfprotect, "_relay_failed", lambda paths, why: self.calls.append(("failed", why))),
+                (selfprotect, "_guard_registered", lambda path: path in sets)):
             p = mock.patch.object(obj, name, fn)
             p.start()
             self.addCleanup(p.stop)
@@ -340,11 +348,20 @@ class GuardianLeavesTheRelay(unittest.TestCase):
         self.leave("package", None)
         self.assertEqual(self.calls, [("not arx", SET2), ("start", [SET])])
 
-    def test_a_set_someone_else_still_holds_needs_no_relay(self):
-        self.k.update(31, bpflsm.who_key(77, bpflsm.ROLE_GATE, 5), b"\1\0\0\0")          # un gate muerto, p. ej.
-        self.leave("package", None)
+    def test_a_set_someone_else_alive_still_holds_needs_no_relay(self):
+        self.k.update(31, bpflsm.who_key(77, bpflsm.ROLE_GATE, 5), b"\1\0\0\0")
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 5) if pid == 77 else
+                               ((1, self.ME[1]) if pid == self.ME[0] else None)):
+            self.leave("package", None)
         self.assertEqual(self.calls, [])
         self.assertIn(struct.pack("<I", 0), self.k.m[32])
+
+    def test_a_dead_holder_does_not_hold_it(self):
+        """Lab de relevo: un gate que salió sin dejar su registro (el tope de la parada) no sujeta el conjunto; sin el
+        relevo, el gate nuevo de la actualización lo esperaba hasta reiniciar."""
+        self.k.update(31, bpflsm.who_key(77, bpflsm.ROLE_GATE, 5), b"\1\0\0\0")          # ya no vive
+        self.leave("package", None)
+        self.assertEqual(self.calls, [("start", [SET])])
 
     def test_without_the_relay_the_backend_stops_denying_before_the_guardian_goes(self):
         self.leave("package", "systemd-run: failed")
@@ -377,7 +394,7 @@ class ProbeOutsider(unittest.TestCase):
         selfprotect._probe_cache.clear()
         with mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=5)), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda cmd, **kw: mock.Mock(returncode=rc)), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: (1, 2)), \
+                mock.patch.object(selfprotect, "_guarded_idents", lambda: [("/s/gate-totp.json", (1, 2))]), \
                 mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0:
                                   {bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}), \
@@ -401,7 +418,8 @@ class SetNotArx(unittest.TestCase):
     """Lo que prueba el gate desde sí mismo: sin registrar, el núcleo le niega escribir en «who» y abrir el fichero
     de los secretos; registrado, le da las dos cosas."""
 
-    def check(self, registered, who_writable, file_opens, listed=True, totp=True):
+    def check(self, registered, who_writable, file_opens, listed=True, totp=True, tpmkey=None):
+        """`tpmkey`: None sin tpm-auth.key; «listed» o «unlisted» con ella (en el conjunto, o no)."""
         def obj_get(path, flags=0):
             if path.endswith("/who") and not flags and not who_writable:
                 raise bpflsm.BpfError(selfprotect.errno.EPERM, "Operation not permitted")
@@ -411,10 +429,15 @@ class SetNotArx(unittest.TestCase):
             if not file_opens:
                 raise PermissionError(selfprotect.errno.EPERM, "Operation not permitted")
             return 10
+
+        def idents():
+            return ([("/s/gate-totp.json", (1, 2))] if totp else []) + \
+                ([("/s/tpm-auth.key", (1, 3))] if tpmkey else [])
+        keys = ({bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}) | \
+            ({bpflsm.file_key(1, 3): b"\1\0\0\0"} if tpmkey == "listed" else {})
         with mock.patch.object(bpflsm, "obj_get", obj_get), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: (1, 2) if totp else None), \
-                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0:
-                                  {bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}), \
+                mock.patch.object(selfprotect, "_guarded_idents", idents), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: keys), \
                 mock.patch.object(selfprotect.os, "open", open_), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None):
             return selfprotect.set_not_arx(SET, registered)
@@ -430,6 +453,24 @@ class SetNotArx(unittest.TestCase):
                          "the secrets file does not open while registered")     # lo guarda otro conjunto, el de verdad
         self.assertEqual(self.check(False, who_writable=False, file_opens=False, listed=False),
                          "does not guard the secrets file")
+
+    def test_the_tpm_key_it_guards_proves_it_too(self):
+        """rev-gatepin14 (U2): con otro fichero de secretos (puesto con todo parado: el conjunto no lo lista), el
+        conjunto de verdad sigue guardando tpm-auth.key: es de Arx, y el relevo lo pasa."""
+        self.assertIsNone(self.check(False, who_writable=False, file_opens=False, listed=False, tpmkey="listed"))
+        self.assertEqual(self.check(False, who_writable=False, file_opens=False, listed=False, tpmkey="unlisted"),
+                         "does not guard the secrets file")
+
+    def test_what_it_guards_is_the_secrets_file_and_the_tpm_key(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}):
+            from arx import tpmseal
+            for p in (selfprotect._totp_path(), tpmseal.auth_path()):
+                open(p, "w").close()
+            got = [os.path.basename(p) for p, _i in selfprotect._guarded_idents()]
+        self.assertEqual(got, ["gate-totp.json", "tpm-auth.key"])
 
     def test_without_a_secrets_file_the_maps_decide(self):
         self.assertIsNone(self.check(False, who_writable=False, file_opens=True, totp=False))
@@ -2256,7 +2297,7 @@ class ProbesAreNotAttempts(unittest.TestCase):
                 mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=1)), \
                 mock.patch.object(selfprotect, "_probe_cache", {}), \
                 mock.patch.object(selfprotect, "_probe_pids", []), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: None), \
+                mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda *a, **kw: subprocess.CompletedProcess(
                     a[0], 1, stdout=b"4242\n", stderr=b"")):
             selfprotect.probe_outsider(SET)
@@ -2458,7 +2499,7 @@ class RevGatepin8(unittest.TestCase):
         src = inspect.getsource(selfprotect.Keeper._write_totp)
         self.assertIn("bpflsm.file_generation(fd)", src)
         self.assertIn("self.sec.add_file(*ino, gen)", src)
-        self.assertIn("self.sec.set_files({(*ino, gen)})", src)
+        self.assertIn("self.sec.set_files({(*ino, gen)} | self._extra_guard())", src)
 
     # ── m9: la segunda búsqueda en files ──
     def test_the_program_looks_twice_in_files(self):
@@ -2533,7 +2574,7 @@ class RevGatepin8(unittest.TestCase):
         self.assertIn(gk, k.m.get(31, {}))
 
     # ── G3 y m17: el veredicto de huérfano ──
-    def gate_with(self, verdict):
+    def gate_with(self, verdict, ident=None):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock = __import__("threading").Lock()
         k.events, k.sec, k._handover, k.totp_inode = [], None, None, None
@@ -2541,13 +2582,18 @@ class RevGatepin8(unittest.TestCase):
         k.creating = lambda: contextlib.nullcontext()
         k._load_held = lambda: None
         k._record_set = lambda: None
+        k._totp_guard_key = lambda: (*k.totp_inode, 77)
+        k._extra_guard = lambda: set()          # sin tpm-auth.key en este disco de mentira
         made = []
+        self.listed = []
+        guard = mock.Mock(path=SET2)
+        guard.set_files = lambda files: self.listed.append(set(files))
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: None), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or mock.Mock(path=SET2)):
+                mock.patch.object(selfprotect, "_totp_ident", lambda: ident), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or guard):
             k._establish_secrets()
         return k, made
 
@@ -2556,9 +2602,13 @@ class RevGatepin8(unittest.TestCase):
         self.assertEqual(len(made), 1)
         self.assertEqual(k.events[0]["action"], "self_set_orphan")
 
-    def test_a_planted_file_waits_and_is_said(self):
-        k, made = self.gate_with("unlisted")
-        self.assertEqual((made, k.sec_state), ([], "waiting"))
+    def test_a_file_the_left_set_does_not_list_is_guarded_and_said(self):
+        """Lab de gatepin (rc3 → la rama, tras quitar Arx sin salida en orden y reinstalarlo sin reiniciar): un fichero de
+        secretos que el conjunto que quedó no lista, sin nadie vivo. Esperar lo dejaba sin guardar con el gate parado (y
+        el gate ya lo había leído al arrancar): se guarda en un conjunto nuevo y se dice en crítico (G3)."""
+        k, made = self.gate_with("unlisted", ident=(5, 42))
+        self.assertEqual((len(made), k.sec_state), (1, "kernel"))
+        self.assertEqual(self.listed, [{(5, 42, 77)}], "el fichero de ahora, en el conjunto nuevo")
         self.assertEqual(k.events[0]["action"], "self_secrets_unlisted")
         got = selfprotect.findings([dict(k.events[0], at=1.0)])
         self.assertEqual(got[0]["sev"], "crit")
@@ -2572,13 +2622,19 @@ class N6TheRelayPassesItsCounters(unittest.TestCase):
     def test_the_highest_of_each(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.accts = {"accounts": {"mperez": {}, "ana": {}}}
-        k.auth = {"counters": {"mperez": 100, "ana": 50}, "fails": {"ana": {"local": {"n": 1, "until": 10.0}}}}
+        e, now = k._seen_now()
+        day = str(int(now // 86400))
+        k.auth = {"counters": {"mperez": 100, "ana": 50},
+                  "fails": {"ana": {"local": {"e": e, "streak": 1, "until": now + 10, "days": {day: 1}}}}}
         k._persist_auth = lambda now=False: None
         k._merge_auth({"counters": {"mperez": 120, "ana": 40, "intruso": 999}, "sk_counters": {"k1": 7},
-                       "fails": {"ana": {"local": {"n": 3, "until": 5.0}, "telegram": {"n": 2, "until": 99.0}}}})
+                       "fails": {"ana": {"local": {"e": e, "streak": 3, "until": now + 5, "days": {day: 3}},
+                                         "telegram": {"e": e, "streak": 2, "until": now + 99, "days": {day: 2}}}}})
         self.assertEqual(k.auth["counters"], {"mperez": 120, "ana": 50})
         self.assertEqual(k.auth["sk_counters"], {"k1": 7})
-        self.assertEqual(k.auth["fails"]["ana"], {"local": {"n": 3, "until": 10.0}, "telegram": {"n": 2, "until": 99.0}})
+        self.assertEqual(k.auth["fails"]["ana"], {
+            "local": {"e": e, "streak": 3, "until": now + 10, "days": {day: 3}},
+            "telegram": {"e": e, "streak": 2, "until": now + 99, "days": {day: 2}}})
 
     def test_they_travel_with_the_handover(self):
         r = gaterelay.Relay([SET], b"k" * 16, {})

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 from arx import config, runcmd, statefile
 from arx.i18n import tr
-from arx.modules import admins, procsig, selfnet, vitals
+from arx.modules import admins, procsig, selfnet, statsig, vitals
 from arx.redact import printable
 from arx.modules.response import _base, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
 from arx.textio import textlines
@@ -55,6 +55,12 @@ def _orphan_refs() -> tuple[set, set, set]:
             ufw_refs.add(("ip", str(rv.get("ip"))))
         elif rv.get("tool") == "ufw":
             ufw_refs.add(("port", f"{rv.get('port')}/{rv.get('proto')}"))
+        elif rv.get("tool") == "ufw_limit":   # el freno de SSH con ufw: una regla por puerto
+            try:
+                ip = str(nft._strict_ip(rv.get("ip")))
+            except ValueError:
+                ip = str(rv.get("ip"))
+            ufw_refs |= {("limit", f"{ip}|{p}") for p in actuators._UfwLimit.ports(rv)}
         elif rv.get("tool") == "nft_exfil":
             tags.add(str(rv.get("tag")))
     return units, ufw_refs, tags
@@ -104,6 +110,7 @@ def sweep_orphans() -> list[dict]:
 
 
 _UFW_ARX = re.compile(r"^\[\s*(\d+)\]\s+(\S+)(?:\s+\(v6\))?\s+DENY(?:\s+IN)?\s+(\S+)(?:\s+\(v6\))?\s+#\s*arx\s*$")
+_UFW_ARX_LIMIT = re.compile(r"^\[\s*(\d+)\]\s+(\d{1,5})/tcp(?:\s+\(v6\))?\s+LIMIT(?:\s+IN)?\s+(\S+)(?:\s+\(v6\))?\s+#\s*arx\s*$")
 _UFW_GONE = re.compile(r"non-existent|Could not delete", re.I)
 
 
@@ -119,6 +126,16 @@ def _sweep_ufw() -> list[dict]:
         return []
     specs = []
     for line in textlines(listing):
+        if (lm := _UFW_ARX_LIMIT.match(line.strip())):   # el freno de SSH (ufw_limit) sin registro que lo nombre
+            try:
+                ip = str(nft._strict_ip(lm.group(3)))
+            except ValueError:
+                continue
+            spec = (("limit", f"{ip}|{lm.group(2)}"),
+                    ["limit", "proto", "tcp", "from", ip, "to", "any", "port", lm.group(2)])
+            if spec not in specs:
+                specs.append(spec)
+            continue
         m = _UFW_ARX.match(line.strip())
         if not m:
             continue
@@ -228,12 +245,10 @@ def _admin_signature() -> tuple:
     out = []
     for p in _ADMIN_SOURCES:
         try:
-            st = os.stat(p)
-            out.append((p, st.st_ino, st.st_mtime_ns, st.st_size))
+            out.append((p, statsig.settling(os.stat(p))))
             if os.path.isdir(p):
                 for e in sorted(os.scandir(p), key=lambda e: e.name):
-                    est = e.stat(follow_symlinks=False)
-                    out.append((e.name, est.st_ino, est.st_mtime_ns, est.st_size))
+                    out.append((e.name, statsig.settling(e.stat(follow_symlinks=False))))
         except OSError:
             out.append((p, None))
     return tuple(out)
