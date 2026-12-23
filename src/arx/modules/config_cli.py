@@ -58,6 +58,13 @@ def _schema() -> dict[str, dict]:
                             "harden": ["confirm"],
                             "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "
                                       "(confirm) or done with the channel's code alone (code)")},
+        # T1: sin cuentas de Arx, quién puede dar órdenes desde el chat de Telegram si es un grupo (sus ids de
+        # usuario). Añadir a alguien afloja: pide tu palabra; quitar a todos endurece. Con cuentas, cada persona con la
+        # suya: arx account channel telegram <cuenta> --person <id>
+        "channels.telegram_people": {"type": "ids", "default": [], "harden": [[]],
+                                     "doc": tr("without Arx accounts, the Telegram user ids that may give orders when "
+                                               "the alerts chat is a group (comma-separated); a private chat needs "
+                                               "nothing here")},
         "autonomy.mode": {"type": "choice", "choices": ["autonomous", "assisted"], "default": "autonomous",
                           "harden": ["autonomous"],
                           "doc": tr("a confirmed intrusion: contained at once (autonomous) or after asking you (assisted)")},
@@ -303,6 +310,17 @@ def parse(spec: dict, raw: str):
             except ValueError:
                 raise ValueError(tr("{p} is not a network (CIDR)", p=part)) from None
         return out
+    if t == "ids":   # T1: ids de usuario de Telegram
+        out = []
+        for part in [p.strip() for p in v.split(",") if p.strip()]:
+            if not (part.isdigit() and 0 < int(part) and len(part) <= 20):
+                raise ValueError(tr("{p} is not a Telegram user id (only digits)", p=part))
+            from arx.modules import telegram
+            if telegram.service_id(part):
+                raise ValueError(tr("{p} is a Telegram service account (an anonymous administrator, a channel or "
+                                    "Telegram itself), not a person: it never gives orders to Arx", p=part))
+            out.append(part)
+        return sorted(set(out), key=int)
     if t == "ports":
         out = []
         for part in [p.strip() for p in v.split(",") if p.strip()]:
@@ -373,7 +391,16 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         _unset(cfg, key)
     else:
         _set(cfg, key, new)
-    config.save_config(cfg)
+    from arx import accounts
+    accounts.last_announced("config", forget=True)
+    try:
+        config.save_config(cfg)
+    except config.LockTimeout as e:
+        return False, str(e)
+    if (accounts.last_announced("config") or {}).get("why") == "stale":
+        # Y1: el gate no lo tomó porque el disco ya no lo tiene (otro lo volvió a cambiar justo después)
+        return False, tr("config.json changed again right after it was written and {key} is no longer there: nothing "
+                         "was changed. Run it again", key=key)
     response.record({"kind": "config_changed", "sev": "info" if _hardens(spec, new) else "med", "key": key,
                      "old": old if present else None, "new": new if raw is not None else None, "by": str(by)[:40],
                      "detail": tr("setting {key}: {old} → {new} (by {by})", key=key,

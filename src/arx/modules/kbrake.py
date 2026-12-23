@@ -470,17 +470,8 @@ class Brake:
             self.stop.set()
             self.wake.set()
             self.worker.join(timeout=10)
-        for fd in list(self.links.values()):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        b.close_fds(self.fds, links=list(self.links.values()))
         self.links = {}
-        for fd in reversed(self.fds):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
         self.fds = []
 
 

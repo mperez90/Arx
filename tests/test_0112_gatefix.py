@@ -214,7 +214,7 @@ class StopSignal(unittest.TestCase):
 
     def test_the_unit_waits_little_for_a_clean_stop(self):
         u = gate.unit_text("/usr/bin/arx")
-        self.assertIn("TimeoutStopSec=5s", u)
+        self.assertIn("TimeoutStopSec=15s", u)
         self.assertIn("WatchdogSignal=SIGKILL", u)   # congelado, sin volcado de memoria: el núcleo lo suelta ya
         # lo que impide a sudo leer sudoers dentro del gate sigue así: el arreglo no lo afloja
         self.assertIn("NoNewPrivileges=true", u)
@@ -350,6 +350,9 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate.Gate, "bpf_poll", rec("bpf_poll")),
                    mock.patch.object(gate.Gate, "loop_once", loop_once),
                    mock.patch.object(selfprotect, "Keeper", Keeper),
+                   # el de verdad deja un hilo para toda la vida del gate: aquí seguiría vivo toda la suite, creando
+                   # el directorio de estado de la prueba que tocara y con la caché de unidades puesta para todas
+                   mock.patch.object(selfprotect, "start_unit_cache", rec("units")),
                    mock.patch.object(selfprotect, "gate_places", rec("places")),
                    mock.patch.object(selfprotect, "wait_places", lambda: True),
                    mock.patch.object(provenance, "system_root", lambda: ""),
@@ -386,6 +389,19 @@ class ServiceOrder(unittest.TestCase):
         import threading
         self.run_service()
         self.assertEqual([t.name for t in threading.enumerate() if t.name == "arx-gate-writer" and t.is_alive()], [])
+
+    def test_nothing_of_the_gate_outlives_these_tests(self):
+        """El hilo de la caché de unidades sobrevivía a estas pruebas: la CI encontró, minutos después, el directorio
+        de estado de otra prueba vuelto a crear a mitad de su borrado."""
+        import threading
+        before = set(threading.enumerate())
+        self.run_service(keeper_fails=True)
+        self.run_service()
+        left = [t for t in threading.enumerate() if t not in before]
+        for t in left:
+            t.join(5)             # el vigía acaba solo en cuanto el gate para
+        self.assertEqual([t.name for t in left if t.is_alive()], [])
+        self.assertFalse(selfprotect._unit_cache["on"])
 
     def test_a_failure_while_starting_still_releases(self):
         calls = self.run_service(keeper_fails=True)
@@ -636,6 +652,28 @@ class GateRescue(unittest.TestCase):
             p = mock.patch.object(self.gr, name, value)
             p.start()
             self.addCleanup(p.stop)
+
+    def test_a_gate_with_an_arx_set_is_left_to_systemctl(self):
+        """Lab de gatestop (reinstalar con permiso): con el gate de 0.1.2 guardado por su conjunto, leer su pila, lo que
+        abre o su memoria se negaba y se apuntaba como 181 intentos de trazar a Arx. Ese gate no hace falta rescatarlo:
+        sale 1 sin tocarlo (quien llama lo para con systemctl)."""
+        touched = []
+        res = {"exited": True, "how": "A", "killed": [], "allowed": 0, "spared": 0}
+        self.patch(main_pid=lambda: 4321, rescue=lambda pid, stop: touched.append(pid) or res,
+                   has_arx_set=lambda: True, _stop=lambda no_block=False: None, log=lambda *a, **kw: None)
+        with mock.patch.object(self.gr.sys, "platform", "linux"):
+            self.assertEqual(self.gr.main([]), 1)
+        self.assertEqual(touched, [])
+        self.patch(has_arx_set=lambda: False)
+        with mock.patch.object(self.gr.sys, "platform", "linux"):
+            self.gr.main([])
+        self.assertEqual(touched, [4321], "un gate de antes, como siempre")
+
+    def test_has_arx_set_looks_at_the_pins(self):
+        with mock.patch("glob.glob", lambda pat: ["/sys/fs/bpf/arx-sec-7"] if pat == self.gr.SET_GLOB else []):
+            self.assertTrue(self.gr.has_arx_set())
+        with mock.patch("glob.glob", lambda pat: []):
+            self.assertFalse(self.gr.has_arx_set())
 
     def kill(self, pid, tid, start, switches):
         self.killed.append((pid, tid, start))

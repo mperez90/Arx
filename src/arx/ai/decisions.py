@@ -13,6 +13,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timedelta, timezone
 
+from arx import redact
 from arx import config
 
 REVERTED_TTL_DAYS = 90
@@ -49,8 +50,8 @@ def record_reverted(bfp: str | None, by: str, detail: str | None = None, kind: s
         data = _load()
         rev = data["reverted"]
         e = rev.get(bfp) or {"n": 0, "first": _iso(now)}
-        e.update(at=_iso(now), by=str(by)[:40], n=int(e.get("n", 0)) + 1,
-                 detail=str(detail or e.get("detail") or "")[:300], kind=kind or e.get("kind"),
+        e.update(at=_iso(now), by=redact.cut(by, 40), n=int(e.get("n", 0)) + 1,
+                 detail=redact.cut(detail or e.get("detail") or "", 300), kind=kind or e.get("kind"),
                  sev=sev or e.get("sev"))
         rev[bfp] = e
         if len(rev) > MAX_ENTRIES:
@@ -152,7 +153,7 @@ def learn(bfp: str | None, parts: dict, by: str, detail: str | None = None, sev:
         data = _load()
         data["learned"][bfp] = {"at": _iso(now), "expires": _iso(now + timedelta(days=LEARNED_TTL_DAYS)),
                                 **({"at_o": m} if (m := _obs_at(now)) else {}),
-                                "by": str(by)[:40], "detail": str(detail or "")[:300], "kind": parts.get("kind"),
+                                "by": redact.cut(by, 40), "detail": redact.cut(detail or "", 300), "kind": parts.get("kind"),
                                 "sev": sev, "anchors": sorted(a for a in ANCHORS if parts.get(a))}
         if len(data["learned"]) > MAX_ENTRIES:
             for old in sorted(data["learned"], key=lambda k: data["learned"][k].get("at", ""))[
