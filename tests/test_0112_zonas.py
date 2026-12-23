@@ -396,6 +396,37 @@ class Marks(unittest.TestCase):
                 os.close(f)
 
 
+    def test_the_events_go_one_by_one_and_a_walk_only_when_needed(self):
+        libc = FakeLibc()
+        g = gate_with(libc, ["/tmp"])
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        g.dirwatch_fd = r
+        got = []
+        g.mark_new_dirs = lambda data: got.append(data) or data != b"bad"
+        g.rewalk_due, g.last_walk = False, 100.0
+        os.write(w, b"good")
+        g._dirwatch_read()
+        self.assertEqual((got, g.rewalk_due), ([b"good"], False))
+        os.write(w, b"bad")
+        g._dirwatch_read()
+        self.assertTrue(g.rewalk_due)
+        os.close(w)
+        os.close(r)
+        self.assertTrue(g._walk_due(100.6))
+        self.assertFalse(g._walk_due(100.4))
+        g.rewalk_due = False
+        self.assertFalse(g._walk_due(130.0))
+        self.assertTrue(g._walk_due(100.0 + gate_mod().FULL_WALK_S + 1))     # cada minuto, de todos modos
+        g.tops = []
+        self.assertFalse(g._walk_due(1000.0))
+
+
+def gate_mod():
+    from arx.modules import gate
+    return gate
+
+
 def event(handle: bytes, name: str) -> bytes:
     """Un evento FAN_CREATE|FAN_ONDIR con FAN_REPORT_DFID_NAME: el handle del padre y el nombre."""
     from arx.modules import gate
@@ -423,6 +454,9 @@ class Cover(unittest.TestCase):
         self.assertIn("tmp.mount", lines)                              # la propuesta de hacer /tmp un tmpfs
         self.assertNotIn("tmp.mount", "\n".join(gate.cover_lines({**f, "tops": ["/var/tmp"]})))
         self.assertIsNone(gate.cover_short({}))
+        part = {**k, "kernel_roots": ["/tmp"], "kernel_out": {"/var/tmp": "btrfs"}}   # una fuera del núcleo
+        self.assertIn("fanotify", gate.cover_short(part))
+        self.assertEqual(len(gate.cover_lines(part)), 2)
 
     def test_the_alert(self):
         from arx.modules import gate

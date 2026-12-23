@@ -342,7 +342,7 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None) -> list:
             if zsub_fd is not None:
                 out += [("jne32_imm", 2, ZONE_MANY - (1 << 32), f"zu{i}"), stx_w(10, 1, -44),
                         ld_map_fd(1, zsub_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
-                        st_w(10, -44, 0), ("jne_imm", 0, 0, "zone")]
+                        ("jne_imm", 0, 0, "zone")]   # (la clave de cada nivel se vuelve a escribir entera)
         out += [f"zu{i}", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
                 mov_reg(7, 2)]
     return out + [("ja", "zone")]
@@ -386,7 +386,7 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
         ("jne_imm", 3, TMPFS_MAGIC, "allow"),  # un tmpfs entero
         ("ja", "zone"),
         "z_roots",
-        *(([("jne_imm", 1, ZONE_ROOTS, "allow")] + _zone_walk(off, zroots_fd, zsub_fd)) if walk else [("ja", "allow")]),
+        *(_zone_walk(off, zroots_fd, zsub_fd) if walk else [("ja", "allow")]),   # ZONE_ROOTS: un disco con raíces
         "zone",
         ldx_dw(7, 10, -72),                    # el inodo del fichero, para decir cuál
         mov_imm(1, UNIT_LEVELS[0]),

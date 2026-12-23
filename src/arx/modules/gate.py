@@ -2288,18 +2288,27 @@ class Gate:
             self._expired_at = time.monotonic()
             self.expire_readers()
         if self.dirwatch_fd >= 0 and self.dirwatch_fd in r:
-            try:
-                while True:   # zonas: cada directorio nuevo, marcado ya; el repaso entero, solo si hace falta
-                    data = os.read(self.dirwatch_fd, 64 * 1024)
-                    if not data:
-                        break
-                    if not self.mark_new_dirs(data):
-                        self.rewalk_due = True
-            except OSError:
-                pass
-        if (self.rewalk_due and time.monotonic() - self.last_walk > 0.5) or \
-                (self.tops and time.monotonic() - self.last_walk > FULL_WALK_S):   # y cada minuto, lo que se escape
+            self._dirwatch_read()
+        if self._walk_due():
             self._walk_dirs()
+
+    def _dirwatch_read(self) -> None:
+        """Zonas: cada directorio nuevo, marcado ya (mark_new_dirs); el repaso entero, solo si hace falta."""
+        try:
+            while True:
+                data = os.read(self.dirwatch_fd, 64 * 1024)
+                if not data:
+                    break
+                if not self.mark_new_dirs(data):
+                    self.rewalk_due = True
+        except OSError:
+            pass
+
+    def _walk_due(self, now: float | None = None) -> bool:
+        """Una ráfaga de directorios que no se pudo marcar uno a uno: un repaso (no más de uno cada 0,5 s). Y cada
+        FULL_WALK_S, uno entero de todos modos: lo que se escape y lo que salió de las raíces."""
+        now = time.monotonic() if now is None else now
+        return (self.rewalk_due and now - self.last_walk > 0.5) or bool(self.tops and now - self.last_walk > FULL_WALK_S)
 
 
 _OWN_UNIT_RE = re.compile(r"^arx(?:-[a-z]+)?\.service$")   # los de Arx; «arxlab-…» o «arxiv.service» no lo son
