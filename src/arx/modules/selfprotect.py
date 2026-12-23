@@ -1221,7 +1221,7 @@ def _kernel_dev(st_dev: int) -> int:
 
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
-    for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt):
+    for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt, _ident_known):
         d.clear()
     _dns_known["gate"] = None
 
@@ -1421,6 +1421,21 @@ def arx_identity() -> set[tuple[int, int]]:
         if st:
             out.add((pid, st[1]))
     return out
+
+
+_ident_known: set[tuple[int, int]] = set()
+_ident_lock = threading.Lock()
+
+
+def known_identity() -> set[tuple[int, int]]:
+    """arx_identity, más lo que ya se comprobó y sigue siendo ese mismo proceso (tgid y comienzo): quién es un proceso no
+    cambia mientras vive, así que una duda posterior sobre su unidad (otro candidato, un MainPID que no cuadra) no le quita
+    a Arx lo suyo a mitad. Nadie nuevo entra sin estar comprobado. Es lo que el gate pone en sus mapas."""
+    fresh = arx_identity()
+    with _ident_lock:
+        _ident_known.intersection_update({(p, t) for p, t in _ident_known if (_stat(p) or (0, None))[1] == t})
+        _ident_known.update(fresh)
+        return set(_ident_known)
 
 
 def _main_pid(unit: str, now: float | None = None) -> int | None:
@@ -1623,6 +1638,47 @@ def _stop_post_of_guard(pid) -> bool:
     except Exception as _err:  # noqa: BLE001 - sin systemd no se puede comprobar: no
         vitals.swallowed("selfprotect._stop_post_of_guard", _err)
         return False
+
+
+def is_arx(pid) -> bool:
+    """¿Es de Arx? Por su identidad: el proceso principal comprobado del guardián, del gate o del vigía del DNS
+    (_main_pid), o lo que desciende de uno de ellos por una cadena de padres vivos (journalctl, systemd-run --scope, un
+    gestor de paquetes en mantenimiento). Nunca por el cgroup ni el nombre de la unidad en la que corre, ni con la
+    identidad en duda. Barato: sube por los padres, sin recorrer /proc."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    mains = {}
+    for unit in _identity_units():
+        main = _main_pid(unit)
+        st = _stat(main) if main is not None else None
+        if st:
+            mains[main] = st[1]
+    born = None
+    for _ in range(LINEAGE_DEPTH):
+        st = _stat(pid)
+        if not st or (born is not None and st[1] > born):
+            return False                               # ya no existe, o el número del padre es ahora de otro más nuevo
+        if mains.get(pid) == st[1]:
+            return True
+        born, pid = st[1], st[0]
+        if pid <= 1:
+            return False
+    return False
+
+
+def maybe_arx(pid) -> bool:
+    """¿Puede ser un servicio de Arx cuya identidad aún no se sabe (recién arrancado, o en duda)? Lo lanzó pid 1 en el
+    cgroup de una unidad de Arx que ahora no tiene a nadie comprobado, con su programa y sus argumentos. Solo sirve para no
+    pararlo por error: se registra y se avisa como a cualquiera. Con la unidad comprobada, nadie más lo es."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    st = _stat(pid)
+    if not st or st[0] != 1:
+        return False
+    for unit in _identity_units():
+        if _proc_cgroup(pid) == _unit_cgroup(unit) and _looks_like_arx(pid, unit):
+            return _main_pid(unit) is None
+    return False
 
 
 def is_service(pid) -> bool:
@@ -4367,7 +4423,8 @@ class Keeper:
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
                 pass
         with section("keeper.modules"):
-            self._sync_modules(procs)
+            self._sync_modules(self._sync_identity())
+            self._guardian_hold(None)
         with section("keeper.binds"):       # Z2: después del guardián de módulos (sus mapas nacen guardados)
             self._sync_binds()
         with section("keeper.lineage"):
@@ -5100,6 +5157,8 @@ class Keeper:
                 if now - self._kc_at.get("sync", -1e9) >= 2.0:
                     self._kc_at["sync"] = now
                     self._sync_kcover()
+                    if self.kc is not None and self.kc.retry_pin_guard():
+                        self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
                 at, maps, kc = self._kc_at, self.maps, self.kc
                 if maps is not None and now - at["accounts"] >= 1.0:
                     at["accounts"] = now
@@ -5176,7 +5235,55 @@ class Keeper:
         rec["user"] = _user(rec["session_uid"] if rec.get("session_uid") is not None else rec.get("uid"))
         return {"ok": True, "owner": rec}
 
-    def _sync_modules(self, procs: dict[int, int] | None = None) -> None:
+    def _sync_identity(self) -> set[tuple[int, int]]:
+        """Quién es Arx, ya, en lo que el gate tiene en el núcleo (kshield). Devuelve la identidad, para modguard."""
+        from arx.modules import kshield
+        ids = known_identity()
+        kshield.know_arx(ids)
+        return ids
+
+    GUARD_HOLD_S = 10.0    # lo que el gate sujeta los ids de los mapas mientras el guardián crea los suyos, como mucho
+
+    def _greet_guardian(self, pid, creating: bool | None = None) -> dict:
+        """El guardián se presenta (al arrancar y antes de lo que el núcleo solo deja hacer a Arx): comprobado aquí mismo,
+        entra en los mapas del gate sin esperar al repaso. `arxid`: ya está. `creating`: va a crear objetos BPF (True: hasta
+        que termine, ningún mapa se da por su id a otro, como en Keeper.creating) o ya los creó (False: sus ids, entre los
+        de Arx)."""
+        from arx.modules import kshield
+        st = _stat(pid) if pid is not None else None
+        if not st or not (is_service_now(pid) or (pid, st[1]) in known_identity()):
+            return {"ok": False, "why": "guardian", "arxid": False}
+        ids = self._sync_identity()
+        if creating is True:
+            self._guardian_hold(True)
+        else:
+            if self.mg is not None:
+                self.mg.forget_extra()            # lo que tiene abierto ahora, no lo de hace unos segundos
+            self._sync_modules(ids)
+            self._guardian_hold(False)
+        return {"ok": True, "arxid": (pid, st[1]) in ids and kshield.knows_arx(pid, st[1])}
+
+    def _guardian_hold(self, on: bool | None) -> None:
+        """Sujeta (True), suelta (False) o, en cada repaso (None), suelta si el guardián no dijo que terminó."""
+        lock = self.__dict__.setdefault("_guard_hold_lock", threading.Lock())
+        with lock:
+            held = getattr(self, "_guard_hold", None)
+            if on is True:
+                if held is None:
+                    held = (self.creating(), 0.0)
+                    held[0].__enter__()
+                self._guard_hold = (held[0], time.monotonic() + self.GUARD_HOLD_S)
+            elif held is not None and (on is False or time.monotonic() >= held[1]):
+                self._guard_hold = None
+                held[0].__exit__(None, None, None)
+
+    def _guardian_objects(self) -> set[tuple[int, int]]:
+        """(clase, id) de los objetos BPF que tiene abiertos el guardián comprobado, leídos de su /proc."""
+        from arx.modules import modguard
+        pid = _main_pid("arx.service")
+        return modguard.objects_of(pid) if pid is not None else set()
+
+    def _sync_modules(self, ids: set[tuple[int, int]] | None = None) -> None:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
         pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección)."""
         from arx.modules import bpflsm, modguard
@@ -5204,7 +5311,7 @@ class Keeper:
             if not self.retry["modguard"].ready():
                 return
             try:
-                self._new_modguard(procs)
+                self._new_modguard(ids)
                 self.retry["modguard"].ok()
                 self.mg_why = None
                 print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
@@ -5221,26 +5328,32 @@ class Keeper:
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
                             time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
             with section("modules.procs"):
-                self.mg.protect(arx_procs() if procs is None else procs)
+                self.mg.protect(self._mine(ids))
             with section("modules.fds"):
                 fds = self._arx_fds()
             with section("modules.ids"):
-                self.mg.protect_ids(fds)
+                self.mg.protect_ids(fds, extra=self._guardian_objects)
             with section("modules.publish"):
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
 
-    def _new_modguard(self, procs=None) -> None:
+    @staticmethod
+    def _mine(ids=None) -> set[tuple[int, int]]:
+        """Quién puede pedir por su id los objetos que crea este gate: la identidad de Arx y él mismo, que los creó."""
+        st = _stat(os.getpid())
+        return set(known_identity() if ids is None else ids) | ({(os.getpid(), st[1])} if st else set())
+
+    def _new_modguard(self, ids=None) -> None:
         """Revisión Z2: el guardián de módulos nace guardado. Uno provisional (sin los mapas de sesión), con la clave
         (mapa, 0) puesta, no da ningún mapa por su id a quien no es Arx mientras se crean los mapas de sesión y el de
         verdad; este apunta sus ids y los de Arx antes de que el provisional se vaya. Lo que alguien pidiera antes era del
         provisional, y muere con él."""
         from arx.modules import modguard
-        arx = arx_procs() if procs is None else procs
+        arx = self._mine(ids)
         boot = None
         try:   # revisión gatepin (L7): sus «ids» y «procs» nacen llenos y congelados (ver ModGuard, provisional)
-            boot = modguard.ModGuard(maps=None, provisional=list(arx) + [os.getpid()])
+            boot = modguard.ModGuard(maps=None, provisional=arx)
         except (OSError, ValueError) as e:
             boot = None
             with self.lock:
@@ -5251,7 +5364,7 @@ class Keeper:
             with lock:
                 self.mg = mg
                 mg.protect(arx)
-                mg.protect_ids(self._arx_fds())
+                mg.protect_ids(self._arx_fds(), extra=self._guardian_objects)
                 if getattr(self, "_holds", 0):
                     mg.hold()                     # una creación en curso (Keeper.creating) sigue guardada
         finally:
@@ -5301,7 +5414,7 @@ class Keeper:
             with lock:
                 if getattr(self, "mg", None) is not None:
                     try:
-                        self.mg.protect_ids(self._arx_fds())
+                        self.mg.protect_ids(self._arx_fds(), extra=self._guardian_objects)
                     except Exception as _err:  # noqa: BLE001
                         vitals.swallowed("selfprotect.Keeper.creating", _err)
                 self._holds -= 1
@@ -5686,6 +5799,8 @@ class Keeper:
             # rev-gatepin14 (U2): el llavero de los cebos (canaryecho) lo sella y lo abre el gate, el único que lee
             # tpm-auth.key. Solo para el guardián; fuera del cerrojo del estado (el TPM tarda)
             reply = ring_answer(req) if is_service_now(pid) else {"ok": False, "why": "guardian"}
+        elif op == "arxid":
+            reply = self._greet_guardian(pid, req.get("creating"))      # fuera del cerrojo del estado: puede esperar a systemd (S1)
         elif op == "authored" and is_service(pid):
             # B101: el guardián pregunta por un inodo (fuera del cerrojo del estado: puede esperar a que el gate lea su
             # cola hasta el cierre de ese fichero)
@@ -8471,6 +8586,44 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
         if not (isinstance(r, dict) and r.get("why") == "busy"):
             return r
     return r
+
+
+KNOWN_WAIT_S = 3.0     # lo que el guardián espera, como mucho, a que el gate lo dé por comprobado
+
+
+def known_to_gate(wait: float = KNOWN_WAIT_S, creating: bool | None = None) -> bool | None:
+    """En el guardián: se presenta al gate y espera a que lo tenga en sus mapas, antes de lo que el núcleo solo deja hacer a
+    Arx (leer /proc/kcore, cargar BPF que lee memoria del núcleo) y de lo que solo es suyo (plantar cebos). True: ya está;
+    False: el gate contesta y aún no lo da por comprobado; None: no hay gate que conteste, o no es el servicio (nadie
+    niega nada, o no se sabe). `creating`: ver creating_bpf."""
+    if _proc_cgroup(os.getpid()) != _unit_cgroup("arx.service"):
+        return None
+    until = time.monotonic() + wait
+    while True:
+        r = ask_gate({"op": "arxid", **({} if creating is None else {"creating": creating})}, timeout=2.0)
+        if not isinstance(r, dict) or "arxid" not in r:
+            return None
+        if r["arxid"] is True:
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.25)
+
+
+@contextlib.contextmanager
+def creating_bpf():
+    """En el guardián, alrededor de crear programas y mapas BPF: el gate ya lo reconoce (cargarlos es solo de Arx) y ningún
+    mapa nuevo se da por su id a otro proceso hasta que sus ids están entre los de Arx. Da lo de known_to_gate."""
+    try:
+        known = known_to_gate(creating=True)
+    except Exception as _err:  # noqa: BLE001 - presentarse nunca impide crearlos
+        vitals.swallowed("selfprotect.creating_bpf", _err)
+        known = None
+    try:
+        yield known
+    finally:
+        if known is not None:
+            known_to_gate(0.0, creating=False)
 
 
 def ask_relaying(req: dict, timeout: float | None = None) -> dict | None:

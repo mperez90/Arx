@@ -215,8 +215,8 @@ def sweep() -> tuple[list, list]:
             run(f"agent_free [{name}]", lambda f=fds: kshield.agent_free_program(f))
     run("track_commit", lambda: kshield.track_commit_program({"credexp": 9, "pending": 10}))
     for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
-        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8},
-                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7}):
+        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "exempt": 8},
+                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7}):
             run(f"{vname} exempt={'exempt' in fds}", lambda f=fds, k=kind, a=arg: kshield.valuable_program(FULL_OFF, f, k, a))
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FULL_OFF, AnyFds(_fds(LINEAGE)), d))

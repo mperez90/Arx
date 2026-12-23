@@ -33,6 +33,7 @@ import socket
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 
 from arx import config
 from arx.i18n import tr
@@ -488,15 +489,15 @@ def arx_destination(ip) -> bool:
 # horarias, y con el DNS colgado la primera decisión solo protegía las IP propias. Si un C2 o el origen de una intrusión
 # compartían una IP anycast con Telegram, la IA o la red de Arx, o el corte no se hacía o Arx se quedaba sin ese canal
 # hasta que decidiera una persona. De raíz: los sockets del guardián llevan una marca (SO_MARK) y las cadenas de Arx
-# aceptan lo marcado antes de cualquier bloqueo (salida `meta mark`, entrada `socket mark`: la búsqueda del socket del
-# paquete de respuesta, que no depende de la marca del paquete). Así ningún corte de Arx toca sus propios canales, sepa
-# o no que esa IP es suya.
+# aceptan lo marcado antes de cualquier bloqueo (`socket mark` en los dos sentidos: la marca del socket, no la del
+# paquete). Así ningún corte de Arx toca sus propios canales, sepa o no que esa IP es suya.
 #   · La marca SOLA no basta (revisión de lim-red, #1): desde Linux 5.17 SO_MARK lo pone también quien tiene
 #     CAP_NET_RAW (un contenedor de Docker la tiene por defecto; con la red del host, sus sockets salían «como Arx»).
 #     La exención exige además que el socket sea del cgroup del servicio de Arx (`socket cgroupv2 level 2`, que solo
 #     root puede cambiar): marca Y cgroup. El id del cgroup se fija al cargar la regla, así que se repone en cada arranque
 #     del servicio (por su handle). Sin cgroup v2 unificado o sin `socket cgroupv2` (antes de 5.13), no hay exención:
-#     falla cerrado. Un socket con la marca fuera de Arx se avisa en alto (flowwatch, con la marca que da el núcleo).
+#     falla cerrado. Un socket con la marca que no abrió el guardián se avisa en alto (flowwatch, con la marca que da el
+#     núcleo), y dentro del cgroup del servicio lo descarta ownmark: la marca vale en los sockets que el guardián apuntó.
 #   · Se compara el valor ENTERO: sin bits de kube-proxy y flannel (0xC000: masquerade y drop), Cilium (0x0F00), Calico
 #     (0xFFFF0000) ni Tailscale (0xFF0000), y distinto de wg-quick (0xCA6C) e Istio (0x539): ni lo interpretan como suyo
 #     ni sus marcas casan con la de Arx. Sin reglas `ip rule fwmark` para este valor, no cambia el enrutado.
@@ -506,13 +507,34 @@ def arx_destination(ip) -> bool:
 SO_MARK = getattr(socket, "SO_MARK", 36)
 OWN_MARK = 0x000030A5
 _mark_lock = threading.Lock()
+_opened_lock = threading.Lock()
+_opened: OrderedDict = OrderedDict()      # los inodos de los sockets que marcó este proceso (también los ya cerrados)
+OPENED_MAX = 4096
 
 
 def _set_mark(sock) -> None:
+    from arx.modules import ownmark
+    if not ownmark.grant(sock):
+        return   # no se pudo apuntar como de Arx: sale sin marca, como cualquier otro
     try:
+        ino = os.fstat(sock.fileno()).st_ino
+        with _opened_lock:
+            _opened[ino] = True
+            _opened.move_to_end(ino)
+            while len(_opened) > OPENED_MAX:
+                _opened.popitem(last=False)
         sock.setsockopt(socket.SOL_SOCKET, SO_MARK, OWN_MARK)
     except (OSError, ValueError):
         pass   # sin CAP_NET_ADMIN o fuera de Linux: el socket sale sin marca (lo de antes)
+
+
+def opened(inode) -> bool:
+    """¿Es de un socket que marcó este proceso (vivo o ya cerrado)?"""
+    try:
+        with _opened_lock:
+            return int(inode) in _opened
+    except (TypeError, ValueError):
+        return False
 
 
 def mark_own_sockets(force: bool = False) -> bool:
@@ -591,14 +613,15 @@ def _mark_handles(listing: str) -> list[tuple[str, str, int]]:
 
 def mark_rules(ruleset: str, cgroup: str | None = None, handled: str | None = None,
                fresh: bool = False) -> list[list[str]]:
-    """Las órdenes que dejan en CABEZA de input y output la exención de lo de Arx (marca Y cgroup de su servicio).
+    """Las órdenes que dejan en CABEZA de input y output la exención de lo de Arx (marca del socket Y cgroup de su
+    servicio; la marca en un socket que no abrió el guardián la descarta ownmark).
     `handled`: el listado con handles (`nft -a`); con él, lo de antes que no esté en cabeza, o todo si `fresh` (un
     arranque del servicio: el id del cgroup cambió), se quita y se pone de nuevo. Sin cgroup propio, se quita."""
     mark = f"0x{OWN_MARK:08x}"
     cmds: list[list[str]] = []
     present = _mark_handles(handled) if handled else []
-    want = {"output": ["meta", "mark", mark], "input": ["socket", "mark", mark]}
-    for chain, prefix in want.items():
+    prefix = ["socket", "mark", mark]
+    for chain in ("output", "input"):
         mine = [(h, pos) for c, h, pos in present if c == chain]
         ok = (cgroup and not fresh and len(mine) == 1 and mine[0][1] == 0 and
               f'cgroupv2 level 2 "{cgroup}"' in ruleset) if handled else \

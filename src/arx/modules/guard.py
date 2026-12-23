@@ -3194,7 +3194,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
-        from arx.modules import netnew as _netnew, selfnet
+        from arx.modules import netnew as _netnew, ownmark as _ownmark, selfnet
+        # quién es socket de Arx lo decide este proceso (ownmark), enganchado antes de marcar el primero y de poner la
+        # exención; y el gate, si está, ya conoce a este guardián antes de lo que solo Arx puede hacer
+        with selfprotect.creating_bpf():
+            _quietly(lambda: _ownmark.start(selfnet.own_cgroup(), selfnet.OWN_MARK), False)
         _quietly(selfnet.mark_own_sockets, False)
         # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
         _quietly(lambda: response.ensure_own_exemption(fresh=True), False)

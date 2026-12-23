@@ -401,6 +401,44 @@ def _auto_texts() -> tuple[str, str]:
     return svc, tmr
 
 
+def _task_units() -> frozenset[str]:
+    """Las unidades de Arx que hacen una tarea y terminan (las de siempre se comprueban en selfprotect)."""
+    return frozenset(os.path.basename(p) for p in (EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, AUTO_SERVICE_PATH))
+
+
+_unit_runs: dict = {}      # (unidad, pid, comienzo) → True: ya lo dijo systemd
+
+
+def runs_unit(pid: int, cgroup: str) -> bool:
+    """¿Lo lanzó systemd como una de esas unidades de tarea de Arx, o desciende de quien lanzó? `cgroup`: el suyo, relativo.
+    Lo dice systemd (MainPID o ControlPID), no el cgroup ni el nombre: una unidad «arx-algo» que Arx no instala no es suya,
+    y lo que otro mete en el cgroup de una que sí lo es tampoco."""
+    from arx.modules import selfprotect
+    m = re.match(r"^system\.slice/([a-z-]+\.service)(?:/|$)", cgroup or "")
+    if not m or m.group(1) not in _task_units():
+        return False
+    unit, born = m.group(1), None
+    for _ in range(selfprotect.LINEAGE_DEPTH):
+        st = selfprotect._stat(pid)
+        if not st or pid <= 1 or (born is not None and st[1] > born):
+            return False
+        if st[0] == 1:
+            break
+        pid, born = st[0], st[1]
+    else:
+        return False
+    key = (unit, pid, st[1])
+    if key in _unit_runs:
+        return True
+    got = selfprotect._systemd_show(unit, ("MainPID", "ControlPID"))
+    if str(pid) not in (str(got.get("MainPID")), str(got.get("ControlPID"))):
+        return False
+    if len(_unit_runs) >= 64:
+        _unit_runs.clear()
+    _unit_runs[key] = True
+    return True
+
+
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
     from arx.modules import integrity

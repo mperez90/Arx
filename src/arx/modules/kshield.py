@@ -59,11 +59,14 @@ import hashlib
 import os
 import stat
 import struct
+import threading
 import time
+import weakref
 
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.modules import vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
@@ -681,8 +684,8 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
         out += [("jeq_imm", 7, val, "md_record")]
     out += [("ja", "allow")]
     if "LOCKDOWN_KCORE" in deny:
-        # B108: el propio Arx (arx.service, arx-gate.service) lee /proc/kcore para comprobar el texto del núcleo
-        out += ["md_LOCKDOWN_KCORE", *_arx_itself(fds, "allow", "mdk"), *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
+        # B108: el guardián lee /proc/kcore para comprobar el texto del núcleo
+        out += ["md_LOCKDOWN_KCORE", *_arx_itself(off, fds, PV, "allow"), *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
                 *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", "md_end"),
                 "mdk_x", *_exempted(fds, F_MEMDEV, "mdkx", "md_end")]
     if "LOCKDOWN_DEV_MEM" in deny:
@@ -690,25 +693,27 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
                 *_policy(fds, F_MEMDEV, C_NONADMIN, "mdm", ((F_DEVMEM_SVC, C_SERVICE),)), ("ja", "md_end"),
                 "mdm_x", *_exempted(fds, F_MEMDEV, "mdmx", "md_end")]
     if "LOCKDOWN_BPF_READ_KERNEL" in deny:
-        out += ["md_LOCKDOWN_BPF_READ_KERNEL", *_arx_itself(fds, "allow", "mdb"),
+        out += ["md_LOCKDOWN_BPF_READ_KERNEL", *_arx_itself(off, fds, PV, "allow"),
                 *exempt(off, fds, X_BPFREAD, "mdb_x", "mdb"),
                 *_policy(fds, F_MEMDEV, C_NONADMIN, "mdb"), *_svc_policy(off, fds, F_MEMDEV, "mdb"),
                 ("ja", "md_end"),
                 "mdb_x", *_exempted(fds, F_MEMDEV, "mdbx", "md_end")]
     if "LOCKDOWN_BPF_WRITE_USER" in deny:
-        out += ["md_LOCKDOWN_BPF_WRITE_USER", *_arx_itself(fds, "allow", "mdw"),
+        # sin excepción para nadie: ningún programa de Arx escribe en la memoria de un proceso
+        out += ["md_LOCKDOWN_BPF_WRITE_USER",
                 *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN | C_UNKNOWN, "mdw"), ("ja", "md_end")]
     out += ["md_record", b.st_dw(10, P, 0), "md_end"]
     return out
 
 
-def _arx_itself(fds: dict, yes: str, tag: str) -> list:
-    """¿Lo pide Arx (su unidad de systemd, por el id del cgroup de nivel 2: arx.service o arx-gate.service)? Usa r0-r3."""
-    if "arxcg" not in fds:
+def _arx_itself(off: dict, fds: dict, at: int, yes: str) -> list:
+    """¿Lo pide Arx? Por su identidad (bpflsm.current_ident: el guardián y el gate comprobados, en el mapa `arxid`), nunca
+    por el cgroup en el que corre. Con cargas directas (task_btf): estos programas ya piden la tarea con BTF y siguen sin
+    pedir probe_read_kernel. Deja la clave en [r10+at, +16). Usa r0-r3."""
+    if "arxid" not in fds or off.get("group_leader") is None or off.get("start_boottime") is None:
         return []
-    return [b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, CK),
-            b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.call(b.HELPER_MAP_LOOKUP),
-            ("jne_imm", 0, 0, yes), f"{tag}_notarx"]
+    return [*b.current_ident({"group_leader": off["group_leader"], "start": off["start_boottime"]}, at, True),
+            *b.is_ident(fds["arxid"], at, yes)]
 
 
 TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_lsm_socket_listen",
@@ -871,7 +876,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
     """Revisión de L1 (punto 5c): un borrado, renombre o truncado dentro de un árbol valioso (se sube por d_parent hasta
     VT_DEPTH niveles buscando su raíz por (inodo, dispositivo)) cuenta para (cuenta, árbol) en una ventana; pasado el
     presupuesto se niega (EPERM) hasta que pase la ventana: un borrador va como mucho a `budget` ficheros por ventana y
-    el gate avisa (vbraked). Arx (su cgroup) no cuenta."""
+    el gate avisa (vbraked). Arx (_arx_itself) no cuenta."""
     out = [b.mov_reg(6, 1), b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, "allow")]
     if kind == "path":
         out += [b.ldx_dw(7, 7, off["path_dentry"]), ("jeq_imm", 7, 0, "allow")]
@@ -904,9 +909,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
     out += [("ja", "allow"),
             "hit",
             b.ldx_w(8, 0, 0),                                                    # r8 = el árbol
-            b.call(HELPER_CURRENT_CGROUP), b.stx_dw(10, 0, -32),
-            b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -32), b.call(b.HELPER_MAP_LOOKUP),
-            ("jne_imm", 0, 0, "allow"),
+            *_arx_itself(off, fds, -80, "allow"),
             *exempt(off, fds, X_PKGMGR, "allow", "vp"),                         # un gestor de paquetes verificado
             b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),   # uid << 32 | árbol
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
@@ -953,7 +956,7 @@ def valuable_finding(e: dict) -> dict:
 class ValuableBrake:
     """Los mapas y los programas del freno de árboles valiosos (los carga KernelCover si hay árboles)."""
 
-    def __init__(self, off: dict, arxcg_fd: int, exempt_fd: int | None = None):
+    def __init__(self, off: dict, arxid_fd: int, exempt_fd: int | None = None):
         from arx.modules import kguard
         self.fds: list[int] = []
         self.loaded: dict[str, bool] = {}
@@ -966,7 +969,7 @@ class ValuableBrake:
             self.vcount = self._map(8, 16, 4096, b"arx_vt_count", 9)
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
-                   "arxcg": arxcg_fd, **({"exempt": exempt_fd} if exempt_fd is not None else {})}
+                   "arxid": arxid_fd, **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
                 if tid is None:
@@ -1118,7 +1121,7 @@ PIN_GUARD = {"pin_unlink": ("bpf_lsm_inode_unlink", (0,)), "pin_rename": ("bpf_l
 
 
 def pin_guard_program(off: dict, fds: dict, dirs) -> bytes:
-    """Revisión de L1 (#11): mientras el gate vive, nadie que no sea Arx (su cgroup) borra ni renombra lo clavado en su
+    """Revisión de L1 (#11): mientras el gate vive, nadie que no sea Arx (_arx_itself) borra ni renombra lo clavado en su
     directorio de bpffs (inode_unlink, inode_rename: el directorio de origen o de destino) ni pide un descriptor de sus
     mapas clavados (bpf_map, con el id del mapa: BPF_OBJ_GET no pasa por el gancho bpf de modguard). Se apunta por
     tgid en `pindeny` (el gate lo convierte en self_tamper). `dirs`: los argumentos que son el directorio, o None para
@@ -1138,9 +1141,7 @@ def pin_guard_program(off: dict, fds: dict, dirs) -> bytes:
                     ("jne_imm", 0, 0, "check"), f"d{i}"]
         out += [("ja", "allow")]
     out += ["check",
-            b.call(HELPER_CURRENT_CGROUP), b.stx_dw(10, 0, -24),
-            b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
-            ("jne_imm", 0, 0, "allow"),
+            *_arx_itself(off, fds, -56, "allow"),
             b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -28),
             b.ld_map_fd(1, fds["pindeny"]), b.mov_reg(2, 10), b.add_imm(2, -28), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "first"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
@@ -2499,19 +2500,45 @@ def strict_devmem() -> bool | None:
     return None
 
 
-def arx_cgroups(root: str = b.CGROUP_ROOT) -> set[int]:
-    """Los id de los cgroups de las unidades de Arx (system.slice/arx.service, arx-gate.service)."""
-    out = set()
-    for unit in ("arx.service", "arx-gate.service"):
-        cg = b.cgroup_id(f"system.slice/{unit}")
-        if cg:
-            out.add(cg)
-    return out
+# Los mapas de identidad en uso (uno por ShieldMaps, también el que se está construyendo): lo que el gate comprueba llega
+# a todos en el acto (know_arx), sin esperar al repaso de 30 s
+_live_shields: weakref.WeakSet = weakref.WeakSet()
+_live_lock = threading.Lock()
+
+
+def _live() -> list:
+    with _live_lock:
+        return list(_live_shields)
+
+
+def arx_ids() -> set[tuple[int, int]]:
+    """selfprotect.known_identity; vacío si no se puede saber (entonces nadie pasa por Arx)."""
+    try:
+        from arx.modules import selfprotect
+        return selfprotect.known_identity()
+    except Exception as _err:  # noqa: BLE001 - sin identidad, ninguna excepción
+        vitals.swallowed("kshield.arx_ids", _err)
+        return set()
+
+
+def know_arx(ids=None) -> None:
+    """La identidad de Arx, ya, en cada mapa en uso."""
+    ids = arx_ids() if ids is None else ids
+    for sh in _live():
+        try:
+            sh.set_arxid(ids)
+        except OSError as _err:
+            vitals.swallowed("kshield.know_arx", _err)
+
+
+def knows_arx(pid: int, ticks: int) -> bool:
+    """¿Está ese proceso en todos los mapas en uso? Sin ninguno, sí: nada le niega nada."""
+    return all((pid, ticks) in sh.arxid for sh in _live())
 
 
 class ShieldMaps:
     """Los mapas propios de los programas de kguard que añade este módulo (las excepciones por ejecutable, los resúmenes
-    de los runtimes, los inodos anónimos ya aceptados, los dispositivos de swap, los cgroups de Arx y los sockets de
+    de los runtimes, los inodos anónimos ya aceptados, los dispositivos de swap, la identidad de Arx y los sockets de
     agentes). Los mantiene el gate."""
 
     def __init__(self):
@@ -2521,7 +2548,7 @@ class ShieldMaps:
             self.hashes_fd = self._map(32, 4, HASHES_MAX, b"arx_ks_hashes")
             self.anon_ok_fd = self._map(8, 8, 256, b"arx_ks_anonok", 9)
             self.swapdevs_fd = self._map(4, 4, 64, b"arx_ks_swap")
-            self.arxcg_fd = self._map(8, 4, 8, b"arx_ks_arxcg")
+            self.arxid_fd = self._map(16, 4, b.IDENT_MAX, b"arx_ks_arxid")
             self.suid_ok_fd = self._map(48, 4, 256, b"arx_ks_suidok")
             self.suid_aux_fd = self._map(4, 24, 256, b"arx_ks_suidaux", 9)
             self.agents_fd = self._map(8, 8, 4096, b"arx_ks_agents", 9)
@@ -2531,11 +2558,13 @@ class ShieldMaps:
         self.exempt: dict[bytes, int] = {}
         self.hashes: set[bytes] = set()
         self.swapdevs: set[int] = set()
-        self.arxcg: set[int] = set()
-        try:   # ya: las cargas de BPF del propio Arx que vienen detrás (modguard, bindtrace) no son de nadie más
-            self.set_arxcg(arx_cgroups())
-        except OSError:
-            pass
+        self.arxid: set[tuple[int, int]] = set()
+        self._id_lock = threading.Lock()
+        self._released = False
+        with _live_lock:
+            _live_shields.add(self)
+        # ya, antes de cargar el primer programa: las cargas de BPF del propio Arx que vienen detrás son suyas
+        self.set_arxid(arx_ids())
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
         fd = b.map_create(k, v, n, name, kind)
@@ -2544,7 +2573,7 @@ class ShieldMaps:
 
     def fds_dict(self) -> dict:
         return {"exempt": self.exempt_fd, "hashes": self.hashes_fd, "anon_ok": self.anon_ok_fd,
-                "swapdevs": self.swapdevs_fd, "arxcg": self.arxcg_fd, "agents": self.agents_fd,
+                "swapdevs": self.swapdevs_fd, "arxid": self.arxid_fd, "agents": self.agents_fd,
                 "suid_ok": self.suid_ok_fd, "suid_aux": self.suid_aux_fd}
 
     def set_exempt(self, keys: dict[bytes, int]) -> None:
@@ -2603,17 +2632,27 @@ class ShieldMaps:
             b.map_update(self.swapdevs_fd, struct.pack("<I", d), struct.pack("<I", 1))
         self.swapdevs = want
 
-    def set_arxcg(self, ids) -> None:
-        want = {int(i) for i in list(ids)[:8] if i}
-        for i in self.arxcg - want:
-            b.map_delete(self.arxcg_fd, struct.pack("<Q", i))
-        for i in want - self.arxcg:
-            b.map_update(self.arxcg_fd, struct.pack("<Q", i), struct.pack("<I", 1))
-        self.arxcg = want
+    def set_arxid(self, ids) -> None:
+        """Quién es Arx (selfprotect.known_identity). Lo llaman varios hilos del gate; nunca toca un descriptor ya soltado
+        (release)."""
+        with self._id_lock:
+            if not self._released:
+                self.arxid = b.sync_ident(self.arxid_fd, ids, self.arxid)
+
+    def has_arx(self, pid: int) -> bool:
+        """¿Está ese proceso, el de ahora, en el mapa de identidad?"""
+        return any(p == pid for p, _t in self.arxid)
+
+    def release(self) -> None:
+        """Sus descriptores se van a cerrar: desde aquí no se escribe en ellos."""
+        with self._id_lock:
+            self._released = True
+        with _live_lock:
+            _live_shields.discard(self)
 
     def refresh(self, learned: dict | None = None, mountinfo: str | None = None, suid_pairs=None) -> dict[str, int]:
         """Pone al día las excepciones (claves recalculadas: un fichero retocado deja de valer), los resúmenes de los
-        runtimes, los dispositivos de swap y los cgroups de Arx. Devuelve las rutas exceptuadas con sus bits."""
+        runtimes, los dispositivos de swap y la identidad de Arx. Devuelve las rutas exceptuadas con sus bits."""
         paths = exempt_paths(learned)
         keys = {}
         for p, bits in paths.items():
@@ -2643,7 +2682,7 @@ class ShieldMaps:
             self._rt_sig = sig
             self.set_hashes(runtime_hashes(runtimes))
         self.set_swapdevs(swap_devices())
-        self.set_arxcg(arx_cgroups())
+        self.set_arxid(arx_ids())
         if suid_pairs is not None:
             self.set_suid_pairs(suid_pairs)
         self._runtime_paths = runtimes
@@ -2679,6 +2718,8 @@ class ShieldMaps:
         return True
 
     def close(self) -> None:
+        if hasattr(self, "_id_lock"):
+            self.release()
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
@@ -2735,9 +2776,10 @@ def protected_daemon(pid) -> bool:
 
 
 def _own(pid) -> bool:
+    """¿Lo hizo Arx (un servicio suyo comprobado o lo que lanzó)?"""
     try:
         from arx.modules import selfprotect
-        return isinstance(pid, int) and pid in selfprotect.arx_procs()
+        return selfprotect.is_arx(pid)
     except Exception:  # noqa: BLE001
         return False
 

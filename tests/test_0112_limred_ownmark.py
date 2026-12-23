@@ -91,7 +91,7 @@ class TheTableAcceptsArxFirst(unittest.TestCase):
 
     def test_the_exemption_needs_the_mark_and_arx_cgroup(self):
         cmds = [" ".join(c) for c in selfnet.mark_rules("table inet arx {\n}\n", self.CG)]
-        self.assertIn(f'nft insert rule inet arx output socket cgroupv2 level 2 "{self.CG}" meta mark {self.MARK} '
+        self.assertIn(f'nft insert rule inet arx output socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} '
                       f"accept", cmds)
         self.assertIn(f'nft insert rule inet arx input socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} '
                       f"accept", cmds)
@@ -105,7 +105,7 @@ class TheTableAcceptsArxFirst(unittest.TestCase):
 
     def test_it_must_be_the_first_rule_and_is_renewed_on_each_start(self):
         rule_in = f'socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} accept'
-        rule_out = f'socket cgroupv2 level 2 "{self.CG}" meta mark {self.MARK} accept'
+        rule_out = f'socket cgroupv2 level 2 "{self.CG}" socket mark {self.MARK} accept'
         handled = (" chain input {\n  ip saddr @crowdsec drop # handle 3\n  " + rule_in + " # handle 7\n }\n"
                    " chain output {\n  " + rule_out + " # handle 8\n }\n")
         cmds = [" ".join(c) for c in selfnet.mark_rules(handled, self.CG, handled)]

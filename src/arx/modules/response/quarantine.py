@@ -1173,7 +1173,7 @@ def _kill_and_quarantine(finding: dict) -> str:
         return tr("{base} is a shared or system program: nothing is ended by its name, only the concrete processes "
                   "Arx held", base=base)
     pids = [p for p in (given if given is not None else actuators._pids_for_exe(exe, births))
-            if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
+            if p > 1 and p != os.getpid() and not actuators._spared(p)]
     parts = []
     if system:
         parts.append(tr("lives in a system directory: the file is not touched"))

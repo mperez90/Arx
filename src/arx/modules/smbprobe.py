@@ -712,7 +712,9 @@ def ensure(now: float | None = None) -> bool:
     why = risk(pid)
     if why:
         return _fail(why, {"kernel": platform.release()})
-    return _attach(pid, rc)
+    from arx.modules import selfprotect
+    with selfprotect.creating_bpf():   # cargar lo que lee memoria del núcleo es solo de Arx: el gate, avisado antes
+        return _attach(pid, rc)
 
 
 def _attach(pid: int, rc: int) -> bool:

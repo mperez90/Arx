@@ -1356,29 +1356,43 @@ class ModuleGuardWhileArxCreates(unittest.TestCase):
     """Revisión Z2, el programa del guardián de módulos ejecutado: con la clave (mapa, 0) puesta, ningún mapa se da por
     su id a quien no es Arx (un mapa recién creado tiene id antes de que Arx lo apunte); sin ella, como siempre. Lo
     negado así queda apuntado con el id pedido."""
-    OFF = {"arg": {"bpf": 0, "attr": 1}}
+    OFF = {"arg": {"bpf": 0, "attr": 1}, "group_leader": 16, "start": 24}
     MAPS = {"ids": 3, "procs": 4, "denied": 5, "hold": 6}
-    KEYS = {"ids": 8, "procs": 4, "denied": 4, "hold": 4}
+    KEYS = {"ids": 8, "procs": 16, "denied": 4, "hold": 4}
+    VALS = {"ids": 4, "procs": 4, "denied": 8, "hold": 8}
     ARX, OTHER = 300, 400
+    BORN = 5000                                            # el comienzo de los dos, en ticks
 
-    def run_prog(self, pid, mid, cmd=modguard.BPF_MAP_GET_FD_BY_ID, held=False, arx_ids=()):
+    def run_prog(self, pid, mid, cmd=modguard.BPF_MAP_GET_FD_BY_ID, held=False, arx_ids=(), born=BORN, task_btf=True):
+        from test_0112_identidad_arx import IdentVM
         tables = {"ids": {struct.pack("<II", modguard.OBJ_MAP, i): b"\1\0\0\0" for i in arx_ids},
-                  "procs": {struct.pack("<I", self.ARX): b"\1\0\0\0"}}
+                  "procs": {bpflsm.ident_key(self.ARX, self.BORN): b"\1\0\0\0"}}
         if held:
             tables["ids"][struct.pack("<II", modguard.OBJ_MAP, 0)] = b"\1\0\0\0"
-        vm = ByteVM(self.MAPS, tables, self.KEYS, pid)
+        vm = IdentVM({**self.OFF, "tgid": 8}, self.MAPS, self.KEYS, self.VALS, current=0x5000)
+        vm.task(0x5000, pid, born * bpflsm.NSEC_PER_TICK + 7)
+        vm.tables = tables
         ctx, attr = 0x1000, 0x2000
         vm.put(ctx, 8, cmd)
         vm.put(ctx + 8, 8, attr)
         vm.put(attr, 4, mid)
         code = modguard.bpf_program(self.OFF, self.MAPS["ids"], self.MAPS["procs"], self.MAPS["denied"],
-                                    hold_fd=self.MAPS["hold"])
-        return vm.run(code, ctx), tables
+                                    hold_fd=self.MAPS["hold"], task_btf=task_btf)
+        return "allow" if vm.run(code, ctx) == 0 else "deny", tables
 
     def test_as_always_without_the_hold(self):
         self.assertEqual(self.run_prog(self.OTHER, 77)[0], "allow")                  # un mapa que no es de Arx
         self.assertEqual(self.run_prog(self.OTHER, 77, arx_ids=(77,))[0], "deny")     # uno de Arx
         self.assertEqual(self.run_prog(self.ARX, 77, arx_ids=(77,))[0], "allow")
+
+    def test_arx_is_its_number_and_its_start(self):
+        """Quién es Arx lo dicen los dos (bpflsm.current_ident), se lean como se lean."""
+        for task_btf in (True, False):
+            for held, ids in ((False, (77,)), (True, ())):
+                self.assertEqual(self.run_prog(self.ARX, 77, held=held, arx_ids=ids, task_btf=task_btf)[0], "allow")
+                got, tables = self.run_prog(self.ARX, 77, held=held, arx_ids=ids, born=self.BORN + 1, task_btf=task_btf)
+                self.assertEqual(got, "deny")
+                self.assertIn(struct.pack("<I", self.ARX), tables["hold" if held else "denied"])
 
     def test_while_arx_creates_no_map_by_id_for_outsiders(self):
         got, tables = self.run_prog(self.OTHER, 78, held=True)
@@ -1410,7 +1424,7 @@ class KeeperCreating(unittest.TestCase):
         k.lock = __import__("threading").Lock()
         log = []
         k.mg = mock.Mock(hold=lambda: log.append("hold"), release=lambda: log.append("release"),
-                         protect_ids=lambda fds: log.append(("ids", tuple(fds))), hold_attempts=lambda: [])
+                         protect_ids=lambda fds, extra=None: log.append(("ids", tuple(fds))), hold_attempts=lambda: [])
         k._arx_fds = lambda: [7]
         with k.creating():
             log.append("create-a")
@@ -1440,12 +1454,12 @@ class KeeperCreating(unittest.TestCase):
                 log.append(("new", self.name, maps, sorted(provisional) if provisional is not None else None))
 
             def protect(self, procs):
-                log.append(("procs", self.name))
+                log.append(("procs", self.name, sorted(procs)))
 
             def hold(self):
                 log.append(("hold", self.name))
 
-            def protect_ids(self, fds):
+            def protect_ids(self, fds, extra=None):
                 self.ids = {(modguard.OBJ_MAP, 5)}
                 log.append(("ids", self.name))
 
@@ -1462,10 +1476,12 @@ class KeeperCreating(unittest.TestCase):
         k.events = []
         k.mg, k.sg, k.bt, k.kc, k.extra_fds = None, None, None, None, None
         k._session_maps = lambda: log.append(("session maps",)) or "MAPS"
-        with mock.patch.object(modguard, "ModGuard", FakeMG), mock.patch.object(selfprotect.os, "getpid", lambda: 7):
-            k._new_modguard(procs={1: 1})
-        self.assertEqual(log, [("new", "boot", None, [1, 7]), ("session maps",), ("new", "real", "MAPS", None),
-                               ("procs", "real"), ("ids", "real"), ("close", "boot")])
+        with mock.patch.object(modguard, "ModGuard", FakeMG), mock.patch.object(selfprotect.os, "getpid", lambda: 7), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 70) if pid == 7 else None):
+            k._new_modguard({(1, 10)})
+        self.assertEqual(log, [("new", "boot", None, [(1, 10), (7, 70)]), ("session maps",),
+                               ("new", "real", "MAPS", None), ("procs", "real", [(1, 10), (7, 70)]), ("ids", "real"),
+                               ("close", "boot")])
         self.assertEqual(k.mg.name, "real")
 
     def test_the_provisional_one_is_frozen_and_checked(self):
@@ -1492,17 +1508,17 @@ class KeeperCreating(unittest.TestCase):
                                                                     "arg": {"bpf": 0, "attr": 1}}), \
                 mock.patch.object(modguard.b, "BTF", lambda data: None), \
                 mock.patch("builtins.open", mock.mock_open(read_data=b"")):
-            mg = modguard.ModGuard(provisional=[10, 11])
+            mg = modguard.ModGuard(provisional={(10, 100), (11, 110)})
             self.assertEqual(sorted(frozen), [b"arx_mod_ids", b"arx_mod_procs"])
             ro = {m["name"]: m["flags"] for m in made.values()}
             self.assertTrue(ro[b"arx_mod_ids"] & bpflsm.BPF_F_RDONLY_PROG and ro[b"arx_mod_procs"] &
                             bpflsm.BPF_F_RDONLY_PROG)
-            self.assertEqual(mg.procs, {10, 11})
+            self.assertEqual(mg.procs, {(10, 100), (11, 110)})
             made.clear()
             frozen.clear()
-            tamper[b"arx_mod_procs"] = {struct.pack("<I", 666): b"\1\0\0\0"}       # alguien se metió antes de congelar
+            tamper[b"arx_mod_procs"] = {bpflsm.ident_key(666, 6): b"\1\0\0\0"}       # alguien se metió antes de congelar
             with self.assertRaises(bpflsm.BpfError):
-                modguard.ModGuard(provisional=[10])
+                modguard.ModGuard(provisional={(10, 100)})
 
     def test_the_gate_creates_its_backend_under_it(self):
         with open(gate.__file__, encoding="utf-8") as f:
