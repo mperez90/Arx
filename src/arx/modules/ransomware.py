@@ -1568,7 +1568,9 @@ class Watch:
             exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
         except OSError:
             return False
-        if exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")) or _writable(exe):
+        from arx.modules import exeid
+        if exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")) or _writable(exe) \
+                or exeid.another(pid, exe):
             return True
         cache = self.__dict__.setdefault("_loose_cache", {})
         hit = cache.get(exe)
@@ -1601,8 +1603,8 @@ class Watch:
         if cls == "service" or 0 in uids or _in_a_container(info.get("cgroup") or ""):
             return False
         try:
-            from arx.modules import provenance
-            return not provenance.package_of(exe)
+            from arx.modules import exeid
+            return not exeid.package(pid, exe)
         except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: no corrobora
             return False
 

@@ -1127,7 +1127,7 @@ def io_uring_scan(proc: str = "/proc", budget_s: float = URING_BUDGET_S, now: fl
     """Procesos con io_uring abierto (un fd `anon_inode:[io_uring]`): su E/S no pasa por las llamadas al sistema que
     miran casi todas las herramientas. Uno que no es de un paquete: medio, una vez por programa. Con presupuesto de
     tiempo; lo que no dio tiempo, en la pasada siguiente. Lo visto alimenta la propuesta de kernel.io_uring_disabled."""
-    from arx.modules import provenance
+    from arx.modules import exeid
     now = time.time() if now is None else now
     end = time.monotonic() + budget_s
     seen = _state["uring_seen"]
@@ -1162,7 +1162,7 @@ def io_uring_scan(proc: str = "/proc", budget_s: float = URING_BUDGET_S, now: fl
             continue
         users.append(uid)
         try:
-            pkg = provenance.package_of(exe)
+            pkg = exeid.package(int(p), exe, proc)
         except Exception:  # noqa: BLE001
             pkg = "?"
         if not pkg:

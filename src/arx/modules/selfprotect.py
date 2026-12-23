@@ -4513,7 +4513,8 @@ class Keeper:
         ficheros de ahora, y enganchado otra vez si esos programas cambiaron. Si este núcleo no lo acepta, se dice
         (kernel_reads): lo negado sigue negado, y cada aviso va como de alguien que no se pudo reconocer."""
         from arx.modules import bpflsm, readerlog
-        if self.rl is not None and self.rl_of is not self.sg:
+        scripts = getattr(self.lin, "scripts", None)
+        if self.rl is not None and (self.rl_of is not self.sg or getattr(self.rl, "scripts", None) is not scripts):
             old, self.rl = self.rl, None
             old.close()
         if self.rl is None:
@@ -4521,7 +4522,7 @@ class Keeper:
                 return
             try:
                 with self.creating():
-                    self.rl = readerlog.ReaderLog(self.sg.protect_fd)
+                    self.rl = readerlog.ReaderLog(self.sg.protect_fd, scripts=scripts)
                 self.rl_of, self.rl_why = self.sg, None
                 self.retry["readers"].ok()
             except (OSError, ValueError) as e:
@@ -5316,7 +5317,7 @@ class Keeper:
             return
         known = self.__dict__.setdefault("_readers", {})
         for k in [k for k in there if k not in known][:READERS_MAX]:
-            known.setdefault(k, (time.monotonic(), secretreads.look(there[k])))
+            known.setdefault(k, (time.monotonic(), secretreads.look(there[k], getattr(rl, "scripts", None))))
 
     def _who_tried(self, tried: list[dict]) -> list[dict]:
         """Los intentos de abrir lo guardado, cada uno con quien lo hizo según el núcleo (readerlog). Un proceso que hizo
@@ -5342,7 +5343,7 @@ class Keeper:
                 part = min(n, r["n"])
                 n, r["n"] = n - part, r["n"] - part
                 if k not in known:
-                    known[k] = (now, secretreads.look(r))
+                    known[k] = (now, secretreads.look(r, getattr(self.rl, "scripts", None)))
                 out.append({**base, "comm": r["comm"], "exe": None, **known[k][1], "n": part, "target": r["ino"],
                             "codes": r["class"] == readerlog.CODES,
                             "tried": wall - max(0.0, now - r["ktime"] / 1e9)})
@@ -5490,7 +5491,7 @@ class Keeper:
         fds = (self.mg.own_fds() if self.mg is not None else []) + (list(self.sg.fds) if self.sg is not None else []) \
             + (self.bt.own_fds() if self.bt is not None else []) + \
             (self.kc.own_fds() if self.kc is not None else []) + \
-            (list(self.lin.fds) if getattr(self, "lin", None) is not None else []) + \
+            (self.lin.own_fds() if getattr(self, "lin", None) is not None else []) + \
             (self.rl.own_fds() if getattr(self, "rl", None) is not None else []) + \
             (list(self.maps.fds) if getattr(self, "maps", None) is not None else []) + \
             ([fd for fd in self.sec.fds.values() if isinstance(fd, int) and fd >= 0]

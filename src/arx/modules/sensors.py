@@ -3632,7 +3632,11 @@ def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
 _verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo)
 
 
-def _verified_exe(exe: str, now: float) -> bool:
+def _verified_exe(exe: str, now: float, pid: int | None = None, proc_root: str = "/proc") -> bool:
+    """¿Es el de un paquete firmado, sin cambios? Con el pid, lo que corre ese proceso y no solo lo que hay en su ruta."""
+    from arx.modules import exeid
+    if exeid.another(pid, exe, proc_root):
+        return False
     hit = _verified_cache.get(exe)
     if hit and now - hit[1] < 3600:
         return hit[0]
@@ -3772,7 +3776,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
             cmd = " ".join(argv)
             seen["exe"] = exe
             if _MINER_ARGS.search(cmd) or (_MINER_WORDS.search(cmd) and not response.shared_exe(exe)
-                                           and not _verified_exe(exe, now)):
+                                           and not _verified_exe(exe, now, pid, proc_root)):
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
@@ -3809,7 +3813,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
         if seen["marked"]:
             hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
         elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid), pid) \
-                and not _verified_exe(exe, now):
+                and not _verified_exe(exe, now, pid, proc_root):
             hits.setdefault(exe, {"pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not "
                                                                       "from any package"),
                                   "rate": rate, "heuristic": True})["pids"].append(pid)
@@ -4158,7 +4162,10 @@ def set_known_agents(items) -> None:
     _known_agents = set(items or ())
 
 
-def _remote_agent(exe: str) -> bool:
+def _remote_agent(exe: str, pids=()) -> bool:
+    from arx.modules import exeid
+    if any(exeid.another(p, exe) for p in pids):
+        return False
     if exe in _known_agents:
         return True
     if os.path.basename(exe or "") not in _REMOTE_AGENTS:
@@ -4234,7 +4241,7 @@ def detect_reverse_shell(owners: list[dict] | None = None,
     for (exe, ip, port), info in by_behaviour.items():
         if (exe, ip, port) in channels:
             continue  # ya avisado por nombre (bash, nc, socat): un canal, un aviso
-        if info["rule"] == "pty" and _remote_agent(exe):
+        if info["rule"] == "pty" and _remote_agent(exe, info["pids"]):
             continue
         pids = sorted(info["pids"])
         where, sev = _revshell_context(pids[0])

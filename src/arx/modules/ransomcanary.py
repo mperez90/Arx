@@ -269,7 +269,7 @@ def roots(cfg: dict | None = None) -> list[str]:
 
 def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -> dict:
     """Pone los cebos que falten (y repone los que alguien tocó o borró). Devuelve el recuento."""
-    from arx.modules import ext4hash, response
+    from arx.modules import ext4hash, response, safepath
     s = settings(cfg)
     if not s["enabled"]:
         return {"placed": 0, "kept": 0, "first": 0}
@@ -279,16 +279,21 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
     placed = kept = first = 0
     wanted = set()
     for d, _n in candidate_dirs(roots, s["max_dirs"], skip=web_roots()):
-        try:
-            dst = os.lstat(d)
-            existing = os.listdir(d)
-        except OSError:
-            continue
         have = next((c for p, c in items.items() if os.path.dirname(p) == d), None)
         if have and _intact(have):
             wanted.add(have["path"])
             kept += 1
             first += bool(have.get("first"))
+            continue
+        # el directorio, por su descriptor: lo que se mira y donde se crea es lo mismo, cambie quien cambie la ruta
+        dfd = safepath.open_dir(d)
+        if dfd is None:
+            continue
+        try:
+            dst = os.fstat(dfd)
+            existing = os.listdir(dfd)
+        except OSError:
+            os.close(dfd)
             continue
         if dst.st_dev not in sbs:
             sbs[dst.st_dev] = ext4hash.superblock(d)
@@ -298,7 +303,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
         data = content(os.path.splitext(name)[1], seed)
         try:
             response.note_own_write("ransomcanary", self_write=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, BAIT_MODE)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, BAIT_MODE, dir_fd=dfd)
             with os.fdopen(fd, "wb") as f:
                 # del dueño del directorio (quien cifra sus ficheros lo abre), por el DESCRIPTOR: por la ruta, el dueño
                 # de la carpeta podría cambiar el cebo por un enlace a /etc/shadow entre crearlo y el chown
@@ -309,6 +314,8 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
                 st = os.fstat(f.fileno())
         except OSError:
             continue
+        finally:
+            os.close(dfd)
         top = _first_in_listing(d, name)
         items[path] = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
                        "sha256": hashlib.sha256(data).hexdigest(), "at": now, "first": top,
@@ -335,10 +342,16 @@ def _intact(c: dict) -> bool:
 
 def _remove_one(c: dict) -> bool:
     """Solo si sigue siendo el cebo que puso Arx (mismo inodo y contenido): nunca un fichero de otro."""
+    from arx.modules import safepath
+    dfd = safepath.open_dir(os.path.dirname(c["path"]))
+    if dfd is None:
+        return False
     try:
-        fd = os.open(c["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(os.path.basename(c["path"]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     except OSError:
         return False
+    finally:
+        os.close(dfd)
     try:
         st = os.fstat(fd)
         if st.st_ino != c.get("ino") or not stat.S_ISREG(st.st_mode):
@@ -348,11 +361,7 @@ def _remove_one(c: dict) -> bool:
         os.close(fd)
     if hashlib.sha256(data).hexdigest() != c.get("sha256"):
         return False
-    try:
-        os.unlink(c["path"])
-        return True
-    except OSError:
-        return False
+    return safepath.unlink(c["path"], expect=(st.st_dev, st.st_ino))   # ese inodo, sin seguir enlaces por el camino
 
 
 def remove_all() -> int:
