@@ -36,6 +36,7 @@ def _keeper(secrets=None, prints=None, saved=None, unverified=False, unchecked=F
     k._state_unverified = unverified
     k._auth_recheck = {} if unchecked else None
     k.auth_seal = "ok"
+    k._persist_auth = lambda now=False: True        # nada al disco desde estas pruebas
     return k
 
 
@@ -138,6 +139,7 @@ class AFileThatIsGone(unittest.TestCase):
 class VerdictBeforeSeal(unittest.TestCase):
     def _k(self, after_check=None, handover=False):
         k = _keeper(unchecked=True)
+        del k._persist_auth                              # el de verdad (aquí no llega a escribir: se prueba eso)
         k._auth_recheck = {"counters": {}}
         k._auth_handover = handover
         k._auth_loaded = "same"
@@ -419,6 +421,82 @@ class TheGateLoopAndTheTPM(unittest.TestCase):
             self.assertEqual(calls, [], "dentro del plazo, no")
             k._recheck_auth(now=1000.0 + selfprotect.AUTH_RECHECK_S + 0.1)
         self.assertEqual(calls, [1])
+
+
+class TheRefusalIsSealedWhenItIsDecided(unittest.TestCase):
+    """P1 (rev-integra2): lo que no se toma por no tener referencia se sella al decidirlo, no solo en la memoria del gate:
+    el arranque siguiente, con el estado ya «ok», tampoco lo toma (hasta las 12 palabras)."""
+
+    def _k(self, persist_ok=True, **kw):
+        k = _keeper(**kw)
+        k.saved = []
+
+        def persist(now=False):
+            k.saved.append(json_copy(k.auth.get("totp_prints")))
+            return persist_ok
+        k._persist_auth = persist
+        return k
+
+    def test_every_enrolled_account_gets_the_locked_print_and_it_is_saved(self):
+        k = self._k(prints=[{"ana": "aa"}])
+        k._seal_locked()
+        locked = selfprotect.TOTP_PRINT_LOCKED
+        self.assertEqual(k.auth["totp_prints"][-1], {"ana": locked, "luis": locked})
+        self.assertEqual(k.saved, [k.auth["totp_prints"]])
+        k._seal_locked()
+        self.assertEqual(len(k.saved), 1, "ya sellado: nada más que guardar")
+
+    def test_without_accounts_there_is_nothing_to_seal(self):
+        k = self._k(accounts=())
+        k._seal_locked()
+        self.assertEqual((k.auth["totp_prints"], k.saved), ([], []))
+
+    def test_refusing_without_reference_seals_it(self):
+        k = self._k(saved={"ana": A})
+        k._revoke_with = lambda names: {}
+        with mock.patch("arx.accounts.snapshot", lambda **kw: {"accounts": {}, "secrets": {}, "doc": {}}):
+            k._totp_refuse({"ana"}, why="unverified")
+        self.assertTrue(k.saved)
+        self.assertEqual(set(k.auth["totp_prints"][-1].values()), {selfprotect.TOTP_PRINT_LOCKED})
+
+    def test_replaced_keeps_the_prints_it_has(self):
+        p = selfprotect._totp_prints({"ana": A})
+        k = self._k(prints=[p], saved={"ana": B})
+        k._revoke_with = lambda names: {}
+        with mock.patch("arx.accounts.snapshot", lambda **kw: {"accounts": {}, "secrets": {}, "doc": {}}):
+            k._totp_refuse({"ana"})
+        self.assertEqual(k.auth["totp_prints"], [p], "con referencia, las huellas que hay ya lo dicen")
+
+    def test_without_any_seed_in_sight_it_is_sealed_too(self):
+        k = self._k(unverified=True)
+        k._unverified_why = None
+        k._vouch_seeds()
+        self.assertEqual(set(k.auth["totp_prints"][-1]), {"ana", "luis"})
+
+    def test_not_before_the_verdict(self):
+        k = self._k(unverified=True, unchecked=True)
+        k._vouch_seeds()
+        self.assertEqual(k.saved, [])
+
+    def test_a_counter_born_above_one_seals_it_in_the_same_decision(self):
+        k = self._k()
+        k._auth_nv = 1
+        k._relearn_keys = lambda: None
+        k.sealed = {"verdict": "empty"}
+        with mock.patch("arx.tpmseal._nv_seen", lambda: 6):
+            k._first_counter([])
+        self.assertEqual(set(k.auth["totp_prints"][-1].values()), {selfprotect.TOTP_PRINT_LOCKED})
+
+    def test_if_it_cannot_be_saved_now_the_next_save_carries_it(self):
+        k = self._k(persist_ok=False)
+        k._seal_locked()
+        self.assertEqual(set(k.auth["totp_prints"][-1].values()), {selfprotect.TOTP_PRINT_LOCKED},
+                         "en memoria, para el guardado siguiente (en el disco sigue el estado que no se podía creer)")
+
+
+def json_copy(x):
+    import json
+    return json.loads(json.dumps(x))
 
 
 if __name__ == "__main__":
