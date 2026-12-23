@@ -48,6 +48,9 @@ class StateDirCacheTests(unittest.TestCase):
         self.assertEqual(os.stat(config.state_dir()).st_mode & 0o777, 0o700)
 
     def test_home_is_only_asked_when_the_system_directory_cannot_be_used(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         os.environ.pop("ARX_STATE_DIR", None)
         calls = []
 

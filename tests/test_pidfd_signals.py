@@ -96,6 +96,9 @@ class FakeKernel:
 
 class KernelCase(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.k = FakeKernel()
         self.real_close = os.close
         os.environ.pop("ARX_PIDFD", None)
@@ -300,6 +303,9 @@ class RealProcessTests(unittest.TestCase):
     """El kernel de verdad."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         os.environ.pop("ARX_PIDFD", None)
         procsig._unsupported["reason"] = None
         self.child = subprocess.Popen(["sleep", "60"])

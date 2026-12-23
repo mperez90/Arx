@@ -477,7 +477,7 @@ class Sudopath3(unittest.TestCase):
             got = runcmd.usr_local_writers()
         self.assertIn(f"{loose}: o+w", got)
         self.assertIn(f"{dirs[2]}/x → ({os.path.realpath(mine)}): o+w", got)
-        self.assertFalse([g for g in got if "/sh" in g])
+        self.assertFalse([g for g in got if g.startswith(os.path.join(dirs[1], "sh"))])   # (no el nombre del temporal)
 
     # ── B1 ──
     def test_arxs_interpreter_and_package_only_roots_with_pip(self):

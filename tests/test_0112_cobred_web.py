@@ -29,6 +29,9 @@ def line(ip, url, status=200, ua="curl/8"):
 @_fakeproc.isolated
 class Web(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         os.environ["ARX_STATE_DIR"] = self.tmp
         os.environ["ARX_CONFIG_DIR"] = self.tmp
@@ -172,6 +175,9 @@ class FanotifyKernel(unittest.TestCase):
                          "fanotify con marcas de directorio: root en Linux (lo prueba el laboratorio de campo)")
     def test_a_script_the_web_account_writes_is_seen_with_what_it_wrote(self):
         """Validado en Debian 13 (6.12). Antes, fanotify_init con O_NOFOLLOW daba EINVAL y el vigía nunca arrancaba."""
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         import pwd
         tmp = tempfile.mkdtemp()
         os.environ["ARX_STATE_DIR"] = tmp
