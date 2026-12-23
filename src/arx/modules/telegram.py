@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 
-from arx import __version__, config, notify, redact, throttle, totp
+from arx import __version__, config, notify, obstime, redact, throttle, totp
 from arx.i18n import N_, tr
 
 API = "https://api.telegram.org"
@@ -340,29 +340,37 @@ def _may(perm: str) -> str | None:
 
 def _check_code(code: str, now: float | None = None, perm: str = "decide") -> str | None:
     """None si el código vale; si no, por qué. Un código usado no sirve dos veces. Con cuentas (rc14), el código es
-    el de la cuenta ligada al chat y esa cuenta necesita `perm`."""
+    el de la cuenta ligada al chat y esa cuenta necesita `perm`. El código va con la hora; las esperas, con el tiempo
+    observado (arx.throttle)."""
     from arx import accounts
-    now = time.time() if now is None else now
     if accounts.exist():
         why, _name = accounts.channel_check(_chan(), perm, code, now)
         return (tr("Nothing was done: {why}.", why=why)) if why else None
+    seen = obstime.reading() if now is None else now
+    now = time.time() if now is None else now
     st = _load()
     # revisión 0.1.2 (01-M1): retroceso exponencial y tope de 100 fallos en 30 días, como en las cuentas (antes: 5
     # intentos cada 15 minutos para siempre)
     secret = config.load_secrets().get("telegram_totp", "")
     key = hashlib.sha256(str(secret).encode()).hexdigest()[:16]
     e = st.get("throttle") if isinstance(st.get("throttle"), dict) else {}
-    block = throttle.blocked(e, now) or throttle.blocked(_MEM["fails"].get(key), now)
+    mem = _MEM["fails"].get(key)
+    settled = throttle.rebase(e, seen)
+    if mem:
+        throttle.rebase(mem, seen)
+    block = throttle.blocked(e, seen) or throttle.blocked(mem, seen)
     if block:
+        if settled:
+            _save_quiet(st)
         return tr("Too many failed codes: none accepted for another {v} min.", v=block[1] // 60 + 1)
     counter = totp.counter_for(code, secret, now)
     if counter is None or counter <= max(int(st.get("last_counter", -1)), int(_MEM["counter"].get(key, -1))):
-        throttle.fail(e, now)
+        throttle.fail(e, seen)
         st["throttle"] = e
         if _save_quiet(st):
             _MEM["fails"].pop(key, None)
         else:                                    # el disco no lo aceptó: se recuerda aquí y el retroceso sigue
-            throttle.fail(_MEM["fails"].setdefault(key, {}), now)
+            throttle.fail(_MEM["fails"].setdefault(key, {}), seen)
         return tr("Wrong or already used code. Nothing was done.")
     throttle.ok(e)
     _MEM["fails"].pop(key, None)

@@ -133,7 +133,6 @@ class AGateThatCannotReadItYet(_Gate):
         la terminal a quien tuvo algún fallo; lo remoto espera hasta comprobarlo, y entonces deja de esperar."""
         from arx import throttle
         self.start()
-        now = time.time()
         self.k.auth.setdefault("fails", {})["mperez"] = {"local": {"streak": 0, "until": 0,
                                                                    "days": {time.strftime("%Y%m%d"): 2}}}
         self.assertTrue(self.k._persist_auth())
@@ -142,22 +141,37 @@ class AGateThatCannotReadItYet(_Gate):
                 mock.patch.object(selfprotect, "_auth_denied", lambda: True):
             self.start()
         e = self.k.auth["fails"]["mperez"]["local"]
-        self.assertIsNone(throttle.blocked(e, now + 1, hard=False), "la terminal, sin esperar")
-        self.assertGreater(float(self.k.auth["prudent"]["until"]), now + 60, "lo remoto espera")
+        seen = self.k._seen_now()
+        self.assertIsNone(throttle.blocked(e, seen, hard=False), "la terminal, sin esperar")
+        self.assertGreater(throttle.paused(self.k.auth["prudent"], seen), 60, "lo remoto espera")
         self.k._auth_recheck_at = 0.0
         self.k._recheck_auth(now=time.time() + 3600)
         self.assertNotIn("prudent", self.k.auth, "comprobado: ya no")
 
+    def test_the_counter_of_a_key_never_goes_back(self):
+        """Lo que una llave firmó mientras se esperaba y lo que decía el estado: de cada una, el mayor."""
+        self.start()
+        self.k.auth["sk_counters"] = {"a": 10, "b": 5}
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: True):
+            self.start()
+        self.assertFalse(self.k.auth.get("sk_counters"), "sin comprobar, no se toman")
+        self.k.auth["sk_counters"] = {"a": 12, "b": 4, "c": 1}
+        self.k._auth_recheck_at = 0.0
+        self.k._recheck_auth(now=time.time() + 3600)
+        self.assertEqual(self.k.auth["sk_counters"], {"a": 12, "b": 5, "c": 1})
+
     def test_a_state_that_is_not_good_still_makes_everyone_wait(self):
         from arx import throttle
         self.start()
-        now = time.time()
         self.k.auth.setdefault("fails", {})["mperez"] = {"local": {"streak": 0, "until": 0}}
         self.assertTrue(self.k._persist_auth())
         self.k.close()
         with mock.patch.object(tpmseal, "state_open", lambda name, d: ("forged", dict(d))):
             self.start()
-        self.assertIsNotNone(throttle.blocked(self.k.auth["fails"]["mperez"]["local"], now + 1, hard=False))
+        self.assertIsNotNone(throttle.blocked(self.k.auth["fails"]["mperez"]["local"], self.k._seen_now(), hard=False))
 
     def test_while_it_waits_with_nothing_changed_it_leaves_no_unsaved_mark(self):
         """Lab de relevo: sin poder sellar aún su estado (espera el conjunto), el gate que no ha cambiado nada desde que lo

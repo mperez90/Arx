@@ -1416,11 +1416,14 @@ right permission, its security key and a fresh code from its authenticator app.
     by hand. The account only becomes active after you type one valid code.
   - Each code works once. Wrong codes (and wrong security keys) count **per channel**: the terminal, Telegram, the
     console and each `arx remote` device have their own count, so wrong tries on one never lock the others. Three
-    free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). A remote channel that reaches 100
-    failures in 30 days closes for that account until `sudo arx account reopen <name> <channel>`; the terminal never
-    closes. Arx tells you when a wait starts and when a channel closes. The gate decides the channel by the process that
-    asks: Telegram and the console, the guardian; `arx remote`, the command of a device enrolled for that account. What
-    says it comes from elsewhere is counted apart, with the same limit, and closes none of your channels.
+    free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). The three belong to the account: the
+    terminal and its `arx remote` devices share them (Telegram and the console have their own). Once spent in one place,
+    the first failure in another already waits 30 s; a wait only starts with a failure of that same channel. A remote
+    channel that reaches 100 failures in 30 days closes for that account until
+    `sudo arx account reopen <name> <channel>`; the terminal never closes. Waits and the 30 days are counted by the time
+    the server has been on, not by its clock. Arx tells you when a wait starts and when a channel closes. The gate decides the channel by the process that asks: Telegram and the console, the guardian;
+    `arx remote`, the command of a device enrolled for that account, inside its session on the system's sshd. What says
+    it comes from elsewhere is counted apart, with the same limit, and closes none of your channels.
 - **Keys (recommended).** For what is critical, a **key** is stronger than the code: an SSH key or, best, a FIDO2
   hardware key, whose secret never reaches the server. `sudo arx account key add` asks for the public half (the line of
   your `.pub` file) and for a signature that proves you hold it. From then on, what is critical for that account
@@ -3787,8 +3790,9 @@ model keys, and anything not on the list.
 
 **Records and lockouts.** Every request, allowed or refused, goes to the sealed log with the device, where it came from,
 the level and the result (`arx remote log`). What operates or is sensitive is also announced on your alert channels.
-Wrong codes and security keys count per account and per device: three free tries, then a wait that doubles each time
-(30 s, 1, 2, 4 min… up to 15), and after 100 failures in 30 days that device closes for that account until
+Wrong codes and security keys count per account and per device: three free tries (the account's, shared with the terminal
+and its other devices), then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15), and after 100 failures in 30
+days that device closes for that account until
 `sudo arx account reopen <name> remote:<id>`. Every failed authentication for something sensitive is announced at
 once. On a server still without accounts, three wrong authorization words in an hour disable that device until you
 enable it again on the server (`arx remote enable <id>`).
