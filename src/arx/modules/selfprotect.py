@@ -395,23 +395,41 @@ def without_loosening(cur) -> dict:
     contabilidad frente a los valores por defecto (lo otro vuelve a su valor por defecto)."""
     if not isinstance(cur, dict) or _unknown(cur) or _unreadable(cur):
         return _strictest()
+    return with_vouched(STRICTEST, cur, config_suspicious(STRICTEST, cur))
+
+
+def with_vouched(vouched: dict, cur: dict, keys) -> dict:
+    """`cur` con cada clave de `keys` (las que piden cuenta y nadie avaló) como estaba en `vouched` (o sin ella si allí
+    no estaba): lo demás, lo que endurece o es contabilidad, se toma. Cada clave se juzga sola: endurecer una nunca
+    depende de que otra esté avalada."""
     out = json.loads(json.dumps(cur))
     where: dict = {}
     _flat(cur, paths=where)
-    strict = _flat(STRICTEST, paths=where)
-    for key in config_suspicious(STRICTEST, cur):
+    held = _flat(vouched, paths=where)
+
+    def node(d, path):
+        for part in path:
+            d = d.get(part) if isinstance(d, dict) else None
+        return d
+    for key in keys:
         parts = where[key]
-        box = out
-        for part in parts[:-1]:
-            nxt = box.get(part) if isinstance(box, dict) else None
-            if not isinstance(nxt, dict):
-                nxt = {}
-                box[part] = nxt
-            box = nxt
-        if key in strict:
-            box[parts[-1]] = strict[key]
-        else:
+        if key in held:
+            box = out
+            for part in parts[:-1]:
+                nxt = box.get(part) if isinstance(box, dict) else None
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    box[part] = nxt
+                box = nxt
+            box[parts[-1]] = held[key]
+            continue
+        box = node(out, parts[:-1])
+        if isinstance(box, dict):
             box.pop(parts[-1], None)
+        for i in range(len(parts) - 1, 0, -1):   # lo que quedó vacío y en lo avalado no estaba, fuera (no un {} nuevo)
+            here, up = node(out, parts[:i]), node(out, parts[:i - 1])
+            if here == {} and not isinstance(node(vouched, parts[:i]), dict) and isinstance(up, dict):
+                up.pop(parts[i - 1], None)
     return out
 
 
@@ -6230,6 +6248,7 @@ class Keeper:
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why,
                      "why_code": getattr(self, "why_code", None), "shutdown": self.shutdown,
+                     "config_unvouched": self._config_unvouched(),
                      "stuck": self._still_stuck(), "relay": self._relay_redirect(),
                      "dnsearly": bool(getattr(self, "dns_watch", False)),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
@@ -7476,17 +7495,23 @@ class Keeper:
             if not isinstance(req.get("sha256"), str) or req["sha256"] != _raw_sha(raw):
                 return {"ok": False, "why": "changed"}
             cur = _project_raw(key, raw)
-        ok = True
+        ok, held = True, None
         if service and key == "config":
             # K4: el guardián no gobierna la configuración: de lo que anuncia solo se adopta lo que no pide cuenta (lo que
             # endurece y la contabilidad); un cambio a mano que viaje con su escritura sigue sin adoptarse
-            ok = not config_suspicious(self.files.get("config"), cur)
+            held = config_suspicious(self.files.get("config"), cur)
+            ok = not held
         elif service and key == "remote":
             ok = cur == self.files.get("remote") or _remote_hardens(self.files.get("remote"), cur)
         if not service and key == "config":
             # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua
             # channels.loosen = code
-            ok = not config_outside_op(g["op"], self.files.get("config"), cur)
+            held = config_outside_op(g["op"], self.files.get("config"), cur)
+            ok = not held
+        if not ok and held and key == "config" and isinstance(self.files.get(key), dict) and \
+                not _unknown(self.files.get(key)):
+            # cada clave sola: lo que el pase cubre y lo que endurece se toman; lo que no, se queda como estaba
+            self.files[key] = with_vouched(self.files[key], cur, held)
         if ok:
             self.files[key] = cur
             w.update(sig=(sig,) if sig is not None else None, since=0.0, told=None)
@@ -7792,6 +7817,17 @@ class Keeper:
             self.__dict__.setdefault("_early_events", []).append(
                 {"at": time.time(), "action": "self_state_tampered", "file": key,
                  "what": [str(x)[:60] for x in what[:12]], "by": None, "while_stopped": True})
+
+    def _config_unvouched(self) -> list[str]:
+        """Las claves en que config.json dice otra cosa que lo que el gate tiene avalado (lo que hace cumplir)."""
+        held = (getattr(self, "files", None) or {}).get("config")
+        if not self.accts.get("accounts") or not isinstance(held, dict) or _unknown(held):
+            return []
+        try:
+            cur = read_watched("config")
+        except Exception:  # noqa: BLE001
+            return []
+        return [] if _unreadable(cur) else config_suspicious(held, cur)[:20]
 
     def _hardens_from(self, key: str, held, cur) -> bool:
         """¿Pasar de `held` a `cur` solo endurece (o es contabilidad de Arx)?"""
@@ -8111,6 +8147,9 @@ class Keeper:
                     what = config_suspicious(self.files.get(key), cur)
                     if not what:                      # solo endurece, o es contabilidad: se adopta sin más
                         self.files[key], same = cur, True
+                    elif isinstance(self.files.get(key), dict) and not _unknown(self.files.get(key)):
+                        # lo que endurece se toma aunque otra clave siga sin avalar (esa, como estaba: se avisa)
+                        self.files[key] = with_vouched(self.files[key], cur, what)
                 elif not same and key == "remote":
                     if _remote_hardens(self.files.get(key), cur):   # quitar o desconfiar de un equipo solo endurece
                         self.files[key], same = cur, True
@@ -8980,6 +9019,17 @@ def adopt_accounts(word: str | None, cfg: dict | None = None) -> str | None:
         return None
     return tr("⚠ Self-protection did not take the accounts yet ({why}): the first  arx protect unlock  will ask for the "
               "previous authorization word once.", why=r.get("why") or "?")
+
+
+def unvouched_text(st: dict | None = None) -> str | None:
+    """Para `arx status` y `arx protect status`: si config.json dice otra cosa que lo que el gate tiene avalado."""
+    st = st if st is not None else (ask_gate({"op": "status"}, timeout=3.0) or {})
+    keys = [str(k) for k in st.get("config_unvouched") or []]
+    if not keys:
+        return None
+    return tr("  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the "
+              "guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back",
+              keys=", ".join(keys[:8]) + ("…" if len(keys) > 8 else ""))
 
 
 def gate_without_accounts() -> bool:
@@ -11728,6 +11778,8 @@ def run(args) -> int:
         elif accounts.exist():
             print(tr("  accounts       checked on this side, against the files (the gate is not running or holds none)"))
         gst = ask_gate({"op": "status"}) or {}
+        if (line := unvouched_text(gst)):
+            print(line)
         if gst.get("totp_held") or gst.get("totp_wait"):
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
             if not st["enabled"]:
