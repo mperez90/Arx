@@ -34,7 +34,7 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
        "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20,
        "f_flags": 48, "bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050,
-       "fmode_backing": 1 << 25}
+       "path_mnt": 0, "vfs_sb": 8, "d_sb": 56}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4}
@@ -292,12 +292,17 @@ class Fs:
         self.vm.put(v + OFF["vma_file"], 8, self.file(d, 0x3))
         return v
 
-    def backing(self, real, user, backing=True):
+    def backing(self, real, user, bit=1 << 25, mnt_sb=None, d_sb=None):
         """El fichero de respaldo que overlayfs pone en la proyección: f_path, el de su capa (`real`); user_path, el
-        que se abrió (`user`)."""
+        que se abrió (`user`), con su montaje. `bit`: el de FMODE_BACKING en ese núcleo (0: no lo es)."""
+        sb = self.vm.get(self.vm.get(user + OFF["d_inode"], 8) + OFF["i_sb"], 8)
+        self.vm.put(user + OFF["d_sb"], 8, sb if d_sb is None else d_sb)
+        mnt = self.vm.alloc(64)
+        self.vm.put(mnt + OFF["vfs_sb"], 8, sb if mnt_sb is None else mnt_sb)
         f = self.vm.alloc(128)
-        self.vm.put(f + OFF["f_mode"], 4, 0x3 | (OFF["fmode_backing"] if backing else 0) | 1 << 24)   # (otro bit)
+        self.vm.put(f + OFF["f_mode"], 4, 0x3 | bit)
         self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, real)
+        self.vm.put(f + OFF["bf_user_path"] + OFF["path_mnt"], 8, mnt)
         self.vm.put(f + OFF["bf_user_path"] + OFF["path_dentry"], 8, user)
         v = self.vm.alloc(256)
         self.vm.put(v + OFF["vma_flags"], 8, kshield.VM_SHARED)
@@ -687,7 +692,7 @@ class KernelConnection(unittest.TestCase):
              "bpf_lsm_file_open", "bpf_lsm_file_permission", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
              "bpf_lsm_inode_link", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_rdonly_cast")
 
-    def btf(self, flags_enum=None, fop_flags=False):
+    def btf(self, flags_enum=None):
         import struct as st
         sys.path.insert(0, os.path.dirname(__file__))
         from test_060_bpflsm import BTFBuilder
@@ -696,13 +701,14 @@ class KernelConnection(unittest.TestCase):
         ptr = bb.add("", 2, 0, u64)
         bb.struct_("vm_area_struct", 200, [("vm_start", u64, 0), ("vm_flags", u64, 32 * 8), ("vm_file", ptr, 136 * 8)])
         bb.struct_("vm_fault", 64, [("vma", ptr, 0)])
-        bb.struct_("dentry", 200, [("d_flags", u64, 4 * 8), ("d_parent", ptr, 24 * 8), ("d_inode", ptr, 48 * 8)])
+        bb.struct_("dentry", 200, [("d_flags", u64, 4 * 8), ("d_parent", ptr, 24 * 8), ("d_inode", ptr, 48 * 8),
+                                   ("d_sb", ptr, 64 * 8)])
         bb.struct_("file", 256, [("f_mode", u64, 20 * 8), ("f_flags", u64, 56 * 8), ("f_inode", ptr, 40 * 8)])
         bb.struct_("task_struct", 4096, [("cred", ptr, 1800 * 8)])
         bb.struct_("cred", 200, [("uid", u64, 4 * 8), ("fsuid", u64, 20 * 8)])
         bb.struct_("path", 16, [("mnt", ptr, 0), ("dentry", ptr, 8 * 8)])
         self.bf_tid = bb.struct_("backing_file", 272, [("user_path", ptr, 256 * 8)])
-        bb.struct_("file_operations", 256, [("owner", ptr, 0)] + ([("fop_flags", u64, 8 * 8)] if fop_flags else []))
+        bb.struct_("vfsmount", 64, [("mnt_root", ptr, 0), ("mnt_sb", ptr, 16 * 8)])
         if flags_enum is not None:
             bb.add("dentry_flags", 6, 1, 4, st.pack("<Ii", bb.s("DCACHE_DISCONNECTED"), flags_enum))
         proto = bb.add("", 13, 0, 0)
@@ -715,8 +721,8 @@ class KernelConnection(unittest.TestCase):
         off = kguard.offsets(self.btf())
         self.assertEqual((off["vma_flags"], off["vma_file"], off["vmf_vma"], off["d_flags"]), (32, 136, 0, 4))
         self.assertEqual(off["dcache_disconnected"], 0x20)    # sin el enum (hasta 6.12): el valor del núcleo
-        self.assertEqual(off["fmode_backing"], 1 << 25)       # include/linux/fs.h, de 6.6 a 6.11 (y EL9)
-        self.assertEqual(kguard.offsets(self.btf(fop_flags=True))["fmode_backing"], 1 << 24)   # desde 6.12
+        self.assertEqual(kshield.FMODE_BACKING_ANY, (1 << 25) | (1 << 24))   # fs.h: hasta 6.11 y desde 6.12
+        self.assertEqual((off["d_sb"], off["path_mnt"], off["vfs_sb"]), (64, 0, 16))
         self.assertEqual((off["f_flags"], off["task_cred"], off["cred_fsuid"]), (56, 1800, 20))
         self.assertEqual((off["bf_user_path"], off["backing_file_tid"]), (256, self.bf_tid))
         self.assertIsNotNone(off["kf_rdonly_cast"])
@@ -966,14 +972,23 @@ class Overlay(unittest.TestCase):
         self.assertEqual(fs.call("vt_mprotect", v, 0, 0x3), 0)
         self.assertEqual(fs.spent(), 1)
         vmf = fs.vm.alloc(64)
-        fs.vm.put(vmf + OFF["vmf_vma"], 8, fs.backing(fs.layer(), fs.dentry(fs.tree)))
+        fs.vm.put(vmf + OFF["vmf_vma"], 8, fs.backing(fs.layer(), fs.dentry(fs.tree), bit=1 << 24))   # desde 6.12
         fs.call("vt_mkwrite", vmf, 0)
         self.assertEqual(fs.spent(), 2)
 
     def test_without_fmode_backing_the_layer_is_what_counts(self):
         fs = Fs()
-        fs.call("vt_mprotect", fs.backing(fs.layer(), fs.dentry(fs.tree), backing=False), 0, 0x3)
+        fs.call("vt_mprotect", fs.backing(fs.layer(), fs.dentry(fs.tree), bit=1 << 23), 0, 0x3)
         self.assertEqual(fs.spent(), 0)
+
+    def test_what_is_read_past_the_file_must_hang_together(self):
+        fs = Fs()
+        other = fs.vm.alloc(64)
+        # si lo leído no es coherente, vale el propio fichero (aquí, uno del árbol), no lo leído (uno de fuera)
+        for kw in ({"mnt_sb": other}, {"d_sb": other}, {"mnt_sb": other, "d_sb": other}):   # de otro superbloque
+            fs.call("vt_mprotect", fs.backing(fs.dentry(fs.tree), fs.dentry(fs.outside), **kw), 0, 0x3)
+        fs.call("vt_mprotect", fs.backing(fs.dentry(fs.tree), fs.dir(fs.outside)), 0, 0x3)   # un directorio
+        self.assertEqual(fs.spent(), 4)
 
     def test_a_backing_file_opened_outside_any_tree_filesystem_keeps_its_own_path(self):
         fs = Fs()

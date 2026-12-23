@@ -497,7 +497,7 @@ class RenamePrograms(unittest.TestCase):
         for kind in ("mkwrite", "mprotect"):
             for extra in ({}, {"d_flags": 4, "dcache_disconnected": 0x20},
                           {"bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050, "f_mode": 20,
-                           "fmode_backing": 1 << 24}):
+                           "path_mnt": 0, "vfs_sb": 8, "d_sb": 56}):
                 self.assertEqual(cfg_problems(kshield.valuable_program({**mm, **extra}, fds, kind, 0)), [],
                                  (kind, extra))
         for extra in ({}, {"loginuid": 2000, "task_sessionid": 2004}):   # sin y con la sesión de la tarea
