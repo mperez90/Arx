@@ -42,6 +42,7 @@ import threading
 import time
 
 from arx.i18n import tr
+from arx.modules import webworkers
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -50,6 +51,7 @@ PROC_EVENT_UID = 0x00000004
 PROC_EVENT_GID = 0x00000040
 PROC_EVENT_PTRACE = 0x00000100
 PROC_EVENT_EXIT = 0x80000000
+_FOR_WEB = {PROC_EVENT_FORK: "fork", PROC_EVENT_UID: "uid", PROC_EVENT_EXIT: "exit"}
 CAP_SETGID, CAP_SETUID = 6, 7
 CACHE_MAX = 65536      # una entrada por proceso vivo (la foto inicial y cada fork)
 WHY_MAX = 8192
@@ -138,6 +140,8 @@ def feed(data: bytes, enforce=None) -> None:
                 _marked.pop(b, None)
                 _sudo_root.pop(b, None)
                 _sudo_cmd.pop(b, None)
+            if webworkers.tracking() and what in _FOR_WEB:   # después: parar una escalada no espera a esto
+                webworkers.saw(_FOR_WEB[what], b, d, ts)
     except Exception:  # noqa: BLE001 - el hilo del conector no se cae por un aviso raro
         return
 
@@ -148,6 +152,7 @@ def lost(enforce=None) -> None:
     escalar en lo que se perdió)."""
     _state["lost"] += 1
     _state["lost_at"] = time.time()
+    webworkers.lost()
     try:
         resync(enforce)
     except Exception:  # noqa: BLE001

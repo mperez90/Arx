@@ -63,6 +63,8 @@ CONNTRACK = "/proc/net/nf_conntrack"
 SEEN_TRUSTED_LOG, SEEN_WEB_LOG = 1, 2   # conexiones TCP establecidas que se exigen según quién puede escribir el log
 _traffic = {"t0": 0.0, "n": 0}
 _events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
+_doubt: collections.deque = collections.deque(maxlen=EVENTS_MAX)   # (aviso, pid, cuándo): aún no se sabe quién escribió
+DOUBT_NS = 5_000_000_000
 _fresh: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()  # ruta → (cuándo, cuenta, ¿sospechoso?)
 _ips: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 _hits: collections.deque = collections.deque(maxlen=256)
@@ -281,13 +283,15 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
     if not stat.S_ISREG(st.st_mode):
         return None
     who = webworkers.writer(pid) if script else webworkers.writer_soon(pid)
-    webworkers.note(st, who)   # también lo que aún no se llama script: un cambio de nombre lo convierte en uno
+    at = time.monotonic_ns()
+    webworkers.note(st, who, pid)   # también lo que aún no se llama script: un cambio de nombre lo convierte en uno
     if not script:
         return None
     uid, exe = _writer(pid)
     if uid is None:
         uid = st.st_uid   # ya terminó: el dueño del fichero (lo que crea el servidor web es suyo)
-    if uid not in web_uids and who != "web":
+    later = who is None and uid not in web_uids   # terminó antes de que se leyera de quién era: lo dirá el barrido
+    if uid not in web_uids and who != "web" and not (later and webworkers.tracking()):
         return None
     try:
         data = os.pread(fd, webroots.READ_MAX, 0)
@@ -296,8 +300,24 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
     sig = webroots.has_signature(path, data, root)
     ev = {"path": path, "root": root, "uid": uid, "exe": exe, "pid": pid, "signature": sig, "at": now,
           "size": st.st_size}
+    if later:
+        _doubt.append((ev, pid, at))
+        return None
     _events.append(ev)
     return ev
+
+
+def _settled() -> list[dict]:
+    """Los avisos que esperaban a saber de quién era el proceso: los que resultaron del servidor web."""
+    out = []
+    for _ in range(len(_doubt)):
+        ev, pid, at = _doubt.popleft()
+        who = webworkers.who_was(pid, at)
+        if who == "web":
+            out.append(ev)
+        elif who is None and time.monotonic_ns() - at < DOUBT_NS:
+            _doubt.append((ev, pid, at))
+    return out
 
 
 def _listen(fd: int, libc) -> None:
@@ -634,7 +654,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         told.pop(k, None)
     out: list[dict] = []
     # lo que escribió el servidor web
-    evs = []
+    evs = _settled()
     while _events:
         evs.append(_events.popleft())
     known_files: set = set()

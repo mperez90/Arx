@@ -14,6 +14,9 @@ dueño de un fichero dicen quién lo escribió. Lo dice el proceso, y de él el 
     FTP, Samba) u «other» (cron, una tarea, un panel, una aplicación que despliega).
   · La configuración de verdad de nginx y Apache: desde el fichero con el que corren, siguiendo sus `include` (los paneles
     los reparten por medio disco).
+  · Un `cp`, un `git` o un `sftp-server` terminan antes de que llegue el aviso de lo que escribieron. De quién era cada
+    proceso se sigue desde que nace, con los avisos del núcleo que ya lee privwatch (nacer, cambiar de cuenta, terminar):
+    un hijo es de donde era su padre. Solo si algún sitio corre con su propia cuenta; si no, no hace falta.
 
 Lo refresca el barrido, cada REFRESH_S como mucho; el hilo de fanotify solo lee lo último que se supo.
 """
@@ -34,6 +37,9 @@ REFRESH_S = 60.0
 DECLARED_S = 300.0        # las cuentas de los pools, de la configuración
 WRITER_TTL_S = 2.0        # quién es un proceso que escribe muchos ficheros seguidos (una caché) que no son scripts
 NOTES_MAX = 20000         # inodos escritos en las raíces web de los que se recuerda quién los escribió
+FAMILY_MAX = 8192         # procesos de una sesión o de un servidor web de los que se sigue de quién son
+FAMILY_KEEP_S = 120.0     # y cuánto se recuerdan después de terminar
+ENDED_SLACK_S = 10.0      # lo que puede tardar en atenderse el aviso de lo que escribió uno que ya terminó
 CONF_FILES_MAX = 4000
 CONF_DEPTH = 6
 CONF_READ_MAX = 1 << 20
@@ -56,15 +62,17 @@ _PORT_PIDS = re.compile(r"pid=(\d+)")
 _EMPTY = {"servers": frozenset(), "boxes": frozenset(), "uids": frozenset(), "confs": ()}
 
 _lock = threading.Lock()
-_state: dict = {"at": None, "live": _EMPTY, "declared": frozenset(), "declared_at": None}
-_notes: "collections.OrderedDict[tuple, str]" = collections.OrderedDict()   # (dispositivo, inodo) → quién lo escribió
+_state: dict = {"at": None, "live": _EMPTY, "declared": frozenset(), "declared_at": None, "track": False}
+_notes: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()   # (dispositivo, inodo) → quién lo escribió, o (pid, cuándo)
+_family: "collections.OrderedDict[int, list]" = collections.OrderedDict()   # pid → [de quién es, nació, terminó] (ns, reloj monotónico)
 _recent: dict[int, tuple[float, str | None]] = {}   # pid → (cuándo, quién es)
 
 
 def reset() -> None:
     with _lock:
-        _state.update(at=None, live=_EMPTY, declared=frozenset(), declared_at=None)
+        _state.update(at=None, live=_EMPTY, declared=frozenset(), declared_at=None, track=False)
         _notes.clear()
+        _family.clear()
         _recent.clear()
 
 
@@ -157,6 +165,10 @@ def refresh(now: float | None = None, force: bool = False) -> dict:
         return _state["live"]
     with _lock:
         _state.update(at=now, live=got, declared=declared, declared_at=_state["declared_at"] if fresh and not force else now)
+    try:
+        _follow()
+    except Exception as _err:  # noqa: BLE001 - sin seguirlos, lo de uno que ya terminó queda sin autor
+        vitals.swallowed("webworkers.follow", _err)
     return got
 
 
@@ -180,12 +192,18 @@ def writer_soon(pid: int) -> str | None:
     if hit is None or not 0 <= now - hit[0] < WRITER_TTL_S:
         if len(_recent) >= 256:
             _recent.clear()
-        hit = _recent[pid] = (now, writer(pid))
+        hit = (now, writer(pid))
+        if hit[1] is not None:
+            _recent[pid] = hit
     return hit[1]
 
 
 def writer(pid: int) -> str | None:
-    """«web», «session», «other», o None si ya no se puede leer."""
+    """«web», «session», «other», o None si ya terminó y no se sabe de quién era."""
+    return _writer_now(pid) or who_was(pid)
+
+
+def _writer_now(pid: int) -> str | None:
     from arx.modules import containers
     try:
         with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
@@ -226,21 +244,112 @@ def _ancestors(pid: int, depth: int = 8) -> list[str]:
     return out
 
 
-def note(st: os.stat_result, who: str | None) -> None:
-    """Quién acaba de escribir ese inodo: un cambio de nombre posterior (rsync, un editor) lo conserva."""
-    if who is None:
+# ── de quién es cada proceso, desde que nace ─────────────────────────────────
+def tracking() -> bool:
+    return _state["track"]
+
+
+def _follow() -> None:
+    """Desde el barrido: si hace falta seguirlos, los que ya estaban (una sesión abierta antes que Arx) y sin los que
+    terminaron hace rato."""
+    from arx.modules import proctable, webroots
+    _state["track"] = bool(site_uids() - webroots.named_uids())
+    if not _state["track"]:
+        with _lock:
+            _family.clear()
+        return
+    servers, found = _state["live"]["servers"], {}
+    for pid in proctable.pids():
+        if pid not in _family:
+            cg = _v2(proctable.cgroup_text(pid))
+            who = "web" if group_of(cg) in servers else "session" if _SESSION.search(cg) else None
+            if who:
+                found[pid] = who
+    old = time.monotonic_ns() - int(FAMILY_KEEP_S * 1e9)
+    with _lock:
+        for pid in [p for p, e in _family.items() if e[2] is not None and e[2] < old]:
+            del _family[pid]
+        for pid, who in found.items():
+            _family.setdefault(pid, [who, 0, None])
+        _trim()
+
+
+def _trim() -> None:
+    """Con `_lock`: si no caben, primero la mitad más antigua de los que ya terminaron."""
+    if len(_family) <= FAMILY_MAX:
+        return
+    ended = [p for p, e in _family.items() if e[2] is not None]
+    for pid in ended[:len(ended) // 2 + 1]:
+        del _family[pid]
+    while len(_family) > FAMILY_MAX:
+        _family.popitem(last=False)
+
+
+def saw(what: str, pid: int, child: int, ts: int) -> None:
+    """Un aviso del núcleo sobre `pid`, del hilo que los lee (privwatch), en su orden: «fork» (nació `child`), «uid»
+    (cambió de cuenta: una sesión que se abre, el trabajador de un sitio) o «exit»."""
+    if what == "uid":
+        who = _writer_now(pid)
+        with _lock:
+            old = _family.pop(pid, None)
+            if who in ("web", "session"):
+                _family[pid] = [who, old[1] if old else ts, None]
+                _trim()
+            elif who is None and old:   # ya no se puede leer: sigue siendo de quien era
+                _family[pid] = old
+        return
+    with _lock:
+        if what == "exit":
+            if (e := _family.get(pid)):
+                e[2] = ts
+            return
+        _family.pop(child, None)   # un pid que se repite no hereda nada
+        if (e := _family.get(pid)):
+            _family[child] = [e[0], ts, None]
+            _trim()
+
+
+def lost() -> None:
+    """El núcleo tiró avisos: lo que se seguía ya no es seguro. El barrido siguiente vuelve a empezar."""
+    with _lock:
+        _family.clear()
+
+
+def who_was(pid: int, at: int | None = None) -> str | None:
+    """De quién era ese proceso cuando se atendió lo que escribió (`at`, ns del reloj monotónico; sin ella, ahora)."""
+    at = time.monotonic_ns() if at is None else at
+    with _lock:
+        e = _family.get(pid)
+    if e is None or e[1] > at or (e[2] is not None and e[2] < at - int(ENDED_SLACK_S * 1e9)):
+        return None
+    return e[0]
+
+
+def note(st: os.stat_result, who: str | None, pid: int | None = None) -> None:
+    """Quién acaba de escribir ese inodo: un cambio de nombre posterior (rsync, un editor) lo conserva. Si aún no se sabe
+    (`pid` terminó y el aviso de que nació no se ha leído), se mira cuando haga falta."""
+    if who is None and pid is None:
         return
     k = (st.st_dev, st.st_ino)
     with _lock:
         _notes.pop(k, None)
-        _notes[k] = who
+        _notes[k] = who or (pid, time.monotonic_ns())
         while len(_notes) > NOTES_MAX:
             _notes.popitem(last=False)
 
 
 def writer_of(st: os.stat_result) -> str | None:
+    k = (st.st_dev, st.st_ino)
     with _lock:
-        return _notes.get((st.st_dev, st.st_ino))
+        who = _notes.get(k)
+    if not isinstance(who, tuple):
+        return who
+    known = who_was(*who)
+    if known:
+        with _lock:
+            if _notes.get(k) == who:
+                _notes[k] = known
+    return known
 
 
 # ── la configuración con la que corren ───────────────────────────────────────

@@ -7,14 +7,17 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import shutil  # noqa: E402
+import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import execwatch, intrusion, proctable, recon, response, webrce, webroots, webworkers  # noqa: E402
+from arx.modules import (execwatch, intrusion, privwatch, proctable, recon, response, webrce, webroots,  # noqa: E402
+                         webworkers)
 
 ME = os.getuid()
 SHELL = b"<?php system($_GET['c']); ?>"
@@ -32,7 +35,7 @@ class Base(unittest.TestCase):
         self.d = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = self.d + "/s", self.d + "/c"
-        for m in (webworkers.reset, webroots._waiting.clear, webrce._events.clear, webrce._fresh.clear,
+        for m in (webworkers.reset, webroots._waiting.clear, webrce._events.clear, webrce._doubt.clear, webrce._fresh.clear,
                   webrce._state["told"].clear):
             m()
             self.addCleanup(m)
@@ -217,6 +220,10 @@ class ASiteWithItsOwnAccount(Base):
     def setUp(self):
         super().setUp()
         self.live(servers={FPM}, uids={ME})
+        for name in ("on_uid", "on_fork"):    # las escaladas tienen sus pruebas
+            self.patch(privwatch, name, lambda *a, **k: None)
+        self.patch(proctable, "pids", lambda: [])
+        webworkers._follow()
         self.assertEqual(self.scan(), [])     # siembra
 
     def scan(self):
@@ -229,6 +236,34 @@ class ASiteWithItsOwnAccount(Base):
             with mock.patch.object(webworkers, "writer", lambda pid: who), \
                     mock.patch.object(webrce, "_writer", lambda pid: (ME, "/usr/sbin/php-fpm8.4")):
                 return webrce.handle(fd, 4242, [self.root], {33}, path=path)
+        finally:
+            os.close(fd)
+
+    # los avisos del núcleo, como llegan
+    def note(self, what, pid, child=0, ago=0.0):
+        ts = time.monotonic_ns() - int(ago * 1e9)
+        ev = struct.pack("=IIQIIII", what, 0, ts, pid, pid, child, child) + b"\0" * 8
+        body = struct.pack("=IIIIHH", 1, 1, 0, 0, len(ev), 0) + ev
+        privwatch.feed(struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body)
+
+    def runs(self, pid, who):
+        with mock.patch.object(webworkers, "_writer_now", lambda p: who):
+            self.note(privwatch.PROC_EVENT_UID, pid)
+
+    def fork(self, pid, child, ago=0.0):
+        self.note(privwatch.PROC_EVENT_FORK, pid, child, ago)
+
+    def end(self, *pids, ago=0.0):
+        for pid in pids:
+            self.note(privwatch.PROC_EVENT_EXIT, pid, ago=ago)
+
+    def gone(self, path, pid):
+        """El aviso de fanotify de un proceso que ya no está."""
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            with mock.patch.object(webworkers, "_writer_now", lambda p: None), \
+                    mock.patch.object(webrce, "_writer", lambda p: (None, None)):
+                return webrce.handle(fd, pid, [self.root], {33}, path=path)
         finally:
             os.close(fd)
 
@@ -285,6 +320,79 @@ class ASiteWithItsOwnAccount(Base):
         os.rename(path, path[:-4] + ".php")
         (f,) = self.scan()
         self.assertEqual(f["sev"], "crit")
+
+    def test_a_command_of_a_session_that_ended_before_its_notice(self):
+        """git, cp o sftp-server: escriben y terminan."""
+        self.runs(50, "session")
+        self.fork(50, 51)
+        self.end(51)
+        path = self.write("wp-content/uploads/a.php")
+        self.gone(path, 51)
+        self.assertEqual(self.scan() + self.scan(), [])
+        self.assertEqual(webrce.sweep(False, {}), [])
+
+    def test_a_command_of_the_web_that_ended_before_its_notice(self):
+        self.runs(60, "web")
+        self.fork(60, 61)
+        self.fork(61, 62)                        # lo que lanzó la orden que lanzó
+        self.end(61, 62)
+        path = self.write("index.php", PLAIN)
+        self.event(path, "session")
+        self.scan()
+        with open(path, "ab") as f:
+            f.write(SHELL)
+        self.assertIsNotNone(self.gone(path, 62))
+        self.assertEqual([x["kind"] for x in webrce.sweep(False, {})], ["web_script_modified"])
+
+    def test_the_notice_of_its_birth_comes_later(self):
+        self.runs(50, "session"), self.runs(60, "web")
+        mine, theirs = self.write("mine.php"), self.write("theirs.php")
+        self.assertIsNone(self.gone(mine, 51))
+        self.assertIsNone(self.gone(theirs, 61))
+        self.assertEqual(webrce.sweep(False, {}), [])         # aún no se sabe: se espera
+        for parent, pid in ((50, 51), (60, 61)):
+            self.fork(parent, pid, ago=1.0)
+            self.end(pid)
+        self.assertEqual([x["target"]["path"] for x in webrce.sweep(False, {})], [theirs])
+        self.assertEqual([x["target"]["path"] for x in self.scan() + self.scan()], [theirs])
+
+    def test_what_is_not_known_for_sure_is_not_guessed(self):
+        self.runs(50, "session")
+        self.fork(50, 51)
+        self.assertEqual(webworkers.who_was(51), "session")
+        self.fork(7, 51)                                      # el mismo pid, otro proceso
+        self.assertIsNone(webworkers.who_was(51))
+        self.fork(50, 52, ago=60)
+        self.end(52, ago=40)                                  # terminó mucho antes
+        self.assertIsNone(webworkers.who_was(52))
+        self.fork(50, 53)
+        self.assertIsNone(webworkers.who_was(53, time.monotonic_ns() - 10 ** 9))     # nació después
+        self.runs(50, "other")                                # cambió de cuenta y ya no está en la sesión
+        self.assertIsNone(webworkers.who_was(50))
+        self.assertEqual(webworkers.who_was(53), "session")
+        privwatch.lost()
+        self.assertIsNone(webworkers.who_was(53))
+
+    def test_only_when_a_site_has_its_own_account(self):
+        with mock.patch.object(webroots, "named_uids", lambda now=None: {ME}):
+            webworkers._follow()
+        self.assertFalse(webworkers.tracking())
+        self.runs(50, "session")
+        self.assertIsNone(webworkers.who_was(50))
+
+    def test_the_sessions_that_were_already_open_and_a_bound(self):
+        cgs = {70: SESSION, 71: FPM + "/w", 72: "system.slice/cron.service"}
+        with mock.patch.object(proctable, "pids", lambda: list(cgs)), \
+                mock.patch.object(proctable, "cgroup_text", lambda pid: f"0::/{cgs[pid]}\n"):
+            webworkers._follow()
+        self.assertEqual([webworkers.who_was(p) for p in cgs], ["session", "web", None])
+        with mock.patch.object(webworkers, "FAMILY_MAX", 100):
+            for i in range(1000, 1400):
+                self.fork(70, i)
+                self.end(i)
+        self.assertLessEqual(len(webworkers._family), 100)
+        self.assertEqual(webworkers.who_was(70), "session")   # antes, los que ya terminaron
+        self.assertEqual(webworkers.who_was(1399), "session")
 
     def test_a_shell_from_the_web_unit_with_the_account_of_a_site(self):
         ev = {"exe": "/usr/bin/dash", "parent_exe": "/usr/sbin/php-fpm8.4", "parent_user": "sitio1", "unit": FPM}
