@@ -888,6 +888,7 @@ BPF_NOEXIST = 1                   # map_update: solo si no estaba (lo marcado co
 VT_OK = -176                      # la clave de vout: [-176, -152) (24 bytes)
 VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
 VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | árbol, loginuid, 0)
+VT_WHO = -232                     # cuenta: lo leído de las credenciales de quien escribe
 VT_DIR_ALERTS_MAX = 6             # avisos distintos de carpetas negadas por cuenta, árbol y hora (más, se agrupan)
 DIR_REFUSED, DIR_MOVED = 0, 8     # los dos contadores de vdir
 S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
@@ -1037,6 +1038,21 @@ def _vt_counted(fds: dict, yes: str, no: str) -> list:
             b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), ("jgt_reg", 9, 0, yes), ("ja", no)]
 
 
+def _vt_who(off: dict, tag: str) -> list:
+    """r0 = la cuenta que escribe << 32: el uid, o con uid 0 el fsuid (un servidor de ficheros del núcleo, como nfsd,
+    escribe como root con el fsuid de cada cliente: cada uno cuenta aparte). Usa r1-r3 y [VT_WHO]."""
+    out = [b.call(b.HELPER_UID_GID), _lsh(0, 32)]
+    if off.get("task_cred") is None or off.get("cred_fsuid") is None:
+        return out
+    return out + [("jne_imm", 0, 0, f"{tag}_who"),
+                  b.call(HELPER_CURRENT_TASK), b.mov_reg(2, 0), b.add_imm(2, off["task_cred"]),
+                  b.st_dw(10, VT_WHO, 0), *_probe(VT_WHO, 8, 2),
+                  b.ldx_dw(2, 10, VT_WHO), b.mov_imm(0, 0), ("jeq_imm", 2, 0, f"{tag}_who"),
+                  b.add_imm(2, off["cred_fsuid"]), b.st_dw(10, VT_WHO, 0), *_probe(VT_WHO, 4, 2),
+                  b.ldx_w(0, 10, VT_WHO), _lsh(0, 32),
+                  f"{tag}_who"]
+
+
 def _vt_record_created(off: dict, fds: dict, dirs: bool = False) -> list:
     """r7 = el dentry de un fichero que este open acaba de crear (FMODE_CREATED), r1 su inodo: si está dentro de un
     árbol valioso, se apunta en vcreated con la hora de creación (CLOCK_MONOTONIC). Escribirlo, reabrirlo o cambiarle
@@ -1048,7 +1064,7 @@ def _vt_record_created(off: dict, fds: dict, dirs: bool = False) -> list:
         # (los directorios, con su propio cupo: un desempaquetado que llega tras otro sigue teniendo los suyos, y lo
         # de dentro de ellos es reciente por su directorio)
         out += [b.ldx_w(8, 0, 0), *([b.insn(0x44, 8, 0, 0, -0x80000000)] if dirs else []),   # (or de 32 bits)
-                b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, VT_QK),
+                *_vt_who(off, "q"), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, VT_QK),
                 b.call(b.HELPER_KTIME), b.mov_reg(9, 0),
                 b.ld_map_fd(1, fds["vcquota"]), b.mov_reg(2, 10), b.add_imm(2, VT_QK), b.call(b.HELPER_MAP_LOOKUP),
                 ("jeq_imm", 0, 0, "qnew"), b.mov_reg(7, 0),
@@ -1314,7 +1330,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -32), b.call(b.HELPER_MAP_LOOKUP),
             ("jne_imm", 0, 0, "allow"),
             *exempt(off, fds, X_PKGMGR, "allow", "vp"),                         # un gestor de paquetes verificado
-            b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),   # uid << 32 | árbol
+            *_vt_who(off, "t"), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),       # cuenta << 32 | árbol
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 1, "count"),             # un directorio que sale del árbol
             *_vt_dir_note(off, fds, DIR_REFUSED, "dno"), ("ja", "deny"),
             "count",

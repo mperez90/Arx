@@ -32,7 +32,7 @@ from arx.modules import bpflsm, kshield  # noqa: E402
 OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_size": 80, "i_generation": 88,
        "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
-       "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40}
+       "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16}
@@ -53,6 +53,7 @@ class VM:
         self.maps: dict[int, dict[bytes, int]] = {fd: {} for fd in KEY}
         self.heap = 0x100000
         self.now = 1000 * SEC
+        self.uid = UID
         for i in range(4):                                   # vstate es un array: sus 4 entradas existen
             self.maps[4][struct.pack("<I", i)] = self.alloc(8)
 
@@ -151,7 +152,7 @@ class VM:
         if n == bpflsm.HELPER_KTIME:
             return self.now
         if n == bpflsm.HELPER_UID_GID:
-            return (UID << 32) | UID
+            return (self.uid << 32) | self.uid
         if n == kshield.HELPER_CURRENT_CGROUP:
             return 77
         if n == kshield.HELPER_CURRENT_TASK:
@@ -195,6 +196,13 @@ class Fs:
         self.code["vt_mkwrite"] = kshield.valuable_program(OFF, FDS, "mkwrite", 0)
         self.vm.put(TASK + OFF["loginuid"], 4, LOGINUID)
         self.vm.put(TASK + OFF["task_sessionid"], 4, SES)
+        self.cred = self.vm.alloc(64)
+        self.vm.put(TASK + OFF["task_cred"], 8, self.cred)
+        self.as_user(UID)
+
+    def as_user(self, uid, fsuid=None):
+        self.vm.uid = uid
+        self.vm.put(self.cred + OFF["cred_fsuid"], 4, uid if fsuid is None else fsuid)
 
     def dir(self, parent):
         return self.dentry(parent, size=4096, mode=S_IFDIR | 0o755)
@@ -806,6 +814,39 @@ class TheTreeStays(unittest.TestCase):
         f = kshield.valuable_tree_moved_finding(k.events[0])
         self.assertEqual((f["sev"], f["kind"]), ("med", "valuable_tree_moved"))
         self.assertIn("sudo arx protect unlock", f["why"])
+
+
+class FileServers(unittest.TestCase):
+    def test_root_writing_for_each_client_counts_by_its_fsuid(self):
+        fs = Fs(budget=2)
+        fs.as_user(0, 1001)                                   # nfsd: root con el fsuid del cliente
+        got = [fs.unlink(fs.dentry(fs.tree)) for _ in range(3)]
+        fs.as_user(0, 1002)                                   # otro cliente: su propio presupuesto
+        got += [fs.unlink(fs.dentry(fs.tree))]
+        self.assertEqual(got, [0, 0, -bpflsm.EPERM, 0])
+        self.assertEqual({struct.unpack("<Q", k)[0] >> 32 for k in fs.vm.maps[5]}, {1001, 1002})
+
+    def test_an_account_that_is_not_root_counts_by_its_uid(self):
+        fs = Fs()
+        fs.as_user(1000, 0)
+        fs.unlink(fs.dentry(fs.tree))
+        fs.as_user(0, 0)
+        fs.unlink(fs.dentry(fs.tree))
+        self.assertEqual({struct.unpack("<Q", k)[0] >> 32 for k in fs.vm.maps[5]}, {1000, 0})
+
+    def test_each_client_has_its_own_quota_of_new_files(self):
+        quota = kshield.VT_CREATE_QUOTA
+        kshield.VT_CREATE_QUOTA = 1
+        try:
+            fs = Fs()
+        finally:
+            kshield.VT_CREATE_QUOTA = quota
+        fs.as_user(0, 1001)
+        fs.create(fs.tree)
+        fs.as_user(0, 1002)
+        fs.create(fs.tree)
+        self.assertEqual(len(fs.vm.maps[9]), 2)
+        self.assertEqual({struct.unpack("<Q", k)[0] >> 32 for k in fs.vm.maps[14]}, {1001, 1002})
 
 
 class Creating(unittest.TestCase):
