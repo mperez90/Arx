@@ -755,6 +755,8 @@ SOFT_CALLS = {
     # 0.1.2 · flakes5 (revisión de L2): lo visto del DNS, sus tramos vigilados y cuándo se abrió cada conexión,
     # para el reinicio de Arx (sin disco, sigue lo de memoria)
     "modules/dnstunnel.py:persist", "modules/flowwatch.py:_persist_openings",
+    # 0.1.2 · egreso: el cuaderno de la salida, memoria de lo ya visto (sin disco, sigue en memoria y se escribe después)
+    "modules/egressbook.py:save",
     # 0.1.2 · refactors (05-B R2): el registro del estado pasa el soft de quien llama, y la nota de versiones es soft
     # (sin disco, sigue en memoria; perderla solo hace volver a pasar por migraciones idempotentes)
     "statefile.py:write", "statefile.py:_record",

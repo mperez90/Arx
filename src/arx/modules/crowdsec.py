@@ -153,10 +153,9 @@ def ensure_sets() -> bool:
     from arx.modules import response
     if not response._nft_setup():
         return False
-    try:
-        rules = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                               timeout=30).stdout
-    except (OSError, subprocess.TimeoutExpired):
+    from arx.modules import netcover
+    rules = netcover._present()
+    if rules is None:   # sin saber qué hay, nada: las reglas quedarían dos veces
         return False
     script = []
     for fam, name in SETS.items():

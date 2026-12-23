@@ -54,6 +54,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("the gate denied the exec; the service that tried deserves a look (arx explain)")),
     "gate_would_deny": (0, N_("log (the gate is observing)"), True,
                         N_("in prevent mode this would have been denied; if it is legitimate: arx gate allow")),
+    "gate_pending": (0, N_("it ran, and it waits for you: alert"), True,
+                     N_("a service in its first week ran something that not only root could put there; it is blocked after that "
+                        "week unless you accept it")),
     "gate_avalanche": (0, N_("log and alert"), True,
                        N_("too many denials in a minute: the gate went back to observing so it breaks nothing")),
     "integrity": (2, N_("revert the critical file to a known good copy"), True,
@@ -266,6 +269,25 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "dns_tunnel": (0, N_("log and alert; the account's story decides the containment"), True,
                    N_("a DNS tunnel cannot be cut without cutting DNS: the account's story decides")),
     "dns_over_https": (0, N_("log and alert"), True, N_("hidden DNS is a weak signal on its own")),
+    # 0.1.2 · egreso: el corte de los servicios vigilados faltó un momento (alguien vació el firewall, o un arranque)
+    "table_emptied": (0, N_("log and alert: the cut of the watched services was already put back"), True,
+                      N_("reloading the host firewall does it too: if it was not you, look at who did it")),
+    "cut_late": (0, N_("log and alert: the cut was already put in place"), True,
+                 N_("the service is running as usual, now with its cut: look at why its list did not load before it started")),
+    # 0.1.2 · egreso: una cuenta que abre más destinos de los que se anotan por cuenta
+    "sensor_flooded": (0, N_("log and alert"), True,
+                       N_("each account has its own room in what Arx notes: the others keep theirs; look at what opens so "
+                          "many connections")),
+    # y lo que se mide antes de darle peso: medio, sin acción y fuera de la historia de la cuenta
+    "egress_lasting": (0, N_("log and alert"), True,
+                       N_("a channel open day and night can be a new integration: look at the destination")),
+    "egress_volume": (0, N_("log and alert"), True,
+                      N_("a day with far more data than ever can be a new backup: look at where it goes")),
+    # lo aprendido, vuelto a mirar: contra las vacunas y la reputación cada día, y un resumen al terminar de aprender
+    "learned_bad": (0, N_("log and alert"), True,
+                    N_("a shared address can carry other people's reputation: look at what opens the connection")),
+    "learned_odd": (0, N_("log: it is a list to go through once"), True,
+                    N_("many are normal (a peer or a server configured by its address): accept the ones that are yours")),
     "ssh_lateral": (0, N_("log and alert; the account's story decides the containment"), True,
                     N_("an SSH jump is one step: with an unknown login or a dropped program, the account is contained")),
     "container_risky": (0, N_("log and alert"), True,
@@ -391,7 +413,9 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "intel_report_off", "intel_report_on", "intel_reported", "intrusion_brake", "landlock_followed",
     "landlock_healed", "lock_reapplied", "log_flooded", "log_foreign_file", "net_blocked", "network_error",
     "notify_result", "operator_action", "operator_block", "orphan_released", "pending_linked", "pidfd_fallback",
-    "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten", "quarantine_not_removed",
+    "profile_cut_open",
+    "profile_shared", "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten",
+    "quarantine_not_removed",
     "quarantine_restored", "ransomware_recovered", "renew_failed", "repo_keys", "restore_label", "restore_refused",
     "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart",
     "self_restarted", "self_restored", "self_stopped",

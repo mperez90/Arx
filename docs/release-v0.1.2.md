@@ -116,6 +116,10 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx protect reseal`. Another program that opens the TPM, besides systemd, `crypttab` volumes, tpm2-abrmd and
     the like, is a high alert; `arx doctor` and `sudo arx service install` list them, and
     `sudo arx config set protect.tpm_strict true` makes the kernel deny them.
+16. **Services in a slice of their own** (`Slice=web.slice`), with the gate in prevent mode: they have 7 days in which
+    what they run from a writable place runs. What only root could have put there is learned; the rest is a high finding
+    that waits for you. `sudo arx gate` lists it with the command that keeps each one. If an `arx gate allow --unit`
+    was for a service of an nspawn system, write the path of its cgroup instead of its name (manual, 11.11).
 
 The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` from the signed repository, or
 `sudo sh install.sh`. It needs no permit.
@@ -434,6 +438,18 @@ every Arx.
   domain or the network); and one that talks over a single long connection is read from the kernel's `tcp_info` every
   minute (TCP) or from its QUIC flow. A beacon is a command-and-control step in that account's story, high only towards
   a bare IP or a bad reputation, never contained on its own.
+- **Every outgoing connection has someone looking at it.** Either the behavior profile of its service, which the kernel
+  compares at the first packet, or the watchers of regular, long and persistent connections, which only leave out what a
+  profile is really comparing at that moment: services still being observed and `systemctl --user` units are looked at
+  like an account. Behavior profiles (network, programs, DNS, libraries) follow the real path of the cgroup, so the
+  instances of a template (`postgresql@15-main` on Debian and Ubuntu) and services in a slice of their own have theirs,
+  and the instances of a template share what they learn.
+- **A destination talked to at every hour, and a day's worth of data.** Two medium alerts that act on nothing: whoever
+  keeps talking to an unusual destination day and night, with no rhythm needed, and whoever sends to a destination in 24
+  hours far more than on its highest day. What a server already did is learned for a week, one alert covers each
+  service, and accepting a transfer accepts its size.
+- **Each account has its own room in what Arx notes.** The kernel limits what it writes down per account, per service and
+  for the whole server, so a flood from one does not hide the connections of the others, and Arx says who it was.
 - **Implants with an ordinary rhythm.** A command that arrives and a shell started right after by the program that
   received it is reported (`c2_command`), towards a bare IP, over a lasting connection or to a new destination.
 - **The DNS answers seen from boot.** A small process of its own (`arx-dnsearly.service`) starts before the network

@@ -12,8 +12,8 @@ QUIC) abre una y la mantiene días, y no deja serie que mirar. Lo que sí hace e
   · QUIC (UDP/443): un set de nftables con contador por (cuenta . destino . puerto) que solo cuentan los paquetes de
     salida en sentido original de UDP/443 (en un servidor casi no hay QUIC saliente); cada minuto, los que crecieron.
 
-Por flujo vivo ≥ LONG_MIN de una cuenta (lo de una unidad lo mira su perfil), los minutos con datos salientes forman la
-serie y pasan las mismas pruebas que un latido (periodo, dispersión, CV acotado del jitter alto, persistencia,
+Por flujo vivo ≥ LONG_MIN (menos los de un servicio cuya salida ya compara el kernel con su perfil: profile.guard_view),
+los minutos con datos salientes forman la serie y pasan las mismas pruebas que un latido (periodo, dispersión, CV acotado del jitter alto, persistencia,
 tamaño). Nunca contiene sola: es la misma señal `beacon` (mando y control en la historia de la cuenta). Un cliente SSH
 (lo que de verdad es un ssh, también por el cable) no cuenta: sus túneles los juzga la cobertura de SSH. Acotado:
 FLOWS_MAX flujos, BEATS_MAX minutos cada uno.
@@ -33,11 +33,12 @@ from array import array
 from arx.modules import vitals
 from arx.textio import textlines
 
-NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
-NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
+NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY, SOCK_DESTROY = 4, 20, 21
+NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP = 0x1, 0x4, 0x300
 NLMSG_ERROR, NLMSG_DONE = 2, 3
 INET_DIAG_INFO, INET_DIAG_MARK, INET_DIAG_CGROUP_ID = 2, 15, 21
 TCP_ESTABLISHED = 1
+TCP_OPEN = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 8   # abriéndose, abierta o cerrándose con datos por salir
 _MSG = struct.Struct("=BBBB2s2s16s16sI8sIIIII")   # inet_diag_msg (72 bytes)
 FLOWS_MAX = 2048
 BEATS_MAX = 400
@@ -97,9 +98,10 @@ def bytecode_not(ports) -> bytes:
     return out
 
 
-def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None, states: int | None = None) -> bytes:
+def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None, states: int | None = None,
+             proto: int = socket.IPPROTO_TCP) -> bytes:
     states = 1 << TCP_ESTABLISHED if states is None else states
-    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, states) + b"\0" * 48
+    req = struct.pack("=BBBBI", family, proto, 1 << (INET_DIAG_INFO - 1), 0, states) + b"\0" * 48
     bc = bytecode_not(not_ports) if not_ports else (bytecode(*ports) if ports else b"")
     if bc:
         req += struct.pack("=HH", 4 + len(bc), INET_DIAG_REQ_BYTECODE) + bc
@@ -144,14 +146,14 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
             break
         if typ != SOCK_DIAG_BY_FAMILY or len(body) < _MSG.size:
             continue
-        fam, state, _t, _r, sport, dport, src, dst, _if, cookie, _e, _rq, _wq, uid, inode = _MSG.unpack_from(body)
+        fam, state, _t, _r, sport, dport, src, dst, dev, cookie, _e, _rq, _wq, uid, inode = _MSG.unpack_from(body)
         if fam not in (socket.AF_INET, socket.AF_INET6):
             continue
         # la cookie como número (única en el host mientras el socket vive): así se guarda entre reinicios de Arx y se
         # compara con la que vio el vigía del DNS desde el arranque
         sock = {"family": fam, "state": state, "sport": struct.unpack("!H", sport)[0],
                 "dport": struct.unpack("!H", dport)[0], "src": _addr(fam, src), "dst": _addr(fam, dst),
-                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None}
+                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None, "dev": dev}
         a = _MSG.size
         while a + 4 <= len(body):
             alen, atype = struct.unpack_from("=HH", body, a)
@@ -217,6 +219,53 @@ def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | Non
     return out
 
 
+def dump_out(timeout: float = 3.0) -> list[dict]:
+    """Las conexiones que este host tiene abiertas hacia fuera, TCP y UDP (de UDP, los sockets con un destino fijo), con su
+    protocolo en `proto`. Lo que no se pueda leer, falta."""
+    out = [{**k, "proto": "tcp"} for k in dump_tcp(timeout, outbound_only=True, states=TCP_OPEN) or ()]
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as s:
+            s.settimeout(timeout)
+            for fam in (socket.AF_INET, socket.AF_INET6):
+                s.send(_request(fam, proto=socket.IPPROTO_UDP))
+                done = False
+                while not done:
+                    got, done = parse_dump(s.recv(1 << 17))
+                    out += [{**k, "proto": "udp"} for k in got]
+    except (OSError, AttributeError):   # sin él, lo que haya de TCP
+        _state["errors"] += 1
+    return out
+
+
+def _destroy(k: dict) -> bytes:
+    """La orden de cerrar ESE socket: por sus direcciones y por su cookie, que no se repite."""
+    def raw(ip: str) -> bytes:
+        return socket.inet_pton(k["family"], ip).ljust(16, b"\0")
+    body = struct.pack("=BBBBI", k["family"], socket.IPPROTO_TCP if k["proto"] == "tcp" else socket.IPPROTO_UDP, 0, 0, 0xFFFFFFFF) + \
+        struct.pack("!HH", k["sport"], k["dport"]) + raw(k["src"]) + raw(k["dst"]) + struct.pack("=I", k.get("dev") or 0) + \
+        k["cookie"].to_bytes(8, "little")
+    return struct.pack("=IHHII", 16 + len(body), SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK, 1, 0) + body
+
+
+def close(socks: list[dict], timeout: float = 3.0) -> int:
+    """Cierra esas conexiones (de `dump_out`) en el núcleo: el programa ve su conexión abortada. Cuántas se cerraron; un núcleo
+    sin INET_DIAG_DESTROY no cierra ninguna."""
+    cut = 0
+    if not socks:
+        return cut
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as s:
+            s.settimeout(timeout)
+            for k in socks:
+                s.send(_destroy(k))
+                data = s.recv(1 << 16)
+                if len(data) >= 20 and struct.unpack_from("=H", data, 4)[0] == NLMSG_ERROR:
+                    cut += struct.unpack_from("=i", data, 16)[0] == 0
+    except (OSError, AttributeError, ValueError):
+        _state["errors"] += 1
+    return cut
+
+
 # ── la serie de cada flujo ───────────────────────────────────────────────────
 def _skip(dst: str, port: int) -> bool:
     from arx.modules import beacon
@@ -234,7 +283,7 @@ def _listening_ports() -> set[int]:
 def note(socks: list[dict], now: float | None = None, listening: set | None = None, quic=None) -> int:
     """Un muestreo: cada socket de salida hacia Internet que mandó datos este minuto suma un latido a su flujo.
     `quic`: [(uid, destino, puerto, paquetes acumulados)] del set de QUIC. Devuelve cuántos flujos latieron."""
-    from arx.modules import selfnet
+    from arx.modules import egress, selfnet
     now = time.time() if now is None else now
     minute = int(now // 60)
     listening = _listening_ports() if listening is None else set(listening)
@@ -267,11 +316,15 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 # revisión #8 (ronda 2): el flujo es (cuenta, destino): mil conexiones de relleno hacia un mismo sitio
                 # son UN flujo y no echan a nadie. Lleno el cupo (cuenta o total), no entra lo nuevo, nunca se desaloja
                 # lo que ya se sigue; el desborde es un aviso (flow_overflow)
-                mine = _per_uid.get(uid, 0)
-                if mine >= UID_FLOWS_MAX or len(_flows) >= FLOWS_MAX:
-                    _overflow[uid] = _overflow.get(uid, 0) + 1
+                payer = egress.owner_uid(uid)   # los uid subordinados de una cuenta gastan de ella
+                mine = _per_uid.get(payer, 0)
+                if mine >= UID_FLOWS_MAX:
+                    _overflow[payer] = _overflow.get(payer, 0) + 1
                     continue
-                _per_uid[uid] = mine + 1
+                if len(_flows) >= FLOWS_MAX and not _make_room(payer, mine):
+                    _overflow[payer] = _overflow.get(payer, 0) + 1
+                    continue
+                _per_uid[payer] = mine + 1
                 f = _flows[key] = {"uid": uid, "dst": dst, "port": port, "inode": inode, "first": now, "seen": now,
                                    "c": {}, "m": array("I"), "b": array("f"), "_bytes": 0.0}
             seen.add(key)
@@ -309,6 +362,8 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 if nbytes is not None and prev[1] is not None and nbytes >= prev[1]:
                     f["_bytes"] += float(nbytes - prev[1])
             prev[0], prev[1] = segs, nbytes
+        minute_hit &= _flows.keys()   # alguno pudo dejar su sitio a otra cuenta en este mismo muestreo
+        seen &= _flows.keys()
         for key in minute_hit:   # los bytes de ese latido, sumados entre las conexiones del flujo
             f = _flows[key]
             f["b"].append(f["_bytes"])
@@ -320,12 +375,32 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 conns.pop(c, None)
         for k in [k for k, f in _flows.items() if k not in seen and now - f["seen"] > 180]:
             f = _flows.pop(k, None)   # cerrado (se le da un margen por si un muestreo falla)
-            if f is not None and _per_uid.get(f["uid"]):
-                _per_uid[f["uid"]] -= 1
+            payer = egress.owner_uid(f["uid"]) if f is not None else None
+            if payer is not None and _per_uid.get(payer):
+                _per_uid[payer] -= 1
     _state["samples"] += 1
     _state["last_round"] = now
     _persist_openings(now)
     return hits
+
+
+def _make_room(payer: int, mine: int) -> bool:
+    """Lleno el cupo de todo el servidor, una cuenta con menos flujos que la que más tiene ocupa el sitio de uno de esta: el
+    que menos ha latido, de los más nuevos. False si quien llega es quien más tiene. Con _lock tomado."""
+    from arx.modules import egress
+    if not _per_uid:
+        return False
+    top = max(_per_uid, key=lambda u: _per_uid[u])
+    if _per_uid[top] <= mine + 1:
+        return False
+    keys = [k for k, f in _flows.items() if egress.owner_uid(f["uid"]) == top]
+    if not keys:
+        return False
+    out = min(keys, key=lambda k: (len(_flows[k]["m"]), -_flows[k]["first"]))
+    _flows.pop(out)
+    _per_uid[top] -= 1
+    _overflow[top] = _overflow.get(top, 0) + 1
+    return True
 
 
 # Cuándo se abrió cada conexión, entre reinicios de Arx (revisión de flakes5, punto 1): el muestreo guarda, por conexión
@@ -537,8 +612,20 @@ def _owner_pid(inode, proc: str = "/proc") -> int | None:
     return None
 
 
+def _flow_path(f: dict, pid: int | None = None, proc: str = "/proc") -> str | None:
+    """La ruta del cgroup del flujo: la del socket (5.7+) o la del proceso que lo tiene."""
+    path = _cgroup_path(f.get("cgroup")) if f.get("cgroup") else None
+    if path is None and pid:
+        try:
+            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+                path = textlines(fh.read(4096))[-1].split("::", 1)[-1].strip("/")
+        except (OSError, IndexError):
+            path = None
+    return path
+
+
 def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple[str, str, str | None, int | None]:
-    """(principal, descripción, cuenta, pid) del dueño del flujo."""
+    """(principal, descripción, cuenta, pid) del dueño del flujo. Deja en `f["path"]` la ruta de su cgroup."""
     import pwd
 
     from arx.modules import imds
@@ -561,6 +648,7 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
         except (OSError, IndexError, ValueError):
             path = None
     who, label = imds.principal({"uid": f["uid"], "via": "host"}, path, image_of)
+    f["path"] = path
     return who, label, user, pid
 
 
@@ -596,6 +684,29 @@ def _cgroup_path(cg_id, root: str = "/sys/fs/cgroup", depth: int = 7) -> str | N
     return None
 
 
+def _owner_pids(inodes: set, proc: str = "/proc") -> dict[int, int]:
+    """{inodo de socket: pid} de varios sockets, de una pasada por /proc."""
+    want = {f"socket:[{i}]": i for i in inodes if i}
+    out: dict[int, int] = {}
+    try:
+        names = os.listdir(proc) if want else []
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            for fd in os.listdir(f"{proc}/{name}/fd"):
+                hit = want.get(os.readlink(f"{proc}/{name}/fd/{fd}"))
+                if hit is not None:
+                    out.setdefault(hit, int(name))
+        except OSError:
+            continue
+        if len(out) == len(want):
+            break
+    return out
+
+
 def _ssh_client(pid) -> bool:
     if not pid:
         return False
@@ -616,25 +727,63 @@ def _ssh_client(pid) -> bool:
         return False
 
 
+def _opened(f: dict) -> float:
+    """Desde cuándo se conoce la conexión viva más antigua del flujo (también antes de reiniciar Arx)."""
+    seen = [v[2] for v in (f.get("c") or {}).values() if isinstance(v[2], (int, float))]
+    return min(seen) if seen else f["first"]
+
+
+def _offer_lasting(long: list, own: set, eyes, cgroup_path, image_of, owner, now: float, beating: set) -> None:
+    """A `lasting`, las conexiones largas: en qué horas mandaron datos y cuánto llevan abiertas, tengan ritmo o no."""
+    from arx.modules import beacon, egress, lasting
+    cands = []
+    for key, f in long:
+        open_h = (now - _opened(f)) / 3600
+        by_hour: dict[int, int] = {}
+        for m in f["m"]:
+            by_hour[m // 60] = by_hour.get(m // 60, 0) + 1
+        if f["dst"] in own or (open_h < lasting.WINDOWS[0] and len(by_hour) < lasting.WINDOWS[0] // 2):
+            continue
+        who, label, user, _pid = (owner or (lambda fl: _who(fl, cgroup_path, image_of)))(f)
+        path = f.get("path") or _flow_path(f, _pid)
+        if eyes.skip(who, path, _opened(f)):
+            continue
+        unit, boxed = who.startswith("unit:"), who.startswith(("image:", "container:", "pod:"))
+        literal = not f.get("netns") and beacon._resolved(f["dst"]) is False and _dns_saw_opening(f.get("c"), now)
+        if literal and unit:
+            literal = eyes.bare(path, f["dst"], _opened(f))
+        k = ("out", f["uid"], None, f["dst"], f["port"])
+        cands.append({
+            "who": who, "label": label, "user": None if boxed else user, "uid": f["uid"], "dest": beacon._dest_name(f["dst"]),
+            "ip": f["dst"], "port": f["port"], "hours": by_hour, "open_h": open_h, "literal": literal and not boxed,
+            "beaconing": key in beating, "shared": False, "inode": f.get("inode"),
+            "learns": eyes.learns(path) if unit else eyes.learning or (boxed and egress.young(who, now)),
+            "knew": eyes.knew(path, f["dst"], f["port"]) if unit else eyes.used(k, f["dst"], f["port"])})
+    lasting.offer(cands)
+
+
 def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: float | None = None,
-            force: bool = False, owner=None) -> tuple[list[dict], list[str]]:
+            force: bool = False, owner=None, eyes=None) -> tuple[list[dict], list[str]]:
     """(hallazgos, lo que se aprende) de los flujos largos con latido. `owner(flow) -> (who, label, user, pid)` para
-    las pruebas."""
-    from arx.modules import beacon
+    las pruebas; `eyes`: cómo se miran los servicios (beacon._Eyes)."""
+    from arx.modules import beacon, egress, egressbook
     now = time.time() if now is None else now
     if not force and now - _state["analyzed"] < ANALYZE_EVERY_S:
         return [], []
     _state["analyzed"] = now
     now_min = int(now // 60)
-    known = set(known or ())
+    known = beacon.Known(known or ())
     told = _state["told"]
     for k in [k for k, t in told.items() if now - t > beacon.TELL_EVERY_S]:
         told.pop(k, None)
     with _lock:
-        cand = [(k, dict(f, m=array("I", f["m"]), b=array("f", f["b"]))) for k, f in _flows.items()
-                if now - f["first"] >= LONG_MIN * 60 and len(f["m"]) >= beacon.MIN_BEATS]
+        long = [(k, dict(f, m=array("I", f["m"]), b=array("f", f["b"]), c=dict(f.get("c") or {})))
+                for k, f in _flows.items() if now - f["first"] >= LONG_MIN * 60]
+    cand = [(k, f) for k, f in long if len(f["m"]) >= beacon.MIN_BEATS]
     own = beacon._own_destinations()
+    eyes = eyes or beacon._Eyes(learning, None, now)
     out, learn = foreign_mark_findings(now) + _overflow_findings(now), []
+    beating = []
     for key, f in cand:
         if f["dst"] in own:
             continue
@@ -642,15 +791,26 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         if not r["timing"] or r["passed"] < 2:
             continue
         who, label, user, pid = (owner or (lambda fl: _who(fl, cgroup_path, image_of)))(f)
-        if who.startswith("unit:") or _ssh_client(pid):
+        path = f.get("path") or _flow_path(f, pid)
+        if eyes.skip(who, path, _opened(f)) or known.has(who, user, f["dst"], f["port"]):
+            continue
+        beating.append((key, f, r, who, label, user, pid, path))
+    _offer_lasting(long, own, eyes, cgroup_path, image_of, owner, now, {b[0] for b in beating})
+    # el programa que tiene la conexión, de una pasada por /proc y solo de lo que se va a decir: un cliente SSH no cuenta
+    pids = _owner_pids({x[1].get("inode") for x in beating if x[6] is None}) if owner is None else {}
+    for key, f, r, who, label, user, pid, path in beating:
+        pid = pid or pids.get(f.get("inode"))
+        if _ssh_client(pid):
             continue
         # en un contenedor con su red, su DNS va por FORWARD: «nadie la resolvió» se mide en el host
         literal = not f.get("netns") and beacon._resolved(f["dst"]) is False and _dns_saw_opening(f.get("c"), now)
+        if literal and who.startswith("unit:"):   # y de un servicio, desde que arrancó el programa que la usa
+            literal = eyes.bare(path, f["dst"], _opened(f), _readlink(f"/proc/{pid}/exe") if pid else None)
         r = {**r, "group": "flow", "ip": f["dst"], "literal": literal,
              "shown": f"{f['dst']} ({'QUIC' if key[0] == 'udp' else 'TCP'}, "
                       f"{int((now - f['first']) // 60)} min{', container' if f.get('netns') else ''})"}
         res = beacon._finding(learning, known, told, now, ("out", f["uid"], None, f["dst"], f["port"]), who, label,
-                              user, f["dst"], f["port"], r)
+                              user, f["dst"], f["port"], r, eyes, path)
         if res == "learn":
             learn.append(beacon._item(who, f["dst"], f["port"]))
         elif res:
@@ -658,21 +818,31 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             res["target"]["flow_minutes"] = int((now - f["first"]) // 60)
             res["fp_key"] = res["fp_key"] + "|flow"
             out.append(res)
-    return out, sorted(set(learn))
+    egressbook.say([f["item"] for f in out if f["kind"] == "beacon"], now)
+    return egress.grouped(beacon._once(out)), sorted(set(learn))
 
 
 # ── QUIC: el set de nftables ─────────────────────────────────────────────────
-def rules_text(present: str) -> str:
-    """El set y la regla de QUIC si faltan (idempotente)."""
-    lines = []
+def rules_text(present: str, cgroup_key: bool = True) -> str:
+    """El set y las reglas de QUIC si faltan (idempotente): lo anotado se cuenta; un destino nuevo pasa antes por los
+    límites de su cuenta (sensorcap)."""
+    from arx.modules import sensorcap
+    from arx.modules.netcover import rule_handles
+    old = [(c, h, t) for c, h, t in rule_handles(present, lambda t: any(f"@{s} " in t for s in QUIC_SETS))
+           if c == "output"]
+    ok = sensorcap.present(present, "quic") and len(old) == 4 and sum("jump cap_quic" in t for _c, _h, t in old) == 2
+    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in old]
+    rules, final = [], []
     for fam, sset in (("ip", QUIC_SETS[0]), ("ip6", QUIC_SETS[1])):
+        nf, key = f"meta nfproto {'ipv4' if fam == 'ip' else 'ipv6'}", f"meta skuid . {fam} daddr . udp dport"
         if f"set {sset} " not in present:
             lines.append(f"add set inet arx {sset} {{ typeof meta skuid . {fam} daddr . udp dport; "
                          f"flags dynamic, timeout; timeout {QUIC_TIMEOUT}; size {QUIC_SIZE}; }}")
-        if f"@{sset} " not in present:
-            lines.append(f"add rule inet arx output meta l4proto udp udp dport 443 ct direction original "
-                         f"meta nfproto {'ipv4' if fam == 'ip' else 'ipv6'} "
-                         f"update @{sset} {{ meta skuid . {fam} daddr . udp dport counter }}")
+        head = f"add rule inet arx output meta l4proto udp udp dport 443 ct direction original {nf} {key}"
+        rules += [f"{head} @{sset} update @{sset} {{ {key} counter }}", f"{head} != @{sset} jump cap_quic"]
+        final.append(f"{nf} update @{sset} {{ {key} counter }}")
+    if not ok:
+        lines += sensorcap.chain("quic", final, cgroup_key) + rules
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -760,6 +930,11 @@ def sample(now: float | None = None) -> int:
         quic = []
     if socks is None and not quic:
         return 0
+    try:   # el nombre de lo que sigue abierto no caduca: una conexión de días se resolvió una vez
+        from arx.modules import dnstunnel
+        dnstunnel.keep({s["dst"] for s in socks or []}, now)
+    except Exception as _err:  # noqa: BLE001 - sin nombres, la dirección
+        vitals.swallowed("flowwatch.sample", _err)
     return note(socks or [], now, quic=quic)
 
 

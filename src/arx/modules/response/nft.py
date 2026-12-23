@@ -46,7 +46,7 @@ STRUCTURE_EVERY_S = 300  # la estructura de la tabla (sets, cadenas, reglas) se 
 # …pero listarla (`nft -t list table`: 62–154 ms de CPU) solo hace falta si cambió: toda transacción de nf_tables sube la
 # generación, así que con la misma generación lo listado vale. Una hora como cinturón y tirantes, no cinco minutos (M5.5).
 STRUCTURE_GEN_MAX_S = 3600
-_tracking = {"ok_until": 0.0, "epoch": 0}
+_tracking: dict = {"ok_until": 0.0, "epoch": 0, "handle": None}
 
 
 # ¿Existe `table inet arx`? Se le pregunta al kernel por netlink (nf_tables: NFT_MSG_GETTABLE) y no con `nft list tables`:
@@ -54,6 +54,31 @@ _tracking = {"ok_until": 0.0, "epoch": 0}
 _NFNL_SUBSYS_NFTABLES, _NFT_MSG_NEWTABLE, _NFT_MSG_GETTABLE = 10, 0, 1
 _NETLINK_NETFILTER, _NLMSG_ERROR, _NLM_F_REQUEST, _NFPROTO_INET, _NFTA_TABLE_NAME = 12, 2, 1, 1, 1
 _AF_NETLINK = getattr(socket, "AF_NETLINK", 16)  # Linux; en otro sistema el socket falla y se usa `nft`
+_NFTA_TABLE_HANDLE = 4
+
+
+def _table_handle(reply: bytes) -> int | None:
+    """El handle de la tabla en la respuesta del núcleo."""
+    off, end = 20, min(len(reply), struct.unpack_from("=I", reply)[0])
+    while off + 4 <= end:
+        alen, atype = struct.unpack_from("=HH", reply, off)
+        if alen < 4:
+            return None
+        if atype & 0x3FFF == _NFTA_TABLE_HANDLE and alen >= 12 and off + 12 <= end:
+            return struct.unpack_from("!Q", reply, off + 4)[0]
+        off += (alen + 3) & ~3
+    return None
+
+
+def _note_table(handle: int | None) -> None:
+    """Una tabla con otro handle es otra tabla (un handle no se repite), aunque la vuelta de alguien entre dos miradas la
+    dejara puesta: lo que se cargó en la de antes hay que volver a cargarlo."""
+    if handle is None:
+        return
+    before, _tracking["handle"] = _tracking["handle"], handle
+    if before is not None and before != handle:
+        _tracking["epoch"] += 1
+        _tracking["ok_until"] = 0.0
 
 
 def _table_by_netlink() -> bool | None:
@@ -75,6 +100,7 @@ def _table_by_netlink() -> bool | None:
         return None
     kind = struct.unpack("=IHHII", reply[:16])[1]
     if kind == (_NFNL_SUBSYS_NFTABLES << 8) | _NFT_MSG_NEWTABLE:
+        _note_table(_table_handle(reply))
         return True
     if kind == _NLMSG_ERROR and len(reply) >= 20 and struct.unpack("=i", reply[16:20])[0] == -2:  # ENOENT
         return False
@@ -800,6 +826,13 @@ def restore_kernel_blocks(now=None) -> dict | None:
 def _restore_found(flushed: bool, restored: int, missing: int) -> dict:
     """El hallazgo de lo que faltaba en el kernel: un firewall vaciado (reinicio o flush) o elementos que se fueron."""
     if flushed:
+        from arx.modules import tablewatch
+        unit = tablewatch.cause()
+        if unit:   # lo recargó el servicio del firewall del host: ni un reinicio ni alguien
+            return {"sev": "info", "kind": "firewall_reset", "fp_key": f"firewall_reset|{unit}: {restored} de {missing}",
+                    "detail": tr("{unit} reloaded the host firewall, which empties every table: {restored} of {missing} blocks "
+                                 "put back", unit=unit, restored=restored, missing=missing),
+                    "why": tr("reloading the host firewall empties every table, also Arx's: nothing to do")}
         return {"sev": "high", "kind": "firewall_reset",
                 "fp_key": f"firewall_reset|el firewall se vació (reinicio o flush): {restored} de {missing} bloqueos repuestos",
                 "detail": tr("the firewall was emptied (reboot or flush): {restored} of {missing} "
@@ -1125,6 +1158,7 @@ def _nft_setup() -> bool:
     Solo mira SU tabla: mirando todo el firewall, la `chain input` de otra tabla (la que trae la
     configuración por defecto de Debian y Ubuntu) parecía la suya y Arx quedaba sin reglas (B22).
     """
+    _table_by_netlink()   # ¿es la misma tabla que la última vez?
     ruleset = _table_listing()
     if ruleset is None:
         return False
@@ -1145,7 +1179,7 @@ def _nft_setup() -> bool:
         # La tabla se recrea AQUÍ, la llame quien la llame: con bloqueos activos, restore_kernel_blocks llega antes que
         # ensure_nft_tracking y la volvía a crear sin que nadie supiera que había desaparecido; los sets del perfil
         # (ok, watched2, seen…) faltaban hasta 5 min (doctor-lab tras files-lab, 0.0.9.1)
-        _tracking["epoch"] += 1
+        _tracking.update(epoch=_tracking["epoch"] + 1, handle=None)   # la de ahora se conocerá al mirarla
     if "block_tcp" not in ruleset:
         cmds += [["nft", "add", "set", "inet", "arx", "block_tcp",
                   "{", "type", "inet_service;", "flags", "timeout;", "}"],

@@ -233,12 +233,13 @@ def detectors_status() -> dict:
 
 
 # ── errores apartados (05-B R7) ──────────────────────────────────────────────
-def swallowed(where: str, error: BaseException) -> None:
+def swallowed(where: str, error: BaseException, always: bool = False) -> None:
     """Un `except Exception` que sigue sin decir nada lo anota aquí. Solo cuenta lo que no es del sistema: un OSError
     (un proceso que terminó, un fichero que se movió) es lo esperable al leer /proc o el disco; un TypeError, un
-    KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo: se llama también desde
-    manejadores de señal y en el camino de cada evento del gate."""
-    if not isinstance(error, OSError):
+    KeyError o un AttributeError es un error del código que, apartado, no se veía. `always`: también los del sistema,
+    donde no son lo esperable (el descriptor de un vigía). Sin cerrojo: se llama también desde manejadores de señal y en el camino
+    de cada evento del gate."""
+    if always or not isinstance(error, OSError):
         _count(where, error)
 
 

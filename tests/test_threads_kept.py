@@ -11,7 +11,7 @@ os.environ["ARX_LANG"] = "es"
 SRC = Path(__file__).resolve().parent.parent / "src" / "arx"
 sys.path.insert(0, str(SRC.parent))
 
-from arx.modules import execfanwatch, ransomware, vitals  # noqa: E402
+from arx.modules import cgnames, execfanwatch, ransomware, vitals  # noqa: E402
 
 # lo que no puede fallar de una manera que acabe con un hilo (o no lo hace con lo que se le da)
 CALM = frozenset("sleep monotonic time wait is_set clear set len min max round int float bool str type isinstance getpid get append "
@@ -84,13 +84,14 @@ def threads(tree) -> list[str]:
 
 
 def bare_loops(text: str) -> dict[str, list[str]]:
-    """{función de un hilo: lo que sus bucles llaman a la intemperie}."""
+    """{función de un hilo: lo que sus bucles llaman sin un `try` DENTRO de la vuelta}: con uno por fuera, el primer fallo es el
+    último."""
     tree, out = ast.parse(text), {}
     wanted = set(threads(tree))
     for fn in ast.walk(tree):
         if isinstance(fn, ast.FunctionDef) and fn.name in wanted:
             for n, up in inside(fn):
-                if isinstance(n, ast.While) and not any(isinstance(u, ast.While) or isinstance(u, ast.Try) and broad(u) for u in up):
+                if isinstance(n, ast.While) and not any(isinstance(u, ast.While) for u in up):
                     if bad := loose(n):
                         out.setdefault(fn.name, []).extend(bad)
     return out
@@ -122,7 +123,8 @@ class EveryLoop(unittest.TestCase):
                            ("        time.sleep(1)", [])):
             self.assertEqual(bare_loops(base.format(body)).get("f", []), want, body)
         self.assertEqual(bare_loops("def f():\n    while True:\n        work()\nThread(target=vitals.keep, args=(f,))\n"), {})
-        self.assertEqual(bare_loops("def f():\n    try:\n        while True:\n            work()\n    except Exception:\n        pass\nThread(target=f)\n"), {})
+        self.assertEqual(bare_loops("def f():\n    try:\n        while True:\n            work()\n    except Exception:\n        pass\nThread(target=f)\n"),
+                         {"f": ["work:4"]})
 
 
 class Kept(unittest.TestCase):
@@ -206,6 +208,25 @@ class Rounds(unittest.TestCase):
             with self.assertRaises(TypeError):
                 w.run(None)
             self.assertEqual(state["mode"], "failed")
+
+    def test_one_notice_it_cannot_read_does_not_end_the_watch_of_names(self):
+        w, waits, r = mock.Mock(fd=os.pipe()[0]), [], [OSError(5, "x"), ValueError("y"), None, None]
+
+        def handle(data):
+            err = r.pop(0)
+            if not r:
+                cgnames._stop.set()
+            if err:
+                raise err
+        w.handle.side_effect = handle
+        stop = mock.Mock(is_set=lambda: not r, set=lambda: None, wait=waits.append)
+        with mock.patch.object(cgnames, "_stop", stop), mock.patch.object(cgnames.os, "read", lambda fd, n: b"x"), \
+                mock.patch.object(cgnames.select, "poll", mock.Mock(return_value=mock.Mock(poll=lambda ms: [1])), create=True), \
+                mock.patch.dict(cgnames._state, thread=1), mock.patch.dict(vitals._silenced, {}, clear=True):
+            cgnames._loop(w)
+            self.assertEqual((r, waits, w.arm.call_count), ([], [cgnames.AGAIN_S] * 2, 2))            # y se mira otra vez lo que hay
+            self.assertIsNone(cgnames._state["thread"])
+            self.assertEqual(vitals.silenced_status()["where"]["cgnames._loop"]["n"], 2)               # el del sistema, también
 
     def test_a_capture_that_closed_itself_is_opened_again_now_and_then(self):
         started = []
