@@ -2368,9 +2368,10 @@ class Keeper:
         sets = [p for p in (self.auth.get("totp_prints") or []) if isinstance(p, dict) and p]
         if not sets:
             return True
-        known = set(self.accts.get("accounts") or {}) or {n for p in sets for n in p}
-        mine = _totp_prints(held)
-        return any(all(mine.get(n) == v for n, v in p.items() if n in known) for p in sets)
+        # rev-gatepin15: entero, cuenta por cuenta y con los mismos nombres (el gate escribe el fichero con lo que
+        # huella). Mirar solo las cuentas de la foto dejaba pasar un fichero con otro nombre de cuenta: la foto sale de
+        # accounts.json, que otro también pudo cambiar con todo parado
+        return _totp_prints(held) in sets
 
     def _totp_check(self, held: dict) -> bool:
         """U1: un fichero que no casa con las huellas del estado sellado no se toma (lo puso otro con todo parado: sus
@@ -2440,6 +2441,11 @@ class Keeper:
             return
         except Exception:  # noqa: BLE001
             held = {}
+        if held and getattr(self, "_auth_recheck", None) is not None:
+            # rev-gatepin15: con el estado aún sin comprobar (el conjunto acaba de llegar y _recheck_auth no ha leído
+            # todavía las huellas), tampoco ahora: se compara con ellas en cuanto se comprueba (_totp_settle)
+            self._totp_defer(held)
+            return
         if held and not self._totp_check(held):
             return
         sec = self.accts.setdefault("secrets", {})
