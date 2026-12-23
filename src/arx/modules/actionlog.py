@@ -658,24 +658,94 @@ def _sealed_removals(paths: list[Path]) -> tuple[dict[str, str], set]:
     return out, comp
 
 
-def _false_caps(paths: list[Path]) -> list[str]:
-    """The days a sealed line says the size cap took out while the log was under its cap (or without saying its size):
-    that is no size cap, it is someone removing days with Arx's own function."""
+def _seg_t0(name: str) -> float | None:
+    m = SEG_RE.match(name)
+    if not m:
+        return None
+    import calendar
+    try:
+        return float(calendar.timegm(time.strptime(m.group(1), "%Y%m%dT%H%M%SZ")))
+    except ValueError:
+        return None
+
+
+def recorded_caps() -> list[tuple[float, int]]:
+    """[(when, cap in bytes)] of each change of actions.max_mb that went through Arx's configuration (config_changed in
+    the incident log, which the witness has): the cap is what those say, not what a file edited by hand says."""
+    try:
+        recs = logchain.records(_incidents_path(), ("config_changed",))
+    except Exception:  # noqa: BLE001
+        recs = []
     out = []
+    for r in recs:
+        if r.get("key") != "actions.max_mb":
+            continue
+        mb = MAX_MB if r.get("new") is None else r.get("new")
+        if type(mb) is not int:
+            continue
+        try:
+            t = datetime.fromisoformat(str(r.get("at") or "").replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        out.append((t, max(MAX_MB_MIN, min(MAX_MB_MAX, mb)) << 20))
+    return sorted(out)
+
+
+def recorded_cap(t: float, caps: list | None = None) -> int:
+    caps = recorded_caps() if caps is None else caps
+    cap = MAX_MB << 20
+    for when_, c in caps:
+        if when_ <= t:
+            cap = c
+    return cap
+
+
+def _false_caps(paths: list[Path]) -> list[str]:
+    """The days a sealed line says the size cap took out while the log was under its cap. Nothing a removal line says
+    of itself is trusted (root running Arx's code in its own process can make it say anything): the size of the log at
+    that moment is recomputed from what is sealed (the size of each day in the line that closes it, and in the
+    removals; the live part, the place of that line in its file), and the cap from the changes that went through Arx's
+    configuration."""
+    sizes: dict[str, int] = {}
+    events: list = []
     for p in paths:
-        for obj in _lines(p, b'"actions_'):
-            k = obj.get("kind")
-            if k == "actions_removed" and obj.get("how") == "size_cap":
-                t, c = obj.get("total"), obj.get("cap")
-                names = [str(g.get("name")) for g in obj.get("segments") or [] if isinstance(g, dict)]
-            elif k == "actions_compacted":
-                gs = [g for g in obj.get("segments") or [] if isinstance(g, dict)]
-                t, c = (gs[0].get("total"), gs[0].get("cap")) if gs else (None, None)
-                names = [str(g.get("name")) for g in gs]
-            else:
-                continue
-            if not (type(t) is int and type(c) is int and t > c):
-                out += names
+        off = 0
+        try:
+            with open(p, "rb") as f:
+                for raw in f:
+                    obj = logchain.parse(raw.rstrip(b"\n"))
+                    if isinstance(obj, dict) and isinstance((obj.get(FIELD) or {}).get("seq"), int):
+                        k = obj.get("kind")
+                        if k == "actions_chain_cont":
+                            c = obj.get("cont") or {}
+                            if c.get("name") and type(c.get("bytes")) is int:
+                                sizes[str(c["name"])] = c["bytes"]
+                        elif k in ("actions_removed", "actions_compacted"):
+                            for g in obj.get("segments") or []:
+                                if isinstance(g, dict) and g.get("name"):
+                                    b = g.get("bytes_before") if k == "actions_compacted" else g.get("bytes")
+                                    if type(b) is int:
+                                        sizes.setdefault(str(g["name"]), b)
+                            events.append((float((obj.get("when") or {}).get("t") or 0), obj, p.name, off))
+                    off += len(raw)
+        except OSError:
+            continue
+    caps = recorded_caps()
+    gone: set = set()
+    out = []
+    for t, obj, fname, off in events:
+        names = [str(g.get("name")) for g in obj.get("segments") or [] if isinstance(g, dict)]
+        alive = sum(b for n, b in sizes.items() if n not in gone and n != fname and (_seg_t0(n) or 0) < t)
+        total = alive + off
+        claims_cap = obj.get("kind") == "actions_compacted" or obj.get("how") == "size_cap"
+        if claims_cap and total <= recorded_cap(t, caps):
+            out += names
+        if obj.get("kind") == "actions_removed":
+            gone |= set(names)
+        else:
+            for g in obj.get("segments") or []:
+                if isinstance(g, dict) and g.get("name") and type(g.get("bytes")) is int:
+                    sizes[str(g["name"])] = g["bytes"]
     return out
 
 
@@ -2722,7 +2792,9 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
     that, the administrator is told once a day. Each step is recorded in the chain and in the incident log. True if
     the reminder state changed."""
     r = {} if r is None else r
-    total, cap = stt["bytes"], stt["max_bytes"]
+    # a cap lowered by hand in config.json (not through arx config) takes nothing out: the one that counts is the last
+    # that went through Arx's configuration, if it is higher
+    total, cap = stt["bytes"], max(stt["max_bytes"], recorded_cap(now))
     changed = False
     st = load_chain()
     segs = list(st.get("segs") or [])

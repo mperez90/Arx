@@ -71,6 +71,10 @@ class Isolated(unittest.TestCase):
         gate = mock.patch.object(actionlog, "_gate_seals", return_value=False)
         gate.start()
         self.addCleanup(gate.stop)
+        # the cap these tests give through settings() counts as one that went through arx config (H2 has its own)
+        self.cap_rec = mock.patch.object(actionlog, "recorded_cap", side_effect=lambda t, caps=None: 0)
+        self.cap_rec.start()
+        self.addCleanup(self.cap_rec.stop)
         self.recorded = []
         p = mock.patch("arx.modules.response.record", side_effect=self._record)
         p.start()

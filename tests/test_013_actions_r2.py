@@ -106,6 +106,8 @@ class ChainStarts(Isolated):
             self.assertFalse(actionlog.verify()["ok"])      # the witness does not have it
 
     def test_a_removal_passed_off_as_the_size_cap_is_seen(self):
+        self.cap_rec.stop()
+        self.addCleanup(self.cap_rec.start)
         for d in range(3):
             actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
         segs = actionlog.load_chain()["segs"]
@@ -115,6 +117,35 @@ class ChainStarts(Isolated):
         r = actionlog.verify()
         self.assertFalse(r["ok"])
         self.assertTrue(any("tope de tamaño" in p for p in r["problems"]), r["problems"])
+
+    def test_a_cap_claimed_by_a_line_that_lies_about_its_size_is_seen(self):
+        """H2: the size and the cap a removal line claims are not trusted: recomputed from what is sealed."""
+        self.cap_rec.stop()
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        segs = actionlog.load_chain()["segs"]
+        with mock.patch.object(actionlog, "status", return_value={"bytes": 10 ** 12, "max_bytes": 1 << 28,
+                                                                   "days": 90, "expired": []}):
+            actionlog.remove(segs[:1], "size_cap", by="arx", now=T0 + 3 * DAY)    # the process lies about its size
+        r = actionlog.verify()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("tope de tamaño" in p for p in r["problems"]), r["problems"])
+        self.cap_rec.start()
+
+    def test_the_cap_is_the_one_that_went_through_arx_config(self):
+        self.cap_rec.stop()
+        self.addCleanup(self.cap_rec.start)
+        self._record({"kind": "config_changed", "sev": "med", "key": "actions.max_mb", "new": 64,
+                      "at": actionlog.iso(T0), "fp_key": "cfg"})
+        self.assertEqual(actionlog.recorded_cap(T0 + 10), 64 << 20)
+        self.assertEqual(actionlog.recorded_cap(T0 - 10), actionlog.MAX_MB << 20)
+        # a cap lowered by hand in config.json (16) takes nothing out while the one that went through arx config is 64
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": 90,
+                                                                    "max_bytes": 100}):
+            actionlog.retention_tick({}, now=T0 + 3 * DAY, notify_send=lambda t: None)
+        self.assertEqual(actionlog.load_chain().get("removed") or [], [])
 
     def test_deleting_without_an_authorization_the_gate_checked_is_high(self):
         for d in range(3):
