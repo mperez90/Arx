@@ -661,10 +661,24 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         self.assertTrue(items["unit:job1.service"]["default"])
         self.assertFalse(items["unit:web.service"]["default"])            # a package's unit, even if strong
         self.assertFalse(items["unit:run-u55.service"]["default"])        # systemd-run without --unit: by when
-        self.assertTrue(items["timer:backup.timer"]["default"])
+        self.assertFalse(items["timer:backup.timer"]["default"])           # it only enabled it (I4)
         self.assertTrue(items["task:/etc/cron.d/x"]["default"])
         self.assertEqual(len(notes), 1)
         self.assertIn("crontabs/root", notes[0])
+
+    def test_what_it_only_enabled_is_named_with_who_created_it(self):
+        from arx.modules import actionlog
+        rows = self.acts(("service_enable", "strong", {"unit": "job1"}, T0))
+        made = [{"what": "service_create", "who": {"user": "ana"}, "object": {"unit": "job1.service"},
+                 "when": {"at": "2026-06-01T10:00:00Z"}}]
+        with mock.patch.object(actionlog, "read", side_effect=lambda acct=None, since=None, what=():
+                               rows if acct else made), \
+                mock.patch.object(contain, "_packaged_unit", return_value=False):
+            items = {i["id"]: i for i in contain._launched("mallory", [])}
+        it = items["unit:job1.service"]
+        self.assertFalse(it["default"])
+        self.assertIn("ana", it["text"])
+        self.assertIn("2026-06-01", it["text"])
 
     def test_the_unit_tools_never_touch_arx_systemd_or_sshd(self):
         from arx.modules.response import freezer

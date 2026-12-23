@@ -557,8 +557,11 @@ def _launched(name: str, notes: list) -> list[dict]:
             if kind == "unit" and not (unit.endswith((".service", ".scope")) and _live(unit)):
                 continue
             prev = out.get(f"{kind}:{unit}")
-            if prev is None or (prev["certainty"] != actionlog.STRONG and sure == actionlog.STRONG):
-                out[f"{kind}:{unit}"] = {"kind": kind, "unit": unit, "certainty": sure}
+            made = what in ("service_run", "service_create")
+            if prev is None or (prev["certainty"] != actionlog.STRONG and sure == actionlog.STRONG) or \
+                    (made and not prev.get("made")):
+                out[f"{kind}:{unit}"] = {"kind": kind, "unit": unit, "certainty": sure,
+                                         "made": made or bool((prev or {}).get("made"))}
         elif what == "task_create" and str(o.get("path") or "").startswith("/etc/cron.d/"):
             out[f"task:{o['path']}"] = {"kind": "task", "path": o["path"], "certainty": sure}
         elif str(o.get("path") or "") in SHARED_TASKS:
@@ -584,8 +587,37 @@ def _launched(name: str, notes: list) -> list[dict]:
             it.update(default=False, text=it["text"] + " · " + tr("weak: only if you name it"))
         if x["kind"] in ("unit", "timer") and _packaged_unit(x["unit"]):
             it.update(default=False, text=it["text"] + " · " + tr("a unit of a package: only if you name it"))
+        elif x["kind"] in ("unit", "timer") and not x.get("made"):
+            # it only enabled it: the unit may be the company's; who created it is said, and it is not by default
+            by, when = _creator_of(x["unit"], name)
+            it.update(default=False, text=tr("{unit}: it enabled it; created by {who} on {when}: only if you name it",
+                                             unit=printable(x["unit"]), who=printable(by), when=when))
         items.append(it)
     return items
+
+
+def _creator_of(unit: str, name: str) -> tuple[str, str]:
+    """Who created a unit, as the action log says (or the owner and date of its file, or «before Arx»)."""
+    from arx.modules import actionlog
+    try:
+        made = [a for a in actionlog.read(None, what=("service_create", "service_run"))
+                if _unit_name((a.get("object") or {}).get("unit")) == unit]
+    except Exception:  # noqa: BLE001
+        made = []
+    if made:
+        a = made[0]
+        return str((a.get("who") or {}).get("user") or "?"), str((a.get("when") or {}).get("at") or "?")[:10]
+    for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"):
+        try:
+            st = os.lstat(f"{d}/{unit}")
+        except OSError:
+            continue
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            owner = str(st.st_uid)
+        return owner, time.strftime("%Y-%m-%d", time.gmtime(st.st_mtime))
+    return tr("someone before Arx"), "?"
 
 
 def _transient_units_near(t: float, slack: float = 30.0) -> list[str]:
