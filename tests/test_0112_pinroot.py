@@ -524,8 +524,7 @@ class TheGateWaitsOnlyForArx(unittest.TestCase):
         k = self.keeper()
         whys = {"/b/arx-sec-1": None, "/b/arx-sec-2": "foreign l_open"}
         with mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: whys[p]), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: True), \
-                mock.patch.object(selfprotect, "_set_held_by_arx", lambda p: True):
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "arx"):
             self.assertEqual(k._waitable(list(whys)), ["/b/arx-sec-1"])
             self.assertEqual(k._waitable(list(whys)), ["/b/arx-sec-1"])
         self.assertEqual([(e["action"], e["why"], e["waiting"]) for e in k.events],
@@ -536,17 +535,16 @@ class TheGateWaitsOnlyForArx(unittest.TestCase):
     def test_held_alive_by_someone_that_is_not_arx(self):
         k = self.keeper()
         with mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: True), \
-                mock.patch.object(selfprotect, "_set_held_by_arx", lambda p: False):
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "other"):
             self.assertEqual(k._waitable(["/b/arx-sec-1"]), [])
         self.assertEqual(k.events[0]["why"], "held by a process that is not Arx")
 
     def test_nobody_alive_it_is_as_before(self):
         k = self.keeper()
-        with mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: False), \
-                mock.patch.object(selfprotect, "_set_held_by_arx", lambda p: False):
-            self.assertEqual(k._waitable(["/b/arx-sec-1"]), ["/b/arx-sec-1"])
+        for holder in ("none", "unknown", "arx"):
+            with mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
+                    mock.patch.object(selfprotect, "_set_holder", lambda p: holder):
+                self.assertEqual(k._waitable(["/b/arx-sec-1"]), ["/b/arx-sec-1"], holder)
 
 
 class TheGateMakesItsOwnInstead(unittest.TestCase):
@@ -567,8 +565,7 @@ class TheGateMakesItsOwnInstead(unittest.TestCase):
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
                 mock.patch.object(selfprotect, "_totp_ident", lambda: None), \
                 mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: why), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: True), \
-                mock.patch.object(selfprotect, "_set_held_by_arx", lambda p: True), \
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "arx"), \
                 mock.patch.object(bpflsm.SecretGuard, "create",
                                   lambda me, pin=True: made.append(me) or mock.Mock(path=SET + "0")):
             k._establish_secrets()
@@ -585,26 +582,34 @@ class TheGateMakesItsOwnInstead(unittest.TestCase):
 
 
 class WhoHoldsItForArx(unittest.TestCase):
-    def held(self, role, guard=500, relay=600, ambiguous=False):
-        key = bpflsm.who_key(500 if role == bpflsm.ROLE_GUARD else 600 if role == bpflsm.ROLE_RELAY else 700, role, 9)
+    def held(self, role, units=None, ambiguous=False, alive=True):
+        tgid = {bpflsm.ROLE_GUARD: 500, bpflsm.ROLE_RELAY: 600}.get(role, 700)
+        key = bpflsm.who_key(tgid, role, 9)
+        units = {"arx.service": {"MainPID": "500", "ActiveState": "active"},
+                 selfprotect.RELAY_UNIT: {"MainPID": "600", "ActiveState": "active"}} if units is None else units
         with mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 5), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: {key: b"\1\0\0\0"}), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
-                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 9)), \
-                mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: guard), \
-                mock.patch.object(selfprotect, "_systemd_main", lambda unit: relay), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 9) if alive else None), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, keys: units.get(unit, {})), \
                 mock.patch.dict(selfprotect._ambiguous, {"arx.service": [1, 2]} if ambiguous else {}, clear=True):
-            return selfprotect._set_held_by_arx("/b/arx-sec-1")
+            return selfprotect._set_holder("/b/arx-sec-1")
 
     def test_the_guardian_or_the_relay(self):
-        self.assertTrue(self.held(bpflsm.ROLE_GUARD))
-        self.assertTrue(self.held(bpflsm.ROLE_RELAY))
+        self.assertEqual(self.held(bpflsm.ROLE_GUARD), "arx")
+        self.assertEqual(self.held(bpflsm.ROLE_RELAY), "arx")
 
-    def test_not_another_one(self):
-        self.assertFalse(self.held(bpflsm.ROLE_GUARD, guard=501))
-        self.assertFalse(self.held(bpflsm.ROLE_GUARD, ambiguous=True))
-        self.assertFalse(self.held(bpflsm.ROLE_RELAY, relay=601))
-        self.assertFalse(self.held(bpflsm.ROLE_GATE), "un gate vivo que no es el de la unidad")
+    def test_someone_systemd_says_is_not_them(self):
+        other = {"arx.service": {"MainPID": "501", "ActiveState": "active"},
+                 selfprotect.RELAY_UNIT: {"MainPID": "0", "ActiveState": "inactive"}}
+        self.assertEqual(self.held(bpflsm.ROLE_GUARD, units=other), "other")
+        self.assertEqual(self.held(bpflsm.ROLE_RELAY, units=other), "other")
+        self.assertEqual(self.held(bpflsm.ROLE_GATE), "other", "un gate vivo que no es el de la unidad")
+
+    def test_without_an_answer_from_systemd_it_waits_as_before(self):
+        self.assertEqual(self.held(bpflsm.ROLE_RELAY, units={}), "unknown")
+        self.assertEqual(self.held(bpflsm.ROLE_GUARD, ambiguous=True), "unknown")
+        self.assertEqual(self.held(bpflsm.ROLE_GUARD, alive=False), "none")
 
 
 class TheForeignCheckFromThisProcess(unittest.TestCase):

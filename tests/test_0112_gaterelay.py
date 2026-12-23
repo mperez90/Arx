@@ -2606,8 +2606,7 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
                 mock.patch.object(selfprotect, "_totp_ident", lambda: ident), \
                 mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: verdict is None), \
-                mock.patch.object(selfprotect, "_set_held_by_arx", lambda p: verdict is None), \
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "arx" if verdict is None else "none"), \
                 mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or guard):
             k._establish_secrets()
         return k, made

@@ -2982,7 +2982,7 @@ class Keeper:
         told = self.__dict__.setdefault("_foreign_told", {})
         for p in occupied:
             why = set_foreign_why(p)
-            if why is None and _set_held_alive(p) and not _set_held_by_arx(p):
+            if why is None and _set_holder(p) == "other":
                 why = "held by a process that is not Arx"
             if why is None:
                 out.append(p)               # sin nadie vivo, lo de siempre: guarda el fichero de ahora (_set_orphan)
@@ -2997,7 +2997,7 @@ class Keeper:
         se lo pasará (el guardián, o el relevo de una actualización), o comprobar con él su estado?"""
         if self.sec is None:
             return str(getattr(self, "sec_state", "") or "").startswith("waiting") and \
-                any(_set_held_by_arx(p) for p in _secret_sets_quiet())
+                any(_set_holder(p) in ("arx", "unknown") for p in _secret_sets_quiet())
         return getattr(self, "_auth_recheck", None) is not None and bool(getattr(self, "_auth_handover", False))
 
     def _probe_set(self, req: dict, relay: bool = False) -> dict:
@@ -11954,10 +11954,11 @@ def _set_shape_why(path: str, who_ino: int | None = None) -> str | None:
     return why
 
 
-def _set_held_by_arx(path: str) -> bool:
-    """pinroot (N3 de rev-gatepin16): ¿lo sujeta vivo un proceso de Arx comprobado, el que se lo pasaría? El guardián (el
-    proceso principal de arx.service, sin duda) o el relevo de una actualización (el de su unidad). Cualquier otro vivo
-    en «who» no hace esperar al gate."""
+def _set_holder(path: str) -> str:
+    """pinroot (N3 de rev-gatepin16): ¿quién lo sujeta vivo? «arx»: el guardián (el proceso principal de arx.service,
+    sin duda) o el relevo de una actualización (el de su unidad), el que se lo pasaría; «other»: alguien vivo en «who»
+    que systemd dice que no es ninguno de los dos; «unknown»: systemd no lo dice ahora (se espera, como antes); «none»:
+    nadie vivo."""
     from arx.modules import bpflsm
     try:
         fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
@@ -11966,17 +11967,32 @@ def _set_held_by_arx(path: str) -> bool:
         finally:
             os.close(fd)
     except OSError:
-        return False
+        return "unknown"
+    seen = set()
     for k in keys:
         tgid, role, start = struct.unpack("<IIQ", k)
         st = _stat(tgid)
         if not st or st[1] != start:
             continue
-        if role == bpflsm.ROLE_GUARD and "arx.service" not in _ambiguous and _main_pid("arx.service") == tgid:
-            return True
-        if role == bpflsm.ROLE_RELAY and _systemd_main(RELAY_UNIT) == tgid:
-            return True
-    return False
+        unit = "arx.service" if role == bpflsm.ROLE_GUARD else RELAY_UNIT if role == bpflsm.ROLE_RELAY else None
+        if unit is None:
+            seen.add("other")          # otro gate vivo: el de la unidad es este
+            continue
+        if unit in _ambiguous:
+            seen.add("unknown")
+            continue
+        sh = _systemd_show(unit, ("MainPID", "ActiveState"))
+        try:
+            main = int(sh.get("MainPID") or 0)
+        except ValueError:
+            main = 0
+        seen.add("arx" if main == tgid else "other" if sh.get("ActiveState") else "unknown")
+    return next((v for v in ("arx", "unknown", "other") if v in seen), "none")
+
+
+def _set_held_by_arx(path: str) -> bool:
+    """¿Lo sujeta vivo el guardián o el relevo comprobados? (_set_holder)"""
+    return _set_holder(path) == "arx"
 
 
 def _revoked_text(r) -> str:
