@@ -214,29 +214,94 @@ def _origins_of(name: str, me: dict, now: float) -> list[str]:
     return out[:ORIGINS_MAX]
 
 
-def _containers_of(name: str) -> list[dict]:
-    from arx.modules import actionlog, containers
+PROCS_MAX = 50000
+NERDCTL_ROOT = "/var/lib/nerdctl"
+
+
+def _read_small(path: str, limit: int = 4096) -> str:
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _containers_of(name: str, uid: int | None = None, proc: str = "/proc") -> list[dict]:
+    """The containers that are this account's, whatever runs them (Docker, Podman with or without root, containerd
+    with nerdctl, CRI-O), each one by something that does not depend on closeness:
+      · its cgroup is under the account's own user slice (Podman without root: its user manager runs it);
+      · a process in it carries the account's login identity (Podman with root through sudo: podman and conmon are
+        children of the session, not of a daemon);
+      · the action log says, with certainty, that the account started it (Docker), or a strong container command of
+        its session named it and nerdctl's name store gives that name's id.
+    [{id, name, cgroup, runtime, why}]: paused as a whole (cgroup.freeze), the image kept."""
+    from arx.modules import containers
+    if uid is None:
+        try:
+            uid = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            return []
+    boxes: dict = {}
+    try:
+        pids = [n for n in os.listdir(proc) if n.isdigit()][:PROCS_MAX]
+    except OSError:
+        pids = []
+    for pid in pids:
+        cg = _read_small(f"{proc}/{pid}/cgroup")
+        box = containers.identify(cg) if cg else None
+        if not box or box["runtime"] in containers.SYSTEM_CONTAINERS:
+            continue
+        b = boxes.setdefault(box["cgroup"], {**box, "loginuids": set()})
+        luid = _read_small(f"{proc}/{pid}/loginuid", 32).strip()
+        if luid.isdigit():
+            b["loginuids"].add(int(luid))
+    mine: dict = {}
+    own_slice = f"user.slice/user-{uid}.slice/"
+    for cg, b in boxes.items():
+        if cg.startswith(own_slice) or ("/" + own_slice) in "/" + cg:
+            mine[cg] = {**b, "why": "user_slice"}
+        elif uid in b["loginuids"]:
+            mine[cg] = {**b, "why": "loginuid"}
+    by_id = {b["id"]: cg for cg, b in boxes.items()}
+    for cid, why, cname in _logged_containers(name):
+        cg = by_id.get(cid)
+        if cg and cg not in mine:
+            mine[cg] = {**boxes[cg], "why": why, "name": cname}
+    return [{"id": b["id"], "name": b.get("name"), "cgroup": cg, "runtime": b["runtime"], "why": b["why"]}
+            for cg, b in sorted(mine.items())]
+
+
+def _logged_containers(name: str) -> list[tuple[str, str, str | None]]:
+    """(id, why, name) of what the action log says, with certainty, the account started: Docker's container starts,
+    and the containers its session named with nerdctl (their id from nerdctl's name store)."""
+    from arx.modules import actionlog
     out = []
     try:
-        started = actionlog.read(name, what=("container_start",))
+        acts = actionlog.read(name, what=("container_start", "container_cmd"))
     except Exception:  # noqa: BLE001
-        started = []
-    for a in started:
+        acts = []
+    for a in acts:
         if a.get("certainty") != actionlog.STRONG:
             continue
-        cid = str((a.get("object") or {}).get("id") or "")
-        if not re.fullmatch(r"[0-9a-f]{64}", cid):
-            continue
-        cg = _container_cgroup(cid)
-        if cg and containers.identify(cg):
-            out.append({"id": cid, "name": (a.get("object") or {}).get("container"), "cgroup": cg})
+        o = a.get("object") or {}
+        if a.get("what") == "container_start":
+            cid = str(o.get("id") or "")
+            if re.fullmatch(r"[0-9a-f]{64}", cid):
+                out.append((cid, "action_log", o.get("container")))
+        elif o.get("tool") == "nerdctl" and o.get("name") and NAME_RE.fullmatch(str(o["name"]).lower() or "-"):
+            cid = _nerdctl_id(str(o["name"]))
+            if cid:
+                out.append((cid, "action_log", str(o["name"])))
     return out
 
 
-def _container_cgroup(cid: str) -> str | None:
-    for cg in (f"system.slice/docker-{cid}.scope", f"docker/{cid}"):
-        if os.path.isdir(f"/sys/fs/cgroup/{cg}"):
-            return cg
+def _nerdctl_id(cname: str) -> str | None:
+    """The id nerdctl's name store gives a container name (in any namespace), or None."""
+    import glob
+    for p in glob.glob(f"{NERDCTL_ROOT}/*/names/*/{glob.escape(cname)}")[:8]:
+        cid = _read_small(p, 128).strip()
+        if re.fullmatch(r"[0-9a-f]{64}", cid):
+            return cid
     return None
 
 
@@ -363,10 +428,11 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
         if reason:   # an address Arx never blocks (yours, the server's, a network you trust)
             it.update(available=False, why_not=reason, default=False)
         items.append(it)
-    for c in _containers_of(name):
-        items.append(_item("ctr", f"ctr:{c['id'][:12]}", tr("pause the container {name} it started, keeping the image",
+    for c in _containers_of(name, p.pw_uid):
+        items.append(_item("ctr", f"ctr:{c['id'][:12]}", tr("pause the {runtime} container {name} it started, keeping "
+                                                             "the image", runtime=c["runtime"],
                                                              name=printable(str(c.get("name") or c["id"][:12]))),
-                           cid=c["id"], cgroup=c["cgroup"]))
+                           cid=c["id"], cgroup=c["cgroup"], why=c["why"]))
     if os.path.exists(f"{LINGER_DIR}/{name}") and not serves:
         items.append(_item("linger", "linger", tr("stop its user services from starting on their own at boot")))
     if not serves:

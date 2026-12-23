@@ -885,16 +885,19 @@ sudo arx users contain deploy --undo             # put back everything still in 
 Containing stops an account at once and keeps the evidence, and everything it does can be undone. The plan lists each
 item with what it touches:
 
-- the change window of an Arx account opened from one of its sessions is closed;
+- the change window of an Arx account opened from one of its sessions is closed (only that one);
 - its sessions and its user services are frozen as they are (also what runs in them as root through sudo), so they can
   be analysed; what it started outside them is stopped;
 - its password is locked and the account expired (no entry by password or by SSH key);
-- its SSH keys go to the vault, never deleted;
+- its SSH keys go to the vault, never deleted (through a link, only to a file of the account in its home; any
+  other link is said);
 - it leaves each group with power (sudo, wheel, docker…), and a sudoers drop-in whose rules are all its own goes to the
   vault (`visudo -c` must still pass); a file whose rules also name others is said, not edited;
 - its cached sudo credentials are forgotten;
 - the addresses it logged in from lately are blocked (reversible, with expiry), never yours or a network you trust;
-- the containers its sessions started are paused, keeping the image;
+- its containers are paused, keeping the image: Docker, Podman (with or without root) and containerd through
+  nerdctl, each one by what proves it is the account's (its own user slice, the login identity of its processes, or
+  the action log);
 - its user services stop starting on their own at boot;
 - ending its processes is listed apart and never done by default: first the analysis.
 

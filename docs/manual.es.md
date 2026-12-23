@@ -904,17 +904,20 @@ sudo arx users contain deploy --undo             # vuelve a poner todo lo que si
 Contener para una cuenta al momento y guarda la evidencia, y todo lo que hace se puede deshacer. El plan enseña cada
 elemento con lo que toca:
 
-- se cierra la ventana de cambios de una cuenta de Arx abierta desde una de sus sesiones;
+- se cierra la ventana de cambios de una cuenta de Arx abierta desde una de sus sesiones (solo esa);
 - sus sesiones y sus servicios de usuario se congelan tal como están (también lo que corre en ellas como root con sudo),
   para poder analizarlos; lo que lanzó fuera de ellas se para;
 - su contraseña se bloquea y la cuenta caduca (no entra ni con contraseña ni con llave SSH);
-- sus llaves SSH van a la bóveda, nunca se borran;
+- sus llaves SSH van a la bóveda, nunca se borran (por un enlace, solo si lleva a un fichero de la cuenta en su
+  home; cualquier otro enlace se dice);
 - sale de cada grupo con poder (sudo, wheel, docker…), y un fichero de sudoers.d cuyas reglas son todas suyas va a la
   bóveda (`visudo -c` tiene que seguir pasando); un fichero con reglas que también nombran a otros se dice, no se edita;
 - se olvidan sus credenciales de sudo en caché;
 - se bloquean las direcciones desde las que entró hace poco (reversible, con caducidad), nunca la tuya ni una red de
   confianza;
-- se pausan los contenedores que arrancaron sus sesiones, conservando la imagen;
+- se pausan sus contenedores, conservando la imagen: Docker, Podman (con o sin root) y containerd con nerdctl, cada
+  uno por lo que prueba que es de la cuenta (su propia slice de usuario, la identidad de inicio de sus procesos o el
+  registro de acciones);
 - sus servicios de usuario dejan de arrancar solos al iniciar;
 - terminar sus procesos va aparte y nunca se hace por defecto: primero el análisis.
 

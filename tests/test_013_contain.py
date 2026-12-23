@@ -536,5 +536,57 @@ class KeyFiles(unittest.TestCase):
         self.assertIn(outside, notes[0])
 
 
+class Containers(unittest.TestCase):
+    """The account's containers, whatever runs them, by what does not depend on closeness."""
+    ID = {k: (c * 64) for k, c in (("docker", "a"), ("rootless", "b"), ("rootful", "c"), ("nerd", "d"),
+                                    ("other", "e"))}
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.proc = os.path.join(self.d, "proc")
+        cgs = {"10": (f"0::/system.slice/docker-{self.ID['docker']}.scope", "4294967295"),
+               "11": (f"0::/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-{self.ID['rootless']}.scope",
+                      "1001"),
+               "12": (f"0::/machine.slice/libpod-{self.ID['rootful']}.scope", "1001"),
+               "13": (f"0::/system.slice/nerdctl-{self.ID['nerd']}.scope", "4294967295"),
+               "14": (f"0::/system.slice/docker-{self.ID['other']}.scope", "4294967295"),
+               "15": (f"0::/machine.slice/libpod-conmon-{self.ID['rootful']}.scope", "1001"),
+               "16": ("0::/user.slice/user-1001.slice/session-3.scope", "1001")}
+        for pid, (cg, luid) in cgs.items():
+            os.makedirs(os.path.join(self.proc, pid))
+            Path(self.proc, pid, "cgroup").write_text(cg + "\n")
+            Path(self.proc, pid, "loginuid").write_text(luid)
+        self.nerd = os.path.join(self.d, "nerdctl")
+        os.makedirs(os.path.join(self.nerd, "1935db59", "names", "default"))
+        Path(self.nerd, "1935db59", "names", "default", "web").write_text(self.ID["nerd"])
+        from arx.modules import actionlog
+        logged = [{"what": "container_start", "certainty": "strong", "object": {"id": self.ID["docker"],
+                                                                                "container": "db"}},
+                  {"what": "container_cmd", "certainty": "strong", "object": {"tool": "nerdctl", "name": "web"}},
+                  {"what": "container_start", "certainty": "weak", "object": {"id": self.ID["other"]}}]
+        for p in (mock.patch.object(actionlog, "read", return_value=logged),
+                  mock.patch.object(contain, "NERDCTL_ROOT", self.nerd),
+                  mock.patch("arx.modules.containers.own_root", return_value="")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_each_runtime_by_its_own_proof(self):
+        got = {c["runtime"]: (c["id"], c["why"]) for c in contain._containers_of("alice", 1001, proc=self.proc)}
+        self.assertEqual(got, {"docker": (self.ID["docker"], "action_log"),
+                               "podman": (self.ID["rootless"], "user_slice"),
+                               "nerdctl": (self.ID["nerd"], "action_log")} | {})
+        self.assertNotIn(self.ID["other"], [c["id"] for c in contain._containers_of("alice", 1001, proc=self.proc)])
+
+    def test_podman_with_root_by_the_login_identity_of_its_processes(self):
+        ids = [c["id"] for c in contain._containers_of("alice", 1001, proc=self.proc) if c["why"] == "loginuid"]
+        self.assertEqual(ids, [self.ID["rootful"]])      # the container, not its conmon
+
+    def test_another_account_has_none_of_them(self):
+        from arx.modules import actionlog
+        with mock.patch.object(actionlog, "read", return_value=[]):
+            self.assertEqual(contain._containers_of("bob", 1002, proc=self.proc), [])
+
+
 if __name__ == "__main__":
     unittest.main()
