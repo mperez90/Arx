@@ -5422,6 +5422,10 @@ ES = {
         ' · ⚠ {e}',
     '✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it.':
         '✓ Autoprotección apagada. Arx se puede parar como cualquier servicio; sigue avisando de quién lo para.',
+    "⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another Arx process holds it): the avalanche mark stays. Run  arx gate prevent  again in a moment.":
+        "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): la marca de la avalancha sigue. Repite  arx gate prevent  en un momento.",
+    "⚠ gate: its state could not be written (another Arx process holds it)":
+        "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
