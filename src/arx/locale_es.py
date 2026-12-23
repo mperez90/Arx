@@ -10942,4 +10942,35 @@ ES = {
         "▸ gate: parado en {s} s ({parts})",
     "  gate: the stop got through {parts}; it was in {now}":
         "  gate: la parada pasó por {parts}; estaba en {now}",
+    # rev-integra (S1)
+    "secrets.json brings code secrets for {accounts} that are not the ones Arx's gate sealed: the gate does not take "
+    "them, and those accounts' codes do not work":
+        "secrets.json trae secretos de códigos para {accounts} que no son los que selló el gate de Arx: el gate no los "
+        "toma, y los códigos de esas cuentas no valen",
+    "someone put them there while Arx was not running: whoever writes them would decide those accounts' codes.":
+        "alguien los puso con Arx parado: quien los escribe decidiría los códigos de esas cuentas.",
+    "Arx's gate does not take the code secrets that secrets.json brings for {accounts}: its own sealed state does not "
+    "check out, so nothing tells they are the accounts' own":
+        "el gate de Arx no toma los secretos de códigos que trae secrets.json para {accounts}: su propio estado sellado "
+        "no se puede comprobar, así que nada dice que sean los de esas cuentas",
+    "with its state and those secrets both put there while Arx was not running, whoever did it would decide the "
+    "accounts' codes.":
+        "con su estado y esos secretos puestos con Arx parado, quien lo hizo decidiría los códigos de las cuentas.",
+    "the secrets file of the Arx accounts' codes is gone, and Arx's gate had sealed it: the codes of {accounts} do not "
+    "work, and the gate does not take others for them from secrets.json":
+        "el fichero de los secretos de los códigos de las cuentas de Arx ya no está, y el gate de Arx lo había sellado: "
+        "los códigos de {accounts} no valen, y el gate no toma otros para ellas de secrets.json",
+    "someone deleted it while Arx was not running.":
+        "alguien lo borró con Arx parado.",
+    # rev-integra (N4)
+    "Arx's gate cannot open yet the key of the secrets of the accounts' codes: the TPM did not answer when it asked "
+    "(busy or still starting); it asks again every few seconds":
+        "el gate de Arx aún no puede abrir la llave de los secretos de los códigos de las cuentas: el TPM no contestó "
+        "cuando la pidió (ocupado o arrancando); vuelve a pedirla cada pocos segundos",
+    "while this lasts nobody can use an Arx account's code. If it goes on, look at who holds the TPM:  arx doctor":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Si sigue, mira quién tiene el TPM:  arx doctor",
+    "  code secrets   their key waits for the TPM, which did not answer (busy or still starting): the gate asks again "
+    "every few seconds (meanwhile no account code can be checked)":
+        "  secretos TOTP   su llave espera al TPM, que no contestó (ocupado o arrancando): el gate la vuelve a pedir cada "
+        "pocos segundos (mientras, no se puede comprobar el código de ninguna cuenta)",
 }

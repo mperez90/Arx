@@ -700,7 +700,10 @@ class AStateThatDoesNotCheckOut(_Plant):
         self.assertFalse(self.k._state_unverified)
         self.assertFalse(self.k.totp_wait)
         state = json.loads((config.state_dir() / accounts.GATE_STATE).read_text(encoding="utf-8"))
-        self.assertEqual(state.get("totp_prints"), [])
+        # rev-integra (S1): las cuentas que aún tienen que rehacer su código, con una huella que ninguna semilla da
+        lost = sorted(n for n in self.k.accts["accounts"] if not self.k.accts["secrets"].get(n))
+        self.assertEqual(state.get("totp_prints"), [{n: selfprotect.TOTP_PRINT_LOCKED for n in lost}] if lost else [])
+        self.k._sync_totp()                              # el repaso escribe su fichero (lo que tiene)
         self.k.close()
         self.start()                                     # su estado, ya del gate: se comprueba y el fichero suyo, se toma
         self.assertFalse(self.k.totp_wait, self.k.totp_wait_why)
