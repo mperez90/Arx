@@ -651,6 +651,9 @@ class TelemetryTests(unittest.TestCase):
     """Programa de mejora: nada sale sin un «sí»; lo que sale no identifica al host."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.d = _isolate(self)
         from arx import config, telemetry
         self.t, self.config = telemetry, config
