@@ -46,14 +46,14 @@ _AUTH_KINDS = ("login_users",)
 
 def _clip(v):
     if isinstance(v, str):
-        return v[:MAX_VALUE]
+        return redact.cut(v, MAX_VALUE)
     if isinstance(v, (int, float, bool)) or v is None:
         return v
     try:
         text = json.dumps(v, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         text = str(v)
-    return v if len(text) <= MAX_VALUE else text[:MAX_VALUE]
+    return v if len(text) <= MAX_VALUE else redact.cut(text, MAX_VALUE)
 
 
 def target_trust(kind: str, field: str, value, target: dict | None = None) -> str:
