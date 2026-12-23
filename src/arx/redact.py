@@ -142,10 +142,17 @@ _MONGO_TOOLS = {"mongo", "mongosh", "mongodump", "mongorestore", "mongoexport", 
 _LDAP_TOOLS = {"ldapsearch", "ldapmodify", "ldapadd", "ldapdelete", "ldapwhoami", "ldappasswd", "ldapcompare",
                "ldapmodrdn", "ldapexop"}
 _LOGIN_TOOLS = {"docker", "podman", "buildah", "skopeo", "nerdctl", "helm", "oras", "crane"}
+# the password hash an account is given on the command line (useradd -p '$6$…'): it starts with «$», so it is not a
+# value to _value_ok, but it is the password all the same; only a bare shell variable ($HASH) is left as it is
+_PASSWD_TOOLS = {"useradd", "usermod", "groupadd", "groupmod"}
+_SHELL_VAR = re.compile(r"\$\{?[A-Za-z_]\w*\}?")
+_HASHISH = re.compile(r"\$[0-9a-z]{1,8}\$\S+|[./0-9A-Za-z]{13}|[!*]\S*")
+_VAULT_LOGIN_KEYS = {"password", "token", "secret_id", "passcode", "jwt", "role_id"}
 _ALL_TOOLS = _MYSQL_TOOLS | _MONGO_TOOLS | _LDAP_TOOLS | _LOGIN_TOOLS | {"sshpass", "curl", "wget", "redis-cli",
                                                                          "openssl", "htpasswd", "ssh-keygen", "zip",
                                                                          "unzip", "7z", "7za", "7zr", "lftp", "az",
-                                                                         "net", "vault", "heroku", "expect"}
+                                                                         "net", "vault", "heroku", "expect"} | \
+    _PASSWD_TOOLS
 # un programa nombrado como ARGUMENTO de otro no es la orden: `find /var/lib/mysql -perm -4000` (revisor de operación)
 _PATH_UTILS = {"find", "ls", "cd", "cat", "grep", "egrep", "rm", "cp", "mv", "chown", "chmod", "du", "stat", "tar",
                "rsync", "scp", "less", "more", "tail", "head", "vi", "vim", "nano", "test", "file", "which", "whereis",
@@ -365,6 +372,23 @@ def _segment(seg: str) -> str:
                 out[k + 1] = f"{user},{redacted()}"
         elif cmd == "az" and t in ("-p", "--password") and any(x[2] == "login" for x in toks[:k]):
             nxt(k)
+        elif cmd in _PASSWD_TOOLS and t in ("-p", "--password") and k + 1 < len(toks):
+            if not _SHELL_VAR.fullmatch(toks[k + 1][2].strip("\"'")):
+                out[k + 1] = _redact_value(toks[k + 1][2])
+        elif cmd in _PASSWD_TOOLS and t.startswith("--password="):
+            if t[len("--password="):] and not _SHELL_VAR.fullmatch(t[len("--password="):].strip("\"'")):
+                out[k] = "--password=" + _redact_value(t[len("--password="):])
+        elif cmd in _PASSWD_TOOLS and t.startswith("-p") and len(t) > 2 and not t.startswith("--"):
+            # stuck to the option, only what has the form of a hash (-perm, after a «useradd» named by find, is not)
+            if _HASHISH.fullmatch(t[2:].strip("\"'")) and not _SHELL_VAR.fullmatch(t[2:].strip("\"'")):
+                out[k] = "-p" + _redact_value(t[2:])
+        elif cmd == "vault" and any(x[2] == "login" for x in toks[:k]) and not t.startswith("-"):
+            # vault login TOKEN, or with a method: vault login -method=userpass username=… password=…
+            key, eq, val = t.partition("=")
+            if eq and key.lower() in _VAULT_LOGIN_KEYS and val and val != "-" and not val.startswith("@"):
+                out[k] = f"{key}={_redact_value(val)}"
+            elif not eq and t != "-" and not _SHELL_VAR.fullmatch(t.strip("\"'")) and len(t.strip("\"'")) >= 3:
+                out[k] = _redact_value(t)
         elif cmd == "vault" and "=" in t and any(x[2] in ("put", "write", "patch") for x in toks[:k]):
             key, _e, val = t.partition("=")
             if val and not val.startswith("@") and _value_ok(val, False):
@@ -453,7 +477,7 @@ def _assign_all(text: str) -> str:
 
 _TOOLS_HINT = ("mysql", "mariadb", "sshpass", "curl", "wget", "redis-cli", "docker", "podman", "buildah", "skopeo",
                "nerdctl", "helm", "oras", "crane", "mongo", "ldap", "openssl", "htpasswd", "ssh-keygen", "zip", "7z",
-               "lftp", "az ", "net ", "vault", "heroku", "expect")
+               "lftp", "az ", "net ", "vault", "heroku", "expect", "useradd", "usermod", "groupadd", "groupmod")
 
 
 # ── secretos sin forma conocida: contexto + entropía (0.1.2 · límites, L4-1) ──────────────────────────────────────────
