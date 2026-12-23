@@ -334,7 +334,8 @@ class _Server(unittest.TestCase):
         self.versions, self.content = dict.fromkeys(self.packages.values(), "1.0"), {}
         self.broken, self.signed, self.same, self.answers = set(), True, True, True
         self.sets, self.stat, self.others, self.sites = {}, {}, set(), []
-        self.near, self.asked = {}, []     # guion → los módulos que carga de su directorio; y lo que se preguntó
+        self.near, self.asked = {}, []     # guion → lo que Python puede cargar de su directorio; y por quién se preguntó
+        self.conf = set()                  # ficheros de configuración de un paquete
         self.links = {}                    # enlace → adónde lleva (los de la máquina donde corre la prueba no cuentan)
         self.now = ("e", 0.0)
 
@@ -361,9 +362,12 @@ class _Server(unittest.TestCase):
                   mock.patch.object(provenance, "available", lambda: True),
                   mock.patch.object(provenance, "package_of", package_of),
                   # de un enlace, el gestor de paquetes no guarda resumen
-                  mock.patch.object(provenance, "intact", lambda path, pkg: None if path in self.links
+                  mock.patch.object(provenance, "intact", lambda path, pkg: None if path in self.links or path in self.conf
                                     else path not in self.broken),
+                  mock.patch.object(provenance, "conffile_intact", lambda path, pkg: path not in self.broken
+                                    if path in self.conf else None),
                   mock.patch.object(provenance, "signed_origin", lambda pkg, installed_only=False: (self.signed, "x")),
+                  mock.patch.object(pkgdb, "owners", lambda paths: {p: package_of(p) for p in paths}),
                   mock.patch.object(pkgdb, "version_of", lambda pkg: self.versions.get(pkg)),
                   mock.patch.object(selfprotect, "_same_exe", lambda path, ident: self.same),
                   mock.patch.object(kshield, "exe_key_of", lambda path, *a: key(path) if path not in self.others
@@ -371,13 +375,13 @@ class _Server(unittest.TestCase):
                   mock.patch.object(fusefence, "risky", lambda path: None),
                   mock.patch.object(secretreads.os.path, "realpath", self.real),
                   mock.patch.object(obstime, "now", lambda *a: self.now),
-                  mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": -10_000_000}),
+                  mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": -10_000_000, "spent": 0.0}),
                   mock.patch.object(secretreads.time, "monotonic", lambda: 1.0),
                   mock.patch.object(secretreads, "_site_code", lambda *a: list(self.sites)),
                   mock.patch.object(fsworker, "stat", stat), mock.patch.object(fsworker, "chain", chain),
                   mock.patch.object(fsworker, "realpath", self.real),
-                  mock.patch.object(fsworker, "modules", lambda script, libs, limit: (
-                      self.asked.append((script, libs)), self.near.get(script, []))[1]),
+                  mock.patch.object(fsworker, "modules", lambda script, limit: (
+                      self.asked.append(script), self.near.get(script, []))[1]),
                   mock.patch.object(fsworker, "file_hash", lambda path, *a, **k: {
                       "hex": self.content[path] * 64} if path in self.content else None),
                   mock.patch.object(baseline, "load", lambda *a, **k: {"sets": self.sets})):
@@ -551,12 +555,28 @@ class WhatTheKernelSaw(_Server):
         self.assertNotEqual(same[0]["fp_key"], same[1]["fp_key"])
 
     def test_only_so_many_are_recognised_in_a_minute(self):
-        with mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": 0}):
+        with mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": 0, "spent": 0.0}):
             got = [secretreads._in_time(1.0) for _ in range(secretreads.PER_MINUTE + 5)]
             self.assertEqual(got.count(True), secretreads.PER_MINUTE)
             self.assertTrue(secretreads._in_time(61.5))
             secretreads._asked.update(at=1.0, n=secretreads.PER_MINUTE)
             self.nobody(self.ev("/usr/bin/restic"))                # de más: como quien no se reconoce, nunca callado
+
+    def test_and_only_so_long_is_spent_on_it(self):
+        clock = {"t": 100.0}
+
+        def slow(e):
+            clock["t"] += secretreads.SPEND_S / 2 + 0.5
+            return secretreads._nobody()
+        with mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": 0, "spent": 0.0}), \
+             mock.patch.object(secretreads.time, "monotonic", lambda: clock["t"]), \
+             mock.patch.object(secretreads, "identify", side_effect=slow) as who:
+            for _ in range(5):
+                self.nobody(self.ev("/usr/bin/restic"))
+            self.assertEqual(who.call_count, 2)                    # los demás van como los que no se reconocen
+            clock["t"] += 60
+            self.nobody(self.ev("/usr/bin/restic"))
+            self.assertEqual(who.call_count, 3)
 
 
 class WhatReadsWhateverItIsTold(_Server):
@@ -701,6 +721,7 @@ class TheModulesNextToAScript(_Server):
         self.near["/opt/c/copia.py"] = [self.mod("/opt/c/a.py"), self.mod("/opt/c/b.py")]
         f = self.said(self.ev(PY, "/opt/c/copia.py"))
         self.assertIn("Los módulos de Python que tiene al lado (2) cuentan como parte de él", f["why"])
+        self.assertIn("ponlo en un directorio para él solo", f["why"])
         self.assertNotEqual(f["item"], alone["item"])
         self.accept(f)
         self.assertIsNone(self.said(self.ev(PY, "/opt/c/copia.py")))
@@ -724,6 +745,36 @@ class TheModulesNextToAScript(_Server):
         self.assertEqual((f["sev"], "=1.0" in f["item"]), ("crit", False))
         self.assertIn("Corre con código de otros: /usr/bin/os.py", f["why"])
         self.assertNotIn("al lado", f["why"])
+
+    def test_what_a_package_put_next_to_it_does_not_count(self):
+        """Ni al ponerlo, ni al cambiarlo una actualización: lo comprueba el gestor de paquetes."""
+        self.content["/opt/c/copia"] = "c"
+        alone = self.said(self.ev(PY, "/opt/c/copia"))
+        self.packages["/usr/bin/otro.py"] = "otro"
+        for mod in (self.mod("/usr/bin/otro.py"), self.mod("/usr/bin/otro.py", "2" * 64, at=int((T0 + 5) * 1e9)),
+                    ["/usr/bin/otro.py", None, None]):
+            self.near["/opt/c/copia"] = self.near["/usr/bin/borg"] = [mod]
+            f = self.said(self.ev(PY, "/opt/c/copia"))
+            self.assertEqual((f["item"], f["why"]), (alone["item"], alone["why"]))
+            self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg"))["sev"], "high")
+        self.broken.add("/usr/bin/otro.py")
+        self.near["/opt/c/copia"] = [self.mod("/usr/bin/otro.py")]
+        self.assertNotEqual(self.said(self.ev(PY, "/opt/c/copia"))["item"], alone["item"])
+
+    def test_a_file_of_settings_that_a_package_put_there(self):
+        """El sitecustomize.py de Debian es un enlace a un fichero de configuración."""
+        link, conf = "/usr/lib/python3.13/sitecustomize.py", "/etc/python3.13/sitecustomize.py"
+        self.packages.update({link: "libpython3.13-minimal", conf: "libpython3.13-minimal"})
+        self.links[link], self.sites = conf, [link]
+        self.conf.add(conf)
+        self.content["/usr/bin/borg"] = "b"
+        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg"))["sev"], "high")
+        self.assertEqual((secretreads._signed(link), secretreads._signed(conf)), ("libpython3.13-minimal",) * 2)
+        self.broken.add(conf)
+        self.content[link] = "x"
+        f = self.said(self.ev(PY, "/usr/bin/borg"))
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("Corre con código de otros: " + link, f["why"])
 
     def test_a_link_that_a_package_put_there(self):
         """Vale por el paquete que lo puso y por el fichero al que lleva: los dos firmados y como se instalaron."""
@@ -752,20 +803,35 @@ class TheModulesNextToAScript(_Server):
         with mock.patch.object(provenance, "signed_origin", lambda pkg, installed_only=False: (pkg != "libc-bin", "x")):
             self.assertIsNone(secretreads._signed("/usr/bin/ld.so"))
 
-    def test_it_is_asked_with_the_libraries_of_its_python(self):
+    def test_only_if_python_looks_there(self):
+        """Con -I o con -P (Fedora y Rocky lo ponen en sus guiones) el directorio del guion no entra en su lista."""
         self.content["/root/copia.py"] = "c"
-        self.said(self.ev(PY, "/usr/bin/borg", argv0="/opt/venv/bin/python3"))
-        (script, libs), = self.asked
-        self.assertEqual(script, "/usr/bin/borg")
-        for d in ("/usr/lib/python3.13", "/usr/lib/python3.13/lib-dynload", "/usr/lib64/python3.13/site-packages",
-                  "/usr/lib/python3/dist-packages", "/usr/local/lib/python3.13/dist-packages",
-                  "/opt/venv/lib/python3.13/site-packages"):
-            self.assertIn(d, libs)
-        self.asked.clear()
-        self.said(self.ev("/usr/bin/rsync", by=self.by("/root/copia.py", "/opt/py/bin/python3.12")))
-        (script, libs), = self.asked
-        self.assertEqual(script, "/root/copia.py")
-        self.assertIn("/opt/py/lib/python3.12", libs)
+        self.near["/usr/bin/borg"] = self.near["/root/copia.py"] = [self.mod("/usr/bin/a.py")]
+        for alone in (False, True):
+            self.asked.clear()
+            here, by = {"alone": True} if alone else {}, self.by("/root/copia.py", PY, **({"alone": True} if alone else {}))
+            f = self.said(self.ev(PY, "/usr/bin/borg", **here))
+            self.assertEqual(f["sev"], "high" if alone else "crit")
+            self.assertEqual("al lado" in self.said(self.ev("/usr/bin/rsync", by=by))["why"], not alone)
+            self.assertEqual(self.asked, [] if alone else ["/usr/bin/borg", "/root/copia.py"])
+        for opts, alone in (("-I", True), ("-P", True), ("-sP", True), ("-Es", False), ("-u", False), ("-EIu", True)):
+            got = secretreads.parse(PY, ["python3", opts, "/root/copia.py", "-P"])
+            self.assertEqual((got["script"], got.get("alone", False)), ("/root/copia.py", alone), opts)
+        self.assertNotIn("alone", secretreads.parse(PY, ["python3", "/root/copia.py", "-I"]))
+        self.assertNotIn("alone", secretreads.parse(PERL, ["perl", "-wT", "/root/copia.pl"]))
+
+    def test_too_many_to_compare(self):
+        self.content["/root/copia.py"] = "c"
+        self.near["/root/copia.py"] = False
+        f = self.nobody(self.ev(PY, "/root/copia.py"))
+        self.assertIn("Dice que fue /root/copia.py, y a su lado hay más módulos de Python de los que Arx compara", f["why"])
+        self.near["/root/copia.py"] = [self.mod(f"/root/m{i}.py") for i in range(5)]
+        self.assertIn("item", self.said(self.ev(PY, "/root/copia.py")))
+        clock = iter(range(0, 10 ** 6, 4))
+        with mock.patch.object(secretreads.time, "monotonic", lambda: float(next(clock))):         # cuatro segundos cada uno
+            self.assertIn("a su lado hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+        self.near["/root/copia.py"] = None
+        self.assertNotIn("a su lado", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
 
     def test_the_script_that_ran_the_command(self):
         self.content["/root/copia.py"] = "c"
