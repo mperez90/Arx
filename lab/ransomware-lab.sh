@@ -56,7 +56,9 @@ for path, key in (('/var/lib/arx/findings.json', None), ('/var/lib/arx/decisions
     json.dump(d, open(path, 'w'))
 PY
 systemctl reset-failed arx; systemctl start arx"
-check "vigía de ransomware en marcha" waitfor 60 vm "journalctl -u arx -n 60 --no-pager | grep -Eq 'ransomware\\): (vigilado|watched)'"
+# del arx de ahora (su invocación), no de una pasada anterior en la misma VM
+check "vigía de ransomware en marcha" waitfor 60 vm "journalctl --no-pager \
+    _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value arx) | grep -Eq 'ransomware\\): (vigilado|watched)'"
 vm "id arxlab >/dev/null 2>&1 || useradd -m arxlab; rm -rf $D /srv/arxlab-gz /srv/arxlab-copy
     python3 - <<'PY'
 import os, random

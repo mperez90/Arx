@@ -10,7 +10,8 @@ source lab/systemd/lib.sh
 lab_up
 
 step "journald: lo que dice el servicio se puede leer al momento"
-check "el arranque aparece en el journal" wait_for 15 bash -c "docker exec $VIC journalctl -u arx --no-pager -q | grep -q 'on guard'"
+check "el arranque aparece en el journal" wait_for 15 bash -c "docker exec $VIC sh -c 'journalctl --no-pager -q \
+    _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value arx)' | grep -q 'on guard'"
 
 step "Restart=always: morir no deja el host sin guardia"
 PID=$(v systemctl show -p MainPID --value arx)
@@ -18,10 +19,11 @@ v kill -9 "$PID"
 check "vuelve tras kill -9" wait_for 25 bash -c "p=\$(docker exec $VIC systemctl show -p MainPID --value arx); [ \"\$p\" != 0 ] && [ \"\$p\" != $PID ]"
 
 step "el servicio endurecido actúa de verdad: escaneo real"
+T0=$(docker exec "$VIC" date +%s)
 a nmap -sS -p 9000-9020 --max-retries 1 victim >/dev/null 2>&1
 if wait_for 70 in_block_set "$ATTACKER_IP"; then pass "IP bloqueada por el servicio"; else fail "IP bloqueada por el servicio"; fi
 if reaches 22; then fail "el atacante ya no llega al SSH"; else pass "el atacante ya no llega al SSH"; fi
-check "al momento lo explica en el journal" bash -c "docker exec $VIC journalctl -u arx --no-pager -q | grep -q 'scan from'"
+check "al momento lo explica en el journal" bash -c "docker exec $VIC journalctl -u arx --since @$T0 --no-pager -q | grep -q 'scan from'"
 slate
 
 step "el servicio endurecido: dropper en /tmp suspendido; programa sin señales de daño en /home, confinado"

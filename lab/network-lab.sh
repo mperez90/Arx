@@ -81,7 +81,9 @@ for path, key in (('/var/lib/arx/findings.json', None), ('/var/lib/arx/decisions
 PY
 python3 -c \"$(undo_py "$A")\" >/dev/null 2>&1
 systemctl reset-failed arx; systemctl start arx"
-check "conexiones nuevas por NFLOG" waitfor 60 vm "journalctl -u arx -n 80 --no-pager | grep -Eq 'NFLOG'"
+# del arx de ahora (su invocación), no de una pasada anterior en la misma VM
+check "conexiones nuevas por NFLOG" waitfor 60 vm "journalctl --no-pager \
+    _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value arx) | grep -Eq 'NFLOG'"
 check "regla de registro en la tabla de Arx" vm "nft list table inet arx | grep -q 'arxnew:'"
 
 if [ -z "${ARX_NETLAB_SKIP_EXFIL:-}" ]; then
