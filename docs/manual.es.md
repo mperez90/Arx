@@ -2957,7 +2957,8 @@ núcleo, ampliado solo con lo que declaran su paquete o la configuración de roo
 
 **Quién mira cada conexión de salida (0.1.2).** O el perfil de comportamiento de su servicio, o los vigías de
 conexiones periódicas, largas y persistentes; los vigías solo dejan fuera lo que un perfil compara de verdad en el
-núcleo en ese momento. Una unidad de `systemctl --user` cuenta como su cuenta. Los servicios tienen perfil por la ruta
+núcleo en ese momento. Una unidad de `systemctl --user` cuenta como su cuenta, y un servicio es el mismo en cada
+arranque: las conexiones de un trabajo de temporizador se siguen de una vuelta a otra. Los servicios tienen perfil por la ruta
 real de su cgroup, así que las instancias de una plantilla (`postgresql@15-main`) y lo que corre en un slice propio
 (`web.slice/app.service`) se aprenden y se vigilan como los demás; las instancias de una misma plantilla comparten lo
 que aprenden, y lo que aceptas para una vale para todas. En `/var/lib/arx/egress.json` (nunca sale del servidor) Arx

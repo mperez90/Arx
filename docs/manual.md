@@ -2918,7 +2918,8 @@ kernel's audit, widened only with what its package or root's configuration decla
 
 **Who looks at each outgoing connection (0.1.2).** Either the behavior profile of its service or the watchers of
 regular, long and persistent connections; the watchers only leave out what a profile is really comparing in the
-kernel at that moment. A `systemctl --user` unit counts as its account. Services have a profile by the real path of
+kernel at that moment. A `systemctl --user` unit counts as its account, and a service is the same one every time it
+starts: the connections of a timer job are followed from one run to the next. Services have a profile by the real path of
 their cgroup, so the instances of a template (`postgresql@15-main`) and what runs in a slice of its own
 (`web.slice/app.service`) are learned and watched like the rest; the instances of one template share what they
 learn, and what you accept for one is accepted for all. In `/var/lib/arx/egress.json` (it never leaves the server) Arx
