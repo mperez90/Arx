@@ -282,10 +282,56 @@ def _groups_of_acct(name: str, gid: int) -> list[str]:
     return out
 
 
-def _gets_in(user: str, sshd: dict | None) -> bool:
-    """Can this account still get in today, as sshd is really set (sshd -T: AllowUsers, DenyUsers, PermitRootLogin,
-    passwords): by a key it has, or by its password where a password alone is enough. Without sshd here, its password
-    on the console."""
+def _sshd_for(user: str, addr: str | None) -> dict | None:
+    """What sshd would apply to this account coming from `addr` (sshd -T -C user=…,host=…,addr=…: its Match blocks
+    too); without it, the global settings."""
+    from arx.modules import users
+    exe = runcmd.tool("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
+    base = users.sshd_settings()
+    if not exe or base is None or not NAME_RE.fullmatch(user):
+        return base
+    a = addr if addr and re.fullmatch(r"[0-9a-fA-F:.]{2,45}", addr) else "127.0.0.1"
+    ok, out = _run_out([exe, "-T", "-C", f"user={user},host=localhost,addr={a}"])
+    if not ok or not out.strip():
+        return base
+    pairs = [(ln.strip().partition(" ")[0].lower(), ln.strip().partition(" ")[2].strip())
+             for ln in out.split("\n") if ln.strip()]
+    d = users._sshd_parse(pairs)
+    for k, v in pairs:     # what _sshd_parse does not keep and decides whether a key gets in
+        if k in ("pubkeyauthentication", "permitrootlogin", "passwordauthentication",
+                 "kbdinteractiveauthentication", "authenticationmethods"):
+            d[k] = v
+    merged = {**base, **{k: (v.lower() if isinstance(v, str) and k not in ("authorizedkeysfile",
+                                                                         "authorizedkeyscommand") else v)
+                         for k, v in d.items()}}
+    return merged
+
+
+def _key_lets_in(k: dict) -> bool:
+    """A key that gives a shell: no forced command, not «restrict», not tied to an origin (from=) Arx cannot vouch for."""
+    opts = set(k.get("options") or [])
+    return not k.get("forced") and "restrict" not in opts and not k.get("from")
+
+
+def _sudo_works(user: str, pw_ok: bool) -> bool:
+    """Can it administer once in: root itself, or sudo that gives root without a password, or with one it has."""
+    if user == "root":
+        return True
+    from arx.modules import users
+    try:
+        out = users.sudo_list(user)
+    except Exception:  # noqa: BLE001
+        return False
+    grants = users.sudo_grants(out) if out else []
+    roots = [g for g in grants if g.get("root")]
+    return any(g.get("nopasswd") for g in roots) or (bool(roots) and pw_ok)
+
+
+def _gets_in(user: str, sshd: dict | None | str = "auto", addr: str | None = None) -> bool:
+    """Can this account still get in today AND administer, as sshd is really set for it (sshd -T -C: its Match blocks,
+    AllowUsers, DenyUsers, PermitRootLogin, PubkeyAuthentication, passwords): by a key that gives a shell, or by its
+    password where a password alone is enough; and once in, root itself or a sudo that works (without a password, or
+    with one it has). Without sshd here, its password on the console."""
     from arx.modules import users
     from arx.modules.response import accounts_lock
     fields = accounts_lock._shadow_entry(user)
@@ -298,29 +344,43 @@ def _gets_in(user: str, sshd: dict | None) -> bool:
         p = pwd.getpwnam(user)
     except KeyError:
         return False
+    if sshd == "auto":
+        sshd = _sshd_for(user, addr)
     if sshd is None:
-        return pw_ok
+        return pw_ok and _sudo_works(user, pw_ok)
     if not users.ssh_lets_in(user, _groups_of_acct(user, p.pw_gid), sshd):
         return False
-    acc = {"name": user, "uid": p.pw_uid, "gid": p.pw_gid, "home": p.pw_dir, "shell": p.pw_shell}
-    try:
-        if users.authorized_keys(acc, sshd):
-            return True
-    except Exception:  # noqa: BLE001 - its keys could not be read: they do not count
-        pass
-    return pw_ok and users.ssh_password_alone(user, sshd)
+    root_keys_ok = not (user == "root" and sshd.get("permitrootlogin") in ("no", "forced-commands-only"))
+    by_key = False
+    if sshd.get("pubkeyauthentication", "yes") != "no" and root_keys_ok:
+        acc = {"name": user, "uid": p.pw_uid, "gid": p.pw_gid, "home": p.pw_dir, "shell": p.pw_shell}
+        try:
+            by_key = any(_key_lets_in(k) for k in users.authorized_keys(acc, sshd))
+        except Exception:  # noqa: BLE001 - its keys could not be read: they do not count
+            by_key = False
+    by_pw = pw_ok and users.ssh_password_alone(user, sshd)
+    return (by_key or by_pw) and _sudo_works(user, pw_ok)
 
 
 def _last_admin(name: str) -> bool:
     """Would containing `name` leave nobody who administers and can still get in? Unknown counts as yes."""
-    from arx.modules import users
     from arx.modules.response import accounts_lock
     try:
         admins = set(accounts_lock._admin_accounts())
-        sshd = users.sshd_settings()
     except Exception:  # noqa: BLE001
         return True
-    return name in admins and not any(_gets_in(a, sshd) for a in sorted(admins - {name}))
+    return name in admins and not any(_gets_in(a, "auto", _last_origin(a)) for a in sorted(admins - {name}))
+
+
+def _last_origin(user: str) -> str | None:
+    """Where that account logged in from last (for sshd's Match blocks by address)."""
+    from arx.modules import users
+    try:
+        es = (users.merge_logins(users.journal_logins(ORIGIN_DAYS), users.wtmp_logins()) or {}).get(user) or []
+    except Exception:  # noqa: BLE001
+        return None
+    es = sorted(es, key=lambda e: -float(e.get("t") or 0))
+    return str(es[0].get("origin") or "") or None if es else None
 
 
 PROCS_MAX = 50000
