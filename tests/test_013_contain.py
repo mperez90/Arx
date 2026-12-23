@@ -521,6 +521,16 @@ class KeyFiles(unittest.TestCase):
         got = self.files([k])
         self.assertEqual([(g["path"], g["link"], g["target"]) for g in got], [(real, k, "../keys.txt")])
 
+    def test_a_link_to_a_file_of_someone_else_in_its_home_is_said(self):
+        real = os.path.join(self.home, "keys.txt")
+        Path(real).write_text(self.KEY)
+        k = os.path.join(self.home, ".ssh", "authorized_keys")
+        os.symlink("../keys.txt", k)
+        self.acc["uid"] = os.getuid() + 1          # the file is not the account's
+        notes = []
+        self.assertEqual(self.files([k], notes), [])
+        self.assertEqual(len(notes), 1)
+
     def test_a_link_out_of_its_home_or_a_fifo_is_said_and_not_read(self):
         outside = os.path.join(self.d, "elsewhere")
         Path(outside).write_text(self.KEY)
@@ -552,7 +562,8 @@ class Containers(unittest.TestCase):
                "13": (f"0::/system.slice/nerdctl-{self.ID['nerd']}.scope", "4294967295"),
                "14": (f"0::/system.slice/docker-{self.ID['other']}.scope", "4294967295"),
                "15": (f"0::/machine.slice/libpod-conmon-{self.ID['rootful']}.scope", "1001"),
-               "16": ("0::/user.slice/user-1001.slice/session-3.scope", "1001")}
+               "16": ("0::/user.slice/user-1001.slice/session-3.scope", "1001"),
+               "17": ("0::/lxc.payload.web1/init.scope", "1001")}        # a whole system inside: not paused
         for pid, (cg, luid) in cgs.items():
             os.makedirs(os.path.join(self.proc, pid))
             Path(self.proc, pid, "cgroup").write_text(cg + "\n")
