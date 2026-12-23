@@ -950,7 +950,7 @@ def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
 def cli(args: list[str]) -> int:
     """arx network [status|join|leave|sync|reviews|preview <ref>]"""
     cmd = args[0] if args else "status"
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     if cmd == "status":
         print(status_text(cfg, stats(cfg)))
         return 0

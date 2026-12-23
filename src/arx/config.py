@@ -2399,9 +2399,44 @@ def released(name: str = "state"):
 _config_kept: dict = {"v": None}
 
 
+_in_force: dict = {"hook": None}
+_in_force_busy = threading.local()
+
+
+def set_in_force(hook) -> None:
+    """Quién dice lo que está en vigor en este proceso: el gate pone el suyo (lo que tiene avalado); en los demás, por
+    omisión, se le pregunta al gate (selfprotect.client_in_force). None: el de por omisión."""
+    _in_force["hook"] = hook
+
+
+def _default_in_force(raw: dict) -> dict:
+    if not (config_dir() / "accounts.json").exists():
+        return raw                   # sin cuentas: el disco, como siempre
+    from arx.modules import selfprotect
+    return selfprotect.client_in_force(raw)
+
+
 def load_config() -> dict:
-    """config.json. Con otro sistema de ficheros encima del directorio de configuración que este proceso no pudo
-    quitarse de delante (places_held), lo último que leyó de él, no lo de encima."""
+    """La configuración EN VIGOR: con cuentas, lo que el gate tiene avalado más lo que endurece config.json (lo que
+    nadie avaló no manda en ningún proceso); sin cuentas, config.json. Para leer el fichero tal cual (editarlo, el
+    propio gate, setup), load_config_disk."""
+    raw = load_config_disk()
+    if not isinstance(raw, dict) or getattr(_in_force_busy, "v", False):
+        return raw
+    _in_force_busy.v = True
+    try:
+        hook = _in_force["hook"]
+        got = hook(raw) if hook is not None else None
+        if not isinstance(got, dict):        # sin gancho, o el de un gate que ya acabó: lo de por omisión
+            got = _default_in_force(raw)
+    finally:
+        _in_force_busy.v = False
+    return got if isinstance(got, dict) else raw
+
+
+def load_config_disk() -> dict:
+    """config.json tal cual está en el disco. Con otro sistema de ficheros encima del directorio de configuración que
+    este proceso no pudo quitarse de delante (places_held), lo último que leyó de él, no lo de encima."""
     held = _places.get("held") or []
     if held_path(config_path()) and _config_kept["v"] is not None:
         return dict(_config_kept["v"])

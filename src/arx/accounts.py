@@ -1057,7 +1057,7 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup", languag
         d["accounts"][name] = a
         _set_secret(name, secret)
         _save(d)
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     fresh = not was_lost and new_install(cfg)
     cfg.pop("auth_word", None)            # la palabra deja de existir: nada vuelve a ella
     cfg.setdefault("accounts_since", _iso(_now()))

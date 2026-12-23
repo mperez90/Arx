@@ -85,7 +85,7 @@ def _status(_args=None) -> int:
 
 
 def _set(**values) -> None:
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     intel = cfg.setdefault("intel", {})
     a = intel.setdefault("abuseipdb", {})
     for k, v in values.items():
@@ -142,7 +142,7 @@ def _abuseipdb(args) -> int:
 
 def _crowdsec(args) -> int:
     from arx.modules import crowdsec, response
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     c = cfg.setdefault("crowdsec", {})
     if args.off:
         sec = config.load_secrets()

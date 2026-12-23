@@ -558,7 +558,7 @@ def accept_habit(item: str) -> bool:
         return False
     rule = {"unit": unitpath.label(unit), "path": sh}
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         allow = cfg.setdefault("gate", {}).setdefault("allow", [])
         if rule not in allow:
             allow.append(rule)
@@ -2985,6 +2985,7 @@ def _verifier_only(cfg: dict | None) -> int:
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
+    config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
         keeper.abandon()
         return _gate_taken(keeper.taken_by)
@@ -3303,6 +3304,7 @@ def run_service(cfg: dict | None = None) -> int:
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
+        config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket

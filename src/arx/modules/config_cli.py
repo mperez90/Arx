@@ -374,7 +374,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         new = spec["default"] if raw is None else parse(spec, raw)
     except ValueError as e:
         return False, tr("{key}: {why}", key=key, why=str(e))
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     old, present = _get(cfg, key)
     if present and old == new and raw is not None:
         return True, tr("{key} was already {v}", key=key, v=_show(new))
@@ -386,7 +386,7 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                              "sudo arx account key add", names=", ".join(names))
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
-    cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto
+    cfg = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
     if raw is None:
         _unset(cfg, key)
     else:
