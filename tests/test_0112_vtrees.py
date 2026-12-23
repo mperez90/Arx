@@ -1447,6 +1447,55 @@ class Survivors(unittest.TestCase):
         self.assertEqual(kc.valuable_tree_keys(), {"/t": ["02"]})
 
 
+class Resume(unittest.TestCase):
+    """El gate reanuda lo detenido al acabar su ventana: por pidfd y solo si es el mismo proceso (su nacimiento)."""
+
+    def test_resume_checks_the_birth(self):
+        import signal
+        from unittest import mock
+        sent = []
+        with mock.patch.object(os, "pidfd_open", create=True, return_value=99), \
+                mock.patch.object(os, "close"), \
+                mock.patch.object(signal, "pidfd_send_signal", create=True, side_effect=lambda fd, sig: sent.append(sig)), \
+                mock.patch.object(kshield, "start_ticks", return_value=777):
+            self.assertTrue(kshield.resume_stopped(10, 777 * kshield.NSEC_PER_TICK))
+            self.assertFalse(kshield.resume_stopped(10, 778 * kshield.NSEC_PER_TICK))   # otro con ese pid
+        self.assertEqual(sent, [signal.SIGCONT])
+
+    def test_the_keeper_resumes_when_due_and_keeps_it_across_gates(self):
+        import tempfile
+        import threading
+        from unittest import mock
+
+        from arx import config
+        from arx.modules import selfprotect
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "state_dir",
+                                                                   return_value=__import__("pathlib").Path(d)):
+            k = types.SimpleNamespace(lock=threading.Lock(), events=[])
+            for name in ("_vt_resume_load", "_vt_resume_add", "_vt_resume_save", "_vt_resume_due", "_event"):
+                setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
+            k._vt_resume = None
+            k._vt_resume_add(10, 5, 1000)
+            done = []
+            with mock.patch.object(kshield, "resume_stopped", side_effect=lambda p, b: done.append((p, b)) or True):
+                k._vt_resume_due(now_ns=999)
+                self.assertEqual(done, [])
+                k2 = types.SimpleNamespace(lock=threading.Lock(), events=[])      # un gate nuevo
+                for name in ("_vt_resume_load", "_vt_resume_save", "_vt_resume_due", "_event"):
+                    setattr(k2, name, types.MethodType(getattr(selfprotect.Keeper, name), k2))
+                k2._vt_resume = None
+                k2._vt_resume_due(now_ns=1000)
+            self.assertEqual(done, [(10, 5)])
+            self.assertEqual([e["action"] for e in k2.events], ["valuable_resumed"])
+            self.assertEqual(k2._vt_resume, {})
+
+    def test_hooks_for_32_bit_ioctls(self):
+        from arx.modules import bpflsm as bl
+        self.assertEqual(kshield.VALUABLE_HOOKS["vt_ioctl32"], ("bpf_lsm_file_ioctl_compat", "ioctl", 0))
+        self.assertIn(("ioctl32", "l_ioctl32", bl.sec_open_program, b"arx_sec_ioctl32"), bl.SEC_PROGRAMS)
+        self.assertEqual(bl.SEC_HOOKS["ioctl32"], "bpf_lsm_file_ioctl_compat")
+
+
 class TreeBudgets(unittest.TestCase):
     """Un árbol puede llevar su propio presupuesto (un servicio con muchos ficheros); los demás, el general."""
 
