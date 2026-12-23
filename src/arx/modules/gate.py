@@ -829,6 +829,21 @@ class Gate:
                     sec.prune_ids()
         bpf.close()
 
+    def bpf_exit_pins(self, reason: str | None) -> None:
+        """Lo primero al salir con permiso (o sin nadie más en el conjunto): quitar lo fijado del backend y sus ids,
+        mientras el gate sigue registrado en el conjunto (después, bpf_exit suelta los descriptores, que puede tardar)."""
+        bpf = self.bpf
+        if bpf is None or reason not in ("window", "off", "remove", "alone") or not getattr(bpf, "pinned", None):
+            return
+        try:
+            bpf.unpin()
+        except OSError as e:
+            self.bpf_pin_why = f"unpin: {type(e).__name__}: {str(e)[:160]}"
+        sec = getattr(getattr(self, "keeper", None), "sec", None)
+        if sec is not None:
+            with contextlib.suppress(OSError):
+                sec.prune_ids()
+
     def bpf_exit(self, reason: str | None) -> None:
         """Al salir: con permiso (la ventana de una cuenta, la protección apagada, quitar o bajar Arx) lo fijado también
         se quita y el núcleo deja de negar al momento. En una transacción del paquete, una muerte o una parada sin
@@ -3215,13 +3230,20 @@ def run_service(cfg: dict | None = None) -> int:
         # gatefix: lo primero, soltar fanotify en orden (el de permiso, con todo contestado; después los demás). Con
         # SIGTERM sin atender, el núcleo los soltaba al revés y el gate podía quedar en D para siempre (ver Gate.open)
         g.release()
+        reason = None
+        if keeper is not None:
+            with contextlib.suppress(Exception):
+                reason = keeper._exit_reason()
+                if reason == "package" and keeper.last_out():
+                    reason = "alone"
+        # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
+        # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
+        # registro de este gate se quedaba, ya muerto, como único titular del conjunto
+        g.bpf_exit_pins(reason)
+        if keeper is not None:
+            with contextlib.suppress(Exception):
+                keeper.leave_secrets()
         if g.bpf is not None:
-            reason = None
-            if keeper is not None:
-                with contextlib.suppress(Exception):
-                    reason = keeper._exit_reason()
-                    if reason == "package" and keeper.last_out():
-                        reason = "alone"
             g.bpf_exit(reason)
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
         if brake is not None:
@@ -3259,7 +3281,14 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     (TimeoutStopSec=5s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         finished = getattr(g, "finished", None)
-        if finished is None or finished.wait(max(0.0, _stop_deadline(g) - time.monotonic())):
+        if finished is None:
+            return True
+        deadline = _stop_deadline(g)
+        reserve = LEAVE_RESERVE_S if getattr(getattr(g, "keeper", None), "sec", None) is not None else 0.0
+        if finished.wait(max(0.0, deadline - time.monotonic() - reserve)):
+            return True
+        _leave_secrets_before_exit(g)
+        if finished.wait(max(0.0, deadline - time.monotonic())):
             return True
         print(tr("⚠ gate: its last writes took too long; leaving without them"), flush=True)
         exit_(0 if getattr(g, "stop_signal", None) else 4)
@@ -3269,8 +3298,33 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     print(tr("⚠ gate: stopping took too long; letting go of the permission group and leaving"), flush=True)
     if fd >= 0:
         fanfd.retire(fd)
+    _leave_secrets_before_exit(g)
     exit_(0 if getattr(g, "stop_signal", None) else 4)
     return False
+
+
+LEAVE_RESERVE_S = 1.2          # con el conjunto aún sin dejar, lo que el vigía guarda de STOP_TOTAL_S para dejarlo…
+LEAVE_GRACE_S = 0.5            # …y lo que puede pasar de STOP_TOTAL_S haciéndolo (TimeoutStopSec=5s: queda margen)
+
+
+def _leave_secrets_before_exit(g) -> None:
+    """Lab de relevo-r2: el vigía sale sin el `finally` del bucle, y con él se iba sin dejar el conjunto de los
+    secretos (gate y guardián parados juntos: el registro de este gate se quedaba, ya muerto, como único titular, y el
+    gate siguiente lo esperaba hasta reiniciar el servidor). Aquí se deja como al salir en orden (Keeper.leave_secrets:
+    según por qué se va), en otro hilo y hasta el tope de la parada más LEAVE_GRACE_S: si se cuelga, se sale igual."""
+    keeper = getattr(g, "keeper", None)
+    if keeper is None or getattr(keeper, "sec", None) is None:
+        return
+    budget = max(0.0, _stop_deadline(g) - time.monotonic()) + LEAVE_GRACE_S
+
+    def leave():
+        try:
+            keeper.leave_secrets()
+        except Exception as _err:  # noqa: BLE001 - el vigía sale igual
+            vitals.swallowed("gate._leave_secrets_before_exit", _err)
+    t = threading.Thread(target=leave, name="arx-gate-leave", daemon=True)
+    t.start()
+    t.join(budget)
 
 
 _refused_where: set = set()

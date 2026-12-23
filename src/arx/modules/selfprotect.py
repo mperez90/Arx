@@ -3384,11 +3384,17 @@ class Keeper:
 
     def leave_secrets(self, reason: str | None = None) -> None:
         """Al irse (o al apagar la protección): según la razón, quita el conjunto, deja su registro (y vacante si no
-        queda nadie) o lo deja como está (una parada sin razón: sigue guardado y ocupado)."""
+        queda nadie) o lo deja como está (una parada sin razón: sigue guardado y ocupado). Una vez: al parar lo llama
+        el `finally` del gate y, si la parada pasa de su tope, también su vigía (gate._leave_secrets_before_exit)."""
         if self.sec is None:
             return
-        sec, self.sec = self.sec, None
-        reason = reason or self._exit_reason()
+        with self.__dict__.setdefault("_leaving", threading.Lock()):
+            if self.sec is None:
+                return
+            sec, self.sec = self.sec, None
+            self._leave_held(sec, reason or self._exit_reason())
+
+    def _leave_held(self, sec, reason: str | None) -> None:
         try:
             if reason not in ("off", "remove"):
                 with contextlib.suppress(OSError):
