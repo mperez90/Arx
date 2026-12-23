@@ -5,6 +5,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import io  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import config, engine, notify  # noqa: E402
 from arx.ai import autonomy, operator, pendings, usage  # noqa: E402
 from arx.ai import verdict as ver  # noqa: E402
-from arx.modules import explain, gate, guard, response  # noqa: E402
+from arx.modules import actorkey, bpflsm, explain, gate, guard, response  # noqa: E402
 
 CFG = {"ai": {"daily_calls": 40, "daily_tokens": 10 ** 9, "daily_usd": 10 ** 6, "steps_per_hour": 40}}
 
@@ -168,10 +169,15 @@ class Turns(Base):
 
 
 class TheGate(unittest.TestCase):
+    def patch(self, obj, name, value):
+        p = mock.patch.object(obj, name, value)
+        p.start()
+        self.addCleanup(p.stop)
+
     def gate(self):
         g = gate.Gate.__new__(gate.Gate)
         g.mode, g.denies, g.avalanched = "prevent", __import__("collections").deque(), 0.0
-        g.queue, g.written = [], mock.Mock()
+        g.queue, g.written, g.storm = [], mock.Mock(), None
         return g
 
     def spend(self, g, whos):
@@ -195,6 +201,104 @@ class TheGate(unittest.TestCase):
         g = self.gate()
         self.assertTrue(self.spend(g, [{"kind": "service", "unit": f"s{i}.service"} for i in range(gate.AVALANCHE + 1)])[-1])
         self.assertEqual(g.mode, "observe")
+        self.assertEqual(g.queue[-1]["units"][:2], ["unit:s0.service", "unit:s1.service"])
+
+    def test_the_tasks_of_an_account_are_of_that_account(self):
+        """Su sesión, su cron y su `at`: el proceso dice de quién son; corren en unidades del sistema distintas."""
+        where = {10: "user.slice/user-1001.slice/session-1.scope", 11: "system.slice/cron.service", 12: "system.slice/atd.service",
+                 13: "system.slice/x@7.service"}
+        self.patch(gate, "_uid", lambda pid: 1001)
+        self.patch(actorkey, "loginuid", lambda pid: 1001)
+        g = self.gate()
+        got = [g._avalanche(100.0, {"kind": "service", "unit": cg.rsplit("/", 1)[1], "cgroup": cg}, f"/tmp/t{i}", pid)
+               for i, (pid, cg) in enumerate(list(where.items()) * 20)]
+        self.assertFalse(any(got))
+        self.assertEqual({k[0] for _, k in g.denies}, {("user", 1001)})
+        self.assertEqual((g.mode, g.storm), ("prevent", "accounts"))
+        self.assertLessEqual(len(g.denies), gate.AVALANCHE_KEEP)
+
+    def test_who_each_one_is(self):
+        cases = (((0, None), {"kind": "service", "unit": "a@1.service", "cgroup": "system.slice/a@1.service"}, ("unit", "a@.service")),
+                 ((0, None), {"kind": "service", "unit": "run-u8.service", "cgroup": "system.slice/run-u8.service"}, ("unit", "run-*")),
+                 ((33, None), {"kind": "service", "unit": "b.service", "cgroup": "system.slice/b.service"}, ("user", 33)),
+                 ((61200, None), {"kind": "service", "unit": "b.service", "cgroup": "system.slice/b.service"}, ("unit", "b.service")),
+                 ((0, 1001), {"kind": "service", "unit": "cron.service", "cgroup": "system.slice/cron.service"}, ("user", 1001)),
+                 ((0, None), {"kind": "other", "cgroup": "init.scope"}, ("user", 0)),
+                 ((None, None), {"kind": "service", "unit": "b.service", "cgroup": "system.slice/b.service"}, ("?", None)))
+        for (uid, lu), w, want in cases:
+            with self.subTest(w, uid=uid), mock.patch.object(gate, "_uid", lambda pid: uid), \
+                    mock.patch.object(actorkey, "loginuid", lambda pid: lu):
+                self.assertEqual(gate.avalanche_actor(w, 7), want)
+        self.assertEqual(gate.avalanche_actor({"kind": "service", "unit": "b.service", "rule": "bpf-lsm"}), ("?", None))
+        self.assertEqual(gate.avalanche_actor({"kind": "session", "uid": 1001, "rule": "bpf-lsm"}), ("user", 1001))
+
+    def test_a_container_counts_by_itself_when_it_has_been_there_for_a_while(self):
+        w, d = {"kind": "container", "container": "c1", "cgroup": "system.slice/docker-1.scope"}, tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        self.patch(bpflsm, "CGROUP_ROOT", d)
+        self.patch(gate, "_uid", lambda pid: 0)
+        self.patch(actorkey, "loginuid", lambda pid: None)
+        self.assertEqual(gate.avalanche_actor(w, 7), ("box", "new"))       # no se puede leer
+        os.makedirs(f"{d}/{w['cgroup']}")
+        with open(f"{d}/{w['cgroup']}/cgroup.procs", "w") as f:
+            f.write("50\n51\n")
+        real, tick = open, os.sysconf("SC_CLK_TCK")
+        for age, want in ((gate.AVALANCHE_BOX_S - 5, ("box", "new")), (gate.AVALANCHE_BOX_S + 5, ("container", "c1"))):
+            births = {50: None, 51: int((100000 - age) * tick), 52: 99999 * tick}
+            with mock.patch.object(gate, "_start_of", births.get), \
+                    mock.patch.object(gate, "open", lambda p, *a, **k: io.StringIO("100000.5 1") if p == "/proc/uptime"
+                                      else real(p, *a, **k), create=True):
+                self.assertEqual(gate.avalanche_actor(w, 7), want)
+
+    def test_many_accounts_or_what_is_not_known_do_not_add_up(self):
+        g = self.gate()
+        whos = [{"kind": "session", "uid": 1001 + i % 9} for i in range(90)]
+        whos += [{"kind": "service", "unit": f"s{i % 9}.service", "rule": "bpf-lsm"} for i in range(60)]
+        whos += [{"kind": "container", "container": f"c{i % 9}", "cgroup": "x"} for i in range(60)]
+        self.assertFalse(any(self.spend(g, whos)))
+        self.assertEqual(g.mode, "prevent")
+
+    def test_what_one_alone_goes_on_doing_is_told_together(self):
+        g, w = self.gate(), {"kind": "session", "uid": 1001, "cgroup": "user.slice/user-1001.slice/session-1.scope"}
+        said = []
+        for i in range(gate.AVALANCHE + 5):
+            g._avalanche(100.0 + i, w, f"/tmp/t{i}")
+            said.append(g.storm)
+        self.assertEqual(said, [None] * gate.AVALANCHE + ["accounts"] * 5)
+        g._avalanche(100.0 + gate.STORM_S, {"kind": "service", "unit": "s.service"}, "/tmp/z")
+        self.assertIsNone(g.storm)
+        g._avalanche(100.0 + gate.STORM_S, w, "/tmp/t0")                 # sigue: el mismo aviso
+        self.assertEqual(g.storm, "accounts")
+        g._avalanche(200.0 + 3 * gate.STORM_S, w, "/tmp/t0")
+        self.assertIsNone(g.storm)
+        g._avalanche(200.0 + 3 * gate.STORM_S, {**w, "rule": "hash"}, "/tmp/t0")
+        self.assertIsNone(g.storm)
+
+    def test_the_finding_says_how_many_accounts_and_which(self):
+        names = {1001: "bob", 1002: "alice", 33: "www-data"}
+        self.patch(gate, "_account_name", lambda uid: names[int(uid)])
+
+        def rows(group, *whos, n=30):
+            return [{"action": "denied", "path": f"/tmp/t{i}", "who": whos[i % len(whos)], "storm": group, "pid": i}
+                    for i in range(n)]
+        bob, alice = {"kind": "session", "uid": 1001}, {"kind": "session", "uid": 1002}
+        (f,) = gate.findings(rows("accounts", bob, alice))
+        self.assertEqual((f["kind"], f["sev"], f["target"]["count"], f["target"]["users"]), ("gate_denied", "high", 30, ["bob", "alice"]))
+        self.assertIn("30 programas distintos de 2 cuentas (bob, alice)", f["detail"])
+        self.assertNotIn("user", f["target"])
+        (f,) = gate.findings(rows("accounts", bob))
+        self.assertEqual((f["fp_key"], f["target"]["user"], f["target"]["uid"]), ("gate|storm|user:bob", "bob", 1001))
+        self.assertIn("de cuenta bob", f["detail"].replace("la cuenta", "cuenta"))
+        (f,) = gate.findings(rows("user:33", {"kind": "service", "unit": "b.service", "uid": 33}))
+        self.assertEqual((f["fp_key"], f["target"]["user"]), ("gate|storm|user:33", "www-data"))
+        (f,) = gate.findings(rows("unit:b.service", {"kind": "service", "unit": "b.service", "uid": 0}))
+        self.assertEqual((f["fp_key"], f["target"]["unit"]), ("gate|storm|unit:b.service", "b.service"))
+        (f,) = gate.findings(rows("?", {"kind": "service", "unit": "b.service"}, {"kind": "service", "unit": "a.service"}))
+        self.assertIn("a.service, b.service", f["detail"])
+        (f,) = gate.findings(rows("box:new", {"kind": "container", "container": "c1"}))
+        self.assertIn("contenedores creados hace menos de una hora", f["detail"])
+        got = gate.findings([*rows("accounts", bob), {"action": "denied", "path": "/tmp/otro", "who": alice}])
+        self.assertEqual(len(got), 2)                                    # lo de los demás, como siempre
 
 
 if __name__ == "__main__":

@@ -207,7 +207,8 @@ class Loop(unittest.TestCase):
 
     def exec_as(self, who, path):
         with mock.patch.object(gate, "_fd_path", lambda efd: path), \
-                mock.patch.object(gate, "decide", lambda *a, **k: (True, "x", dict(who))):
+                mock.patch.object(gate, "decide", lambda *a, **k: (True, "x", dict(who))), \
+                mock.patch.object(gate, "_uid", lambda pid: 0), mock.patch.object(gate.actorkey, "loginuid", lambda pid: None):
             self.g.handle(self.f.fileno(), 1)
 
     def test_an_attacker_repeating_his_exec_never_turns_the_gate_off(self):

@@ -10663,6 +10663,16 @@ ES = {
         "registrar y avisar: no se vio quién lo escribió, así que no se mueve",
     "the account of the site also uploads its pages":
         "la cuenta del sitio también sube sus páginas",
+    "the gate goes on blocking them: one alone, or several ordinary accounts, never sends it back to observing":
+        "el gate los sigue bloqueando: uno solo, o varias cuentas corrientes, nunca lo devuelven a observar",
+    "blocked before they ran: {n} different programs of {k} accounts ({names}): {sample}…":
+        "bloqueados antes de correr: {n} programas distintos de {k} cuentas ({names}): {sample}…",
+    "blocked before they ran: {n} different programs of {who} in a few minutes: {sample}…":
+        "bloqueados antes de correr: {n} programas distintos de {who} en unos minutos: {sample}…",
+    "containers created less than an hour ago":
+        "contenedores creados hace menos de una hora",
+    "something that could not be identified":
+        "algo que no se pudo identificar",
     "log and alert: the web server did not write it, so it is not moved":
         "registrar y avisar: no lo escribió el servidor web, así que no se mueve",
     "a scheduled task or a deployment of that account does the same":

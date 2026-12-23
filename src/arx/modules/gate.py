@@ -60,7 +60,7 @@ import time
 
 from arx import config, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import procid, statsig, unitpath, vitals
+from arx.modules import actorkey, procid, statsig, unitpath, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 
@@ -128,6 +128,11 @@ AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S�
 AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
 AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
 AVALANCHE_EACH = 8             # lo que cuenta como mucho cada uno: algo general son varios con varias
+AVALANCHE_KEEP = 64            # costumbres que se recuerdan de cada uno
+AVALANCHE_BOX_S = 3600         # los contenedores más nuevos que esto cuentan todos como uno: crear más no suma
+STORM_S = 600                  # lo que uno solo sigue haciendo tras pasar de AVALANCHE se avisa junto durante este tiempo
+ACCOUNT_UID_MIN, NOBODY = 1000, 65534
+DYNAMIC_UIDS = range(61184, 65520)   # las de `DynamicUser=`: son de su unidad, ninguna cuenta puede tomarlas
 HASH_MAX_BYTES = 32 * 1024 * 1024
 OBSERVE_DAYS = 7
 WEEK_S = OBSERVE_DAYS * 86400.0
@@ -656,6 +661,48 @@ def service_of(w: dict) -> str | None:
     return _unit_cgroup(w.get("cgroup")) or w.get("unit")
 
 
+def avalanche_actor(w: dict, pid: int | None = None) -> tuple:
+    """De quién es lo que se acaba de denegar, para contarlo: (tipo, quién). Con `pid`, por el proceso, que espera la
+    respuesta; si no se puede leer, no se sabe. Lo que negó el núcleo solo trae su unidad: sin la cuenta, tampoco."""
+    cg, uid = w.get("cgroup"), w.get("uid")
+    if uid is None and pid is not None:
+        uid = _uid(pid)
+    if pid is None and uid is None and w.get("rule") == "bpf-lsm":
+        return actorkey.UNKNOWN
+    svc = service_of(w)
+    if pid is None and uid is None:   # solo se sabe dónde corre
+        uid = actorkey.slice_uid(cg) or 0
+    if uid in DYNAMIC_UIDS and svc:
+        uid = 0
+    kind, who = actorkey.whose(uid, cg, actorkey.loginuid(pid) if pid else None, None, w.get("container"),
+                               unitpath.label(svc) if svc else None)
+    if kind == actorkey.BOX and not _box_settled(cg):
+        return "box", "new"
+    return kind, who
+
+
+def _storm_group(who: tuple) -> str:
+    """Con quién cuenta: las cuentas de usuario, todas juntas; los contenedores recién creados, también."""
+    kind, name = who
+    if kind == actorkey.USER and isinstance(name, int) and name >= ACCOUNT_UID_MIN and name != NOBODY:
+        return "accounts"
+    return kind if name is None else f"{kind}:{name}"
+
+
+def _box_settled(cg: str | None) -> bool:
+    """¿Lleva ese contenedor en marcha AVALANCHE_BOX_S? Por su proceso más antiguo; si no se puede leer, no."""
+    from arx.modules import bpflsm
+    try:
+        with open(os.path.join(bpflsm.CGROUP_ROOT, str(cg or "").strip("/"), "cgroup.procs"), encoding="ascii",
+                  newline="\n") as f:
+            pids = [int(x) for x in f.read(65536).split() if x.isdigit()]
+        born = min(t for t in (_start_of(p) for p in sorted(pids)[:64]) if t is not None)
+        with open("/proc/uptime", encoding="ascii", newline="\n") as f:
+            return float(f.read().split()[0]) - born / os.sysconf("SC_CLK_TCK") >= AVALANCHE_BOX_S
+    except (OSError, ValueError):
+        return False
+
+
 def _cgroup_id(cg: str | None) -> int | None:
     from arx.modules import bpflsm
     return bpflsm.cgroup_id(cg) if cg else None
@@ -929,7 +976,8 @@ class Gate:
         self.dir_marks = 0
         self.failed: list[str] = []
         self.pending_since = 0.0                  # monotonic de la decisión en curso (0 si no hay)
-        self.denies: collections.deque = collections.deque()
+        self.denies: collections.deque = collections.deque()   # (cuándo, (de quién, forma de la ruta)) de lo denegado
+        self.storm: str | None = None   # si lo último denegado es de quien ya pasó de AVALANCHE él solo
         self.queue: collections.deque = _Queue()
         self.counts = collections.Counter()
         self.stop = _Stop()
@@ -1206,6 +1254,7 @@ class Gate:
                 {"kind": "service", "unit": name, "rule": "bpf-lsm"}
             self._avalanche(time.monotonic(), w, f"tmpfs:{d['ino']}")
             self.queue.append({"at": time.time(), "path": None, "ino": d["ino"], "pid": None, "who": w,
+                               **({"storm": self.storm} if self.storm else {}),
                                "why": tr("{who} tried to run a file from a writable place ({zone})",
                                          who=w.get("unit") or f"uid {w.get('uid')}", zone="tmpfs")
                                + tr(" · denied in the kernel (bpf-lsm)"),
@@ -1885,8 +1934,11 @@ class Gate:
             deny, why = False, f"error: {type(e).__name__}"
         lets = deny and self.mode == "prevent" and self.apart.lets(w)
         block = deny and self.mode == "prevent" and not lets
+        self.storm = None
         if block:
-            self._avalanche(start, w, path)   # puede pasar a observar desde el SIGUIENTE; este se deniega igual
+            uid = w["uid"] if w.get("uid") is not None else _uid(pid)
+            w = {**w, **({"uid": uid} if uid is not None else {})}
+            self._avalanche(start, w, path, pid)   # puede pasar a observar desde el SIGUIENTE; este se deniega igual
         self._respond(efd, not block)
         self.pending_since = 0.0
         self.counts["decided"] += 1
@@ -1902,7 +1954,8 @@ class Gate:
         elif deny:
             self.counts["denied" if block else "would_deny"] += 1
             self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
-                               "action": "denied" if block else "would_deny", "mode": self.mode})
+                               "action": "denied" if block else "would_deny", "mode": self.mode,
+                               **({"storm": self.storm} if self.storm else {})})
             self.written.set()
             if not block and w.get("kind") == "session" and path:
                 # B2: observando, lo que una cuenta sin administración ejecuta desde /tmp despierta al guardián como
@@ -1955,32 +2008,43 @@ class Gate:
         self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "action": "session_exec"})
         self.written.set()
 
-    def _avalanche(self, now: float, w: dict, path: str) -> bool:
+    def _avalanche(self, now: float, w: dict, path: str, pid: int | None = None) -> bool:
         """Muchas costumbres distintas denegadas a la vez, en varios servicios: lo más probable es algo general (una
         actualización, una configuración) que dejaría un servidor roto; el gate vuelve a observar y te avisa.
 
         Revisión de seguridad de la fase 3: contar denegaciones a secas dejaba a un atacante repetir su exec 21 veces y
         apagar el gate. Ahora: los reintentos de la misma costumbre (servicio, forma de la ruta) cuentan una vez, hacen
         falta varios servicios o contenedores, cada uno con su parte (AVALANCHE_EACH: lo que haga uno solo, por mucho que
-        sea, no la dispara), el exec que la dispara se deniega igual y un hash maligno no se relaja nunca."""
+        sea, no la dispara), el exec que la dispara se deniega igual y un hash maligno no se relaja nunca.
+
+        «Uno» es quien responde del proceso (`actorkey`, el mismo del resto de Arx): lo de una cuenta es suyo en su sesión, en
+        su cron o en su `at`. Todas las cuentas de usuario cuentan juntas como uno, y también los contenedores recién creados;
+        lo que no se sabe de quién es no cuenta. Lo que uno solo haga de más se sigue denegando y se avisa junto (`storm`)."""
+        self.storm = None
         if w.get("rule") == "hash":
             return False
-        # lo que corre dentro de la porción de una cuenta es de esa cuenta, se llame como se llame su cgroup (los de
-        # `systemd-run --user` y los contenedores sin root los crea ella): una sola no reúne «varios servicios»
-        m, svc = _USER_SLICE_RE.match(w.get("cgroup") or ""), service_of(w)
-        key = (f"uid:{m.group(2)}" if m else (unitpath.label(svc) if svc else None) or w.get("container") or
-               (f"uid:{w['uid']}" if w.get("uid") is not None else None) or w.get("kind") or "?", shape(path))
+        who = avalanche_actor(w, pid)
+        key, mine = (who, shape(path)), [x for x in self.denies if x[1][0] == who]
+        old = next((x for x in mine if x[1] == key), mine[0] if len(mine) >= AVALANCHE_KEEP else None)
+        if old is not None:
+            self.denies.remove(old)
         self.denies.append((now, key))
         while self.denies and now - self.denies[0][0] > AVALANCHE_S:
             self.denies.popleft()
-        habits = {k for _, k in self.denies}
-        each = collections.Counter(k[0] for k in habits)
+        each = collections.Counter(_storm_group(k[0]) for _, k in self.denies)
+        group, storms = _storm_group(who), self.__dict__.setdefault("storms", {})
+        if each[group] > AVALANCHE or now - storms.get(group, -STORM_S) < STORM_S:
+            storms[group] = now
+            self.storm = group
+            for k in [k for k, t in storms.items() if now - t >= STORM_S]:
+                del storms[k]
+        each.pop("?", None)
         if sum(min(n, AVALANCHE_EACH) for n in each.values()) <= AVALANCHE or len(each) < AVALANCHE_UNITS:
             return False
         self.mode = "observe"
         self.avalanched = time.time()
-        self.queue.append({"at": time.time(), "action": "avalanche", "count": len(habits),
-                           "units": sorted({k[0] for k in habits})[:10]})
+        self.queue.append({"at": time.time(), "action": "avalanche", "count": sum(each.values()),
+                           "units": sorted(each)[:10]})
         self.written.set()
         self.denies.clear()
         return True
@@ -4178,6 +4242,7 @@ def findings(events: list[dict] | None = None) -> list[dict]:
     from arx.redact import printable
     events = read_events() if events is None else events
     groups: dict[tuple, dict] = {}
+    storms: dict[str, list] = {}
     for e in events:
         action = e.get("action")
         if action == "avalanche":
@@ -4245,6 +4310,9 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action not in ("denied", "would_deny", "pending"):
             continue
         w = e.get("who") or {}
+        if e.get("storm") and action == "denied":
+            storms.setdefault(str(e["storm"]), []).append(e)
+            continue
         svc = service_of(w)
         actor = (unitpath.label(svc) if svc else None) or \
             (tr("container {c}", c=w.get("container")) if w.get("container") else None) or \
@@ -4272,7 +4340,44 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                   "container": w.get("container"), "count": 1, "shape": shape(path),
                                   **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
                                      if w.get("uid") is not None else {})}}
-    return list(groups.values())
+    return list(groups.values()) + [_storm_finding(group, rows) for group, rows in storms.items()]
+
+
+def _storm_finding(group: str, rows: list[dict]) -> dict:
+    """Lo que uno solo (o varias cuentas de usuario) siguió intentando después de AVALANCHE: un aviso, con quiénes son."""
+    from arx.redact import printable
+    uids = sorted({(e.get("who") or {}).get("uid") for e in rows if (e.get("who") or {}).get("uid") is not None})
+    shapes = sorted({shape(str(e.get("path") or "?")) for e in rows})
+    sample = ", ".join(printable(p) for p in shapes[:3])
+    out = {"kind": "gate_denied", "sev": "high",
+           "why": tr("the gate goes on blocking them: one alone, or several ordinary accounts, never sends it back to observing"),
+           "target": {"path": str(rows[-1].get("path") or "?"), "pid": rows[-1].get("pid"),
+                      "count": sum(int(e.get("count") or 1) for e in rows), "sample": shapes[:10]}}
+    if group == "accounts" and len(uids) > 1:
+        names = [_account_name(u) for u in uids]
+        return {**out, "fp_key": "gate|storm|accounts|" + ",".join(names[:20]),
+                "detail": tr("blocked before they ran: {n} different programs of {k} accounts ({names}): {sample}…",
+                             n=len(shapes), k=len(names), names=", ".join(names[:20]), sample=sample),
+                "target": {**out["target"], "users": names[:50]}}
+    who, w = "?", rows[-1].get("who") or {}
+    if uids and (group == "accounts" or group.startswith("user:")):
+        who = tr("account {name}", name=_account_name(uids[0]))
+        out["target"].update(uid=uids[0], user=_account_name(uids[0]))
+    elif group.startswith("unit:"):
+        who = group[5:]
+        out["target"]["unit"] = who
+    elif group == "box:new":
+        who = tr("containers created less than an hour ago")
+    elif group.startswith("container:"):
+        who = tr("container {c}", c=group[10:])
+        out["target"]["container"] = w.get("container")
+    else:
+        units = sorted({str((e.get("who") or {}).get("unit") or "") for e in rows} - {""})
+        who = ", ".join(units[:5]) or tr("something that could not be identified")
+    key = f"user:{_account_name(uids[0])}" if group == "accounts" and uids else group
+    return {**out, "fp_key": f"gate|storm|{key}",
+            "detail": tr("blocked before they ran: {n} different programs of {who} in a few minutes: {sample}…",
+                         n=len(shapes), who=who, sample=sample)}
 
 
 def _pending_finding(e: dict, svc: str, path: str) -> dict:

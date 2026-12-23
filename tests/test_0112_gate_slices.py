@@ -447,6 +447,10 @@ class Learning(Base):
         self.assertTrue(gate.Apart().note("/srv/" + "x" * 600, {"kind": "service", "cgroup": WEB})["full"])
 
     def test_one_alone_is_not_something_general(self):
+        for obj, name, value in ((gate, "_uid", 0), (gate.actorkey, "loginuid", None)):   # servicios que corren como root
+            p = mock.patch.object(obj, name, lambda pid, value=value: value)
+            p.start()
+            self.addCleanup(p.stop)
         g = self.gate()
         g.apart._done = 8 * DAY
         for i in range(5 * gate.AVALANCHE):

@@ -4,15 +4,9 @@ El cupo de acciones automáticas es de cada actor: la cuenta, el servicio o el c
 los demás, y ninguno puede gastar solo el techo total del servidor (`_base.ACTOR_TOTAL`). Quien agota el suyo sigue
 contenido: lo siguiente que haga va a UNA contención suya, que crece con él y se deshace de una vez (`arx undo`).
 
-Quién es el actor lo dice el núcleo, por este orden:
-  · la porción de cgroups de una cuenta (`user.slice/user-N.slice`): sus sesiones, su `systemd-run --user`, sus
-    contenedores sin root. Nadie más puede meter ahí un proceso;
-  · el contenedor (los que lleva root);
-  · la cuenta con la que se entró (`loginuid`): sobrevive a sudo y a su, y es la dueña de sus tareas de cron;
-  · la cuenta del proceso (su uid real): la web de un sitio, un servicio con `User=`;
-  · la unidad del sistema, si corre como root. Las de `systemd-run` cuentan como una, y las de una plantilla
-    (`x@1`, `x@2`…) también.
-Un proceso que se hizo root sin razón sigue siendo de su cuenta (privwatch).
+Quién es el actor lo dice el núcleo: su porción de cgroups, su contenedor, la cuenta con la que se entró, la del proceso o su
+unidad, por el orden de `actorkey` (el mismo que usa el gate). Un proceso que se hizo root sin razón sigue siendo de su cuenta
+(privwatch).
 
 La contención del actor nunca corta nada que ese actor no pudiera cortar por su cuenta:
   · una cuenta de usuario con señales inequívocas: sus sesiones, su gestor de usuario y sus tareas de cron, congelados una
@@ -27,21 +21,18 @@ from __future__ import annotations
 
 import os
 import pwd
-import re
 import signal
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import procsig, vitals
+from arx.modules import actorkey, procsig, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, freezer, intents, policy, tier1
 
 ACTOR_UNKNOWN = "?"
 ACTOR_UID_MIN = 1000      # por debajo, cuentas del sistema: nunca se congelan enteras
 ACTOR_PIDS_MAX = 64       # procesos de un hallazgo que se miran para saber de quién es
 MEMBERS_MAX = 128         # comportamientos que recuerda una contención: soltarla es soltarlos todos
-_LOGINUID_UNSET = 0xFFFFFFFF
-_USER_SLICE_RE = re.compile(r"^user\.slice/user-(\d+)\.slice(?=/|$)")
-_TRANSIENT_RE = re.compile(r"^run-[\w-]+\.(?:service|scope)$")
+_USER_SLICE_RE = actorkey.USER_SLICE
 # lo que ya actúa sobre el fichero o la unidad concretos: al agotarse el cupo sigue igual (una vez por unidad)
 _FILE_KINDS = frozenset({"webshell_file", "webshell_invoked"})
 _UNIT_KINDS = frozenset({"exfiltration", "injected_library", "sensitive_read", "untrusted_update"})
@@ -98,9 +89,7 @@ def _actor_account(uid=None, name: str | None = None, cgroup: str | None = None,
 
 
 def _actor_unit(name: str, cgroup: str | None = None, proven: bool = False) -> dict:
-    """Una unidad del sistema. Las de una plantilla, y las que crea `systemd-run`, cuentan como una: lanzar más
-    instancias no da más cupo."""
-    short = "run-*" if _TRANSIENT_RE.match(name) else re.sub(r"@[^@]*(\.\w+)$", r"@\1", name)
+    short = actorkey.unit_name(name)
     return {"key": f"unit:{short}", "type": "unit", "name": short, "cgroup": cgroup, "proven": proven, "pids": []}
 
 
@@ -117,22 +106,7 @@ def _cg_rel(cgroup: str | None) -> str:
     return path[len(root) + 1:] if root and path.startswith(root + "/") else path
 
 
-def _status_uid(pid: int) -> int | None:
-    """El uid real. No el dueño de /proc/<pid>: un proceso que se declara no volcable lo pone a nombre de root."""
-    try:
-        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
-            return next((int(line.split()[1]) for line in f if line.startswith("Uid:")), None)
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def _loginuid(pid: int) -> int | None:
-    try:
-        with open(f"/proc/{pid}/loginuid", encoding="ascii", newline="\n") as f:
-            lu = int(f.read().strip())
-    except (OSError, ValueError):
-        return None
-    return None if lu == _LOGINUID_UNSET else lu
+_status_uid, _loginuid = actorkey.status_uid, actorkey.loginuid
 
 
 def actor_of_pid(pid: int) -> dict | None:
@@ -141,20 +115,18 @@ def actor_of_pid(pid: int) -> dict | None:
     if uid is None:
         return None
     full = confinement._cgroup_of(pid) or ""
-    cg, lu = _cg_rel(full), _loginuid(pid)
-    if uid == 0 and (origin := privwatch.origin_of(pid)):
-        return _actor_account(name=origin, proven=True)
-    m = _USER_SLICE_RE.match(cg)
-    if m:
-        return _actor_account(uid=int(m.group(1)), cgroup=m.group(0), proven=True, login=True)
-    if (box := containers.of_process(pid)):
+    cg, lu, box, unit = _cg_rel(full), _loginuid(pid), containers.of_process(pid), provenance.unit_from_cgroup(full)
+    kind, who = actorkey.whose(uid, cg, lu, privwatch.origin_of(pid) if uid == 0 else None,
+                               str(box.get("id") or box.get("cgroup") or "?") if box else None, unit[1] if unit else None)
+    if kind == actorkey.BOX:
         return _actor_container(box, proven=True)
-    if lu:   # 0 (root entró) no: lo de root es su unidad o root
-        return _actor_account(uid=lu, cgroup=f"user.slice/user-{lu}.slice", proven=True, login=True)
-    if uid != 0:
-        return _actor_account(uid=uid, cgroup=cg, proven=True)
-    unit = provenance.unit_from_cgroup(full)
-    return _actor_unit(unit[1], unit[0], proven=True) if unit else _actor_account(uid=0, name="root", proven=True)
+    if kind == actorkey.UNIT:
+        return _actor_unit(unit[1], unit[0], proven=True)
+    if isinstance(who, str):   # la cuenta desde la que se hizo root
+        return _actor_account(name=who, proven=True)
+    if who and who in (actorkey.slice_uid(cg), lu):
+        return _actor_account(uid=who, cgroup=f"user.slice/user-{who}.slice", proven=True, login=True)
+    return _actor_account(uid=who, cgroup=cg, proven=True) if who else _actor_account(uid=0, name="root", proven=True)
 
 
 def _actor_live(finding: dict) -> list[tuple[int, int]]:
