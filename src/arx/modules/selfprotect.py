@@ -2929,6 +2929,8 @@ class Keeper:
         # de secretos que ese conjunto no lista y nadie vivo, esperar dejaba el fichero sin guardar (y el gate ya lo leyó
         # al arrancar): se guarda en un conjunto nuevo, y el crítico de arriba lo dice igual
         occupied = [p for p in occupied if p not in orphans and p not in unlisted]
+        if self.sec is None and occupied:
+            occupied = self._waitable(occupied)
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
@@ -2971,12 +2973,30 @@ class Keeper:
         self._load_held()
         self._record_set()
 
+    def _waitable(self, occupied: list) -> list:
+        """pinroot (N3): de los conjuntos ocupados que no son el suyo, los que se esperan: de Arx (set_foreign_why) y
+        sujetos por un proceso de Arx vivo y comprobado (_set_held_by_arx). Lo demás no se espera; lo que no es de Arx,
+        se dice (crítico, una vez por conjunto y motivo)."""
+        out = []
+        told = self.__dict__.setdefault("_foreign_told", {})
+        for p in occupied:
+            why = set_foreign_why(p)
+            if why is None and _set_held_alive(p) and not _set_held_by_arx(p):
+                why = "held by a process that is not Arx"
+            if why is None:
+                out.append(p)               # sin nadie vivo, lo de siempre: guarda el fichero de ahora (_set_orphan)
+                continue
+            if told.get(p) != why:
+                told[p] = why
+                self._event("self_set_not_arx", path=p[:120], why=why, waiting=True)
+        return out
+
     def ready_pending(self) -> bool:
         """rev-gatepin15 (Q1), para gate.run_service antes de READY: ¿espera aún su conjunto de otro de Arx vivo que
         se lo pasará (el guardián, o el relevo de una actualización), o comprobar con él su estado?"""
         if self.sec is None:
             return str(getattr(self, "sec_state", "") or "").startswith("waiting") and \
-                any(_set_held_alive(p) for p in _secret_sets_quiet())
+                any(_set_held_by_arx(p) for p in _secret_sets_quiet())
         return getattr(self, "_auth_recheck", None) is not None and bool(getattr(self, "_auth_handover", False))
 
     def _probe_set(self, req: dict, relay: bool = False) -> dict:
@@ -10253,9 +10273,13 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
                 else tr("mount something over Arx's cgroup tree") if e.get("sig") == 248 \
                 else tr("write over a program that may use the TPM") if e.get("sig") == 247 \
+                else tr("make, in bpffs, something named like the sets that guard those secrets") \
+                if e.get("sig") == 246 \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate reads the secrets of the accounts' codes") if e.get("sig") == 253 else \
                 tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
+                else tr("only Arx's gate makes those sets, and the one there keeps the place while Arx runs") \
+                if e.get("sig") == 246 \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
                 else tr("Arx reads its cgroup tree from its root; nothing legitimate is mounted over it") \
                 if e.get("sig") == 248 \
@@ -10615,6 +10639,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("someone may have taken its maps while it was being created; it started again "
                                   "without them"),
                         "fp_key": f"self_tamper|modguard_provisional|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_set_not_arx" and e.get("waiting"):   # pinroot (N3): uno ocupado que no es de Arx no se espera
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate found in /sys/fs/bpf a set it did not make and that is not Arx's "
+                                     "({why}): it does not wait for it and keeps the secrets of the codes in its own",
+                                     why=e.get("why") or "?"),
+                        "why": tr("only Arx creates those sets, and only its guardian or its relay hands one over; "
+                                  "look at who made it:  ls -l /sys/fs/bpf"),
+                        "fp_key": f"self_tamper|set_not_arx_wait|{e.get('path')}|{e.get('why')}"})
         elif a == "self_set_not_arx":   # revisión gatepin (H1/H2): lo que tiene forma de conjunto y el núcleo no guarda
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate was offered a set the kernel does not guard ({why}): it did not take "
@@ -11851,6 +11883,77 @@ def _set_held_alive(path: str) -> bool:
     return False
 
 
+_SHAPE_CACHE_S = 60.0
+_shape_cache: dict = {}
+
+
+def set_foreign_why(path: str, registered: bool = False) -> str | None:
+    """pinroot: antes de creer un conjunto que no es el suyo (esperar a que se lo pasen, o un traspaso): que sea de Arx.
+    Sus programas, por tag, gancho y mapas (bpflsm.set_shape_why), y, sin estar registrado en él, que el núcleo le niegue
+    escribir en su «who» (lo de probe_outsider, desde este mismo proceso). None si lo es; si no, por qué. Se recuerda un
+    minuto por conjunto (su «who» de ahora)."""
+    from arx.modules import bpflsm
+    if not _set_name_ok(path):
+        return "name"
+    try:
+        who_ino = os.stat(os.path.join(path, "who")).st_ino
+    except OSError:
+        return "who"
+    why = _set_shape_why(path, who_ino)
+    if why is None and not registered:
+        try:
+            os.close(bpflsm.obj_get(os.path.join(path, "who")))
+            why = "gives its maps to who is not registered"
+        except OSError as e:
+            if getattr(e, "errno", None) != errno.EPERM:
+                why = f"who: {getattr(e, 'errno', '?')}"
+    return why
+
+
+def _set_shape_why(path: str, who_ino: int | None = None) -> str | None:
+    """bpflsm.set_shape_why, recordado un minuto por conjunto (su «who» de ahora: cargar los programas para comparar
+    sus tags cuesta)."""
+    from arx.modules import bpflsm
+    if who_ino is None:
+        try:
+            who_ino = os.stat(os.path.join(path, "who")).st_ino
+        except OSError:
+            return "who"
+    hit = _shape_cache.get(path)
+    if hit and hit[0] == who_ino and time.monotonic() - hit[2] < _SHAPE_CACHE_S:
+        return hit[1]
+    why = bpflsm.set_shape_why(path)
+    _shape_cache[path] = (who_ino, why, time.monotonic())
+    if len(_shape_cache) > 64:
+        _shape_cache.pop(next(iter(_shape_cache)))
+    return why
+
+
+def _set_held_by_arx(path: str) -> bool:
+    """pinroot (N3 de rev-gatepin16): ¿lo sujeta vivo un proceso de Arx comprobado, el que se lo pasaría? El guardián (el
+    proceso principal de arx.service, sin duda) o el relevo de una actualización (el de su unidad). Cualquier otro vivo
+    en «who» no hace esperar al gate."""
+    from arx.modules import bpflsm
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        try:
+            keys = bpflsm.map_items(fd, 16, 4, bpflsm.MAX_WHO)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    for k in keys:
+        tgid, role, start = struct.unpack("<IIQ", k)
+        st = _stat(tgid)
+        if not st or st[1] != start:
+            continue
+        if role == bpflsm.ROLE_GUARD and "arx.service" not in _ambiguous and _main_pid("arx.service") == tgid:
+            return True
+        if role == bpflsm.ROLE_RELAY and _systemd_main(RELAY_UNIT) == tgid:
+            return True
+    return False
+
+
 def _revoked_text(r) -> str:
     """rev-gatepin16 (N1): lo que el gate retiró al dejar de tomar esas semillas (dicho para que se sepa que hubo uso)."""
     if not isinstance(r, dict) or not r:
@@ -11950,6 +12053,8 @@ def _try_handover_locked(st: dict) -> str | None:
         try:
             if probe_outsider(path):           # revisión gatepin (H1/H2): solo un conjunto que el núcleo guarda
                 continue
+            if set_foreign_why(path, registered=True):   # pinroot: y con los programas de Arx (tag, gancho y mapas)
+                continue
             # sus sondas no son intentos; y (rev-gatepin15, Q1) lo que el guardián sabe del origen de los paquetes del
             # TPM: el gate lo toma de aquí, no de su estado del disco sin comprobar
             r = hand_set(path, who, gate, extra={"probes": list(_probe_pids), **_handover_origins()})
@@ -11974,7 +12079,8 @@ def set_ids(path: str) -> dict:
         try:
             fd = bpflsm.obj_get(os.path.join(path, name), bpflsm.BPF_F_RDONLY)
         except OSError as e:
-            if name in bpflsm.SEC_OPTIONAL and e.errno == errno.ENOENT:
+            if name in bpflsm.SEC_OPTIONAL and (e.errno == errno.ENOENT or
+                                                (e.errno == errno.EPERM and name in bpflsm.SEC_ANY_FD)):
                 continue
             raise
         try:
@@ -12528,6 +12634,22 @@ def accepted_pyz_digest() -> tuple[str, str] | str:
         return f"package: {type(e).__name__}: {str(e)[:80]}"
 
 
+def _put_lead(path: str, slot: int, key: bytes) -> None:
+    """pinroot: el relevo, en `lead` del conjunto (el guardián, registrado, pide su descriptor): mientras viva, nadie
+    crea al lado otro conjunto (bpflsm.sec_name_program). Un conjunto de antes, sin `lead`, no lo lleva."""
+    from arx.modules import bpflsm
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "lead"))
+    except OSError:
+        return
+    try:
+        bpflsm.map_update(fd, struct.pack("<I", slot), key)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _start_relay(relay: dict) -> str | None:
     """Lanza el relevo (systemd-run: su unidad, fuera del cgroup del guardián, que systemd está parando), espera a que
     conteste READY con todo cargado, lo comprueba (el proceso principal de su unidad, el programa de Arx con «relay»,
@@ -12569,8 +12691,9 @@ def _start_relay(relay: dict) -> str | None:
         _stop_relay()
         return "unverified"
     key = bpflsm.who_key(pid, bpflsm.ROLE_RELAY, st[1])
-    for who_fd in relay.values():
+    for path, who_fd in relay.items():
         bpflsm.map_update(who_fd, key, struct.pack("<I", 1))
+        _put_lead(path, bpflsm.LEAD_RELAY, key)
     end = time.monotonic() + 15.0
     got: dict = {}
     while time.monotonic() < end:
@@ -12666,7 +12789,7 @@ def set_not_arx(path: str, registered: bool) -> str | None:
         return "gives its maps to who is not registered" if writable else "does not give its maps to who is registered"
     present = _guarded_idents()
     if not present:
-        return None
+        return _set_shape_why(path)        # pinroot: y sus programas, los de Arx (tag, gancho y mapas)
     try:
         ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
     except OSError:
@@ -12693,7 +12816,7 @@ def set_not_arx(path: str, registered: bool) -> str | None:
         if opened != registered:
             return "the secrets file opens without being registered" if opened else \
                 "the secrets file does not open while registered"
-    return None
+    return _set_shape_why(path)            # pinroot: y sus programas, los de Arx (tag, gancho y mapas)
 
 
 def _guarded_idents() -> list[tuple[str, tuple[int, int]]]:

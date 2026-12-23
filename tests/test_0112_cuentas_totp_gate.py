@@ -328,8 +328,10 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     """Verificación de 0c8abc4, punto 2 (en curso): los cinco programas del conjunto fijado se ensamblan con los
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
-           "map_id": 9, "tgid": 10, "i_generation": 11}
-    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+           "map_id": 9, "tgid": 10, "i_generation": 11,
+           # pinroot
+           "s_magic": 12, "d_name": 13, "qstr_name": 14, "p_dentry": 15, "d_parent": 16, "pid": 17}
+    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "lead": 9, "gone": 10}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
@@ -338,7 +340,11 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
                  "ptrace": bpflsm.PTRACE_MARK,
                  # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
-                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK}
+                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
+                 # pinroot: quitar el directorio y montar encima, como quitar lo de dentro; crear un nombre de conjunto,
+                 # su marca; lo de task_free no niega nada (solo apunta)
+                 "rmdir": bpflsm.PIN_MARK, "mount": bpflsm.PIN_MARK, "mvmount": bpflsm.PIN_MARK,
+                 **{h: bpflsm.ROOT_MARK for h in bpflsm.ROOT_NAME_HOOKS}, "free": 0}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -414,7 +420,9 @@ class V0c8_PinnedSecretsInTheGate(_Held):
                   mock.patch.object(bpflsm.SecretGuard, "create", self.create),
                   mock.patch.object(bpflsm.SecretGuard, "adopt", self.adopt),
                   mock.patch.object(selfprotect, "_set_occupied", lambda p: p in self.occupied),
-                  mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: True)):
+                  mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: True),
+                  # pinroot: los conjuntos simulados son de Arx (lo de ver que lo son, en test_0112_pinroot)
+                  mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -573,6 +581,7 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "map_update", lambda fd, k, v: calls.append((fd, k))), \
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: True), \
                 mock.patch.object(selfprotect, "probe_outsider", lambda path: None), \
+                mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}), \
                 mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
@@ -836,7 +845,11 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
-        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors"})
+        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
+                                                       "lead"})                                           # pinroot
+        self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG), {"tries", "gone"},
+                         "los que escriben sus programas")
+        self.assertEqual(bpflsm.SEC_ANY_FD, ("gone",), "y de esos, el que decide: ni para leer sin estar registrado")
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para

@@ -11030,4 +11030,16 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # 0.1.2 · pinroot
+    "make, in bpffs, something named like the sets that guard those secrets":
+        "crear en bpffs algo con el nombre de los conjuntos que guardan esos secretos",
+    "only Arx's gate makes those sets, and the one there keeps the place while Arx runs":
+        "solo el gate de Arx crea esos conjuntos, y el que hay guarda el sitio mientras Arx está en marcha",
+    "Arx's gate found in /sys/fs/bpf a set it did not make and that is not Arx's ({why}): it does not wait for it and "
+    "keeps the secrets of the codes in its own":
+        "el gate de Arx encontró en /sys/fs/bpf un conjunto que no creó y que no es de Arx ({why}): no lo espera y "
+        "guarda los secretos de los códigos en el suyo",
+    "only Arx creates those sets, and only its guardian or its relay hands one over; look at who made it:  ls -l "
+    "/sys/fs/bpf":
+        "solo Arx crea esos conjuntos, y solo su guardián o su relevo pasan uno; mira quién lo creó:  ls -l /sys/fs/bpf",
 }
