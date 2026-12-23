@@ -40,7 +40,7 @@ from pathlib import Path
 
 from arx import config, consensus, runcmd
 from arx.i18n import tr
-from arx.modules import isolate, logchain, outscan
+from arx.modules import isolate, logchain, outscan, vitals
 from arx.redact import printable
 from arx.textio import textread
 
@@ -1495,8 +1495,8 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
             except Exception as e:
                 print(f"witness monitor: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
 
-    threading.Thread(target=monitor, name="arx-witness-monitor", daemon=True).start()
-    threading.Thread(target=scanner_loop, args=(w, stop), name="arx-witness-scanner", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(monitor,), name="arx-witness-monitor", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(scanner_loop, w, stop), name="arx-witness-scanner", daemon=True).start()
     if ready is not None:
         ready(srv)
     try:

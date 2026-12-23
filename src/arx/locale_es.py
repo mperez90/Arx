@@ -11036,4 +11036,20 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    "only root can ask the kernel to stop telling about processes, and a server has no use for it: look at what ran at that time":
+        "solo root puede pedir al núcleo que deje de avisar de los procesos, y en un servidor no sirve para nada: mira qué corrió a esa hora",
+    "the kernel did not tell Arx about new processes for {s} s, from {at} UTC; it does again":
+        "el núcleo no avisó a Arx de los procesos nuevos durante {s} s, desde las {at} UTC; ya vuelve a avisar",
+    "the kernel has not told Arx about new processes since {at} UTC; Arx keeps asking for it":
+        "el núcleo no avisa a Arx de los procesos nuevos desde las {at} UTC; Arx sigue pidiéndoselo",
+    "the kernel tells about every process that starts: one it did not tell about is worth a look":
+        "el núcleo avisa de cada proceso que nace: conviene mirar uno del que no avisó",
+    "{n} pid(s) given meanwhile (threads count); the {m} process(es) still running were checked":
+        "{n} pid dados entretanto (los hilos cuentan); se revisaron los {m} procesos que siguen vivos",
+    "{n} process(es) started without the kernel telling Arx, and were checked when found: {names}":
+        "{n} proceso(s) nacieron sin que el núcleo avisara a Arx, y se revisaron al encontrarlos: {names}",
+    " · the kernel is not telling Arx about new processes now":
+        " · ahora mismo el núcleo no avisa a Arx de los procesos nuevos",
+    "no flood to slow down: alert only":
+        "no hay una inundación que frenar: solo aviso",
 }

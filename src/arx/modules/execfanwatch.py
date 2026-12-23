@@ -86,6 +86,8 @@ READ_MAX = 65536
 READ_SLACK = 4096
 BEHIND_S = 1.0     # tras una espera entera al lector, lo que dura mirar lo apuntado sin esperar
 _shells: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, shell, inicio, padre, uid)
+AGAIN_S = 60.0                       # entre un intento y otro de volver a abrir una captura que se cerró sola
+_last: list = [None, 0.0]            # con qué raíz se arrancó, y cuándo
 _progress = threading.Condition()   # el lector avisa al acabar cada tanda (caught_up espera aquí)
 PROGRESS_WAIT_S = 0.02
 _command_re: list = [None]
@@ -720,6 +722,7 @@ def start(root: str) -> str:
     """full / partial / unavailable. Netlink sigue siendo la confirmación del exec."""
     if _state["running"]:
         return _state["mode"]
+    _last[:] = [root, time.monotonic()]
     for key in ("marks", "failed"):
         _state[key] = []
     for key in ("captured", "dropped", "expired", "superseded", "overflow", "late", "errors", "responses"):
@@ -761,6 +764,12 @@ def start(root: str) -> str:
         _close(fd)
         _state["mode"] = "unavailable"
     return _state["mode"]
+
+
+def refresh() -> None:
+    """Cada barrido: una captura que se cerró sola (su hilo falló, o se quedó parado) se vuelve a abrir."""
+    if _state["mode"] == "degraded" and not _state["running"] and _last[0] and time.monotonic() - _last[1] >= AGAIN_S:
+        start(_last[0])
 
 
 def stop() -> None:

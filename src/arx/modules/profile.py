@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import nftnl, pkgdb, statsig, sweepcache
+from arx.modules import nftnl, pkgdb, statsig, sweepcache, vitals
 from arx.modules.maintenance import NoAnswer
 from arx.textio import textlines
 
@@ -540,7 +540,7 @@ def egress_watch_start(wake) -> bool:
                 wait = EGRESS_SLOW_S if len(cur) > EGRESS_SLOW_OVER else EGRESS_WATCH_S
         _egress["mode"] = "off"
 
-    threading.Thread(target=loop, name="arx-egress", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(loop,), name="arx-egress", daemon=True).start()
     return True
 
 

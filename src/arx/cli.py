@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 
 from arx import __version__, term
@@ -1353,9 +1354,15 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
+def _thread_died(died) -> None:
+    from arx.modules import vitals
+    vitals.thread_died(died)
+
+
 def main(argv: list[str] | None = None) -> int:
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
+    threading.excepthook = _thread_died   # y ninguno termina por un error sin que se cuente
     p = build_parser()
     args = p.parse_args(argv)
     if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana

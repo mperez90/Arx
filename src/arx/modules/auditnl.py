@@ -18,6 +18,8 @@ import struct
 import threading
 import time
 
+from arx.modules import vitals
+
 NETLINK_AUDIT = 9
 AUDIT_GET, AUDIT_SET, AUDIT_ADD_RULE, AUDIT_DEL_RULE = 1000, 1001, 1011, 1012
 AUDIT_NLGRP_READLOG = 1
@@ -330,7 +332,7 @@ class Reader:
         self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_AUDIT)
         self.sock.settimeout(0.3)
         self.sock.bind((0, 1 << (AUDIT_NLGRP_READLOG - 1)))   # puerto: lo asigna el núcleo; grupo: máscara
-        self._t = threading.Thread(target=self._run, name="arx-auditnl", daemon=True)
+        self._t = threading.Thread(target=vitals.keep, args=(self._run,), name="arx-auditnl", daemon=True)
 
     def _run(self):
         while not self._stop.is_set():

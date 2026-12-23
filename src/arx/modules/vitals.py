@@ -57,6 +57,8 @@ DISK_LOW_BYTES = 256 << 20       # por debajo, aviso: aún cabe todo, pero no po
 DISK_LOW_INODES = 2000
 DETECTORS_MAX = 512              # etiquetas distintas que se recuerdan (acotado)
 SILENCED_MAX = 256               # sitios distintos con errores apartados que se recuerdan (acotado)
+KEEP_WAITS_S = (0.5, 5.0, 30.0, 60.0)   # lo que se espera antes de volver a empezar un hilo que falló, según insista
+KEEP_HEALTHY_S = 600.0           # tanto tiempo sin fallar: lo siguiente es el primer fallo otra vez
 
 _lock = threading.Lock()
 _detectors: dict[str, dict] = {}
@@ -236,8 +238,11 @@ def swallowed(where: str, error: BaseException) -> None:
     (un proceso que terminó, un fichero que se movió) es lo esperable al leer /proc o el disco; un TypeError, un
     KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo: se llama también desde
     manejadores de señal y en el camino de cada evento del gate."""
-    if isinstance(error, OSError):
-        return
+    if not isinstance(error, OSError):
+        _count(where, error)
+
+
+def _count(where: str, error: BaseException) -> None:
     try:
         rec = _silenced.get(where)
         if rec is None:
@@ -249,6 +254,29 @@ def swallowed(where: str, error: BaseException) -> None:
         rec[2] = time.time()
     except Exception:  # noqa: BLE001 - contar nunca puede ser lo que falle
         pass
+
+
+def keep(fn, *args, **kw) -> None:
+    """El cuerpo de un hilo que no tiene quien lo relance: si falla, se cuenta (también un error del sistema: lo que era un
+    vigía ya no lo es) y vuelve a empezar, más despacio si insiste. Acaba cuando `fn` acaba bien."""
+    tries = 0
+    while True:
+        began = time.monotonic()
+        try:
+            fn(*args, **kw)
+            return
+        except Exception as err:  # noqa: BLE001 - se cuenta con el nombre del hilo
+            _count(f"thread:{threading.current_thread().name}", err)
+        tries = 1 if time.monotonic() - began >= KEEP_HEALTHY_S else tries + 1
+        time.sleep(KEEP_WAITS_S[min(tries, len(KEEP_WAITS_S)) - 1])
+
+
+def thread_died(died) -> None:
+    """`threading.excepthook`: un hilo terminó por un error que nadie cogió. Se cuenta con su nombre, además de la traza que ya
+    salía en el diario."""
+    if died.exc_type is not SystemExit:
+        _count(f"thread:{died.thread.name if died.thread else '?'}", died.exc_value or died.exc_type())
+    threading.__excepthook__(died)
 
 
 def silenced_status(limit: int = 10) -> dict:

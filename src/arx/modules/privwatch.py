@@ -42,7 +42,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import statsig, vitals
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -359,14 +359,21 @@ def _filter_supported(release: str | None = None) -> bool:
     return bool(m) and (int(m.group(1)), int(m.group(2))) >= (6, 6)
 
 
+def _ask(sock, times: int = 1) -> None:
+    """Pide al núcleo los avisos por esa conexión."""
+    data = struct.pack("=II", PROC_CN_MCAST_LISTEN, MY_EVENTS) if _filter_supported() else \
+        struct.pack("=I", PROC_CN_MCAST_LISTEN)
+    payload = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(data), 0) + data
+    msg = struct.pack("=IHHII", 16 + len(payload), 3, 0, 0, sock.getsockname()[0]) + payload
+    for _ in range(times):
+        sock.send(msg)
+
+
 def _subscribe():
     import socket
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
     sock.bind((0, CN_IDX_PROC))
-    data = struct.pack("=II", PROC_CN_MCAST_LISTEN, MY_EVENTS) if _filter_supported() else \
-        struct.pack("=I", PROC_CN_MCAST_LISTEN)
-    payload = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(data), 0) + data
-    sock.send(struct.pack("=IHHII", 16 + len(payload), 3, 0, 0, sock.getsockname()[0]) + payload)
+    _ask(sock)
     for opt in (getattr(socket, "SO_RCVBUFFORCE", 33), socket.SO_RCVBUF):
         try:
             sock.setsockopt(socket.SOL_SOCKET, opt, 8 * 1024 * 1024)
@@ -374,6 +381,43 @@ def _subscribe():
         except OSError:
             continue
     return sock
+
+
+def _read_loop(sock, enforce, stop=lambda: False) -> None:
+    import errno
+
+    from arx.modules import cnsilence
+    ear = cnsilence.Ear("credentials", _ask, _subscribe, lambda since: lost(enforce))
+    fails = 0
+    while not stop():
+        try:
+            sock.settimeout(cnsilence.BEAT_S)
+            data = sock.recv(1 << 16)
+            fails = 0
+            ear.heard()
+        except TimeoutError:
+            try:
+                sock = ear.quiet(sock)
+            except Exception as _err:  # noqa: BLE001 - comprobarlo nunca para al lector
+                vitals.swallowed("privwatch._read_loop", _err)
+            continue
+        except OSError as e:
+            if e.errno == errno.ENOBUFS:
+                ear.heard()
+                lost(enforce)
+                continue
+            fails += 1   # la conexión falla: con pausa, y a la tercera otra nueva
+            time.sleep(min(30.0, 0.1 * 2 ** fails))
+            if fails % 3 == 0:
+                try:
+                    new = _subscribe()
+                except (OSError, AttributeError):
+                    continue
+                sock.close()
+                sock = new
+                lost(enforce)
+            continue
+        feed(data, enforce)
 
 
 def start_reader(enforce) -> bool:
@@ -391,18 +435,8 @@ def start_reader(enforce) -> bool:
     except (OSError, AttributeError):
         return False
 
-    def loop():
-        import errno
-        while True:
-            try:
-                data = sock.recv(1 << 16)
-            except OSError as e:
-                if e.errno == errno.ENOBUFS:
-                    lost(enforce)
-                continue
-            feed(data, enforce)
     try:
-        threading.Thread(target=loop, name="arx-privwatch-cn", daemon=True).start()
+        threading.Thread(target=vitals.keep, args=(_read_loop, sock, enforce), name="arx-privwatch-cn", daemon=True).start()
     except (OSError, RuntimeError):
         sock.close()
         return False

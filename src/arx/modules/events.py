@@ -24,6 +24,8 @@ import threading
 import time
 from typing import Callable
 
+from arx.modules import vitals
+
 LATENCY_BUDGET_S = 5.0   # de un cambio a la acción, como mucho (plan maestro §2)
 BACKUP_SWEEP_S = 300     # el barrido, como red de seguridad, cuando los eventos cubren la vía rápida (M5.3)
 COALESCE_S = 0.3         # una ráfaga de cambios es un solo aviso
@@ -232,7 +234,7 @@ class _Watcher:
             if self.fd is None:
                 self.failed = ["inotify_init1"]
         self.arm()
-        self.thread = threading.Thread(target=self._loop, name="arx-events", daemon=True)
+        self.thread = threading.Thread(target=vitals.keep, args=(self._loop,), name="arx-events", daemon=True)
         self.thread.start()
 
     def _read(self) -> tuple[list[str], bool]:

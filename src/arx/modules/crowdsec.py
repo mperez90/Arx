@@ -29,6 +29,7 @@ import urllib.request
 
 from arx import __version__, config, runcmd
 from arx.i18n import tr
+from arx.modules import vitals
 
 SECRET = "crowdsec_bouncer_key"
 DEFAULT_LAPI = "http://127.0.0.1:8080"
@@ -331,7 +332,7 @@ def start() -> bool:
         return True
     _state["mode"] = "starting"
     _stop.clear()
-    _thread[0] = threading.Thread(target=_loop, name="arx-crowdsec", daemon=True)
+    _thread[0] = threading.Thread(target=vitals.keep, args=(_loop,), name="arx-crowdsec", daemon=True)
     _thread[0].start()
     return True
 

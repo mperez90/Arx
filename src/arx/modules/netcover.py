@@ -25,7 +25,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import dnswatch
+from arx.modules import dnswatch, vitals
 from arx.textio import textlines
 
 GROUP = 9
@@ -468,7 +468,7 @@ def start(wake=None) -> str:
     dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
-    threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(_listen, sock), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): quién escribe de verdad el registro de acceso
