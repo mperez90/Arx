@@ -82,6 +82,7 @@ class TheKeysOfTheGate(unittest.TestCase):
         for old, new in (("prevent", "observe"), ("observe", "off"), ("prevent", "off")):
             self.assertFalse(free("gate.mode", old, new), (old, new))
         self.assertFalse(free("gate.mode", "observe", "strict"))           # lo que no se conoce: como aflojar
+        self.assertFalse(free("gate.mode", "strict", "prevent"))           # tampoco desde un modo que no se conoce
         self.assertFalse(free("gate.mode", "observe", None, present=False))
 
     def test_since_forward_is_free_and_back_asks_for_an_account(self):
@@ -113,6 +114,18 @@ class TheKeysOfTheGate(unittest.TestCase):
         self.assertFalse(free("gate.backend", "fanotify", "bpf-lsm"))
         self.assertFalse(free("gate.backend", "bpf-lsm", "fanotify"))
         self.assertFalse(free("gate.otra", None, 1))
+
+    def test_a_key_written_with_a_dot_never_covers_the_nested_one(self):
+        """{"gate": {"mode": "off"}, "gate.mode": "prevent"}: la anidada es la que leen todos; la del punto no la tapa y
+        siempre pide cuenta."""
+        good = {"gate": {"mode": "prevent"}, "protect": {"enabled": True}}
+        bad = {"gate": {"mode": "off"}, "protect": {"enabled": False}, "gate.mode": "prevent", "protect.enabled": True}
+        sus = selfprotect.config_suspicious(good, bad)
+        self.assertIn("gate.mode", sus)
+        self.assertIn("protect.enabled", sus)
+        self.assertTrue(any(selfprotect.DOTTED in k for k in sus))
+        self.assertTrue(selfprotect.config_suspicious(good, {**good, "gate": {"mode": "prevent", "x.y": 1}}))
+        self.assertIs(selfprotect.without_loosening(bad)["protect"]["enabled"], True)
 
     def test_suspicious_sees_the_same(self):
         old = {"gate": {"mode": "observe", "since": iso(datetime.now(timezone.utc) - timedelta(days=8)),

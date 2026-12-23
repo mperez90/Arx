@@ -41,7 +41,7 @@ import threading
 import time
 from pathlib import Path
 
-from arx import config, runcmd
+from arx import config, i18n, runcmd
 from arx.i18n import tr
 from arx.modules import statsig, vitals
 from arx.textio import textlines, textread
@@ -396,9 +396,11 @@ def without_loosening(cur) -> dict:
     if not isinstance(cur, dict) or _unknown(cur) or _unreadable(cur):
         return _strictest()
     out = json.loads(json.dumps(cur))
-    strict = _flat(STRICTEST)
+    where: dict = {}
+    _flat(cur, paths=where)
+    strict = _flat(STRICTEST, paths=where)
     for key in config_suspicious(STRICTEST, cur):
-        parts = key.split(".")
+        parts = where[key]
         box = out
         for part in parts[:-1]:
             nxt = box.get(part) if isinstance(box, dict) else None
@@ -748,14 +750,29 @@ def _hardens_state(key: str, cur: dict | None) -> bool:
     return key == "mode" and cur.get("mode") in ("protect", "proteger")
 
 
-def _flat(d, prefix: str = "", depth: int = 0) -> dict:
+DOTTED = "\u2024"   # «․»: el «.» de una clave que lo trae (y el propio «․», doble): ninguna regla la conoce
+
+
+def _flat_key(k: str) -> str:
+    """El nombre de una clave en la forma plana: sin «.» (va como DOTTED + «1») y sin confundirse con otra (un DOTTED
+    escrito va doble). Dos claves distintas nunca dan el mismo nombre."""
+    return k.replace(DOTTED, DOTTED * 2).replace(".", DOTTED + "1") if ("." in k or DOTTED in k) else k
+
+
+def _flat(d, prefix: str = "", depth: int = 0, paths: dict | None = None, at: tuple = ()) -> dict:
+    """{«a.b.c»: valor} de un dict anidado. Una clave escrita con un punto dentro («gate.mode» tal cual) no se confunde
+    con la anidada (no la tapa ni la pisa): su nombre lleva DOTTED, que ninguna regla conoce (rev-desbloqueo, 1). Con
+    `paths`, también {nombre plano: la ruta de claves de verdad}."""
     out = {}
     for k, v in (d or {}).items():
-        key = f"{prefix}{k}"
-        if isinstance(v, dict) and depth < 3 and v:
-            out.update(_flat(v, key + ".", depth + 1))
+        k = str(k)
+        key = prefix + _flat_key(k)
+        if isinstance(v, dict) and depth < 3 and v and key == prefix + k:
+            out.update(_flat(v, key + ".", depth + 1, paths, (*at, k)))
         else:
             out[key] = v
+            if paths is not None:
+                paths[key] = (*at, k)
     return out
 
 
@@ -4548,22 +4565,22 @@ class Keeper:
                 self.sg.close()
                 self.sg = None
             self.leave_secrets("off")        # verificación de 0c8abc4: sin protección, sin el conjunto fijado
-            self.why = tr("off (arx protect on)")
+            self.why, self.why_code = tr("off (arx protect on)"), "off"
             return
         if self.sg is None:
             ok, why = bpflsm.available()
             if not ok:
-                self.why = why
+                self.why, self.why_code = why, "no_lsm"
                 return
             try:
                 with self.creating():
                     self.sg = bpflsm.SelfGuard()
                 self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
-                self.why = None
+                self.why, self.why_code = None, None
                 print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
                       flush=True)
             except (OSError, ValueError) as e:
-                self.why = f"{type(e).__name__}: {str(e)[:300]}"
+                self.why, self.why_code = f"{type(e).__name__}: {str(e)[:300]}", "error"
                 print(tr("⚠ gate: self-protection could not load ({e})", e=self.why), flush=True)
                 return
         try:
@@ -4577,7 +4594,7 @@ class Keeper:
             with section("keeper.allow_systemd"):
                 self.sg.allow_systemd(self.shutdown_power or self._guard_stale())
         except OSError as e:
-            self.why = f"{type(e).__name__}: {str(e)[:200]}"
+            self.why, self.why_code = f"{type(e).__name__}: {str(e)[:200]}", "error"
         with section("keeper.secrets"), self.state_lock:
             try:
                 self._sync_secrets()
@@ -5127,7 +5144,7 @@ class Keeper:
         de credexec (un intento fallido se repite cada KC_LIN_RETRY_S)."""
         if self.lin is None or getattr(kc, "lineage", None) is not None or "credexec" in getattr(kc, "loaded", {}):
             return False
-        if (getattr(kc, "why", None) or {}).get("credexec") != tr("needs the lineage tracepoints"):
+        if "credexec" not in (getattr(kc, "wants_lineage", None) or ()):
             return False   # no cargó por otra cosa (sin BTF de la tarea, sin sus mapas): el linaje no lo arregla
         return time.monotonic() - float(getattr(self, "kc_lin_retry", -1e9)) >= self.KC_LIN_RETRY_S
 
@@ -6032,7 +6049,8 @@ class Keeper:
                         self._begin_return(time.monotonic(), at_once=False)
                     reply = {"ok": False, "why": "unknown" if down is None else "not_shutting_down"}
         else:
-            reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
+            reply = {"ok": True, "loaded": self.sg is not None, "why": self.why,
+                     "why_code": getattr(self, "why_code", None), "shutdown": self.shutdown,
                      "stuck": self._still_stuck(), "relay": self._relay_redirect(),
                      "dnsearly": bool(getattr(self, "dns_watch", False)),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
@@ -6171,8 +6189,9 @@ class Keeper:
                                                                     "mode": "code" if code_only else None,
                                                                     "no_pending": self._pending_over(name)},
                                             lock=self.state_lock, require_key=self._require_key())
-        if why == "pending":
-            # sin el secreto de esa cuenta todavía (tomándolo, o esperando su conjunto): no es un fallo de nadie
+        if why in ("pending", "secret_missing"):
+            # sin el secreto de esa cuenta (tomándolo, esperando su conjunto o, pasado el tope, algo se lo impide: ya
+            # dicho en crítico): no es un fallo de nadie
             return {"ok": False, "why": why, "wait": 0}
         if why:
             if why not in ("used", "challenge"):
@@ -6201,7 +6220,8 @@ class Keeper:
 
     def _pending_over(self, name: str) -> bool:
         """¿Lleva el gate más de PENDING_MAX_S (reloj de arranque) sin el secreto del código de esa cuenta? Entonces
-        algo le impide tomarlo: se dice en crítico (una vez por cuenta) y el código vuelve a comprobarse y contarse."""
+        algo le impide tomarlo: se dice en crítico (una vez por cuenta) y la respuesta pasa a «secret_missing» (tampoco
+        cuenta como fallo: sin el secreto, ningún código puede valer)."""
         if name not in (self.accts.get("accounts") or {}) or (self.accts.get("secrets") or {}).get(name):
             (getattr(self, "_pending_since", None) or {}).pop(name, None)
             return False
@@ -12339,6 +12359,14 @@ def _guard_in_sets(pid: int, start: int) -> bool | None:
 PROTECT_ON_CHECK_S = 60.0     # `arx protect on`: lo más que espera a que el gate diga que la tiene puesta
 
 
+def _gate_off(st: dict) -> bool:
+    """¿El gate dice que la autoprotección está apagada? Por su código, no por su texto (va traducido); el de un gate
+    de antes que aún no lo da, por su texto en cualquiera de los dos idiomas."""
+    if "why_code" in st:
+        return st.get("why_code") == "off"
+    return i18n.starts(st.get("why"), "off (arx protect on)")
+
+
 def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> str | None:
     """`arx protect on`, al final: None cuando el gate dice que la protección está puesta de verdad (cargada en el
     núcleo, si el núcleo la admite) y, con cuentas, que ya tiene sus cuentas y los secretos de sus códigos. Si no, con
@@ -12351,21 +12379,27 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
         lsm = False
     deadline = time.monotonic() + timeout
     st: dict = {}
+    said = False
     while True:
         st = ask_gate({"op": "status"}, timeout=3.0) or {}
-        loaded = bool(st.get("loaded")) or (not lsm and st and not str(st.get("why") or "").startswith("off"))
+        off = _gate_off(st)
+        loaded = bool(st.get("loaded")) or (not lsm and bool(st) and not off)
         held = not st.get("totp_wait") and (not accounts.exist() or bool(st.get("accounts")))
         if st and loaded and held:
             return None
         if time.monotonic() >= deadline:
             break
+        if not said:
+            said = True
+            print(tr("  waiting for Arx's gate to put it in force…"), flush=True)
         sleep(1.0)
     if not st:
         return tr("⚠ Self-protection is in the configuration, but Arx's gate does not answer, so nothing says it is in "
                   "force: {fix}", fix=accounts.gate_fix())
     why = str(st.get("why") or "")
-    if not st.get("loaded") and (lsm or why.startswith("off")):
-        if why.startswith("off") and accounts.exist():
+    off = _gate_off(st)
+    if not st.get("loaded") and (lsm or off):
+        if off and accounts.exist():
             return tr("⚠ Self-protection is in the configuration on disk, but Arx's gate keeps the one an account "
                       "vouched, where it is off: vouch it with an account:  sudo arx protect adopt")
         return tr("⚠ Self-protection is in the configuration, but Arx's gate did not put it in the kernel ({why}): "

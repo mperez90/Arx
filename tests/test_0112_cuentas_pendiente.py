@@ -48,7 +48,7 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
 
     def test_only_for_a_while_and_then_it_is_said_in_critical(self):
         """«Aún no lo tengo», como mucho PENDING_MAX_S (reloj de arranque): pasado, algo impide tomarlo, se dice en
-        crítico una vez y el código vuelve a comprobarse y contarse."""
+        crítico una vez y la respuesta es «secret_missing»; tampoco se cuenta como fallo (ningún código puede valer)."""
         self._without_its_secret()
         clock = [1000.0]
         with mock.patch.object(selfprotect, "_boot_clock", lambda: clock[0]):
@@ -58,12 +58,14 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
             clock[0] += selfprotect.PENDING_MAX_S - 1
             self.assertEqual(ask()["why"], "pending")
             clock[0] += 2
-            self.assertEqual(ask()["why"], "denied")
-            self.assertEqual(ask()["why"], "denied")
+            self.assertEqual(ask()["why"], "secret_missing")
+            self.assertEqual(ask()["why"], "secret_missing")
         said = [e for e in self.k.events if e["action"] == "self_secret_untaken"]
         self.assertEqual(len(said), 1)
         self.assertEqual(selfprotect.findings(said)[0]["sev"], "crit")
-        self.assertTrue(any(self._fails().values()))
+        self.assertFalse(any(self._fails().values()))
+        text = accounts._gate_why("mperez", accounts.LOCAL, {"ok": False, "why": "secret_missing"})
+        self.assertIn("algo le impide tomarlo", text)
 
     def test_the_command_says_what_is_missing(self):
         text = accounts._gate_why("mperez", accounts.LOCAL, {"ok": False, "why": "pending"})
@@ -82,9 +84,12 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
         s = config.load_secrets() or {}
         s["accounts_totp"] = {n: v for n, v in (s.get("accounts_totp") or {}).items() if n != "mperez"}
         config.save_secrets(s)
-        with mock.patch.object(accounts, "gate_state", lambda: "none"):
+        with mock.patch.object(accounts, "gate_state", lambda: "none"), \
+                mock.patch.object(accounts, "gate_fix", lambda: "sudo systemctl start arx-gate"):
             why = accounts.check_code("mperez", code_at(self.secrets["mperez"], self.now))
-        self.assertIn("aún no tiene el código de mperez", why)
+        self.assertIn("no está aquí", why)
+        self.assertIn("sudo systemctl start arx-gate", why)
+        self.assertIn("sudo arx account recover mperez", why)
         d = accounts.load()
         self.assertFalse(((d["accounts"]["mperez"].get("throttle") or {}).get(accounts.LOCAL) or {}).get("fails"))
 

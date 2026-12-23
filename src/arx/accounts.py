@@ -597,9 +597,9 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         if block:
             return _blocked_text(name, channel, block)
         if not _secret_of(name):
-            # sin el secreto de su código aquí (lo tiene ya el gate, que aún no contesta como verificador): nada que
-            # comprobar ni que contar como fallo
-            return _gate_why(name, channel, {"ok": False, "why": "pending"})
+            # sin el secreto de su código aquí (lo tiene el gate, que no contesta como verificador): nada que comprobar
+            # ni que contar como fallo; se dice qué falta y la orden que lo arregla
+            return _gate_why(name, channel, {"ok": False, "why": "secret_absent"})
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
         if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name), _boot_counter(now)):
             # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo. Revisión B1: tampoco vale un código
@@ -1857,6 +1857,13 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
         return tr("Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing "
                   "was counted against the account; try again in a few seconds. If it lasts:  sudo arx protect status",
                   name=name)
+    if why == "secret_missing":
+        return tr("Arx's gate does not have the code secret of {name} and something keeps it from taking it: nothing "
+                  "was counted against the account. Look at  sudo arx protect status  and  journalctl -u arx-gate",
+                  name=name)
+    if why == "secret_absent":
+        return tr("the code secret of {name} is not here (Arx's gate keeps it and it does not answer): {fix}  ·  if it "
+                  "is lost:  sudo arx account recover {name}", name=name, fix=gate_fix())
     if why == "disk_away":
         return tr("Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for "
                   "example:  sudo mount -a)")
@@ -2488,12 +2495,12 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             return (None, {"factor": "seed", "pw": False, "action": action}) if ok else fail(a)
         return "account", {}
     key = str(req.get("key") or "")
-    if ch is None and not secret and not req.get("no_pending"):
-        # quien comprueba no tiene aún el secreto del código de esta cuenta (el gate lo está tomando): no se puede
-        # comprobar nada y no se cuenta como un fallo; antes de mirar la clave, para no decir si era buena. Una cuenta
-        # que no existe contesta como siempre («account», arriba). Con tope: pasado, quien comprueba lo dice
-        # (`no_pending`) y vuelve a ser un fallo
-        return "pending", {}
+    if ch is None and not secret:
+        # quien comprueba no tiene el secreto del código de esta cuenta (el gate lo está tomando): no se puede
+        # comprobar nada y nunca se cuenta como un fallo; antes de mirar la clave, para no decir si era buena. Una
+        # cuenta que no existe contesta como siempre («account», arriba). Pasado su tope (`no_pending`), «secret_missing»
+        # (quien comprueba lo dice en crítico)
+        return ("secret_missing" if req.get("no_pending") else "pending"), {}
     if not code_only and not verify_pw(key, stored):
         return fail(a)
     prints = [] if code_only else [_pw_print(stored)]     # lo que demostró (verificación final N2)

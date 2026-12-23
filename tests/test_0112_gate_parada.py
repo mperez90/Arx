@@ -450,7 +450,7 @@ class ProtectOn(_Env):
                 mock.patch.object(bpflsm, "available", lambda: (lsm, "")), \
                 mock.patch.object(accounts, "exist", lambda: accounts_exist), \
                 mock.patch.object(accounts, "gate_fix", lambda: "sudo systemctl start arx-gate"):
-            return selfprotect._protect_in_force(timeout=5.0, sleep=lambda s: None), len(asked)
+            return selfprotect._protect_in_force(timeout=0.3, sleep=lambda s: None), len(asked)
 
     def test_it_is_only_on_once_the_gate_has_it_and_the_accounts(self):
         """Nunca un ✓ sin que el gate diga que la tiene puesta en el núcleo y, con cuentas, que ya tiene sus cuentas y
@@ -462,12 +462,37 @@ class ProtectOn(_Env):
     def test_what_it_says_when_it_is_not(self):
         why, _ = self._in_force(lambda n: {})
         self.assertIn("no contesta", why)
-        why, _ = self._in_force(lambda n: {"loaded": False, "why": "off (arx protect on)", "accounts": "x"})
+        why, _ = self._in_force(lambda n: {"loaded": False, "why": "off (arx protect on)", "why_code": "off",
+                                           "accounts": "x"})
         self.assertIn("arx protect adopt", why)
         why, _ = self._in_force(lambda n: {"loaded": False, "why": "OSError: no bpf", "accounts": "x"})
         self.assertIn("no la puso en el núcleo", why)
         why, _ = self._in_force(lambda n: {"loaded": True, "accounts": "x", "totp_wait": True, "totp_wait_why": "kernel"})
         self.assertIn("aún está tomando", why)
+
+    def test_it_is_decided_by_the_gates_state_not_by_its_text(self):
+        """El texto del gate va en su idioma: «apagada (arx protect on)» en español. Lo decide el campo why_code, en los
+        dos idiomas."""
+        from arx import i18n
+        self.addCleanup(i18n.set_lang, None)
+        for lang in ("en", "es"):
+            i18n.set_lang(lang)
+            off = {"loaded": False, "why": i18n.tr("off (arx protect on)"), "why_code": "off", "accounts": "x"}
+            self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0], lang)
+            self.assertIn("adopt", self._in_force(lambda n: off)[0], lang)
+
+    def test_a_gate_that_does_not_give_its_code_yet_is_read_in_either_language(self):
+        """Durante una actualización, el gate de antes aún no da why_code: su texto vale en inglés y en español, lo
+        escriba en el idioma que lo escriba y lo lea quien lo lea."""
+        from arx import i18n
+        self.addCleanup(i18n.set_lang, None)
+        for written in ("en", "es"):
+            i18n.set_lang(written)
+            off = {"loaded": False, "why": i18n.tr("off (arx protect on)"), "accounts": "x"}
+            for read in ("en", "es"):
+                i18n.set_lang(read)
+                self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0], (written, read))
+        self.assertIsNone(self._in_force(lambda n: {"loaded": False, "why": None, "accounts": "x"}, lsm=False)[0])
 
     def test_without_the_bpf_lsm_the_drop_in_level_is_enough(self):
         self.assertEqual(self._in_force(lambda n: {"loaded": False, "why": None, "accounts": "x"}, lsm=False)[0], None)

@@ -118,7 +118,7 @@ class AnchorAndMissing(Base):
         with contextlib.redirect_stdout(out):
             code = wcli.run_log(argparse.Namespace(log_cmd="verify", anchor=logchain.format_anchor(a), file=None))
         self.assertEqual(code, 1)
-        self.assertIn("no se pudo aplicar el ancla", out.getvalue())
+        self.assertIn("el ancla no se pudo aplicar", out.getvalue())
         self.assertIn("ⓘ", out.getvalue())
 
     def test_rn1_the_retention_record_carries_the_removed_range_and_its_sha256(self):
@@ -174,7 +174,7 @@ class AnchorAndMissing(Base):
         rep = logchain.verify(self.log, anchor_key=(anchor["id"], anchor["ep"], bytes.fromhex(anchor["key"])),
                               history=True)
         self.assertFalse(rep["ok"])
-        self.assertIn("no se pudo aplicar el ancla", rep["anchor_note"])
+        self.assertIn("el ancla no se pudo aplicar", rep["anchor_note"])
         self.assertFalse([x for x in rep["problems"] if "falsific" in x["what"]])
 
 
