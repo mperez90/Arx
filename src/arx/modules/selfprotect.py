@@ -1742,6 +1742,52 @@ _ident_known: dict = {}        # (tgid, comienzo) → (unidad, lo que corría: a
 _ident_lock = threading.Lock()
 
 
+_cg_mover: list = [None]        # cgprocs (a): quien devuelve a su cgroup a un proceso de Arx (el gate: gate.move_arx_back)
+
+
+def set_cg_mover(fn) -> None:
+    _cg_mover[0] = fn
+
+
+CG_MOVED_UNITS = {1: "arx.service", 2: "arx-gate.service", 3: "arx-dnsearly.service"}   # bpflsm.ROLE_*
+
+
+class _NoInsist:
+    def note(self, mover, now) -> bool:
+        return False
+
+    def may_return(self, pid, now, insisting) -> bool:
+        return True
+
+
+def cg_moved_back(ev: dict, mover, insist) -> dict | None:
+    """cgprocs (a), en el gate y en el guardián: el suceso de un proceso de Arx movido de cgroup. Si sigue fuera de su
+    unidad, `mover(pid, unidad)` lo devuelve (None si volvió, o por qué no); con insistencia de quien lo mueve, como mucho
+    una vuelta por segundo. El evento (self_cgroup_moved) lleva quién lo movió, a dónde y lo que tardó en volver."""
+    from arx.modules import cgmoves
+    unit = CG_MOVED_UNITS.get(ev.get("role"))
+    pid = ev.get("pid")
+    if unit is None or not isinstance(pid, int):
+        return None
+    cg = _proc_cgroup(pid)
+    if cg is None or in_unit_cgroup(cg, unit):
+        return None                    # ya está en el suyo, o ya no existe
+    now = time.monotonic()
+    insisting = insist.note(ev.get("by"), now) if ev.get("by") else False
+    why = "not returned yet (insisting)"
+    back = False
+    if mover is None:
+        why = "nobody to return it"
+    elif insist.may_return(pid, now, insisting):
+        why = mover(pid, unit)
+        back = why is None
+    ms = round((cgmoves.now_ns() - int(ev["at_ns"])) / 1e6, 1) if back and ev.get("at_ns") else None
+    by = ev.get("by")
+    return {"at": time.time(), "action": "self_cgroup_moved", "unit": unit, "pid": pid, "to": cg, "by": by,
+            "comm": ev.get("comm") or _comm(by), "exe": _exe(by), "back": back, "why": why, "ms": ms,
+            "insist": insisting}
+
+
 def known_identity() -> set[tuple[int, int]]:
     """arx_identity, más lo que ya se comprobó y sigue siendo ese mismo proceso (tgid y comienzo) con ese mismo programa (un
     exec cambia dónde está todo en su memoria: arxprog.image): una duda posterior sobre su unidad (otro candidato, un
@@ -2169,6 +2215,70 @@ def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
 _identity_seen: dict = {}
 
 
+_guard_cgmv: dict = {"moves": None, "why": None, "events": [], "insist": None, "procs": None, "lock": threading.Lock()}
+
+
+def guard_cgmoves(sync: bool = True) -> list[dict]:
+    """cgprocs (a), en el guardián (cada barrido): su propio programa vigila al gate y al vigía del DNS (sus procesos
+    principales comprobados) y, si alguien los saca de su cgroup, los devuelve en el acto desde su hilo (el gate hace lo
+    mismo con el guardián). Devuelve lo visto desde el barrido anterior, como eventos. Con `sync`, también los que
+    siguen fuera (un suceso que no llegó: el gate y el guardián congelados a la vez, y uno vuelve)."""
+    from arx.modules import bpflsm, cgmoves
+    g = _guard_cgmv
+    if g["moves"] is None and g["why"] is None and sync:
+        try:
+            from arx import cgroupfs
+            mv = cgmoves.Moves()
+            rel = os.path.relpath(CGROUP, CGROUP_ROOT)
+            g["procs"] = cgroupfs.ProcsFiles(cgroupfs.Root(CGROUP_ROOT, clone=True),
+                                             [f"{rel}/arx-gate.service", f"{rel}/arx-dnsearly.service"])
+            g["insist"] = cgmoves.Insist()
+            r, w = os.pipe()
+            threading.Thread(target=cgmoves.watch_loop, args=(mv, _guard_cg_moved, threading.Event(), r),
+                             name="arx-cgmoves", daemon=True).start()
+            g.update(moves=mv, wake=(r, w))
+        except Exception as e:  # noqa: BLE001 - sin el suceso, queda el repaso de cada barrido
+            g["why"] = f"{type(e).__name__}: {str(e)[:160]}"
+    if sync:
+        watched = {}
+        for unit, role in (("arx-gate.service", bpflsm.ROLE_GATE), ("arx-dnsearly.service", bpflsm.ROLE_WATCH)):
+            main = _main_pid(unit)
+            if main is not None and is_arx(main):
+                watched[main] = role
+                got = cg_moved_back({"role": role, "pid": main, "by": 0, "comm": "?", "at_ns": 0},
+                                    _guard_move_back, g["insist"] or cgmoves.Insist())
+                if got is not None:
+                    with g["lock"]:
+                        g["events"].append({**got, "missed": True})
+        if g["moves"] is not None:
+            with contextlib.suppress(OSError):
+                g["moves"].watch(watched)
+    with g["lock"]:
+        out, g["events"] = g["events"], []
+    return out
+
+
+def _guard_cg_moved(ev: dict) -> None:
+    got = cg_moved_back(ev, _guard_move_back, _guard_cgmv["insist"])
+    if got is not None:
+        with _guard_cgmv["lock"]:
+            _guard_cgmv["events"].append(got)
+
+
+def _guard_move_back(pid: int, unit: str) -> str | None:
+    """El guardián devuelve a su unidad al gate o al vigía: solo su proceso principal comprobado."""
+    procs = _guard_cgmv.get("procs")
+    if procs is None:
+        return _guard_cgmv.get("why") or "no view of the cgroup tree"
+    if pid != _main_pid(unit) or not is_arx(pid):
+        return "not a checked Arx process"
+    try:
+        procs.move(f"{os.path.relpath(CGROUP, CGROUP_ROOT)}/{unit}", pid)
+    except OSError as e:
+        return f"{type(e).__name__}: {e.strerror or e}"[:160]
+    return None
+
+
 def self_identity_findings(env=None) -> list[dict]:
     """En cada barrido del guardián que corre como servicio (N1, N2): ¿systemd dice que el proceso principal de
     arx.service es él? ¿sigue en su cgroup? Si no, crítico (una vez por valor)."""
@@ -2206,6 +2316,8 @@ def self_identity_findings(env=None) -> list[dict]:
                         "fp_key": f"self_tamper|cgroup|{cg}"})
     else:
         _identity_seen.pop("cgroup", None)
+    if os.geteuid() == 0 and sys.platform.startswith("linux"):
+        out += findings(guard_cgmoves())
     return out
 
 
@@ -4280,8 +4392,12 @@ class Keeper:
             key = ("moved", pid, cg)
             if cg is not None and not in_unit_cgroup(cg, unit) and key not in told:
                 told.add(key)
+                # cgprocs (a): un suceso que no llegó (el gate estaba congelado o arrancando): vuelve igual
+                got = cg_moved_back({"role": role, "pid": pid, "by": 0, "comm": "?", "at_ns": 0}, _cg_mover[0],
+                                    getattr(self, "_cgmv_insist", None) or _NoInsist())
                 with self.lock:
-                    self.events.append({"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
+                    self.events.append({**got, "missed": True} if got is not None else
+                                       {"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
                                         "cgroup": cg})
 
     def _sweep_foreign(self, procs: dict[int, int]) -> None:
@@ -4949,6 +5065,7 @@ class Keeper:
             want = True
         if not want:
             if self.sg is not None:
+                self._stop_cgmoves()
                 self.sg.close()
                 self.sg = None
             self.leave_secrets("off")        # verificación de 0c8abc4: sin protección, sin el conjunto fijado
@@ -4963,6 +5080,7 @@ class Keeper:
                 with self.creating():
                     self.sg = bpflsm.SelfGuard()
                 self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
+                self._start_cgmoves()
                 self.why, self.why_code = None, None
                 print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
                       flush=True)
@@ -8861,9 +8979,52 @@ class Keeper:
         memoria), el núcleo lo guarda (rev-integra2, G3)."""
         if self.sg is None:
             return
+        self._stop_cgmoves()
         sg, self.sg = self.sg, None
         with (clock.part("self") if clock is not None else contextlib.nullcontext()):
             sg.close()
+
+    def _start_cgmoves(self) -> None:
+        """cgprocs (a): con la autoprotección del núcleo, el suceso de cada proceso de Arx que alguien mueve de cgroup
+        (cgmoves), esperado en su propio hilo: en reposo no despierta nunca."""
+        if getattr(self, "cgmv", None) is not None or self.sg is None:
+            return
+        from arx.modules import cgmoves
+        try:
+            self.cgmv = cgmoves.Moves(watch_fd=self.sg.protect_fd)
+        except (OSError, ValueError) as e:
+            self.cgmv, self.cgmv_why = None, f"{type(e).__name__}: {str(e)[:160]}"
+            return
+        self.cgmv_why = None
+        self._cgmv_insist = cgmoves.Insist()
+        self._cgmv_stop = threading.Event()
+        self._cgmv_wake = os.pipe()
+        t = threading.Thread(target=cgmoves.watch_loop, name="arx-cgmoves", daemon=True,
+                             args=(self.cgmv, self._cg_moved, self._cgmv_stop, self._cgmv_wake[0]))
+        try:
+            t.start()
+        except RuntimeError:
+            self._stop_cgmoves()
+
+    def _stop_cgmoves(self) -> None:
+        mv = getattr(self, "cgmv", None)
+        if mv is None:
+            return
+        self._cgmv_stop.set()
+        with contextlib.suppress(OSError):
+            os.write(self._cgmv_wake[1], b"x")
+        for fd in self._cgmv_wake:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        mv.close()
+        self.cgmv = None
+
+    def _cg_moved(self, ev: dict) -> None:
+        """Un proceso de Arx movido de su cgroup: vuelve en el acto (cg_moved_back) y se dice quién lo movió."""
+        got = cg_moved_back(ev, _cg_mover[0], self._cgmv_insist)
+        if got is not None:
+            with self.lock:
+                self.events.append(got)
 
     def _close_epoch(self) -> None:
         """Parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver. Una
@@ -11647,6 +11808,30 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("Arx's processes belong in its own unit. Arx still protects it; a restart puts "
                                   "it back"),
                         "fp_key": f"self_tamper|moved|{e.get('pid')}|{e.get('cgroup')}"})
+        elif a == "self_cgroup_moved":   # cgprocs (a)
+            who = tr("{comm} (pid {by})", comm=e.get("comm") or "?", by=e.get("by"))
+            if e.get("missed"):     # visto en el repaso, sin el suceso: no se sabe quién
+                detail = tr("a process of Arx ({unit}, pid {pid}) was out of its cgroup, in {cg}: {how}",
+                            unit=e.get("unit") or "?", pid=e.get("pid"), cg=e.get("to") or "?",
+                            how=tr("Arx put it back") if e.get("back") else
+                            tr("Arx could not put it back ({why})", why=e.get("why") or "?"))
+            elif e.get("back"):
+                detail = tr("{who} moved a process of Arx ({unit}, pid {pid}) out of its cgroup, to {cg}: Arx put it "
+                            "back in {ms} ms", who=who, unit=e.get("unit") or "?", pid=e.get("pid"),
+                            cg=e.get("to") or "?", ms=e.get("ms"))
+            else:
+                detail = tr("{who} moved a process of Arx ({unit}, pid {pid}) out of its cgroup, to {cg}, and Arx could "
+                            "not put it back ({why})", who=who, unit=e.get("unit") or "?", pid=e.get("pid"),
+                            cg=e.get("to") or "?", why=e.get("why") or "?")
+            f = {"sev": "crit", "kind": "self_tamper", "detail": detail,
+                 "why": tr("only systemd places Arx's processes, in Arx's own units") if e.get("missed") else
+                 tr("only systemd places Arx's processes, in Arx's own units. Look at who did it:  "
+                    "ps -o pid,user,args -p {by}", by=e.get("by")) if not e.get("insist") else
+                 tr("it did it again and again: Arx answers it as one that attacks its self-protection"),
+                 "fp_key": f"self_tamper|cgmoved|{e.get('by')}|{e.get('unit')}|{int(float(e.get('at') or 0)) // 600}"}
+            if e.get("insist") and isinstance(e.get("by"), int) and e.get("by") > 1:
+                f["target"] = {"pid": e.get("by"), "exe": e.get("exe"), "comm": e.get("comm")}
+            out.append(f)
         elif a == "self_config_off_refused":
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's configuration says self-protection off, without the word: it stays on"),

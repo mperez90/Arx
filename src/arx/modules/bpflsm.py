@@ -72,7 +72,7 @@ IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer)
 # ── BTF ──────────────────────────────────────────────────────────────────────
 class BTF:
     """Lo justo de BTF: tipos por id, nombres, miembros de struct/union (también dentro de los anónimos) y funciones."""
-    KIND_STRUCT, KIND_UNION, KIND_FUNC = 4, 5, 12
+    KIND_STRUCT, KIND_UNION, KIND_FUNC, KIND_TYPEDEF = 4, 5, 12, 8
     _EXTRA = {1: lambda v: 4, 2: lambda v: 0, 3: lambda v: 12, 4: lambda v: 12 * v, 5: lambda v: 12 * v,
               6: lambda v: 8 * v, 7: lambda v: 0, 8: lambda v: 0, 9: lambda v: 0, 10: lambda v: 0, 11: lambda v: 0,
               12: lambda v: 0, 13: lambda v: 8 * v, 14: lambda v: 4, 15: lambda v: 12 * v, 16: lambda v: 0,
@@ -106,7 +106,7 @@ class BTF:
     def find(self, kind: int, name: str) -> int | None:
         if not self._by_name:
             for tid, (noff, k, _v, _s, _a, _f) in enumerate(self.types):
-                if noff and k in (self.KIND_STRUCT, self.KIND_UNION, self.KIND_FUNC):
+                if noff and k in (self.KIND_STRUCT, self.KIND_UNION, self.KIND_FUNC, self.KIND_TYPEDEF):
                     self._by_name.setdefault((k, self.name(noff)), tid)
         return self._by_name.get((kind, name))
 

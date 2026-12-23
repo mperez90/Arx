@@ -2637,7 +2637,8 @@ GATE_LIMITS = {"memory.max": GATE_MEMORY_MAX, "memory.high": None, "memory.swap.
 # H1 de rev-clase7: la copia de escritura del árbol de cgroups (cgroupfs.LimitFiles), abierta una vez al arrancar: solo
 # la usan HeldSliceLimits y keep_own_limits, y solo para los topes del gate y del slice de Arx. La unidad del gate no
 # lleva ReadWritePaths= de cgroups: en su espacio de montajes no hay nada montado debajo de /sys/fs/cgroup
-_limit_files: dict = {"files": None, "why": None}
+_limit_files: dict = {"files": None, "why": None, "procs": None}
+ARX_UNITS_MOVED = ("arx.service", "arx-gate.service", "arx-dnsearly.service")   # cgprocs: a donde vuelve cada uno
 
 
 def _own_cgroup_rel(proc: str = "/proc/self") -> str | None:
@@ -2668,11 +2669,36 @@ def open_limit_files() -> None:
     why = None
     for path in (selfprotect.CGROUP_ROOT, os.path.join(selfprotect.CGROUP_ROOT, "unified")):
         try:
-            _limit_files.update(files=cgroupfs.LimitFiles(path, dirs), why=None)
-            return
+            lf = cgroupfs.LimitFiles(path, dirs)
         except OSError as e:
             why = why or f"{type(e).__name__}: {e.strerror or e}"[:160]
+            continue
+        # cgprocs (a): de la misma copia, el cgroup.procs de las unidades de Arx, para devolver a uno que alguien sacó
+        procs = cgroupfs.ProcsFiles(lf.root, [f"{slice_rel}/{u}" for u in ARX_UNITS_MOVED])
+        _limit_files.update(files=lf, why=None, procs=procs)
+        selfprotect.set_cg_mover(move_arx_back)
+        return
     _limit_files.update(files=None, why=why)
+
+
+def move_arx_back(pid: int, unit: str) -> str | None:
+    """cgprocs (a): devuelve a su cgroup a un proceso de Arx que alguien sacó: solo uno comprobado (la identidad de Arx que
+    el gate pone en sus mapas: selfprotect.known_identity), y solo a su unidad. None si volvió; si no, por qué."""
+    from arx.modules import selfprotect
+    procs = _limit_files["procs"]
+    if procs is None:
+        return _limit_files.get("why") or "no writable copy of the cgroup tree"
+    st = selfprotect._stat(pid)
+    if not st or (pid != os.getpid() and (pid, st[1]) not in selfprotect.known_identity()):
+        return "not a checked Arx process"
+    if unit not in ARX_UNITS_MOVED:
+        return "not an Arx unit"
+    rel = os.path.relpath(selfprotect.CGROUP, selfprotect.CGROUP_ROOT)
+    try:
+        procs.move(f"{rel}/{unit}", pid)
+    except OSError as e:
+        return f"{type(e).__name__}: {e.strerror or e}"[:160]
+    return None
 
 
 def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgroup_root: str = "/sys/fs/cgroup",

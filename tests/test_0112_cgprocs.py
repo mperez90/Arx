@@ -1,0 +1,241 @@
+"""0.1.2 · cgprocs (a): un proceso de Arx que alguien saca de su cgroup vuelve en el acto.
+
+  · el programa de cgroup_attach_task deja en el ringbuf a quien se movió (si es de los vigilados: guardián, gate,
+    vigía), quién lo movió y cuándo; lo demás, nada;
+  · el lector del ringbuf toma cada registro una vez, para en uno a medio escribir y salta los descartados;
+  · lo movido vuelve a su unidad (solo un proceso de Arx comprobado, solo a su unidad), y se dice quién lo movió y lo
+    que tardó; quien insiste no abre una carrera y se le trata como a quien ataca la autoprotección;
+  · lo que se ve fuera en el repaso (un suceso que no llegó) vuelve igual.
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import struct  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import shutil  # noqa: E402
+import unittest  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(__file__))
+from test_0112_setlinks import ByteVM  # noqa: E402
+
+from arx import cgroupfs  # noqa: E402
+from arx.modules import bpflsm, cgmoves, gate, selfprotect  # noqa: E402
+
+OFF = {"tgid": 0x4C0, "pid": 0x4BC}
+MAPS = {"watch": 3, "ring": 4}
+GATE, GUARD, ROOTSH = 700, 500, 4242
+
+
+class VM(ByteVM):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.out: list[bytes] = []
+
+    def helper(self, n, r):
+        if n == bpflsm.HELPER_KTIME:
+            return 123_000_000
+        if n == cgmoves.HELPER_RINGBUF_OUTPUT:
+            self.out.append(bytes(self.mem.get(r[2] + i, 0) for i in range(r[3])))
+            return 0
+        if n == bpflsm.HELPER_COMM:
+            for i, c in enumerate(b"bash".ljust(16, b"\0")):
+                self.mem[r[1] + i] = c
+            return 0
+        return super().helper(n, r)
+
+
+class TheProgram(unittest.TestCase):
+    def run_with(self, moved, watched):
+        tables = {"watch": {struct.pack("<I", p): struct.pack("<I", role) for p, role in watched.items()}}
+        vm = VM(MAPS, tables, {"watch": 4, "ring": 4}, ROOTSH)
+        task, ctx = 0x6000, 0x1000
+        vm.put(ctx + 16, 8, task)
+        vm.put(task + OFF["tgid"], 4, moved)
+        vm.put(task + OFF["pid"], 4, moved + 1)
+        self.assertEqual(vm.run(cgmoves.attach_program(OFF, MAPS["watch"], MAPS["ring"]), ctx), "allow")
+        return [cgmoves.parse(x) for x in vm.out]
+
+    def test_a_watched_one_goes_to_the_ring_with_who_moved_it(self):
+        (ev,) = self.run_with(GATE, {GATE: bpflsm.ROLE_GATE, GUARD: bpflsm.ROLE_GUARD})
+        self.assertEqual((ev["pid"], ev["role"], ev["by"], ev["tid"], ev["at_ns"], ev["comm"]),
+                         (GATE, bpflsm.ROLE_GATE, ROOTSH, GATE + 1, 123_000_000, "bash"))
+
+    def test_nothing_else(self):
+        self.assertEqual(self.run_with(ROOTSH, {GATE: bpflsm.ROLE_GATE}), [])
+        self.assertEqual(self.run_with(GATE, {GATE: bpflsm.ROLE_CHILD}), [])     # lo que lanza Arx, no
+
+
+class TheRing(unittest.TestCase):
+    def ring(self, size=64):
+        r = cgmoves.Ring.__new__(cgmoves.Ring)
+        r.page, r.mask, r.fd = 16, size - 1, -1
+        r.cons = bytearray(16)
+        r.prod = bytearray(16 + 2 * size)
+        r.size = size
+        return r
+
+    def put(self, r, pos, data, flags=0):
+        at = r.page + (pos & r.mask)
+        struct.pack_into("<II", r.prod, at, len(data) | flags, 0)
+        r.prod[at + 8:at + 8 + len(data)] = data
+        return pos + ((len(data) + 8 + 7) & ~7)
+
+    def test_each_record_once_stops_at_a_busy_one_and_skips_discarded(self):
+        r = self.ring()
+        pos = self.put(r, 0, b"A" * 8)
+        pos = self.put(r, pos, b"B" * 8, cgmoves.DISCARD_BIT)
+        busy = pos
+        pos = self.put(r, pos, b"C" * 8, cgmoves.BUSY_BIT)
+        struct.pack_into("<Q", r.prod, 0, pos)
+        self.assertEqual(r.drain(), [b"A" * 8])
+        self.assertEqual(struct.unpack_from("<Q", r.cons, 0)[0], busy)
+        self.assertEqual(r.drain(), [])                               # sigue a medio escribir
+        struct.pack_into("<II", r.prod, r.page + (busy & r.mask), 8, 0)
+        self.assertEqual(r.drain(), [b"C" * 8])
+        self.assertEqual(r.drain(), [])
+
+
+class _Units(unittest.TestCase):
+    def setUp(self):
+        self.cg = {GATE: "/arx.slice/arx-gate.service", GUARD: "/arx.slice/arx.service"}
+        p = mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.cg.get(pid))
+        p.start()
+        self.addCleanup(p.stop)
+        for name, fn in (("_comm", lambda pid: "bash"), ("_exe", lambda pid: "/usr/bin/bash")):
+            p = mock.patch.object(selfprotect, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def ev(self, pid=GATE, role=bpflsm.ROLE_GATE, by=ROOTSH):
+        return {"pid": pid, "role": role, "by": by, "comm": "bash", "at_ns": cgmoves.now_ns() - 3_000_000}
+
+
+class ItGoesBack(_Units):
+    def test_back_to_its_unit_and_said_with_who_and_how_long(self):
+        self.cg[GATE] = "/evil"
+        moved = []
+
+        def mover(pid, unit):
+            moved.append((pid, unit))
+            self.cg[pid] = f"/arx.slice/{unit}"
+            return None
+        got = selfprotect.cg_moved_back(self.ev(), mover, cgmoves.Insist())
+        self.assertEqual(moved, [(GATE, "arx-gate.service")])
+        self.assertTrue(got["back"])
+        self.assertGreaterEqual(got["ms"], 3.0)
+        (f,) = selfprotect.findings([got])
+        self.assertEqual((f["sev"], f["kind"]), ("crit", "self_tamper"))
+        self.assertIn("bash (pid 4242)", f["detail"])
+        self.assertIn("/evil", f["detail"])
+        self.assertNotIn("target", f)
+
+    def test_already_in_its_unit_or_gone_says_nothing(self):
+        self.assertIsNone(selfprotect.cg_moved_back(self.ev(), lambda *a: self.fail("no se mueve"), cgmoves.Insist()))
+        self.assertIsNone(selfprotect.cg_moved_back(self.ev(pid=999), lambda *a: self.fail("no"), cgmoves.Insist()))
+        self.assertIsNone(selfprotect.cg_moved_back(self.ev(role=bpflsm.ROLE_CHILD), None, cgmoves.Insist()))
+
+    def test_one_that_insists_is_answered_and_there_is_no_race(self):
+        self.cg[GATE] = "/evil"
+        calls = []
+        ins = cgmoves.Insist()
+        got = [selfprotect.cg_moved_back(self.ev(), lambda pid, unit: calls.append(pid), ins)
+               for _ in range(cgmoves.INSIST_N + 2)]
+        self.assertEqual([g["insist"] for g in got], [False] * (cgmoves.INSIST_N - 1) + [True] * 3)
+        self.assertEqual(len(calls), cgmoves.INSIST_N)               # con insistencia, una vuelta por segundo
+        f = selfprotect.findings([got[-3]])[0]
+        self.assertEqual(f["target"]["pid"], ROOTSH)
+
+    def test_without_a_mover_or_when_it_fails(self):
+        self.cg[GATE] = "/evil"
+        got = selfprotect.cg_moved_back(self.ev(), None, cgmoves.Insist())
+        self.assertFalse(got["back"])
+        got = selfprotect.cg_moved_back(self.ev(), lambda pid, unit: "EPERM", cgmoves.Insist())
+        self.assertEqual(got["why"], "EPERM")
+        self.assertIn("no pudo devolverlo", selfprotect.findings([got])[0]["detail"])
+
+    def test_seen_in_the_round_without_the_event(self):
+        self.cg[GATE] = "/evil"
+        got = selfprotect.cg_moved_back({"role": bpflsm.ROLE_GATE, "pid": GATE, "by": 0, "at_ns": 0},
+                                        lambda pid, unit: None, selfprotect._NoInsist())
+        f = selfprotect.findings([{**got, "missed": True}])[0]
+        self.assertIn("estaba fuera de su cgroup", f["detail"])
+        self.assertIsNone(got["ms"])
+
+
+class OnlyArxAndOnlyToItsUnit(_Units):
+    def setUp(self):
+        super().setUp()
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for u in gate.ARX_UNITS_MOVED + ("other.service",):
+            os.makedirs(os.path.join(self.d, "arx.slice", u))
+            open(os.path.join(self.d, "arx.slice", u, "cgroup.procs"), "w").close()
+        with mock.patch.object(cgroupfs, "mnt_id", lambda fd: 1):
+            root = cgroupfs.Root(self.d, magic=None)
+        self.addCleanup(root.close)
+        self.procs = cgroupfs.ProcsFiles(root, [f"arx.slice/{u}" for u in gate.ARX_UNITS_MOVED])
+        p = mock.patch.object(cgroupfs, "mnt_id", lambda fd: 1)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def written(self, unit):
+        with open(os.path.join(self.d, "arx.slice", unit, "cgroup.procs")) as f:
+            return f.read()
+
+    def test_the_procs_files_only_of_arx_units_and_only_a_pid(self):
+        self.procs.move("arx.slice/arx.service", GUARD)
+        self.assertEqual(self.written("arx.service"), str(GUARD))
+        for rel, pid in (("arx.slice/other.service", GUARD), ("arx.slice", GUARD), ("arx.slice/arx.service", 1),
+                         ("arx.slice/arx.service", True), ("arx.slice/arx.service", "500")):
+            with self.assertRaises(PermissionError):
+                self.procs.move(rel, pid)
+
+    def test_the_gate_only_moves_a_checked_arx_process(self):
+        known = {(GUARD, 77)}
+        with mock.patch.dict(gate._limit_files, {"procs": self.procs}), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)), \
+                mock.patch.object(selfprotect, "known_identity", lambda: known), \
+                mock.patch.object(selfprotect, "CGROUP", os.path.join(self.d, "arx.slice")), \
+                mock.patch.object(selfprotect, "CGROUP_ROOT", self.d):
+            self.assertIsNone(gate.move_arx_back(GUARD, "arx.service"))
+            self.assertEqual(gate.move_arx_back(ROOTSH, "arx.service"), "not a checked Arx process")
+            self.assertEqual(gate.move_arx_back(GUARD, "other.service"), "not an Arx unit")
+        self.assertEqual(self.written("arx.service"), str(GUARD))
+        with mock.patch.dict(gate._limit_files, {"procs": None, "why": "sin copia"}):
+            self.assertEqual(gate.move_arx_back(GUARD, "arx.service"), "sin copia")
+
+
+class TheGuardsSide(_Units):
+    def test_it_watches_the_checked_mains_and_puts_back_one_that_is_out(self):
+        self.cg[GATE] = "/evil"
+        g = selfprotect._guard_cgmv
+        watched = []
+        moves = SimpleNamespace(watch=lambda procs: watched.append(dict(procs)))
+        saved = dict(g)
+        self.addCleanup(g.update, saved)
+        g.update(moves=moves, why=None, events=[], insist=cgmoves.Insist(), procs=object())
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit: {"arx-gate.service": GATE}.get(unit)), \
+                mock.patch.object(selfprotect, "is_arx", lambda pid: pid == GATE), \
+                mock.patch.object(selfprotect, "_guard_move_back", lambda pid, unit: None):
+            got = selfprotect.guard_cgmoves()
+        self.assertEqual(watched, [{GATE: bpflsm.ROLE_GATE}])
+        self.assertEqual([(e["action"], e["back"], e["missed"]) for e in got], [("self_cgroup_moved", True, True)])
+
+    def test_the_guard_only_moves_the_checked_main(self):
+        saved = dict(selfprotect._guard_cgmv)
+        self.addCleanup(selfprotect._guard_cgmv.update, saved)
+        moved = []
+        selfprotect._guard_cgmv["procs"] = SimpleNamespace(move=lambda rel, pid: moved.append((rel, pid)))
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit: GATE), \
+                mock.patch.object(selfprotect, "is_arx", lambda pid: pid == GATE):
+            self.assertIsNone(selfprotect._guard_move_back(GATE, "arx-gate.service"))
+            self.assertEqual(selfprotect._guard_move_back(ROOTSH, "arx-gate.service"), "not a checked Arx process")
+        self.assertEqual(moved, [("arx.slice/arx-gate.service", GATE)])
+
+
+if __name__ == "__main__":
+    unittest.main()

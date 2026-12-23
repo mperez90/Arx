@@ -1,6 +1,24 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "a process of Arx ({unit}, pid {pid}) was out of its cgroup, in {cg}: {how}":
+        "un proceso de Arx ({unit}, pid {pid}) estaba fuera de su cgroup, en {cg}: {how}",
+    "Arx put it back":
+        "Arx lo devolvió",
+    "Arx could not put it back ({why})":
+        "Arx no pudo devolverlo ({why})",
+    "only systemd places Arx's processes, in Arx's own units":
+        "solo systemd coloca los procesos de Arx, en sus propias unidades",
+    "{comm} (pid {by})":
+        "{comm} (pid {by})",
+    "{who} moved a process of Arx ({unit}, pid {pid}) out of its cgroup, to {cg}: Arx put it back in {ms} ms":
+        "{who} sacó un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}: Arx lo devolvió en {ms} ms",
+    "{who} moved a process of Arx ({unit}, pid {pid}) out of its cgroup, to {cg}, and Arx could not put it back ({why})":
+        "{who} sacó un proceso de Arx ({unit}, pid {pid}) de su cgroup, a {cg}, y Arx no pudo devolverlo ({why})",
+    "only systemd places Arx's processes, in Arx's own units. Look at who did it:  ps -o pid,user,args -p {by}":
+        "solo systemd coloca los procesos de Arx, en sus propias unidades. Mira quién fue:  ps -o pid,user,args -p {by}",
+    "it did it again and again: Arx answers it as one that attacks its self-protection":
+        "lo hizo una y otra vez: Arx lo trata como a quien ataca su autoprotección",
     "the gate cannot put back its limits nor those of Arx's slice: {why}":
         "el gate no puede reponer sus topes ni los del slice de Arx: {why}",
     "full": "completa",

@@ -312,9 +312,11 @@ class TheMountCallsTheCodeMakes(unittest.TestCase):
 
 class WhoTouchesTheWritableCopy(unittest.TestCase):
     """Guardiana: la copia de escritura solo la abre open_limit_files, y solo la usan _keep_limits y el hilo de los
-    topes (que la pasan a keep_own_limits y HeldSliceLimits). Ningún otro módulo la nombra."""
+    topes (que la pasan a keep_own_limits y HeldSliceLimits) y, de ella, el cgroup.procs de las unidades de Arx,
+    move_arx_back (cgprocs: solo un proceso de Arx comprobado). Ningún otro módulo la nombra."""
 
-    ALLOWED = {"open_limit_files": {"files", "why"}, "_keep_limits": {"files"}, "loop": {"files"}}
+    ALLOWED = {"open_limit_files": {"files", "why", "procs"}, "_keep_limits": {"files"}, "loop": {"files"},
+               "move_arx_back": {"procs"}}
 
     def test_only_where_it_belongs(self):
         tree = ast.parse((SRC / "modules" / "gate.py").read_text(encoding="utf-8"))
@@ -348,6 +350,13 @@ class WhoTouchesTheWritableCopy(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("LimitFiles", text, path)
             self.assertNotIn("_limit_files", text, path)
+            # el cgroup.procs de las unidades de Arx: el gate (open_limit_files) y el guardián (guard_cgmoves), nada más
+            if "ProcsFiles(" in text:
+                self.assertEqual(path.name, "selfprotect.py", path)
+                tree = ast.parse(text)
+                where = [f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and
+                         "ProcsFiles(" in ast.get_source_segment(text, f)]
+                self.assertEqual(where, ["guard_cgmoves"])
 
 
 if __name__ == "__main__":

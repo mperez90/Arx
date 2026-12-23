@@ -377,3 +377,22 @@ class LimitFiles:
 
     def close(self) -> None:
         self.root.close()
+
+
+class ProcsFiles:
+    """cgprocs (a): de una copia del árbol de cgroups en escritura (la de LimitFiles en el gate; la del guardián, cuyo
+    árbol ya es de escritura), solo el cgroup.procs de los cgroups que se le dan (las unidades de Arx), y solo para
+    escribir un pid. Quién es ese pid lo comprueba quien llama (un proceso de Arx comprobado, nunca uno de fuera)."""
+
+    def __init__(self, root: "Root", dirs):
+        self.root = root
+        self.dirs = tuple(sorted({d.strip("/") for d in dirs if d and d.strip("/")}))
+
+    def move(self, rel_dir: str, pid: int) -> None:
+        if rel_dir.strip("/") not in self.dirs or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            raise PermissionError(errno.EPERM, "not a move Arx makes", rel_dir)
+        fd = self.root.open(f"{rel_dir.strip('/')}/cgroup.procs", os.O_WRONLY)
+        try:
+            os.write(fd, str(pid).encode())
+        finally:
+            os.close(fd)
