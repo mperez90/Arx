@@ -6941,6 +6941,12 @@ def mounts_to_come(paths: list[str]) -> list[str]:
     return [e["point"] for e in fstab_to_come(paths)]
 
 
+def fstab_declared(m: dict) -> bool:
+    """¿Es ese montaje (de mountinfo) lo que /etc/fstab declara en su punto (fstab_matches)?"""
+    entry = _fstab_entry(str(m.get("point") or ""))
+    return bool(entry) and fstab_matches(entry, m)
+
+
 def _fstab_entry(point: str) -> dict | None:
     """La línea de /etc/fstab de ese punto de montaje: {point, spec, type}. None si no la hay o no se puede leer."""
     try:
@@ -7124,6 +7130,8 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
         nofail): es el directorio de este arranque desde ahora;
       · si el sistema (PID 1) lo ve en su sistema de ficheros de este arranque y este proceso no, es la vista de este
         proceso la que es de antes: fuera, hasta volver a arrancar (places_stale);
+      · con el directorio como era, algo montado dentro (config.inner_foreign): lo que /etc/fstab declara en ese
+        punto, de este arranque; lo demás, como lo de encima;
       · cualquier otro sistema de ficheros encima no es de Arx: se dice (con otro encima) y no se toma nunca. Este
         proceso se lo quita de delante en su propio espacio de montajes (el del sistema no se toca) y sigue con su
         directorio; si no puede, fuera: nada se lee ni se escribe ahí."""
@@ -7139,6 +7147,19 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
             away.append(path)
             continue
         want = ref.get(path)
+        if isinstance(want, dict) and config._same_place(config._fs_id(path), want):
+            # el directorio es el suyo y lo que no está como era es algo montado dentro (inner_foreign). Lo que
+            # /etc/fstab declara en ese punto (su origen y su tipo) es de este arranque, como un montaje esperado en la
+            # raíz; lo demás no se toma: se quita de delante como lo de encima
+            for m in config.inner_foreign(path):
+                if fstab_declared(m):
+                    config.accept_inner(m)
+            if not config.inner_foreign(path):
+                continue
+            covered.append(path)
+            if not detach_over(path, want):
+                away.append(path)
+            continue
         top = config.top_mount(path, config.mount_table())
         entry = next((e for e in expected if top is not None and e.get("point") == top["point"]), None)
         if entry is not None and fstab_matches(entry, top):
@@ -7192,10 +7213,16 @@ def detach_over(path: str, want: dict, tries: int = 8) -> bool:
         return False
 
     def mine() -> bool:
-        return config._same_place(config._fs_id(path), want)
+        return config._same_place(config._fs_id(path), want) and not config.inner_foreign(path)
     for _ in range(tries):
         if mine():
             break
+        if config._same_place(config._fs_id(path), want):
+            # el suyo, con algo montado dentro que no es de este proceso: fuera, del de arriba al de abajo
+            inner = config.inner_foreign(path)
+            if not inner or not all(_umount_detach(m["point"]) for m in inner):
+                return False
+            continue
         top = config.top_mount(path, config.mount_table())
         point = top["point"] if top is not None else None
         if point is None or point == "/" or not _umount_detach(point):
@@ -7255,8 +7282,8 @@ def host_sees_own(path: str, want: dict) -> bool:
 
 def host_covered() -> list[str]:
     """De los directorios recordados que este proceso ve en su sistema de ficheros de este arranque, los que el sistema
-    (PID 1) ve con otro encima (otro sistema de ficheros, u otro directorio del mismo): lo de encima sigue ahí (este
-    proceso se lo quitó de delante en su espacio de montajes)."""
+    (PID 1) ve con otro encima (otro sistema de ficheros, u otro directorio del mismo) o con algo montado dentro: lo de
+    encima sigue ahí (este proceso se lo quitó de delante en su espacio de montajes)."""
     out = []
     for path, want in config.places_ref().items():
         if not isinstance(want, dict) or want.get("dev") is None:
@@ -7265,7 +7292,9 @@ def host_covered() -> list[str]:
             continue
         dev = host_dev(path)
         src = config.place_src(path, host=True, info=HOST_MOUNTINFO) if want.get("src") else None
-        if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")):
+        inner = [m for m in config.inner_foreign(path, config.mount_table(HOST_MOUNTINFO), own=False)
+                 if not fstab_declared(m)]
+        if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")) or inner:
             out.append(path)
     return out
 
@@ -8057,10 +8086,10 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_place_covered":   # 0.1.2 · apagado: algo montado sobre un directorio de Arx
             paths = ", ".join(str(x) for x in (e.get("paths") or []))
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("there is something mounted over {paths} (another filesystem, or another "
-                                     "directory of the same one), where Arx keeps its state: it was not expected, and "
-                                     "Arx neither takes it nor reads or writes in it; it goes on with its own "
-                                     "directory", paths=paths),
+                        "detail": tr("there is something mounted over {paths} (another filesystem, another directory "
+                                     "of the same one, or something mounted inside it), where Arx keeps its state: it "
+                                     "was not expected, and Arx neither takes it nor reads or writes in it; it goes on "
+                                     "with its own directory", paths=paths),
                         "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look "
                                   "at who mounted it and what is in it"),
                         "fp_key": f"self_tamper|place_covered|{paths}|{int(float(e.get('at') or 0)) // 3600}"})
