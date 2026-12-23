@@ -413,6 +413,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "intel_report_off", "intel_report_on", "intel_reported", "intrusion_brake", "landlock_followed",
     "landlock_healed", "lock_reapplied", "log_flooded", "log_foreign_file", "net_blocked", "network_error",
     "notify_result", "operator_action", "operator_block", "orphan_released", "pending_linked", "pidfd_fallback",
+    "profile_cut_open",
     "profile_shared", "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten",
     "quarantine_not_removed",
     "quarantine_restored", "ransomware_recovered", "renew_failed", "repo_keys", "restore_label", "restore_refused",
