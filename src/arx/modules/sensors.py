@@ -918,6 +918,10 @@ def _note_writer(records: list[str]) -> bool:
     who = {"at": at or time.time(), "serial": serial, "boot": _boot_id(), "exe": sc.get("exe", "?"), "comm": sc.get("comm", "?"),
            "pid": sc.get("pid", "?"), "ppid": sc.get("ppid", "?"), "uid": sc.get("uid", "?"),
            "auid": sc.get("auid", "?"), "ses": sc.get("ses", "?"), "euid": sc.get("euid", "?")}
+    if who["auid"] in ("4294967295", "-1", "unset"):
+        cg = _writer_cgroup(who["pid"], who["exe"])
+        if cg:
+            who["cg"] = cg   # 0.1.3 (F2): with no login session, its unit or container, read now (not at the sweep)
     data = _writers_load()
     for name in names:
         path = os.path.normpath(name if name.startswith("/") or not cwd else os.path.join(cwd, name))
@@ -927,6 +931,24 @@ def _note_writer(records: list[str]) -> bool:
                                          {**who, "ino": inos[name]} if name in inos else who)
         del data[path][:-WRITERS_PER_PATH]
     return True
+
+
+def _writer_cgroup(pid, exe: str) -> str | None:
+    """The cgroup of the process that wrote, read as the record is read, only if that pid still runs the program the
+    record names (a pid used again by another program is not it)."""
+    if not str(pid).isdigit() or not exe or exe == "?":
+        return None
+    try:
+        if os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)") != exe:
+            return None
+        with open(f"/proc/{pid}/cgroup", "rb") as f:
+            raw = f.read(8192)
+    except OSError:
+        return None
+    for line in raw.split(b"\n"):
+        if line.startswith(b"0::"):
+            return line[3:].decode("utf-8", "replace")[:512]
+    return None
 
 
 _BOOT_ID: str | None = None
