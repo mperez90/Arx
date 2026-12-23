@@ -10,13 +10,16 @@ y con las mismas expresiones; los contadores no cuentan, y un conjunto anónimo 
   · `base(cadena)`         cómo está enganchada: tipo, gancho, prioridad y política;
   · `dormant(tabla)`       si la tabla está apagada (sus cadenas no ven ningún paquete);
   · `expected(texto)`      las reglas que salen de ese texto, para compararlas con las de `read`;
-  · `signature()`          de qué nft son esas expresiones: con otro, se vuelven a escribir.
+  · `signature()`          de qué nft son esas expresiones: con otro, se vuelven a escribir;
+  · `host_listing()`       el cortafuegos del equipo, sin la tabla de Arx y sin lo que guardan los conjuntos: el único sitio
+                           de Arx que lista el cortafuegos entero.
 """
 from __future__ import annotations
 
 import errno
 import glob
 import hashlib
+import json
 import os
 import re
 import struct
@@ -26,6 +29,7 @@ from typing import NamedTuple
 
 from arx import runcmd
 from arx.modules import vitals
+from arx.textio import textlines
 
 TRIES = 3                      # un volcado con otro cambio por medio se repite
 GETCHAIN, NEWCHAIN = 4, 3
@@ -205,6 +209,59 @@ def signature() -> str:
             continue
         seen.append(f"{p}:{st.st_size}:{st.st_mtime_ns}")
     return hashlib.sha256("\n".join(seen).encode()).hexdigest()[:8]
+
+
+_TABLE_LINE = re.compile(r"table (\w+) ([A-Za-z_.][A-Za-z0-9_.\-]*)")
+
+
+def _list(*args: str, timeout: float) -> str | None:
+    """La salida de `nft`, siempre con -t: sin los elementos de los conjuntos con nombre."""
+    try:
+        r = runcmd.run(["nft", "-t", *args], capture_output=True, text=True, timeout=timeout, errors="replace",
+                       env={"LC_ALL": "C", "LANG": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return (r.stdout or "") if r.returncode == 0 else None
+
+
+def host_listing(as_json: bool = False, timeout: float = 10):
+    """El cortafuegos del equipo: las tablas que no son de Arx, con sus cadenas y sus reglas, y sin lo que guardan los
+    conjuntos con nombre. En texto o, con `as_json`, como lo da `nft -j` ({"nftables": [...]}). None si no se pudo leer.
+
+    La tabla de Arx se queda fuera porque a quien pregunta no le sirve y es la que más cuesta: nft busca el nombre del
+    cgroup de cada elemento recorriendo cgroupfs, y con miles de conexiones anotadas tarda decenas de segundos."""
+    js = ("-j",) if as_json else ()
+    for _ in range(2):                       # una tabla que se va entre las dos órdenes: se vuelve a mirar
+        tables = _list("list", "tables", timeout=timeout)
+        if tables is None:
+            return None
+        lines = [x.strip() for x in textlines(tables) if x.strip()]
+        found = [_TABLE_LINE.fullmatch(x) for x in lines]
+        if not all(found):
+            break                            # un nombre que no se puede escribir en una orden: todas juntas
+        names = [m.groups() for m in found if m.groups() != ("inet", "arx")]
+        if not names:
+            return {"nftables": []} if as_json else ""
+        out = _list(*js, "; ".join(f"list table {family} {name}" for family, name in names), timeout=timeout)
+        if out is not None:
+            return _joined(out) if as_json else out
+    out = _list(*js, "list", "ruleset", timeout=timeout)
+    return out if out is None or not as_json else _joined(out)
+
+
+def _joined(text: str) -> dict | None:
+    """Los documentos de `nft -j` (uno por orden) en uno solo; None si no se entienden."""
+    read, objs, at = json.JSONDecoder(), [], 0
+    try:
+        while at < len(text):
+            if text[at].isspace():
+                at += 1
+                continue
+            doc, at = read.raw_decode(text, at)
+            objs += doc["nftables"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return {"nftables": objs}
 
 
 def _load(script: str) -> bool:

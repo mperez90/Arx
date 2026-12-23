@@ -2754,8 +2754,8 @@ ES = {
         'la tabla de Arx existe pero le faltan sus sets (¿vaciada?): {names}',
     "could not list the sets of Arx's table":
         'no se pudo listar los sets de la tabla de Arx',
-    'sudo nft list sets':
-        'sudo nft list sets',
+    'sudo nft -t list sets':
+        'sudo nft -t list sets',
     'the guard rebuilds it within one sweep:  sudo systemctl restart arx':
         'el guardián la reconstruye en un barrido:  sudo systemctl restart arx',
     'no answer within the time limit':

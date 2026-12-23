@@ -708,7 +708,7 @@ def _healthz(endpoint: str) -> dict:
 # ── 12. host ─────────────────────────────────────────────────────────────────
 def _missing_key_sets() -> list[str] | None:
     """Los sets clave que faltan en la tabla `inet arx`; None si no se pudieron listar (solo nombres, sin elementos)."""
-    out = _run(["nft", "list", "sets"])
+    out = _run(["nft", "-t", "list", "sets"])
     if out is None or out[0] != 0:
         return None
     block = re.search(r"table inet arx \{(.*?)\n\}", out[1], re.S)
@@ -797,7 +797,7 @@ def check_host(c: dict) -> dict:
             if missing is None:
                 parts.append(tr("could not list the sets of Arx's table"))
                 statuses.append(WARN)
-                fixes.append(tr("sudo nft list sets"))
+                fixes.append(tr("sudo nft -t list sets"))
             elif missing:
                 parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
                 statuses.append(FAIL if enforce else WARN)
