@@ -401,10 +401,10 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.sets, self.occupied = ["/sys/fs/bpf/arx-sec-1"], {"/sys/fs/bpf/arx-sec-1"}
         real = selfprotect.load_totp
 
-        def guarded(p=None, strict=False, key=None, open_key=True, plain_ok=True):
+        def guarded(p=None, strict=False, key=None, open_key=True, plain_ok=True, meta=None):
             if strict and not self.adopted:
                 raise selfprotect.TotpUnreadable("EPERM")
-            return real(p, strict, key, open_key, plain_ok)
+            return real(p, strict, key, open_key, plain_ok, meta)
         with mock.patch.object(selfprotect, "load_totp", guarded):
             self.start()
             self.assertTrue(self.k.totp_wait)

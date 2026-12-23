@@ -10597,6 +10597,16 @@ ES = {
         "alguien lo cambió con Arx parado: quien escribe ese fichero decidiría los códigos de las cuentas.",
     "rewritten by someone else":
         "reescrito por otro",
+    "gone, on a machine where it was already sealed":
+        "borrado, en una máquina donde ya estaba sellado",
+    "{n} pass(es) given with those codes":
+        "{n} pase(s) dados con esos códigos",
+    "the window they opened":
+        "la ventana que abrieron",
+    "their permits ({what})":
+        "sus permisos ({what})",
+    "It took back {what}; what was already done with them is not undone: look at the log of Arx for it.":
+        "Retiró {what}; lo ya hecho con ellos no se deshace: míralo en el registro de Arx.",
     "an older copy put back":
         "puesta otra vez una copia de antes",
     "its TPM key no longer opens it":

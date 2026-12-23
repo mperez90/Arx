@@ -2026,6 +2026,7 @@ _notify_sock: list = [None]   # rc12: un socket para todos los latidos (antes, u
 
 
 READY_HANDOVER_S = 10.0   # rev-gatepin15: lo más que espera a que le pasen su conjunto antes de darse por listo
+READY_POLL_S = 0.5        # rev-gatepin16 (R1): cada cuánto, mientras tanto, mira si ya lo tiene
 
 
 def _sd_notify(msg: str) -> None:
@@ -2813,22 +2814,33 @@ def run_service(cfg: dict | None = None) -> int:
             writer.failed(e)
         # rev-gatepin15 (Q1): con su conjunto en manos de otro de Arx vivo (el guardián, o el relevo de una
         # actualización), listo cuando lo tiene y comprobó su estado con él, con la lista del TPM rehecha: quien lo
-        # reinicia (needrestart a mitad de una actualización) espera, y lo que arranca después abre el TPM. Con tope
-        waited, deadline = False, time.monotonic() + READY_HANDOVER_S
-        pending = getattr(keeper, "ready_pending", None)
-        while callable(pending) and pending() and time.monotonic() < deadline and not _take_stop_signal(g):
-            waited = True
-            time.sleep(0.5)
-            keeper.sync()
-        if waited:
-            keeper.sync()
-        _sd_notify("READY=1")
+        # reinicia (needrestart a mitad de una actualización) espera, y lo que arranca después abre el TPM. Con tope.
+        # rev-gatepin16 (R1): esperando DENTRO del bucle (el READY lo manda él): lo retenido se contesta, el gate late y
+        # el vigía de STALL_S vale igual; mientras, lo del conjunto se mira cada READY_POLL_S en vez de cada 2 s
+        ready = {"sent": False, "at": time.monotonic() + READY_HANDOVER_S, "next": 0.0,
+                 "pending": getattr(keeper, "ready_pending", None)}
+
+        def ready_tick() -> None:
+            now_m = time.monotonic()
+            if ready["sent"] or now_m < ready["next"]:
+                return
+            ready["next"] = now_m + READY_POLL_S
+            pending = ready["pending"]
+            if callable(pending) and pending() and now_m < ready["at"]:
+                keeper.sync()
+                if pending():
+                    return
+            _sd_notify("READY=1")
+            ready["sent"] = True
+        ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
         while not _take_stop_signal(g):
             with sec("gate.loop_once"):
                 g.loop_once()
+            if not ready["sent"]:
+                ready_tick()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
