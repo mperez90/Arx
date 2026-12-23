@@ -10715,6 +10715,11 @@ ES = {
         "{quota}: {n} de {limit}",
     "{who}: added to one single containment of its own (arx undo {fp}; only this: arx undo {own}) · {done}":
         "{who}: va a una sola contención suya (arx undo {fp}; solo esto: arx undo {own}) · {done}",
+    "the network {net}": "la red {net}",
+    "the share of the AI for everything that comes from the network is used up today ({pct}% of the daily cap): it still gets Arx's usual response, and what happens inside the server still goes to the model":
+        "la parte de la IA para todo lo que viene de la red se ha gastado hoy ({pct} % del tope diario): sigue teniendo la respuesta de siempre de Arx, y lo que pasa dentro del servidor sigue yendo al modelo",
+    "already {n} automatic actions in the last hour because of what comes from the network":
+        "ya van {n} acciones automáticas en la última hora por lo que viene de la red",
     "actions on what is of unknown origin": "acciones sobre lo que no se sabe de quién es",
     "you released this on {at}, together with other things of {who}: only watching it until {until} UTC. Anything new is contained as always":
         "soltaste esto el {at}, junto con otras cosas de {who}: solo se vigila hasta el {until} UTC. Lo nuevo se contiene como siempre",

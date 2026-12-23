@@ -2048,13 +2048,17 @@ def _batch_actors(batch: list[tuple[dict, dict]]) -> set[str]:
 
 
 def _actors_budget_left(cfg: dict, who: set[str]) -> bool:
-    """¿Le queda a alguno de ellos parte del análisis de texto del día (usage.ACTOR_SHARE)? Un lote en el que hay algo de
-    otro se analiza."""
+    """¿Le queda a alguno de ellos parte del análisis de texto del día (usage.ACTOR_SHARE; usage.NET_SHARE para toda la
+    red)? Un lote en el que hay algo de otro se analiza."""
     from arx.ai import usage
     today = datetime.now(timezone.utc).date().isoformat()
     by = config.read_json(_usage_path()).get("by") or {}
     n = by.get("n") if by.get("day") == today and isinstance(by.get("n"), dict) else {}
-    cap = max(1, int(int(cfg.get("llm_daily_budget", LLM_DAILY_BUDGET)) * usage.ACTOR_SHARE))
+    total = int(cfg.get("llm_daily_budget", LLM_DAILY_BUDGET))
+    cap = max(1, int(total * usage.ACTOR_SHARE))
+    if who and all(map(usage.from_net, who)) and by.get("day") == today and \
+            int(by.get("net") or 0) >= max(1, int(total * usage.NET_SHARE)):
+        return False
     return not who or "?" in who or any(int(n.get(w) or 0) < cap for w in who)
 
 
@@ -2063,12 +2067,15 @@ _budget_lock = threading.Lock()  # el hilo del modelo y los demás gastan del mi
 
 @serialized("ai_day", soft=True)
 def _spend_budget(who=()) -> None:
+    from arx.ai import usage
     today = datetime.now(timezone.utc).date().isoformat()
     with _budget_lock:
         u = config.read_json(_usage_path())
         by = u.get("by") if isinstance(u.get("by"), dict) and u["by"].get("day") == today else {"day": today, "n": {}}
         for w in set(who) - {"?"}:
             by["n"][w] = int(by["n"].get(w) or 0) + 1
+        if who and all(map(usage.from_net, who)):
+            by["net"] = int(by.get("net") or 0) + 1
         config.write_json(_usage_path(), {today: u.get(today, 0) + 1, **({"by": by} if by["n"] else {})},
                           soft=True)  # solo el día en curso
 

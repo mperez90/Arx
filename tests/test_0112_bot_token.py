@@ -60,6 +60,36 @@ class WhenItIsClear(Base):
             got.append(telegram.note_poll("conflict", 1050 + i * 7200))
         self.assertEqual(got, [False, False, True])
 
+    def test_one_now_and_then_within_a_week_even_across_restarts(self):
+        got = []
+        for i in range(4):
+            telegram._read_by_other.update(at=[], clean=[], started=None, ok=False, token=None)      # otro arranque
+            telegram.note_poll("ok", 0, wall=1e9 + i * 3 * DAY)
+            telegram.note_poll("ok", 1000, wall=1e9 + i * 3 * DAY + 1000)
+            got.append(telegram.note_poll("conflict", 1050, wall=1e9 + i * 3 * DAY + 1050))
+        self.assertEqual(got, [False, False, True, True])
+        self.assertLessEqual(len(telegram._load()["polls_cut"]["at"]), telegram.CONFLICTS + 1)
+        self.token("dos")
+        telegram.note_poll("ok", 0)
+        self.assertEqual(telegram._read_by_other["clean"], [])
+
+    def test_what_is_older_than_a_week_or_from_a_wrong_clock_does_not_count(self):
+        telegram.note_poll("ok", 0, wall=1e9)
+        got = []
+        for i, wall in enumerate((1e9 - 8 * DAY, 1e9 + 30 * DAY, 1e9, 1e9 + 60, 1e9 + 120)):
+            telegram.note_poll("ok", 1000 * (i + 1), wall=wall)
+            got.append(telegram.note_poll("conflict", 1000 * (i + 1) + 1, wall=wall))
+        self.assertEqual(got, [False, False, False, False, True])
+
+    def test_without_disk_it_still_counts(self):
+        with mock.patch.object(telegram, "_save", side_effect=OSError):
+            telegram.note_poll("ok", 0)
+            got = []
+            for i in range(3):
+                telegram.note_poll("ok", 1000 + i * 7200)
+                got.append(telegram.note_poll("conflict", 1050 + i * 7200))
+        self.assertEqual(got, [False, False, True])
+
     def test_the_first_minutes_and_a_new_token_start_from_zero(self):
         telegram.note_poll("ok", 0)
         telegram.note_poll("conflict", 10)

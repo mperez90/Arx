@@ -492,8 +492,8 @@ def _note_exhausted(st: dict, role: str | None) -> None:
     try:
         from datetime import datetime, timezone
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        mine = st.get("dim") == "actor"   # la parte de un actor: a los demás no les quita nada
-        tier = f"actor {st.get('who')}"[:96] if mine else "reserve" if role in usage.RESERVED_ROLES else "triage" if role in usage.TRIAGE_ROLES else "general"
+        mine = st.get("dim") in ("actor", "net")   # la parte de un actor, o de la red: a los demás no les quita nada
+        tier = "net" if st.get("dim") == "net" else f"actor {st.get('who')}"[:96] if mine else "reserve" if role in usage.RESERVED_ROLES else "triage" if role in usage.TRIAGE_ROLES else "general"
         path = config.state_dir() / "ai_budget_notice.json"
         with config.locked("ai_budget_notice"):
             seen = config.read_json(path, {}) or {}

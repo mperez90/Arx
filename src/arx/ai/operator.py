@@ -47,7 +47,7 @@ def _steps_cap(cfg: dict | None) -> int:
 def steps_left(cfg: dict | None, sev: str | None = None, now: float | None = None, who: str | None = None) -> int:
     """Cuántos pasos quedan en la hora para un incidente de esta gravedad, por tramos como el tope diario: lo crítico,
     todos; lo alto, hasta la reserva (`ai.critical_reserve`); lo leve, como mucho el 30 %. Con `who`, además, lo que le
-    queda de su parte a quien lo provocó (`usage.ACTOR_SHARE`)."""
+    queda de su parte a quien lo provocó (`usage.ACTOR_SHARE`) y, si vino de fuera, a toda la red (`usage.NET_SHARE`)."""
     now = time.monotonic() if now is None else now
     cap = _steps_cap(cfg)
     caps = usage.hard_caps(cfg)
@@ -59,6 +59,8 @@ def steps_left(cfg: dict | None, sev: str | None = None, now: float | None = Non
         left = limit - len(_steps)
         if who and who != "?":
             left = min(left, max(1, int(cap * usage.ACTOR_SHARE)) - sum(1 for _t, w in _steps if w == who))
+        if usage.from_net(who):
+            left = min(left, max(1, int(cap * usage.net_share(role, caps))) - sum(1 for _t, w in _steps if usage.from_net(w)))
         return max(0, left)
 
 

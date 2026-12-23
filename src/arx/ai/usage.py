@@ -74,6 +74,9 @@ TRIAGE_ROLES = frozenset({"triage"})
 # Lo que provoca un solo actor (una cuenta, un servicio, un contenedor, una IP: response.actors) no gasta más que esta
 # parte de cada tope, tampoco de la reserva de lo crítico: sus señuelos no dejan sin modelo a los incidentes de los demás.
 ACTOR_SHARE = 0.25
+# Y todo lo que llega de la red, junto, tampoco pasa de esta (lo crítico, además, la reserva): quien reparte su ataque
+# entre muchas direcciones no deja sin modelo a lo que pasa dentro del servidor.
+NET_SHARE = 0.5
 ACTORS_KEPT = 64          # actores que se cuentan por día (los que más gastaron)
 _lock = threading.Lock()
 # la cuenta de hoy de ESTE proceso (por si el disco falla) y las llamadas en vuelo (reservadas, aún sin contestar)
@@ -368,25 +371,46 @@ def estimate(payload: dict, model: str, cfg: dict | None, max_tokens: int | None
     return inp + out, cost(model, inp, out, cfg=cfg)
 
 
+def from_net(who: str | None) -> bool:
+    """¿Lo provocó algo de fuera (la red de un origen: response.actor_spender)?"""
+    return str(who or "").startswith("ip:")
+
+
+def net_share(role: str | None, caps: dict) -> float:
+    return min(1.0, NET_SHARE + (caps["reserve"] if role in RESERVED_ROLES else 0.0))
+
+
+def of_net(data: dict, live: list[dict], who: str | None, now: float | None = None) -> dict | None:
+    """{calls, tokens, usd} de todo lo que vino hoy de la red, con lo que está en vuelo; None si `who` no es de fuera."""
+    if not from_net(who):
+        return None
+    d = ((data.get("days") or {}).get(_day(now)) or {}).get("net") or {}
+    return _with_flying(d, [e for e in live if from_net(e.get("who"))])
+
+
+def _with_flying(d: dict, mine: list[dict]) -> dict:
+    return {"calls": int(d.get("calls") or 0) + len(mine),
+            "tokens": int(d.get("tokens") or 0) + sum(int(e.get("tokens") or 0) for e in mine),
+            "usd": float(d.get("usd") or 0.0) + sum(float(e.get("usd") or 0.0) for e in mine)}
+
+
 def of_actor(data: dict, live: list[dict], who: str | None, now: float | None = None) -> dict | None:
     """{calls, tokens, usd} de lo que provocó hoy ese actor, con lo que tiene en vuelo; None si no se sabe quién es."""
     if not who or who == "?":
         return None
     d = (((data.get("days") or {}).get(_day(now)) or {}).get("by_actor") or {}).get(who) or {}
-    mine = [e for e in live if e.get("who") == who]
-    return {"calls": int(d.get("calls") or 0) + len(mine),
-            "tokens": int(d.get("tokens") or 0) + sum(int(e.get("tokens") or 0) for e in mine),
-            "usd": float(d.get("usd") or 0.0) + sum(float(e.get("usd") or 0.0) for e in mine)}
+    return _with_flying(d, [e for e in live if e.get("who") == who])
 
 
 def _count_actor(d: dict, who: str | None, tokens: int, usd: float | None) -> None:
     if not who or who == "?":
         return
     by = d.setdefault("by_actor", {})
-    a = by.setdefault(str(who)[:80], {"calls": 0, "tokens": 0, "usd": 0.0})
-    a["calls"] += 1
-    a["tokens"] += int(tokens)
-    a["usd"] = round(a["usd"] + float(usd or 0.0), 6)
+    new = {"calls": 0, "tokens": 0, "usd": 0.0}
+    for a in (by.setdefault(str(who)[:80], dict(new)), *((d.setdefault("net", dict(new)),) if from_net(who) else ())):
+        a["calls"] += 1
+        a["tokens"] += int(tokens)
+        a["usd"] = round(a["usd"] + float(usd or 0.0), 6)
     for old in sorted(by, key=lambda k: (k != who, by[k]["tokens"]), reverse=True)[ACTORS_KEPT:]:
         if old != who:
             by.pop(old, None)
@@ -402,12 +426,14 @@ def share_of(role: str | None, caps: dict) -> float:
     return 1.0 - caps["reserve"]
 
 
-def _state(caps: dict, spent: dict, role: str | None, mine: dict | None = None, who: str | None = None) -> dict:
+def _state(caps: dict, spent: dict, role: str | None, mine: dict | None = None, who: str | None = None,
+           net: dict | None = None) -> dict:
     share = share_of(role, caps)
-    for dim in ("usd", "tokens", "calls") if mine is not None else ():
-        if mine[dim] >= caps[dim] * ACTOR_SHARE:
-            return {"allowed": False, "dim": "actor", "who": who, "used": mine[dim], "cap": caps[dim],
-                    "limit": caps[dim] * ACTOR_SHARE, "caps": caps, "spent": spent, "role": role, "reserve_spent": False}
+    for name, used, part in (("actor", mine, ACTOR_SHARE), ("net", net, net_share(role, caps))):
+        for dim in ("usd", "tokens", "calls") if used is not None else ():
+            if used[dim] >= caps[dim] * part:
+                return {"allowed": False, "dim": name, "who": who, "used": used[dim], "cap": caps[dim],
+                        "limit": caps[dim] * part, "caps": caps, "spent": spent, "role": role, "reserve_spent": False}
     for dim in ("usd", "tokens", "calls"):
         limit = caps[dim] * share
         if spent[dim] >= limit:
@@ -419,12 +445,13 @@ def _state(caps: dict, spent: dict, role: str | None, mine: dict | None = None, 
 
 def hard_state(cfg: dict | None, role: str | None = None, now: float | None = None, who: str | None = None) -> dict:
     """{allowed, dim, used, cap, limit, caps, spent, reserve_spent}: si una llamada de este papel cabe hoy en el tope
-    duro (por tramos: `share_of`; y con `who`, en la parte de ese actor)."""
-    mine = None
+    duro (por tramos: `share_of`; y con `who`, en la parte de ese actor y, si es de fuera, en la de toda la red)."""
+    mine = net = None
     if who:
         data = config.read_json(_path(), {}) or {}
-        mine = of_actor(data, _inflight(data)[0], who, now)
-    return _state(hard_caps(cfg), used_today(now), role, mine, who)
+        live = _inflight(data)[0]
+        mine, net = of_actor(data, live, who, now), of_net(data, live, who, now)
+    return _state(hard_caps(cfg), used_today(now), role, mine, who, net)
 
 
 TRANSIENT_DIMS = frozenset({"inflight", "busy", "unaccounted"})
@@ -462,7 +489,7 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
             if dead:
                 _settle(data, dead, now)
             spent = _spent(data, live, now)
-            st = _state(caps, spent, role, of_actor(data, live, who, now), who)
+            st = _state(caps, spent, role, of_actor(data, live, who, now), who, of_net(data, live, who, now))
             if st["allowed"]:
                 where = _slot_dir()
                 held = {e["slot"] for e in live if e.get("where", where) == where}
@@ -584,6 +611,10 @@ def hard_text(st: dict) -> str:
         return tr("the share of the AI that {who} can use in a day is used up ({pct}% of the daily cap): what it does "
                   "still gets Arx's usual response, and the incidents of others still go to the model",
                   who=who_text(st.get("who")), pct=round(100 * ACTOR_SHARE))
+    if dim == "net":
+        return tr("the share of the AI for everything that comes from the network is used up today ({pct}% of the daily cap): "
+                  "it still gets Arx's usual response, and what happens inside the server still goes to the model",
+                  pct=round(100 * float(st.get("limit") or 0) / float(cap)) if cap else round(100 * NET_SHARE))
     shown = {"usd": lambda v: f"{money(v)} USD", "tokens": lambda v: tr("{n} tokens", n=number(v)),
              "calls": lambda v: tr("{n} queries", n=number(v))}.get(dim, str)
     hint = _HINT.get(dim, "ai.daily_usd")
@@ -606,8 +637,9 @@ def hard_text(st: dict) -> str:
 def who_text(who: str | None) -> str:
     """El actor de la cuenta de gasto, para una persona."""
     from arx.i18n import tr
-    if str(who or "").startswith("ip:"):
-        return tr("the address {ip}", ip=str(who)[3:])
+    if from_net(who):
+        ip = str(who)[3:]
+        return tr("the network {net}", net=ip) if "/" in ip else tr("the address {ip}", ip=ip)
     from arx.modules import response
     return response.actor_key_text(who)
 

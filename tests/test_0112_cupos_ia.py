@@ -82,10 +82,57 @@ class TheModel(Base):
         self.assertEqual(operator.steps_left(CFG, "crit", who="user:alice"), 10)
         self.assertEqual(operator.steps_left(CFG, "crit"), 30)
 
+    def test_many_networks_together_leave_the_model_for_what_happens_inside(self):
+        nets = [f"ip:198.51.{i}.0/24" for i in range(8)]
+        for i in range(20):                                       # la mitad de 40, entre muchas
+            self.ask(nets[i % 8])
+        with self.assertRaises(engine.BudgetExhausted) as c:
+            self.ask("ip:192.0.2.0/24")
+        self.assertIn("todo lo que viene de la red", str(c.exception))
+        self.assertIn("50 %", str(c.exception))
+        for i in range(8):                                        # lo crítico de fuera, además, la reserva
+            self.ask(f"ip:203.0.{i}.0/24", "critical")
+        with self.assertRaises(engine.BudgetExhausted):
+            self.ask("ip:192.0.2.0/24", "critical")
+        self.ask("user:alice")
+        self.ask("user:alice", "critical")
+        self.assertEqual(usage.day()["net"]["calls"], 28)
+        self.assertEqual([(e["tier"], e["sev"]) for e in self.records], [("net", "med")])
+        self.assertFalse(usage.hard_state(CFG, "decision", who="ip:192.0.2.0/24")["allowed"])
+        self.assertTrue(usage.hard_state(CFG, "decision", who="user:bob")["allowed"])
+
+    def test_what_is_in_flight_from_the_network_counts_too(self):
+        live = [{"who": "ip:198.51.1.0/24", "tokens": 5, "usd": 1.0}, {"who": "user:bob", "tokens": 7}]
+        self.assertEqual(usage.of_net({}, live, "ip:1.2.3.0/24"), {"calls": 1, "tokens": 5, "usd": 1.0})
+        self.assertIsNone(usage.of_net({}, live, "user:bob"))
+
+    def test_the_steps_the_actions_and_the_text_leave_room_too(self):
+        for i in range(20):
+            operator._take_step(who=f"ip:198.51.{i}.0/24")
+        self.assertEqual(operator.steps_left(CFG, "high", who="ip:192.0.2.0/24"), 0)
+        self.assertEqual(operator.steps_left(CFG, "crit", who="ip:192.0.2.0/24"), 8)
+        self.assertGreater(operator.steps_left(CFG, "high", who="user:bob"), 0)
+        cfg = {"llm_daily_budget": 40}
+        for i in range(20):
+            guard._spend_budget({f"ip:198.51.{i}.0/24"})
+        self.assertFalse(guard._actors_budget_left(cfg, {"ip:192.0.2.0/24"}))
+        self.assertTrue(guard._actors_budget_left(cfg, {"ip:192.0.2.0/24", "user:bob"}))
+        self.assertTrue(guard._actors_budget_left(cfg, {"user:bob"}))
+        cfg = {"ai": {"shadow": False, "level": {"crit": 3}, "max_actions_per_hour": 10}}
+        for i in range(5):
+            autonomy.note_action(who=f"ip:198.51.{i}.0/24")
+        v, cert = {"verdict": "threat", "action": "contain", "confidence": 95}, {"value": 99, "trusted_cited": 3}
+        got = {w: autonomy.decide(v, cert, "reverse_shell", "crit", {"who": w}, cfg)["action"]
+               for w in ("ip:192.0.2.0/24", "user:bob")}
+        self.assertEqual(got, {"ip:192.0.2.0/24": "escalate", "user:bob": "contain"})
+
     def test_a_network_origin_is_charged_to_its_address(self):
         f = {"kind": "auth_bruteforce", "target": {"ip": "2001:db8:1:2::9", "user": "bob"}}
-        self.assertEqual(response.actor_spender(f), "ip:2001:db8:1:2::/64")
-        self.assertEqual(operator.who_of({"lead": (f, {})}), "ip:2001:db8:1:2::/64")
+        self.assertEqual(response.actor_spender(f), "ip:2001:db8:1::/48")
+        self.assertEqual(operator.who_of({"lead": (f, {})}), "ip:2001:db8:1::/48")
+        for ip in ("203.0.113.9", "203.0.113.200", "::ffff:203.0.113.7"):       # las de un mismo sitio, un solo origen
+            self.assertEqual(response.actor_spender({"kind": "port_scan", "target": {"ip": ip}}), "ip:203.0.113.0/24")
+        self.assertEqual(usage.who_text("ip:203.0.113.0/24"), "la red 203.0.113.0/24")
         self.assertEqual(operator.who_of({"lead": (f, {"actor": "user:x"})}), "user:x")
         self.assertIsNone(operator.who_of({"lead": ({"kind": "x"}, {})}))
 

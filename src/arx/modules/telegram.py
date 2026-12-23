@@ -843,11 +843,12 @@ def effective_enforce(started_with: bool | None) -> bool:
 # ── el bot, leído por otro ───────────────────────────────────────────────────
 # Telegram deja leer los mensajes de un bot a un solo programa y corta al otro con un 409. Un corte suelto puede ser de
 # Arx mismo (la conexión de antes, que Telegram aún tenía abierta): cuentan CONFLICTS en CONFLICT_WINDOW_S, o tantos en
-# un día que llegaron con la conexión bien; un webhook puesto en el bot, a la primera (Arx no usa ninguno). El aviso sale
+# CONFLICT_WEEK_S que llegaron con la conexión bien (en el estado: un reinicio no los olvida); un webhook puesto en el bot, a la primera (Arx no usa ninguno). El aviso sale
 # por todos los canales, y `arx doctor` lo dice mientras el token sea el mismo (SHARED_KEEP_S desde el último).
 CONFLICTS = 3
 CONFLICT_WINDOW_S = 600
 CONFLICT_DAY_S = 86400
+CONFLICT_WEEK_S = 7 * 86400
 START_GRACE_S = 90
 SHARED_KEEP_S = 7 * 86400
 _read_by_other: dict = {"at": [], "clean": [], "webhook": False, "started": None, "ok": False, "token": None}
@@ -858,18 +859,23 @@ def _token_mark() -> str:
     return hashlib.sha256(b"arx-bot:" + str(config.load_secrets().get("telegram_bot_token") or "").encode()).hexdigest()[:10]
 
 
-def note_poll(outcome: str, now: float | None = None, webhook: bool = False) -> bool:
+def note_poll(outcome: str, now: float | None = None, webhook: bool = False, wall: float | None = None) -> bool:
     """Cómo acabó una lectura («ok», «conflict» o «error»). True si con esta ya está claro que otro lee el bot."""
+    wall = (time.time() if now is None else now) if wall is None else wall
     now = time.monotonic() if now is None else now
     r, mark = _read_by_other, _token_mark()
     if r["token"] != mark:   # un token nuevo empieza de cero
-        r.update(at=[], clean=[], webhook=False, started=now, ok=False, token=mark)
+        kept = _load().get("polls_cut")
+        kept = kept.get("at") if isinstance(kept, dict) and kept.get("token") == mark else None
+        r.update(at=[], clean=[t for t in kept or [] if isinstance(t, (int, float))], webhook=False, started=now, ok=False,
+                 token=mark)
     if outcome != "conflict":
         r["ok"] = outcome == "ok"
         return False
     r["at"] = [t for t in r["at"] if now - t < CONFLICT_WINDOW_S] + [now]
     if r["ok"] and now - r["started"] > START_GRACE_S:   # la lectura anterior fue bien: no es la de Arx, a medias
-        r["clean"] = [t for t in r["clean"] if now - t < CONFLICT_DAY_S] + [now]
+        r["clean"] = [t for t in r["clean"] if 0 <= wall - t < CONFLICT_WEEK_S][-CONFLICTS:] + [wall]
+        _save_quiet({**_load(), "polls_cut": {"token": mark, "at": r["clean"]}})
     r["webhook"] = r["webhook"] or webhook
     return webhook or len(r["at"]) >= CONFLICTS or len(r["clean"]) >= CONFLICTS
 

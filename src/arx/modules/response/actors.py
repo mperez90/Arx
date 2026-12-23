@@ -20,6 +20,7 @@ con sus procesos: algo nuevo de ese actor se contiene otra vez.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import pwd
 import signal
@@ -66,13 +67,22 @@ def unknown(key: str | None) -> bool:
 
 
 def actor_spender(finding: dict) -> str:
-    """A la cuenta de quién va lo que cuesta juzgar este hallazgo: su actor o, si lo que hay es un origen de red, su
-    dirección (en IPv6, su /64)."""
+    """A la cuenta de quién va lo que cuesta juzgar este hallazgo: su actor o, si lo que hay es un origen de red, la red de
+    su dirección (/24; en IPv6, /48): las direcciones de un mismo sitio son un solo origen."""
     ip = (finding.get("target") or {}).get("ip") if isinstance(finding.get("target"), dict) else None
     k = ACTOR_UNKNOWN if ip and finding.get("kind") in _base.NET_ORIGIN_KINDS else actor_key(finding)
     if unknown(k):   # lo desconocido, junto: nadie reparte su gasto entre muchos nombres
-        return f"ip:{blocking._quota_key(ip)}" if ip else ACTOR_UNKNOWN
+        return f"ip:{_net_of(ip)}" if ip else ACTOR_UNKNOWN
     return k
+
+
+def _net_of(ip) -> str:
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return str(ip)
+    a = getattr(a, "ipv4_mapped", None) or a
+    return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 48}", strict=False))
 
 
 def _actor_unknown(f: dict) -> dict:

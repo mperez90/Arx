@@ -192,9 +192,19 @@ def recent_actions(now: datetime | None = None, who: str | None = None) -> list[
     return out
 
 
+def _from_net(who: str | None) -> bool:
+    from arx.ai import usage
+    return usage.from_net(who)
+
+
 def actor_cap(per_hour: int) -> int:
     """Cuántas de las acciones de la hora puede provocar un solo actor: un tercio, y al menos una."""
     return max(1, -(-per_hour // 3)) if per_hour > 0 else 0
+
+
+def net_cap(per_hour: int) -> int:
+    """Y cuántas todo lo que viene de la red, junto: la mitad, y al menos una."""
+    return max(1, per_hour // 2) if per_hour > 0 else 0
 
 
 def note_action(now: datetime | None = None, who: str | None = None) -> None:
@@ -259,6 +269,10 @@ def decide(v: dict, cert: dict, kind: str, sev: str | None, ctx: dict, cfg: dict
             from arx.ai import usage
             down(tr("already {n} automatic actions in the last hour because of {who}",
                     n=actor_cap(s["max_actions_per_hour"]), who=usage.who_text(ctx["who"])))
+        elif _from_net(ctx.get("who")) and \
+                sum(_from_net(e.get("who")) for e in recent_actions(now)) >= net_cap(s["max_actions_per_hour"]):
+            down(tr("already {n} automatic actions in the last hour because of what comes from the network",
+                    n=net_cap(s["max_actions_per_hour"])))
     if level == 0 and action == "escalate":
         action = "none"  # nivel «explica»: ni pregunta
     tier = ver.ACTION_TIER[action]
