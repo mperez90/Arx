@@ -18,11 +18,13 @@ import argparse
 import json
 import os
 import re
+import shlex
 import time
 from datetime import datetime, timezone
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import unitpath
 from arx.redact import printable
 from arx.textio import textlines, textread
 
@@ -99,15 +101,15 @@ def _events(n: int = 2000) -> list[dict]:
 
 
 def _observed_habits(days: int = 30) -> dict[tuple, int]:
-    """(unidad o contenedor, forma de la ruta) → veces que se habría denegado en los últimos días."""
+    """(ruta de la unidad o «uid:N», forma de la ruta) → veces que se habría denegado en los últimos días."""
     from arx.modules import gate
     cut = time.time() - days * 86400
     out: dict[tuple, int] = {}
     for e in _events(20000):
-        if e.get("action") not in ("would_deny", "denied") or float(e.get("at") or 0) < cut:
+        if e.get("action") not in ("would_deny", "denied", "pending") or float(e.get("at") or 0) < cut:
             continue
         w = e.get("who") or {}
-        who = w.get("unit") or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
+        who = gate.service_of(w) or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
         key = (who, gate.shape(str(e.get("path") or "")))
         out[key] = out.get(key, 0) + 1
     return out
@@ -134,7 +136,8 @@ def run(args: argparse.Namespace) -> int:
         return gaterelay.run(args.relay_set, args.relay_digest,
                              [int(x) for x in str(args.relay_probes or "").split(",") if x.strip().isdigit()][:32])
     cfg = config.load_config() or {}
-    s = gate.settings(cfg)
+    s = {**gate.settings(cfg), "learned": gate.Apart._rows(((config.read_json(gate._state_path(), {}) or {}).get("apart") or {})
+                                                           .get("habits"))}
     if cmd == "on":
         if s["mode"] != "off":
             print(tr("The gate is already on ({mode}).", mode=s["mode"]))
@@ -162,7 +165,7 @@ def run(args: argparse.Namespace) -> int:
         if habits and not args.force:
             print(tr("In prevent mode these would be denied (allow what is legitimate first, or --force):"))
             for (unit, sh), n in sorted(habits.items(), key=lambda kv: -kv[1])[:20]:
-                print(f"  {n:5}×  {printable(unit or '—')}  {printable(sh)}")
+                print(f"  {n:5}×  {printable(unitpath.label(unit) if unit else '—')}  {printable(sh)}")
             return 1
         if not _word(cfg):
             return 1
@@ -280,7 +283,8 @@ def run(args: argparse.Namespace) -> int:
         for e in evs:
             at = datetime.fromtimestamp(float(e.get("at") or 0), timezone.utc).isoformat(timespec="seconds")[:19]
             w = e.get("who") or {}
-            actor = w.get("unit") or w.get("container") or w.get("kind") or "?"
+            svc = gate.service_of(w)
+            actor = (unitpath.label(svc) if svc else None) or w.get("container") or w.get("kind") or "?"
             print(f"  {at}  {e.get('action', '?'):10}  {printable(actor)[:30]:30}  {printable(e.get('path') or '')}")
         return 0
     st = gate.status()
@@ -305,12 +309,22 @@ def run(args: argparse.Namespace) -> int:
                 print(tr("  pinned         no: {why}", why=printable(b["pin_why"])))
             if b.get("beat_why"):
                 print(tr("  heartbeat      not written: {why}", why=printable(b["beat_why"])))
+    week, wait = gate.Apart(st["apart"]) if st["configured"] == "prevent" and st.get("apart") else None, []
+    if week and week.learning():
+        wait = sorted(h for h in week.pending if not _covered(h, s))
+        day = datetime.fromtimestamp(week.until(), timezone.utc).date().isoformat()
+        print(tr("  learning       until {date}, the services outside system.slice: {n} learned, {p} waiting for you", date=day,
+                 n=len(week.habits), p=len(wait)))
+        if wait:
+            print(tr("  waiting        they run until {date}; to keep them:", date=day))
+            for unit, sh in wait[:10]:
+                print(f"    arx gate allow {shlex.quote(printable(sh))} --unit {shlex.quote(printable(unitpath.label(unit)))}")
     c = st.get("counts") or {}
     print(tr("  decided        {d} · denied {x} · would deny {w}", d=c.get("decided", 0), x=c.get("denied", 0),
              w=c.get("would_deny", 0)))
     if st.get("failed"):
         print(tr("  not marked     {f}", f="; ".join(printable(f) for f in st["failed"][:5])))
-    habits = {k: n for k, n in _observed_habits(gate.OBSERVE_DAYS).items() if not _covered(k, s)}
+    habits = {k: n for k, n in _observed_habits(gate.OBSERVE_DAYS).items() if k not in wait and not _covered(k, s)}
     if habits:
         print(tr("  would deny     {n} habit(s) in the last {d} days (arx gate log; arx gate allow …)", n=len(habits),
                  d=gate.OBSERVE_DAYS))
@@ -322,16 +336,18 @@ def _habit_rule(who: str, sh: str) -> dict:
     """La regla que permite una costumbre observada: de su servicio, o de su cuenta («uid:N», B2)."""
     if who.startswith("uid:"):
         return {"uid": int(who[4:]), "path": sh}
-    return {"unit": who, "path": sh}
+    return {"unit": unitpath.label(who), "path": sh}
 
 
 def _covered(habit: tuple, s: dict) -> bool:
-    """¿Una regla permitida ya cubre esta costumbre (unidad o «uid:N», forma)?"""
+    """¿Una regla permitida ya cubre esta costumbre (ruta de la unidad o «uid:N», forma)?"""
     from arx.modules import gate
     unit, sh = habit
     uid = int(unit[4:]) if isinstance(unit, str) and unit.startswith("uid:") else None
+    if habit in (s.get("learned") or ()):
+        return True   # la aprendió el gate (los servicios de otros slices)
     for a in s["allow"]:
-        if a.get("unit") and a["unit"] != unit:
+        if a.get("unit") and not (unit and unitpath.named(a["unit"], unit)):
             continue
         if a.get("uid") is not None and a.get("uid") != uid:
             continue
