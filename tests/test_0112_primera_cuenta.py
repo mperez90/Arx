@@ -99,6 +99,19 @@ class EachKeyAlone(_Fresh):
         self.assertTrue(any("ip_response" in e.get("what", []) for e in self.tampered()))
 
 
+    def test_a_pass_takes_what_it_covers_and_keeps_the_rest(self):
+        """Con el pase de «config set min_sev», lo escrito trae además ip_response aflojado: min_sev nuevo, ip_response
+        como estaba avalado, y se sigue avisando por él."""
+        self.setup()
+        self.assertTrue(self.login("labadmin", KEY, perm="configure", action="config set min_sev"))
+        self.write(lambda c: c.update(min_sev="crit", ip_response="off"))
+        got = self.in_force()
+        self.assertEqual(got.get("min_sev"), "crit")
+        self.assertEqual(got.get("ip_response"), "block")
+        self.watch(60)
+        self.assertTrue(any("ip_response" in e.get("what", []) for e in self.tampered()))
+
+
 class WhileSetupIsStillAsking(_Fresh):
     def test_the_gate_neither_takes_nor_tells_until_it_is_handed_over(self):
         self.gate_on()
@@ -154,6 +167,15 @@ class SetupHandsOverAtTheEnd(unittest.TestCase):
         handed = [line for line, f in calls if f == "_hand_over"]
         self.assertEqual(len(handed), 1)
         self.assertGreater(handed[0], saved)
+
+    def test_with_a_new_account_it_hands_over_once_with_the_migration_word(self):
+        self.addCleanup(setattr, setup, "_MIGRATION_WORD", setup._MIGRATION_WORD)
+        with mock.patch.object(selfprotect, "adopt_accounts", return_value=None) as adopt:
+            setup._MIGRATION_WORD, setup._HAND_OVER = "palabra", True
+            setup._hand_over()
+            setup._hand_over()
+        adopt.assert_called_once_with("palabra")
+        self.assertFalse(setup._HAND_OVER)
 
     def test_nothing_is_handed_over_without_a_new_account(self):
         with mock.patch.object(selfprotect, "adopt_accounts", side_effect=AssertionError("no")):
