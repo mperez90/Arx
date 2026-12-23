@@ -632,6 +632,50 @@ class TheSetListsTheKeys(_Signed):
         self.k.sec_state = "off"                      # sin conjunto que esperar (protección apagada, sin LSM bpf)
         self.assertEqual(len(self.k.signer.seed(gatesign.WITNESS)), 32)
 
+    def test_a_starting_gate_opens_no_key_file_until_its_first_turn_or_its_set(self):
+        state = Path(os.environ["ARX_STATE_DIR"])
+        self.pid = GUARD
+        logchain.append(state / "incidents.jsonl", {"kind": "incident", "sev": "low"})
+        for name in (gatesign.WITNESS, gatesign.NODE):
+            self.k.signer.seed(name)
+        node = self.k.signer.cache[gatesign.NODE]
+        self.k.signer.close()
+        opened, real_open = [], os.open
+
+        def watch(path, *a, **kw):
+            if os.path.basename(str(path)) in gatesign.KEY_FILES:
+                opened.append(os.path.basename(str(path)))
+            return real_open(path, *a, **kw)
+        self.k.signer = gatesign.Signer(self.k, starting=True)    # recién arrancado: aún sin su primer repaso
+        self.k.sec, self.k.sec_state = None, "off"
+        self.k.signer.cache[gatesign.NODE] = node               # una que tuviera en memoria y desaparece
+        (state / "node.key").unlink()
+        with mock.patch.object(os, "open", watch):
+            for req in ({"op": "sign_keys"}, {"op": "lc_state"}, {"op": "lc_sign_start", "ep": 1},
+                        {"op": "lc_check", "data": {"bodies": []}}):
+                self.assertEqual(self.ask(req).get("why"), "waiting", req)
+            self.k.signer.tick()                                # ni repone ni mira temporales
+            self.k.sec_state = "waiting"                        # su primer repaso: el conjunto se lo pasarán
+            self.k.signer.note_held()
+            self.assertEqual(self.ask({"op": "sign_keys"}).get("why"), "waiting")
+            self.k.signer.tick()
+        self.assertEqual(opened, [])
+        self.assertFalse((state / "node.key").exists())
+        self.k.sec_state = "off"                                # sin conjunto que esperar (protección apagada)
+        self.assertTrue(self.ask({"op": "sign_keys"})["ok"])
+        self.assertTrue(self.ask({"op": "lc_state"})["ok"])
+
+    def test_the_gate_starts_its_signer_as_starting(self):
+        import ast
+        from arx.modules import gate
+        with open(gate.__file__, encoding="utf-8", newline="\n") as f:
+            tree = ast.parse(f.read())
+        made = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "Signer"]
+        self.assertGreaterEqual(len(made), 2)
+        for call in made:
+            self.assertIn(("starting", True), [(k.arg, getattr(k.value, "value", None)) for k in call.keywords])
+
     def test_walkers_of_the_state_leave_them_alone(self):
         for name in gatesign.KEY_FILES:
             self.assertTrue(statefile._guarded_name(name), name)

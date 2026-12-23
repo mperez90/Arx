@@ -2747,7 +2747,7 @@ def _verifier_only(cfg: dict | None) -> int:
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
     from arx.modules import gatesign
-    keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
+    keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
         keeper.signer.close()
         keeper.abandon()
@@ -3065,7 +3065,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
         from arx.modules import gatesign
-        keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
+        keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket

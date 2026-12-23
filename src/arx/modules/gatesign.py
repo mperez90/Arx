@@ -404,8 +404,10 @@ def seen_statement(code: str, pub: str, pin: str, host: str, seen) -> bytes:
 class Signer:
     """In the gate: the five keys, and what it signs (or opens) for whom."""
 
-    def __init__(self, keeper=None):
+    def __init__(self, keeper=None, starting: bool = False):
         self.keeper = keeper
+        # el gate que arranca, hasta su primer repaso (note_held): aún no sabe si le van a pasar un conjunto
+        self.starting = bool(starting)
         self.lock = threading.RLock()
         self.cache: dict[str, bytes] = {}
         self.waiting: str | None = None
@@ -567,6 +569,8 @@ class Signer:
         from arx.modules import logchain
         for _ in range(len(self._retiring)):   # los de ahora (otro hilo puede añadir uno: va a la vuelta siguiente)
             logchain._retire(*self._retiring.pop(0))
+        if self.waiting_for_set():
+            return      # sin registrar aún: ni se repone nada (iría fuera del conjunto) ni se abre un temporal suyo
         if not self._other_gate():   # O1: en cada vuelta (uno reciente se mira otra vez cuando ya no lo es)
             sec = self._sec()
             # el primer repaso con su conjunto, también los recientes: lo que dejó a medias un gate que ya no está
@@ -629,11 +633,12 @@ class Signer:
                 return got
             path = config.state_dir() / FILES[name]
             created = False
+            if self.waiting_for_set():
+                self.waiting = name
+                raise Waiting(name)   # sin registrar aún, el núcleo le negaría abrirla; una nueva iría fuera del conjunto
             try:
                 key = _read_hex(path)
             except FileNotFoundError:
-                if self.waiting_for_set():
-                    raise Waiting(name) from None   # una llave nueva iría fuera del conjunto que la guarda
                 key = _create_hex(path, self.guard_new, unguard=self.released)
                 created = True
             except PermissionError:
@@ -668,10 +673,13 @@ class Signer:
 
     def waiting_for_set(self) -> bool:
         """Does this gate wait for the pinned set that guards the keys (handed over by the guardian or the relay)? Then
-        it makes no new key: it would be outside the set. Without the BPF LSM or with self-protection off there is no
-        set to wait for."""
-        return str(getattr(self.keeper, "sec_state", "") or "").startswith("waiting") and \
-            getattr(self.keeper, "sec", None) is None
+        it neither opens a key file (the kernel refuses it to a gate not registered yet) nor makes a new key (it would
+        be outside the set). Also while it starts, before its first turn tells it. Without the BPF LSM or with
+        self-protection off there is no set to wait for."""
+        k = self.keeper
+        if k is None or getattr(k, "sec", None) is not None:
+            return False
+        return self.starting or str(getattr(k, "sec_state", "") or "").startswith("waiting")
 
     def pub(self, name: str) -> str:
         seed = self.seed(name)
@@ -685,7 +693,9 @@ class Signer:
         return {n: self.pub(n) for n in (WITNESS, NODE, X25519)}
 
     def note_held(self) -> None:
-        """The gate starts: what is already there is now the gate's (its public halves recorded, nothing created)."""
+        """The gate starts: what is already there is now the gate's (its public halves recorded, nothing created). From
+        here, after its first turn, the gate knows whether it waits for a set (waiting_for_set)."""
+        self.starting = False
         for name in (WITNESS, NODE, X25519):
             if os.path.exists(config.state_dir() / FILES[name]):
                 try:
@@ -748,6 +758,8 @@ class Signer:
 
     # the answers
     def answer(self, op: str, req: dict, pid) -> dict:
+        if op.startswith("lc_") and self.waiting_for_set():
+            return {"ok": False, "why": "waiting"}   # las llaves del registro: tampoco se abren antes del conjunto
         try:
             return self._answer(op, req, pid)
         except (Waiting, PermissionError):
@@ -795,8 +807,6 @@ class Signer:
         role = self.role(pid)
         if role is None or (role == STOP and op not in STOP_OPS):
             return {"ok": False, "why": "who"}   # lo que mueve o rehace llaves, solo el guardián
-        if op in ("lc_genesis", "lc_rekey", "lc_sign_start") and self.waiting_for_set():
-            return {"ok": False, "why": "waiting"}   # llaves nuevas del registro, solo con el conjunto que las guarda
         out = logchain.gate_op(op, _content(req))
         if op in ("lc_genesis", "lc_rekey") and out.get("ok") and not self._lc_own():
             return {"ok": False, "why": "replaced"}   # M1b: lo que hay en su ruta no es lo que escribió el gate
