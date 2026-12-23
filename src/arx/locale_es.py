@@ -10891,6 +10891,10 @@ ES = {
         'el programa yara falló',
     'the yara program ran out of time':
         'al programa yara se le acabó el plazo',
+    'the yara program was killed by a signal':
+        'el programa yara murió por una señal',
+    'the yara program died or ran out of time on this file: without its verdict, this file is not declared clean':
+        'el programa yara murió o se quedó sin tiempo con este fichero: sin su veredicto, no se da por limpio',
     "{c} no longer acts as the account {name}":
         "{c} ya no actúa como la cuenta {name}",
     "{c} no longer acts as the account {name}.":

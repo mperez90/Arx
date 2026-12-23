@@ -151,9 +151,19 @@ class InScan(unittest.TestCase):
         self.yara_bin.stop()
         calls = []
 
-        def run(argv, **k):
-            calls.append((argv, k.get("executable"), k.get("env"), k.get("preexec_fn")))
-            return mock.Mock(returncode=0, stdout="n0:Webshell_Eval /proc/self/fd/9\n", stderr="")
+        class Proc:   # el Popen de yara: su salida, un código 0 y sin terminal
+            def __init__(self, argv, **k):
+                calls.append((argv, k))
+                self.pid = 999999
+                r, w = os.pipe()
+                os.write(w, b"n0:Webshell_Eval /proc/self/fd/9\n")
+                os.close(w)
+                r2, w2 = os.pipe()
+                os.close(w2)
+                self.stdout, self.stderr = os.fdopen(r, "rb"), os.fdopen(r2, "rb")
+
+            def wait(self):
+                return 0
 
         given = []
 
@@ -166,16 +176,22 @@ class InScan(unittest.TestCase):
                 mock.patch.object(yara.os, "memfd_create", create=True), \
                 mock.patch.object(yara.os, "setresuid", create=True), \
                 mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara.os, "uname", lambda: mock.Mock(machine="x86_64")), \
+                mock.patch.object(yara.os, "waitid", lambda *a: object()), \
+                mock.patch.object(yara.os, "killpg", lambda pg, s: None), \
+                mock.patch.object(yara, "free_uid", lambda: 1900000000), \
                 mock.patch.object(yara, "_memfd", memfd), \
-                mock.patch.object(yara.subprocess, "run", run):
+                mock.patch.object(yara.subprocess, "Popen", Proc):
             got = yara.hits(b"<?php eval($_POST[x]);", 22, str(self.shell))
         self.yara_bin.start()
         self.assertEqual([h["rule"] for h in got], ["yara:Webshell_Eval"])
-        argv, exe, env, pre = calls[0]
+        argv, k = calls[0]
         self.assertEqual(argv[0], "/usr/bin/yara")                    # el del sistema, por su ruta
         self.assertNotIn(str(self.shell), argv)                       # nunca la ruta del fichero
-        self.assertEqual(env["PATH"], yara.runcmd.SYSTEM_PATH)
-        self.assertIs(pre, yara._unprivileged)
+        self.assertEqual(k["env"]["PATH"], yara.runcmd.SYSTEM_PATH)
+        self.assertTrue(callable(k["preexec_fn"]))                    # sin privilegios
+        self.assertIs(k["stdin"], yara.subprocess.DEVNULL)            # B1: sin la terminal
+        self.assertTrue(k["start_new_session"])
         self.assertEqual(given[-1], b"<?php eval($_POST[x]);")         # lo que juzga es lo que leyó Arx
 
 
