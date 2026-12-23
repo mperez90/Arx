@@ -32,7 +32,7 @@ from arx.modules import bpflsm, kshield  # noqa: E402
 OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_size": 80, "i_generation": 88,
        "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
-       "d_flags": 4, "dcache_disconnected": 0x20}
+       "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16}
@@ -110,6 +110,11 @@ class VM:
                 r[dst] = r[dst] | r[src]
             elif op == 0x44:                                  # or de 32 bits: lo de arriba, a cero
                 r[dst] = (r[dst] | (imm & 0xFFFFFFFF)) & 0xFFFFFFFF
+            elif op == 0x54:                                  # and de 32 bits
+                r[dst] = (r[dst] & (imm & 0xFFFFFFFF)) & 0xFFFFFFFF
+            elif op in (0x16, 0x56):                          # jeq32 / jne32 con inmediato
+                if ((r[dst] & 0xFFFFFFFF) == (imm & 0xFFFFFFFF)) == (op == 0x16):
+                    pc += off
             elif op == 0x57:
                 r[dst] = r[dst] & simm
             elif op == 0x67:
@@ -236,7 +241,11 @@ class Fs:
         f = self.vm.alloc(64)
         self.vm.put(f + OFF["f_mode"], 4, mode)
         self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, d)
+        self.vm.put(f + OFF["f_inode"], 8, self.vm.get(d + OFF["d_inode"], 8))
         return f
+
+    def ioctl(self, d, cmd):
+        return self.call("vt_ioctl", self.file(d, 0x3), cmd, 0)
 
     def open(self, d, write=True):
         """open() de un fichero que ya estaba (para escribir, o solo para leer)."""
@@ -672,6 +681,41 @@ class TheTreeRootAndDepth(unittest.TestCase):
         self.reparent(fs, old, new)
         fs.vm.put(dst + OFF["d_inode"], 8, fs.vm.get(old + OFF["d_inode"], 8))
         self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
+
+
+class Ioctls(unittest.TestCase):
+    SWAP_BOOT, SEC_TRIM, MOVE_EXT, SWAPEXT, SNAP_DESTROY = 0x6611, 0x4018F514, 0xC028660F, 0xC0C0586D, 0x5000940F
+
+    def test_an_ioctl_that_replaces_a_files_content_counts_as_writing_it(self):
+        fs = Fs()
+        self.assertEqual(fs.ioctl(fs.dentry(fs.tree), self.SWAP_BOOT), 0)
+        self.assertEqual(fs.ioctl(fs.dentry(fs.tree), self.SEC_TRIM), 0)
+        self.assertEqual(fs.spent(), 2)
+        fs.ioctl(fs.dentry(fs.outside), self.SEC_TRIM)
+        fs.ioctl(fs.dentry(fs.tree), 0x5401)                  # TCGETS: nada
+        fs.ioctl(fs.dentry(fs.tree), 0x40049409)              # FICLONE: pasa por file_permission
+        self.assertEqual(fs.spent(), 2)
+
+    def test_an_ioctl_with_the_other_file_in_its_arguments_counts_on_a_tree_filesystem(self):
+        fs = Fs(budget=2)
+        got = [fs.ioctl(fs.dentry(fs.outside), c) for c in (self.SWAPEXT, self.MOVE_EXT, self.SWAPEXT)]
+        self.assertEqual(got, [0, 0, -bpflsm.EPERM])          # cualquier fichero de ese disco
+        other = Fs()
+        other.vm.maps[15].clear()                             # un disco sin árbol
+        self.assertEqual(other.ioctl(other.dentry(other.outside), self.MOVE_EXT), 0)
+        self.assertEqual(other.spent(), 0)
+
+    def test_destroying_a_subvolume_on_a_tree_filesystem_goes_only_with_a_window(self):
+        fs = Fs()
+        self.assertEqual(fs.ioctl(fs.dir(fs.outside), self.SNAP_DESTROY), -bpflsm.EPERM)   # puede ir por id
+        self.assertEqual(fs.dir_notes(), (1, 0))
+        self.assertEqual(fs.spent(), 0)
+        fs.window(300)
+        self.assertEqual(fs.ioctl(fs.dir(fs.tree), self.SNAP_DESTROY), 0)
+        self.assertEqual(fs.dir_notes(), (1, 1))
+        other = Fs()
+        other.vm.maps[15].clear()
+        self.assertEqual(other.ioctl(other.dir(other.outside), self.SNAP_DESTROY), 0)
 
 
 class TheTreeStays(unittest.TestCase):

@@ -729,7 +729,7 @@ TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_
                "bpf_lsm_socket_accept", "bpf_lsm_sk_free_security", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
                "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_lsm_file_open",
                "bpf_lsm_mmap_file", "vfs_mkdir", "bpf_lsm_file_permission", "bpf_lsm_inode_link",
-               "bpf_lsm_file_mprotect", "do_page_mkwrite")
+               "bpf_lsm_file_mprotect", "do_page_mkwrite", "bpf_lsm_file_ioctl")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
@@ -851,8 +851,23 @@ VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename
                   "vt_perm": ("bpf_lsm_file_permission", "perm", 0),
                   "vt_mmap": ("bpf_lsm_mmap_file", "mmap", 0),
                   "vt_mprotect": ("bpf_lsm_file_mprotect", "mprotect", 0),
+                  "vt_ioctl": ("bpf_lsm_file_ioctl", "ioctl", 0),
                   "vt_link": ("bpf_lsm_inode_link", "link", 0)}
 VM_SHARED = 0x8
+# ioctl que cambian el contenido de un fichero sin pasar por file_permission, o borran un subvolumen entero:
+# (dirección | tipo | número, sin el tamaño). Sobre el propio fichero: como escribirlo. Los que intercambian o mueven
+# bloques entre dos ficheros (uno de ellos en sus argumentos): uno por llamada en un sistema de ficheros con árbol.
+# Borrar un subvolumen en un sistema de ficheros con árbol: como una carpeta que sale (puede ir por id, desde cualquier
+# carpeta).
+IOC_MASK = 0xC000FFFF
+IOC_ON_FILE = (0x00006611,            # EXT4_IOC_SWAP_BOOT
+               0x4000F514)            # F2FS_IOC_SEC_TRIM_FILE
+IOC_ON_FS = (0xC000660F,              # EXT4_IOC_MOVE_EXT
+             0xC000586D,              # XFS_IOC_SWAPEXT
+             0x40005881, 0x40005883,  # XFS_IOC_EXCHANGE_RANGE, XFS_IOC_COMMIT_RANGE
+             0xC000F509)              # F2FS_IOC_MOVE_RANGE
+IOC_SUBVOL = (0x4000940F, 0x4000943F,  # BTRFS_IOC_SNAP_DESTROY y _V2
+              0x4000BC11)             # BCH_IOCTL_SUBVOLUME_DESTROY
 VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
 VT_TREES_MAX = 32
 VT_RECENT_S = 600                 # lo creado en los últimos 10 min no cuenta (temporales, lo que se está creando)
@@ -1179,10 +1194,16 @@ def _vt_dir_out(off: dict, fds: dict, src: int = 1, dst: int = 3, outside: str =
         b.ldx_dw(7, 6, 8 * dst), b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, "dirin_done"),
         *_vt_unrecent(off, fds),
         "dirin_done", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 0), ("ja", "tree"),
-        "dirout", *_vt_window(off, fds, "dirok", "dirno"),
-        *(["dirok", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 2), ("ja", "tree")]
-          if _vt_window_ready(off, fds) else []),
-        "dirno", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 1), ("ja", "tree")]
+        *_vt_dirout(off, fds)]
+
+
+def _vt_dirout(off: dict, fds: dict) -> list:
+    """«dirout»: algo sale de un árbol (su id en VT_SRC_TREE). Con la ventana de la sesión, a contar uno y apuntarlo;
+    sin ella, a negarlo y apuntarlo."""
+    return ["dirout", *_vt_window(off, fds, "dirok", "dirno"),
+            *(["dirok", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 2), ("ja", "tree")]
+              if _vt_window_ready(off, fds) else []),
+            "dirno", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 1), ("ja", "tree")]
 
 
 def _vt_mkdir_program(off: dict, fds: dict) -> bytes:
@@ -1240,6 +1261,23 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
         out += [b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"), b.ldx_dw(1, 7, off["d_inode"]),
                 ("jeq_imm", 1, 0, "allow"), ("ja", "sdir"),
                 *_vt_dir_out(off, fds, src=0, dst=2, outside="allow", recent="allow")]
+    elif kind == "ioctl":   # file_ioctl(file, cmd, arg)
+        out += [b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"), b.ldx_dw(2, 6, 8),
+                b.insn(0x54, 2, 0, 0, IOC_MASK - (1 << 32))]               # and de 32 bits: sin el tamaño
+        out += [("jeq32_imm", 2, c, "ioc_file") for c in IOC_ON_FILE]
+        out += [("jeq32_imm", 2, c, "ioc_fs") for c in IOC_ON_FS]
+        out += [("jeq32_imm", 2, c, "ioc_sub") for c in IOC_SUBVOL]
+        out += [("ja", "allow"),
+                "ioc_file", *_vt_write_candidate(off, fds),
+                # el sistema de ficheros del fichero, si tiene árbol (su id en vsb): cuenta uno, o sale un subvolumen
+                "ioc_fs", b.mov_imm(9, 0), ("ja", "ioc_sb"),
+                "ioc_sub", b.mov_imm(9, 1),
+                "ioc_sb", b.ldx_dw(1, 6, 0), b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, "allow"),
+                b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, "allow"), b.ldx_w(2, 2, off["s_dev"]),
+                b.stx_w(10, 2, -16), b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10), b.add_imm(2, -16),
+                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), ("jeq_imm", 9, 0, "hit"),
+                b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE), ("ja", "dirout"),
+                *_vt_dirout(off, fds)]
     elif kind in ("mprotect", "mkwrite"):
         # mprotect(PROT_WRITE) de una proyección compartida de un fichero (file_mprotect), o la primera escritura en
         # una página limpia de una (fentry de do_page_mkwrite): como escribir
