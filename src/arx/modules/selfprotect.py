@@ -2,14 +2,17 @@
 
 Tres paredes, de la más barata a la del núcleo:
 
-  · systemd: `RefuseManualStop=yes` en un drop-in de arx.service: `systemctl stop|restart arx` se niega para todos.
-    Solo lo quita `arx protect off` (con tu palabra), o el paquete al actualizarse (y lo vuelve a poner).
-  · El guardián decide su SIGTERM: solo se va si es un apagado del sistema, una actualización del paquete de Arx en
-    curso o una ventana abierta con tu palabra. Si no, lo anota, avisa y sigue.
+  · systemd: `RefuseManualStop=yes` en un drop-in de arx.service, arx-gate.service y arx-dnsearly.service:
+    `systemctl stop|restart` de cualquiera de ellos se niega para todos. Solo lo quita `arx protect off` o la ventana de
+    `arx protect unlock` (con tu palabra), o el paquete al actualizarse (y lo vuelve a poner).
+  · El guardián, el gate y el vigía deciden su SIGTERM: solo se van si es un apagado del sistema, una actualización
+    del paquete de Arx en curso (o su retirada con permiso) o una ventana abierta con tu palabra. Si no, lo anotan,
+    avisan y siguen.
   · El núcleo (eBPF-LSM, donde el LSM `bpf` está activo: Debian 13 y RHEL 9 lo traen; Ubuntu lo añade al arranque):
     nadie fuera de Arx le manda una señal ni se le adjunta con ptrace. systemd conserva lo que necesita: su SIGTERM
-    (el guardián decide), todo al gate (si se cuelga debe poder reiniciarlo) y todo al guardián durante un apagado o
-    si lleva más de 14 min sin barrer (su vigía tiene que poder reiniciarlo). Lo carga y lo mantiene arx-gate.
+    (cada proceso decide) y todo durante un apagado o con el guardián más de 14 min sin barrer (su vigía tiene que
+    poder reiniciarlo). Un gate colgado se va él solo antes de su WatchdogSec y systemd lo vuelve a arrancar. Lo carga
+    y lo mantiene arx-gate.
 
 La palabra: `arx protect unlock|off` la manda al gate por un socket de root (/run/arx/gate.sock); el gate la verifica
 con la huella que cargó al arrancar y abre la ventana en el núcleo. El guardián solo acepta una ventana abierta con la
@@ -49,6 +52,10 @@ DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refu
 DROPIN_DNS = "/etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"
 DROPIN_DNS_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx-dnsearly` is refused. To lift it:  arx protect "
                    "off\n[Unit]\nRefuseManualStop=yes\n")
+# el gate, igual
+DROPIN_GATE = "/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf"
+DROPIN_GATE_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx-gate` is refused. To lift it:  arx protect "
+                    "off\n[Unit]\nRefuseManualStop=yes\n")
 # las unidades de Arx que el núcleo protege y su papel (el vigía del DNS, como el guardián: systemd le manda SIGTERM y
 # él decide; lo demás, solo en un apagado)
 PROTECTED_UNITS = (("arx.service", 1), ("arx-gate.service", 2), ("arx-dnsearly.service", 3))   # bpflsm.ROLE_*
@@ -82,6 +89,7 @@ PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "a
              "unattended-upgrade", "packagekitd")
 
 
+PACKAGE_STOP_S = 300.0     # lo que vale el aviso del guardián de que se va por el paquete de Arx (para el gate)
 GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pidió (revisión 0.1.2, S5)
 # A qué operación se puede aplicar un pase (S5, C7): el pase lleva la acción que la persona pidió (o FIRMÓ, con una
 # llave) y cada uso que la consume tiene que ser de su clase. Un pase para «config set lang» no abre la ventana ni da
@@ -1110,7 +1118,7 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
                 if name in files:
                     try:   # los topes, con el rol que pid 1 puede tocar: systemd los vuelve a aplicar (bpflsm)
                         out[os.stat(os.path.join(dirpath, name)).st_ino] = \
-                            bpflsm.ROLE_GATE if name in bpflsm.CG_ATTR_FILES else role
+                            bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
                     except OSError:
                         continue
     for name in ("cgroup.kill", "cgroup.freeze"):
@@ -1129,7 +1137,7 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
         for name in (n for n in bpflsm.CG_ATTR_FILES if n not in skip):
             try:
-                out.setdefault(os.stat(os.path.join(d, name)).st_ino, bpflsm.ROLE_GATE)
+                out.setdefault(os.stat(os.path.join(d, name)).st_ino, bpflsm.ROLE_LIMITS)
             except OSError:
                 continue
         up = os.path.dirname(d)
@@ -1272,7 +1280,8 @@ def _own_stop_post(value: str) -> bool:
 def unit_foreign(unit: str) -> tuple[list[str], list[str]]:
     """(drop-ins, órdenes Exec*) de una unidad de Arx que Arx no puso (verificación final N3)."""
     sh = _systemd_show(unit, ("DropInPaths",) + UNIT_EXEC_PROPS)
-    own = {"arx.service": (DROPIN,), "arx-dnsearly.service": (DROPIN_DNS,)}.get(unit, ())
+    own = {"arx.service": (DROPIN,), "arx-dnsearly.service": (DROPIN_DNS,),
+           "arx-gate.service": (DROPIN_GATE,)}.get(unit, ())
     # solo los de la unidad o de un prefijo de ella (arx.service.d, arx-.service.d): los de todo servicio (service.d,
     # p. ej. el 10-timeout-abort.conf de Fedora) no son contra Arx; si meten una orden Exec*, se ve abajo igual
     dropins = [d for d in (sh.get("DropInPaths") or "").split()
@@ -1671,6 +1680,7 @@ class Keeper:
         self.bodies = threading.BoundedSemaphore(BODIES_MAX)
         self.grants: dict = {}
         self.permits: dict = {}
+        self.package_stop_until = 0.0   # hasta cuándo vale lo que dijo el guardián al irse por el paquete de Arx
         self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
         self.started = time.time()
         self.files: dict = {}        # lo último autenticado de cada fichero vigilado (WATCHED)
@@ -3030,6 +3040,7 @@ class Keeper:
             try:
                 with self.creating():
                     self.sg = bpflsm.SelfGuard()
+                self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
                 self.why = None
                 print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
                       flush=True)
@@ -4022,6 +4033,14 @@ class Keeper:
         self._accept_thread = t
         return True
 
+    def alive(self) -> None:
+        """Cada vuelta del bucle del gate: sigue vivo (bpflsm.SelfGuard.gate_alive). Colgado, systemd puede con él."""
+        if self.sg is not None:
+            try:
+                self.sg.gate_alive()
+            except OSError as _err:
+                vitals.swallowed("selfprotect.Keeper.alive", _err)
+
     def accept_ok(self) -> bool:
         """Para el vigía de systemd: ¿sigue vivo el hilo que acepta? Si murió se vuelve a arrancar; si ni así, el gate
         deja de latir y systemd lo reinicia (vivo pero sordo, nadie podía autorizar nada)."""
@@ -4365,6 +4384,13 @@ class Keeper:
             reply = self._unlock_until(0.0, pid, "lock")
         elif op == "forget_dns_watch":
             reply = self._forget_dns_watch()
+        elif op == "package_stop" and is_service(pid):
+            # el guardián se va por una transacción del paquete de Arx que él comprobó (la versión firmada, o el permiso
+            # de una cuenta para bajar de versión o quitar Arx): el gate, que no lanza procesos para leerla, se va
+            # después por la misma, mientras dure
+            with self.state_lock:
+                self.package_stop_until = time.monotonic() + PACKAGE_STOP_S
+            reply = {"ok": True}
         elif op == "shutdown" and is_service(pid):
             # el apagado que dice el guardián, comprobado aquí (los trabajos de systemd, o PID 1 ya es systemd-shutdown):
             # solo con un apagado de verdad gana systemd poder sobre Arx; con uno que ya lleva SHUTDOWN_STUCK_S (esos
@@ -7407,6 +7433,11 @@ class StopPolicy:
                 guardian_leave_secrets(why)
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("selfprotect.StopPolicy.leave", _err)
+            if why == "package":
+                try:    # el gate se va por la misma transacción, que él no puede leer (no lanza procesos)
+                    ask_gate({"op": "package_stop"}, timeout=2.0)
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("selfprotect.StopPolicy.leave", _err)
             hook = self.on_leave
             exit_now(0, self._leave_budget(), first=(lambda: hook(why)) if hook is not None else None)
 
@@ -7481,18 +7512,75 @@ def poll_stop() -> None:
             vitals.swallowed("selfprotect.poll_stop", _err)
 
 
+class GateStopPolicy(StopPolicy):
+    """El SIGTERM del gate, como el del guardián: se va con un apagado del sistema, con una transacción del paquete de
+    Arx en curso que el guardián comprobó al irse (la versión firmada, o el permiso de una cuenta para bajar de versión
+    o quitar Arx: package_stop) o con la ventana abierta (la de este gate). Lo decide con lo suyo, en el propio proceso
+    (el Keeper), sin lanzar procesos. Sin la autoprotección al arrancar, se va siempre. Al irse no sale aquí: pide la
+    parada ordenada del gate (`on_leave`), que suelta sus grupos en orden."""
+
+    def __init__(self, keeper, cfg: dict | None, record=None, on_leave=None):
+        super().__init__(cfg, record=record, live_settings=False, unit="arx-gate.service", on_leave=on_leave)
+        self.keeper = keeper
+
+    def decide(self) -> str | None:
+        self.why_refused = None
+        self.undecided = False
+        if not settings(self.cfg)["enabled"]:
+            return "off"
+        down = (self.shutdown or shutting_down)()
+        self.undecided = down is None
+        if down:
+            stuck = getattr(self.keeper, "_still_stuck", None)
+            if not (callable(stuck) and stuck()):
+                return "shutdown"
+        if package_transaction() and \
+                time.monotonic() < float(getattr(self.keeper, "package_stop_until", 0.0) or 0.0):
+            # el preinst de una actualización (o el prerm de una retirada) de Arx, que el guardián comprobó al irse
+            return "package"
+        until = getattr(self.keeper, "unlocked_until", 0) or 0
+        if float(until) > time.time():
+            return "unlocked"
+        return None
+
+    def leave(self, why: str) -> None:
+        with self._leaving:
+            if self.left is not None:
+                return
+            self.left = why
+            hook = self.on_leave
+            if hook is not None:
+                hook(why)
+
+    def _refused_note(self) -> None:
+        if self.record and self.why_refused:
+            return
+        if self.record:
+            try:
+                self.record({"kind": "self_tamper", "sev": "high",
+                             "detail": tr("someone tried to stop Arx's gate without an Arx account (SIGTERM from "
+                                          "systemd: systemctl stop, restart or kill): it keeps guarding"),
+                             "why": tr("stopping the gate is what an intruder does to run what Arx would stop; to "
+                                       "stop it on purpose: arx protect unlock (with an account)")})
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.GateStopPolicy._refused_note", _err)
+
+
 # ── el drop-in de systemd ────────────────────────────────────────────────────
 def dropins() -> dict[str, str]:
     """{ruta: texto} de los drop-ins de la autoprotección."""
-    return {DROPIN: DROPIN_TEXT, DROPIN_DNS: DROPIN_DNS_TEXT}
+    return {DROPIN: DROPIN_TEXT, DROPIN_DNS: DROPIN_DNS_TEXT, DROPIN_GATE: DROPIN_GATE_TEXT}
 
 
 def _dropins_wanted() -> dict[str, str]:
-    """Los drop-ins que tocan: el del guardián siempre; el del vigía del DNS, si Arx lo instaló (dnsearly.installed)."""
-    from arx.modules import dnsearly
+    """Los drop-ins que tocan: el del guardián siempre; el del vigía del DNS, si Arx lo instaló (dnsearly.installed);
+    el del gate, si su unidad está instalada."""
+    from arx.modules import dnsearly, gate
     out = {DROPIN: DROPIN_TEXT}
     if dnsearly.installed():
         out[DROPIN_DNS] = DROPIN_DNS_TEXT
+    if os.path.exists(gate.UNIT_PATH):
+        out[DROPIN_GATE] = DROPIN_GATE_TEXT
     return out
 
 
@@ -7744,6 +7832,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("that many events while a shutdown is pending is unusual: look at what was running "
                                   "on the server then"),
                         "fp_key": f"self_tamper|rest_overflow|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_gate_stop_refused":   # el gate negó un SIGTERM de systemd sin permiso: se dice una vez por hora
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("someone tried to stop Arx's gate without an Arx account (SIGTERM from systemd: "
+                                     "systemctl stop, restart or kill): it keeps guarding"),
+                        "why": tr("stopping the gate is what an intruder does to run what Arx would stop; to stop it "
+                                  "on purpose: arx protect unlock (with an account)"),
+                        "fp_key": f"self_tamper|gate_stop|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_state_view":   # 0.1.2 · apagado: el directorio de estado, borrado con el gate en marcha
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("{path} was deleted while Arx's gate ran; the gate started again",
@@ -8474,11 +8569,14 @@ def run(args) -> int:
             print("  " + kw)
         return 0
     if cmd == "on":
+        was_on = settings(cfg)["enabled"]
         cfg.setdefault("protect", {})["enabled"] = True
         config.save_config(cfg)
-        # el guardián instala su política de SIGTERM al arrancar: se reinicia ANTES de que el drop-in lo impida
-        runcmd.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
-        runcmd.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
+        if not was_on:
+            # el guardián y el gate deciden su SIGTERM con la protección de su arranque: se reinician ANTES de que el
+            # drop-in lo impida (ya puesta, se quedan: pararlos es lo que la protección niega)
+            runcmd.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
+            runcmd.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
         ok = write_dropin()
         print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
                  "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.")
