@@ -1034,6 +1034,22 @@ def procs_checkable(off: dict) -> bool:
     return all(off.get(k) is not None for k in ("real_parent", "mm", "exe_file", "s_dev"))
 
 
+def systemd_child_ok(off: dict, task_reg: int, sdexes_fd: int, yes: str, no: str) -> list:
+    """La regla común de «systemd»: PID 1, o un hijo directo de PID 1 que sigue con un ejecutable de systemd comprobado
+    (sdexes: systemd y systemd-executor de tpmusers.allowed_exes, por inodo, dispositivo y generación). La tarea, en
+    `task_reg` (no r1-r6); salta a `yes` o a `no`. Usa r1-r6 y la pila en [-104, -88)."""
+    return [
+        ldx_w(1, task_reg, off["tgid"]),
+        ("jeq_imm", 1, 1, yes),                # PID 1
+        ldx_dw(6, task_reg, off["real_parent"]),
+        ("jeq_imm", 6, 0, no),
+        ldx_w(2, 6, off["tgid"]),
+        ("jne_imm", 2, 1, no),                 # su padre es PID 1…
+        *_exe_in(off, task_reg, sdexes_fd, no),
+        ("ja", yes),                           # …y sigue con el ejecutable de systemd
+    ]
+
+
 def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int,
                    sdexes_fd: int | None = None) -> bytes:
     """file_open: abrir PARA ESCRIBIR un fichero de control de un cgroup de Arx (su inodo, en `files`, con el rol de
@@ -1045,14 +1061,7 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
             ("jne_imm", 3, ROLE_PROCS, "cgtail"),
             call(HELPER_CURRENT_TASK_BTF),
             mov_reg(7, 0),                     # r7 = quien lo abre
-            ldx_w(1, 7, off["tgid"]),
-            ("jeq_imm", 1, 1, "allow"),        # PID 1
-            ldx_dw(6, 7, off["real_parent"]),
-            ("jeq_imm", 6, 0, "cgtail"),
-            ldx_w(2, 6, off["tgid"]),
-            ("jne_imm", 2, 1, "cgtail"),       # su padre es PID 1…
-            *_exe_in(off, 7, sdexes_fd, "cgtail"),
-            ("ja", "allow"),                   # …y sigue con el ejecutable de systemd
+            *systemd_child_ok(off, 7, sdexes_fd, "allow", "cgtail"),
             "cgtail",
             ldx_dw(8, 10, -40),                # r8 = el inodo, otra vez
         ]

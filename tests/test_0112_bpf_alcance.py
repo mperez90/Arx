@@ -227,7 +227,7 @@ def sweep() -> tuple[list, list]:
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
     run("cgfile_program procs", lambda: bpflsm.cgfile_program(off, 3, 4, 5, 6, 7))      # cgprocs (b)
     from arx.modules import cgmoves
-    run("cgmoves attach", lambda: cgmoves.attach_program(off, 3, 4))                    # cgprocs (a)
+    run("cgmoves attach", lambda: cgmoves.attach_program(off, 3, 4, 5))                    # cgprocs (a)
     for arg in (0, 1):
         run(f"mount_program arg={arg}", lambda a=arg: bpflsm.mount_program(off, 3, 4, 5, 6, 7, 8, a))
     run("arxfile", lambda: bpflsm.arxfile_program(off, 3, 4, 5))

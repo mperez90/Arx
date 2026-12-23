@@ -2,7 +2,7 @@
 
   · el programa de cgroup_attach_task deja en el ringbuf a quien se movió (si es de los vigilados: guardián, gate,
     vigía), quién lo movió y cuándo; lo demás, nada;
-  · el lector del ringbuf toma cada registro una vez, para en uno a medio escribir y salta los descartados;
+  · el registro va al ringbuf urgente del proceso (bpfring), con su tipo;
   · lo movido vuelve a su unidad (solo un proceso de Arx comprobado, solo a su unidad), y se dice quién lo movió y lo
     que tardó; quien insiste no abre una carrera y se le trata como a quien ataca la autoprotección;
   · lo que se ve fuera en el repaso (un suceso que no llegó) vuelve igual.
@@ -23,10 +23,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 from test_0112_setlinks import ByteVM  # noqa: E402
 
 from arx import cgroupfs  # noqa: E402
-from arx.modules import bpflsm, cgmoves, gate, selfprotect  # noqa: E402
+from arx.modules import bpflsm, bpfring, cgmoves, gate, selfprotect  # noqa: E402
 
 OFF = {"tgid": 0x4C0, "pid": 0x4BC}
-MAPS = {"watch": 3, "ring": 4}
+MAPS = {"watch": 3, "ring": 4, "lost": 5}
 GATE, GUARD, ROOTSH = 700, 500, 4242
 
 
@@ -38,7 +38,7 @@ class VM(ByteVM):
     def helper(self, n, r):
         if n == bpflsm.HELPER_KTIME:
             return 123_000_000
-        if n == cgmoves.HELPER_RINGBUF_OUTPUT:
+        if n == bpfring.HELPER_RINGBUF_OUTPUT:
             self.out.append(bytes(self.mem.get(r[2] + i, 0) for i in range(r[3])))
             return 0
         if n == bpflsm.HELPER_COMM:
@@ -51,12 +51,12 @@ class VM(ByteVM):
 class TheProgram(unittest.TestCase):
     def run_with(self, moved, watched):
         tables = {"watch": {struct.pack("<I", p): struct.pack("<I", role) for p, role in watched.items()}}
-        vm = VM(MAPS, tables, {"watch": 4, "ring": 4}, ROOTSH)
+        vm = VM(MAPS, tables, {"watch": 4, "ring": 4, "lost": 4}, ROOTSH)
         task, ctx = 0x6000, 0x1000
         vm.put(ctx + 16, 8, task)
         vm.put(task + OFF["tgid"], 4, moved)
         vm.put(task + OFF["pid"], 4, moved + 1)
-        self.assertEqual(vm.run(cgmoves.attach_program(OFF, MAPS["watch"], MAPS["ring"]), ctx), "allow")
+        self.assertEqual(vm.run(cgmoves.attach_program(OFF, MAPS["watch"], MAPS["ring"], MAPS["lost"]), ctx), "allow")
         return [cgmoves.parse(x) for x in vm.out]
 
     def test_a_watched_one_goes_to_the_ring_with_who_moved_it(self):
@@ -186,36 +186,6 @@ class WhoWritesProcs(unittest.TestCase):
         # cgroup.freeze de una unidad (su rol): el hijo de systemd no pasa por esto
         self.assertEqual(self.run_as(4100, parent=1, exe=SYSTEMD_INO, role=bpflsm.ROLE_GUARD), "deny")
         self.assertEqual(self.run_as(GATE, parent=1, arx_role=bpflsm.ROLE_GATE, role=bpflsm.ROLE_GUARD), "allow")
-
-
-class TheRing(unittest.TestCase):
-    def ring(self, size=64):
-        r = cgmoves.Ring.__new__(cgmoves.Ring)
-        r.page, r.mask, r.fd = 16, size - 1, -1
-        r.cons = bytearray(16)
-        r.prod = bytearray(16 + 2 * size)
-        r.size = size
-        return r
-
-    def put(self, r, pos, data, flags=0):
-        at = r.page + (pos & r.mask)
-        struct.pack_into("<II", r.prod, at, len(data) | flags, 0)
-        r.prod[at + 8:at + 8 + len(data)] = data
-        return pos + ((len(data) + 8 + 7) & ~7)
-
-    def test_each_record_once_stops_at_a_busy_one_and_skips_discarded(self):
-        r = self.ring()
-        pos = self.put(r, 0, b"A" * 8)
-        pos = self.put(r, pos, b"B" * 8, cgmoves.DISCARD_BIT)
-        busy = pos
-        pos = self.put(r, pos, b"C" * 8, cgmoves.BUSY_BIT)
-        struct.pack_into("<Q", r.prod, 0, pos)
-        self.assertEqual(r.drain(), [b"A" * 8])
-        self.assertEqual(struct.unpack_from("<Q", r.cons, 0)[0], busy)
-        self.assertEqual(r.drain(), [])                               # sigue a medio escribir
-        struct.pack_into("<II", r.prod, r.page + (busy & r.mask), 8, 0)
-        self.assertEqual(r.drain(), [b"C" * 8])
-        self.assertEqual(r.drain(), [])
 
 
 class _Units(unittest.TestCase):

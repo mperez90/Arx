@@ -2218,7 +2218,7 @@ _identity_seen: dict = {}
 _guard_cgmv: dict = {"moves": None, "why": None, "events": [], "insist": None, "procs": None, "lock": threading.Lock()}
 
 
-def guard_cgmoves(sync: bool = True) -> list[dict]:
+def guard_cgmoves(sync: bool = True, repass: bool = False) -> list[dict]:
     """cgprocs (a), en el guardián (cada barrido): su propio programa vigila al gate y al vigía del DNS (sus procesos
     principales comprobados) y, si alguien los saca de su cgroup, los devuelve en el acto desde su hilo (el gate hace lo
     mismo con el guardián). Devuelve lo visto desde el barrido anterior, como eventos. Con `sync`, también los que
@@ -2228,17 +2228,24 @@ def guard_cgmoves(sync: bool = True) -> list[dict]:
     if g["moves"] is None and g["why"] is None and sync:
         try:
             from arx import cgroupfs
-            mv = cgmoves.Moves()
             rel = os.path.relpath(CGROUP, CGROUP_ROOT)
             g["procs"] = cgroupfs.ProcsFiles(cgroupfs.Root(CGROUP_ROOT, clone=True),
                                              [f"{rel}/arx-gate.service", f"{rel}/arx-dnsearly.service"])
             g["insist"] = cgmoves.Insist()
-            r, w = os.pipe()
-            threading.Thread(target=cgmoves.watch_loop, args=(mv, _guard_cg_moved, threading.Event(), r),
-                             name="arx-cgmoves", daemon=True).start()
-            g.update(moves=mv, wake=(r, w))
+            g["moves"] = cgmoves.Moves(_guard_cg_moved, lambda: guard_cgmoves(repass=True))
         except Exception as e:  # noqa: BLE001 - sin el suceso, queda el repaso de cada barrido
             g["why"] = f"{type(e).__name__}: {str(e)[:160]}"
+    if repass:                         # el ringbuf urgente se llenó: el repaso, ya (lo de vuelta, en el barrido)
+        sync = False
+        for unit, role in (("arx-gate.service", bpflsm.ROLE_GATE), ("arx-dnsearly.service", bpflsm.ROLE_WATCH)):
+            main = _main_pid(unit)
+            if main is not None and is_arx(main):
+                got = cg_moved_back({"role": role, "pid": main, "by": 0, "comm": "?", "at_ns": 0},
+                                    _guard_move_back, g["insist"] or cgmoves.Insist())
+                if got is not None:
+                    with g["lock"]:
+                        g["events"].append({**got, "missed": True})
+        return []
     if sync:
         watched = {}
         for unit, role in (("arx-gate.service", bpflsm.ROLE_GATE), ("arx-dnsearly.service", bpflsm.ROLE_WATCH)):
@@ -9014,34 +9021,30 @@ class Keeper:
         if getattr(self, "cgmv", None) is not None or self.sg is None:
             return
         from arx.modules import cgmoves
+        self._cgmv_insist = cgmoves.Insist()
         try:
-            self.cgmv = cgmoves.Moves(watch_fd=self.sg.protect_fd)
+            self.cgmv = cgmoves.Moves(self._cg_moved, self._cg_repass, watch_fd=self.sg.protect_fd)
         except (OSError, ValueError) as e:
             self.cgmv, self.cgmv_why = None, f"{type(e).__name__}: {str(e)[:160]}"
             return
         self.cgmv_why = None
-        self._cgmv_insist = cgmoves.Insist()
-        self._cgmv_stop = threading.Event()
-        self._cgmv_wake = os.pipe()
-        t = threading.Thread(target=cgmoves.watch_loop, name="arx-cgmoves", daemon=True,
-                             args=(self.cgmv, self._cg_moved, self._cgmv_stop, self._cgmv_wake[0]))
-        try:
-            t.start()
-        except RuntimeError:
-            self._stop_cgmoves()
 
     def _stop_cgmoves(self) -> None:
         mv = getattr(self, "cgmv", None)
         if mv is None:
             return
-        self._cgmv_stop.set()
-        with contextlib.suppress(OSError):
-            os.write(self._cgmv_wake[1], b"x")
-        for fd in self._cgmv_wake:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         mv.close()
         self.cgmv = None
+
+    def _cg_repass(self) -> None:
+        """El ringbuf urgente se llenó (se perdieron sucesos): todos los procesos de Arx, repasados en el acto."""
+        sg = self.sg
+        for pid, role in list((getattr(sg, "procs", None) or {}).items()):
+            got = cg_moved_back({"role": role, "pid": pid, "by": 0, "comm": "?", "at_ns": 0}, _cg_mover[0],
+                                self._cgmv_insist)
+            if got is not None:
+                with self.lock:
+                    self.events.append({**got, "missed": True})
 
     def _cg_moved(self, ev: dict) -> None:
         """Un proceso de Arx movido de su cgroup: vuelve en el acto (cg_moved_back) y se dice quién lo movió."""

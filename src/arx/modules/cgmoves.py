@@ -5,32 +5,28 @@ del antecesor común). Lo que sí hay es el suceso: el tracepoint cgroup_attach_
 lanza en cada movimiento con la tarea movida y desde el proceso que lo hace. Cada proceso de Arx carga el suyo:
 
   · el programa mira si la tarea movida es de las que vigila (un mapa {tgid: rol}: el gate usa el de su autoprotección;
-    el guardián, uno propio con el gate) y, si lo es, deja en un ringbuf {movido, rol, quién lo movió, hilo, cuándo,
-    nombre de quien lo movió};
-  · su proceso espera en ese ringbuf (select, sin plazo: en reposo no despierta nunca) y, con un suceso, devuelve el
-    proceso a su cgroup (moverlo a su cgroup, que no está congelado, lo descongela en cgroup v2) y lo dice;
+    el guardián, uno propio con el gate y el vigía) y, si lo es, deja en el ringbuf urgente de ese proceso (bpfring,
+    KIND_CGROUP_ATTACH) {movido, rol, quién lo movió, hilo, cuándo, nombre de quien lo movió};
+  · el hilo de ese ringbuf (sin plazo: en reposo no despierta nunca) lo despacha, y el proceso lo devuelve a su cgroup
+    (moverlo a su cgroup, que no está congelado, lo descongela en cgroup v2) y lo dice. Si el ringbuf se llenó, se
+    repasan en el acto todos los procesos de Arx;
   · quien insiste (lo vuelve a sacar) no abre una carrera: se dice en crítico con su nombre y se le aplica lo de quien
     ataca la autoprotección; la vuelta sigue, como mucho una por segundo y proceso.
 """
 from __future__ import annotations
 
 import collections
-import mmap
 import os
-import select
 import struct
-import threading
 import time
 
 from arx.modules import bpflsm as b
+from arx.modules import bpfring
 
-BPF_MAP_TYPE_RINGBUF = 27
 BPF_TRACE_RAW_TP = 23
-HELPER_RINGBUF_OUTPUT = 130
 TRACEPOINT = "btf_trace_cgroup_attach_task"   # (struct cgroup *dst, const char *path, struct task_struct *, bool)
-RING_SIZE = 16 * 4096
-RECORD = struct.Struct("<IIIIQ16s")            # movido, rol, quién lo movió, hilo, ktime (ns), su nombre
-BUSY_BIT, DISCARD_BIT = 1 << 31, 1 << 30
+RECORD = struct.Struct("<IIIIIIQ16s")          # tipo, movido, rol, quién lo movió, hilo, -, ktime (ns), su nombre
+AT = -64                                       # el registro, en [r10-64, r10-16)
 INSIST_N, INSIST_S = 3, 60.0                   # tantos movimientos de quien sea en este tiempo: insiste
 BACK_EVERY_S = 1.0                             # con insistencia, una vuelta por segundo y proceso como mucho
 
@@ -42,19 +38,22 @@ def offsets(btf: b.BTF) -> dict | None:
     return out if all(v is not None for v in out.values()) else None
 
 
-def attach_program(off: dict, watch_fd: int, ring_fd: int, roles=(b.ROLE_GUARD, b.ROLE_GATE, b.ROLE_WATCH)) -> bytes:
+def attach_program(off: dict, watch_fd: int, ring_fd: int, lost_fd: int,
+                   roles=(b.ROLE_GUARD, b.ROLE_GATE, b.ROLE_WATCH)) -> bytes:
     """tp_btf de cgroup_attach_task: la tarea movida (tercer argumento), si su tgid está en `watch_fd` con uno de esos
-    roles, va al ringbuf con quién lo hizo. Siempre devuelve 0 (un tracepoint no niega nada)."""
+    roles, va al ringbuf urgente (bpfring, KIND_CGROUP_ATTACH) con quién lo hizo. Siempre devuelve 0."""
     parts = [
         b.mov_reg(6, 1),
         b.ldx_dw(7, 6, 16),                      # la tarea movida
         ("jeq_imm", 7, 0, "out"),
+        b.st_w(10, AT, bpfring.KIND_CGROUP_ATTACH),
         b.ldx_w(2, 7, off["tgid"]),
-        b.stx_w(10, 2, -48),                     # [r10-48] movido
+        b.stx_w(10, 2, AT + 4),                  # movido
         b.ldx_w(2, 7, off["pid"]),
-        b.stx_w(10, 2, -36),                     # [r10-36] el hilo
+        b.stx_w(10, 2, AT + 16),                 # el hilo
+        b.st_w(10, AT + 20, 0),
         b.ld_map_fd(1, watch_fd),
-        b.mov_reg(2, 10), b.add_imm(2, -48),
+        b.mov_reg(2, 10), b.add_imm(2, AT + 4),
         b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "out"),
         b.ldx_w(3, 0, 0),
@@ -64,16 +63,14 @@ def attach_program(off: dict, watch_fd: int, ring_fd: int, roles=(b.ROLE_GUARD, 
     parts += [
         ("ja", "out"),
         "hit",
-        b.stx_w(10, 3, -44),                     # [r10-44] su rol
+        b.stx_w(10, 3, AT + 8),                  # su rol
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32),
-        b.stx_w(10, 0, -40),                     # [r10-40] quién lo movió
+        b.stx_w(10, 0, AT + 12),                 # quién lo movió
         b.call(b.HELPER_KTIME),
-        b.stx_dw(10, 0, -32),                    # [r10-32] cuándo
-        b.mov_reg(1, 10), b.add_imm(1, -24), b.mov_imm(2, 16),
-        b.call(b.HELPER_COMM),                   # [r10-24, -8) su nombre
-        b.ld_map_fd(1, ring_fd),
-        b.mov_reg(2, 10), b.add_imm(2, -48), b.mov_imm(3, RECORD.size), b.mov_imm(4, 0),
-        b.call(HELPER_RINGBUF_OUTPUT),
+        b.stx_dw(10, 0, AT + 24),                # cuándo
+        b.mov_reg(1, 10), b.add_imm(1, AT + 32), b.mov_imm(2, 16),
+        b.call(b.HELPER_COMM),                   # su nombre
+        *bpfring.emit(ring_fd, lost_fd, AT, RECORD.size),
         "out",
         b.mov_imm(0, 0),
         b.exit_(),
@@ -81,78 +78,51 @@ def attach_program(off: dict, watch_fd: int, ring_fd: int, roles=(b.ROLE_GUARD, 
     return b.assemble(parts)
 
 
-class Ring:
-    """Un ringbuf de BPF leído por mmap: la página del lector (de escritura) y la del productor con los datos dos veces
-    seguidas (de lectura), como lo da el núcleo."""
-
-    def __init__(self, size: int = RING_SIZE, name: bytes = b"arx_cgmv_ring"):
-        self.fd = b.map_create(0, 0, size, name, BPF_MAP_TYPE_RINGBUF)
-        self.page = mmap.PAGESIZE
-        self.mask = size - 1
-        try:
-            self.cons = mmap.mmap(self.fd, self.page, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
-            self.prod = mmap.mmap(self.fd, self.page + 2 * size, mmap.MAP_SHARED, mmap.PROT_READ, offset=self.page)
-        except BaseException:
-            os.close(self.fd)
-            raise
-
-    def drain(self) -> list[bytes]:
-        out = []
-        cons = struct.unpack_from("<Q", self.cons, 0)[0]
-        prod = struct.unpack_from("<Q", self.prod, 0)[0]
-        while cons < prod:
-            at = self.page + (cons & self.mask)
-            ln = struct.unpack_from("<I", self.prod, at)[0]
-            if ln & BUSY_BIT:
-                break
-            size = ln & ~(BUSY_BIT | DISCARD_BIT)
-            if not ln & DISCARD_BIT:
-                out.append(bytes(self.prod[at + 8:at + 8 + size]))
-            cons += (size + 8 + 7) & ~7
-            struct.pack_into("<Q", self.cons, 0, cons)
-        return out
-
-    def close(self) -> None:
-        for m in (getattr(self, "cons", None), getattr(self, "prod", None)):
-            if m is not None:
-                m.close()
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
-
-
 def parse(raw: bytes) -> dict | None:
     if len(raw) < RECORD.size:
         return None
-    moved, role, mover, tid, at, comm = RECORD.unpack_from(raw, 0)
+    kind, moved, role, mover, tid, _pad, at, comm = RECORD.unpack_from(raw, 0)
+    if kind != bpfring.KIND_CGROUP_ATTACH:
+        return None
     return {"pid": moved, "role": role, "by": mover, "tid": tid, "at_ns": at,
             "comm": comm.split(b"\0", 1)[0].decode("utf-8", "replace")}
 
 
 class Moves:
-    """El programa, su mapa de vigilados (el que se le dé o uno propio) y su ringbuf. `fileno()` para esperar."""
+    """El programa y su mapa de vigilados (el que se le dé o uno propio), sobre el ringbuf urgente de este proceso
+    (bpfring.urgent): `handle(evento)` con cada uno, `lost()` si se perdió alguno (repasar todo)."""
 
-    def __init__(self, watch_fd: int | None = None, btf_path: str = b.BTF_PATH):
+    def __init__(self, handle, lost=None, watch_fd: int | None = None, btf_path: str = b.BTF_PATH):
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         if self.off is None:
             raise b.BpfError(0, "this kernel's BTF lacks the cgroup_attach_task tracepoint")
+        ring, disp = bpfring.urgent()
+        if ring is None:
+            raise b.BpfError(0, f"no urgent ring ({bpfring.why()})")
         self.fds: list[int] = []
         self.own_watch = watch_fd is None
-        self.ring = None
         try:
             self.watch_fd = b.map_create(4, 4, 16, b"arx_cgmv_watch") if watch_fd is None else watch_fd
             if self.own_watch:
                 self.fds.append(self.watch_fd)
-            self.ring = Ring()
-            prog, _log = b.prog_load(attach_program(self.off, self.watch_fd, self.ring.fd), self.off["tp"],
+            prog, _log = b.prog_load(attach_program(self.off, self.watch_fd, ring.fd, ring.lost_fd), self.off["tp"],
                                      b"arx_cgmv", 0, b.BPF_PROG_TYPE_TRACING, BPF_TRACE_RAW_TP)
             self.fds.append(prog)
             self.fds.append(b.attach(prog))
         except BaseException:
             self.close()
             raise
+        disp.on(bpfring.KIND_CGROUP_ATTACH, lambda raw: self._one(raw, handle))
+        if lost is not None:
+            disp.on_lost(lambda _n: lost())
         self.watched: dict[int, int] = {}
+
+    @staticmethod
+    def _one(raw: bytes, handle) -> None:
+        ev = parse(raw)
+        if ev is not None:
+            handle(ev)
 
     def watch(self, procs: dict[int, int]) -> None:
         """Exactamente esos procesos ({tgid: rol}) en su mapa propio."""
@@ -166,16 +136,7 @@ class Moves:
                 b.map_update(self.watch_fd, struct.pack("<I", int(pid)), struct.pack("<I", int(role)))
                 self.watched[pid] = role
 
-    def fileno(self) -> int:
-        return self.ring.fd
-
-    def events(self) -> list[dict]:
-        return [e for e in (parse(r) for r in self.ring.drain()) if e is not None]
-
     def close(self) -> None:
-        if self.ring is not None:
-            self.ring.close()
-            self.ring = None
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
@@ -211,23 +172,6 @@ class Insist:
             return False
         self.back_at[pid] = now
         return True
-
-
-def watch_loop(moves: Moves, handle, stop: threading.Event, wake_r: int) -> None:
-    """Espera sin plazo en el ringbuf y en `wake_r` (para salir); cada suceso, a `handle(evento)`."""
-    while not stop.is_set():
-        try:
-            r, _, _ = select.select([moves.fileno(), wake_r], [], [])
-        except (OSError, ValueError):
-            return
-        if wake_r in r:
-            return
-        for ev in moves.events():
-            try:
-                handle(ev)
-            except Exception as _err:  # noqa: BLE001 - un suceso que falla no para la espera
-                from arx.modules import vitals
-                vitals.swallowed("cgmoves.watch_loop", _err)
 
 
 def now_ns() -> int:
