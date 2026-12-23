@@ -64,8 +64,23 @@ class ReleaseGates(unittest.TestCase):
 
     def test_the_lab_runs_on_every_tag_so_a_tag_is_never_stuck(self):
         self.assertIn("github.ref_type == 'tag'", self.jobs["lab"])
-        for job in ("test-el", "reproducible", "chain", "build-package"):
-            self.assertNotRegex(self.jobs[job], r"(?m)^    if:", job)     # corren siempre
+        self.assertIn('    tags: ["v*"]\n', self.ci)
+        for job in ("test-el", "reproducible", "chain", "build-package"):    # corren siempre salvo en un push a una rama dev/
+            cond = re.findall(r"(?m)^    if: (.+)$", self.jobs[job])
+            self.assertIn(cond, ([], ["github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')"]), job)
+
+    def test_only_a_dev_branch_runs_the_short_matrix(self):
+        m = re.search(r"(?m)^        python-version: (.+)$", self.jobs["test"])
+        self.assertEqual(m.group(1), "${{ fromJSON(startsWith(github.ref_name, 'dev/') && '[\"3.10\"]' "
+                                     "|| '[\"3.10\", \"3.12\", \"3.13\", \"3.14\"]') }}")
+
+    def test_a_new_push_replaces_only_a_working_branch_run(self):
+        m = re.search(r"(?m)^concurrency:\n  group: >-\n((?:    .+\n)+)  cancel-in-progress: true\n", self.ci)
+        cond = " ".join(m.group(1).split())
+        for keep in ("github.event_name == 'workflow_dispatch'", "github.ref_type == 'tag'", "github.ref_name == 'f1-core-mvp'",
+                     "startsWith(github.ref_name, 'release/')"):
+            self.assertIn(keep, cond)
+        self.assertTrue(cond.endswith("&& github.run_id || github.ref }}"), cond)
 
     def test_repos_does_not_skip_the_lab_on_a_tag(self):
         cond = self.jobs["repos"].split("    if: >-\n", 1)[1].split("\n    runs-on", 1)[0]
