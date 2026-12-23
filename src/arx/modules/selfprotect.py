@@ -3401,11 +3401,17 @@ class Keeper:
 
     def leave_secrets(self, reason: str | None = None) -> None:
         """Al irse (o al apagar la protección): según la razón, quita el conjunto, deja su registro (y vacante si no
-        queda nadie) o lo deja como está (una parada sin razón: sigue guardado y ocupado)."""
+        queda nadie) o lo deja como está (una parada sin razón: sigue guardado y ocupado). Una vez: al parar lo llama
+        el `finally` del gate y, si la parada pasa de su tope, también su vigía (gate._leave_secrets_before_exit)."""
         if self.sec is None:
             return
-        sec, self.sec = self.sec, None
-        reason = reason or self._exit_reason()
+        with self.__dict__.setdefault("_leaving", threading.Lock()):
+            if self.sec is None:
+                return
+            sec, self.sec = self.sec, None
+            self._leave_held(sec, reason or self._exit_reason())
+
+    def _leave_held(self, sec, reason: str | None) -> None:
         try:
             if reason not in ("off", "remove"):
                 with contextlib.suppress(OSError):
@@ -7713,34 +7719,34 @@ class Keeper:
                 self._server.close()
             self._server = None
 
-    def close(self) -> None:
+    def close(self, clock=None) -> None:
+        """`clock` (gate.StopClock): lo que tarda cada tramo, para el diario de la parada."""
+        def part(name):
+            return clock.part(name) if clock is not None else contextlib.nullcontext()
         _dns_known["gate"] = None
         self._follow_stop.set()
         # lab de relevo: el conjunto, lo primero (son unas escrituras en sus mapas). Lo de después (sellar el estado
         # con otra época del contador, soltar los programas) puede pasar del tope de la parada (gate._watch_stop sale
         # sin ello) y el registro de este gate se quedaba: con la ventana y el guardián ido también, nadie vivo lo
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
-        with contextlib.suppress(Exception):
+        with part("secrets"), contextlib.suppress(Exception):
             self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
-        self._close_epoch()
-        if self.kc is not None:
-            kc, self.kc = self.kc, None
-            kc.close()
-        if getattr(self, "lin", None) is not None:
-            lin, self.lin = self.lin, None
-            lin.close()
-        if getattr(self, "maps", None) is not None:
-            maps, self.maps = self.maps, None
-            maps.close()
-        if self.bt is not None:
-            self.bt.close()
-            self.bt = None
-        if self.mg is not None:
-            self.mg.close()
-            self.mg = None
+        with part("state"):
+            self._close_epoch()
+        # los programas del núcleo, a la vez: soltar cada enlace espera al núcleo (un periodo de gracia por
+        # trampolín) y en serie se sumaban; la autoprotección (sg), la última
+        work = []
+        for name, attr in (("cover", "kc"), ("lineage", "lin"), ("maps", "maps"), ("bind", "bt"), ("modules", "mg")):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                setattr(self, attr, None)
+                work.append((name, obj.close))
+        with part("programs"):
+            close_together(work, clock)
         if self.sg is not None:
-            self.sg.close()
-            self.sg = None
+            sg, self.sg = self.sg, None
+            with part("self"):
+                sg.close()
         if self._server is not None:
             try:
                 self._server.close()
@@ -7760,6 +7766,29 @@ class Keeper:
             tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
         except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
             vitals.swallowed("selfprotect.Keeper._close_epoch", _err)
+
+
+def close_together(work: list, clock=None, timeout: float = 10.0) -> None:
+    """[(nombre, cerrar)] a la vez, cada uno en su hilo (sin hilos, uno tras otro); `clock`: lo que tardó cada uno."""
+    def run(name, fn):
+        t = time.monotonic()
+        try:
+            fn()
+        except Exception as _err:  # noqa: BLE001 - cerrar uno no impide cerrar los demás
+            vitals.swallowed("selfprotect.close_together.run", _err)
+        if clock is not None:
+            clock.parts.append((name, time.monotonic() - t))
+    threads = []
+    for name, fn in work:
+        t = threading.Thread(target=run, args=(name, fn), name=f"arx-close-{name}", daemon=True)
+        try:
+            t.start()
+            threads.append(t)
+        except RuntimeError:
+            run(name, fn)
+    end = time.monotonic() + timeout
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
 
 
 def _user(uid) -> str | None:
@@ -11017,6 +11046,10 @@ def run(args) -> int:
         if not was_on:
             # el guardián y el gate deciden su SIGTERM con la protección de su arranque: se reinician ANTES de que el
             # drop-in lo impida (ya puesta, se quedan: pararlos es lo que la protección niega)
+            # el gate en marcha pone su conjunto al ver la protección puesta: con él ya fijado, que el guardián nuevo
+            # quede registrado se puede comprobar (sin conjunto, _wait_guard_registered no tenía nada que esperar y el
+            # gate se reiniciaba con el suyo recién hecho y el guardián nuevo sin registrar: visto en el lab de rpm)
+            _wait_gate_set()
             runcmd.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
             # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
             # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
@@ -11714,6 +11747,28 @@ def _guard_in_sets(pid: int, start: int) -> bool | None:
             with contextlib.suppress(OSError):
                 os.close(fd)
     return False
+
+
+def _wait_gate_set(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> bool:
+    """`arx protect on` desde apagada: hasta que el gate en marcha tiene su conjunto fijado (lo pone al ver la
+    protección puesta), con tope. True si lo tiene o si no lo va a tener (sin gate en marcha, un núcleo sin LSM bpf, o
+    la protección del núcleo ya cargada con el conjunto sin fijar)."""
+    from arx.modules import bpflsm
+    with contextlib.suppress(Exception):
+        if not bpflsm.available()[0]:
+            return True
+    deadline = time.monotonic() + timeout
+    while True:
+        if not _systemd_main("arx-gate.service"):
+            return True
+        r = ask_gate({"op": "status"}, timeout=2.0) or {}
+        if r.get("secrets_pinned"):
+            return True
+        if r.get("loaded") and str(r.get("secrets") or "") not in ("", "off", "waiting"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        sleep(0.5)
 
 
 def _wait_guard_registered(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> bool:

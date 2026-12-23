@@ -150,6 +150,56 @@ class TheGateSaysItIsAlive(unittest.TestCase):
         self.assertEqual(bpflsm.STATE_VALUE, 24)
         self.assertLess(bpflsm.GATE_STALE_NS, 10 * 10**9)        # antes de que venza el WatchdogSec=10s del gate
 
+    def _sg(self, wrote):
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.state_fd, sg.unlock_until_ns, sg.pid1_ok, sg.gate_stale_ns = 7, 0, False, 0
+        p = mock.patch.object(bpflsm, "map_update", lambda fd, k, v: wrote.append(struct.unpack("<QQQ", v)))
+        p.start()
+        self.addCleanup(p.stop)
+        return sg
+
+    def test_once_it_decides_to_leave_its_beat_is_over_at_once(self):
+        """Una parada que el gate aceptó: su latido vence ya (pid 1 puede con él si la salida pasa del TimeoutStopSec
+        de la unidad) y no vuelve a renovarse."""
+        wrote = []
+        sg = self._sg(wrote)
+        sg.gate_alive(1_000)
+        sg.leaving()
+        sg.gate_alive(2_000)
+        sg.leaving()
+        self.assertEqual(wrote, [(0, 0, 1_000 + bpflsm.GATE_STALE_NS), (0, 0, 1)])
+
+    def test_the_beat_is_over_only_once_the_set_is_left(self):
+        """Lo que hace el vigía al pasar del tope: primero deja el conjunto (leave_secrets) y después vence el latido;
+        un SIGKILL antes lo dejaría sin nadie vivo."""
+        from arx.modules import gate
+        order, wrote = [], []
+        sg = self._sg(wrote)
+        real = sg._state
+        sg._state = lambda: (order.append("beat"), real())
+        keeper = SimpleNamespace(sg=sg, sec=object())
+        keeper.leave_secrets = lambda: (order.append("leave"), setattr(keeper, "sec", None))
+        g = SimpleNamespace(stop=gate.threading.Event(), keeper=keeper)
+        g.stop.at = time.monotonic()
+        gate._leave_secrets_before_exit(g)
+        gate._leave_secrets_before_exit(g)
+        self.assertEqual(order, ["leave", "beat"])
+        self.assertEqual(wrote, [(0, 0, 1)])
+
+    def test_the_orderly_exit_leaves_the_set_before_the_beat_is_over(self):
+        import inspect
+        from arx.modules import gate
+        src = inspect.getsource(gate.run_service)
+        self.assertLess(src.index("keeper.leave_secrets()"), src.index("_decided_to_leave(g)"))
+        self.assertLess(src.index("_decided_to_leave(g)"), src.index("g.bpf_exit(reason)"))
+
+    def test_the_rule_it_relies_on_is_pid_1_on_a_stale_gate(self):
+        """La regla del núcleo que lo deja pasar: pid 1, destino con el papel del gate, latido distinto de 0 y vencido."""
+        tail = bpflsm._self_tail(3, 4, 5, pid1_rules=True)
+        i = tail.index(("jne_imm", 4, bpflsm.ROLE_GATE, "record"))
+        self.assertEqual(tail[i + 2], ("jeq_imm", 1, 0, "record"))
+        self.assertEqual(tail[i + 4], ("jgt_reg", 2, 1, "allow"))
+
     def test_the_keeper_says_it_each_round(self):
         calls = []
         k = SimpleNamespace(sg=SimpleNamespace(gate_alive=lambda: calls.append(1)))
@@ -1087,6 +1137,84 @@ class TheLoopSaysItIsAlive(_Env):
         self.assertIsNone(r["err"])
         self.assertIn("WATCHDOG=1", r["calls"])
         self.assertTrue(beats)
+
+
+
+class TheStopSaysWhatItTook(_Env):
+    """La parada del gate dice al diario lo que tardó cada tramo (o, si sale por el tope, hasta dónde llegó)."""
+
+    def test_the_clock(self):
+        from arx.modules import gate
+        ticks = iter([0.0, 0.0, 0.5, 0.5, 2.0])
+        c = gate.StopClock(now=lambda: next(ticks))
+        with c.part("backend"):
+            self.assertEqual(c.current, "backend")
+        with c.part("cover"):
+            pass
+        self.assertIsNone(c.current)
+        self.assertEqual(c.text(), "backend 0.50 s, cover 1.50 s")
+
+    def test_the_keeper_times_each_thing_it_closes(self):
+        from arx.modules import gate
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        closed = []
+        for attr in ("kc", "lin", "maps", "bt", "mg", "sg"):
+            setattr(k, attr, SimpleNamespace(close=lambda a=attr: closed.append(a)))
+        clock = gate.StopClock()
+        with mock.patch.object(k, "leave_secrets", lambda: None):
+            k.close(clock)
+        self.assertEqual(sorted(closed[:-1]), ["bt", "kc", "lin", "maps", "mg"])   # a la vez
+        self.assertEqual(closed[-1], "sg")                                        # la autoprotección, la última
+        names = [n for n, _d in clock.parts]
+        self.assertEqual(names[:2], ["secrets", "state"])
+        self.assertEqual(sorted(names[2:7]), ["bind", "cover", "lineage", "maps", "modules"])
+        self.assertEqual(names[7:], ["programs", "self"])
+        self.assertIsNone(k.sg)
+
+    def test_closing_together_overlaps_the_waits(self):
+        import threading
+        import time as _time
+        started, release = [], threading.Event()
+
+        def slow(name):
+            def close():
+                started.append(name)
+                release.wait(2)
+            return close
+        t = threading.Thread(target=selfprotect.close_together, args=([(n, slow(n)) for n in "abc"],))
+        t.start()
+        for _ in range(200):
+            if len(started) == 3:
+                break
+            _time.sleep(0.01)
+        self.assertEqual(sorted(started), ["a", "b", "c"])     # los tres empezaron sin esperar al anterior
+        release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
+    def test_run_service_says_it_when_it_leaves(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_0112_tmpleak as tl
+
+        def loop_once(g):
+            g.stop.set()
+        r = tl._serve(loop_once)
+        self.assertIsNone(r["err"])
+        self.assertIn("▸ gate: parado en", r["out"])
+        self.assertIn("fanotify", r["out"])
+
+    def test_leaving_by_the_deadline_it_says_where_it_was(self):
+        from arx.modules import gate
+        out = []
+        g = SimpleNamespace(stop_clock=gate.StopClock())
+        with g.stop_clock.part("backend"):
+            pass
+        g.stop_clock.current = "cover"
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            gate._say_where(g)
+        self.assertEqual(len(out), 1)
+        self.assertIn("backend", out[0])
+        self.assertIn("cover", out[0])
 
 
 if __name__ == "__main__":

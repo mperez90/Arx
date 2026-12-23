@@ -2033,9 +2033,21 @@ class SelfGuard:
 
     def gate_alive(self, now_ns: int | None = None) -> None:
         """El gate sigue vivo (cada vuelta de su bucle): si deja de decirlo durante GATE_STALE_NS, systemd puede con él
-        (su WatchdogSec lo mata y lo vuelve a arrancar)."""
+        (su WatchdogSec lo mata y lo vuelve a arrancar). Una vez decidido irse (leaving), ya no lo dice."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
         now = (time.monotonic_ns() - getattr(self, "mono_offset_ns", 0)) if now_ns is None else int(now_ns)
         self.gate_stale_ns = now + GATE_STALE_NS
+        self._state()
+
+    def leaving(self) -> None:
+        """El gate ya decidió irse (una parada que aceptó él mismo): deja de decir que sigue vivo y su latido vence desde
+        ya, como el de un gate colgado. Si su salida pasa del TimeoutStopSec de la unidad, pid 1 puede con él; nadie
+        más (la regla es solo de pid 1, y este mapa solo lo escribe el gate)."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
+        self.leaving_since = time.monotonic()
+        self.gate_stale_ns = 1
         self._state()
 
     def allow_systemd(self, yes: bool) -> None:
