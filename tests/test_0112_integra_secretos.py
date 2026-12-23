@@ -256,5 +256,170 @@ class TheTPMNotTheSet(unittest.TestCase):
         self.assertIn("TPM", got[0]["detail"])
 
 
+class NoAccountComesInThroughTheSecrets(unittest.TestCase):
+    """i12, i13 (rev-integra): rechazar el fichero, tomarlo al comprobar o aplazarlo no trae las cuentas del disco."""
+
+    def _disk(self):
+        return {"accounts": {"ana": {}, "luis": {}, "intruso": {}}, "secrets": {"ana": A, "intruso": B}, "doc": {}}
+
+    def test_refuse(self):
+        k = _keeper({"ana": A}, saved={"ana": A})
+        k._revoke_with = lambda names: {}
+        with mock.patch("arx.accounts.snapshot", lambda **kw: self._disk()):
+            k._totp_refuse({"ana"})
+        self.assertEqual(sorted(k.accts["accounts"]), ["ana", "luis"])
+        self.assertNotIn("intruso", k.accts["secrets"])
+
+    def test_settle(self):
+        k = _keeper({"ana": A})
+        k._held_pending = {"ana": A}
+        k.totp_wait, k.totp_wait_why = True, "unchecked"
+        k._totp_check = lambda held: True
+        with mock.patch("arx.accounts.snapshot", lambda **kw: self._disk()), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: None):
+            k._totp_settle()
+        self.assertEqual(sorted(k.accts["accounts"]), ["ana", "luis"])
+        self.assertNotIn("intruso", k.accts["secrets"])
+
+
+class WhetherThisMachineSealedBefore(unittest.TestCase):
+    """i3, i5: _sealed_before con el traspaso tomado (no) y por el contador del TPM ya usado (sí)."""
+
+    def _sealed(self, used=None, nv=0, key=False, v=None):
+        k = _keeper()
+        k._file_v = v
+        with mock.patch.dict(selfprotect._handoff, {"used": used}), \
+                mock.patch("arx.tpmseal.available", lambda: True), \
+                mock.patch("arx.tpmseal._nv_seen", lambda: nv), \
+                mock.patch("arx.tpmseal._key_path", lambda name: mock.Mock(exists=lambda: key)):
+            return k._sealed_before()
+
+    def test_a_handoff_taken_says_no(self):
+        self.assertTrue(self._sealed(key=True))
+        self.assertFalse(self._sealed(used={"id": 3}, key=True, nv=4, v=2))
+
+    def test_the_counter_already_used_says_yes(self):
+        self.assertFalse(self._sealed())
+        self.assertTrue(self._sealed(nv=3))
+        self.assertFalse(self._sealed(nv=None))
+        self.assertTrue(self._sealed(v=2))
+
+
+class TheCheckWithoutAStateLooksAtWhatWasThere(unittest.TestCase):
+    def test_it_uses_what_bpffs_had_at_the_start(self):
+        """i17 (A1-c): sin estado al arrancar, el traspaso se mira con lo de bpffs del arranque, no con lo de ahora."""
+        k = _keeper(unchecked=True)
+        k._auth_recheck = {}
+        k._auth_recheck_at = 0.0
+        k.auth_seal, k.sec, k.started = "unavailable", None, 0.0
+        k.state_lock = threading.RLock()
+        k._after_waiting = lambda verdict, d, now: None
+        seen = []
+        snap = (["/sys/fs/bpf/arx-sec-1"], [{"kind": 3}])
+
+        def purge(nv, seen_then=None):
+            seen.append(seen_then)
+            return False, False
+        with mock.patch.dict(selfprotect._handoff, {"snapshot": snap, "used": None}), \
+                mock.patch.object(selfprotect, "_purge_handoff", purge), \
+                mock.patch("arx.tpmseal._nv_seen", lambda: 0), \
+                mock.patch("arx.tpmseal.available", lambda: False), \
+                mock.patch("arx.tpmseal.nv_read", lambda: None), \
+                mock.patch("arx.tpmseal.state_commit", lambda d: None):
+            k._persist_auth = lambda now=False: True
+            k._totp_settle = lambda: None
+            k._relearn_keys = lambda: None
+            k._tpm_exes_at = 0.0
+            k._recheck_auth(now=10 ** 10)
+        self.assertEqual(seen, [snap])
+
+
+class WhatAnUnverifiableStateDoesNotGive(unittest.TestCase):
+    def test_reinstalled_has_no_reference(self):
+        """i41: «reinstalled» es de los que no dejan referencia (como «previous» o «gone»)."""
+        self.assertIn("reinstalled", selfprotect.NO_REFERENCE)
+        for v in ("forged", "gone", "previous"):
+            self.assertIn(v, selfprotect.NO_REFERENCE)
+
+    def test_whether_it_ciphered_only_from_a_state_that_checks_out(self):
+        """i38: «totp_v» solo de un estado que se comprueba (de uno falsificado, no decide nada)."""
+        import inspect
+        src = inspect.getsource(selfprotect.Keeper._load_auth)
+        self.assertIn('self._state_totp_v = d.get("totp_v") if not unverifiable and isinstance(d, dict) else None', src)
+
+
+class TheDataKeyAskedAgain(unittest.TestCase):
+    """i26: la llave de datos se vuelve a pedir solo si el TPM no contestó; si no abre por otra causa, no."""
+
+    def _ask(self, err):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        key = __import__("pathlib").Path(tmp) / "gate-totp.key"
+        key.write_bytes(b"blob")
+
+        class Tpm:
+            SealUnavailable = type("SealUnavailable", (Exception,), {})
+
+            @staticmethod
+            def sealed_kind(blob):
+                return "tpm2"
+
+            @staticmethod
+            def unseal(name, blob):
+                raise err(Tpm) if callable(err) else err
+        with mock.patch.object(selfprotect, "_tpm", lambda: Tpm), \
+                mock.patch.object(selfprotect, "_totp_key_path", lambda: key):
+            got = selfprotect.totp_data_key()
+        return got, selfprotect._totp_key_unanswered["now"]
+
+    def test_only_when_the_tpm_did_not_answer(self):
+        self.assertEqual(self._ask(lambda t: t.SealUnavailable("busy")), (None, True))
+        self.assertEqual(self._ask(ValueError("another machine")), (None, False))
+        self.assertEqual(self._ask(RuntimeError("broken")), (None, False))
+
+
+class WhatWasSealedWithTheOldValue(unittest.TestCase):
+    def test_unseal_opens_with_the_value_it_is_given(self):
+        """i45 (V5): lo sellado con el tpm-auth.key de antes se abre con él, no con el de ahora."""
+        from arx import tpmseal
+        got = []
+
+        def raw(name, body, auth=None):
+            got.append(auth)
+            return b"secret"
+        blob = tpmseal.HEADER2 + b" tpm2\n" + b"body"
+        with mock.patch.object(tpmseal, "_unseal_tpm", raw), mock.patch.object(tpmseal, "_busy_now", lambda: False):
+            self.assertEqual(tpmseal.unseal("arx-gate-totp", blob, auth=b"o" * 32), b"secret")
+            tpmseal.unseal("arx-gate-totp", blob)
+        self.assertEqual(got, [b"o" * 32, None])
+
+
+class TheGateLoopAndTheTPM(unittest.TestCase):
+    def test_the_budget_is_for_every_thread_and_before_the_first_ready(self):
+        """i49 y N1 (rev-integra): el tope del TPM del bucle vale también en los hilos que atienden peticiones, y va
+        antes del primer ready_tick (su keeper.sync puede esperar al TPM)."""
+        import inspect
+        from arx.modules import gate
+        src = inspect.getsource(gate.run_service)
+        body = src[src.index("def ready_tick"):]
+        budget = body.index("tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)")
+        first = body.index("\n        ready_tick()\n")
+        self.assertLess(budget, first)
+
+    def test_an_unchecked_state_is_checked_again_soon(self):
+        """i23: el estado que no se pudo comprobar se vuelve a mirar en segundos, no en minutos."""
+        self.assertLessEqual(selfprotect.AUTH_RECHECK_S, 10.0)
+        k = _keeper(unchecked=True)
+        k._auth_recheck = {"x": 1}
+        k._auth_recheck_at = 1000.0
+        calls = []
+        with mock.patch("arx.tpmseal.state_open", lambda name, d: calls.append(1) or ("unavailable", d)):
+            k._still_unchecked = lambda now: None
+            k._recheck_auth(now=1000.0 + selfprotect.AUTH_RECHECK_S - 1)
+            self.assertEqual(calls, [], "dentro del plazo, no")
+            k._recheck_auth(now=1000.0 + selfprotect.AUTH_RECHECK_S + 0.1)
+        self.assertEqual(calls, [1])
+
+
 if __name__ == "__main__":
     unittest.main()
