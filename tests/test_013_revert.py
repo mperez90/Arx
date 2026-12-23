@@ -130,14 +130,15 @@ class Plan(Isolated):
                     act(3, "package_upgrade", {"package": "web", "version": "3"},
                         {"op": "install_version", "package": "web", "version": "1"})]
         self.never = {"openssl": "security"}
-        self.sim = {"libx": {"drags": ["app"], "needed": ["app"], "set": {"libx": "2", "app": "1"}, "disk": 0},
+        self.sim = {"libx": {"drags": ["plugin"], "needed": ["app"], "set": {"libx": "2", "plugin": "1"}, "disk": 0},
                     "web": None}
         by = {i["object"]["package"]: i for i in self.plan()["items"]}
         self.assertFalse(by["openssl"]["available"])
         self.assertFalse(by["web"]["available"])              # that version is gone
         self.assertTrue(by["libx"]["available"])
-        self.assertTrue(any("app" in w for w in by["libx"]["warnings"]))
-        self.assertEqual(by["libx"]["transaction"], {"libx": "2", "app": "1"})
+        self.assertTrue(any("necesitan: app" in w for w in by["libx"]["warnings"]), by["libx"]["warnings"])
+        self.assertTrue(any("llevaría: plugin" in w for w in by["libx"]["warnings"]), by["libx"]["warnings"])
+        self.assertEqual(by["libx"]["transaction"], {"libx": "2", "plugin": "1"})
 
     def test_the_package_guards_read_the_package_manager(self):
         never = REAL_PKG_NEVER
@@ -166,6 +167,16 @@ class Plan(Isolated):
             self.assertTrue(revert._from_security_deb("openssl"))
         with mock.patch.object(revert, "_run", return_value=(True, out.replace("jammy-security", "jammy-updates"))):
             self.assertFalse(revert._from_security_deb("openssl"))
+
+    def test_a_package_s_file_arx_s_own_and_a_missing_copy_are_said(self):
+        self.log = [act(1, "file_write", {"path": "/usr/lib/x.so"}, {"op": "restore", "path": "/usr/lib/x.so",
+                                                                       "blob": "f" * 64}),
+                    act(2, "file_create", {"path": "/etc/y"}, {"op": "quarantine", "path": "/etc/y"}, arx=True),
+                    act(3, "file_write", {"path": "/etc/z"}, {"op": "restore", "path": "/etc/z", "blob": None})]
+        items = {i["object"]["path"]: i for i in self.plan()["items"]}
+        self.assertTrue(any("instaló un paquete" in w for w in items["/usr/lib/x.so"]["warnings"]))
+        self.assertTrue(any("propio Arx" in w for w in items["/etc/y"]["warnings"]))
+        self.assertFalse(items["/etc/z"]["available"])
 
     def test_an_access_unit_and_what_needs_a_unit_are_said(self):
         self.log = [act(1, "service_enable", {"unit": "ssh.service"}, {"op": "disable", "unit": "ssh.service"})]
