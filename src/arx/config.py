@@ -167,6 +167,108 @@ def _parse(raw: bytes):
     return json.loads(raw)
 
 
+# ── el cargador estricto de lo que vigila el gate ────────────────────────────
+# Revisión de cuentasfix4: config.json, mode.json, pause.json, accounts.json, secrets.json y remote.json se leen con las
+# mismas reglas en el gate, el guardián y la CLI: sin claves repetidas (en JSON valdría la última), sin números de más
+# de NUMBER_CHARS_MAX caracteres y sin pasar de su tamaño (STRICT_CAPS) ni de STRICT_MIB en memoria una vez leídos. Lo
+# que no las cumple se rechaza igual en los tres, como un fichero dañado. Arx nunca escribe uno que no las cumpla.
+STRICT_CAPS = {"accounts.json": 8 << 20, "secrets.json": 1 << 20, "config.json": 512 << 10, "remote.json": 1 << 20,
+               "mode.json": 64 << 10, "pause.json": 64 << 10}
+STRICT_MIB = 64
+NUMBER_CHARS_MAX = 64
+
+
+class TooLarge(ValueError):
+    """Un fichero de STRICT_CAPS más grande de lo que Arx lee (o de lo que ocuparía en memoria)."""
+
+    def __init__(self, size: int):
+        super().__init__(f"{size} bytes")
+        self.size = size
+
+
+def _pairs_once(pairs) -> dict:
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("repeated key")
+        out[k] = v
+    return out
+
+
+def _number(kind):
+    def parse(text: str):
+        if len(text) > NUMBER_CHARS_MAX:
+            raise ValueError("number")
+        return kind(text)
+    return parse
+
+
+_INT, _FLOAT = _number(int), _number(float)
+
+
+def loads_strict(text: str):
+    """JSON sin claves repetidas ni números de más de NUMBER_CHARS_MAX caracteres (también en las versiones de Python sin
+    tope de cifras al leer un entero)."""
+    return json.loads(text, object_pairs_hook=_pairs_once, parse_int=_INT, parse_float=_FLOAT)
+
+
+def mib_estimate(raw: bytes) -> float:
+    """Lo que ocupará en memoria, como mucho, un JSON una vez leído: sus bytes, su texto, sus cadenas, cada valor y
+    1 MiB de margen. En ASCII cada carácter es un byte en el texto y en las cadenas; si no, hasta cuatro en cada uno."""
+    values = raw.count(b",") + raw.count(b":") + raw.count(b"[") + raw.count(b"{") + 1
+    return ((3 if raw.isascii() else 10) * len(raw) + 96 * values) / (1 << 20) + 1.0
+
+
+def strict_cap(path) -> int | None:
+    return STRICT_CAPS.get(Path(path).name)
+
+
+def fits(path, raw: bytes) -> bool:
+    """¿Cabe en lo que Arx lee de ese fichero? (siempre, si no es de STRICT_CAPS)"""
+    cap = strict_cap(path)
+    return cap is None or (len(raw) <= cap and mib_estimate(raw) <= STRICT_MIB)
+
+
+UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def parse_strict(path, raw: bytes, size: int | None = None):
+    """Un fichero de STRICT_CAPS ya leído: TooLarge si no cabe; ValueError si no es JSON estricto (o está vacío). La
+    marca BOM de UTF-8 al principio se quita (un editor la pone y no cambia nada de lo que dice); UTF-16 no se lee."""
+    if not fits(path, raw) or (size is not None and size > (strict_cap(path) or size)):
+        raise TooLarge(max(len(raw), size or 0))
+    return loads_strict(raw[len(UTF8_BOM):].decode("utf-8") if raw.startswith(UTF8_BOM) else raw.decode("utf-8"))
+
+
+def _parse_for(path, raw: bytes, size: int | None = None):
+    return parse_strict(path, raw, size) if strict_cap(path) is not None else _parse(raw)
+
+
+def _read_bounded(path, cap_of=None) -> tuple[bytes, int]:
+    """Los bytes de un fichero, sin pasar del tope de `cap_of` (o de `path`) más uno, y su tamaño. OSError si no se lee."""
+    cap = strict_cap(cap_of or path)
+    with open(path, "rb") as f:
+        raw = f.read() if cap is None else f.read(cap + 1)
+        return raw, os.fstat(f.fileno()).st_size
+
+
+def read_strict(path):
+    """Un fichero de STRICT_CAPS con el cargador estricto, sin tocar el disco (el gate): lo que no cumple lanza
+    (TooLarge, o ValueError); ausente o ilegible por permisos, {}."""
+    path = Path(path)
+    raw, size = None, None
+    if _overlay:
+        raw = _overlaid(path)
+    if raw is None and not _degrade[0] and _run_has_overlays():
+        raw = _run_overlaid(path)
+    if raw is None:
+        try:
+            raw, size = _read_bounded(path)
+        except OSError:
+            return {}
+    return parse_strict(path, raw, size)
+
+
 def read_json(path: Path, default=None):
     """Lee JSON. Ausente (o ilegible por permisos) → `default` (copia nueva). Corrupto → si es un fichero de Arx, se
     aparta, se devuelve su copia `.bak` (que vuelve a su sitio) y queda anotado para el guardián; si no hay copia sana,
@@ -175,38 +277,40 @@ def read_json(path: Path, default=None):
     if _overlay:
         raw = _overlaid(path)
         if raw is not None:
-            return _parse(raw)
+            return _parse_for(path, raw)
     if not _degrade[0] and _run_has_overlays():
         # R-N6: la CLI ve lo que el servicio no pudo escribir (está en /run/arx mientras el disco no tenga sitio)
         raw = _run_overlaid(path)
         if raw is not None:
             try:
-                return _parse(raw)
+                return _parse_for(path, raw)
             except ValueError:
                 pass
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return {} if default is None else default
+    cap = strict_cap(path)
     try:
         st = os.fstat(fd)
         with os.fdopen(fd, "rb", closefd=False) as f:
-            raw = f.read()
+            raw = f.read() if cap is None else f.read(cap + 1)   # lo vigilado, con tope: ver STRICT_CAPS
     except OSError:
         return {} if default is None else default
     finally:
         os.close(fd)
     try:
-        return _parse(raw)
-    except ValueError:
+        return _parse_for(path, raw, st.st_size)
+    except (ValueError, RecursionError):
         pass
     return _recover_corrupt(path, st, raw, {} if default is None else default)
 
 
 # Revisión de la pista (R6, decisión G2): volver al `.bak` no vale para todo.
 #   · accounts.json NO se restaura solo: la copia anterior puede traer una cuenta que se acababa de borrar o el hash de
-#     una clave revocada. Se aparta y se falla cerrado (`accounts.lost()`: nada se autoriza, como en rc14 B3); el aviso
-#     es crítico y dice cómo recuperarlo a mano.
+#     una clave revocada. Tampoco se aparta (U1, cuentasfix4): se queda donde está y se falla cerrado
+#     (`accounts.lost()`: nada se autoriza, como en rc14 B3); el aviso es crítico y dice cómo recuperarlo (revert, desde
+#     la foto del gate, o a mano).
 #   · config.json sí, pero sin retroceder: si hay cuentas, manda el modo cuentas (`accounts_since`), y la palabra de
 #     autorización (`auth_word`) no vuelve.
 #   · el aviso no se pierde si quien lo encuentra es la CLI: deja un marcador en el directorio de estado que el guardián
@@ -246,8 +350,14 @@ def _account_summary(d) -> dict:
         if not isinstance(a, dict):
             continue
         pw = a.get("pw")
+        keys = sorted(k.get("blob") for k in (a.get("keys") or []) if isinstance(k, dict) and isinstance(k.get("blob"), str))
+        seed = a.get("seed")
         out[str(name)] = {"role": a.get("role"), "status": a.get("status"), "perms": sorted(a.get("perms") or []),
-                          "key": hashlib.sha256(json.dumps(pw).encode()).hexdigest()[:12] if pw else None}
+                          "key": hashlib.sha256(json.dumps(pw).encode()).hexdigest()[:12] if pw else None,
+                          # Y4: también la huella de sus llaves y de su semilla (sin ellas)
+                          "keys": hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:12] if keys else None,
+                          "seed": hashlib.sha256(json.dumps(seed, sort_keys=True).encode()).hexdigest()[:12]
+                          if seed else None}
     return out
 
 
@@ -290,9 +400,50 @@ def accounts_bak_diff(path: Path) -> dict:
     return out
 
 
+_kept_told: set = set()
+
+
+def _keep_in_place(path: Path, st: os.stat_result, raw: bytes, default):
+    """U1 (cuentasfix4): accounts.json no se aparta nunca. Se queda donde está (el gate lo tiene por desconocido mientras
+    no se lea), no se autoriza nada con él y se avisa una vez por contenido; `arx protect revert` lo rehace desde la foto
+    del gate (guardando antes una copia) o se arregla a mano."""
+    ident = f"{path.name}@{st.st_ino}-{st.st_size}-{st.st_mtime_ns}"
+    if ident in _kept_told:
+        return default
+    _kept_told.add(ident)
+    ev = {"path": str(path), "aside": ident, "kept": True, "size": max(len(raw), st.st_size), "restored": False,
+          "at": time.time(), "fail_closed": True}
+    if path.name == "accounts.json":
+        ev["bak_diff"] = accounts_bak_diff(path)
+    _note_corrupt(ev)
+    if not _degrade[0]:
+        _leave_marker(ev)
+    return default
+
+
+def keep_copy(path) -> Path | None:
+    """Una copia aparte (`<fichero>.corrupt-<fecha>`, 0600) de lo que hay antes de reescribirlo desde la foto del gate."""
+    path = Path(path)
+    aside = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    try:
+        with open(path, "rb") as src:
+            fd = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+            with os.fdopen(fd, "wb") as dst:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    dst.write(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+    except OSError:
+        return None
+    _trim_corrupt(path)
+    return aside
+
+
 def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
     if not _managed(path):
         return default
+    if path.name in NO_AUTO_RESTORE:
+        return _keep_in_place(path, st, raw, default)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     aside = path.with_name(f"{path.name}.corrupt-{stamp}")
     moved = False
@@ -308,22 +459,22 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
         moved = False
     if not moved:
         try:   # otro lo apartó o lo reescribió ya: lo de ahora, si es legible
-            return _parse(Path(path).read_bytes())
-        except (OSError, ValueError):
+            return _parse_for(path, *_read_bounded(path))
+        except (OSError, ValueError, RecursionError):
             return default
     _trim_corrupt(path)
     restored = None
     bak = path.with_name(path.name + ".bak")
     try:
-        restored = _restorable(path, _parse(bak.read_bytes()))
-    except (OSError, ValueError):
+        restored = _restorable(path, _parse_for(path, *_read_bounded(bak, cap_of=path)))
+    except (OSError, ValueError, RecursionError):
         restored = None
     if restored is not None:
         try:
             write_json(path, restored)
         except OSError:
             pass   # sin poder devolverla a su sitio (disco lleno): se usa igual, y la siguiente escritura la deja
-    ev = {"path": str(path), "aside": str(aside), "size": len(raw), "restored": restored is not None,
+    ev = {"path": str(path), "aside": str(aside), "size": max(len(raw), st.st_size), "restored": restored is not None,
           "at": time.time(), "fail_closed": path.name in NO_AUTO_RESTORE}
     if path.name == "accounts.json":
         ev["bak_diff"] = accounts_bak_diff(path)
@@ -1943,6 +2094,9 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
     raw = serialized(data)
     key, digest = str(path), hashlib.sha256(raw).digest()
+    if not fits(path, raw):
+        # Arx no escribe lo que luego no leería (STRICT_CAPS): ni él mismo ni el gate lo aceptarían
+        raise OSError(errno.EFBIG, "larger than Arx reads back", key)
     if _rests(path) and not despite_rest:
         if not soft:
             raise OSError(errno.EROFS, "disk at rest during a shutdown", key)
@@ -2032,14 +2186,18 @@ WRITE_LOCK_WAIT_S = 10.0
 
 
 @contextlib.contextmanager
-def locked_briefly(name: str):
-    """El cerrojo de un fichero que se escribe y se anuncia al gate (config.json, mode.json), esperándolo como mucho
-    WRITE_LOCK_WAIT_S: si otro proceso lo retiene más, se escribe igual y el gate compara después el disco."""
+def write_lock_or(name: str, hardens, wait: float | None = None):
+    """El cerrojo de un fichero que se escribe y se anuncia al gate (config.json, mode.json), esperado como mucho
+    WRITE_LOCK_WAIT_S (Y1). Si otro proceso lo retiene más: lo que solo endurece se escribe igual (no depende del
+    orden: el gate lo toma del disco por su cuenta); lo demás, LockTimeout (la orden lo dice; el guardián lo deja para la
+    vuelta siguiente). `hardens`: una función que lo decide, llamada solo si hace falta."""
     with contextlib.ExitStack() as stack:
         try:
-            stack.enter_context(locked(name, timeout=WRITE_LOCK_WAIT_S))
+            stack.enter_context(locked(name, timeout=WRITE_LOCK_WAIT_S if wait is None else wait))
         except LockTimeout:
-            pass
+            if not hardens():
+                raise LockTimeout(tr("another Arx process is changing {file} right now: nothing was written. Try "
+                                     "again in a moment", file=f"{name}.json")) from None
         yield
 
 
@@ -2156,16 +2314,19 @@ def _lock_path(sdir: Path, name: str) -> Path:
 
 
 @contextlib.contextmanager
-def locked(name: str = "state", timeout: float | None = None):
+def locked(name: str = "state", timeout: float | None = None, where: Path | str | None = None, soft: bool = False):
     """Bloqueo exclusivo entre procesos y entre hilos sobre un fichero de estado (`flock`), reentrante en el mismo hilo
     y con espera máxima (`timeout`, por defecto LOCK_WAIT_S; al vencer, `LockTimeout`). rc12: abierto solo para leer
     (`flock` no necesita más): abierto para escribir, cada cierre era un «cerrado tras escribir» que despertaba al gate,
-    que vigila los discos de datos contra ransomware (la mitad de lo que Arx escribía en reposo)."""
+    que vigila los discos de datos contra ransomware (la mitad de lo que Arx escribía en reposo). `where`: el directorio
+    de otro estado (el del testigo) en vez del de Arx; el mismo para todos los procesos que escriben ese estado. `soft`:
+    para lo que se escribe con soft=True, si ni el fichero del cerrojo se puede crear (sin sitio, solo lectura), sigue
+    sin él: la escritura de después tampoco podrá hacerse."""
     if fcntl is None:
         yield
         return
     held = _held_locks()
-    sdir = state_dir()
+    sdir = Path(where) if where is not None else state_dir()
     key = (str(sdir), name)
     entry = held.get(key)
     if entry is not None:   # ya es de este hilo: solo se anida
@@ -2175,7 +2336,13 @@ def locked(name: str = "state", timeout: float | None = None):
         finally:
             entry[1] -= 1
         return
-    fd = os.open(_lock_path(sdir, name), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fd = os.open(_lock_path(sdir, name), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    except OSError:
+        if not soft:
+            raise
+        yield
+        return
     try:
         _acquire(fd, LOCK_WAIT_S if timeout is None else timeout, name)
     except BaseException:
@@ -2290,7 +2457,11 @@ def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
     path = config_path()
-    with locked_briefly("config"):   # escribir y anunciarlo al gate (el observador de write_json), en orden
+
+    def hardens() -> bool:
+        from arx.modules import selfprotect
+        return not selfprotect.config_suspicious(read_json(path, {}), d)
+    with write_lock_or("config", hardens):   # escribir y anunciarlo al gate (el observador de write_json), en orden
         before = read_json(path, {}) if path.exists() else {}
         write_json(path, d)
         if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
