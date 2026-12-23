@@ -44,6 +44,11 @@ DAY_MIN_EXPOSED = 5 << 30     # en un servicio que atiende la red, sus respuesta
 _PATH_RE = re.compile(r"^[A-Za-z0-9@_.:\\/-]{1,200}\.service$")
 
 
+def level_of(path: str) -> int:
+    """El nivel de un cgroup por su ruta (system.slice/x.service: 2)."""
+    return path.count("/") + 1
+
+
 def counter_name(path: str) -> str:
     return "tx_" + hashlib.sha256(path.encode()).hexdigest()[:12]
 
@@ -99,7 +104,7 @@ def rules_plan(paths: list[str], present: str, ino_of=cgroup_ino) -> tuple[list[
         if not any(i == ino for i, _h in rules):
             if f"counter {name} " not in present:
                 ops.append(f"add counter inet arx {name}")
-            ops.append(f'add rule inet arx {CHAIN} socket cgroupv2 level 2 "{p}" counter name "{name}" '
+            ops.append(f'add rule inet arx {CHAIN} socket cgroupv2 level {level_of(p)} "{p}" counter name "{name}" '
                        f'comment "arx-tx {ino}"')
         if ops:
             per.append("\n".join(ops) + "\n")
@@ -332,7 +337,7 @@ def limit(path: str) -> tuple[str, dict | None]:
     # al PRINCIPIO de la cadena, antes del contador: lo que se descarta no se cuenta como enviado (lab de red: con el
     # límite detrás, el contador sumaba lo descartado y las retransmisiones, y un servicio ya limitado seguía
     # pareciendo una fuga activa)
-    r = _nft(f'insert rule inet arx {CHAIN} socket cgroupv2 level 2 "{path}" limit rate over {LIMIT} drop '
+    r = _nft(f'insert rule inet arx {CHAIN} socket cgroupv2 level {level_of(path)} "{path}" limit rate over {LIMIT} drop '
              f'comment "{tag}"\n')
     if getattr(r, "returncode", 1) != 0:
         return tr("nft could not limit {unit}", unit=path.rsplit("/", 1)[-1]), None

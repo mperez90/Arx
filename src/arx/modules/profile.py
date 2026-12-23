@@ -100,13 +100,19 @@ _LOLBINS = re.compile(r"^(?:sh|bash|dash|zsh|ksh|ash|busybox|python[0-9.]*|perl[
 _BROAD_DIRS = ("", "/", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/lib",
                "/usr/libexec", "/tmp", "/var/tmp", "/dev/shm", "/opt", "/home", "/root")
 _ONE_INSTANCE_RE = re.compile(r"@[^/]+\.service$")  # sshd@<conexión>.service → sshd@.service
-_SERVICE_PATH_RE = re.compile(r"^(?:[A-Za-z0-9@_.:\\-]+/)*system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # Lanzan lo que se les pida por diseño (tareas programadas) o tienen su propia regla (sshd)
 _EXEC_FREE = re.compile(r"^(?:cron|crond|anacron|atd|ssh|sshd|getty@[\w-]*|serial-getty@[\w-]*)\.service$")
 _PATH_RE = re.compile(r"^system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # Unidades de un solo uso de `systemd-run` (run-u123, run-r9f…): nada que aprender de ellas, nunca son «lo normal»
 # (systemd 257, Debian 13: run-p<pid>-i<n>.service)
 _TRANSIENT_RE = re.compile(r"^run-(?:[ur][0-9a-f]+|p\d+-i\d+)\.service$")
+# 0.1.2 · egreso (B32): hasta qué nivel de cgroup se buscan servicios (a.slice/a-b.slice/a-b-c.slice/x.service es el 4)
+LEVEL_MAX = 5
+MAX_INSTANCES = 32            # instancias de una misma plantilla con perfil propio
+INSTANCE_KEEP_DAYS = 30       # una instancia que no corre desde hace tanto, habiendo otras, se olvida
+_NOT_SERVICES = re.compile(r"^(?:user|machine|arxconfine|arx-maintenance|kubepods[\w-]*|init)\.(?:slice|scope)(?:/|$)")
+_NO_PROFILE_RE = re.compile(r"^(?:systemd-[\w-]+|modprobe|getty|serial-getty|autovt|user|user-runtime-dir|dracut-[\w-]+)@")
+_PER_CONNECTION_RE = re.compile(r"@\d+-(?:.*:\d+-.*:\d+|\d+(?:-\d+)*)\.service$")   # Accept=yes: foo@3-10.0.0.1:22-….service
 # cualquier servicio, también en un slice propio (system-postgresql.slice/postgresql@15-main.service)
 _ANY_SERVICE_PATH_RE = re.compile(r"^(?:[A-Za-z0-9@_.:\\-]+/)*[A-Za-z0-9@_.:\\-]+\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 
@@ -132,6 +138,7 @@ def _package_transaction(pid, unit: str) -> bool:
         return False
     return any(procring.package_manager(p) for p in pids)
 MAX_WRITABLE_SCRIPTS = 16
+_IN_SYSTEM_RE = re.compile(r"^(?:.+/)?system\.slice/")
 # sshd (y sus unidades por conexión) tiene su propia regla: antes de autenticar, solo lo que declara su configuración
 _SSHD_UNIT_RE = re.compile(r"(?:^|/)system-sshd\.slice/|(?:^|/)sshd?(?:@[^/]*)?\.service$")
 _ELEMENT_RE = re.compile(r'(?:"([^"]+)"|(\d+)) \. (tcp|udp) \. ([0-9a-fA-F.:/]+) \. (\d+)')
@@ -199,6 +206,8 @@ def _reset_cadence() -> None:
     _obs_epoch[0] = None
     _ports_pinned.clear()
     _ports_epoch[0] = None
+    _deep_pinned.clear()
+    _deep_state.update(epoch=None, levels=set())
     _setup_state.update(ok_at=None, epoch=None)
 
 
@@ -329,7 +338,7 @@ def _setup_structure(response) -> bool:
                 cmds.append(["add", "rule", "inet", "arx", "output", *seen_rule])
             if not have_ports:
                 cmds.append(["add", "rule", "inet", "arx", "output", *ports_rule])
-        if f"@novel{fam}" not in output:  # detrás de la que corta: con --enforce el corte va primero
+        if not any(f"add @novel{fam}" in r and "arx-level-" not in r for r in textlines(output)):  # detrás de la que corta: con --enforce el corte va primero
             cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
                          "2", "@watched_obs", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
                          "add", f"@novel{fam}", *key])
@@ -366,7 +375,7 @@ def _deny_text(level: int, fam: str) -> list[str]:
 def _deny_rules(output: str) -> bool:
     """Las reglas del corte, si faltan; la de antes (anotar y cortar en una) se cambia por ellas en su sitio y en una sola
     transacción: en ningún momento deja de cortarse."""
-    rules = [r for r in textlines(output) if "@watched2" in r and "prefix" not in r]
+    rules = [r for r in textlines(output) if "level 2 @watched2" in r and "prefix" not in r]
     lines = []
     for fam in ("4", "6"):
         mine = [r for r in rules if f"@ok{fam}" in r]
@@ -402,7 +411,7 @@ def _egress_push_rules(output: str, new: list) -> bool:
     lines = []
     for fam, addr in (("4", "ip"), ("6", "ip6")):
         for wset in ("watched2", "watched_obs"):
-            if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"@{wset} " in r and f"@ok{fam}" in r for r in rules):
+            if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"level 2 @{wset} " in r and f"@ok{fam}" in r for r in rules):
                 continue
             lines.append(" ".join(["insert", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level", "2",
                                    f"@{wset}", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
@@ -440,7 +449,7 @@ def _is_current_seen(rule: str) -> bool:
 def _seen_rule_state(output: str, fam: str) -> tuple[bool, bool, bool]:
     """(hay una regla de `seen` o de `seenp` de antes —sin la exclusión o sin el timeout—, hay la de `seen` de hoy, hay la de
     puertos de hoy) en la cadena `output`."""
-    rules = textlines(output)
+    rules = [r for r in textlines(output) if "@deep" not in r]
     adds = [r for r in rules if re.search(rf"add @seen{fam}\b", r)]
     ports = [r for r in rules if f"add @seenp{fam}" in r]
     return (any(not _is_current_seen(r) for r in adds) or any(f"timeout {SEEN_TIMEOUT}" not in r for r in ports),
@@ -491,6 +500,68 @@ def _replace_seen_rules(migrate: list) -> bool:
     return ok
 
 
+# ── los servicios que no cuelgan directamente de system.slice ────────────────
+# `socket cgroupv2 level N` compara el antepasado de nivel N del cgroup del socket, y su clave es el id de ese cgroup, sea del
+# nivel que sea: los sets de siempre (`watched2`, `ok4`, `seen4`…) valen para todos los niveles y solo hacen falta las reglas.
+# Las reglas de un nivel se ponen cuando aparece un servicio en él. `deep` tiene los servicios que no cubre la regla general
+# de lo aprendido (que mira todo system.slice, nivel 2): así no se anota lo de dentro de los servicios con subgrupos.
+_deep_pinned: dict = {}
+_deep_state: dict = {"epoch": None, "levels": set()}
+
+
+def _level_rules(level: int) -> list[str]:
+    """Las reglas de los servicios de un nivel: lo que se aprende y, a partir del 3, lo mismo que el nivel 2 tiene para los
+    vigilados (aviso, anotar, contar, cortar, observar)."""
+    from arx.modules import netnew
+    tag, out = f'comment "arx-level-{level}"', []
+    cg = f"socket cgroupv2 level {level}"
+    for fam in ("4", "6"):
+        conn, key = _new_conn(level, fam)
+        nf = "meta nfproto ipv4" if fam == "4" else "meta nfproto ipv6"
+        out += [f"{conn} {nf} {cg} @deep {cg} != @seen_ports add @seen{fam} {{ {key} timeout {SEEN_TIMEOUT} }} {tag}",
+                f"{conn} {nf} {cg} @deep {cg} @seen_ports add @seenp{fam} {{ {cg} . meta l4proto . th dport timeout "
+                f"{SEEN_TIMEOUT} }} {tag}"]
+        if level == 2:
+            continue
+        out += [f"{conn} {cg} @{wset} {key} != @ok{fam} limit rate {netnew.EGRESS_RATE} log prefix \"{netnew.EGRESS_PREFIX}\" "
+                f"group {netnew.GROUP} {tag}" for wset in ("watched2", "watched_obs")]
+        out += [f"{r} {tag}" for r in _deny_text(level, fam)]
+        out.append(f"{conn} {cg} @watched_obs {key} != @ok{fam} add @novel{fam} {{ {key} }} {tag}")
+    return out
+
+
+def _sync_levels(subjects: dict, response) -> None:
+    """Las reglas de los niveles que se usan y, en `deep`, sus servicios (otra vez si se reiniciaron o si la tabla es otra)."""
+    epoch = response.tracking_epoch()
+    if _deep_state["epoch"] != epoch:
+        _deep_state.update(epoch=epoch, levels=set())
+        _deep_pinned.clear()
+    want = {p: cid for p in subjects if not _PATH_RE.match(p) and _cgroup_exists(p) and (cid := _cgroup_id(p))}
+    missing = sorted({p.count("/") + 1 for p in want} - _deep_state["levels"])
+    if missing:
+        listing = response._table_listing() or ""
+        lines = [] if "set deep " in listing else \
+            ["add set inet arx deep { typeof socket cgroupv2 level 2; }"]
+        done = set()
+        for level in missing:
+            rules = _level_rules(level)
+            if listing.count(f'comment "arx-level-{level}"') != len(rules):
+                lines += [f"delete rule inet arx output handle {h}" for h in _handles(f'comment "arx-level-{level}"')]
+                lines += [f"add rule inet arx output {r}" for r in rules]
+            done.add(level)
+        if lines and not _nft_script("\n".join(lines) + "\n"):
+            return   # sin sus reglas no se cargan: guard_view dirá que nadie los vigila y los mirarán beacon y flowwatch
+        _deep_state["levels"] |= done
+    todo = [p for p, cid in want.items() if _deep_pinned.get(p) != cid]
+    if todo and _nft("add", "element", "inet", "arx", "deep", "{ " + ", ".join(f'"{p}"' for p in todo) + " }"):
+        _deep_pinned.update({p: want[p] for p in todo})
+
+
+def _handles(mark: str) -> list[str]:
+    listing = _nft_raw("-a", "list", "chain", "inet", "arx", "output") or ""
+    return [m.group(1) for r in textlines(listing) if mark in r and (m := re.search(r"# handle (\d+)", r))]
+
+
 # Los sets dinámicos se leen POR NETLINK (`nftnl`): ni un proceso `nft` (4–12 ms de CPU cada uno, y más en el servicio) ni la
 # resolución de la ruta de cada cgroup. El id de un cgroup v2 es el inodo de su directorio en cgroupfs: con el mapa de los que
 # existen ahora (`_live_cgroups`) cada elemento sale como lo escribía `nft` (la ruta si existe, el número si no). Si el kernel
@@ -501,25 +572,27 @@ _NL_EGRESS = re.compile(r"^(?:seen|denied|novel)[46]$")
 
 
 def _live_cgroups(fresh: bool = False) -> dict[int, str]:
-    """{id: «slice/unidad»} de los cgroups de nivel 2 que existen ahora, de una pasada por cgroupfs (una vez por barrido).
+    """{id: ruta} de los cgroups de nivel 2, y de los servicios de niveles más hondos, que existen ahora (una vez por barrido).
     `fresh`: sin la memoria del barrido. Para decidir quién ha MUERTO no vale un mapa tomado al empezar: un servicio que se
     reinició después, y ya se fijó, parecería muerto."""
     def read() -> dict[int, str]:
         out: dict[int, str] = {}
-        try:
-            with os.scandir(CGROUP_ROOT) as tops:
-                for top in tops:
-                    if not top.is_dir(follow_symlinks=False):
-                        continue
-                    try:
-                        with os.scandir(top.path) as inner:
-                            for e in inner:
-                                if e.is_dir(follow_symlinks=False):
-                                    out[e.stat(follow_symlinks=False).st_ino] = f"{top.name}/{e.name}"
-                    except OSError:
-                        continue  # el slice desapareció entre medias
-        except OSError:
-            pass
+        todo = [("", 0)]
+        while todo:
+            rel, depth = todo.pop()
+            try:
+                with os.scandir(f"{CGROUP_ROOT}/{rel}" if rel else CGROUP_ROOT) as it:
+                    for e in it:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                        sub = f"{rel}/{e.name}" if rel else e.name
+                        if depth:
+                            out[e.stat(follow_symlinks=False).st_ino] = sub
+                        # el nivel 2, de todo; más abajo, solo por los slices del sistema (sin sesiones ni contenedores)
+                        if not depth or (e.name.endswith(".slice") and depth + 1 < LEVEL_MAX and not _NOT_SERVICES.match(sub)):
+                            todo.append((sub, depth + 1))
+            except OSError:
+                continue  # el slice desapareció entre medias
         return out
     return read() if fresh else sweepcache.memo(("cgroup", "names"), read) or {}
 
@@ -831,8 +904,13 @@ def guard_view(subjects: dict | None = None):
     if loaded is None:   # sin poder leer el kernel, lo que este proceso cargó
         loaded = {p for p, s in subjects.items() if isinstance(s, dict) and s.get("enforced")} | set(_obs_pinned)
 
+    names = _live_cgroups()
+
     def guards(path: str | None, opened: float | None = None) -> bool:
         at = egress.place(path)
+        if not at.kind and str(path or "").endswith(".slice"):   # el slice de una plantilla: todo lo que corre en él
+            inside = [p for p in names.values() if p.startswith(f"{path}/") and not p.endswith(".slice")]
+            return bool(inside) and all(guards(p, opened) for p in inside)
         s = subjects.get(at.path) if at.kind == "unit" else None
         if not isinstance(s, dict) or s.get("status") != "watching" or s.get("mode") == "ports" or \
                 _OBSERVE_ONLY.match(at.unit) or at.path not in loaded:
@@ -888,13 +966,22 @@ def _cgroup_id(path: str) -> str | None:
         return None
 
 
+def _wanted(path: str) -> bool:
+    """¿Lleva perfil ese servicio? Los de `system.slice`, como siempre; una instancia de plantilla o uno de otro slice,
+    salvo las piezas de systemd que no salen a la red, sshd (tiene su propia regla) y las instancias por conexión de un
+    socket (viven lo que dura una conexión: no hay nada que aprender de cada una)."""
+    if _PATH_RE.match(path):
+        return True
+    unit = path.rsplit("/", 1)[-1]
+    return bool(_ANY_SERVICE_PATH_RE.match(path)) and path.count("/") < LEVEL_MAX and not _NOT_SERVICES.match(path) \
+        and not _SSHD_UNIT_RE.search(path) and not _NO_PROFILE_RE.match(unit) and not _PER_CONNECTION_RE.search(unit) \
+        and not _TRANSIENT_RE.match(unit)
+
+
 def running_services() -> list[str]:
-    try:
-        names = os.listdir("/sys/fs/cgroup/system.slice")
-    except OSError:
-        return []
-    return sorted(f"system.slice/{n}" for n in names
-                  if n.endswith(".service") and os.path.isdir(f"/sys/fs/cgroup/system.slice/{n}"))
+    """Los servicios en marcha, por la ruta de verdad de su cgroup: `system.slice/x.service`, las instancias de una plantilla
+    (`system.slice/system-postgresql.slice/postgresql@15-main.service`) y los de un slice propio (`web.slice/app.service`)."""
+    return sorted(p for p in _live_cgroups().values() if p.endswith(".service") and _wanted(p))
 
 
 def _package_version(unit: str) -> tuple[str | None, str | None]:
@@ -953,6 +1040,80 @@ def _new_subject(path: str, now: datetime, cfg: dict) -> dict | None:
         return None
     return {"unit": unit, "first_seen": _iso(now), "observe_until": _iso(now + span),
             "status": "observing", "dest": {}, "package": pkg, "version": version, "extensions": []}
+
+
+# ── las instancias de una plantilla ─────────────────────────────────────────
+# Cada instancia (postgresql@15-main, celery@3) es un sujeto con su cgroup de verdad, su carga en el kernel y sus avisos;
+# lo aprendido es de todas: diez trabajadores iguales se reparten las tareas, y un destino que aprendió uno no es nuevo para
+# otro. Una instancia nueva empieza con lo que sabe la más avanzada, y lo que se acepta para una vale para las demás.
+_SHARED_LISTS = ("execs", "exec_patterns", "exec_parents", "domains", "maps", "preload", "reads", "writable_scripts")
+_SHARED_OPEN = ("exec_open", "dns_open", "maps_open", "reads_open")
+
+
+def _family(path: str, subjects: dict) -> list[str]:
+    """Las instancias de la misma plantilla, en el mismo slice, que ya son sujetos (sin contar esta)."""
+    if not _ONE_INSTANCE_RE.search(path):
+        return []
+    template = _ONE_INSTANCE_RE.sub("@.service", path)
+    return [p for p in subjects if p != path and "@" in p and _ONE_INSTANCE_RE.sub("@.service", p) == template]
+
+
+def _like_its_kin(path: str, kin: list[str], subjects: dict) -> dict | None:
+    """El perfil de una instancia nueva: el de la más avanzada de las suyas, sin lo que es de cada una (sus cgroups, lo
+    cargado, lo pendiente). None si es la primera."""
+    if not kin:
+        return None
+    best = max(kin, key=lambda p: (subjects[p].get("status") == "watching", len(subjects[p].get("dest") or {})))
+    s = json.loads(json.dumps(subjects[best]))
+    for k in ("ids", "enforced", "updates", "recheck", "recheck_libs", "held", "libs", "libs_probe", "doc_pending", "alive"):
+        s.pop(k, None)
+    s["unit"] = path.rsplit("/", 1)[-1]
+    return s
+
+
+def _share_learned(subjects: dict) -> list[str]:
+    """Lo aprendido (o aceptado) por una instancia, a todas las de su plantilla. Devuelve las que cambiaron lo permitido."""
+    families: dict[str, list[str]] = {}
+    for p in subjects:
+        if _ONE_INSTANCE_RE.search(p):
+            families.setdefault(_ONE_INSTANCE_RE.sub("@.service", p), []).append(p)
+    changed = []
+    for paths in families.values():
+        if len(paths) < 2:
+            continue
+        kin = [subjects[p] for p in paths]
+        dest: dict = {}
+        for s in kin:
+            for k, d in (s.get("dest") or {}).items():
+                old = dest.get(k)
+                if old is None or str(d.get("first")) < str(old.get("first")):
+                    dest[k] = {**(old or {}), **d}
+        for path, s in zip(paths, kin):
+            if set(dest) - set(s.get("dest") or {}):
+                s["dest"] = {**{k: dict(d) for k, d in dest.items()}, **(s.get("dest") or {})}
+                changed.append(path)
+            for key in _SHARED_LISTS:
+                every = [x for o in kin for x in o.get(key) or []]
+                if set(every) - set(s.get(key) or []):
+                    s[key] = list(dict.fromkeys([*(s.get(key) or []), *every]))
+            for key in _SHARED_OPEN:
+                if any(o.get(key) for o in kin):
+                    s[key] = True
+    return changed
+
+
+def _forget_gone_instances(subjects: dict, running: list[str], now: datetime) -> None:
+    """Una instancia que no corre desde hace INSTANCE_KEEP_DAYS y tiene hermanas se olvida (lo que sabía ya lo saben ellas)."""
+    today, alive = now.date().isoformat(), set(running)
+    for path in [p for p in subjects if _ONE_INSTANCE_RE.search(p)]:
+        s = subjects[path]
+        if path in alive:
+            s["alive"] = today
+        elif str(s.setdefault("alive", today)) < (now - timedelta(days=INSTANCE_KEEP_DAYS)).date().isoformat() \
+                and _family(path, subjects):
+            if s.get("enforced"):
+                _unpin(s["unit"])
+            subjects.pop(path)
 
 
 def _noted_at(item, s: dict, now: datetime) -> datetime:
@@ -1554,15 +1715,18 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         reported = st.setdefault("reported", {})
         with _sec("profile.running"):
             running = running_services()
-        fresh = [p for p in running if p not in subjects and p not in confined and _PATH_RE.match(p)]
+        fresh = [p for p in running if p not in subjects and p not in confined and _wanted(p)]
         if len(fresh) > 1:  # varios servicios nuevos a la vez (el primer arranque): sus unidades, en una consulta
             try:
                 _warm_unit_owners([p.rsplit("/", 1)[-1] for p in fresh])
             except NoAnswer:  # dpkg no contestó: sin paquete conocido no se crea ningún perfil; otro barrido
                 running = []
         for path in running:
-            if path not in subjects and path not in confined and _PATH_RE.match(path):
-                subject = _new_subject(path, now, cfg)
+            if path not in subjects and path not in confined and _wanted(path):
+                kin = _family(path, subjects)
+                if len(kin) >= MAX_INSTANCES:
+                    continue   # decenas de instancias: las que ya tienen perfil; las demás las miran beacon y flowwatch
+                subject = _like_its_kin(path, kin, subjects) or _new_subject(path, now, cfg)
                 if subject:
                     subjects[path] = subject
         # versiones solo si dpkg cambió; lo ya actualizado se re-evalúa una hora (el modelo llega después)
@@ -1632,6 +1796,11 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                                              {"first": _iso(now), "n": 0})
                     d["last"], d["n"] = _iso(now), d["n"] + 1
             _forget_read(f"seenp{fam}", seenp, _port_element_key)
+        with _sec("profile.instances"):
+            _forget_gone_instances(subjects, running, now)
+            repin = [p for p in _share_learned(subjects) if enforce and subjects[p].get("enforced") and _cgroup_exists(p)]
+        for path in repin:
+            _pin(path, subjects[path])
         for path, s in subjects.items():
             until = _parse(s.get("observe_until"))
             if s["status"] != "observing" or not until or now < until:
@@ -1666,6 +1835,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                 findings += _doc_apply(path, s, {k: tuple(v) for k, v in pending.items()})
                 if s.get("enforced") and _cgroup_exists(path):
                     _pin(path, s)
+        _sync_levels(subjects, response)
         _sync_seen_ports(subjects, response)
         housekeeping = _due("housekeeping", HOUSEKEEPING_EVERY_S, now)
         members = None  # los servicios fijados siguen cargados: una lectura de watched2, no un `get` por servicio
@@ -1855,6 +2025,12 @@ def accept_writable_script(item: str) -> bool:
     return True
 
 
+def _scripts_of(path: str, s: dict | None) -> dict | None:
+    """El perfil que dice qué scripts de sitios escribibles son normales para un servicio. Para una instancia de plantilla de
+    system.slice, ninguno: solo vale lo que aceptó una persona para su plantilla (`_accepted_scripts`), aprenda o no."""
+    return None if _IN_SYSTEM_RE.match(path) and not _PATH_RE.match(path) else s
+
+
 def _hot_writable_script(ev: dict) -> bool:
     """¿Se congela ya este script de un sitio escribible? Solo si el barrido también lo avisaría: no en los servicios
     que lanzan lo que se les pida (cron, atd) ni en los de mantenimiento, no mientras el servicio aprende y no si lo
@@ -1870,7 +2046,9 @@ def _hot_writable_script(ev: dict) -> bool:
         return interp.startswith("|") and interp not in _accepted_scripts(unit)
     if interp in _accepted_scripts(unit):
         return False
-    s = _HOT.get(unit)
+    if not _IN_SYSTEM_RE.match(unit) and unit not in _HOT:
+        return False   # un servicio de otro slice que aún aprende: lo decide el barrido
+    s = _scripts_of(unit, _HOT.get(unit))
     if s is not None:
         current = _hot_subject_now(unit) or s
         return interp not in (s.get("writable_scripts") or []) and \
@@ -1879,7 +2057,7 @@ def _hot_writable_script(ev: dict) -> bool:
         return True   # de un solo uso: nada que aprender, nunca lo tendrá
     # Sin perfil vigilado: si el barrido le hará un perfil (un servicio normal, recién arrancado), aprenderá; lo
     # decide él. Solo lo que nunca tendrá perfil (una instancia de plantilla) se congela ya, como avisaría el barrido.
-    return _hot_subject_now(unit) is None and not _PATH_RE.match(unit)
+    return not _PATH_RE.match(unit)
 
 
 def hot_verdict(ev: dict) -> str | None:
@@ -2137,13 +2315,23 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
                 seen.append(item)
             continue
         s = subjects.get(ev["unit"])
+        # los servicios de otro slice empiezan a verse ahora: hasta que terminen de aprender, solo aprenden
+        if not _IN_SYSTEM_RE.match(ev["unit"]) and \
+                (s is None or s["status"] == "observing" or _exec_phase(s, now, cfg) == "learn"):
+            if s is not None and not (_EXEC_FREE.match(s["unit"]) or _OBSERVE_ONLY.match(s["unit"])):
+                if ev["exe"] not in s.setdefault("execs", []):
+                    s["execs"].append(ev["exe"])
+                    s["exec_open"] = bool(s.get("exec_open")) or len(s["execs"]) > MAX_EXECS
+                if script := ev.get("script") or execwatch.writable_script(ev):
+                    _writable_script_known(s, _with_script(ev, script), now, cfg)
+            continue
         if ev.get("preauth"):
             why = "sshd"
         elif execwatch.webshell(ev):
             # lo aceptado por una persona no vuelve a sonar: la vía caliente ya lo honraba (B56, F3)
             why = None if s and _exec_known(s, ev, set(s.get("execs") or [])) else "webshell"
         elif (script := ev.get("script") or execwatch.writable_script(ev)) and \
-                not _writable_script_known(s, _with_script(ev, script), now, cfg):
+                not _writable_script_known(_scripts_of(ev["unit"], s), _with_script(ev, script), now, cfg):
             why = "tmp_script"
         else:
             why = None
@@ -2187,8 +2375,9 @@ def _dns_events(subjects: dict, now: datetime, cfg: dict) -> list[dict]:
     paths = sorted(p for p, s in subjects.items() if not _OBSERVE_ONLY.match(s["unit"]) and _cgroup_exists(p))
     dnswatch.sync(paths, tuple((p, _cgroup_id(p)) for p in paths))
     findings, said = [], set()
+    by_unit = {p.rsplit("/", 1)[-1]: p for p in paths}   # el nombre de una unidad es único en el gestor del sistema
     for unit, name in dnswatch.drain():
-        path = f"system.slice/{unit}"
+        path = by_unit.get(unit) or f"system.slice/{unit}"
         s = subjects.get(path)
         if not s or _OBSERVE_ONLY.match(unit):
             continue
@@ -2397,7 +2586,7 @@ def _read_events(subjects: dict, now: datetime, cfg: dict) -> list[dict]:
 def accept_read(item: str) -> bool:
     """«Que abra esto es normal»: lo decide una persona."""
     path, sep, f = str(item).partition("|")
-    if not (sep and _SERVICE_PATH_RE.match(path) and f.startswith("/")):
+    if not (sep and _ANY_SERVICE_PATH_RE.match(path) and f.startswith("/")):
         return False
     with config.locked("profiles"):
         st = load()
@@ -2413,7 +2602,7 @@ def accept_read(item: str) -> bool:
 def accept_library(item: str) -> bool:
     """«Que cargue esto es normal»: lo decide una persona."""
     path, sep, lib = str(item).partition("|")
-    if not (sep and _SERVICE_PATH_RE.match(path) and (lib.startswith("/") or lib.startswith("LD_PRELOAD="))):
+    if not (sep and _ANY_SERVICE_PATH_RE.match(path) and (lib.startswith("/") or lib.startswith("LD_PRELOAD="))):
         return False
     with config.locked("profiles"):
         st = load()
@@ -2431,7 +2620,7 @@ def accept_library(item: str) -> bool:
 def accept_domain(item: str) -> bool:
     """«Este dominio es normal para este servicio»: lo decide una persona."""
     path, sep, dom = str(item).partition("|")
-    if not (sep and _SERVICE_PATH_RE.match(path) and re.fullmatch(r"[a-z0-9_.-]{1,253}", dom)):
+    if not (sep and _ANY_SERVICE_PATH_RE.match(path) and re.fullmatch(r"[a-z0-9_.-]{1,253}", dom)):
         return False
     with config.locked("profiles"):
         st = load()
@@ -2452,7 +2641,7 @@ def _cleanup_dead() -> None:
     usar `nft`, un fallo basta para dejarlo: los demás fallarían igual (un proceso por elemento y por pasada, sin borrar nada)."""
     # Los sets se leen ANTES de mirar qué cgroups existen, y el mapa es de ahora, no el del principio del barrido: lo anotado
     # o fijado después (un servicio recién reiniciado) no está en lo leído, y nada vivo puede parecer muerto.
-    raws = {name: _nl_elements(name) for name in ("ok4", "ok6", "watched2", "watched_obs", "seen_ports")}
+    raws = {name: _nl_elements(name) for name in ("ok4", "ok6", "watched2", "watched_obs", "seen_ports", "deep")}
     live = _live_cgroups(fresh=True)
     for name in ("ok4", "ok6"):
         dead = _dead_ok(raws[name], live)
@@ -2464,7 +2653,7 @@ def _cleanup_dead() -> None:
         for cg, proto, net, port in _elements(name):
             if cg.isdigit() and not _nft("delete", "element", "inet", "arx", name, f"{{ {cg} . {proto} . {net} . {port} }}"):
                 break
-    for name in ("watched2", "watched_obs", "seen_ports"):
+    for name in ("watched2", "watched_obs", "seen_ports", "deep"):
         dead = _dead_members(raws[name], live)
         if dead is not None:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
             if dead:
@@ -2486,7 +2675,7 @@ def accept_exec(item: str, scope: str | None = None) -> bool:
     from arx.modules import execwatch
     path, sep, exe = str(item).partition("|")
     ssh = bool(execwatch.SSH_UNIT_RE.match(path))  # también sshd@<conexión>, bajo system-sshd.slice (Debian 13)
-    if not (sep and (_SERVICE_PATH_RE.match(path) or ssh) and exe.startswith("/") and "|" not in exe):
+    if not (sep and (_ANY_SERVICE_PATH_RE.match(path) or ssh) and exe.startswith("/") and "|" not in exe):
         return False
     with config.locked("profiles"):
         st = load()

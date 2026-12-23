@@ -515,7 +515,10 @@ class _Eyes:
     def skip(self, who: str, path: str | None, opened: float | None = None) -> bool:
         """¿Lo vigila ya su perfil (o es de Arx)?"""
         from arx.modules import egress
-        return who.startswith("unit:") and (egress.own(path) or self.guards(path, opened))
+        if who.startswith("unit:"):
+            return egress.own(path) or self.guards(path, opened)
+        # con el nivel 2 del cgroup, de una instancia de plantilla solo se ve su slice (system-postgresql.slice)
+        return str(path or "").endswith(".slice") and not str(path).startswith("user.slice") and self.guards(path, opened)
 
     def subject(self, path: str | None) -> dict | None:
         from arx.modules import egress
