@@ -8,7 +8,7 @@ from your phone.
 
 <sub>Real output of [`lab/demo.sh`](lab/demo.sh), with long waits shortened.</sub>
 
-> **Status:** v0.1.1.1 (Core) is the stable release (`install.sh` installs it). **Arx Core is free and available
+> **Status:** v0.1.2rc4 (Core) is the release candidate (`install.sh` installs it). **Arx Core is free and available
 > now.** The paid
 > tiers open after Core completes its public testing phase, **Pro first, Business last**.
 > Founding pricing (half price, first 500 purchases of each plan) is reserved for that
