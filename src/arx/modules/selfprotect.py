@@ -3357,13 +3357,14 @@ class Keeper:
         else:
             self.__dict__.setdefault("_early_events", []).append(ev)
 
-    def _seal_locked(self, names=None) -> None:
+    def _seal_locked(self, names=None, persist: bool = True) -> None:
         """P1 (rev-integra2): lo que no se toma por no tener referencia, sellado al decidirlo y no solo en la memoria del
         gate: a esas cuentas (por omisión, todas las dadas de alta), en el último juego de huellas, una que ninguna semilla
         da (TOTP_PRINT_LOCKED), y el estado guardado ahí mismo. El arranque siguiente, con ese estado ya «ok», no toma un
         fichero ni una semilla de secrets.json para ellas («replaced») hasta sus 12 palabras (_abandon_locked). Si no se
         puede guardar ahora (TPM ocupado, disco lleno), en el disco sigue el estado de antes, que ya no se podía creer, y
-        lo de la memoria va en el guardado siguiente."""
+        lo de la memoria va en el guardado siguiente. Sin `persist`, solo en memoria: lo guarda quien la llama, en su
+        propio guardado (W1 de rev-integra3: una sola escritura, sin un estado «ok» sin las huellas entre medias)."""
         names = set((self.accts.get("accounts") or {})) if names is None else \
             set(names) & set((self.accts.get("accounts") or {}))
         auth = getattr(self, "auth", None)
@@ -3375,8 +3376,9 @@ class Keeper:
             return
         last.update({n: TOTP_PRINT_LOCKED for n in names})
         auth["totp_prints"] = sets[:-1][-1:] + [last] if sets else [last]
-        with contextlib.suppress(Exception):
-            self._persist_auth()
+        if persist:
+            with contextlib.suppress(Exception):
+                self._persist_auth()
 
     def _prints_kept(self, held: dict) -> dict:
         """S1: al escribir el fichero, las huellas de las cuentas que siguen y no van en él (sin semilla tomada): la que
@@ -6253,9 +6255,14 @@ class Keeper:
         cur = 0 if first else tpmseal.nv_read() if verdict != "unavailable" else None
         self._auth_nv = cur + 1 if cur is not None else None
         self._auth_loaded = self._auth_digest()   # relevo: lo que el gate siguiente rehará igual de este estado
+        if getattr(self, "_state_unverified", False) and getattr(self, "_auth_recheck", None) is None:
+            # W1 (rev-integra3): sin referencia, «locked» ya en este primer guardado, no en uno después
+            self._seal_locked(persist=False)
         if known or self._auth_nv is not None:
-            self._persist_auth()
-            if self._auth_nv is not None:
+            saved = self._persist_auth()
+            # U5 (rev-integra3): una primera vez cuyo estado no entró (disco lleno, un corte) no deja el contador
+            # creado sin él: el arranque siguiente es otra primera vez, no «previous»
+            if self._auth_nv is not None and (saved or not first):
                 tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
         if first:
             self._first_counter(early)
@@ -6271,13 +6278,14 @@ class Keeper:
         if not got or got == self._auth_nv:
             return
         self._auth_nv = got
+        if got > 1:
+            # D2 (rev-integra): sin referencia, como «previous» al arrancar: el fichero de los secretos tampoco se toma; P1
+            # (rev-integra2): y sellado ya, no solo en memoria; W1 (rev-integra3): en este mismo guardado
+            self._state_unverified, self._unverified_why = True, None
+            self._seal_locked(persist=False)
         self._persist_auth()
         if got > 1:
             self.auth_seal = "previous"
-            # D2 (rev-integra): sin referencia, como «previous» al arrancar: el fichero de los secretos tampoco se toma; P1
-            # (rev-integra2): y sellado ya, no solo en memoria
-            self._state_unverified, self._unverified_why = True, None
-            self._seal_locked()
             if isinstance(getattr(self, "sealed", None), dict):
                 self.sealed["verdict"] = "previous"
             early.append({"at": time.time(), "action": "self_state_previous", "file": "gate-auth.json",
@@ -6628,7 +6636,11 @@ class Keeper:
             self.auth_unsaved = {"since": time.time(), "why": code}
             print(tr("⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted "
                      "now it would refuse the codes of the window in progress", e=code), flush=True)
-            if getattr(self, "_auth_nv", None) is not None and not getattr(self, "_nv_episode", False):
+            from arx import accounts as _accounts
+            written = (config.state_dir() / _accounts.GATE_STATE).exists()
+            if getattr(self, "_auth_nv", None) is not None and not getattr(self, "_nv_episode", False) and written:
+                # U5 (rev-integra3): sin un estado en el disco (una primera vez que no llegó a escribirlo) no hay copia
+                # que dejar atrás, y el contador no se crea sin él.
                 # tmpleak5: con TPM, otra época del contador al empezar el episodio (una escritura de la NVRAM por
                 # episodio, no por código): el estado del disco queda por detrás pase lo que pase, y el gate siguiente
                 # lo ve («rolled_back») aunque alguien quite las dos marcas con este parado. La marca va con la época
@@ -6758,6 +6770,8 @@ class Keeper:
                 d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
                 path = config.state_dir() / accounts.GATE_STATE
                 config.write_json(path, d, despite_rest=now)
+                # rev-integra3 (U5): con el estado ya escrito, la llave recién creada pasa a ser la suya
+                tpmseal.state_key_commit(GATE_SEAL)
                 self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
                 self._sealed_last = sealed
                 if ending:
