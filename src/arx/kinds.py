@@ -82,6 +82,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "kernel_module_new": (0, N_("log and alert"), True,
                           N_("a module inside the kernel cannot be contained from user space; an unsigned one means "
                              "reinstalling the server")),
+    "kernel_module_request": (0, N_("log and alert"), True,
+                              N_("the module did not load; who asked for it is what deserves a look")),
     "kernel_module_hidden": (0, N_("log and alert"), True,
                              N_("a hidden kernel module means the kernel is compromised: reinstall the server")),
     **{k: (0, N_("log and alert"), True,

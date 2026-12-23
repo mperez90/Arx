@@ -133,6 +133,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "ransomware": ("T1486",),
     "exfiltration": ("T1041",),
     "kernel_module_new": ("T1547.006",),
+    "kernel_module_request": ("T1068",),
     "kernel_module_hidden": ("T1014", "T1547.006"),
     "rootkit_taint": ("T1014", "T1547.006"),
     "rootkit_hook": ("T1014",),

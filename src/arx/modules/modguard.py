@@ -15,6 +15,10 @@ Un rootkit de kernel entra como módulo (Diamorphine, Reptile, Singularity) o ca
      cada carga de un módulo o de un kernel para kexec: quién (proceso, cuenta, sesión) y qué se decidió. Desde una
      SESIÓN interactiva (user.slice: una shell, sudo dentro de ella) se niega salvo que abras una ventana con tu palabra
      (`arx protect modules unlock 10m`); un servicio (dockerd), las cargas que pide el propio kernel y el arranque, no.
+     Con la autoprotección puesta, un kernel para kexec pide esa ventana a todos, también a un servicio (0.1.2): lo
+     único que pasa sin ella es el kernel de volcado (kdump) que carga un servicio al arrancar, si aún no hay ninguno.
+     Un tercer programa, en `kernel_module_request`, solo apunta: qué módulo se pidió al abrir una familia de red o un
+     protocolo, y quién lo pidió (kdoors lo convierte en aviso si aquí no se había cargado nunca).
   3. **Los programas de Arx no se sueltan:** un tercero en el gancho `bpf` niega a todo lo que no es Arx pedir un
      descriptor de sus programas, mapas o enlaces por su id (lo que haría falta para soltarlos o vaciar sus mapas).
 
@@ -40,17 +44,30 @@ SIG_PARAM = "/sys/module/module/parameters/sig_enforce"
 SIG_MAGIC = b"~Module signature appended~\n"
 THIRD_PARTY_DIRS = ("updates", "extra", "misc", "dkms", "weak-updates")
 READING_MODULE, READING_KEXEC_IMAGE, READING_KEXEC_INITRAMFS = 2, 3, 4
-KIND = {READING_MODULE: 1, READING_KEXEC_IMAGE: 2, READING_KEXEC_INITRAMFS: 2}   # 1 módulo, 2 kexec
-HOOKS = {"read": "bpf_lsm_kernel_read_file", "load": "bpf_lsm_kernel_load_data", "bpf": "bpf_lsm_bpf"}
+READING_MODULE_COMPRESSED = 7   # Linux 7: un .ko.xz o .ko.zst que descomprime el propio núcleo se lee con su clase
+KIND_MODULE, KIND_KEXEC, KIND_KDUMP = 1, 2, 3   # el 3, un kernel de volcado (se carga con KEXEC_ON_CRASH)
+KIND_NAME = {KIND_MODULE: "module", KIND_KEXEC: "kexec", KIND_KDUMP: "kdump"}
+HOOKS = {"read": "bpf_lsm_kernel_read_file", "load": "bpf_lsm_kernel_load_data", "bpf": "bpf_lsm_bpf",
+         "request": "bpf_lsm_kernel_module_request"}
 BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
 OBJ_PROG, OBJ_MAP, OBJ_LINK = 1, 2, 3
 BPF_MAP_TYPE_LRU_HASH = 9
 HELPER_CURRENT_TASK_BTF = 158
+HELPER_PROBE_READ_KERNEL_STR = 115
 DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window"}
 MAX_LOG = 1024
 MAX_IDS = 512
 LOG_VALUE = 56          # n, kind|via<<8, decision, uid_gid, cgroup de 2º nivel (user-UID.slice), comm[16]
+STATE_VALUE = 40        # ventana (hasta), enforce, cgroup de user.slice, banderas, kdump del arranque (hasta)
 UNLOCK_MAX_MIN = 60
+# 0.1.2: kdump carga su kernel al arrancar, y rehacer su initramfs la primera vez lleva minutos
+KDUMP_BOOT_S = 900
+KEXEC_SYS = ("/sys/kernel/kexec_crash_loaded", "/sys/kernel/kexec_crash_size")
+HELPER_TASK_PT_REGS = 175
+# la llamada con que se carga: su número y dónde están sus banderas, por arquitectura (kexec_load, con su número de
+# segmentos: 0 es descargar; y kexec_file_load)
+KEXEC_CALLS = {"x86_64": ("orig_ax", 246, "r10", "si", 320, "r8"), "aarch64": ("syscallno", 104, 3, 1, 294, 4)}
+KEXEC_ON_CRASH, KEXEC_FILE_ON_CRASH = 1, 2
 
 
 # ── la política ───────────────────────────────────────────────────────────────
@@ -170,21 +187,83 @@ def offsets(btf: b.BTF) -> dict | None:
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
         params = kbrake.func_params(btf, func) or []
-        want = {"read": "id", "load": "id", "bpf": "cmd"}[hook]
+        want = {"read": "id", "load": "id", "bpf": "cmd", "request": "kmod_name"}[hook]
         if tid is None or want not in params or (hook == "bpf" and "attr" not in params):
             continue
         out["hooks"][hook] = tid
         out["arg"][hook] = params.index(want)
         if hook == "bpf":
             out["arg"]["attr"] = params.index("attr")
+    out["kexec"] = kexec_regs(btf)
     return out if {"read", "load"} <= set(out["hooks"]) else None
 
 
+def kexec_regs(btf: b.BTF, machine: str | None = None) -> dict | None:
+    """Dónde están, en los registros con que un proceso entró en el núcleo, el número de la llamada y las banderas de
+    kexec_load y kexec_file_load (y los segmentos de la primera). None si no se sabe (otra arquitectura, o un núcleo sin
+    bpf_task_pt_regs)."""
+    calls = KEXEC_CALLS.get(machine or os.uname().machine)
+    if calls is None or btf.find(btf.KIND_FUNC, "bpf_task_pt_regs") is None:
+        return None
+    nr_field, load_nr, load_reg, seg_reg, file_nr, file_reg = calls
+
+    def at(reg):
+        if isinstance(reg, str):
+            return btf.member("pt_regs", reg)
+        base = btf.member("pt_regs", "regs")
+        return None if base is None else base + 8 * reg
+    out = {"nr": btf.member("pt_regs", nr_field), "nr_size": 4 if nr_field == "syscallno" else 8,
+           "load_nr": load_nr, "load_flags": at(load_reg), "load_segs": at(seg_reg), "file_nr": file_nr,
+           "file_flags": at(file_reg)}
+    return None if None in out.values() else out
+
+
+def _kexec_kind(off: dict) -> list:
+    """Qué carga: r9 = KIND_KDUMP si las banderas de la propia llamada dicen que es el kernel de volcado. Descargar uno
+    (kexec_load sin segmentos) no mete código en el kernel: «allow», como con kexec_file_load, que no pasa por aquí."""
+    k = off.get("kexec")
+    if k is None:
+        return []
+    return [b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "ktyped"),
+            b.mov_reg(1, 0), b.call(HELPER_TASK_PT_REGS), ("jeq_imm", 0, 0, "ktyped"),
+            (b.ldx_w if k["nr_size"] == 4 else b.ldx_dw)(2, 0, k["nr"]),
+            ("jeq_imm", 2, k["file_nr"], "kfile"), ("jne_imm", 2, k["load_nr"], "ktyped"),
+            b.ldx_dw(3, 0, k["load_segs"]), ("jeq_imm", 3, 0, "allow"),
+            b.ldx_dw(3, 0, k["load_flags"]), b.and_imm(3, KEXEC_ON_CRASH), ("jeq_imm", 3, 0, "ktyped"),
+            b.mov_imm(9, KIND_KDUMP), ("ja", "ktyped"),
+            "kfile",
+            b.ldx_dw(3, 0, k["file_flags"]), b.and_imm(3, KEXEC_FILE_ON_CRASH), ("jeq_imm", 3, 0, "ktyped"),
+            b.mov_imm(9, KIND_KDUMP),
+            "ktyped"]
+
+
+def _kexec_branch(off: dict, lu: int | None) -> list:
+    """0.1.2: un kernel para kexec con la autoprotección puesta (BPF_F_KEXEC en el estado). Lo mismo para todos (una
+    sesión, un servicio, una unidad de systemd-run, un contenedor): negado sin la ventana de una cuenta. Pasa sin ella el
+    kernel de volcado que un servicio carga al arrancar mientras no haya otro ([r7+32]: hasta cuándo; 0, ya no). Donde
+    no se puede leer cuál es (_kexec_kind), vale lo del estado. Sigue en «record» con r6 = la decisión."""
+    k = off.get("kexec")
+    boot = [] if lu is None else [                                # el de volcado, al arrancar y de un servicio
+        *([("jne_imm", 9, KIND_KDUMP, "kdeny")] if k is not None else []),
+        b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 32), ("jgt_reg", 3, 0, "kboot"), ("ja", "kdeny"),
+        "kboot",
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "kdeny"),
+        b.ldx_w(2, 0, lu), b.add_imm(2, 1), kbrake_lsh(2, 32), b.rsh_imm(2, 32), ("jne_imm", 2, 0, "kdeny"),
+        b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(3, 7, 16), ("jeq_reg", 0, 3, "kdeny"),
+        b.mov_imm(6, 0), ("ja", "record")]
+    return ["kexec",
+            b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 0),
+            b.mov_imm(6, 3), ("jgt_reg", 3, 0, "record"),        # dentro de la ventana de tu palabra
+            *boot,
+            "kdeny", b.mov_imm(6, 1), ("ja", "record")]
+
+
 def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
-    """r6 = decisión, r7 = estado, r8 = cómo (1 fichero, 2 memoria), r9 = qué (1 módulo, 2 kexec).
+    """r6 = decisión, r7 = estado, r8 = cómo (1 fichero, 2 memoria), r9 = qué (1 módulo, 2 kexec, 3 kexec de volcado).
     De una sesión es quien está en user.slice o quien nació de un inicio de sesión (loginuid puesto: lo hereda todo lo
     que sale de él aunque se mueva de cgroup, cron y at incluidos); un servicio que arranca systemd y lo que pide el
-    propio kernel no lo tienen. Se anota todo salvo lo que pide el kernel (sin cgroup de servicio ni sesión)."""
+    propio kernel no lo tienen. Se anota todo salvo lo que pide el kernel (sin cgroup de servicio ni sesión). Un kernel
+    para kexec, con BPF_F_KEXEC en el estado, va por su rama (_kexec_branch)."""
     arg = 8 * off["arg"][hook]
     via = 1 if hook == "read" else 2
     lu = off.get("loginuid")
@@ -198,8 +277,10 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
                 b.ldx_w(2, 0, lu), b.add_imm(2, 1), kbrake_lsh(2, 32), b.rsh_imm(2, 32), ("jne_imm", 2, 0, "session"),
                 ("ja", otherwise)]
     head = [b.ldx_dw(2, 1, arg),
-            b.mov_imm(9, 1), ("jeq_imm", 2, READING_MODULE, "kind"),
-            b.mov_imm(9, 2), ("jeq_imm", 2, READING_KEXEC_IMAGE, "kind"), ("jeq_imm", 2, READING_KEXEC_INITRAMFS, "kind"),
+            b.mov_imm(9, KIND_MODULE), ("jeq_imm", 2, READING_MODULE, "kind"),
+            ("jeq_imm", 2, READING_MODULE_COMPRESSED, "kind"),
+            b.mov_imm(9, KIND_KEXEC), ("jeq_imm", 2, READING_KEXEC_IMAGE, "kind"),
+            ("jeq_imm", 2, READING_KEXEC_INITRAMFS, "kind"),
             ("ja", "allow"),
             "kind",
             b.mov_imm(8, via),
@@ -208,6 +289,10 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             ("jeq_imm", 0, 0, "allow"),
             b.mov_reg(7, 0),
             b.mov_imm(6, 0),
+            ("jeq_imm", 9, KIND_MODULE, "who"),
+            *_kexec_kind(off),
+            b.ldx_dw(2, 7, 24), b.and_imm(2, BPF_F_KEXEC), ("jne_imm", 2, 0, "kexec"),
+            "who",
             b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP),     # el cgroup de primer nivel
             ("jeq_imm", 0, 0, "rootcg"),
             b.ldx_dw(3, 7, 16),
@@ -225,6 +310,8 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             b.mov_imm(6, 3),
             ("jgt_reg", 3, 0, "record"),                         # dentro de la ventana de tu palabra
             b.mov_imm(6, 1),                                     # negado
+            ("ja", "record"),
+            *_kexec_branch(off, lu),
             "record",
             b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
             b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
@@ -258,7 +345,7 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
 BPF_PROG_LOAD = 5
 LOADS_VALUE = 72         # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, tipo|instrucciones<<32, decisión, comm[16]
 LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown"}
-BPF_F_ENFORCE = 2
+BPF_F_ENFORCE, BPF_F_KEXEC = 2, 4      # del estado: las cargas de BPF se niegan; kexec, con ventana para todos
 LV = -216                # el valor del registro de una carga, en la pila: [LV, LV+72) (debajo de lo de kguard.classify)
 
 
@@ -384,6 +471,58 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.exit_()])
 
 
+# 0.1.2 (kdoors): un programa pide una familia de red, un protocolo o un algoritmo que no está, y el núcleo busca su
+# módulo por el alias (net-pf-21, algif-…). El que lo carga es modprobe, lanzado por el núcleo: aquí se apunta quién lo
+# pidió. Nunca niega. No se apuntan los formatos de ejecutable (binfmt-*: cada fichero sin cabecera conocida que alguien
+# intenta ejecutar) ni, de root, los nombres de interfaz (netdev-*: cada consulta a una que no existe).
+REQ_KEY, REQ_NAME = 32, 56      # clave: tgid y el principio del alias; el alias entero (MODULE_NAME_LEN)
+REQ_VALUE = 40 + 16 + REQ_NAME  # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, comm[16], alias[56]
+MAX_REQ = 512
+REQ_AGAIN_S, REQ_BATCH, MAX_ASKED = 3600.0, 32, 4096
+# los alias que no escribe quien pregunta: una familia de red, uno de sus protocolos o una clase de AF_ALG
+PROTO_ALIAS = re.compile(r"net-pf-\d+(-proto-\d+(-type-\d+)?)?$|algif-(aead|hash|rng|skcipher)$|can-proto-\d+$|"
+                         r"xfrm-type-\d+-\d+$")
+_BINF, _NETD = struct.unpack("<II", b"binfnetd")
+
+
+def request_program(off: dict, reqs_fd: int, seq_fd: int) -> bytes:
+    """Apunta en `reqs` cada petición de módulo (kernel_module_request) y suma uno al contador que mira el gate."""
+    lu, rv, rk = off.get("loginuid"), -(REQ_VALUE + REQ_KEY), -REQ_KEY      # el valor, debajo de la clave
+    name = rv + 56
+    return b.assemble([
+        b.ldx_dw(6, 1, 8 * off["arg"]["request"]),                # kmod_name (memoria del núcleo)
+        ("jeq_imm", 6, 0, "allow"),
+        *[b.st_dw(10, i, 0) for i in range(rv, 0, 8)],
+        b.mov_reg(1, 10), b.add_imm(1, name), b.mov_imm(2, REQ_NAME), b.mov_reg(3, 6),
+        b.call(HELPER_PROBE_READ_KERNEL_STR),
+        b.ldx_w(7, 10, name), ("jeq_imm", 7, _BINF, "allow"),
+        b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, rv + 16),
+        ("jne_imm", 7, _NETD, "note"),
+        b.mov_reg(1, 0), kbrake_lsh(1, 32), b.rsh_imm(1, 32), ("jeq_imm", 1, 0, "allow"),
+        "note",
+        b.mov_imm(1, -1), b.rsh_imm(1, 32), b.stx_dw(10, 1, rv + 24),
+        *([] if lu is None else [b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "lu"),
+                                 b.ldx_w(1, 0, lu), b.stx_dw(10, 1, rv + 24), "lu"]),
+        b.call(b.HELPER_KTIME), b.stx_dw(10, 0, rv + 8),
+        b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, rv + 32),
+        b.mov_reg(1, 10), b.add_imm(1, rv + 40), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
+        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, rk),
+        *[x for i in range(0, REQ_KEY - 4, 4) for x in (b.ldx_w(1, 10, name + i), b.stx_w(10, 1, rk + 4 + i))],
+        b.ld_map_fd(1, reqs_fd), b.mov_reg(2, 10), b.add_imm(2, rk), b.call(b.HELPER_MAP_LOOKUP),
+        b.mov_imm(1, 1), ("jeq_imm", 0, 0, "fresh"),
+        b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
+        "fresh",
+        b.stx_dw(10, 1, rv),
+        b.ld_map_fd(1, reqs_fd), b.mov_reg(2, 10), b.add_imm(2, rk),
+        b.mov_reg(3, 10), b.add_imm(3, rv), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        b.st_w(10, rk, 0),
+        b.ld_map_fd(1, seq_fd), b.mov_reg(2, 10), b.add_imm(2, rk), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
+        "allow",
+        b.mov_imm(0, 0),
+        b.exit_()])
+
+
 def kbrake_lsh(dst: int, imm: int) -> bytes:
     return b.insn(0x67, dst, 0, 0, imm)
 
@@ -444,7 +583,7 @@ class ModGuard:
                         set(b.map_items(self.procs_fd, 4, 4, MAX_IDS)) != want_procs:
                     raise b.BpfError(0, "provisional module guard changed before it was frozen")
                 self.procs, self.ids = {int(p) for p in list(provisional)[:MAX_IDS]}, {(OBJ_MAP, 0)}
-            self.state_fd = self._map(4, 32, 1, b"arx_mod_state", b.BPF_MAP_TYPE_ARRAY)
+            self.state_fd = self._map(4, STATE_VALUE, 1, b"arx_mod_state", b.BPF_MAP_TYPE_ARRAY)
             # LRU: nunca se llena (señal perdida); además se vacía al leerlo
             self.log_fd = self._map(4, LOG_VALUE, MAX_LOG, b"arx_mod_log", BPF_MAP_TYPE_LRU_HASH)
             if not self.frozen:
@@ -457,8 +596,15 @@ class ModGuard:
             # 0.1.2 (Z2): lo negado mientras Arx creaba sus objetos (tgid → id pedido, veces)
             self.hold_fd = self._map(4, 8, MAX_LOG, b"arx_mod_hold", BPF_MAP_TYPE_LRU_HASH)
             for hook in ("read", "load"):
-                fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
-                                       self.off["hooks"][hook], f"arx_mod_{hook}".encode())
+                try:
+                    fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
+                                           self.off["hooks"][hook], f"arx_mod_{hook}".encode())
+                except b.BpfError:   # un núcleo que no deja leer los registros desde aquí: sin distinguir kdump
+                    if self.off.get("kexec") is None:
+                        raise
+                    self.off["kexec"] = None
+                    fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
+                                           self.off["hooks"][hook], f"arx_mod_{hook}".encode())
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
             self.bpf_hook = "bpf" in self.off["hooks"]
@@ -478,10 +624,23 @@ class ModGuard:
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
+            self.requests_why: str | None = None
+            self.requests_on = False
+            if "request" in self.off["hooks"] and not self.frozen:
+                try:   # 0.1.2 (kdoors): quién pide cada módulo; solo apunta, y sin ello lo demás sigue
+                    self.reqs_fd = self._map(REQ_KEY, REQ_VALUE, MAX_REQ, b"arx_mod_reqs", BPF_MAP_TYPE_LRU_HASH)
+                    fd, _log = b.prog_load(request_program(self.off, self.reqs_fd, self.seq_fd),
+                                           self.off["hooks"]["request"], b"arx_mod_request")
+                    self.fds.append(fd)
+                    self.links.append(b.attach(fd))
+                    self.requests_on = True
+                except (b.BpfError, OSError) as e:
+                    self.requests_why = f"{type(e).__name__}: {str(e)[:200]}"
         except BaseException:
             self.close()
             raise
         self.fds += self.links
+        self.asked: dict[tuple, float] = {}
         self.seen: dict[int, int] = {}
         self.seen_denied: dict[int, int] = {}
         self.enforce, self.user_cg, self.unlock_until_ns = False, 0, 0
@@ -500,14 +659,16 @@ class ModGuard:
         return list(self.fds)
 
     def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None,
-            now: float | None = None) -> None:
+            now: float | None = None, kexec: bool = False, kdump_until_ns: int = 0) -> None:
+        """`kexec`: un kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`).
+        `kdump_until_ns`: hasta cuándo (reloj monótono) pasa el de volcado que carga un servicio (kdump_until)."""
         self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
         # sin user.slice conocido (0) nada casa con una sesión
-        self.bpf_flags = BPF_F_ENFORCE if self.enforce else 0
-        value = struct.pack("<QQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
-                            self.bpf_flags)
+        self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC if kexec else 0)) if self.enforce else 0
+        value = struct.pack("<QQQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
+                            self.bpf_flags, max(0, int(kdump_until_ns)))
         now = time.monotonic() if now is None else now
         # rc12: el mismo estado no se reescribe en el núcleo cada 2 s; al cambiar, al momento; si no, cada STATE_EVERY_S
         if value == getattr(self, "_state_value", None) and 0 <= now - getattr(self, "_state_at", 0.0) < STATE_EVERY_S:
@@ -534,6 +695,41 @@ class ModGuard:
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),
                         "loginuid": None if lu == 0xFFFFFFFF else int(lu), "prog_type": int(ti & 0xFFFFFFFF),
                         "insns": int(ti >> 32), "comm": v[56:72].split(b"\0", 1)[0].decode("utf-8", "replace")})
+        return out + self.requests()
+
+    def requests(self, now: float | None = None) -> list[dict]:
+        """0.1.2 (kdoors): quién pidió qué módulo desde la última vez. La misma cuenta con el mismo alias, una vez cada
+        REQ_AGAIN_S (un servicio que pregunta en bucle por algo que no hay); y de una cuenta, REQ_BATCH alias de cada
+        vez: los demás van juntos, contados (los alias de cifrado los escribe quien pregunta)."""
+        if not self.requests_on:
+            return []
+        now = time.monotonic() if now is None else now
+        rows, extra = [], {}
+        for k, v in b.map_items(self.reqs_fd, REQ_KEY, REQ_VALUE, limit=MAX_REQ).items():
+            b.map_delete(self.reqs_fd, k)
+            n, _kt, ug, lu, cg = struct.unpack_from("<QQQQQ", v)
+            alias = v[56:56 + REQ_NAME].split(b"\0", 1)[0].decode("ascii", "replace")
+            rows.append((not PROTO_ALIAS.match(alias), alias, struct.unpack_from("<I", k)[0], int(n),
+                         int(ug & 0xFFFFFFFF), None if lu == 0xFFFFFFFF else int(lu), cg,
+                         v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")))
+        self.asked = {k: at for k, at in self.asked.items() if 0 <= now - at < REQ_AGAIN_S}
+        out, count = [], {}
+        for _late, alias, pid, n, uid, lu, cg, comm in sorted(rows, key=lambda r: r[:3]):   # los protocolos, primero
+            if (uid, alias) in self.asked:
+                continue
+            count[uid] = count.get(uid, 0) + 1
+            if count[uid] > REQ_BATCH:
+                x = extra.setdefault(uid, {"pid": pid, "n": 0, "loginuid": lu, "comm": comm, "cg": cg})
+                x["n"] += 1
+                continue
+            if len(self.asked) < MAX_ASKED:
+                self.asked[(uid, alias)] = now
+            out.append({"pid": pid, "n": n, "kind": "module_request", "decision": "observed", "alias": alias,
+                        "uid": uid, "loginuid": lu, "session_uid": session_uid(cg), "unit": unit_of(cg), "comm": comm})
+        for uid, x in extra.items():
+            out.append({"pid": x["pid"], "n": x["n"], "kind": "module_request", "decision": "observed", "alias": None,
+                        "uid": uid, "loginuid": x["loginuid"], "session_uid": session_uid(x["cg"]),
+                        "unit": unit_of(x["cg"]), "comm": x["comm"]})
         return out
 
     def protect(self, procs) -> None:
@@ -595,10 +791,11 @@ class ModGuard:
             tgid = struct.unpack("<I", k)[0]
             n, kv, decision, ugid, slice_id = struct.unpack_from("<QQQQQ", v)
             d = DECIDED.get(int(decision), "?")
-            out.append({"pid": tgid, "n": int(n), "kind": "kexec" if (kv & 0xFF) == 2 else "module",
+            out.append({"pid": tgid, "n": int(n), "kind": KIND_NAME.get(int(kv & 0xFF), "module"),
                         "via": "memory" if (kv >> 8) == 2 else "file", "decision": d,
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
-                        "unit": unit_of(slice_id) if d == "allowed" else None,
+                        "unit": unit_of(slice_id) if d == "allowed" or (kv & 0xFF) != KIND_MODULE else None,
+                        **({"typed": self.off.get("kexec") is not None} if (kv & 0xFF) != KIND_MODULE else {}),
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
         for k, v in b.map_items(self.denied_fd, 4, 8, limit=MAX_LOG).items():
             tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
@@ -606,9 +803,7 @@ class ModGuard:
             if new > 0:
                 self.seen_denied[tgid] = n
                 out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
-        if self.bpf_loads:
-            out += self.loads()
-        return out
+        return out + (self.loads() if self.bpf_loads else self.requests())
 
     def close(self) -> None:
         for fd in reversed(self.fds + [x for x in getattr(self, "links", []) if x not in self.fds]):
@@ -617,6 +812,37 @@ class ModGuard:
             except OSError:
                 pass
         self.fds, self.links = [], []
+
+
+def kdump_until(monotonic: float, paths=KEXEC_SYS, soft_reboot=None) -> int | None:
+    """Hasta cuándo (reloj monótono, en ns) puede un servicio cargar el kernel de volcado sin ventana: los primeros
+    KDUMP_BOOT_S del arranque, si hay memoria reservada para él (crashkernel=) y aún no hay ninguno cargado. 0: ya no.
+    Un soft-reboot vuelve a arrancar los servicios con el mismo núcleo: cuenta desde que empezó; None si systemd no
+    dice si lo hubo."""
+    loaded, size = (_first_line(p) for p in paths)
+    if loaded != "0" or size in (None, "", "0"):
+        return 0
+    start = 0.0 if monotonic < KDUMP_BOOT_S else (soft_reboot or _soft_reboot_start)()
+    if start is None:
+        return None
+    return int((start + KDUMP_BOOT_S) * 1e9) if monotonic < start + KDUMP_BOOT_S else 0
+
+
+def _soft_reboot_start() -> float | None:
+    """Cuándo empezó el último soft-reboot (reloj monótono, en segundos), según systemd; 0 si no hubo; None si no se
+    sabe (no contesta, o es anterior a tenerlos)."""
+    from arx import sdbus
+    n = sdbus.manager_property("SoftRebootsCount")
+    at = sdbus.manager_property("ShutdownStartTimestampMonotonic") if n else 0
+    return at / 1e6 if n is not None and isinstance(at, int) else None
+
+
+def _first_line(path: str) -> str | None:
+    try:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
+            return f.read(64).strip()
+    except OSError:
+        return None
 
 
 def user_slice_id() -> int | None:
@@ -663,8 +889,16 @@ def findings(events: list[dict]) -> list[dict]:
             if f:
                 out.append(f)
             continue
-        what = tr("a kernel for kexec") if e.get("kind") == "kexec" else tr("a kernel module")
+        if e.get("kind") == "module_request":   # 0.1.2: quién hizo cargar qué al pedirlo
+            from arx.modules import kdoors
+            out += kdoors.findings([e])
+            continue
         d = e.get("decision")
+        if e.get("kind") in ("kexec", "kdump") and d == "denied":
+            out.append(_kexec_finding(e, who))
+            continue
+        what = tr("a crash kernel (kdump)") if e.get("kind") == "kdump" else \
+            tr("a kernel for kexec") if e.get("kind") == "kexec" else tr("a kernel module")
         if e.get("kind") == "arx_pin":   # 0.1.2 · lim-kernel (revisión de L1, #11)
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {who} when it tried to remove Arx's pinned process lineage or "
@@ -699,6 +933,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"),
                                    "uid": e.get("uid"), "user": e.get("user")},
                         "fp_key": f"kernel_code_load|{e.get('exe')}|{e.get('uid')}"})
+        elif d == "allowed" and e.get("kind") == "kexec" and e.get("typed"):   # 0.1.2: no es kdump
+            unit = e.get("unit") or tr("a unit that no longer exists")
+            out.append({"sev": "high", "kind": "kernel_code_load",
+                        "detail": tr("{who} loaded {what} from {unit}", who=who, what=what, unit=unit),
+                        "why": tr("kexec swaps the running kernel for another one without going through the firmware; "
+                                  "with self-protection on it needs a window:  arx protect on"),
+                        "target": {"pid": e.get("pid"), "comm": e.get("comm"), "unit": e.get("unit")},
+                        "fp_key": f"kernel_code_unit|kexec|{e.get('comm')}|{e.get('unit')}"})
         elif d == "allowed" and e.get("unit") is not None and (e.get("unit") == "" or
                                                               str(e.get("unit")).startswith("run-")):
             # un servicio que ya no existe o una unidad de systemd-run: aviso propio
@@ -716,6 +958,31 @@ def findings(events: list[dict]) -> list[dict]:
                                      what=what),
                         "fp_key": f"kernel_code_window|{e.get('pid')}|{int(float(e.get('at') or 0))}"})
     return out
+
+
+def _kexec_finding(e: dict, who: str) -> dict:
+    """0.1.2: un kernel para kexec sin ventana, de quien sea (una sesión o un servicio): qué se paró y cómo se hace."""
+    session = e.get("session_uid") is not None
+    place = tr("a session of {user}", user=e.get("user") or e["session_uid"]) if session else \
+        e.get("unit") or tr("a unit that no longer exists")
+    target = {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"), "uid": e.get("uid"),
+              "unit": None if session else e.get("unit"), **({"user": e.get("user")} if session else {})}
+    key = f"{e.get('exe') or e.get('comm')}|{e.get('uid') if session else e.get('unit')}"
+    if e.get("kind") == "kdump":
+        return {"sev": "high", "kind": "kernel_code_denied", "target": target,
+                "detail": tr("the kernel refused {who} replacing the crash kernel (kdump) from {place} without an open "
+                             "window", who=who, place=place),
+                "why": tr("the crash kernel is what runs if the server panics; the one loaded at boot stays. If it was "
+                          "you:  arx protect modules unlock --minutes 10  and restart kdump (systemctl restart kdump, "
+                          "or kdump-tools)"),
+                "fp_key": f"kernel_code_denied|kdump|{key}"}
+    return {"sev": "crit", "kind": "kernel_code_denied", "target": target,
+            "detail": tr("the kernel refused {who} loading a kernel for kexec from {place} without an open window",
+                         who=who, place=place),
+            "why": tr("kexec swaps the running kernel for another one without going through the firmware. If you "
+                      "want to restart that way:  arx protect modules unlock --minutes 10  and then systemctl kexec; "
+                      "a normal reboot needs nothing"),
+            "fp_key": f"kernel_code_denied|kexec|{key}"}
 
 
 def _bpf_load_finding(e: dict, who: str) -> dict | None:
@@ -843,7 +1110,8 @@ def sweep(cfg: dict | None, now: float | None = None) -> list[dict]:
             _tick["kmsg"] = False
     if _tick["kmsg"]:
         out += kernel_rejections(_tick["kmsg"].read())
-    return out
+    from arx.modules import kdoors
+    return out + kdoors.sweep()
 
 
 def status(cfg: dict | None) -> dict:
@@ -851,6 +1119,8 @@ def status(cfg: dict | None) -> dict:
     st = selfprotect.ask_gate({"op": "status"}) or {}
     return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
             "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
+            "kexec": st.get("modguard_kexec"), "requests": st.get("modguard_requests"),
+            "requests_why": st.get("modguard_requests_why"),
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),
             "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why"),
             "kcover_modes": st.get("kcover_modes") or {}, "kcover_enforcing": st.get("kcover_enforcing") or []}

@@ -4096,8 +4096,11 @@ class Keeper:
         try:
             until = self.mod_unlocked_until
             with section("modules.set"):
+                # 0.1.2: con la autoprotección puesta, kexec pide la ventana a todos, también a un servicio
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
-                            time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
+                            time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0,
+                            kexec=bool(settings(self.cfg)["enabled"] or self.sg is not None),
+                            kdump_until_ns=self._kdump_until())
             with section("modules.procs"):
                 self.mg.protect(arx_procs() if procs is None else procs)
             with section("modules.fds"):
@@ -4108,6 +4111,18 @@ class Keeper:
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _kdump_until(self) -> int:
+        """Hasta cuándo puede un servicio cargar el kernel de volcado del arranque; cuando ya no (hay uno cargado, o pasó
+        el rato), no se vuelve a mirar."""
+        from arx.modules import modguard
+        if getattr(self, "kdump_done", False):
+            return 0
+        until = modguard.kdump_until(time.monotonic())
+        # sin respuesta de systemd se le pregunta unas veces más (el gate arranca con él ocupado), no en cada repaso
+        self.kdump_asked = getattr(self, "kdump_asked", 0) + (until is None)
+        self.kdump_done = until == 0 or self.kdump_asked >= 5
+        return until or 0
 
     def _new_modguard(self, procs=None) -> None:
         """Revisión Z2: el guardián de módulos nace guardado. Uno provisional (sin los mapas de sesión), con la clave
@@ -4707,6 +4722,9 @@ class Keeper:
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "modguard_kexec": bool(self.mg is not None and self.mg.bpf_flags & modguard.BPF_F_KEXEC),
+                     "modguard_requests": bool(self.mg is not None and self.mg.requests_on),
+                     "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
                      "kcover_failed": bool(self.kc_failed and self.kc is None),
@@ -8421,6 +8439,12 @@ def modules_cmd(cfg: dict, args) -> int:
         print(tr("  guard          {v}", v=(tr("{m}: no kernel code from a session without your word; Arx's programs "
                                               "cannot be taken", m=s["guard"]) if st["guard"] else
                                          tr("not active: {why}", why=st["guard_why"] or tr("the gate is not running")))))
+        if st["guard"]:
+            print(tr("  kexec          {v}", v=tr("with an open window for everyone, services too (kdump loads at boot)")
+                     if st.get("kexec") else tr("with an open window from a session")))
+            print(tr("  on demand      {v}", v=tr("recorded: who makes the kernel load each module")
+                     if st.get("requests") else
+                     tr("not recorded: {why}", why=st.get("requests_why") or tr("this kernel does not say"))))
         if st["window"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
@@ -8469,8 +8493,8 @@ def modules_cmd(cfg: dict, args) -> int:
         if not r:
             print(tr("The gate did not open the window (is arx-gate running?)."))
             return 1
-        print(tr("✓ For {m} min a session can load kernel modules (signed ones). It closes by itself; to close it now: "
-                 "arx protect modules lock", m=minutes))
+        print(tr("✓ For {m} min a session can load kernel modules (signed ones), and anyone with root a kernel for kexec "
+                 "(systemctl kexec). It closes by itself; to close it now: arx protect modules lock", m=minutes))
         return 0
     key = "signed_only" if act == "signed" else "guard"
     cfg.setdefault("modules", {})[key] = val

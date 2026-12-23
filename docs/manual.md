@@ -965,7 +965,8 @@ sudo arx undo <id|ip|account>  # undo one (asks for your account)
 ```
 
 One place for every automatic action: temporary blocks, confinements, accounts Arx locked and files in
-quarantine. Undoing is loosening, so it always asks for your account. It does not teach the
+quarantine. It also lists, and undoes, the modules you approved not to load on demand (`modblock:…`, section 11.5).
+Undoing is loosening, so it always asks for your account. It does not teach the
 baseline anything (that is `arx accept`): it leaves your decision on record, and if the same thing comes
 back, Arx watches it and tells you, reminding you that you undid it. An incident with several actions
 (a reverse shell: its channel blocked and its process suspended; a container: its network cut and its
@@ -1746,6 +1747,9 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "something is mounted over /proc/N" (critical) or "/proc now hides the processes of other accounts" (high) (since 0.1.2) | Alerted | Keep the evidence, then `umount` it: someone with root is hiding a process |
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
+| "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… replacing the crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it; the running kernel and the crash kernel loaded at boot stay | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours: `sudo arx protect modules unlock --minutes 10` and do it again |
+| "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
+| "… asked for the module X, which you chose not to load on demand" (high; low if it was root) (since 0.1.2) | The module did not load | Something of yours needs it: `sudo arx undo modblock:<name>`. If not, look at that account |
 | "… uses io_uring and is not from a package" (medium) (since 0.1.2) | Alerted | Yours (a database, an agent): `sudo arx accept <id>` |
 | "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a webshell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
 | "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
@@ -2489,7 +2493,8 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
-| MSR, I/O ports, PCI, hibernation, kexec (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
+| Loading a kernel for kexec, or replacing the crash kernel (kdump), with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
+| MSR, I/O ports, PCI, hibernation (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
 Arx has verified it as a runtime; a runtime in another place (k3s, rke2, a snap, /opt) is found next to the running
@@ -2878,6 +2883,23 @@ working and how to undo it:
 The change to the boot line it makes is not an integrity alert, once: the exact change of each file when you apply or
 undo it, and the new `/proc/cmdline` on the next boot. Any other change to the same lines, or the same change later,
 is.
+
+**Modules loaded on demand (0.1.2).** Opening a socket of a rare family or asking for an algorithm makes the kernel load
+the module that serves it, whoever asks. When the RUNNING kernel has a known flaw that is reached through one of those
+modules, not fixed yet in it, and this server does not use the module, Arx proposes `modblock:<name>`:
+
+- **How it knows:** by the version the running kernel itself reports, compared with the one in which YOUR distribution
+  fixed that flaw, with its backports (Debian by kernel branch, Ubuntu by base kernel and flavour, RHEL, Rocky Linux and
+  AlmaLinux by minor release). With a live patch loaded, or a kernel from anywhere else, it proposes nothing.
+- **What changes:** Arx's own file `/etc/modprobe.d/arx-modblock.conf` tells modprobe not to load those modules. It works
+  at once. The proposal lists them, says what stops working (IPsec tunnels, for example) and why it cannot be applied
+  when something here uses them: loaded now, loaded before on this server, or a program that needs them is installed.
+- **How to undo it:** `sudo arx undo modblock:<name>`. The real fix is your distribution's kernel update and a reboot:
+  once the running kernel has it, `arx proposals` says the block is no longer needed.
+
+The hardening score counts it («no known kernel flaw within any account's reach»). And with the bpf LSM, if an account
+other than root makes the kernel load a module never loaded on this server before, the alert says who, with which
+program and through what.
 
 **Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
 proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,
@@ -3534,6 +3556,15 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    account, from where, and what was decided. From an interactive session (a shell, `sudo` inside it) it is refused
    unless you opened a window with your account; a service (dockerd), the loads the kernel itself asks for and the boot
    are not touched. Editing the configuration to loosen it changes nothing without an account.
+
+   **A kernel for kexec needs the window from everyone (0.1.2).** With self-protection on, loading one is refused to a
+   session, a service, a systemd-run unit or a container alike, with a critical alert that says who, from where and how
+   to do it. To restart through kexec: `sudo arx protect modules unlock --minutes 10`, then `sudo systemctl kexec`. A
+   normal reboot and `systemctl soft-reboot` need nothing. Crash dumps keep working: kdump loads its kernel at boot (or
+   after a soft-reboot) as always; replacing the one already loaded, or loading it later, needs the window, then
+   `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian, Ubuntu). On Linux 6.3 or later
+   `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at all until the next
+   reboot, where nothing uses it.
 3. **Arx's own programs can't be taken.** A third program refuses anything that is not Arx a descriptor of Arx's BPF
    programs, maps or links by their id, the step needed to detach them or empty their maps.
 

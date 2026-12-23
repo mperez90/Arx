@@ -150,7 +150,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return str(t["user"]), ([str(t["ip"])] if kind == "webshell_invoked" and t.get("ip") else [])
     if kind in _CANARY_KINDS and t.get("user"):   # 0.1.2 · canarios: la cuenta que leyó el cebo (auditd) y su origen
         return str(t["user"]), ([str(t["session_origin"])] if t.get("session_origin") else [])
-    if kind in ("kernel_code_denied", "kernel_code_load") and t.get("user"):   # rc10: la cuenta de la sesión
+    if kind in ("kernel_code_denied", "kernel_code_load", "kernel_module_new", "kernel_module_request") and \
+            t.get("user"):   # rc10: la cuenta de la sesión; 0.1.2: la que hizo cargar o pidió un módulo
         return str(t["user"]), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
         return str(t["user"]), []
@@ -345,7 +346,7 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         # una cuenta fuera de sudoers que intenta hacerse root es escalada, no un despiste; contraseñas mal escritas, leve
         return PRIVESC, (max(sev, 3) if t.get("denied") else sev)
     if kind in ("suid_new", "sgid_new", "file_caps_new", "uid0_account", "sensitive_denied",
-                "ptrace_attach", "kernel_module_new", "kernel_module_hidden"):
+                "ptrace_attach", "kernel_module_new", "kernel_module_request", "kernel_module_hidden"):
         return PRIVESC, sev
     if kind in _EVASION_KINDS:
         return EVASION, sev

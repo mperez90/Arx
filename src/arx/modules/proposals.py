@@ -367,7 +367,12 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
         smb = smbwatch.proposals()
     except Exception:
         smb = []
-    return _ssh_proposals() + execs + confine + kernel + boot + smb + _repeat_proposals(now)
+    try:
+        from arx.modules import kdoors   # 0.1.2: módulos a demanda con un fallo sin arreglar en este núcleo
+        doors = kdoors.proposals()
+    except Exception:
+        doors = []
+    return _ssh_proposals() + execs + confine + doors + kernel + boot + smb + _repeat_proposals(now)
 
 
 def _print_score() -> None:
@@ -486,10 +491,11 @@ def run(action: str = "list", pid: str | None = None) -> int:
     if action == "list":
         from arx.modules import bootlock, hardening, noexec
         props = all_proposals()
+        from arx.modules import kdoors
         from arx.modules import landlock
         from arx.modules import smbwatch
         applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied() + bootlock.applied() \
-            + smbwatch.applied()
+            + smbwatch.applied() + kdoors.applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -509,6 +515,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
             print(tr("  applied: {a}  ·  undo with:  arx proposals revert {a}", a=a))
             if a == bootlock.PID and (st := bootlock.status()):
                 print("      · " + st)
+            if kdoors.owns(a) and (st := kdoors.status(a)):
+                print("      · " + st)
         if props:
             print(tr("\nApply one with:  arx proposals apply <id>\n"))
         return 0
@@ -527,6 +535,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
     elif str(pid).startswith("boot:"):   # decisión 0.1.2: el lockdown del núcleo (tras reiniciar)
         from arx.modules import bootlock
         msg = bootlock.revert(str(pid)) if action == "revert" else bootlock.apply(str(pid))
+    elif str(pid).startswith("modblock:"):   # 0.1.2: no cargar a demanda un módulo con un fallo sin arreglar
+        from arx.modules import kdoors
+        msg = kdoors.revert(str(pid)) if action == "revert" else kdoors.apply(str(pid))
     elif _smb_owns(str(pid)):   # campo rc3 (H4): la auditoría de Samba, y los monitores declarados (R7)
         from arx.modules import smbwatch
         msg = smbwatch.revert(str(pid)) if action == "revert" else smbwatch.apply(str(pid))
