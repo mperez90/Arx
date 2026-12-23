@@ -892,8 +892,46 @@ COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_cli
                 "ssh_tunnels")
 
 
+_seal_sig: list = [None]
+
+
+def refresh_door_seals(force: bool = False) -> bool:
+    """rc4 (puertas): los sellos que necesita doors (la marca del campo de contraseña de cada cuenta y cada línea de
+    /etc/group) al día con la base: lo que cambia se sella con su fecha (como primer sellado si la base ya estaba
+    sellada: no cuenta como puerta hasta que alguien lo acepte o pasen 7 días sin cambios ni incidentes)."""
+    from arx.modules import doors
+    sig = doors.seal_signature()
+    if not force and sig == _seal_sig[0]:
+        return False
+    marks, groups = doors.shadow_marks(), doors.group_lines()
+    changed = False
+    with config.locked("baseline"):
+        b = load()
+        if not b:
+            return False
+        learning = not b["meta"].get("sealed")
+        if marks:   # sin llave para las marcas no se toca lo sellado
+            changed = doors.refresh_seals(b, "shadow_marks", marks, learning=learning)
+        if groups:
+            changed = doors.refresh_seals(b, "group_seal", groups, learning=learning) or changed
+        if changed:
+            save(b)
+    _seal_sig[0] = sig
+    return changed
+
+
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
+    if key in ("shadow_marks", "group_seal"):   # rc4 (puertas): la contraseña de una cuenta o un grupo, como están
+        from arx.modules import doors
+        items = doors.shadow_marks() if key == "shadow_marks" else doors.group_lines()
+        with config.locked("baseline"):
+            b = load()
+            if not b or not doors.accept_seal(b, key, item, items):
+                return False
+            b["meta"]["updated"] = _now()
+            save(b)
+        return True
     with config.locked("baseline"):
         b = load()
         if key == "integrity" and b and item.startswith("/"):  # B77: un fichero concreto

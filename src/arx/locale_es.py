@@ -11164,4 +11164,96 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # rc4 · puertas (doors): quién puede entrar y administrar
+    "  ⚠ With --accept-lockout the account is locked even if nobody else can get in: then only your provider's "
+    "console will.":
+        "  ⚠ Con --accept-lockout la cuenta se bloquea aunque nadie más pueda entrar: entonces solo se entrará por la "
+        "consola de tu proveedor.",
+    "lock the account even if it could be the last one that can get in":
+        "bloquear la cuenta aunque pueda ser la última que puede entrar",
+    "the firewall was not looked at": "el cortafuegos no se ha mirado",
+    "the account does not exist": "la cuenta no existe",
+    "its shell does not let it in ({shell})": "su shell no la deja entrar ({shell})",
+    "the account has expired": "la cuenta ha caducado",
+    "its password expired long ago and the account is inactive":
+        "su contraseña caducó hace tiempo y la cuenta está inactiva",
+    "it must change its password and has none it can use":
+        "tiene que cambiar su contraseña y no tiene ninguna que pueda usar",
+    "it must change its password when it gets in, in a session with a terminal":
+        "tiene que cambiar su contraseña al entrar, en una sesión con terminal",
+    "/etc/nologin lets only root in": "/etc/nologin solo deja entrar a root",
+    "its entry in /etc/shadow could not be read": "no se pudo leer su línea de /etc/shadow",
+    "sshd is neither running nor enabled": "sshd no está en marcha ni habilitado",
+    "sshd does not accept its own configuration: it would not start again":
+        "sshd no acepta su propia configuración: no volvería a arrancar",
+    "sshd listens only on this machine": "sshd solo escucha en esta máquina",
+    "sshd refuses it (DenyUsers)": "sshd la rechaza (DenyUsers)",
+    "sshd does not let it in (AllowUsers)": "sshd no la deja entrar (AllowUsers)",
+    "sshd refuses its group (DenyGroups)": "sshd rechaza su grupo (DenyGroups)",
+    "sshd does not let its groups in (AllowGroups)": "sshd no deja entrar a sus grupos (AllowGroups)",
+    "sshd does not let root in that way (PermitRootLogin)": "sshd no deja entrar así a root (PermitRootLogin)",
+    "its password is locked and sshd runs without PAM: it refuses the account, keys too":
+        "su contraseña está bloqueada y sshd va sin PAM: rechaza la cuenta, también con llave",
+    "PAM refuses the account": "PAM rechaza la cuenta",
+    "PAM refuses to open its session": "PAM no le abre la sesión",
+    "PAM refuses its password": "PAM rechaza su contraseña",
+    "what PAM decides for it cannot be known here": "aquí no se puede saber qué decide PAM con ella",
+    "sshd asks for more than it has (AuthenticationMethods)": "sshd pide más de lo que tiene (AuthenticationMethods)",
+    "sshd asks for a method that cannot be checked here (AuthenticationMethods)":
+        "sshd pide un método que aquí no se puede comprobar (AuthenticationMethods)",
+    "sshd does not take keys": "sshd no acepta llaves",
+    "it has no key that sshd would take": "no tiene ninguna llave que sshd acepte",
+    "it has no password it can use": "no tiene una contraseña que pueda usar",
+    "sshd does not take passwords": "sshd no acepta contraseñas",
+    "sshd ignores its keys: someone else can write their file or a folder above it (StrictModes)":
+        "sshd ignora sus llaves: otro puede escribir su fichero o una carpeta de encima (StrictModes)",
+    "its keys file can be written by its group, and this sshd has not been measured with that":
+        "su grupo puede escribir su fichero de llaves, y este sshd no se ha medido con eso",
+    "its keys file is a link": "su fichero de llaves es un enlace",
+    "its key only runs a fixed command": "su llave solo ejecuta una orden fija",
+    "the line is a certificate authority, not a key": "la línea es una autoridad de certificados, no una llave",
+    "its key has expired (expiry-time)": "su llave ha caducado (expiry-time)",
+    "its key is tied to other addresses (from=)": "su llave está atada a otras direcciones (from=)",
+    "its key is tied to addresses (from=) and where it comes from is not known":
+        "su llave está atada a direcciones (from=) y no se sabe desde dónde entra",
+    "sshd does not accept that type of key": "sshd no acepta ese tipo de llave",
+    "its RSA key is shorter than sshd requires": "su llave RSA es más corta de lo que pide sshd",
+    "its key is revoked": "su llave está revocada",
+    "whether its key is revoked cannot be checked": "no se puede comprobar si su llave está revocada",
+    "the key line cannot be read": "la línea de la llave no se puede leer",
+    "sudo gives it nothing equivalent to root": "sudo no le da nada equivalente a root",
+    "sudo could not be asked": "no se pudo preguntar a sudo",
+    "sudo asks for its password and it has none it can use":
+        "sudo le pide su contraseña y no tiene ninguna que pueda usar",
+    "sudo asks for another account's password (rootpw, targetpw or runaspw)":
+        "sudo pide la contraseña de otra cuenta (rootpw, targetpw o runaspw)",
+    "sudo needs a terminal and that way in gives none": "sudo necesita una terminal y esa vía no la da",
+    "what doas lets it do cannot be known here": "aquí no se puede saber qué le deja hacer doas",
+    "su asks for root's password": "su pide la contraseña de root",
+    "it does not administer": "no administra",
+    "Arx blocked the address it comes from": "Arx bloqueó la dirección desde la que entra",
+    "this server is reached over SSH and it has not logged in on the console lately":
+        "a este servidor se entra por SSH y esta cuenta no ha entrado por la consola últimamente",
+    "no console login is running or enabled": "no hay ningún inicio de sesión de consola en marcha ni habilitado",
+    "it was not in the accepted baseline before the incident, or it changed since":
+        "no estaba en la línea base aceptada antes del incidente, o ha cambiado desde entonces",
+    "Arx started watching it recently: it counts once the baseline is accepted or after a week without changes or "
+    "incidents":
+        "Arx empezó a vigilarlo hace poco: cuenta cuando se acepte la línea base o tras una semana sin cambios ni "
+        "incidentes",
+    "it could not be checked ({error})": "no se pudo comprobar ({error})",
+    "{user}: does not count ({why})": "{user}: no cuenta ({why})",
+    "{user}: can still get in ({via}) and administer": "{user}: aún puede entrar ({via}) y administrar",
+    "'{user}' would be the last one who can get in and administer: locking it would leave you out of the server. "
+    "Not locked":
+        "«{user}» sería la última cuenta de administración que puede entrar: bloquearla te dejaría fuera del "
+        "servidor. No se bloquea",
+    "Nobody else can get in: only through your provider's console":
+        "Nadie más puede entrar: solo por la consola de tu proveedor",
+    "'{user}' is locked although it could be the last one who can get in: a person accepted it":
+        "«{user}» se bloquea aunque pueda ser la última que puede entrar: lo aceptó una persona",
+    "To lock it anyway (if nobody else can get in, only your provider's console will):  sudo arx authorize {pid} "
+    "--accept-lockout":
+        "Para bloquearla igualmente (si nadie más puede entrar, solo se entrará por la consola de tu proveedor):  "
+        "sudo arx authorize {pid} --accept-lockout",
 }

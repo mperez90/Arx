@@ -2309,6 +2309,17 @@ si no, y `arx accept` para un Ansible o una cuenta de CI que lo hace a propósit
 Para root o la última cuenta de administración la única respuesta es tu decisión: `sudo arx authorize <id>`
 bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 
+**Quién cuenta como otra forma de entrar.** Antes de quitarle el acceso a una cuenta, Arx comprueba si alguien más que
+administra puede entrar hoy, tal como sshd, PAM, shadow y sudo funcionan de verdad con cada cuenta (su shell, la
+caducidad de la cuenta y de su contraseña, `AllowUsers` y `DenyUsers`, `PermitRootLogin`, `AuthenticationMethods`, el
+StrictModes de su fichero de llaves, las opciones de cada llave, `PubkeyAcceptedAlgorithms`, las llaves revocadas, la
+pila de PAM, `sudo` y `requiretty`). Solo cuenta lo seguro, y solo lo que ya estaba en la línea base aceptada antes de
+que empezara el incidente: una llave, un grupo o una regla de sudo añadidos después no convierten a nadie en «otra
+forma de entrar». Cuando Arx no bloquea una cuenta por esto, el aviso dice por qué, qué cuentas siguen pudiendo entrar
+y por qué no cuenta cada una de las demás, y da la orden exacta para bloquearla igualmente:
+`sudo arx authorize <id> --accept-lockout` (una cuenta con `decide`, clave y código; si nadie más puede entrar, solo se
+entrará por la consola de tu proveedor).
+
 ### 10.3 Salvaguardas
 
 - Arx nunca actúa sobre tu puerto SSH, el PID 1, sí mismo, las IPs del propio host (IPv4 e IPv6), sus pasarelas y

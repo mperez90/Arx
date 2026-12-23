@@ -804,6 +804,25 @@ class IdentityActuatorTests(unittest.TestCase):
         self.assertEqual(self.closed, [])
         self.assertFalse(any("usermod" in c or "198.51.100.9" in c for c in self._flat()))
 
+    def test_the_last_one_is_never_left_in_silence(self):
+        """rc4 (puertas): si no se bloquea por ser la última que puede entrar, el aviso dice por qué y la orden exacta
+        para bloquearla igualmente; con esa orden (y la cuenta de una persona) se bloquea."""
+        self._pwuid(1001)
+        self._patch(self.r, "_leaves_no_admin", lambda u: True)
+        f = self._login("mallory@198.51.100.9")
+        res = self.r.contain_identity(f, "t")["summary"]
+        self.assertIn("sería la última cuenta de administración que puede entrar", res)
+        pid = self.r.pending_id_of(self.r.fingerprint(f))
+        self.assertIn(f"sudo arx authorize {pid} --accept-lockout", res)
+        self.assertFalse(any("usermod" in c for c in self._flat()))
+        from arx.modules.response import _base
+        seen = []
+        real = _base.record
+        self._patch(_base, "record", lambda e, *a, **k: (seen.append(e), real(e, *a, **k))[1])
+        out = self.r._execute_tier2(f, accept_lockout=True)
+        self.assertTrue(any("usermod" in c for c in self._flat()), out)
+        self.assertTrue(any(e.get("kind") == "lockout_accepted" for e in seen))
+
     def test_authorizing_the_last_admin_blocks_the_origin_and_closes_that_session_not_the_account(self):
         """B75: sí se puede impedir que vuelva desde ese origen, así que con la palabra humana se hace."""
         self._pwuid(1001)

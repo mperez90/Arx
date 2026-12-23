@@ -5865,6 +5865,10 @@ class Keeper:
             # rev-gatepin14 (U2): el llavero de los cebos (canaryecho) lo sella y lo abre el gate, el único que lee
             # tpm-auth.key. Solo para el guardián; fuera del cerrojo del estado (el TPM tarda)
             reply = ring_answer(req) if is_service_now(pid) else {"ok": False, "why": "guardian"}
+        elif op == "shadow_marks":
+            # rc4 (puertas): las marcas del campo de contraseña de cada cuenta, con la llave del estado del gate (quien
+            # sea root fuera del gate no las recalcula); solo para el guardián, y nunca el hash ni un trozo suyo
+            reply = shadow_marks_answer() if is_service_now(pid) else {"ok": False, "why": "guardian"}
         elif op == "authored" and is_service(pid):
             # B101: el guardián pregunta por un inodo (fuera del cerrojo del estado: puede esperar a que el gate lea su
             # cola hasta el cierre de ese fichero)
@@ -8664,6 +8668,21 @@ _INT, _FLOAT = _number(int), _number(float)
 
 RING_NAME = "arx-canary-keys"   # lo único que el gate sella o abre para otro: el llavero de los cebos
 RING_MAX = 512 * 1024
+
+
+def shadow_marks_answer() -> dict:
+    """En el gate (rc4, puertas): {"ok", "marks": {cuenta: marca}} del /etc/shadow de ahora, con una llave que sale de
+    la del estado del gate. Sin esa llave, ok False (el guardián usa entonces la suya)."""
+    from arx import tpmseal
+    from arx.modules import doors
+    try:
+        key, _kind = tpmseal._state_key(GATE_SEAL, create=False)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.shadow_marks_answer", _err)
+        key = None
+    if not key:
+        return {"ok": False, "why": "key"}
+    return {"ok": True, "marks": doors.compute_marks(hmac.new(key, doors.MARK_CONTEXT, hashlib.sha256).digest())}
 
 
 def ring_answer(req: dict) -> dict:
