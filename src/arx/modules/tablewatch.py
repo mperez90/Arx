@@ -32,6 +32,8 @@ POLL_ALONE_S = 2.0             # sin los avisos del núcleo
 BUSY, BUSY_S, BUSY_GAP_S = 20, 60.0, 2.0   # tantas reposiciones en ese tiempo: a partir de ahí, con una pausa entre una y otra
 STALE_S = 60.0
 CAUSE_S = 60.0
+AUTHOR_S = 0.25                # quién confirmó un cambio llega después de los avisos del cambio: hasta unas decenas de ms
+CAUSE_WAIT_S = 0.6             # y quien pregunta por la causa puede haberlo visto antes que el vigía
 RELOADS = 6                    # cambios de una recarga normal del firewall en un barrido (`restart` para y arranca: dos)
 _SUBSYS, _INET = 10, 1
 # lo que se toca: la tabla (0 es también apagarla), una cadena, una regla de la cadena del corte, y lo que se quita: un set, un
@@ -46,6 +48,7 @@ _state: dict = {"mode": "off", "beat": None, "error": None, "count": 0}
 _seen: list = [None]           # la marca con la que se vio entera la cadena, si alguien la usa: si luego no está, la quitaron
 _events: collections.deque = collections.deque(maxlen=64)
 _told: list = [None, 0.0]      # el servicio del firewall que fue la última vez, y cuándo se contó
+_lately: collections.deque = collections.deque(maxlen=16)   # (cuándo, quién) de cada cambio en lo de Arx, se repusiera aquí o no
 _thread: list = [None]
 _gen = [0]
 _stop = threading.Event()
@@ -120,31 +123,47 @@ def author(pid: int, name: str, proc: str = "/proc") -> dict:
     return out
 
 
-def _drain(sock) -> tuple[bool, list[dict]]:
-    """(¿hay que mirar?, quién confirmó cada cambio) de los avisos que esperan."""
+def _drain(sock, pending: bool = False) -> tuple[bool, list[dict], bool]:
+    """(¿hay que mirar?, quién confirmó cada cambio en lo de Arx, ¿falta por llegar el último?) de los avisos que esperan. Quién va
+    en un aviso aparte, detrás de los de su cambio. `pending`: el de un cambio ya leído."""
     from arx.modules import egress, tamper
     look, who = False, []
     while True:
         try:
             data = sock.recv(1 << 18)
         except BlockingIOError:
-            return look, who
+            data = b""
         except OSError:   # ENOBUFS: el núcleo tiró avisos. No se sabe qué había en ellos
-            look = True
+            look = pending = True
             continue
         if not data:
+            if who:
+                _lately.append((time.time(), who))
+            return look, who, pending
+        if touched(data):
+            look = pending = True
+        if pending and (gens := tamper.parse_newgen(data)):
+            pending = False   # los `nft` de Arx no cuentan
+            who += [w for _g, pid, name in gens if pid != os.getpid() and not egress.own((w := author(pid, name)).get("cgroup"))]
+
+
+def _late(sock) -> tuple[bool, list[dict]]:
+    """(¿hay que mirar otra vez?, quién confirmó un cambio ya leído) si su aviso aún no había llegado."""
+    poll, end, look = select.poll(), time.monotonic() + AUTHOR_S, False
+    poll.register(sock, select.POLLIN)
+    while (left := end - time.monotonic()) > 0 and poll.poll(left * 1000):
+        more, who, pending = _drain(sock, True)
+        look = look or more
+        if who or not pending:
             return look, who
-        look = touched(data) or look
-        if look:   # el aviso de quién va el último de cada cambio; los `nft` de Arx no cuentan
-            who += [w for _g, pid, name in tamper.parse_newgen(data) if pid != os.getpid() and
-                    not egress.own((w := author(pid, name)).get("cgroup"))]
+    return look, []
 
 
 # ── reponer ──────────────────────────────────────────────────────────────────
-def repair(who=()) -> dict | None:
+def repair(who=(), late=None) -> dict | None:
     """Mira si en el núcleo falta la tabla o la lista de algún servicio, o si la cadena del corte no está como se escribió, y lo
     repone. Lo que hizo, o None si no hay nada que contar (o no se pudo saber: queda el barrido): la cadena de otra versión, o
-    la que aún no se había visto puesta, se escribe sin más."""
+    la que aún no se había visto puesta, se escribe sin más. `late`: quién fue, preguntado cuando ya está repuesto."""
     from arx.modules import profile, response
     with _lock:
         t0 = time.monotonic()
@@ -167,8 +186,9 @@ def repair(who=()) -> dict | None:
             _seen[0] = cutchain.tag()
         if not news and not gone:
             return None
-        event = {"at": time.time(), "table": not here, "who": list(who)[:4], "services": sorted(want) if news else gone,
-                 "left": left, "ms": round((time.monotonic() - t0) * 1000)}
+        ms = round((time.monotonic() - t0) * 1000)
+        event = {"at": time.time(), "table": not here, "who": [*who, *(late() if late else ())][:4],
+                 "services": sorted(want) if news else gone, "left": left, "ms": ms}
         _events.append(event)
         _state["count"] += 1
         return event
@@ -179,8 +199,8 @@ def _subscribe():
     return dnsearly._changes_socket()
 
 
-def _check(sock, wait: float) -> tuple[bool, list[dict]]:
-    """Espera a un aviso (o a que toque mirar) y dice si hay algo que mirar y quién lo cambió."""
+def _check(sock, wait: float) -> tuple[bool, list[dict], bool]:
+    """Espera a un aviso (o a que toque mirar) y dice si hay algo que mirar, quién lo cambió y si eso falta por llegar."""
     from arx.modules import response
     if sock is None:
         _stop.wait(wait)
@@ -189,18 +209,26 @@ def _check(sock, wait: float) -> tuple[bool, list[dict]]:
         poll.register(sock, select.POLLIN)
         if poll.poll(wait * 1000):
             return _drain(sock)
-    return response._table_by_netlink() is False or _seen[0] is not None and cutchain.intact() is False, []
+    return response._table_by_netlink() is False or _seen[0] is not None and cutchain.intact() is False, [], False
 
 
 def _loop(wake, gen: int, sock) -> None:
     recent: collections.deque = collections.deque(maxlen=BUSY)
+    more = [False]   # al preguntar quién fue se leyó otro cambio
+
+    def late() -> list[dict]:
+        more[0], who = _late(sock)
+        return who
     try:
         while not _stop.is_set() and _gen[0] == gen:
             _state["beat"] = time.monotonic()
-            look, who = _check(sock, POLL_S if sock is not None else POLL_ALONE_S)
+            look, who, pending = (True, [], False) if more[0] else _check(sock, POLL_S if sock is not None else POLL_ALONE_S)
+            more[0] = False
             if not look or _stop.is_set() or _gen[0] != gen:
                 continue
-            if repair(who) is None:
+            if repair(who, late if pending else None) is None:
+                if pending:   # lo repuso otro antes (el barrido): quién fue, para quien pregunte por la causa
+                    late()
                 continue
             wake("table")
             now = time.monotonic()
@@ -300,11 +328,12 @@ def _ran_by(pids: set[int]) -> str | None:
 def _culprits(events: list[dict], ran_by=None) -> tuple[list[str], str | None]:
     """(quiénes, el servicio del firewall si fue él) de lo que pasó."""
     who = [w for e in events for w in e["who"] if w.get("name")]
-    unit = next((w["unit"] for w in who if w.get("cgroup") == f"system.slice/{w.get('unit')}" and w["unit"] in FIREWALL_UNITS), None)
+    seen = [w for w in who if w.get("cgroup")]
+    unit = next((w["unit"] for w in seen if w["cgroup"] == f"system.slice/{w.get('unit')}" and w["unit"] in FIREWALL_UNITS), None)
     blind = {w["pid"] for w in who if not w.get("cgroup")}
     unit = unit or ((ran_by or _ran_by)(blind) if blind else None)
-    if unit and _as_installed(unit, {w["exe"] for w in who if w.get("exe") and w.get("unit") == unit}):
-        return [unit], unit
+    if unit and all(w["cgroup"] == f"system.slice/{unit}" for w in seen) and _as_installed(unit, {w["exe"] for w in who if w.get("exe")}):
+        return [unit], unit   # él y nadie más
     out = []
     for w in who:
         extra = [x for x in (w.get("user"), w.get("unit"), w.get("parent")) if x]
@@ -316,11 +345,16 @@ def _culprits(events: list[dict], ran_by=None) -> tuple[list[str], str | None]:
 
 def cause(ran_by=None, now: float | None = None) -> str | None:
     """El servicio del firewall que acaba de vaciar la tabla de Arx, si fue él (lo usa quien repone los bloqueos, antes o
-    después de que se cuente en este mismo barrido)."""
-    if _events:
-        return _culprits(list(_events), ran_by)[1]
-    unit, at = _told
-    return unit if 0 <= (time.time() if now is None else now) - at <= CAUSE_S else None
+    después de que se cuente en este mismo barrido). Quien pregunta puede haberlo visto antes que el vigía: se le espera un poco."""
+    at, end = time.time() if now is None else now, time.monotonic() + (CAUSE_WAIT_S if _state["mode"] == "on" else 0)
+    while True:
+        unit, told = _told
+        new = [{"who": who} for t, who in list(_lately) if t > told and 0 <= at - t <= CAUSE_S or t > at]
+        if _events or new:
+            return _culprits(list(_events) or new, ran_by)[1]
+        if 0 <= at - told <= CAUSE_S or time.monotonic() >= end:
+            return unit if 0 <= at - told <= CAUSE_S else None
+        time.sleep(0.02)
 
 
 def findings(ran_by=None) -> list[dict]:

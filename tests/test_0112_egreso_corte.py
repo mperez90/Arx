@@ -6,6 +6,7 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -315,11 +316,24 @@ class Notices(unittest.TestCase):
                                                      commit(51, "nft"), OSError(errno.ENOBUFS, ""), commit(52, "nft"), BlockingIOError]))
         cgroups = {50: "system.slice/arx.service", 51: "system.slice/arx-gate.service", 52: "user.slice/user-0.slice/session-1.scope"}
         with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name, "cgroup": cgroups[pid]}):
-            look, who = tablewatch._drain(sock)
-        self.assertEqual((look, [w["pid"] for w in who]), (True, [52]))
+            look, who, pending = tablewatch._drain(sock)
+        self.assertEqual((look, [w["pid"] for w in who], pending), (True, [52], False))
         sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("otra", "cut")) + commit(52, "nft"), BlockingIOError]))
         with mock.patch.object(tablewatch, "author", side_effect=AssertionError("no toca lo de Arx")):
-            self.assertEqual(tablewatch._drain(sock), (False, []))
+            self.assertEqual(tablewatch._drain(sock), (False, [], False))
+
+    def test_each_change_has_the_one_who_made_it_even_if_that_comes_later(self):
+        gone, other = message(DELTABLE, *names("arx")), message(DELRULE, *names("otra", "cut"))
+        self.addCleanup(tablewatch._lately.clear)
+        with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name}):
+            for blocks, pending, want in (([gone], False, (True, [], True)), ([commit(8, "a")], True, (False, [8], False)),
+                                          ([commit(8, "a")], False, (False, [], False)),
+                                          ([gone, commit(8, "a"), other, commit(9, "b")], False, (True, [8], False)),
+                                          ([commit(8, "a"), gone], True, (True, [8], True))):
+                tablewatch._lately.clear()
+                look, who, left = tablewatch._drain(mock.Mock(recv=mock.Mock(side_effect=[*blocks, BlockingIOError])), pending)
+                self.assertEqual((look, [w["pid"] for w in who], left), want)
+                self.assertEqual([w["pid"] for _at, ws in tablewatch._lately for w in ws], want[1])
 
 
 class Repairs(unittest.TestCase):
@@ -330,6 +344,8 @@ class Repairs(unittest.TestCase):
                      DB: {"id": 2, "fams": {"4"}, "text": "db", "known": True}}
         tablewatch._events.clear()
         tablewatch._told[:] = [None, 0.0]
+        tablewatch._lately.clear()
+        self.addCleanup(tablewatch._lately.clear)
         tablewatch._seen[0] = None
         self.addCleanup(tablewatch._seen.__setitem__, 0, None)
         self.addCleanup(tablewatch._events.clear)
@@ -394,11 +410,11 @@ class Repairs(unittest.TestCase):
                     self.here = here
                     with mock.patch.object(cutchain, "intact", lambda whole=whole: whole), \
                             mock.patch.object(tablewatch, "_seen", ["una"]):
-                        self.assertEqual(tablewatch._check(sock, 0.01), (want, []), (here, whole))
+                        self.assertEqual(tablewatch._check(sock, 0.01), (want, [], False), (here, whole))
             with mock.patch.object(cutchain, "intact", side_effect=AssertionError("nadie la usa")), \
                     mock.patch.object(tablewatch, "_seen", [None]):
                 self.here = True
-                self.assertEqual(tablewatch._check(None, 0.01), (False, []))
+                self.assertEqual(tablewatch._check(None, 0.01), (False, [], False))
 
     def test_without_watched_services_the_chain_is_not_looked_at(self):
         tablewatch._seen[0] = "una"
@@ -467,15 +483,40 @@ class Repairs(unittest.TestCase):
         self.told([{"pid": 9, "name": "nft", "user": "ana", "cgroup": "x"}])
         self.assertEqual(nft._restore_found(True, 3, 3)["sev"], "high")
 
+    def test_the_cause_is_known_although_the_sweep_put_it_back_first_or_asks_too_soon(self):
+        unit = {"pid": 9, "name": "nft", "unit": "ufw.service", "cgroup": "system.slice/ufw.service"}
+        tablewatch._lately.append((time.time() - tablewatch.CAUSE_S - 5, [unit]))
+        self.assertIsNone(tablewatch.cause())                                                 # de hace mucho
+        tablewatch._lately.append((time.time() - 1, [unit]))
+        self.assertEqual(tablewatch.cause(), "ufw.service")
+        tablewatch._lately.append((time.time(), [{"pid": 8, "name": "x", "cgroup": "user.slice/x"}]))
+        self.assertIsNone(tablewatch.cause())
+        tablewatch._told[:] = ["ufw.service", time.time()]                                    # ya contado: lo de antes no vuelve
+        self.assertEqual(tablewatch.cause(), "ufw.service")
+        tablewatch._told[:] = [None, 0.0]
+        tablewatch._lately.clear()
+        with mock.patch.dict(tablewatch._state, mode="on"), mock.patch.object(tablewatch, "CAUSE_WAIT_S", 3.0):
+            t = threading.Timer(0.1, lambda: tablewatch._lately.append((time.time(), [unit])))
+            t.start()
+            self.assertEqual(tablewatch.cause(), "ufw.service")
+            t.join()
+        tablewatch._lately.clear()
+        with mock.patch.dict(tablewatch._state, mode="on"), mock.patch.object(tablewatch, "CAUSE_WAIT_S", 0.05):
+            self.assertIsNone(tablewatch.cause())
+
     def test_a_unit_that_is_not_as_its_package_left_it_is_anyone_else(self):
         unit = {"pid": 9, "name": "nft", "unit": "nftables.service", "cgroup": "system.slice/nftables.service", "exe": "/usr/sbin/nft"}
         asked = []
         for as_installed, sev in ((True, "info"), (False, "high")):
             with mock.patch.object(tablewatch, "_as_installed", lambda u, exes, ok=as_installed: asked.append((u, exes)) or ok):
-                f = self.told([unit, {"pid": 8, "name": "x", "unit": "x.service", "cgroup": "system.slice/x.service", "exe": "/opt/x"}])
+                f = self.told([unit, {"pid": 8, "name": "nft"}])
             self.assertEqual(f["sev"], sev)
         self.assertEqual(asked, [("nftables.service", {"/usr/sbin/nft"})] * 2)
         self.assertIn("nft (pid 9, nftables.service)", f["detail"])
+        # una recarga no tapa lo que hizo otro en ese mismo barrido
+        f = self.told([unit, {"pid": 8, "name": "x", "unit": "x.service", "cgroup": "system.slice/x.service", "exe": "/opt/x"}])
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("x (pid 8, x.service)", f["detail"])
         for cg in ("system.slice/x.service/nftables.service", "system.slice/system-x.slice/nftables.service"):
             self.assertEqual(self.told([{**unit, "cgroup": cg}])["sev"], "high", cg)
 
@@ -520,6 +561,52 @@ class Repairs(unittest.TestCase):
         self.assertFalse(tablewatch._thread[0].is_alive())
         self.assertEqual(woken[:1], ["table"])
         self.assertIn(9, [w["pid"] for w in tablewatch._events[0]["who"]])
+
+    def test_it_is_put_back_before_asking_who_and_nothing_read_meanwhile_is_lost(self):
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        ours.setblocking(False)
+        self.addCleanup(theirs.close)
+        gone, when, repairs = message(DELTABLE, *names("arx")), [], []
+
+        def put(want):
+            when.append(time.monotonic())
+            if len(when) == 1:   # quién fue llega cuando ya se está reponiendo, y detrás, otro cambio
+                theirs.send(commit(9, "nft"))
+                theirs.send(gone + commit(8, "x"))
+            self.here = True
+            return True
+        real = tablewatch.repair
+
+        def repair(*a):
+            got = real(*a)
+            repairs.append(got)
+            if len(repairs) == 2:
+                tablewatch._stop.set()
+            return got
+        self.here = False
+        with mock.patch.object(cutchain, "put_back", put), mock.patch.object(tablewatch, "repair", repair), \
+                mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name}):
+            tablewatch._stop.clear()
+            self.addCleanup(tablewatch._stop.clear)
+            theirs.send(gone)
+            limit = threading.Timer(4, tablewatch._stop.set)
+            limit.start()
+            self.addCleanup(limit.cancel)
+            tablewatch._loop(lambda why: None, tablewatch._gen[0], ours)
+        self.assertEqual((len(when), [w["pid"] for w in repairs[0]["who"]]), (1, [9, 8]))
+        self.assertIsNone(repairs[1])                                                         # se volvió a mirar, y estaba todo
+
+    def test_the_author_that_never_comes_does_not_stop_the_watch(self):
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        ours.setblocking(False)
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        with mock.patch.object(tablewatch, "AUTHOR_S", 0.05):
+            t = time.monotonic()
+            self.assertEqual(tablewatch._late(ours), (False, []))
+            self.assertLess(time.monotonic() - t, 1)
+            theirs.send(message(DELTABLE, *names("arx")))
+            self.assertEqual(tablewatch._late(ours), (True, []))
 
     def test_without_root_or_netlink_it_stays_with_the_sweep(self):
         with mock.patch.object(tablewatch.os, "geteuid", lambda: 1000):
