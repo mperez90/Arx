@@ -500,7 +500,8 @@ class TelegramTests(unittest.TestCase):
         return {"ok": True}
 
     def _msg(self, text, chat=None, uid=1):
-        self.updates.append({"update_id": uid, "message": {"chat": {"id": chat or self.CHAT}, "text": text}})
+        self.updates.append({"update_id": uid, "message": {"chat": {"id": chat or self.CHAT, "type": "private"},
+                                                           "text": text}})
 
     def _pending(self):
         f = {"kind": "integrity", "sev": "high", "detail": "cambió cron", "target": {"file": "cron"}}

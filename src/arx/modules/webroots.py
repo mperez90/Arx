@@ -204,9 +204,9 @@ def _web_uids(now: float | None = None) -> set[int]:
 
 
 def signature(path: str, root: str | None = None) -> bool:
-    # Se sujeta primero sin abrirlo y sin seguir enlaces por el camino (safepath), y solo un fichero regular se reabre
-    # para leerlo
-    got = safepath.open_regular(path, strict=False)
+    # W2: se sujeta primero sin abrirlo (safepath) y, con su raíz web, sin seguir ningún enlace dentro de ella; solo
+    # un fichero regular se reabre para leerlo
+    got = safepath.open_regular(path, beneath=root) if root else safepath.open_regular(path)
     if got is None:
         return False
     fd = got[0]

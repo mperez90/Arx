@@ -54,7 +54,7 @@ class TelegramBase(unittest.TestCase):
     def msg(self, text, frm, chat=None, ctype="supergroup", uid=None):
         self.updates.append({"update_id": uid or len(self.updates) + 1,
                              "message": {"chat": {"id": chat or self.GROUP, "type": ctype, "title": "ops"},
-                                         "from": {"id": frm, "first_name": f"p{frm}"}, "text": text}})
+                                         "from": {"id": frm, "first_name": "Persona"}, "text": text}})
 
     def poll(self):
         return self.t.poll_once(self.c.load_config(), self._post, self.now)
@@ -75,8 +75,12 @@ class OnlyAnAllowedPersonGivesOrdersInAGroup(TelegramBase):
         self.poll()
         self.assertTrue(notify.muted(self.now + 1), "un miembro cualquiera no quita el silencio")
         self.assertEqual(len(self.texts()), 1, self.texts())
-        self.assertIn(f"channels.telegram_people {self.BOSS},{self.OTHER}", self.texts()[0])
         self.assertIn("aún no puede dar órdenes", self.texts()[0])
+        # T1-e: en el grupo, ningún id; la orden exacta, en el servidor (arx status)
+        self.assertNotIn(str(self.BOSS), self.texts()[0])
+        self.assertNotIn(str(self.OTHER), self.texts()[0])
+        lines = "\n".join(self.t.status_lines(self.c.load_config()))
+        self.assertIn(f"channels.telegram_people {self.BOSS},{self.OTHER}", lines)
 
     def test_the_allowed_person_does_and_a_private_chat_is_as_before(self):
         self.c.save_config({**self.cfg, "channels": {"telegram_people": [str(self.BOSS)]}})
@@ -149,8 +153,9 @@ class OnlyAnAllowedPersonGivesOrdersInAGroup(TelegramBase):
             self.msg("/status", self.OTHER)
             self.msg("/status", self.BOSS)
             self.poll()
+            lines = "\n".join(self.t.status_lines(self.c.load_config()))
         self.assertEqual(seen, [f"telegram:{self.BOSS}"])
-        self.assertIn("--person", self.texts()[0])
+        self.assertIn(f"--person {self.OTHER}", lines)
         self.assertIn("Arx", self.texts()[1])
 
     def test_the_people_list_is_a_list_of_ids(self):
@@ -161,6 +166,79 @@ class OnlyAnAllowedPersonGivesOrdersInAGroup(TelegramBase):
             config_cli.parse(spec, "@ana")
         self.assertTrue(config_cli._hardens(spec, []))
         self.assertFalse(config_cli._hardens(spec, ["7"]))
+
+
+class WhoIsNeverAPerson(TelegramBase):
+    """T1-a, T1-c, T1-d: un bot, quien escribe en nombre de un chat, lo que reenvía el canal enlazado, las cuentas de
+    servicio de Telegram y los mensajes reenviados nunca son una orden, ni se les aconseja cómo autorizarlos; y un chat
+    sin «type» se toma por grupo."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.save_config({**self.cfg, "channels": {"telegram_people": [str(self.BOSS)]}})
+
+    def push(self, **extra):
+        msg = {"chat": {"id": self.GROUP, "type": "supergroup"}, "from": {"id": self.BOSS}, "text": "/status", **extra}
+        self.updates.append({"update_id": len(self.updates) + 1, "message": msg})
+
+    def test_none_of_them_is_heard_or_advised(self):
+        self.push(**{"from": {"id": 1087968824, "is_bot": True, "username": "GroupAnonymousBot"},
+                     "sender_chat": {"id": self.GROUP}})
+        self.push(**{"from": {"id": 777000, "first_name": "Telegram"}, "is_automatic_forward": True})
+        self.push(**{"from": {"id": 4343, "is_bot": True}})
+        self.push(**{"from": {"id": 136817688}})
+        self.push(forward_origin={"type": "user"})                     # el dueño reenvía la orden de otro
+        self.push(forward_date=1)
+        self.assertEqual(self.poll(), 0)
+        self.assertEqual(self.texts(), [])
+        self.assertEqual(self.t.asked(), [])
+
+    def test_a_chat_without_type_is_not_private(self):
+        self.c.save_config({"notify": {"telegram_chat_id": str(self.OTHER), "telegram_interactive": True}})
+        self.updates.append({"update_id": 9, "message": {"chat": {"id": self.OTHER}, "from": {"id": self.OTHER},
+                                                         "text": "/status"}})
+        self.poll()
+        self.assertFalse([t for t in self.texts() if "Arx" in t and "órdenes" not in t])
+
+    def test_a_service_account_cannot_be_allowed_by_hand(self):
+        from arx import accounts
+        from arx.modules import config_cli
+        spec = config_cli._schema()["channels.telegram_people"]
+        for sid in ("1087968824", "777000", "136817688"):
+            with self.assertRaisesRegex(ValueError, "cuenta de servicio"):
+                config_cli.parse(spec, f"42,{sid}")
+            ok, why = accounts.bind_channel(f"telegram:{sid}", "x")
+            self.assertFalse(ok)
+            self.assertIn("cuenta de servicio", why)
+
+
+class NobodyCanCommandFromTheGroup(TelegramBase):
+    """T1-b: un grupo desde el que no manda nadie (al actualizar, sin personas): un aviso alto, una vez, y la línea en
+    arx status y en doctor con la orden exacta."""
+
+    def test_it_is_said_once_and_shown_in_status_and_doctor(self):
+        from arx import notify
+        from arx.modules import doctor, response
+        cfg = self.c.load_config()
+        self.assertTrue(self.t.nobody_commands(cfg))
+        recorded, sent = [], []
+        with mock.patch.object(response, "record", lambda e: recorded.append(e)), \
+                mock.patch.object(notify, "send", lambda text, cfg=None, **k: sent.append(text) or {}):
+            self.assertTrue(self.t.tell_nobody_once(cfg))
+            self.assertFalse(self.t.tell_nobody_once(cfg))
+        self.assertEqual([e["sev"] for e in recorded], ["high"])
+        self.assertIn("channels.telegram_people", sent[0])
+        self.assertTrue(any("nadie" in line for line in self.t.status_lines(cfg)))
+        with mock.patch.object(notify, "channels", lambda cfg=None: ["telegram"]), \
+                mock.patch.object(notify, "last_results", lambda: {}):
+            row = doctor.check_alerts({"cfg": cfg, "now": None, "opts": {}})
+        self.assertEqual(row["status"], doctor.WARN)
+        self.assertIn("channels.telegram_people", row["fix"])
+        self.c.save_config({**cfg, "channels": {"telegram_people": [str(self.BOSS)]}})
+        self.assertFalse(self.t.nobody_commands(self.c.load_config()))
+
+    def test_a_private_chat_is_not_a_group_without_people(self):
+        self.assertFalse(self.t.nobody_commands({"notify": {"telegram_chat_id": "4242", "telegram_interactive": True}}))
 
 
 class AGroupThatBecomesASupergroup(TelegramBase):
@@ -338,6 +416,40 @@ class WitnessPairingFailuresAreBounded(unittest.TestCase):
                 w.pair({"pub": "00" * 32, "host": "h", "anchor": {}, "proof": "00" * 64}, ip=f"198.51.100.{i}")
             self.assertNotIn("192.0.2.199", w._fails)
             self.assertLessEqual(len(w._fails), 50)
+
+
+class TheRedactionOutOfTimeKeepsTheEvidence(unittest.TestCase):
+    def test_only_what_looks_secret_is_covered_and_the_original_is_named(self):
+        """S1: pasado el tope, un repaso barato tapa el valor tras un nombre de secreto y las tiras largas de alta
+        entropía, y conserva lo demás, con la longitud y el sha256 del original."""
+        import hashlib
+        from arx import redact
+        text = "orden: curl -u ana:x https://h/ password=secreto123 aKz9Pq2LmN8xRt4VbW7yC1dE5fG3hJ6k fin de la línea"
+        with mock.patch.object(redact, "SCRUB_BUDGET_S", -1.0):
+            out = redact.scrub(text)
+        self.assertNotIn("secreto123", out)
+        self.assertNotIn("aKz9Pq2LmN8xRt4VbW7yC1dE5fG3hJ6k", out)
+        self.assertIn("fin de la línea", out)
+        self.assertIn("orden: curl", out)
+        self.assertIn(hashlib.sha256(text.encode()).hexdigest(), out)
+        self.assertIn(str(len(text)), out)
+
+
+class TheWebSignatureStaysBeneathItsRoot(unittest.TestCase):
+    def test_a_link_inside_the_root_is_not_followed(self):
+        """W2: con su raíz, la firma no sigue ningún enlace dentro de ella."""
+        from arx.modules import webroots
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        root, other = os.path.join(d, "www"), os.path.join(d, "otro")
+        os.makedirs(root)
+        os.makedirs(other)
+        with open(os.path.join(other, "x.php"), "w") as f:
+            f.write("<?php eval($_POST['c']); ?>")
+        os.symlink(other, os.path.join(root, "sub"))
+        with mock.patch.object(webroots, "has_signature", lambda path, data, root=None: bool(data)):
+            self.assertFalse(webroots.signature(os.path.join(root, "sub", "x.php"), root))
+            self.assertTrue(webroots.signature(os.path.join(other, "x.php"), other))
 
 
 class TheRedactionHasATimeCap(unittest.TestCase):

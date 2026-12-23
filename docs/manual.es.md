@@ -1894,8 +1894,12 @@ Recorre los pasos (Enter conserva lo que ya tienes) hasta **6) Alertas**:
 
 Si no llega ningún mensaje en 90 segundos (o el servidor no pudo llegar a Telegram), Arx dice `No llegó
 ningún mensaje: escribe el chat_id a mano.` Lo más sencillo es volver a ejecutar `sudo arx setup` y
-repetir el paso 3. Envía siempre ese primer mensaje **desde un chat privado con tu bot**, no desde un
-grupo: cualquiera del grupo podría usar el bot.
+repetir el paso 3. Ese primer mensaje puede salir de un chat privado con tu bot o de un grupo: Arx enseña quién lo
+escribió y manda a ese chat un código que tecleas en la terminal. En un grupo, las órdenes solo las atiende de quien
+autorices (más abajo, «Un grupo»); al actualizar desde una versión anterior con el chat en un grupo, Arx avisa una vez
+de que desde él aún no manda nadie y `arx status` y `arx doctor` dan la orden para autorizar a cada persona. Si el grupo
+pasa a supergrupo, Telegram le cambia el id: Arx sigue en el nuevo, lo dice, y `sudo arx setup` lo deja en la
+configuración.
 
 Si Arx dice `⚠ No pude comprobar ese token ahora (¿es correcto? ¿hay conexión?). Se guarda
 igualmente.`, el token está mal copiado o el servidor no llega a `api.telegram.org` (puerto 443 de
@@ -1964,8 +1968,10 @@ los atiende Arx de quien esté autorizado:
   `sudo arx account channel telegram <cuenta> --person <id>`. Sus códigos son los de su cuenta, y lo que hace queda a
   su nombre. `--remove` deshace la ligadura.
 
-A quien escribe en el grupo sin estar autorizado, Arx le contesta (una vez al día) cómo autorizarlo desde la terminal,
-y no hace nada más. En un chat privado no cambia nada: manda ese chat.
+A quien escribe en el grupo sin estar autorizado, Arx le contesta (una vez al día) que lo puede autorizar quien
+administra el servidor, sin dar ningún id, y no hace nada más; `arx status` enseña quién fue y la orden exacta para
+autorizarlo. Los mensajes reenviados, los de un bot, los de un administrador anónimo y lo que publica un canal no son
+órdenes de nadie, y Arx no deja autorizar esas cuentas. En un chat privado no cambia nada: manda ese chat.
 
 Después vienen las preguntas del webhook y de la severidad (sección 5.1). Termina `arx setup`.
 

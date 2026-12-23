@@ -10829,12 +10829,8 @@ ES = {
         "--person es un id de usuario de Telegram (solo cifras), y solo para telegram",
     "  Telegram user {id} gives orders from a group as {a}":
         "  el usuario de Telegram {id} da órdenes desde un grupo como {a}",
-    "{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, on the server (it asks for your word):  sudo arx config set channels.telegram_people {ids}":
-        "{who} aún no puede dar órdenes a Arx desde este grupo: aquí solo llegan los avisos. Para que pueda, en el servidor (pide tu palabra):  sudo arx config set channels.telegram_people {ids}",
     "{who}, Telegram user {id}, in {where}":
         "{who}, usuario de Telegram {id}, en {where}",
-    "{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, with their own account, on the server:  sudo arx account invite {a} --role subadmin --perms read,operate,decide  ·  sudo arx account enroll {a}  ·  sudo arx account channel telegram {a} --person {id}":
-        "{who} aún no puede dar órdenes a Arx desde este grupo: aquí solo llegan los avisos. Para que pueda, con su propia cuenta, en el servidor:  sudo arx account invite {a} --role subadmin --perms read,operate,decide  ·  sudo arx account enroll {a}  ·  sudo arx account channel telegram {a} --person {id}",
     "someone":
         "alguien",
     "a private chat":
@@ -10855,8 +10851,6 @@ ES = {
         "{p} no es un id de usuario de Telegram (solo cifras)",
     "too many blocks asked from this console in the last hour":
         "demasiados bloqueos pedidos desde esta consola en la última hora",
-    "«{n} characters covered: they could not be checked in time»":
-        "«{n} caracteres tapados: no se pudieron revisar a tiempo»",
     "its network {net} is the one {who} logs in from, and too many of its addresses attack at once: most likely a machine inside that network is compromised. New SSH connections from the whole network are slowed down in the kernel, with one limit, for {d}; the exact addresses of the baseline and of the administration sessions and logins get in as always · to lift it: «Undo», or  arx unblock {net}":
         "su red {net} es desde la que entra {who}, y demasiadas de sus direcciones atacan a la vez: lo más probable es que haya una máquina comprometida dentro de esa red. Las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite, durante {d}; las direcciones exactas de la base y de las sesiones y accesos de administración entran como siempre · para levantarlo: «Deshacer», o  arx unblock {net}",
     "someone who administers this server":
@@ -11039,4 +11033,18 @@ ES = {
         "▸ gate: parado en {s} s ({parts})",
     "  gate: the stop got through {parts}; it was in {now}":
         "  gate: la parada pasó por {parts}; estaba en {now}",
+    "{p} is a Telegram service account (an anonymous administrator, a channel or Telegram itself), not a person: it never gives orders to Arx":
+        "{p} es una cuenta de servicio de Telegram (un administrador anónimo, un canal o el propio Telegram), no una persona: nunca da órdenes a Arx",
+    " «checked quickly (out of time): {n} characters, sha256 {h}»":
+        " «revisado por encima (sin tiempo): {n} caracteres, sha256 {h}»",
+    "{who} cannot give orders to Arx from this group yet: only the alerts come here. Whoever administers the server sees how to allow it in  arx status":
+        "{who} aún no puede dar órdenes a Arx desde este grupo: aquí solo llegan los avisos. Quien administra el servidor ve cómo autorizarlo en  arx status",
+    "Telegram: the alerts go to a group and nobody can give orders from it (after the update, a group needs each person allowed). To let someone, on the server:  {cmd}":
+        "Telegram: los avisos van a un grupo y desde él no puede dar órdenes nadie (desde la actualización, en un grupo hay que autorizar a cada persona). Para autorizar a alguien, en el servidor:  {cmd}",
+    "Telegram: the alerts go to a group and nobody can give orders from it. To let someone:  {cmd}":
+        "Telegram: los avisos van a un grupo y desde él no puede dar órdenes nadie. Para autorizar a alguien:  {cmd}",
+    "Telegram: {who} (id {id}) wrote in the group without permission. To let them:  {cmd}":
+        "Telegram: {who} (id {id}) escribió en el grupo sin permiso. Para autorizarlo:  {cmd}",
+    "telegram: the alerts go to a group and nobody can give orders from it":
+        "telegram: los avisos van a un grupo y desde él no puede dar órdenes nadie",
 }

@@ -590,6 +590,11 @@ def check_alerts(c: dict) -> dict:
             status = WARN
             parts.append(tr("{ch}: last delivery FAILED {age} ago ({why})", ch=ch, age=age, why=r.get("error", "?")))
             fixes.append(tr("check the {ch} settings and run  arx notify test", ch=ch))
+    from arx.modules import telegram
+    if "telegram" in channels and telegram.nobody_commands(c["cfg"]):   # T1-b
+        status = WARN
+        parts.append(tr("telegram: the alerts go to a group and nobody can give orders from it"))
+        fixes.append(telegram.allow_command("<id>", c["cfg"]))
     if c["opts"].get("send_test"):
         results = notify.send(tr("Arx doctor: test message. If you can read this, alerts reach you. ✓"), c["cfg"])
         bad = {ch: r for ch, r in results.items() if r != "ok"}

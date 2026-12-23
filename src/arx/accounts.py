@@ -886,11 +886,17 @@ CHANNELS = ("telegram", "console")
 # T1: en un grupo de Telegram manda cada persona con SU cuenta: el canal «telegram:<su id de Telegram>», ligado como los
 # otros a un subadmin activo (y en la foto del gate). El chat privado sigue siendo «telegram».
 TG_PERSON = re.compile(r"telegram:[1-9][0-9]{0,19}")
+TG_SERVICE_IDS = frozenset({"1087968824", "136817688", "777000"})   # el administrador anónimo, un canal, Telegram
 
 
 def is_channel(channel: str) -> bool:
     """¿Es un canal que se liga a una cuenta (Telegram, la consola, o una persona de Telegram)?"""
     return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def person_channels(doc: dict, name: str) -> set[str]:
+    """Los canales de persona de Telegram («telegram:<id>») ligados a esa cuenta en un documento de cuentas."""
+    return {str(c) for c, n in ((doc or {}).get("channels") or {}).items() if n == name and TG_PERSON.fullmatch(str(c))}
 
 
 def telegram_people() -> dict[str, str]:
@@ -929,6 +935,9 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     subadmin (una cuenta dedicada al canal, con los permisos justos), nunca al superadmin ni a un admin."""
     if not is_channel(channel):
         return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    if TG_PERSON.fullmatch(channel) and channel.partition(":")[2] in TG_SERVICE_IDS:
+        return False, tr("{p} is a Telegram service account (an anonymous administrator, a channel or Telegram "
+                         "itself), not a person: it never gives orders to Arx", p=channel.partition(":")[2])
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
@@ -2369,10 +2378,11 @@ _REMOTE_CHANNEL = re.compile(r"remote:[0-9a-f]{8}")
 
 
 def channel_of(said) -> str:
-    """El canal que nombra una petición, con la forma de uno de los que hay (la terminal, Telegram, la consola o un equipo
-    de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo decide el gate (selfprotect.Keeper._channel)."""
+    """El canal que nombra una petición, con la forma de uno de los que hay (la terminal, Telegram, una persona de
+    Telegram «telegram:<id>», la consola o un equipo de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo
+    decide el gate (selfprotect.Keeper._channel)."""
     c = str(said or LOCAL)[:40]
-    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) else UNKNOWN
+    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) else UNKNOWN
 
 
 def _fails_entry(box: dict, channel: str, now: float) -> dict:

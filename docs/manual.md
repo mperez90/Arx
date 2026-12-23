@@ -1881,8 +1881,12 @@ Go through the steps (Enter keeps what you already have) until **6) Alerts**:
 
 If no message arrives in 90 seconds (or the server could not reach Telegram), Arx says `No message
 arrived: type the chat_id by hand.` You can run `sudo arx setup` again and repeat step 3, which is
-the simplest. Always send that first message **from a private chat with your bot**, not from a group:
-whoever is in a group could use the bot.
+the simplest. That first message can come from a private chat with your bot or from a group: Arx shows who wrote
+it and sends that chat a code you type in the terminal. In a group, Arx only takes orders from the people you allow
+(below, «A group»); when you upgrade from an earlier version with the chat in a group, Arx warns once that nobody can
+give orders from it yet, and `arx status` and `arx doctor` give the command to allow each person. If the group becomes
+a supergroup, Telegram changes its id: Arx follows the new one, says so, and `sudo arx setup` keeps it in the
+configuration.
 
 If Arx says `⚠ Could not check that token now (is it right? is there a connection?). Saving it
 anyway.`, the token was mistyped or the server cannot reach `api.telegram.org` (port 443 outbound).
@@ -1948,8 +1952,11 @@ who is allowed:
   `sudo arx account channel telegram <account> --person <id>`. Their codes are their account's, and what they do is
   logged under their name. `--remove` undoes the link.
 
-To someone who writes in the group without being allowed, Arx replies (once a day) how to allow them from the terminal,
-and does nothing else. In a private chat nothing changes: that chat is in charge.
+To someone who writes in the group without being allowed, Arx replies (once a day) that whoever administers the server
+can allow them, without giving any id, and does nothing else; `arx status` shows who it was and the exact command to
+allow them. Forwarded messages, messages from a bot, from an anonymous administrator and what a channel posts are
+nobody's orders, and Arx does not let you allow those accounts. In a private chat nothing changes: that chat is in
+charge.
 
 Then come the webhook and the severity questions (section 5.1). Finish `arx setup`.
 

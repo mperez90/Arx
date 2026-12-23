@@ -95,10 +95,14 @@ def note_migration(cfg: dict, old, new) -> bool:
         return False
     st["migrated"] = {"from": configured, "to": new, "at": time.time()}
     _save(st)
+    text = tr("the Telegram group of the alerts became a supergroup: Arx now uses its new id {new}; to keep it in the "
+              "configuration:  sudo arx setup", new=new)
     from arx.modules import response
-    response.record({"kind": "telegram_migrated", "sev": "med", "detail": tr(
-        "the Telegram group of the alerts became a supergroup: Arx now uses its new id {new}; to keep it in the "
-        "configuration:  sudo arx setup", new=new)})
+    response.record({"kind": "telegram_migrated", "sev": "high", "detail": text})
+    try:   # dicho, en el chat nuevo
+        notify.send("ℹ " + text, cfg, budget_s=20)
+    except Exception:  # noqa: BLE001 - decirlo no para el canal
+        pass
     return True
 
 
@@ -116,15 +120,41 @@ def _people(cfg: dict) -> set[str]:
     return {str(x) for x in (raw if isinstance(raw, list) else [raw]) if str(x).isdigit()}
 
 
-def _sender(chat: dict, frm: dict | None, cfg: dict) -> tuple[bool, str, str]:
-    """T1: (¿manda?, su canal, su id) para un mensaje o un botón del chat configurado. Un chat privado manda como
-    siempre (con cuentas, como la cuenta del chat, o como la suya si está ligada). En un grupo, solo quien está
-    autorizado: con cuentas, quien tiene su propia cuenta ligada («arx account channel telegram <cuenta> --person
-    <id>»); sin cuentas, quien está en channels.telegram_people."""
+_FORWARD_KEYS = ("forward_origin", "forward_from", "forward_from_chat", "forward_date", "forward_sender_name")
+
+
+def service_id(uid) -> bool:
+    """T1-a: las cuentas de servicio de Telegram nunca son una persona (accounts.TG_SERVICE_IDS): el administrador
+    anónimo de un grupo, lo que publica un canal y lo que reenvía el canal enlazado."""
     from arx import accounts
-    private = str(chat.get("type") or "private") == "private"
+    return str(uid) in accounts.TG_SERVICE_IDS
+
+
+def _not_a_person(msg: dict | None, frm: dict | None) -> bool:
+    """T1-a: un bot, alguien que escribe en nombre de un chat (sender_chat) o lo que reenvía solo el canal enlazado
+    (is_automatic_forward), o una cuenta de servicio de Telegram: nunca manda ni se le aconseja cómo."""
+    msg, frm = msg or {}, frm or {}
+    return bool(frm.get("is_bot") or msg.get("sender_chat") or msg.get("is_automatic_forward")
+                or service_id(frm.get("id")))
+
+
+def _forwarded(msg: dict | None) -> bool:
+    """T1-c: un mensaje reenviado no es una orden de quien lo reenvía."""
+    return any((msg or {}).get(k) for k in _FORWARD_KEYS)
+
+
+def _sender(chat: dict, frm: dict | None, cfg: dict, msg: dict | None = None) -> tuple[bool, str, str]:
+    """T1: (¿manda?, su canal, su id) para un mensaje o un botón del chat configurado. Un chat privado (y solo si
+    Telegram dice que lo es: sin «type», se toma por grupo) manda como siempre (con cuentas, como la cuenta del chat, o
+    como la suya si está ligada). En un grupo, solo quien está autorizado: con cuentas, quien tiene su propia cuenta
+    ligada («arx account channel telegram <cuenta> --person <id>»); sin cuentas, quien está en
+    channels.telegram_people. Nunca un bot ni una cuenta de servicio."""
+    from arx import accounts
+    if _not_a_person(msg, frm):
+        return False, "", ""
+    private = chat.get("type") == "private"
     fid = str((frm or {}).get("id") or (chat.get("id") if private else "") or "")   # en un privado, el chat es la persona
-    fid = fid if fid.isdigit() else ""
+    fid = fid if fid.isdigit() and not service_id(fid) else ""
     person = f"telegram:{fid}" if fid else ""
     if private:
         return True, (person if person and accounts.exist() and accounts.channel_account(person) else "telegram"), fid
@@ -135,38 +165,108 @@ def _sender(chat: dict, frm: dict | None, cfg: dict) -> tuple[bool, str, str]:
     return fid in _people(cfg), "telegram", fid
 
 
-def _how_to_allow(frm: dict | None, cfg: dict) -> str:
-    """T1: lo que se contesta, una vez al día, a quien escribe en el grupo sin poder mandar."""
-    from arx import accounts
-    fid = str((frm or {}).get("id") or "")
+def _how_to_allow(frm: dict | None) -> str:
+    """T1/T1-e: lo que se contesta en el grupo, una vez al día, a quien escribe sin poder mandar. Sin ningún id: la
+    orden exacta, con el suyo, la ve quien administra en el servidor (arx status)."""
     who = redact.printable(" ".join(str((frm or {}).get(k) or "") for k in ("first_name", "last_name")).strip()
-                           or (frm or {}).get("username") or fid)[:60]
+                           or (frm or {}).get("username") or tr("someone"))[:60]
+    return tr("{who} cannot give orders to Arx from this group yet: only the alerts come here. Whoever administers the "
+              "server sees how to allow it in  arx status", who=who)
+
+
+def allow_command(fid: str, cfg: dict | None = None) -> str:
+    """T1: la orden exacta, en el servidor, para que `fid` mande desde un grupo."""
+    from arx import accounts
     if accounts.exist():
         acct = f"telegram-{fid}"[:32]
-        return tr("{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, with "
-                  "their own account, on the server:  sudo arx account invite {a} --role subadmin --perms "
-                  "read,operate,decide  ·  sudo arx account enroll {a}  ·  sudo arx account channel telegram {a} "
-                  "--person {id}", who=who, a=acct, id=fid)
-    ids = ",".join(sorted(_people(cfg) | {fid}, key=int))
-    return tr("{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, on the "
-              "server (it asks for your word):  sudo arx config set channels.telegram_people {ids}", who=who, ids=ids)
+        return (f"sudo arx account invite {acct} --role subadmin --perms read,operate,decide  ·  sudo arx account "
+                f"enroll {acct}  ·  sudo arx account channel telegram {acct} --person {fid}")
+    cfg = cfg if cfg is not None else (config.load_config() or {})
+    ids = ",".join(sorted(_people(cfg) | {str(fid)}, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x)))
+    return f"sudo arx config set channels.telegram_people {ids}"
+
+
+ASKED_MAX = 20
+ASKED_KEEP_S = 7 * 86400
+
+
+def asked() -> list[dict]:
+    """T1-e: quién escribió en el grupo sin poder mandar (los últimos 7 días): [{id, name, at}]. Para arx status."""
+    now = time.time()
+    st = _load()
+    return [{"id": k, **v} for k, v in (st.get("asked") or {}).items()
+            if isinstance(v, dict) and now - float(v.get("at") or 0) < ASKED_KEEP_S][-ASKED_MAX:]
 
 
 def _tell_once(cfg: dict, chat, frm: dict | None, post, now: float | None) -> int:
-    """T1: a quien escribe en el grupo sin poder mandar, se le dice cómo, una vez al día por persona."""
+    """T1: a quien escribe en el grupo sin poder mandar, se le dice que lo puede autorizar quien administra, una vez al
+    día por persona; quién fue, con su id, queda para arx status (nunca en el grupo)."""
     now = time.time() if now is None else now
     fid = str((frm or {}).get("id") or "")
     if not fid.isdigit():
         return 0
     st = _load()
     told = {k: v for k, v in (st.get("told") or {}).items() if isinstance(v, (int, float)) and now - v < TOLD_AGAIN_S}
+    name = redact.printable(" ".join(str((frm or {}).get(k) or "") for k in ("first_name", "last_name")).strip()
+                            or (frm or {}).get("username") or "")[:60]
+    box = {k: v for k, v in (st.get("asked") or {}).items() if isinstance(v, dict)}
+    box.pop(fid, None)
+    box[fid] = {"name": name, "at": now}
+    st["asked"] = dict(list(box.items())[-ASKED_MAX:])
     if fid in told:
+        _save(st)
         return 0
     told[fid] = now
     st["told"] = dict(list(told.items())[-256:])
     _save(st)
-    _reply(cfg, chat, _how_to_allow(frm, cfg), post)
+    _reply(cfg, chat, _how_to_allow(frm), post)
     return 1
+
+
+def nobody_commands(cfg: dict) -> bool:
+    """T1-b: ¿es el chat enlazado un grupo (id negativo) desde el que nadie puede mandar? (sin channels.telegram_people,
+    o con cuentas, sin ninguna persona ligada)"""
+    from arx import accounts
+    n = cfg.get("notify") or {}
+    chat = str(chat_id(cfg) or "")
+    if not (n.get("telegram_interactive") and chat.startswith("-")):
+        return False
+    return not (accounts.telegram_people() if accounts.exist() else _people(cfg))
+
+
+def status_lines(cfg: dict | None = None) -> list[str]:
+    """T1-b/T1-e: lo de Telegram para arx status y doctor: si desde el grupo no manda nadie, y quién pidió mandar, con
+    la orden exacta."""
+    cfg = cfg if cfg is not None else (config.load_config() or {})
+    out = []
+    if nobody_commands(cfg):
+        out.append(tr("Telegram: the alerts go to a group and nobody can give orders from it. To let someone:  {cmd}",
+                      cmd=allow_command("<id>", cfg)))
+    for a in asked():
+        out.append(tr("Telegram: {who} (id {id}) wrote in the group without permission. To let them:  {cmd}",
+                      who=a.get("name") or "?", id=a["id"], cmd=allow_command(a["id"], cfg)))
+    return out
+
+
+def tell_nobody_once(cfg: dict) -> bool:
+    """T1-b: al arrancar, si desde el grupo enlazado no manda nadie, un aviso alto, una vez por chat."""
+    if not nobody_commands(cfg):
+        return False
+    st = _load()
+    chat = str(chat_id(cfg))
+    if st.get("told_nobody") == chat:
+        return False
+    st["told_nobody"] = chat
+    _save(st)
+    text = tr("Telegram: the alerts go to a group and nobody can give orders from it (after the update, a group needs "
+              "each person allowed). To let someone, on the server:  {cmd}", cmd=allow_command("<id>", cfg))
+    from arx.modules import response
+    response.record({"kind": "telegram_nobody", "sev": "high", "detail": text})
+    try:
+        notify.send("⚠ " + text, cfg, budget_s=20)
+    except Exception:  # noqa: BLE001 - el aviso no para el canal
+        pass
+    return True
 
 
 def _post(url: str, payload: dict, timeout: int = 15) -> dict:
@@ -623,7 +723,7 @@ def _on_button(cfg: dict, cq: dict, allowed: str, post=_post, now: float | None 
             _api(cfg, "answerCallbackQuery", {"callback_query_id": cq.get("id")}, post)
         except Exception:  # noqa: BLE001
             pass
-        return _tell_once(cfg, chat, cq.get("from"), post, now)
+        return 0 if _not_a_person(None, cq.get("from")) else _tell_once(cfg, chat, cq.get("from"), post, now)
     who = _WHO.set({"channel": channel, "from": fid})
     try:
         return _on_button_as(cfg, cq, msg, chat, post, now)
@@ -766,7 +866,9 @@ def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = PO
         if str(chat) != allowed or not isinstance(msg.get("text"), str):
             continue  # a un desconocido no se le contesta: ni se le confirma que aquí hay un Arx
         live = config.load_config() or cfg
-        ok, channel, fid = _sender(msg.get("chat") or {}, msg.get("from"), live)
+        if _forwarded(msg) or _not_a_person(msg, msg.get("from")):
+            continue   # T1-a, T1-c: ni lo reenviado ni lo de un bot o una cuenta de servicio es una orden
+        ok, channel, fid = _sender(msg.get("chat") or {}, msg.get("from"), live, msg)
         if not ok:   # T1: en un grupo manda una persona autorizada, no cualquiera de sus miembros
             try:
                 handled += _tell_once(cfg, chat, msg.get("from"), post, now)
@@ -791,6 +893,10 @@ def loop(cfg: dict) -> None:
     lo repetía en cada ronda, en bucle) y se espera cada vez más, hasta que vuelva el sitio."""
     warned = False
     fails = 0
+    try:
+        tell_nobody_once(cfg)   # T1-b: un grupo desde el que no manda nadie, dicho una vez
+    except Exception:  # noqa: BLE001 - decirlo nunca para el canal
+        pass
     while True:
         try:
             poll_once(cfg)

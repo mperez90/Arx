@@ -770,7 +770,7 @@ def structural(text: str) -> str:
 SCRUB_MAX_CHARS = 64 * 1024
 
 
-# Y un tope de CPU por llamada (de este hilo). Pasado el tope, el trozo entero sale tapado: nunca sin revisar.
+# Y un tope de CPU por llamada (de este hilo). Pasado el tope, un repaso barato (covered): nunca sin revisar.
 SCRUB_BUDGET_S = 0.5
 _DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("arx_scrub_deadline", default=None)
 
@@ -786,9 +786,30 @@ def _tick() -> None:
         raise _Overtime()
 
 
-def covered(n: int) -> str:
-    """Lo que sale en lugar de un texto que la redacción no pudo revisar a tiempo."""
-    return tr("«{n} characters covered: they could not be checked in time»", n=n)
+_FAST_VALUE = re.compile(r"[\s\"':=]{0,4}([^\s\"'&;,]{1,300})")
+_FAST_LONG = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+
+
+def covered(text: str) -> str:
+    """S1: lo que sale de un texto que la redacción no pudo revisar entera a tiempo: un repaso barato, en una pasada,
+    que tapa solo lo sospechoso (el valor tras un nombre de secreto y las tiras largas de alta entropía; los secretos
+    conocidos ya salieron antes) y conserva lo demás; con la longitud y el sha256 del original, para que la prueba no se
+    pierda en el registro sellado."""
+    import hashlib
+    red = redacted()
+    out, pos = [], 0
+    for k in _KW.finditer(text):
+        if k.start() < pos:
+            continue
+        m = _FAST_VALUE.match(text, k.end())
+        if m and m.group(1):
+            out.append(text[pos:m.start(1)])
+            out.append(red)
+            pos = m.end(1)
+    rest = "".join(out) + text[pos:]
+    rest = _FAST_LONG.sub(lambda m: red if entropy(m.group(0)) >= BLOB_MIN_ENTROPY else m.group(0), rest)
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return rest + tr(" «checked quickly (out of time): {n} characters, sha256 {h}»", n=len(text), h=digest)
 
 
 def scrub(text: str) -> str:
@@ -806,7 +827,7 @@ def scrub(text: str) -> str:
         _tick()
         return structural(text) + cut
     except _Overtime:
-        return covered(len(text)) + cut
+        return covered(text) + cut
     finally:
         _DEADLINE.reset(token)
 

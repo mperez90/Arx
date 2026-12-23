@@ -264,6 +264,10 @@ def run(args: argparse.Namespace) -> int:
             if args.channel != "telegram" or not accounts.TG_PERSON.fullmatch(channel):
                 print(tr("--person is a Telegram user id (only digits), and only for telegram"))
                 return 1
+            if args.person in accounts.TG_SERVICE_IDS:
+                print(tr("{p} is a Telegram service account (an anonymous administrator, a channel or Telegram "
+                         "itself), not a person: it never gives orders to Arx", p=args.person))
+                return 1
         if getattr(args, "remove", False):
             if accounts.authorize("configure", f"account channel {channel} --remove") is None:
                 return 1

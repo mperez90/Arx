@@ -315,6 +315,10 @@ def parse(spec: dict, raw: str):
         for part in [p.strip() for p in v.split(",") if p.strip()]:
             if not (part.isdigit() and 0 < int(part) and len(part) <= 20):
                 raise ValueError(tr("{p} is not a Telegram user id (only digits)", p=part))
+            from arx.modules import telegram
+            if telegram.service_id(part):
+                raise ValueError(tr("{p} is a Telegram service account (an anonymous administrator, a channel or "
+                                    "Telegram itself), not a person: it never gives orders to Arx", p=part))
             out.append(part)
         return sorted(set(out), key=int)
     if t == "ports":
