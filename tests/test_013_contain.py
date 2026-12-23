@@ -771,13 +771,47 @@ class SudoAsSudoSaysIt(unittest.TestCase):
 class LastWayIn(unittest.TestCase):
     """C3: the last administrator, as sshd is really set, checked again when it is applied."""
 
-    def gets_in(self, user, sshd, shadow, keys=()):
+    def gets_in(self, user, sshd, shadow, keys=(), sudo_ok=True):
         from arx.modules import users
         with mock.patch.object(accounts_lock, "_shadow_entry", return_value=shadow), \
                 mock.patch("pwd.getpwnam", side_effect=fake_pw), \
                 mock.patch.object(users, "read_groups", return_value={}), \
-                mock.patch.object(users, "authorized_keys", return_value=list(keys)):
+                mock.patch.object(users, "authorized_keys", return_value=list(keys)), \
+                mock.patch.object(contain, "_sudo_works", return_value=sudo_ok):
             return contain._gets_in(user, sshd)
+
+    def test_keys_that_give_no_shell_or_that_sshd_does_not_take_are_no_door(self):
+        shadow = ["admin", "!", "", "", "", "", "", "", ""]
+        on = {"passwordauthentication": "no"}
+        for k in ({"fingerprint": "f", "forced": True}, {"fingerprint": "f", "options": ["restrict"]},
+                  {"fingerprint": "f", "from": "10.9.9.9"}):
+            self.assertFalse(self.gets_in("admin", on, shadow, keys=[k]), k)
+        self.assertTrue(self.gets_in("admin", on, shadow, keys=[{"fingerprint": "f"}]))
+        self.assertFalse(self.gets_in("admin", {"pubkeyauthentication": "no"}, shadow, keys=[{"fingerprint": "f"}]))
+        self.assertFalse(self.gets_in("root", {"permitrootlogin": "forced-commands-only"},
+                                      ["root", "!", "", "", "", "", "", "", ""], keys=[{"fingerprint": "f"}]))
+
+    def test_in_but_unable_to_administer_is_no_door(self):
+        shadow = ["admin", "!", "", "", "", "", "", "", ""]
+        self.assertFalse(self.gets_in("admin", {}, shadow, keys=[{"fingerprint": "f"}], sudo_ok=False))
+        from arx.modules import users
+        with mock.patch.object(users, "sudo_list", return_value="x"), \
+                mock.patch.object(users, "sudo_grants", return_value=[{"root": True, "nopasswd": False}]):
+            self.assertFalse(contain._sudo_works("admin", pw_ok=False))     # it asks for a password it does not have
+            self.assertTrue(contain._sudo_works("admin", pw_ok=True))
+        with mock.patch.object(users, "sudo_list", return_value="x"), \
+                mock.patch.object(users, "sudo_grants", return_value=[{"root": True, "nopasswd": True}]):
+            self.assertTrue(contain._sudo_works("admin", pw_ok=False))
+
+    def test_the_match_blocks_of_that_account(self):
+        from arx.modules import users
+        with mock.patch("arx.runcmd.tool", return_value="/usr/sbin/sshd"), \
+                mock.patch.object(users, "sshd_settings", return_value={"passwordauthentication": "yes"}), \
+                mock.patch.object(contain, "_run_out", return_value=(True, "passwordauthentication no\n"
+                                                                            "pubkeyauthentication no\n")) as run:
+            d = contain._sshd_for("admin", "198.51.100.4")
+        self.assertEqual(run.call_args.args[0][-2:], ["-C", "user=admin,host=localhost,addr=198.51.100.4"])
+        self.assertEqual((d["passwordauthentication"], d["pubkeyauthentication"]), ("no", "no"))
 
     def test_root_with_keys_but_no_ssh_login_is_no_way_in(self):
         shadow = ["root", "!", "", "", "", "", "", "", ""]
