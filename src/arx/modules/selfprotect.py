@@ -6086,6 +6086,9 @@ class Keeper:
         # (para volver a poner a cero las esperas) se dice en crítico; sin TPM, se dice en arx doctor
         raw = dict(d)
         missing = not d
+        # este gate ya leyó un estado (o lo guardará): desde ahí, un guardado que falla siempre sube el contador
+        # (tmpleak5), mire lo que mire el disco en ese momento (_auth_unsaved)
+        self._state_known = not missing
         verdict, d = _open_state(d)
         self.auth_seal = verdict
         self.dns_watch = bool(isinstance(d, dict) and d.get("dnsearly"))   # el vigía del DNS, ya instalado
@@ -6636,11 +6639,12 @@ class Keeper:
             self.auth_unsaved = {"since": time.time(), "why": code}
             print(tr("⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted "
                      "now it would refuse the codes of the window in progress", e=code), flush=True)
-            from arx import accounts as _accounts
-            written = (config.state_dir() / _accounts.GATE_STATE).exists()
-            if getattr(self, "_auth_nv", None) is not None and not getattr(self, "_nv_episode", False) and written:
-                # U5 (rev-integra3): sin un estado en el disco (una primera vez que no llegó a escribirlo) no hay copia
-                # que dejar atrás, y el contador no se crea sin él.
+            # U5 (rev-integra3): solo de verdad una primera vez (el contador aún no existe y este gate no ha leído ni
+            # guardado nunca un estado) no tiene copia que dejar atrás, y el contador no se crea sin su estado. No lo
+            # decide el disco de ese momento, que otro puede quitar un instante; con el TPM sin contestar, se sube
+            first_ever = not getattr(self, "_state_known", False) and tpmseal._nv_seen() == 0
+            if getattr(self, "_auth_nv", None) is not None and not getattr(self, "_nv_episode", False) and \
+                    not first_ever:
                 # tmpleak5: con TPM, otra época del contador al empezar el episodio (una escritura de la NVRAM por
                 # episodio, no por código): el estado del disco queda por detrás pase lo que pase, y el gate siguiente
                 # lo ve («rolled_back») aunque alguien quite las dos marcas con este parado. La marca va con la época
@@ -6770,6 +6774,7 @@ class Keeper:
                 d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
                 path = config.state_dir() / accounts.GATE_STATE
                 config.write_json(path, d, despite_rest=now)
+                self._state_known = True
                 # rev-integra3 (U5): con el estado ya escrito, la llave recién creada pasa a ser la suya
                 tpmseal.state_key_commit(GATE_SEAL)
                 self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
