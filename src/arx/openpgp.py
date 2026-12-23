@@ -39,7 +39,9 @@ PQC = {30: ("ML-DSA-65", "ed25519", 32, 1952, 64, 3309), 31: ("ML-DSA-87", "ed44
 _DIGESTINFO = {"sha224": bytes.fromhex("302d300d06096086480165030402040500041c"),
                "sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
                "sha384": bytes.fromhex("3041300d060960864801650304020205000430"),
-               "sha512": bytes.fromhex("3051300d060960864801650304020305000440")}
+               "sha512": bytes.fromhex("3051300d060960864801650304020305000440"),
+               "sha3_256": bytes.fromhex("3031300d060960864801650304020805000420"),   # RFC 9580, tabla 24
+               "sha3_512": bytes.fromhex("3051300d060960864801650304020a05000440")}
 ED25519_OID = bytes.fromhex("2b06010401da470f01")
 RSA_MIN_BITS = 2048
 FLAG_CERTIFY, FLAG_SIGN = 0x01, 0x02
@@ -378,13 +380,19 @@ def _digest(sig: Signature, data: bytes):
 # Tercera revisión de L3 (T8): el resumen mínimo por algoritmo, en octetos. RFC 9580 §5.2.3.3-5: EdDSALegacy sobre
 # Ed25519 y Ed25519, 256 bits; Ed448, 512. draft-ietf-openpgp-pqc-17 §5.2.2 y §9.4: las compuestas ML-DSA + EdDSA, al
 # menos 256 bits, también la 31 (ML-DSA-87 + Ed448: el borrador NO exige 512; con la sal de v6 basta la resistencia a
-# segunda preimagen). RSA, lo que hay en HASHES (SHA-1 y MD5 ni se entienden).
-MIN_DIGEST = {22: 32, 27: 32, 28: 64, 30: 32, 31: 32}
+# segunda preimagen). RSA (rev-pkgtofu3, nota 1), también 256: SHA-224 ya no (ningún repositorio de las distribuciones
+# ni de los terceros habituales firma con ella; SHA-1 y MD5 ni se entienden).
+MIN_DIGEST = {1: 32, 3: 32, 22: 32, 27: 32, 28: 64, 30: 32, 31: 32}
+# rev-pkgtofu3 (nota 2): una v3 (las cabeceras de rpm), solo con SHA-2: la RFC 4880 es anterior a SHA-3 y nadie la usa
+V3_HASHES = ("sha224", "sha256", "sha384", "sha512")
 
 
 def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
     """La matemática de la firma (y nada más: ni tiempos ni capacidades)."""
-    v3_rsa = sig.version == 3 and key.version == 4 and sig.algo in (1, 3)   # una cabecera de rpm, con su llave v4
+    # una cabecera de rpm, con su llave v4: binaria (rev-pkgtofu3, A1: una v4 reescrita como v3 resume lo mismo, con
+    # tipo 0xFF; la para aquí y no solo quien llama) y con SHA-2
+    v3_rsa = sig.version == 3 and sig.type == 0x00 and key.version == 4 and sig.algo in (1, 3) and \
+        sig.hash in V3_HASHES
     if sig.hash is None or sig.critical_unknown or not sig.mpis or (sig.version != key.version and not v3_rsa):
         return False   # (RFC 9580: una llave v6 firma en v6 y una v4 en v4)
     if hashlib.new(sig.hash).digest_size < MIN_DIGEST.get(sig.algo, 0):
@@ -398,8 +406,11 @@ def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
         k = (n.bit_length() + 7) // 8
         if n.bit_length() < RSA_MIN_BITS or e < 3 or sig.mpis[0] >= n:
             return False
+        info = _DIGESTINFO.get(sig.hash)
+        if info is None:
+            return False
         em = pow(sig.mpis[0], e, n).to_bytes(k, "big")
-        t = _DIGESTINFO[sig.hash] + digest
+        t = info + digest
         if k < len(t) + 11:
             return False
         return hmac.compare_digest(em, b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t)
