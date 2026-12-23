@@ -247,6 +247,74 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.assertEqual(self._said("self_state_tampered"), [])
 
 
+class _DataKeyTPM:
+    """Lo que selfprotect usa del TPM para la llave de datos de los códigos (solo eso: el estado va como siempre)."""
+    SealUnavailable = T.SealUnavailable
+
+    def __init__(self):
+        self.silent, self.calls = False, []
+
+    @staticmethod
+    def sealed_kind(blob):
+        return T.sealed_kind(blob)
+
+    def seal(self, name, data):
+        return T.HEADER2 + b" tpm2\n" + bytes(reversed(data))
+
+    def unseal(self, name, blob):
+        self.calls.append(name)
+        if self.silent:
+            raise T.SealUnavailable("busy")
+        head, _, body = blob.partition(b"\n")
+        if head != T.HEADER2 + b" tpm2" or name != selfprotect.TOTP_KEY_NAME:
+            raise ValueError("no abre")
+        return bytes(reversed(body))
+
+
+class TheDataKeyOfTheCodes(_Gate):
+    """El fichero de los secretos de los códigos va cifrado con una llave de datos que el TPM sella: si el TPM no
+    contesta al abrirla al arrancar el gate (sin sesiones libres un momento), se vuelve a pedir y los códigos valen en
+    cuanto contesta."""
+
+    def setUp(self):
+        self.tpm = _DataKeyTPM()
+        p = mock.patch.object(selfprotect, "_tpm", lambda: self.tpm)
+        p.start()
+        self.addCleanup(p.stop)
+        super().setUp()
+        selfprotect._PREPARED.pop("totp_key", None)
+        self.addCleanup(selfprotect._PREPARED.pop, "totp_key", None)
+
+    def _written(self):
+        self.start()
+        self.k._sync_totp()
+        with self.as_guardian():
+            selfprotect.gate_restart_findings(self.ask({"op": "status"}))
+        self.assertEqual(json.loads((config.state_dir() / selfprotect.TOTP_FILE).read_text())["v"], 2)
+        self.k.close()
+
+    def test_a_key_the_tpm_did_not_answer_at_the_start_is_opened_once_it_answers(self):
+        self._written()
+        self.tpm.silent = True
+        self.start()
+        self.assertTrue(self.k.totp_wait)
+        self.assertNotIn("mperez", self.k.accts.get("secrets") or {})
+        self.k._load_held()
+        self.assertTrue(self.k.totp_wait)                                   # sigue sin contestar
+        self.tpm.silent = False
+        self.k._load_held()
+        self.assertFalse(self.k.totp_wait, self.k.totp_wait_why)
+        self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+
+    def test_a_key_that_does_not_open_is_not_asked_again(self):
+        self._written()
+        (config.state_dir() / selfprotect.TOTP_KEY_FILE).write_bytes(T.HEADER2 + b" tpm2\nzz")   # de otro TPM
+        self.tpm.calls.clear()
+        self.start()
+        self.k._load_held()
+        self.assertTrue(self.k.totp_wait)
+        self.assertEqual(self.tpm.calls, [selfprotect.TOTP_KEY_NAME])
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

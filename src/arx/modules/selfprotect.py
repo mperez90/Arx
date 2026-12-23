@@ -2103,9 +2103,14 @@ def prepare_gate() -> None:
         _PREPARED["totp_key"] = totp_data_key(create=True)
 
 
+_totp_key_unanswered: dict = {"now": False}   # la última vez que se abrió, el TPM no contestó (se pide otra vez)
+
+
 def totp_data_key(create: bool = False) -> bytes | None:
     """La llave de datos (32 bytes) abierta con el TPM, o creada y sellada si no hay (con `create`). None sin TPM, o si
-    el sellado no fue de verdad con TPM2 (tpmseal degrada a «plain»: entonces no se cifra y se dice)."""
+    el sellado no fue de verdad con TPM2 (tpmseal degrada a «plain»: entonces no se cifra y se dice). Si el TPM no
+    contestó al abrirla (SealUnavailable), _totp_key_unanswered lo dice: quien la pidió la vuelve a pedir."""
+    _totp_key_unanswered["now"] = False
     tpm = _tpm()
     if tpm is None:
         return None
@@ -2122,6 +2127,8 @@ def totp_data_key(create: bool = False) -> bytes | None:
         try:
             key = tpm.unseal(TOTP_KEY_NAME, blob)
         except Exception as _err:  # noqa: BLE001 - otra máquina u otro TPM: sin llave (el fichero no abre)
+            unanswered = getattr(tpm, "SealUnavailable", None)
+            _totp_key_unanswered["now"] = isinstance(unanswered, type) and isinstance(_err, unanswered)
             vitals.swallowed("selfprotect.totp_data_key", _err)
             return None
         return key if len(key) == 32 else None
@@ -2401,7 +2408,8 @@ class Keeper:
         self._totp_key = _PREPARED["totp_key"] if "totp_key" in _PREPARED else totp_data_key(create=True)
         # U2: la llave de datos no abre porque el núcleo aún no le deja leer tpm-auth.key (la guarda el conjunto que el
         # guardián le pasará): se vuelve a abrir en cuanto lo tenga (_load_held), y mientras se espera el conjunto
-        self._totp_key_retry = self._totp_key is None and _auth_denied()
+        # A1: o el TPM no contestó al abrirla (sin sesiones libres un momento): también se vuelve a pedir
+        self._totp_key_retry = self._totp_key is None and (_auth_denied() or _totp_key_unanswered["now"])
         held: dict = {}
         meta: dict = {}
         try:
@@ -3296,7 +3304,7 @@ class Keeper:
             return
         if getattr(self, "_totp_key", None) is None and getattr(self, "_totp_key_retry", False):
             self._totp_key = totp_data_key(create=False)   # U2: con el conjunto ya, tpm-auth.key se deja leer
-            self._totp_key_retry = self._totp_key is None and _auth_denied()
+            self._totp_key_retry = self._totp_key is None and (_auth_denied() or _totp_key_unanswered["now"])
         try:
             held = load_totp(strict=True, key=getattr(self, "_totp_key", None), open_key=False,
                              plain_ok=getattr(self, "_totp_plain_ok", True))
