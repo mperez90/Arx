@@ -199,7 +199,7 @@ vb "sed -i '0,/\"sudo\"/s//\"SUDO\"/' /var/lib/arx/actions.jsonl"
 check "an edited line: --verify fails" bash -c "! limactl shell $VM sudo arx users actions --verify >/dev/null 2>&1"
 printf 'sudo id -u >/dev/null\n' | limactl shell "$VM" sudo tee /root/scen-bench.sh >/dev/null
 as labbench /root/scen-bench.sh
-check "and the next write notes it (incident actions_log_tamper)" within 180 vb \
+check "and before the next anchor Arx notes it (incident actions_log_tamper)" within 1200 vb \
     "grep -q '\"actions_log_tamper\"' /var/lib/arx/incidents.jsonl"
 
 step "retention (decision 2): the orders"
