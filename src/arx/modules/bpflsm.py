@@ -705,9 +705,10 @@ class Enforcer:
 # Dos programas sobre los mismos mapas, en ganchos LSM:
 #   · task_kill: una señal a un proceso de Arx (el guardián, rol 1; el gate, rol 2) desde cualquiera que no sea Arx se
 #     niega, salvo: las inofensivas (0, SIGCHLD, SIGCONT, SIGURG, SIGWINCH), la ventana que abre tu palabra, y systemd
-#     (pid 1) en lo que necesita: su SIGTERM (el guardián decide: apagado, actualización del paquete o tu palabra), todo
-#     al gate (si se cuelga, debe poder matarlo) y todo al guardián cuando el gate lo permite (un
-#     apagado en curso, o un guardián colgado: el vigía de systemd tiene que poder reiniciarlo);
+#     (pid 1) en lo que necesita: su SIGTERM (cada proceso de Arx decide: apagado, actualización del paquete o tu palabra)
+#     y todo cuando el gate lo permite (un apagado en curso, o un guardián colgado: el vigía de systemd tiene que poder
+#     reiniciarlo). Al gate, igual: un gate colgado se va él solo antes de que venza su WatchdogSec (gate.py) y systemd
+#     lo vuelve a arrancar;
 #   · ptrace_access_check: adjuntarse a Arx (ptrace, /proc/<pid>/mem, process_vm_writev) desde fuera de Arx se niega
 #     siempre, salvo la ventana; leer (ps, ls -l /proc/<pid>/exe) no se toca.
 # Cada negativa cuenta en `tries` (por quién la intentó): el gate lo lee y el guardián lo convierte en un aviso.
@@ -723,9 +724,10 @@ FMODE_WRITE = 0x2
 # Revisión A3 (rendimiento): también sus topes. Un memory.high o memory.max rebajado frena al guardián (y lo hace
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
 # diferencia de kill y freeze (acciones), los topes son atributos que systemd vuelve a aplicar a una unidad en marcha
-# (set-property, un drop-in con daemon-reload): pid 1 los escribe siempre (el gate los registra con el rol que pid 1
-# puede tocar, ver selfprotect._arx_cgfiles); cualquier otro, no. El camino de root por systemd lo ven la vigilancia de
-# las unidades (un drop-in ajeno) y la comparación del guardián con el tope de la unidad.
+# (set-property, un drop-in con daemon-reload): pid 1 los escribe siempre (el gate los registra con ROLE_LIMITS, ver
+# selfprotect._arx_cgfiles); el guardián y el gate, también; cualquier otro, no. Lo que root cambie por systemd, con la
+# autoprotección puesta: el guardián quita el drop-in ajeno (selfprotect.keep_units) y el guardián y el gate vuelven a
+# escribir sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
 CG_ATTR_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
 CG_FILES = CG_ACTION_FILES + CG_ATTR_FILES
@@ -746,6 +748,12 @@ ROLE_WATCH = 3   # 0.1.2: el vigía del DNS: protegido como el guardián, sin po
 # Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
 # como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
 ROLE_CHILD = 4
+# En el mapa de ficheros de los cgroups: los topes que systemd vuelve a aplicar (memory.high, memory.max…), que pid 1
+# escribe siempre; nadie más
+ROLE_LIMITS = 5
+# el estado: {hasta cuándo dura la ventana, systemd puede, desde cuándo el gate se da por colgado} (CLOCK_MONOTONIC)
+STATE_VALUE = 24
+GATE_STALE_NS = 9 * 10**9     # sin decir que sigue vivo; por debajo del WatchdogSec=10s de su unidad
 MAX_SELF = 512
 MAX_TPM_EXES = 64
 TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
@@ -823,13 +831,22 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
         ldx_dw(3, 0, 8),                        # ¿systemd puede con el guardián? (apagado o guardián colgado)
     ]
     if pid1_rules:
+        # systemd: su SIGTERM (lo decide el proceso de Arx) y, con cualquier papel de destino, lo demás solo cuando el gate
+        # se lo permite (un apagado en curso o un guardián colgado)
         out += [("jne_imm", 9, 1, "record")]
         if sigterm_ok:
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_GATE, "allow"),
+            ("jeq_imm", 4, ROLE_LIMITS, "allow"),   # los topes que systemd vuelve a aplicar
             ("jne_imm", 3, 0, "allow"),
+            # el gate, colgado (lleva GATE_STALE_NS sin decir que sigue vivo): su WatchdogSec lo mata y lo vuelve a
+            # arrancar
+            ("jne_imm", 4, ROLE_GATE, "record"),
+            ldx_dw(1, 0, 16),
+            ("jeq_imm", 1, 0, "record"),
+            ldx_dw(2, 10, -24),
+            ("jgt_reg", 2, 1, "allow"),
         ]
     # tries[quién] = {veces, señal, destino, uid/gid, comm[16]}: el nombre y la cuenta se toman aquí, en el núcleo (un
     # `kill` dura milisegundos: cuando el gate lo lee de /proc ya no está)
@@ -1646,7 +1663,7 @@ class SelfGuard:
         try:
             self.protect_fd = map_create(4, 4, MAX_SELF, b"arx_self")
             self.fds.append(self.protect_fd)
-            self.state_fd = map_create(4, 16, 1, b"arx_self_state", BPF_MAP_TYPE_ARRAY)
+            self.state_fd = map_create(4, STATE_VALUE, 1, b"arx_self_state", BPF_MAP_TYPE_ARRAY)
             self.fds.append(self.state_fd)
             self.tries_fd = map_create(4, TRIES_VALUE, MAX_DENIED, b"arx_self_tries")
             self.fds.append(self.tries_fd)
@@ -1706,6 +1723,10 @@ class SelfGuard:
         self.seen: dict[int, int] = {}
         self.unlock_until_ns = 0
         self.pid1_ok = False
+        self.gate_stale_ns = 0
+        # el reloj de bpf_ktime_get_ns: CLOCK_MONOTONIC del espacio de tiempo inicial (dentro de uno con desfase se le
+        # quita, como en Enforcer.beat)
+        self.mono_offset_ns = timens_monotonic_offset_ns()
 
     def _load_exe_writes(self) -> None:
         """N2 y N1 (rev-gatepin13/14): abrir para escribir y truncar un ejecutable de la lista del TPM, negado (programas
@@ -1843,11 +1864,21 @@ class SelfGuard:
             self.tpm_exes[k] = name
 
     def _state(self) -> None:
-        map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<QQ", self.unlock_until_ns, int(self.pid1_ok)))
+        map_update(self.state_fd, struct.pack("<I", 0),
+                   struct.pack("<QQQ", self.unlock_until_ns, int(self.pid1_ok), self.gate_stale_ns))
 
     def unlock(self, until_ns: int) -> None:
-        """Hasta `until_ns` (CLOCK_MONOTONIC del núcleo), nada se niega: lo abrió tu palabra."""
-        self.unlock_until_ns = max(0, int(until_ns))
+        """Hasta `until_ns` (CLOCK_MONOTONIC de este proceso; al núcleo, sin el desfase de su espacio de tiempo), nada
+        se niega: lo abrió tu palabra."""
+        until_ns = int(until_ns)
+        self.unlock_until_ns = max(0, until_ns - getattr(self, "mono_offset_ns", 0)) if until_ns else 0
+        self._state()
+
+    def gate_alive(self, now_ns: int | None = None) -> None:
+        """El gate sigue vivo (cada vuelta de su bucle): si deja de decirlo durante GATE_STALE_NS, systemd puede con él
+        (su WatchdogSec lo mata y lo vuelve a arrancar)."""
+        now = (time.monotonic_ns() - getattr(self, "mono_offset_ns", 0)) if now_ns is None else int(now_ns)
+        self.gate_stale_ns = now + GATE_STALE_NS
         self._state()
 
     def allow_systemd(self, yes: bool) -> None:

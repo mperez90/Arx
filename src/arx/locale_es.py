@@ -210,6 +210,18 @@ ES = {
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
+    "someone tried to stop Arx's gate without an Arx account (SIGTERM from systemd: systemctl stop, restart or kill): "
+    "it keeps guarding":
+        "alguien intentó parar el gate de Arx sin una cuenta de Arx (SIGTERM de systemd: systemctl stop, restart o "
+        "kill): sigue vigilando",
+    "stopping the gate is what an intruder does to run what Arx would stop; to stop it on purpose: arx protect unlock "
+    "(with an account)":
+        "parar el gate es lo que hace un intruso para ejecutar lo que Arx pararía; para pararlo a propósito: arx protect "
+        "unlock (con una cuenta)",
+    "  Self-protection keeps the gate running: it takes the new mode within 15 s; a new backend, the next time it "
+    "starts (arx protect unlock, then: systemctl restart arx-gate).":
+        "  La autoprotección mantiene el gate en marcha: toma el modo nuevo en 15 s; un motor nuevo, la próxima vez que "
+        "arranque (arx protect unlock y después: systemctl restart arx-gate).",
     "Arx stopped for a system shutdown: {why}":
         "Arx se detuvo por un apagado del sistema: {why}",
     "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); it is running "
@@ -10593,4 +10605,54 @@ ES = {
         "TPM{strict}: {paths}",
     " (with protect.tpm_strict)":
         " (con protect.tpm_strict)",
+    # gatestop (2): las unidades de Arx, como Arx las declara
+    "someone lowered the limits of Arx's gate or raised its OOM score ({what}): put back as its unit declares them":
+        "alguien bajó los topes del gate de Arx o subió su puntuación para el OOM ({what}): repuestos como los declara "
+        "su unidad",
+    "starving the gate of memory or tasks makes it look hung so that systemd stops it: look at who changed its unit "
+    "(systemctl set-property, a drop-in)":
+        "dejar al gate sin memoria o sin tareas lo hace parecer colgado para que systemd lo pare: mira quién cambió su "
+        "unidad (systemctl set-property, un drop-in)",
+    "someone lowered the limits of Arx's guard or raised its OOM score ({what}): put back as its unit declares them":
+        "alguien bajó los topes del guardián de Arx o subió su puntuación para el OOM ({what}): repuestos como los "
+        "declara su unidad",
+    "starving the guard of memory or tasks slows it down until it looks hung: look at who changed its unit "
+    "(systemctl set-property, a drop-in)":
+        "dejar al guardián sin memoria o sin tareas lo frena hasta que parece colgado: mira quién cambió su unidad "
+        "(systemctl set-property, un drop-in)",
+    "systemd started a second gate (pid {pid}) while Arx's gate keeps running: it left without taking its place":
+        "systemd arrancó un segundo gate (pid {pid}) con el gate de Arx en marcha: se fue sin ocupar su sitio",
+    "a stop that systemd could not finish leaves the unit failed with the gate still running; restarting it on "
+    "purpose needs the window of an account (arx protect unlock)":
+        "una parada que systemd no pudo terminar deja la unidad en fallo con el gate en marcha; reiniciarlo a "
+        "propósito pide la ventana de una cuenta (arx protect unlock)",
+    "⚠ gate: another Arx gate (pid {pid}) is running and answering on its socket: this one leaves without taking its "
+    "place":
+        "⚠ gate: otro gate de Arx (pid {pid}) está en marcha y contesta en su socket: este se va sin ocupar su sitio",
+    "drop-ins that Arx did not put changed its units ({files}): {v}":
+        "drop-ins que Arx no puso cambiaban sus unidades ({files}): {v}",
+    "removed, and systemd read the units again":
+        "quitados, y systemd volvió a leer las unidades",
+    "some could not be removed":
+        "alguno no se pudo quitar",
+    "lowering the limits of Arx's units (systemctl set-property) or adding orders to them makes Arx look hung or stop "
+    "without an account: look at who wrote them":
+        "bajar los topes de las unidades de Arx (systemctl set-property) o añadirles órdenes hace que Arx parezca "
+        "colgado o se pare sin una cuenta: mira quién los escribió",
+    "Arx's units were disabled or masked ({units}): {v}":
+        "las unidades de Arx estaban deshabilitadas o enmascaradas ({units}): {v}",
+    "enabled again":
+        "habilitadas otra vez",
+    "some could not be enabled again":
+        "alguna no se pudo volver a habilitar",
+    "a disabled or masked unit does not start at the next boot: the server would come up without Arx":
+        "una unidad deshabilitada o enmascarada no arranca en el próximo arranque: el servidor volvería sin Arx",
+    "Arx {to} is being installed again with the permit of {by}":
+        "Arx {to} se está instalando otra vez con el permiso de {by}",
+    "someone tried to install Arx {to} again without a permit":
+        "alguien intentó instalar otra vez Arx {to} sin permiso",
+    "the exact older version to go back to, or the installed one to install it again":
+        "la versión anterior exacta a la que volver, o la instalada para instalarla otra vez",
+    "{by} allowed installing Arx {to} again for 15 min":
+        "{by} permitió instalar otra vez Arx {to} durante 15 min",
 }
