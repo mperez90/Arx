@@ -139,6 +139,61 @@ class Days(unittest.TestCase):
         self.assertEqual({f["target"]["destination"] for f in found}, {volume.ALL})
         self.assertIn("todos sus destinos", found[0]["detail"])
 
+    def test_the_full_copy_of_every_week_or_month_is_said_once(self):
+        """Tras la semana en que se aprende la copia de cada día, la completa: la primera se dice, las siguientes no."""
+        for every in (7, 14, 30):
+            with self.subTest(every):
+                egressbook.part("days").clear()
+                volume._state.update(waiting={})
+                daily, full = {(0, 8, S3): (5 * GB, range(2, 4))}, {(0, 8, S3): (200 * GB, range(1, 9))}
+                self.week(daily)
+                said = [d for d in range(9, 9 + 4 * every) if self.day(d, full if (d - 9) % every == 0 else daily)]
+                self.assertEqual(said, [9])
+
+    def test_a_peak_out_of_its_cycle_or_much_bigger_is_said(self):
+        daily = {(0, 8, S3): (5 * GB, range(2, 4))}
+        self.week(daily)
+        self.assertEqual(len(self.day(9, {(0, 8, S3): (100 * GB, range(2, 4))})), 1)
+        for d in range(10, 39):
+            self.assertEqual(self.day(d, daily), [], d)
+        self.assertEqual(len(self.day(39, {(0, 8, S3): (900 * GB, range(2, 4))})), 1)        # al mes, nueve veces más
+        e = {"peaks": [[NOW, NOW + DAY, 100 * GB]]}
+        got = [d for d in range(0, 100) if volume.cycle(e, NOW + d * DAY)]
+        self.assertEqual(got, [6, 7, 8, 9, 10, *range(13, 18), *range(27, 35), *range(88, 97)])
+        e["peaks"][0][1] = NOW + 5 * DAY                                                    # un nivel, no un pico
+        self.assertEqual([d for d in range(0, 100) if volume.cycle(e, NOW + d * DAY)], [])
+
+    def test_the_peaks_kept_are_bounded_and_readable(self):
+        e = {"peaks": ["x", [1, 2], [1, "a", 3]]}
+        self.assertEqual(volume.cycle(e, NOW), 0)
+        for d in range(0, 200, 2):
+            volume.note_peak(e, d, NOW + d * DAY)
+        self.assertLessEqual(len(e["peaks"]), volume.PEAKS_MAX)
+        volume.note_peak(e, 999, NOW + 198 * DAY + 3600)                                   # el mismo pico, que sigue
+        self.assertEqual(e["peaks"][-1], [NOW + 198 * DAY, NOW + 198 * DAY + 3600, 999])
+
+    def test_the_session_of_who_administers_has_a_higher_floor(self):
+        out = {}
+        for admins in ((), {"ana"}):
+            egressbook.part("days").clear()
+            volume._state.update(waiting={})
+            with mock.patch("pwd.getpwuid", lambda uid: mock.Mock(pw_name="ana")):
+                real = volume.judge
+                with mock.patch.object(volume, "judge", lambda *a, **k: real(*a, **k, admins=admins)):
+                    self.week({(1001, 9, C2): (MB, range(24))})
+                    out[bool(admins)] = [len(self.day(9, {(1001, 9, C2): (4 * GB, range(24))})),
+                                         len(self.day(12, {(1001, 9, C2): (30 * GB, range(24))}))]
+        self.assertEqual(out, {False: [1, 1], True: [0, 1]})
+
+    def test_what_was_found_is_said_even_if_the_book_cannot_be_written(self):
+        from arx import config
+        self.week({(33, 7, C2): (5 * MB, range(24))})
+        egressbook._book["saved"] = 0.0
+        with mock.patch.object(config, "write_json", side_effect=OSError(28, "")):
+            self.assertEqual(len(self.day(9, {(33, 7, C2): (54 * GB, range(24))})), 1)
+            self.assertFalse(egressbook.save(NOW, force=True))
+        self.assertTrue(egressbook.save(NOW, force=True))                                  # sigue en memoria
+
     def test_when_a_destination_is_said_its_actor_total_is_not(self):
         self.week({(1001, 9, S3): (20 * MB, range(24))})
         found = self.day(9, {(1001, 9, C2): (3 * GB, range(24))})

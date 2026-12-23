@@ -8,6 +8,8 @@ reinicios de Arx:
   · `uses`: la primera y la última vez (lo que separa un destino nuevo de uno de siempre);
   · `hours`: en qué horas de los dos últimos días habló (lo lee `lasting`);
   · `days`: lo enviado por hora en las últimas 24 y el día más alto (lo lee `volume`);
+  · `listed`: lo aprendido que ya se dio a revisar (lo lee `secondlook`);
+  · `busy`: las conexiones de más que cada actor abría mientras se aprendía (lo lee `sensorcap`);
   · `measure`: lo que cada prueba nueva habría dicho con otros umbrales, y cuándo. Son las cifras para elegirlos con el
     tráfico real de cada servidor; no salen de él.
 """
@@ -21,12 +23,13 @@ SAVE_EVERY_S = 600
 USES_MAX, USES_PER_WHO = 4096, 256
 HOURS_MAX, HOURS_KEEP = 1024, 48
 DAYS_MAX = 1024
+BUSY_MAX, LISTED_MAX = 256, 4096
 MEASURE_MAX, MEASURE_KEEP_S = 256, 60 * 86400
 USE_KEEP_S = 100 * 86400          # más de un trimestre: lo que se hace cada mes no vuelve a ser nuevo
 SAID_KEEP_S = 30 * 86400
 _lock = threading.RLock()
 _book: dict = {"loaded": False, "saved": 0.0}
-_PARTS = ("uses", "hours", "days", "measure")
+_PARTS = ("uses", "hours", "days", "busy", "listed", "measure")
 
 
 def _path():
@@ -61,15 +64,21 @@ def part(name: str) -> dict:
 
 
 def save(now: float | None = None, force: bool = False) -> bool:
-    """Al disco, cada SAVE_EVERY_S (o ya con `force`)."""
+    """Al disco, cada SAVE_EVERY_S (o ya con `force`). Si no se puede escribir se cuenta y sigue en memoria: quien llama está
+    a punto de decir lo que encontró."""
     from arx import config
+    from arx.modules import vitals
     now = time.time() if now is None else now
     with _lock:
         if not _book["loaded"] or (not force and 0 <= now - _book["saved"] < SAVE_EVERY_S):
             return False
         _book["saved"] = now
         data = {"v": 1, "at": round(now), **{p: _book[p] for p in _PARTS}}
-        return config.write_json(_path(), data, soft=True) is not False
+        try:
+            return config.write_json(_path(), data, soft=True) is not False
+        except OSError as err:   # fuera del servicio, `soft` también lanza
+            vitals.swallowed("egressbook.save", err)
+            return False
 
 
 def key(who: str, dest: str, port) -> str:

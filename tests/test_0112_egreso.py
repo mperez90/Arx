@@ -349,9 +349,11 @@ class Services(unittest.TestCase):
         *_, watch = beacon.analyze(False, (), cgroup_path=self.PATHS.get, now=NOW, force=True, eyes=eyes())
         self.assertEqual(watch[0], (1001, "93.184.99.10", 443))
         self.assertEqual(len(watch), 1 + beacon.WATCH_MAX // 2)
-        *_, watch = beacon.analyze(False, (beacon._item("uid:1001", "93.184.99.10", 443),), cgroup_path=self.PATHS.get,
-                                   now=NOW, force=True, eyes=eyes())
-        self.assertNotIn((1001, "93.184.99.10", 443), watch)      # lo aceptado no hace falta medirlo
+        for name in ("ana", None):                                # con nombre en este host o sin él
+            with mock.patch("pwd.getpwuid", mock.Mock(return_value=mock.Mock(pw_name=name)) if name else mock.Mock(side_effect=KeyError)):
+                *_, watch = beacon.analyze(False, (beacon._item(f"uid:{name or 1001}", "93.184.99.10", 443),),
+                                           cgroup_path=self.PATHS.get, now=NOW, force=True, eyes=eyes())
+            self.assertNotIn((1001, "93.184.99.10", 443), watch)  # lo aceptado no hace falta medirlo
 
     def test_a_service_is_a_weak_signal_in_its_account_story(self):
         t = {"principal": "unit:nginx.service", "user": "www-data"}
@@ -461,6 +463,14 @@ class CgroupNames(unittest.TestCase):
         self.assertEqual(len(beacon._series[("out", 0, 1000, C2, 443)]["m"]), 84)
         found = beacon.analyze(False, (), cgroup_path=netcover.cgroup_path, now=NOW, force=True, eyes=eyes(start=NOW - 60))[0]
         self.assertEqual([f["target"]["principal"] for f in found], ["unit:informe.service"])
+
+    def test_two_instances_of_another_account_are_two_series(self):
+        """Comparten el nivel 2 (el slice de su plantilla): las distingue la cuenta."""
+        at = "system.slice/system-uwsgi.slice"
+        cgnames.note(at, 70)
+        beacon.ingest([(("out", uid, 70, C2, 443), 1) for uid in (1001, 1002)], NOW - 60)
+        beacon.ingest([(("out", 1001, 70, C2, 443), 2), (("out", 1002, 70, C2, 443), 1)], NOW)
+        self.assertEqual({k[1]: len(e["m"]) for k, e in beacon._series.items()}, {1001: 2, 1002: 1})
 
     def test_two_runs_with_the_same_count_are_two_beats(self):
         cgnames.note("system.slice/informe.service", 5)

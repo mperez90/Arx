@@ -10653,8 +10653,8 @@ ES = {
         "rastreador o un servidor de correo lo hacen por diseño: si es tuyo, arx accept",
     "the limit of what Arx notes for the whole server was reached ({what}); who opens the most: {top}":
         "se llegó al límite de lo que Arx anota de todo el servidor ({what}); quien más abre: {top}",
-    "while it lasts, new destinations of any account may go unnoted: look at who opens them":
-        "mientras dure, los destinos nuevos de cualquier cuenta pueden quedar sin anotar: mira quién los abre",
+    "while it lasts, each account and service still has a few new destinations noted: look at who opens the most":
+        "mientras dure, de cada cuenta y servicio se siguen anotando unos pocos destinos nuevos: mira quién abre más",
     "a channel open day and night can be a new integration: look at the destination":
         "un canal abierto día y noche puede ser una integración nueva: mira el destino",
     "a day with far more data than ever can be a new backup: look at where it goes":
@@ -10687,4 +10687,58 @@ ES = {
         "alguien que administra este servidor",
     "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
         "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
+    "  Arx's own nftables rules: {mode}":
+        "  Las reglas de nftables de Arx: {mode}",
+    "put back at once if someone removes them":
+        "se reponen al momento si alguien las quita",
+    "watch over Arx's nftables rules":
+        "vigilancia de las reglas de nftables de Arx",
+    "log and alert: the cut of the watched services was already put back":
+        "registrar y avisar: el corte de los servicios vigilados ya está repuesto",
+    "log and alert: the cut was already put in place":
+        "registrar y avisar: el corte ya está puesto",
+    "reloading the host firewall does it too: if it was not you, look at who did it":
+        "recargar el firewall del host también lo hace: si no fuiste tú, mira quién fue",
+    "the service is running as usual, now with its cut: look at why its list did not load before it started":
+        "el servicio sigue funcionando, ahora con su corte: mira por qué su lista no se cargó antes de arrancar",
+    "reloading the host firewall empties every table, also Arx's: nothing to do":
+        "recargar el firewall del host vacía todas las tablas, también la de Arx: no hay nada que hacer",
+    "{unit} reloaded the host firewall, which empties every table: {restored} of {missing} blocks put back":
+        "{unit} recargó el firewall del host, y eso vacía todas las tablas: {restored} de {missing} bloqueos repuestos",
+    "; and it could not be put in place now either":
+        "; y ahora tampoco se pudo poner",
+    "a watched service loads its own list before it starts; if that fails, what it opens in the meantime is not cut. Look at  systemctl status {unit}  for what failed":
+        "un servicio vigilado carga su propia lista antes de arrancar; si eso falla, lo que abra mientras tanto no se corta. Mira en  systemctl status {unit}  qué falló",
+    "{unit} opened {ip}:{port}/{proto}, outside its usual behavior, while its cut was not in place, and the connection is still open":
+        "{unit} abrió {ip}:{port}/{proto}, fuera de su comportamiento habitual, mientras su corte no estaba puesto, y la conexión sigue abierta",
+    "{unit} started without the cut of its outbound connections: until now it could open any":
+        "{unit} arrancó sin el corte de sus conexiones de salida: hasta ahora podía abrir cualquiera",
+    "removing Arx's rules needs root and leaves the watched services without their cut; if it was not you or your firewall tool, look at that session":
+        "quitar las reglas de Arx requiere root y deja a los servicios vigilados sin su corte; si no fuiste tú ni la herramienta de tu firewall, mira esa sesión",
+    "someone with root (it could not be seen who)":
+        "alguien con root (no se pudo ver quién)",
+    "{who} removed Arx's nftables rules and the cut of {units} could not be put back yet":
+        "{who} quitó las reglas de nftables de Arx y el corte de {units} aún no se pudo reponer",
+    "{who} removed Arx's nftables rules; the cut of the watched services ({units}) was back in {ms} ms":
+        "{who} quitó las reglas de nftables de Arx; el corte de los servicios vigilados ({units}) volvió en {ms} ms",
+    "{who} removed Arx's nftables table: the guard puts it back":
+        "{who} quitó la tabla de nftables de Arx: el guardián la repone",
+    "{who} was already talking to {ip}:{port} when Arx learned it, and that address is in the vaccine {vid}":
+        "{who} ya hablaba con {ip}:{port} cuando Arx lo aprendió, y esa dirección está en la vacuna {vid}",
+    "{who} was already talking to {ip}:{port} when Arx learned it, and that address has a bad reputation ({score}/100)":
+        "{who} ya hablaba con {ip}:{port} cuando Arx lo aprendió, y esa dirección tiene mala reputación ({score}/100)",
+    "what a service already did is learned as normal, not as good: look at what in it opens that connection":
+        "lo que un servicio ya hacía se aprende como normal, no como bueno: mira qué abre en él esa conexión",
+    "; it is no longer among what this service may do":
+        "; ya no está entre lo que ese servicio puede hacer",
+    "Arx finished learning and took as normal {n} things worth a look: {items}":
+        "Arx terminó de aprender y dio por normales {n} cosas que merecen un vistazo: {items}",
+    "addresses nobody looked up by name, or names that look generated. If they are yours, accept them; if you do not know one, look at what opens it":
+        "direcciones que nadie buscó por su nombre, o nombres que parecen generados. Si son tuyas, acéptalas; si no conoces alguna, mira qué la abre",
+    "a shared address can carry other people's reputation: look at what opens the connection":
+        "una dirección compartida puede cargar con la reputación de otros: mira qué abre la conexión",
+    "log: it is a list to go through once":
+        "registrar: es una lista para repasar una vez",
+    "many are normal (a peer or a server configured by its address): accept the ones that are yours":
+        "muchas son normales (un equipo o un servidor configurado por su dirección): acepta las que sean tuyas",
 }

@@ -585,7 +585,7 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
     logs = rule_handles(present, lambda t: f'prefix "{PREFIX}"' in t or "jump cap_new" in t)
     ok = sensorcap.present(present, "new") and sum(c == "output" and "jump cap_new" in t and "tcp flags" in t
                                                    for c, _h, t in logs) == 2 \
-        and sum(c == "cap_new" for c, _h, _t in logs) == 2
+        and sum(c == "cap_new_n" for c, _h, _t in logs) == 2
     if not ok:
         lines += [f"delete rule inet arx {c} handle {h}" for c, h, _t in logs if c == "output"]
     for old in OLD_SETS:

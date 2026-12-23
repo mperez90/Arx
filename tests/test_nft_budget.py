@@ -125,6 +125,8 @@ class FakeNft:
         if args[:2] == ["-f", "-"]:  # un guion por la entrada (las reglas de aviso de salida, rc7): reglas, como nft
             for line in (kw.get("input") or "").splitlines():
                 parts = line.split()
+                if parts[:2] == ["flush", "chain"] or parts[:2] == ["add", "chain"]:
+                    self.chains[parts[4]] = [] if parts[0] == "flush" else self.chains.get(parts[4], [])
                 if parts[1:2] == ["rule"] and parts[0] in ("insert", "add") and len(parts) > 5:
                     chain = self.chains.setdefault(parts[4], [])
                     chain.insert(0 if parts[0] == "insert" else len(chain), " ".join(parts[5:]))

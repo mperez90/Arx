@@ -846,13 +846,13 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     _quiet(lambda: _learn("doh_clients", learn), None)
     # 0.1.2 · egreso: el día entero de cada actor con cada destino
     from arx.modules import volume
-    out += _quiet(lambda: volume.judge(sets.get(volume.SET_KEY) or (), cgroup_path, eyes, now), [])
+    out += _quiet(lambda: volume.judge(sets.get(volume.SET_KEY) or (), cgroup_path, eyes, now, admins=admins_once()), [])
     # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta
     from arx.modules import sensorcap
-    found, learn = _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now),
-                          ([], []))
-    out += found
-    _quiet(lambda: _learn(sensorcap.SET_KEY, learn), None)
+    out += _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now), [])
+    # 0.1.2 · egreso: lo aprendido, contrastado cada día con las vacunas y la reputación
+    from arx.modules import secondlook
+    out += _quiet(lambda: secondlook.sweep(base, sets, now), [])
     # H12 · SSH saliente
     found, learn_out, learn_lat = _quiet(lambda: netnew.ssh_lateral(learning, sets.get("ssh_out") or (),
                                                                     sets.get("ssh_lateral") or (), now,

@@ -13,7 +13,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import beacon, dnswatch, execwatch, exfil, nftnl, profile  # noqa: E402
+from arx.modules import beacon, cutchain, dnswatch, execwatch, exfil, nftnl, profile  # noqa: E402
 from test_nft_budget import NOW, STEP, _Sweeps  # noqa: E402
 
 PG15 = "system.slice/system-postgresql.slice/postgresql@15-main.service"
@@ -57,13 +57,17 @@ class Rules(unittest.TestCase):
         for level in (3, 4, 5):
             text = "\n".join(profile._level_rules(level))
             self.assertNotIn("level 2", text)
-            for needle in ("@deep", "add @seen4", "add @seen6", "add @seenp4", "@watched2", "@watched_obs", "add @denied4",
-                           "add @novel6", 'prefix "arxegr:"', "limit rate 20/minute"):
+            for needle in ("@deep", "add @seen4", "add @seen6", "add @seenp4", "@watched2", "@watched_obs",
+                           "add @novel6", 'prefix "arxegr:"'):
                 self.assertIn(needle, text)
-            cuts = [r for r in profile._level_rules(level) if " drop " in r]
-            self.assertEqual(len(cuts), 2)
-            for r in cuts:                                                     # y el corte, en su propia regla
-                self.assertNotIn("add @", r)
+            self.assertNotIn(" drop ", text)
+            for fam in ("4", "6"):                                             # y el corte, en su cadena y su propia regla
+                note, count, cut = cutchain.deny(level, fam)
+                self.assertIn(f"add @denied{fam} {{", note)
+                self.assertIn("limit rate 20/minute", note)
+                self.assertIn('counter name "cap_denied"', count)
+                self.assertEqual(cut, f"socket cgroupv2 level {level} @watched2 {cutchain.key(level, fam)} != @ok{fam} drop")
+                self.assertTrue({note, count, cut} <= set(cutchain.rules()))
 
     def test_another_slice_at_level_two_only_needs_what_it_learns(self):
         rules = profile._level_rules(2)
@@ -75,9 +79,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(profile._seen_rule_state(out, "4"), (False, False, False))
         loaded = []
         with mock.patch.object(profile, "_nft_script", lambda text: loaded.append(text) or True):
-            self.assertTrue(profile._deny_rules(out))
             self.assertTrue(profile._egress_push_rules(out, ["ct", "state", "new"]))
-        self.assertEqual(sum(t.count("!= @ok4 drop") for t in loaded), 1)
         self.assertEqual(sum(t.count("@watched2") for t in loaded if "arxegr" in t), 2)
 
     def test_dns_and_volume_look_at_the_level_of_each_service(self):
@@ -87,6 +89,41 @@ class Rules(unittest.TestCase):
         text = exfil.rules_text([WEB, PG15], "", {WEB: 1, PG15: 2}.get)
         self.assertIn(f'level 2 "{WEB}" counter', text)
         self.assertIn(f'level 3 "{PG15}" counter', text)
+
+
+def shown(unit, args="/usr/bin/pg_ctlcluster --skip-systemctl-redirect {i} start", user="", env="", pid=0, cwd=""):
+    """Lo que imprime `systemctl show` de una instancia, con sus datos de este arranque."""
+    args = args.format(i=unit.partition("@")[2].removesuffix(".service"))
+    return (f"ExecStart={{ path={args.split()[0]} ; argv[]={args} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid={pid} ; "
+            f"code=(null) ; status=0/0 }}\nEnvironment={env}\nWorkingDirectory={cwd}\nUser={user}\nId={unit}\n")
+
+
+class Kinds(unittest.TestCase):
+    """Dos instancias son iguales si corren lo mismo, con la misma cuenta y del mismo paquete."""
+
+    def same(self, a, b, **kw):
+        texts = [profile._kind_text(shown(u, pid=i, **{k: v[i] if isinstance(v, tuple) else v for k, v in kw.items()}), u)
+                 for i, u in enumerate((a, b))]
+        return texts[0] == texts[1]
+
+    def test_the_number_of_a_worker_does_not_make_it_different(self):
+        self.assertTrue(self.same("postgresql@15-main.service", "postgresql@16-main.service"))
+        for args in ("/usr/bin/celery worker -n w{i}@%h", "/usr/bin/x --id={i}", "/usr/bin/x {i}"):
+            self.assertTrue(self.same("w@1.service", "w@12.service", args=args), args)
+        self.assertTrue(self.same("w@1.service", "w@2.service", env=("N=1", "N=2")))
+
+    def test_its_configuration_its_code_or_its_account_do(self):
+        a, b = "uwsgi@tienda.service", "uwsgi@blog.service"
+        self.assertFalse(self.same(a, b, args="/usr/bin/uwsgi --ini /etc/uwsgi/{i}.ini"))
+        self.assertFalse(self.same(a, b, args="/usr/bin/gunicorn {i}.wsgi"))
+        self.assertFalse(self.same(a, b, args="/usr/bin/uwsgi", user=("tienda", "blog")))
+        self.assertFalse(self.same(a, b, args="/usr/bin/uwsgi", cwd=("/srv/tienda", "/srv/blog")))
+        self.assertFalse(self.same("w@1.service", "w@2.service", args="/usr/bin/x -c /etc/x/{i}.conf"))
+        self.assertFalse(self.same("w@1.service", "w@2.service", user=("u1", "u2")))
+        self.assertFalse(self.same("w@1.service", "w@2.service", args=("/usr/bin/x", "/usr/bin/y")))
+
+    def test_an_escaped_name_is_the_same_name(self):
+        self.assertTrue(self.same("vpn@my\\x2dvpn.service", "vpn@otra.service", args=("/usr/sbin/vpn my-vpn", "/usr/sbin/vpn otra")))
 
 
 class Sweeping(_Sweeps):
@@ -105,9 +142,18 @@ class Sweeping(_Sweeps):
             elif list(argv)[:3] == ["nft", "add", "element"]:
                 self.scripts.append(" ".join(map(str, argv)))
             return run(argv, **kw)
-        p = mock.patch.object(self.p.subprocess, "run", keep)
-        p.start()
-        self.addCleanup(p.stop)
+        self.units = {}                                               # unidad → lo que systemd dice de ella
+        self.shown = []
+
+        def show(argv, timeout=10):
+            units = [str(a) for a in argv[4:]]
+            self.shown.append(units)
+            return "\n".join(shown(u, **self.units.get(u, {})) for u in units) if None not in [self.units.get(u, {}) for u in units] else None
+        self.p._kind_cache.clear()
+        self.addCleanup(self.p._kind_cache.clear)
+        for p in (mock.patch.object(self.p.subprocess, "run", keep), mock.patch.object(self.p, "provenance_q", show)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def el(self, path, ip="104.20.23.154", port=443):
         return f'"{path}" . tcp . {ip} . {port} timeout 1d expires 23h'
@@ -157,24 +203,124 @@ class Sweeping(_Sweeps):
         self.assertFalse(any("deep" in s and "add element" in s for s in self.scripts))
         self.assertEqual(self.p._deep_state["levels"], set())
 
-    def test_a_new_instance_knows_what_the_others_learned(self):
-        self.sweep(0)
-        self.fake.sets["seen4"].append(self.el(PG15, port=5432))
-        self.sweep(self.p.SEEN_EVERY_S + STEP)
-        self.sweep(10 * 86400 + 2 * STEP)
-        self.running.append(PG16)
-        self.sweep(10 * 86400 + 3 * STEP)
-        s = self.subs()[PG16]
-        self.assertEqual((s["status"], s["unit"]), ("watching", "postgresql@16-main.service"))
-        self.assertEqual(set(s["dest"]), set(self.subs()[PG15]["dest"]))
-        self.assertIn(PG16, self.fake.watched_obs)
+    PG17 = "system.slice/system-postgresql.slice/postgresql@17-main.service"
+    COMMON, ALONE = "tcp|104.20.23.0/24|5432", "tcp|104.20.24.0/24|6432"
 
-    def test_what_one_instance_learns_or_is_accepted_is_for_all(self):
+    def learn(self):
+        """PG15 y PG16 hablan con un destino; PG16, además, con otro."""
         self.running = [PG15, PG16]
         self.sweep(0)
-        self.fake.sets["seen4"].append(self.el(PG16, "104.20.23.10", 6432))
+        self.fake.sets["seen4"] += [self.el(PG15, "104.20.23.10", 5432), self.el(PG16, "104.20.23.11", 5432),
+                                    self.el(PG16, "104.20.24.10", 6432)]
         self.sweep(self.p.SEEN_EVERY_S + STEP)
-        self.assertEqual(set(self.subs()[PG15]["dest"]), {"tcp|104.20.23.0/24|6432"})
+
+    def test_a_new_instance_knows_what_two_others_do(self):
+        self.learn()
+        self.sweep(10 * 86400 + 2 * STEP)
+        self.cgroup_ids[self.PG17] = "202"
+        self.running.append(self.PG17)
+        self.sweep(10 * 86400 + 3 * STEP)
+        s = self.subs()[self.PG17]
+        self.assertEqual((s["status"], set(s["dest"])), ("observing", {self.COMMON}))        # lo de una sola no es de todas
+
+    def test_a_new_instance_has_it_from_the_moment_it_is_seen(self):
+        self.learn()
+        subs = self.subs()
+        new = {"unit": "postgresql@17-main.service", "package": subs[PG15].get("package"), "status": "observing", "dest": {}}
+        got = self.p._like_its_kin(self.PG17, new, [PG15, PG16], subs)
+        self.assertEqual((got["status"], set(got["dest"])), ("observing", {self.COMMON}))
+
+    def test_a_new_instance_starts_where_the_others_are_if_all_they_know_is_common(self):
+        self.running = [PG15, PG16]
+        self.sweep(0)
+        self.fake.sets["seen4"] += [self.el(PG15, "104.20.23.10", 5432), self.el(PG16, "104.20.23.11", 5432)]
+        self.sweep(self.p.SEEN_EVERY_S + STEP)
+        self.sweep(10 * 86400 + 2 * STEP)
+        self.cgroup_ids[self.PG17] = "202"
+        self.running.append(self.PG17)
+        self.sweep(10 * 86400 + 3 * STEP)
+        s = self.subs()[self.PG17]
+        self.assertEqual((s["status"], s["unit"], set(s["dest"])), ("watching", "postgresql@17-main.service", {self.COMMON}))
+        self.assertEqual(s["ids"], ["202"])
+        self.assertIn(self.PG17, self.fake.watched_obs)
+
+    def test_what_only_one_does_stays_with_it_until_another_does_it(self):
+        self.learn()
+        subs = self.subs()
+        self.assertEqual((set(subs[PG15]["dest"]), set(subs[PG16]["dest"])), ({self.COMMON}, {self.COMMON, self.ALONE}))
+        self.assertEqual(list(subs[PG16]["dest"][self.ALONE]["ips"]), ["104.20.24.10"])        # y la dirección, para volver a mirarla
+        self.running.append(self.PG17)
+        self.cgroup_ids[self.PG17] = "202"
+        self.sweep(self.p.SEEN_EVERY_S + 2 * STEP)
+        self.fake.sets["seen4"].append(self.el(PG15, "104.20.24.12", 6432))
+        self.sweep(2 * self.p.SEEN_EVERY_S + 3 * STEP)
+        self.assertEqual(set(self.subs()[self.PG17]["dest"]), {self.COMMON, self.ALONE})
+
+    def test_a_watched_instance_that_does_what_another_learned_is_no_news(self):
+        for self.enforce in (False, True):
+            with self.subTest(self.enforce):
+                self.p._save({})
+                self.fake.sets.update(novel4=[], denied4=[])
+                self.learn()
+                self.sweep(10 * 86400 + 2 * STEP)
+                self.pinned.clear()
+                where = self.fake.sets["denied4" if self.enforce else "novel4"]
+                where += [self.el(PG15, "104.20.24.13", 6432), self.el(PG15, "45.9.148.99", 443)]
+                found = [f["target"]["ip"] for f in self.sweep(10 * 86400 + 3 * STEP) if f["kind"] == "egress_profile"]
+                self.assertEqual(found, ["45.9.148.99"])
+                self.assertIn(self.ALONE, self.subs()[PG15]["dest"])
+                self.assertEqual(PG15 in self.pinned, self.enforce)       # y deja de cortarse ya
+
+    def test_what_the_review_left_out_is_not_shared(self):
+        self.learn()
+        self.sweep(10 * 86400 + 2 * STEP)
+        st = self.p.load()
+        st["subjects"][PG16]["excluded"] = [self.ALONE]
+        self.p._save(st)
+        self.fake.sets["novel4"].append(self.el(PG15, "104.20.24.13", 6432))
+        found = [f["target"]["ip"] for f in self.sweep(10 * 86400 + 3 * STEP) if f["kind"] == "egress_profile"]
+        self.assertEqual(found, ["104.20.24.13"])
+
+    def test_different_ones_share_nothing(self):
+        pg16 = "postgresql@16-main.service"
+        for change in ({"user": "otra"}, {"args": "/usr/bin/otro {i}"}, None):
+            with self.subTest(change):
+                self.p._save({})
+                self.p._kind_cache.clear()
+                self.units[pg16] = change                                  # None: systemd no contestó
+                self.learn()
+                self.sweep(10 * 86400 + 2 * STEP)
+                self.assertTrue(self.p.accept(f"{PG15}|tcp|45.9.148.99|443"))
+                self.fake.sets["novel4"].append(self.el(PG15, "104.20.24.13", 6432))
+                found = [f["target"]["ip"] for f in self.sweep(10 * 86400 + 3 * STEP) if f["kind"] == "egress_profile"]
+                self.assertEqual(found, ["104.20.24.13"])
+                self.assertEqual(set(self.subs()[PG16]["dest"]), {self.COMMON, self.ALONE})
+
+    def test_systemd_is_asked_once_an_hour_for_all_of_them(self):
+        self.running = [PG15, PG16]
+        for i in range(int(3600 // STEP)):
+            self.sweep(i * STEP)
+        self.assertEqual(self.shown, [["postgresql@15-main.service", "postgresql@16-main.service"]])
+        self.sweep(3600 + 2 * STEP)
+        self.assertEqual(len(self.shown), 2)
+
+    def test_everything_accepted_for_one_is_for_all_the_same(self):
+        self.running = [PG15, PG16]
+        self.sweep(0)
+        for act, item in ((self.p.accept_exec, "/usr/bin/a"), (self.p.accept_read, "/etc/shadow"), (self.p.accept_library, "/opt/l.so"),
+                          (self.p.accept_library, "LD_PRELOAD=/opt/p.so"), (self.p.accept_domain, "a.example")):
+            self.assertTrue(act(f"{PG15}|{item}"))
+        self.assertTrue(self.p.accept_exec(f"{PG15}|/opt/x/b", scope="dir"))
+        self.assertTrue(self.p.accept_exec(f"{PG15}|/opt/x/c", scope="children"))
+        self.sweep(STEP)
+        a, b = self.subs()[PG15], self.subs()[PG16]
+        for key in ("execs", "exec_patterns", "exec_parents", "reads", "maps", "preload", "domains"):
+            self.assertTrue(a[key], key)
+            self.assertEqual(set(a[key]), set(b[key]), key)
+
+    def test_what_is_accepted_for_one_is_for_all_the_same(self):
+        self.running = [PG15, PG16]
+        self.sweep(0)
         self.enforce = True
         self.sweep(10 * 86400 + 2 * STEP)
         self.pinned.clear()

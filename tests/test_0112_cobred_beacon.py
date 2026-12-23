@@ -237,9 +237,9 @@ class Findings(unittest.TestCase):
         # lo ya anotado se cuenta siempre; un destino nuevo pasa por los límites de su cuenta y entonces se anota
         self.assertIn(f"output {head} {key} @beacon4 update @beacon4 {{ {key} counter }}", text)
         self.assertIn(f"output {head} {key} != @beacon4 jump cap_beacon", text)
-        self.assertIn(f"cap_beacon meta nfproto ipv4 meta l4proto tcp update @beacon4 {{ {key} counter }}", text)
+        self.assertIn(f"cap_beacon_n meta nfproto ipv4 meta l4proto tcp update @beacon4 {{ {key} counter }}", text)
         self.assertIn(f"forward {head6} {key6} != @beaconf6 jump cap_beaconf6", text)
-        self.assertIn(f"cap_beaconf6 meta nfproto ipv6 meta l4proto tcp update @beaconf6 {{ {key6} counter }}", text)
+        self.assertIn(f"cap_beaconf6_n meta nfproto ipv6 meta l4proto tcp update @beaconf6 {{ {key6} counter }}", text)
         # S11 (QUIC/UDP); ronda 3 (O-N6): solo al 443, para que TURN, WebRTC o BitTorrent no llenen el set
         self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 meta skuid", text)
         self.assertIn("delete rule inet arx output handle", beacon.rules_text(listing(beacon.rules_text("", False))))

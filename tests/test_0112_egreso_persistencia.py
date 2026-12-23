@@ -100,6 +100,13 @@ class Judge(unittest.TestCase):
         self.assertIsNone(beacon.report_entry(f))                             # ni sale a la red
         self.assertEqual(attack.technique_ids("egress_lasting"), ["T1071"])
 
+    def test_it_is_said_even_if_the_book_cannot_be_written(self):
+        from arx import config
+        self.used_since(1, C2)
+        egressbook._book["saved"] = 0.0
+        with mock.patch.object(config, "write_json", side_effect=OSError(28, "")):
+            self.assertEqual(len(self.look(self.cand())[0]), 1)
+
     def test_accepting_it_silences_it(self):
         self.used_since(1, C2)
         (f,), _l = self.look(self.cand())

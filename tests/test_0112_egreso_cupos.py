@@ -17,7 +17,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import baseline, beacon, egress, flowwatch, netcover, netnew, sensorcap  # noqa: E402
+from arx.modules import baseline, beacon, egress, egressbook, flowwatch, netcover, netnew, sensorcap  # noqa: E402
 from test_0112_limred_beacon import C2, NOW, reset  # noqa: E402
 
 ME = pwd.getpwuid(os.getuid()).pw_name
@@ -70,10 +70,18 @@ class Limits(unittest.TestCase):
     def test_the_set_of_a_sensor_never_fills(self):
         for name, cap in sensorcap.CAPS.items():
             with self.subTest(name):
-                self.assertLessEqual(cap.total.per_second * cap.ttl_s + cap.total.burst, cap.size)
-                self.assertLess(cap.each.per_second, cap.total.per_second)        # una cuenta sola no lo gasta todo
-                self.assertLessEqual(cap.each.per_second, cap.group.per_second)
-                self.assertLess(cap.group.per_second, cap.total.per_second)
+                self.assertLessEqual((cap.common.n + cap.spare.n) * cap.ttl_s + cap.common.burst + cap.spare.burst, cap.size)
+                self.assertLess(cap.each.n, cap.common.n)                         # una cuenta sola no lo gasta todo
+                self.assertLessEqual(cap.each.n, cap.group.n)
+                self.assertLess(cap.group.n, cap.common.n + cap.spare.n)
+                self.assertEqual({r.per for r in (cap.each, cap.group, cap.common, cap.spare)}, {"second"})
+
+    def test_a_few_that_open_a_lot_leave_most_of_the_reserve_to_the_rest(self):
+        for name, cap in sensorcap.CAPS.items():
+            with self.subTest(name):
+                little = cap.little.n / {"second": 1, "minute": 60}[cap.little.per]
+                self.assertLessEqual(5 * little, cap.spare.n)
+                self.assertLessEqual(5 * cap.little.burst, cap.spare.burst + 5 * cap.spare.n)
 
     def test_the_sizes_and_the_timeouts_are_the_ones_of_the_sets(self):
         self.assertEqual((beacon.SET_SIZE, beacon.SET_TIMEOUT), (sensorcap.CAPS["beacon"].size, "20m"))
@@ -81,19 +89,44 @@ class Limits(unittest.TestCase):
         self.assertEqual((netnew.SEEN_TTL, sensorcap.CAPS["new"].ttl_s), ("10m", 600))
 
     def test_the_order_of_a_chain(self):
-        lines = [ln for ln in sensorcap.chain("new", ["NOTE"], True) if ln.startswith("add rule")]
-        self.assertEqual(len(lines), 4)
+        text = sensorcap.chain("new", ["NOTE"], True)
+        lines = [ln for ln in text if ln.startswith("add rule inet arx cap_new ")]
+        self.assertEqual(len(lines), 5)
         self.assertIn("update @cap_new_u { meta skuid limit rate over 20/second burst 50 packets }", lines[0])
         self.assertIn("update @cap_new_c { socket cgroupv2 level 2 limit rate over", lines[1])
-        self.assertIn("cap_new limit rate over 100/second", lines[2])
-        self.assertIn('counter name "cap_new_all"', lines[2])
-        for ln in lines[:3]:   # quien pasa de un límite suma con su cuenta y no se anota
+        self.assertEqual(lines[2], "add rule inet arx cap_new limit rate 70/second burst 140 packets goto cap_new_n")
+        self.assertEqual(lines[3], "add rule inet arx cap_new update @cap_new_s { socket cgroupv2 level 2 limit rate 3/second "
+                                   "burst 10 packets } limit rate 30/second burst 60 packets goto cap_new_n")
+        self.assertIn('counter name "cap_new_all"', lines[4])
+        for ln in (lines[0], lines[1], lines[4]):   # quien pasa de un límite suma con su cuenta y no se anota
             self.assertTrue(ln.endswith('counter name "cap_new" update @cap_new_o { meta skuid counter } return'), ln)
-        self.assertTrue(lines[3].endswith("NOTE"))
+        self.assertEqual([ln for ln in text if ln.endswith("NOTE")], ["add rule inet arx cap_new_n NOTE"])
+        self.assertLess(text.index("add chain inet arx cap_new_n"), text.index(lines[2]))
+        made = {ln.split()[4] for ln in text if ln.startswith(("add set", "add counter"))}
+        self.assertEqual({w.lstrip("@") for ln in lines for w in ln.split() if w.startswith("@")} - made, set())
         self.assertNotIn("cgroupv2", "\n".join(sensorcap.chain("new", ["NOTE"], False)))
+        self.assertIn("update @cap_new_s { meta skuid limit rate", "\n".join(sensorcap.chain("new", ["NOTE"], False)))
         fwd = "\n".join(sensorcap.chain("beaconf6", ["NOTE"], True, "ip6 saddr"))
         self.assertIn("update @cap_beaconf6_u { ip6 saddr limit rate over", fwd)
+        self.assertIn("update @cap_beaconf6_s { ip6 saddr limit rate", fwd)
         self.assertNotIn("skuid", fwd)
+
+    def test_it_is_there_with_its_two_chains(self):
+        listing = "\tchain cap_new_n {\n\t}\n\tchain cap_new {\n\t}\n"
+        self.assertTrue(sensorcap.present(listing, "new"))
+        self.assertFalse(sensorcap.present(listing.replace("cap_new_n", "cap_quic_n"), "new"))
+        self.assertFalse(sensorcap.present("\tchain cap_new_n {\n\t}\n", "new"))
+
+    def test_the_rules_of_the_new_connections_are_added_once(self):
+        listed, chain = ["table inet arx {"], None
+        text = netnew.rules_text("")
+        for i, ln in enumerate(text.splitlines()):
+            if ln.startswith("add set"):
+                listed.append(f"\tset {ln.split()[4]} {{\n\t}}")
+        for name in ("cap_new_n", "cap_new", "output"):
+            chain = [ln for ln in text.splitlines() if ln.startswith(f"add rule inet arx {name} ")]
+            listed += [f"\tchain {name} {{", *(f"\t\t{ln.split(' ', 5)[5]} # handle {i}" for i, ln in enumerate(chain)), "\t}"]
+        self.assertEqual(netnew.rules_text("\n".join([*listed, "}"])), "")
 
     def test_every_sensor_jumps_to_its_chain_only_for_what_is_not_noted_yet(self):
         text = beacon.rules_text("") + netnew.rules_text("") + flowwatch.rules_text("")
@@ -111,6 +144,7 @@ class WhoIsOver(unittest.TestCase):
     def setUp(self):
         sensorcap._state.update(at=None, counters={}, who={}, told={}, full={})
         self.addCleanup(sensorcap._state.update, {"at": None, "counters": {}, "who": {}, "told": {}, "full": {}})
+        reset(self)
 
     def look(self, n, whole=0, who=None, learning=False, known=(), at=0):
         counters = {"cap_new": (0, n), "cap_new_all": (0, whole)}
@@ -118,42 +152,67 @@ class WhoIsOver(unittest.TestCase):
                                   over=lambda name: who if who is not None else {os.getuid(): n})
 
     def test_what_was_counted_before_is_the_reference(self):
-        self.assertEqual(self.look(9000), ([], []))
-        self.assertEqual(self.look(9000, at=700), ([], []))
-        (f,), _l = self.look(9000 + sensorcap.OVER_MIN, at=1400)
+        self.assertEqual(self.look(9000), [])
+        self.assertEqual(self.look(9000, at=700), [])
+        (f,) = self.look(9000 + sensorcap.OVER_MIN, at=1400)
         self.assertEqual((f["kind"], f["sev"], f["item"]), ("sensor_flooded", "med", ME))
         self.assertIn(str(sensorcap.OVER_MIN), f["detail"])
         self.assertIn("conexiones nuevas", f["detail"])
 
     def test_a_little_over_is_nothing(self):
         self.look(0)
-        self.assertEqual(self.look(sensorcap.OVER_MIN - 1, at=700), ([], []))
+        self.assertEqual(self.look(sensorcap.OVER_MIN - 1, at=700), [])
 
     def test_it_is_checked_every_ten_minutes_and_said_once_a_day(self):
         self.look(0)
-        self.assertEqual(self.look(5000, at=60), ([], []))
-        self.assertEqual(len(self.look(5000, at=700)[0]), 1)
-        self.assertEqual(self.look(10000, at=1400)[0], [])
-        self.assertEqual(len(self.look(15000, at=700 + 25 * 3600)[0]), 1)
+        self.assertEqual(self.look(5000, at=60), [])
+        self.assertEqual(len(self.look(5000, at=700)), 1)
+        self.assertEqual(self.look(10000, at=1400), [])
+        self.assertEqual(len(self.look(15000, at=700 + 25 * 3600)), 1)
 
-    def test_a_proxy_that_was_there_is_learned_and_an_accepted_one_is_quiet(self):
+    def test_a_proxy_is_learned_up_to_what_it_did(self):
         self.look(0)
-        self.assertEqual(self.look(5000, learning=True, at=700), ([], [ME]))
-        self.assertEqual(self.look(10000, known=(ME,), at=1400), ([], []))
+        self.assertEqual(self.look(5000, learning=True, at=700), [])
+        self.assertEqual(self.look(8000, learning=True, at=1400), [])                 # 3000: el máximo sigue siendo 5000
+        self.assertEqual(egressbook.part("busy")[ME]["top"], 5000)
+        self.assertEqual(self.look(18000, at=2100), [])                               # 10000: el doble
+        (f,) = self.look(28001, at=2800)                                              # y una más
+        self.assertEqual((f["item"], f["target"]["over"]), (ME, 10001))
+
+    def test_what_was_learned_expires_when_it_is_not_done_any_more(self):
+        self.look(0)
+        self.look(5000, learning=True, at=700)
+        self.assertEqual(self.look(7500, at=40 * 86400), [])                          # la mitad: sigue siendo lo suyo
+        self.assertEqual(self.look(9500, at=80 * 86400), [])                          # menos de la mitad no cuenta
+        self.assertEqual(len(self.look(14500, at=86 * 86400)), 1)                     # 46 días desde la última
+
+    def test_an_accepted_account_is_quiet(self):
+        self.look(0)
+        self.assertEqual(self.look(90000, known=(ME,), at=700), [])
         self.assertIn(sensorcap.SET_KEY, baseline.COB_RED_SETS)
+        self.assertNotIn(ME, egressbook.part("busy"))
 
     def test_the_limit_of_the_whole_server_is_said_apart_and_high(self):
         self.look(0)
-        found, _l = self.look(5000, whole=2000, known=(ME,), at=700)
+        found = self.look(5000, whole=2000, known=(ME,), at=700)
         self.assertEqual([(f["sev"], f["item"]) for f in found], [("high", "*")])
         self.assertIn(ME, found[0]["detail"])
+
+    def test_the_limit_of_the_whole_server_is_never_learned(self):
+        self.look(0)
+        found = self.look(5000, whole=2000, learning=True, at=700)
+        self.assertEqual([(f["sev"], f["item"]) for f in found], [("info", "*")])
+        self.assertNotIn("*", egressbook.part("busy"))
+        found = self.look(10000, whole=4000, at=1400)                                 # y al acabar, se dice
+        self.assertEqual([(f["sev"], f["item"]) for f in found], [("high", "*")])
+        self.assertEqual(self.look(20000, whole=9000, known=("*",), at=90000), [])    # lo acepta una persona
 
     def test_a_set_almost_full_is_said_with_who_has_the_most(self):
         self.look(0)
         sensorcap.note_size("beacon", 100, 16384)
-        self.assertEqual(self.look(0, at=700), ([], []))
+        self.assertEqual(self.look(0, at=700), [])
         sensorcap.note_size("beacon", 14000, 16384, lambda: "acme")
-        (f,), _l = self.look(0, at=1400)
+        (f,) = self.look(0, at=1400)
         self.assertEqual(f["sev"], "high")
         self.assertIn("acme", f["detail"])
 
@@ -166,7 +225,7 @@ class WhoIsOver(unittest.TestCase):
 
     def test_a_table_made_again_starts_from_zero(self):
         self.look(9000)
-        self.assertEqual(len(self.look(700, who={os.getuid(): 700}, at=700)[0]), 1)
+        self.assertEqual(len(self.look(700, who={os.getuid(): 700}, at=700)), 1)
 
     def test_the_keys_of_the_kernel(self):
         elems = [{"key": struct.pack("=I", 33), "counter": (100, 7)}]

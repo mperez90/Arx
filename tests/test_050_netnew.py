@@ -43,8 +43,11 @@ class Rules(unittest.TestCase):
         note = next(i for i, line in enumerate(lines) if "update @seen_new4" in line)
         self.assertIn('log prefix "arxnew:" group 8', lines[note])
         limits = [i for i, line in enumerate(lines) if "limit rate over" in line]
-        self.assertEqual(len(limits), 3)                                     # por cuenta, por cgroup y de todo el servidor
-        self.assertLess(max(limits), note)
+        self.assertEqual(len(limits), 2)                                     # por cuenta y por cgroup
+        self.assertTrue(lines[note].startswith("add rule inet arx cap_new_n "))
+        to = [line for line in lines if line.endswith("goto cap_new_n")]
+        self.assertEqual(len(to), 2)                                         # y a anotar solo se llega con otro límite
+        self.assertTrue(all(" limit rate " in line for line in to))
         for nft in (listing(text), listing(text).replace("tcp flags & (fin | syn | rst | ack) == syn",
                                                          "tcp flags syn / fin,syn,rst,ack")):   # como lo escribe otro nft
             self.assertEqual(netnew.rules_text(nft), "")

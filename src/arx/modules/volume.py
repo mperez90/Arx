@@ -8,7 +8,10 @@ nombre, junto):
   · cada minuto se lee por netlink y cada 10 se suma en el cuaderno (`egressbook`), por horas;
   · raro es que las últimas 24 horas pasen de FACTOR veces el día más alto de ese actor con ese destino, y de DAY_MIN. Lo
     que hacía mientras se aprendía fija ese día más alto; después sube despacio, o cuando un nivel nuevo dura una semana.
-    También se mira la suma de todos los destinos del actor.
+    También se mira la suma de todos los destinos del actor;
+  · un día grande que vuelve a su ritmo (la copia completa de cada semana, de cada mes, de cada trimestre) es el de siempre:
+    se compara con el de entonces;
+  · en la sesión de quien administra, que baja un volcado o sube una imagen a mano, raro es a partir de ADMIN_MIN.
 
 Una copia nocturna, una réplica o el envío de registros tienen su día más alto aprendido y no suenan; la primera copia a un
 sitio nuevo suena una vez, y al aceptarla se acepta ese tamaño. Es medio, sin acción ni peso en la historia de la cuenta:
@@ -31,6 +34,11 @@ SETTLED_S = 7 * 86400         # un nivel más alto que dura tanto sin pasar del 
 GRID = tuple((f, g) for f in (3, 5, 10) for g in (0.5, 1, 5))
 JUDGE_EVERY_S = 600
 WAIT_S = 6 * 3600             # lo que se espera a que termine de crecer lo que se va a decir
+ADMIN_MIN = 10 * GB           # el suelo de la sesión de quien administra
+CYCLES = ((6, 9), (13, 16), (27, 33), (88, 95))   # días: una semana, dos, un mes, un trimestre, y lo que dura el pico
+CYCLE_FACTOR = 2              # un pico que vuelve puede ser hasta esto del de entonces
+PEAKS_KEEP_S, PEAKS_MAX = 100 * 86400, 32
+PEAK_S = 3 * 86400            # más seguido que esto no es un pico, es un nivel
 UNNAMED, ALL = "ip", "*"
 TAG = "arx-volume-1"
 _lock = threading.Lock()
@@ -160,6 +168,28 @@ def settle(e: dict, total: int, learning: bool, now: float) -> None:
         e.pop("level", None)
 
 
+def _peaks(e: dict) -> list:
+    from arx.modules.egressbook import _num
+    got = e.get("peaks")
+    return [p for p in got if isinstance(p, list) and len(p) == 3 and all(map(_num, p))] if isinstance(got, list) else []
+
+
+def note_peak(e: dict, total: int, now: float) -> None:
+    """Apunta un pico, [desde, hasta, bytes]: las horas seguidas por encima de lo aprendido, y su día más alto."""
+    peaks = [p for p in _peaks(e) if 0 <= now - p[1] < PEAKS_KEEP_S]
+    if peaks and now - peaks[-1][1] < 6 * 3600:
+        peaks[-1][1:] = [round(now), max(peaks[-1][2], total)]
+    else:
+        peaks.append([round(now), round(now), total])
+    e["peaks"] = peaks[-PEAKS_MAX:]
+
+
+def cycle(e: dict, now: float) -> int:
+    """El pico más alto de los que hubo hace justo un ciclo (0: ninguno). El que está en marcha no cuenta."""
+    return max((p[2] for p in _peaks(e) if p[1] - p[0] <= PEAK_S and
+                any(p[0] <= now - lo * 86400 and p[1] >= now - hi * 86400 for lo, hi in CYCLES)), default=0)
+
+
 def ripe(e: dict, total: int, over: bool, now: float) -> bool:
     """¿Se dice ya? Cuando deja de crecer (menos de un 2 % desde la vez anterior) o a las WAIT_S de pasar del umbral: así el
     aviso, y lo que se acepta con él, llevan el tamaño de la copia y no el de sus primeros minutos."""
@@ -221,8 +251,9 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
     return who_is
 
 
-def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force: bool = False) -> list[dict]:
-    """Los hallazgos de volumen, cada JUDGE_EVERY_S. `eyes`: si se aprende (beacon._Eyes)."""
+def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force: bool = False, admins=()) -> list[dict]:
+    """Los hallazgos de volumen, cada JUDGE_EVERY_S. `eyes`: si se aprende (beacon._Eyes); `admins`: las cuentas que
+    administran."""
     from arx.i18n import tr
     from arx.modules import egressbook
     now = time.time() if now is None else now
@@ -246,7 +277,11 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
             whole = w["dest"] == ALL
             # la suma de un actor recién visto no tiene con qué compararse: de él hablan sus destinos
             judged = not whole or now - float(e.get("first") or now) >= SETTLED_S
-            over = judged and total >= max(DAY_MIN, FACTOR * learned)
+            floor = ADMIN_MIN if w["who"].startswith("session:") and w["user"] in admins else DAY_MIN
+            high = judged and total >= max(floor, FACTOR * learned)
+            over = high and total >= CYCLE_FACTOR * cycle(e, now)
+            if high and not learning:
+                note_peak(e, total, now)
             verdict = "learned" if learning else "told" if over else "short"
             if judged:
                 egressbook.measure("volume", pair, marks, now, day=total, max=learned, verdict=verdict)
