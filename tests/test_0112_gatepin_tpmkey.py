@@ -128,6 +128,37 @@ class AGateThatCannotReadItYet(_Gate):
         self.k._recheck_auth()
         self.assertIn(self.k.auth_seal, ("ok", "plain"))
 
+    def test_while_it_waits_the_terminal_does_not_wait(self):
+        """Lab de relevo: el gate que arranca esperando su conjunto (estado sin comprobar) no deja 15 min sin entrar por
+        la terminal a quien tuvo algún fallo; lo remoto espera hasta comprobarlo, y entonces deja de esperar."""
+        from arx import throttle
+        self.start()
+        now = time.time()
+        self.k.auth.setdefault("fails", {})["mperez"] = {"local": {"streak": 0, "until": 0,
+                                                                   "days": {time.strftime("%Y%m%d"): 2}}}
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: True):
+            self.start()
+        e = self.k.auth["fails"]["mperez"]["local"]
+        self.assertIsNone(throttle.blocked(e, now + 1, hard=False), "la terminal, sin esperar")
+        self.assertGreater(float(self.k.auth["prudent"]["until"]), now + 60, "lo remoto espera")
+        self.k._auth_recheck_at = 0.0
+        self.k._recheck_auth(now=time.time() + 3600)
+        self.assertNotIn("prudent", self.k.auth, "comprobado: ya no")
+
+    def test_a_state_that_is_not_good_still_makes_everyone_wait(self):
+        from arx import throttle
+        self.start()
+        now = time.time()
+        self.k.auth.setdefault("fails", {})["mperez"] = {"local": {"streak": 0, "until": 0}}
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("forged", dict(d))):
+            self.start()
+        self.assertIsNotNone(throttle.blocked(self.k.auth["fails"]["mperez"]["local"], now + 1, hard=False))
+
     def test_while_it_waits_with_nothing_changed_it_leaves_no_unsaved_mark(self):
         """Lab de relevo: sin poder sellar aún su estado (espera el conjunto), el gate que no ha cambiado nada desde que lo
         leyó no deja la marca de «sin guardar»: el siguiente no rechazaría los códigos de la ventana ni haría esperar a

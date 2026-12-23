@@ -4831,10 +4831,15 @@ class Keeper:
             # con cuenta, lo levanta)
             from arx import throttle
             until = time.time() + throttle.CAP_S
-            for box in (self.auth.get("fails") or {}).values():
-                for e in (box or {}).values():
-                    if isinstance(e, dict):
-                        e["until"] = max(float(e.get("until") or 0), until)
+            if verdict != "unavailable":
+                # A1 (y U2: el conjunto aún no le deja leer tpm-auth.key): sin comprobar todavía, lo del estado sigue
+                # valiendo y solo espera lo remoto (prudent, que se levanta al comprobarlo). Lab de relevo: con esto
+                # también para «unavailable», cada reinicio del gate dejaba 15 min sin entrar por la terminal a quien
+                # tuvo algún fallo en los últimos días
+                for box in (self.auth.get("fails") or {}).values():
+                    for e in (box or {}).values():
+                        if isinstance(e, dict):
+                            e["until"] = max(float(e.get("until") or 0), until)
             self.auth["prudent"] = {"until": until, "why": verdict}
         if verdict == "unavailable":
             # A1: lo que diga el estado (esperas, contadores de códigos) sigue valiendo hasta comprobarlo; lo que se
