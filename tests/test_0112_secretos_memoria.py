@@ -180,7 +180,8 @@ class NoSecretOnACommandLine(unittest.TestCase):
                 p.parse_args(argv)
         args = p.parse_args(["witness", "add", "https://w:8445", "--pin", "ab" * 32, "--code-stdin"])
         got = []
-        with mock.patch("arx.modules.witness.pair", lambda url, pin, code, name: got.append(code) or {"ok": False}), \
+        with mock.patch("arx.modules.witness.pair", lambda url, pin, code, name, **kw: got.append(code) or {"ok": False}), \
+                mock.patch.object(witness_cli, "_word", lambda *a, **kw: True), \
                 mock.patch("sys.stdin", io.StringIO("123456\n")), mock.patch("builtins.print"):
             witness_cli.run(args)
         self.assertEqual(got, ["123456"])
