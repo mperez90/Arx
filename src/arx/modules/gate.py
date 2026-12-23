@@ -2398,7 +2398,7 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
             try:
                 _keep_limits(keeper)
             except Exception as _err:  # noqa: BLE001 - mirar los topes nunca tumba al gate
-                vitals.swallowed("gate._limits_watch", _err)
+                vitals.swallowed("gate._limits_watch.loop", _err)
     t = threading.Thread(target=loop, name="arx-gate-limits", daemon=True)
     try:
         t.start()
