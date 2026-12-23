@@ -1099,6 +1099,13 @@ def check_gate_secrets(c: dict) -> dict:
     if state in ("", "off"):
         return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
                                              "(self-protection off or no bpf LSM)"))
+    left = int(st.get("left_gate_tries") or 0)
+    if state == "kernel" and left:
+        # rev-integra2 (G1): el gate anterior, ya sin registro al irse, intentó abrirlos y el núcleo se lo negó
+        return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel; the previous gate, "
+                                               "already out of its set as it left, tried to open them {n} time(s) and "
+                                               "the kernel refused it", n=left),
+                      tr("if it repeats, look at  journalctl -u arx-gate  around the last restart"))
     if state == "kernel":
         return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
                                              "stopped (pinned set)") if st.get("secrets_pinned") else

@@ -3313,7 +3313,7 @@ def run_service(cfg: dict | None = None) -> int:
         if (pol := getattr(g, "stop_policy", None)) is not None:
             pol.close()
         if keeper is not None:
-            keeper.close(clock)
+            keeper.close(clock, keep_self=True)
         if side is not None:
             side.join(max(0.0, _stop_deadline(g) - time.monotonic()))
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
@@ -3322,6 +3322,10 @@ def run_service(cfg: dict | None = None) -> int:
             with clock.part("writer"):
                 writer.finish()
         finally:
+            # rev-integra2 (G3): la autoprotección, lo último: el proceso que aún sale no queda sin la guarda del núcleo
+            if keeper is not None:
+                with contextlib.suppress(Exception):
+                    keeper.close_self(clock)
             print(tr("▸ gate: stopped in {s} s ({parts})", s=f"{clock.now() - clock.t0:.2f}", parts=clock.text()),
                   flush=True)
             g.finished.set()

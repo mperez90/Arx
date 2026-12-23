@@ -1421,8 +1421,10 @@ def _own_dropin(path: str) -> bool:
     if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
         # los topes que aceptó una cuenta (arx protect limits), con el contenido que guarda el gate
         unit = os.path.basename(os.path.dirname(path))[:-2]
-        st = selfprotect.ask_gate({"op": "status"}) or {}
-        return selfprotect.own_limits_dropin(unit, selfprotect.clean_unit_limits(st.get("unit_limits")), path)
+        accepted = selfprotect.accepted_limits(selfprotect.ask_gate({"op": "status"}))
+        if accepted is None:   # F1-b: sin respuesta del gate ni nada recordado: se juzga cuando conteste
+            return selfprotect.plausible_limits(unit, path) is not None
+        return selfprotect.own_limits_dropin(unit, accepted, path)
     if path not in own:
         return False
     try:
