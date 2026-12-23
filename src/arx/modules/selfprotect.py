@@ -160,6 +160,38 @@ def declared_limits(base: dict, props: dict | None) -> dict:
     return out
 
 
+# F1-b: lo último aceptado que dijo el gate a este proceso (el guardián: en cada barrido con respuesta). Sin respuesta,
+# se juzga con eso; sin nada recordado (recién arrancado), no se sabe
+_accepted_seen: dict = {"limits": None}
+
+
+def accepted_limits(st) -> dict | None:
+    """Los topes aceptados: los que dice el gate en su estado (y se recuerdan); sin respuesta (`st` None), los últimos
+    que dijo; None si en este proceso aún no dijo nada."""
+    if isinstance(st, dict) and st.get("ok") is not False:
+        _accepted_seen["limits"] = clean_unit_limits(st.get("unit_limits"))
+        return dict(_accepted_seen["limits"])
+    return None if _accepted_seen["limits"] is None else dict(_accepted_seen["limits"])
+
+
+def plausible_limits(unit: str, path: str | None = None) -> dict | None:
+    """Los topes del drop-in de topes de esa unidad si tiene la forma exacta que escribe Arx y valen para ella
+    (limits_why: el suelo por unidad); None si no. Sin saber qué aceptó una cuenta, no se juzga hasta que conteste
+    el gate."""
+    try:
+        text = textread(Path(path or dropin_limits(unit)))
+    except OSError:
+        return None
+    props = {}
+    for line in textlines(text):
+        k, sep, v = line.partition("=")
+        if sep and k in LIMIT_PROPS:
+            props[k] = v
+    if not props or limits_why(props, unit) or limits_text(props) != text:
+        return None
+    return props
+
+
 def own_limits_dropin(unit: str, accepted: dict | None, path: str | None = None) -> bool:
     """¿El drop-in de topes de esa unidad es el que aceptó una cuenta (el mismo contenido)?"""
     props = (accepted or {}).get(unit)
@@ -13299,7 +13331,12 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     st = st if isinstance(st, dict) else {}
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
         return []   # la ventana de una cuenta: lo que se cambie ahora es a propósito
-    accepted = clean_unit_limits(st.get("unit_limits"))
+    # F1-b: a ciegas, con lo último que dijo el gate; sin nada recordado, el drop-in de topes con la forma de Arx y que
+    # vale para su unidad no se juzga (ni se rebajan con él los topes del guardián): se juzga cuando el gate conteste
+    accepted = accepted_limits(None if blind else st)
+    unknown = accepted is None
+    if unknown:
+        accepted = {u: p for u in LIMITS_UNITS.values() if (p := plausible_limits(u))}
     removed, stuck = [], []
     for unit in _identity_units():
         for path in foreign_dropins(unit, accepted):
