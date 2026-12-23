@@ -134,9 +134,10 @@ def sealed_kind(blob: bytes) -> str | None:
     return None
 
 
-def unseal(name: str, blob: bytes) -> bytes:
+def unseal(name: str, blob: bytes, auth: bytes | None = None) -> bytes:
     """El secreto; ValueError si no abre (otra máquina u otro TPM, otro arranque medido, otro nombre, sobre roto, el
-    TPM borrado)."""
+    TPM borrado). `auth`: el valor de autorización con que se selló, si no es el de ahora (relevo: lo sellado con un
+    tpm-auth.key dejado aparte, para volver a sellarlo con el nuevo)."""
     head, _, body = bytes(blob).partition(b"\n")
     parts = head.split()
     if len(parts) != 2 or parts[0] not in (HEADER, HEADER2) or not _NAME.fullmatch(name):
@@ -151,7 +152,7 @@ def unseal(name: str, blob: bytes) -> bytes:
     if _busy_now():
         raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
     try:
-        return _unseal_tpm(name, body)
+        return _unseal_tpm(name, body, auth=auth)
     except SealGone:
         raise
     except SealUnavailable:
@@ -616,15 +617,16 @@ def _seal_tpm(name: str, data: bytes, pcrs: list[int]) -> bytes:
     return HEADER2 + b" tpm2\n" + json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _unseal_tpm(name: str, body: bytes) -> bytes:
+def _unseal_tpm(name: str, body: bytes, auth: bytes | None = None) -> bytes:
     env = json.loads(body.decode("ascii"))
     pcrs = [int(x) for x in env.get("pcrs") or []]
     if any(not 0 <= p < 24 for p in pcrs) or len(pcrs) > 8:
         raise ValueError("bad pcr list")
     bank = int(env.get("bank") or TPM_ALG_SHA256)
     pub, priv = bytes.fromhex(env["pub"]), bytes.fromhex(env["priv"])
-    auth = None
-    if env.get("auth"):
+    if not env.get("auth"):
+        auth = None
+    elif auth is None:
         auth = _auth_value(create=False)
         if auth is None:
             raise SealGone("the TPM authorization value is gone")

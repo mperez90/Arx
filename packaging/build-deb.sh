@@ -301,6 +301,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \
         /etc/audit/rules.d/50-arx.rules
       rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+      rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \
+        /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
       rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
       rm -f /var/lib/arx/dns_early.json
       systemctl daemon-reload 2>/dev/null || true

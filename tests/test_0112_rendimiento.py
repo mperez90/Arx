@@ -474,9 +474,9 @@ class LoweredCap(StateDir):
         with open(os.path.join(cg, "pids.max")) as f:
             self.assertEqual(f.read().strip(), "256")
 
-    def test_systemd_may_write_the_caps_and_nobody_else(self):
-        """Revisión N1: los topes son atributos que systemd vuelve a aplicar (set-property, daemon-reload): el gate los
-        registra con el rol que pid 1 puede tocar; kill y freeze siguen con el de su unidad."""
+    def test_the_caps_have_their_own_role(self):
+        """Revisión N1: los topes de la unidad van con su propio rol (ROLE_LIMITS: Arx y, cuando puede con Arx, pid 1);
+        kill y freeze siguen con el de su unidad."""
         from arx.modules import bpflsm, selfprotect
         root = os.path.join(self.d, "cgroup")
         unit = os.path.join(root, "system.slice", "arx.service")
@@ -705,15 +705,28 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         os.makedirs(info)
         with open(os.path.join(info, "kubelet.md5sums"), "w") as f:
             f.write(f"{hashlib.md5(b'kubelet de verdad').hexdigest()}  {exe.lstrip('/')}\n")
-        self.assertTrue(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
-        vitals.reset()
+        from arx.modules import pkgseal
+        sealed = (mock.patch.object(pkgseal, "origin", lambda pkg: "signed" if pkg == "kubelet" else None),
+                  mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None: pkg == "kubelet"))
+        with sealed[0], sealed[1]:
+            self.assertTrue(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
+            vitals.reset()
+            with open(exe, "wb") as f:
+                f.write(b"otro programa con ese nombre")
+            self.assertFalse(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
+            vitals.reset()
+            other = os.path.join(self.d, "python3")
+            open(other, "w").close()
+            self.assertFalse(vitals.kubelet_package_file(other, status_path=status, info_dir=info))
         with open(exe, "wb") as f:
-            f.write(b"otro programa con ese nombre")
-        self.assertFalse(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
-        vitals.reset()
-        other = os.path.join(self.d, "python3")
-        open(other, "w").close()
-        self.assertFalse(vitals.kubelet_package_file(other, status_path=status, info_dir=info))
+            f.write(b"kubelet de verdad")
+        # revisión R1b: la base de dpkg la puede editar root; sin el sello de pkgseal (verificado contra el índice
+        # firmado), o con una lista que no es la sellada, no cuenta
+        for origin, manifest in ((None, True), ("local", True), ("signed", False), ("signed", None)):
+            vitals.reset()
+            with mock.patch.object(pkgseal, "origin", lambda pkg, o=origin: o), \
+                    mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None, m=manifest: m):
+                self.assertFalse(vitals.kubelet_package_file(exe, status_path=status, info_dir=info), (origin, manifest))
 
     def test_a_renamed_program_in_a_kubelet_unit_is_not_kubelet(self):
         """prctl(PR_SET_NAME, "kubelet") en `systemd-run --unit=kubelet`, con --cgroup-driver=cgroupfs: su ejecutable no
@@ -740,9 +753,17 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         vitals.reset()
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
                 mock.patch.object(accounts, "gate_was_ruling", lambda: False), \
-                mock.patch.object(accounts, "governs_mark", lambda: False), \
+                mock.patch.object(accounts, "governed", lambda: False), \
                 mock.patch.object(vitals, "slice_writer", lambda **k: "kubelet (cgroupfs)"):
             self.assertEqual(vitals.effective_slice_writer(now=1.0), "kubelet (cgroupfs)")   # sin gate: lo de aquí
+        vitals.reset()
+        # R2b: un servidor con cuentas (accounts.json, aunque gate-auth.json no diga «governs»): nunca el disco
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(accounts, "gate_was_ruling", lambda: False), \
+                mock.patch.object(accounts, "governs_mark", lambda: False), \
+                mock.patch.object(accounts, "exist", lambda: True), \
+                mock.patch.object(vitals, "slice_writer", lambda **k: "kubelet (protect.slice_writer)"):
+            self.assertIsNone(vitals.effective_slice_writer(now=1.0))
 
     def test_a_kubelet_that_appears_is_said_high_and_again_if_it_comes_back(self):
         _sl, cg = self.tree({"memory.high": "max", "memory.max": "max", "pids.max": "max"})
@@ -790,11 +811,11 @@ class CapsArxInstallsAndCapsAbove(StateDir):
                                                                  "pids.max")}
         self.assertNotIn(ino["memory.max"], got)                            # lo que kubelet escribe, no
         self.assertNotIn(ino["pids.max"], got)
-        self.assertEqual(got.get(ino["memory.high"]), bpflsm.ROLE_LIMITS)  # lo demás, sí
-        self.assertEqual(got.get(ino["memory.swap.max"]), bpflsm.ROLE_LIMITS)
+        self.assertEqual(got.get(ino["memory.high"]), bpflsm.ROLE_SLICE_LIMITS)  # lo demás, sí
+        self.assertEqual(got.get(ino["memory.swap.max"]), bpflsm.ROLE_SLICE_LIMITS)
         self.assertEqual(got.get(os.stat(os.path.join(unit, "memory.max")).st_ino), bpflsm.ROLE_LIMITS)  # el suyo, sí
         none = selfprotect._arx_cgfiles(sl, writer_mode="none")
-        self.assertEqual(none.get(ino["memory.max"]), bpflsm.ROLE_LIMITS)
+        self.assertEqual(none.get(ino["memory.max"]), bpflsm.ROLE_SLICE_LIMITS)
 
     def test_the_kernel_keeps_the_slice_caps_like_the_guards(self):
         from arx.modules import bpflsm, selfprotect
@@ -810,7 +831,7 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         role = {name: got.get(os.stat(os.path.join(sl, name)).st_ino) for name in os.listdir(sl)
                 if name != "arx.service"}
         self.assertEqual({role[n] for n in ("memory.high", "memory.max", "memory.swap.max", "pids.max")},
-                         {bpflsm.ROLE_LIMITS})                                   # solo pid 1 (y Arx)
+                         {bpflsm.ROLE_SLICE_LIMITS})                             # pid 1 (y Arx)
         self.assertEqual((role["cgroup.kill"], role["cgroup.freeze"]), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GUARD))
 
 

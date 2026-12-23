@@ -76,6 +76,10 @@ if not s and e.exists():
 print(totp._code(base64.b32decode(s), $w))"
 }
 acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | limactl shell "$VM" sudo env ARX_ACCOUNT="$ACCT" arx "$@"; }
+# la ventana para parar o reiniciar Arx (con la cuenta del lab); si la primera petición no la abre, otra a los 30 s
+unlock() { local out; out=$(acct protect unlock --minutes "$1" 2>&1 | grep -m1 'Open for')
+           [ -n "$out" ] || { sleep 30; out=$(acct protect unlock --minutes "$1" 2>&1 | grep -m1 'Open for'); }
+           echo "$out"; }
 # el gate tiene los secretos de los códigos (no espera a que se los devuelva el guardián)
 secrets_back() { [ "$(vpy "from arx.modules import selfprotect
 print((selfprotect.ask_gate({'op': 'status'}) or {}).get('totp_wait'))" 2>/dev/null | tail -1)" = False ]; }
@@ -618,7 +622,7 @@ check "E5: otro sistema de ficheros sobre /var/log/arx con Arx en marcha: lo avi
 gate_cov() { vsh "grep -q '\"self_place_covered\"' /var/lib/arx/gate_events.jsonl"; }
 check "E5: el gate también lo ve" gate_cov
 # el guardián, muerto con la ventana abierta (SIGKILL): su Restart= lo vuelve a arrancar con el otro encima
-UNL5=$(acct protect unlock --minutes 5 2>&1 | grep -m1 'Open for')
+UNL5=$(unlock 5)
 echo "  E5, la ventana: $UNL5"
 P5=$(guard_pid); G5=$(gate_pid); T5=$(vsh "date +%s")
 v kill -KILL "$P5"
@@ -638,7 +642,7 @@ v umount /var/log/arx
 # arrancar por ello, y lo que escriben va a su directorio (debajo, que el lab mira montando la misma imagen aparte);
 # en lo de encima, nada de Arx. La ventana se abre antes (la orden lee el estado de verdad)
 within 60 v systemctl is-active -q arx || true
-UNL6=$(acct protect unlock --minutes 10 2>&1 | grep -m1 'Open for')
+UNL6=$(unlock 10)
 echo "  E6, la ventana: $UNL6"
 LOOP6=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
 vsh "mkdir -p /mnt/arxlab-real6 && mount $LOOP6 /mnt/arxlab-real6"
@@ -677,7 +681,7 @@ vsh "umount /var/lib/arx; umount -l /mnt/arxlab-real6"
 # marcha, y con el guardián y el gate que vuelven a arrancar con él encima: no se toma. Lo avisan en crítico, y con la
 # ventana ya cerrada la protección sigue puesta (un SIGTERM que no es un apagado sigue negado)
 within 60 v systemctl is-active -q arx || true
-UNL7=$(acct protect unlock --minutes 3 2>&1 | grep -m1 'Open for')
+UNL7=$(unlock 3)
 echo "  E7, la ventana: $UNL7"
 T7=$(vsh "date +%s"); G7=$(gate_pid); P7=$(guard_pid)
 vsh "mkdir -p /run/arxlab-etc && printf '{\"lang\": \"en\", \"protect\": {\"enabled\": false}}\n' > /run/arxlab-etc/config.json && \
@@ -704,7 +708,7 @@ vsh "umount /etc/arx; rm -rf /run/arxlab-etc"
 # dispositivo, otro montaje. Como otro sistema de ficheros: lo avisan en crítico, no lo toman, lo que escriben va a su
 # directorio (debajo) y, en el espacio de montajes del gate, /var/lib/arx vuelve a ser la raíz de su montaje
 within 60 v systemctl is-active -q arx || true
-UNL9=$(acct protect unlock --minutes 10 2>&1 | grep -m1 'Open for')
+UNL9=$(unlock 10)
 echo "  E9, la ventana: $UNL9"
 LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
 [ -n "$LOOP9" ] || { sleep 10; LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1"); }
@@ -748,7 +752,7 @@ vsh "umount /var/lib/arx; rm -rf /mnt/arxlab-real9/.arxlab-falso9; umount -l /mn
 # E10: otro directorio del mismo disco montado sobre /etc/arx con una configuración falsa (la protección, quitada), con
 # Arx en marcha y al volver a arrancar: no se toma. Con la ventana ya cerrada, la protección sigue puesta
 within 60 v systemctl is-active -q arx || true
-UNL10=$(acct protect unlock --minutes 3 2>&1 | grep -m1 'Open for')
+UNL10=$(unlock 3)
 echo "  E10, la ventana: $UNL10"
 T10=$(vsh "date +%s"); G10=$(gate_pid); P10=$(guard_pid)
 cov10() { vsh "grep '\"self_place_covered\"' /var/lib/arx/gate_events.jsonl 2>/dev/null | grep -c '/etc/arx' || true" | tail -1; }
@@ -805,7 +809,7 @@ vsh "printf '[Unit]\nDescription=lab: tarda en pararse\n[Service]\nType=oneshot\
 limactl shell "$VM" sudo tee /var/lib/arxlab-d4.sh >/dev/null <<'SH'
 #!/bin/sh
 out=/var/lib/arxlab-d4.txt
-said() { grep -c 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl 2>/dev/null || echo 0; }
+said() { n=$(grep -c 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl 2>/dev/null); echo "${n:-0}"; }
 checks() { for t in $(systemctl list-units --all --type=timer --plain --no-legend 'run-*' | awk '{print $1}'); do
              u=$(systemctl show -p Unit --value "$t")
              systemctl show -p ExecStart --value "$u" | grep -q shutdown-check && \
@@ -849,8 +853,9 @@ vsh "systemctl disable --now arxlab-slowstop.service >/dev/null 2>&1; rm -f /etc
 # desde un proceso de root con su propio espacio de montajes (como los servicios de Arx; unshare) y desde uno en el del
 # sistema: sin nada encima, todo en su sitio; con otro sistema de ficheros montado sobre /var/lib/arx y /var/log/arx
 # DESPUÉS de abrir el fichero de exportación, el primero se lo quita de delante y escribe en su directorio (debajo, que
-# el lab mira montando las imágenes aparte) y el segundo no escribe; en lo de encima, nada. Con un montaje legítimo
-# dentro de sus directorios (/var/lib/arx/arxlab-sub, /var/log/arx/arxlab-sub), escribe en él
+# el lab mira montando las imágenes aparte) y el segundo no escribe; en lo de encima, nada. Algo montado dentro de sus
+# directorios (/var/lib/arx/arxlab-sub, /var/log/arx/arxlab-sub) que no montó el propio proceso es como lo de encima:
+# se lo quita de delante y escribe en su directorio
 within 60 v systemctl is-active -q arx || true
 limactl shell "$VM" sudo tee /var/lib/arxlab-e13.py >/dev/null <<'PY'
 import json, os, subprocess, sys, time
@@ -937,18 +942,20 @@ host13() { echo "$OUT13H" | grep -q '"own_ns": false' && ! echo "$OUT13H" | grep
            case "$R13H" in "s=0 copia=0 e="[01]" e2=0") true;; *) false;; esac; }
 check "E13: desde el espacio del sistema, con lo de encima, no escribe ni encima ni en su lugar" host13
 vsh "umount /var/lib/arx; umount /var/log/arx; true"
-# un montaje legítimo dentro de sus directorios
+# algo montado dentro de sus directorios por otro
 vsh "mkdir -p -m 700 /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub && \
      mount -t tmpfs -o mode=700 arxlab-e13-sublib /var/lib/arx/arxlab-sub && \
      mount -t tmpfs -o mode=700 arxlab-e13-sublog /var/log/arx/arxlab-sub"
-OUT13S=$(e13 ns ns sub); echo "  E13 con un montaje dentro: $OUT13S"
-S13=$(vsh "printf 's=%s e=%s e2=%s' \$(ls /var/lib/arx/arxlab-sub/s-sub-ns.txt 2>/dev/null | wc -l) \
-  \$(cat /var/log/arx/arxlab-sub/e-sub-ns.jsonl 2>/dev/null | wc -l) \$(cat /var/log/arx/arxlab-sub/e2-sub-ns.jsonl 2>/dev/null | wc -l)")
-echo "  E13 en el montaje de dentro: $S13"
+OUT13S=$(e13 ns ns sub); echo "  E13 con algo montado dentro: $OUT13S"
+S13=$(vsh "printf 's=%s e=%s e2=%s' \$(ls /mnt/arxlab-r13l/arxlab-sub/s-sub-ns.txt 2>/dev/null | wc -l) \
+  \$(cat /mnt/arxlab-r13v/arx/arxlab-sub/e-sub-ns.jsonl 2>/dev/null | wc -l) \
+  \$(cat /mnt/arxlab-r13v/arx/arxlab-sub/e2-sub-ns.jsonl 2>/dev/null | wc -l)")
+T13S=$(vsh "find /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub -xdev -mindepth 1 2>/dev/null | wc -l" | tail -1)
+echo "  E13 debajo: $S13 · en lo montado dentro: $T13S"
 sub13() { echo "$OUT13S" | grep -q '"safepath": true' && echo "$OUT13S" | grep -q '"export_again": true' && \
-          [ "$S13" = "s=1 e=2 e2=2" ]; }
-check "E13: con un montaje legítimo dentro de sus directorios, escribe en él" sub13
-vsh "umount /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; rmdir /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; \
+          [ "$S13" = "s=1 e=2 e2=2" ] && [ "$T13S" = 0 ]; }
+check "E13: con algo montado dentro por otro, se lo quita de delante y escribe en su directorio; ahí, nada" sub13
+vsh "umount /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; rm -rf /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; \
      rm -rf /var/lib/arx/arxlab-e13 /var/log/arx/arxlab-e13 /var/lib/arxlab-e13.py /srv/arxlab-e13 /tmp/arxlab-e13-*; \
      umount -l /mnt/arxlab-r13l /mnt/arxlab-r13v; true"
 
@@ -1190,7 +1197,7 @@ check "D11: y el guardián también («${GUARD_AWAY}»)" grep -aq "$GUARD_AWAY" 
 # D12: como D11, con el temporizador de rearranque instalado y el montaje fuera 16 min; la ventana, abierta con la cuenta
 # antes de empezar (así el lab puede matar al guardián)
 check "D12: el temporizador de rearranque, instalado y en marcha" v systemctl is-active -q arx-revive.timer
-UNL=$(acct protect unlock --minutes 30 2>&1 | grep -m1 'Open for')
+UNL=$(unlock 30)
 echo "  D12, la ventana: $UNL"
 check "D12: la ventana, abierta con la cuenta" bash -c "echo \"\$1\" | grep -q 'Open for'" _ "$UNL"
 latecancel d12 umount.target 90 1080

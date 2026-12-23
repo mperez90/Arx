@@ -337,7 +337,7 @@ def _status_data() -> dict:
             "locked_accounts": response.locked_accounts(), "quarantine": len(response.list_quarantine()),
             "observation": profile.summary(), "watch": guard.watch_status(),
             "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg),
-            "samba": _samba_info()}
+            "samba": _samba_info(), "pkg_keys_waiting": _waiting_keys()}
 
 
 def _samba_info() -> dict | None:
@@ -360,6 +360,21 @@ def _accounts_info(cfg: dict | None) -> dict:
     from arx import accounts
     d = accounts.load()["accounts"]
     return {"count": len(d), "superadmin": accounts.owner(), "word_only": not d and bool((cfg or {}).get("auth_word"))}
+
+
+def _quiet_lines(fn) -> list[str]:
+    try:
+        return list(fn())
+    except Exception:  # noqa: BLE001 - un estado que no se puede leer no tumba `arx status`
+        return []
+
+
+def _waiting_keys() -> list[str]:
+    try:
+        from arx.modules import pkgseal
+        return sorted((pkgseal.load().get("keyring_wait") or {}).keys())
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -431,6 +446,9 @@ def cmd_status(args: argparse.Namespace) -> int:
               if sp.get("active") else
               tr("  samba          refusals counted on the network only: {why}  ·  arx doctor",
                  why=smbprobe.why_text(sp)))
+    from arx.modules import pkgseal as _pkgseal   # rev-pkgtofu2: una llave que espera a su paquete, al momento
+    for line in _quiet_lines(_pkgseal.waiting_lines):
+        print("  " + line)
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
