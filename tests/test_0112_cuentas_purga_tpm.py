@@ -177,7 +177,9 @@ class Bpffs:
             p.start()
             test.addCleanup(p.stop)
         for p in (mock.patch.object(bpflsm, "secret_sets", lambda root=None: sorted(self.sets)),
-                  mock.patch.object(bpflsm, "discard_set", lambda path: self.sets.pop(path, None))):
+                  mock.patch.object(bpflsm, "discard_set", lambda path: self.sets.pop(path, None)),
+                  # pinroot: estos conjuntos de mentira hacen de los de Arx (lo de comprobarlo, en test_0112_pinroot)
+                  mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: None)):
             p.start()
             test.addCleanup(p.stop)
         test.addCleanup(self._close)

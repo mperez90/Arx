@@ -528,14 +528,33 @@ def _purge_handoff(nv: int, seen_then: tuple | None = None) -> tuple[bool, bool]
         return False, False
     if entries is None:
         return False, True
+    # pinroot (H1 de rev-cuentasfix4h): solo las anclas de un conjunto de Arx (sus programas por tag, gancho y mapas)
+    arx = _arx_sets(sets)
+    entries = [e for e in entries if e.get("set") in arx]
     seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
     want, soft = _purge_digest("remove", _boot_id(), nv), _soft_count()
     for e in entries:
         if e["kind"] == bpflsm.ANCHOR_PURGE_HANDOFF and e["aux"] == soft and e["id"] == int(nv) and \
                 hmac.compare_digest(e["digest"], want) and (e["aux"], e["id"], e["digest"]) not in seen:
+            if _orphans_besides(arx, e["set"]):
+                return False, True
             _handoff["used"] = e
             return True, True
     return False, True
+
+
+def _arx_sets(sets) -> list:
+    """pinroot (H1, A1): de los conjuntos fijados, los de Arx (_set_shape_why: sus programas, por tag, gancho y mapas).
+    Un directorio con mapas sueltos, o con programas que no son los de Arx, no aporta anclas."""
+    return [p for p in sets if _set_shape_why(p) is None]
+
+
+def _orphans_besides(arx, path) -> list:
+    """pinroot (H1): conjuntos de Arx, aparte de `path`, ocupados y sin nadie vivo: lo que deja un Arx que se fue a la
+    fuerza, y que nadie quita hasta reiniciar (el núcleo no deja quitar uno ocupado a quien no está registrado). Una
+    retirada con permiso deja el suyo vacante con el traspaso; con uno de esos al lado, este arranque no acabó solo en
+    esa retirada (un traspaso fabricado con Arx parado a la fuerza no vale)."""
+    return [p for p in arx if p != path and _set_occupied(p) and _set_holder(p) == "none"]
 
 
 def _holds_handoff(path: str) -> bool:

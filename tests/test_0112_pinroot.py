@@ -710,6 +710,41 @@ class WhatTheRelayCgroupGets(unittest.TestCase):
         self.assertNotIn("relay_cg", e)
 
 
+class AHandoffOnlyFromArxAndWithNoArxLeftBehind(unittest.TestCase):
+    """H1 (rev-cuentasfix4h): el traspaso de una retirada con permiso solo de un conjunto de Arx, y no si al lado queda
+    uno de Arx ocupado sin nadie vivo (lo que deja un Arx parado a la fuerza, que nadie quita hasta reiniciar)."""
+    REAL, FAKE, ORPHAN = "/sys/fs/bpf/arx-sec-1", "/sys/fs/bpf/arx-sec-2", "/sys/fs/bpf/arx-sec-3"
+
+    def purge(self, sets, shape=None, occupied=(), holder="none"):
+        nv = 7
+        want = selfprotect._purge_digest("remove", "boot", nv)
+        entries = [{"set": p, "kind": bpflsm.ANCHOR_PURGE_HANDOFF, "aux": 0, "id": nv, "at": 1.0, "digest": want}
+                   for p in sets if p != self.ORPHAN]
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(sets)), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(entries)), \
+                mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: (shape or {}).get(path)), \
+                mock.patch.object(selfprotect, "_set_occupied", lambda path: path in occupied), \
+                mock.patch.object(selfprotect, "_set_holder", lambda path: holder), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
+                mock.patch.object(selfprotect, "_soft_count", lambda: 0), \
+                mock.patch.dict(selfprotect._handoff, {"used": None}):
+            return selfprotect._purge_handoff(nv)
+
+    def test_a_real_handoff_is_taken(self):
+        self.assertEqual(self.purge([self.REAL]), (True, True))
+
+    def test_one_from_a_set_that_is_not_arx_is_not(self):
+        self.assertEqual(self.purge([self.FAKE], shape={self.FAKE: "foreign l_open"}), (False, True))
+
+    def test_not_with_an_arx_set_left_occupied_by_the_dead(self):
+        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}), (False, True))
+        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}, holder="arx"), (True, True),
+                         "con alguien de Arx vivo en él, no es un huérfano")
+        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN},
+                                    shape={self.ORPHAN: "foreign l_open"}), (True, True),
+                         "uno que no es de Arx no dice nada")
+
+
 class WhatTheKernelStoppedIsSaid(unittest.TestCase):
     def test_a_name_of_the_sets(self):
         got = selfprotect.findings([{"at": 1.0, "action": "self_denied", "sender": 66, "comm": "mkdir", "exe": "/x",
