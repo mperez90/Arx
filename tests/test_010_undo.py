@@ -34,6 +34,9 @@ def iso(dt):
 
 class Undo(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -98,6 +101,9 @@ class OneFindingSeveralActions(unittest.TestCase):
     `unblock` decían «varias coinciden» y no había forma de deshacerla."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -158,6 +164,9 @@ class UndoCommand(unittest.TestCase):
     """Deshacer es aflojar: sin la palabra no se deshace nada."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -200,6 +209,9 @@ class LiftVersusRestore(unittest.TestCase):
     Y un `nft delete` que falla ya no se da por levantado."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")

@@ -16,7 +16,7 @@ from _core_fixture import _isolate, _undo_service_switches, setUpModule, tearDow
 class AlertWindowTests(unittest.TestCase):
     def test_without_a_model_alerts_do_not_wait_for_the_window(self):
         """La ventana existe para no gastar consultas al modelo. Sin modelo, retrasaba el aviso."""
-        _isolate()
+        _isolate(self)
         from arx.modules import guard
         sent = []
         f = {"sev": "high", "kind": "integrity", "detail": "cambió cron"}
@@ -32,7 +32,7 @@ class SlowLayerTests(unittest.TestCase):
     """El LLM solo se despierta ante lo NUEVO, agrupa y respeta presupuesto."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import guard
         self.g = guard
         self.asked, self.sent = [], []
@@ -110,7 +110,7 @@ class SuidDiffTests(unittest.TestCase):
     """ "cambió suid_set" no le sirve a nadie para decidir: hay que decir cuál."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, guard, integrity, recon
         self.b, self.g, self.rc = baseline, guard, recon
         p = mock.patch.object(integrity, "groups", lambda: {})  # solo SUID: nada de ficheros del host
@@ -212,7 +212,7 @@ class SuidDiffTests(unittest.TestCase):
 
 class GuardResilienceTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, guard, response, sensors, vaccines
         self.b, self.g, self.r, self.s, self.v = baseline, guard, response, sensors, vaccines
 
@@ -265,7 +265,7 @@ class ServiceOutputTests(unittest.TestCase):
 
     def test_guard_output_reaches_the_journal_at_once(self):
         """Bajo systemd stdout no es un terminal: sin esto, `journalctl -u arx` queda vacío (B18)."""
-        _isolate()
+        _isolate(self)
         from arx.modules import guard
         out = mock.Mock()
         with mock.patch.object(guard.sys, "stdout", out), mock.patch.object(guard.config, "load_config", lambda: {}):
@@ -275,7 +275,7 @@ class ServiceOutputTests(unittest.TestCase):
 
 class WatchStatusTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
 
     def test_the_guard_publishes_watcher_coverage_for_another_process(self):
         from arx import config
@@ -311,7 +311,7 @@ class UpgradeMarkTests(unittest.TestCase):
     def setUp(self):
         from arx.modules import service
         self.s = service
-        self.d = _isolate()
+        self.d = _isolate(self)
         p = mock.patch.object(service, "UPGRADE_MARK", os.path.join(self.d, "package-upgrade-active"))
         p.start()
         self.addCleanup(p.stop)
@@ -355,7 +355,7 @@ class IntegrityGroupNamesTests(unittest.TestCase):
         self.assertEqual(set(integrity.GROUP_NAMES), set(integrity.groups()))
 
     def test_learning_records_the_groups_it_watched(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, integrity
         with mock.patch.object(integrity, "snapshot", lambda *a, **k: ({}, [])), \
                 mock.patch.object(baseline, "integrity_fingerprint", lambda *a, **k: {}):

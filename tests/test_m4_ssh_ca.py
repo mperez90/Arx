@@ -26,7 +26,13 @@ from arx import i18n  # noqa: E402
 import _settled  # noqa: E402
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -47,7 +53,7 @@ class _Sshd(unittest.TestCase):
     """Un /etc/ssh de mentira, y `sshd -T` como una función que se cuenta."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import integrity
         self.i = integrity
         self.ssh = os.path.join(self.d, "etc", "ssh")
@@ -217,7 +223,7 @@ class SshdTRuns(unittest.TestCase):
     """`sshd -T` de verdad (el subproceso), con un fallo de cualquier tipo = None."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import integrity
         self.i = integrity
 
@@ -425,7 +431,7 @@ class AnUpgradeAdoptsTheCaFiles(unittest.TestCase):
     """Al actualizar a una versión que vigila `ssh_ca`, la CA que ya estaba no es un hallazgo crit: se adopta y se dice."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import baseline, guard, integrity, response
         self.b, self.g, self.i, self.r = baseline, guard, integrity, response
         self.ca = os.path.join(self.d, "ca.pub")
@@ -457,7 +463,7 @@ class SshdExecutables(unittest.TestCase):
     """Qué binarios escriben de verdad las líneas de sshd: los del paquete y los compilados dentro de sshd."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.bin = os.path.join(self.d, "usr", "sbin")
@@ -551,7 +557,7 @@ class SshdExecutables(unittest.TestCase):
 class JournalOnlyTrustsSshdItself(unittest.TestCase):
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.calls = []

@@ -20,6 +20,7 @@ import tarfile
 os.environ.setdefault("ARX_LANG", "es")  # antes de importar Arx
 import tempfile
 import unittest
+from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -41,6 +42,9 @@ def _new_group(path: str, legacy_key: str) -> str:
 class SealedBasesMigrateWithoutFalseAlarms(unittest.TestCase):
 
     def _load(self, tarball, work):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         import json
         with tarfile.open(tarball) as t:
             t.extractall(work, filter="data")

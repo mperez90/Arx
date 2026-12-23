@@ -64,6 +64,9 @@ class TrustCacheAge(unittest.TestCase):
     no puede seguir valiendo: CACHE_V sube con cada arreglo de una comprobación."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         import tempfile
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
