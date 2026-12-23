@@ -125,7 +125,8 @@ earlier_alert() {   # el aviso crítico de una instalación anterior, sin el del
 gone_said() { grep -q "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null; }
 pinned() { gate_q "r.get('loaded') and r.get('secrets_pinned')"; }
 
-if [ "${5:-}" = after-boot ]; then
+PHASE=${5:-main}   # main: hasta la purga · rest: lo demás, en un arranque nuevo · after-boot: el último arranque
+if [ "$PHASE" = after-boot ]; then
     # otro arranque de la máquina: bpffs vacío; el TPM simulado, el mismo (con su contador)
     echo "▸ otro arranque de la máquina: una instalación de cero"
     rm -rf /etc/arx /var/lib/arx
@@ -161,6 +162,7 @@ if [ "${5:-}" = after-boot ]; then
     exit
 fi
 
+if [ "$PHASE" = main ]; then
 remove_arx
 [ "$SWTPM" = 1 ] && { swtpm_restart new || { bad "sin TPM simulado"; exit 1; }; }
 echo "▸ la versión anterior"
@@ -317,17 +319,41 @@ if [ "$SWTPM" = 1 ] && [ "$PINNED" = 0 ]; then
     check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
     check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
         gate_q "not str(r.get('why') or '').startswith('off')"
-    echo "▸ con TPM: un TPM que Arx nunca usó y la instalación de cero: una primera vez"
-    remove_arx                      # sin el LSM bpf no hay conjunto fijado que se quede
-    check "un TPM nuevo" swtpm_restart new
+else
+    check "su estado: una primera vez (ni «forged» ni «gone» ni «previous»)" waitfor 30 gate_state empty
+    sleep 20
+    check "sin aviso crítico del estado del gate" \
+        bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl 2>/dev/null"
+fi
+remove_arx
+echo "migrate-upgrade ($KIND, primer arranque): $PASS bien, $FAIL mal"
+[ "$FAIL" = 0 ]
+exit
+fi
+
+# rest: un arranque nuevo (sin conjuntos fijados de antes) y, con TPM, uno que Arx nunca usó
+[ "$SWTPM" = 1 ] && { swtpm_restart new || { bad "sin TPM simulado"; exit 1; }; }
+echo "▸ otro arranque: una instalación de cero"
+rm -rf /etc/arx /var/lib/arx
+fresh_install
+check "arx-gate activo" waitfor 60 systemctl is-active --quiet arx-gate
+check "el gate tiene las cuentas" waitfor 30 gate_q "r.get('accounts')"
+check "su estado: una primera vez" waitfor 30 gate_state empty
+arx protect on >/dev/null 2>&1
+if waitfor 60 pinned; then
+    echo "▸ quitar Arx con permiso y volver a instalarlo en el mismo arranque: una primera vez (el traspaso)"
+    check "el permiso de quitar, con la cuenta, y Arx quitado" purge_with_permit
+    check "queda el conjunto con el traspaso" bash -c "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
     fresh_install
     check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
-    check "el gate tiene las cuentas" waitfor 30 gate_q "r.get('accounts')"
+    check "el gate tiene las cuentas nuevas" waitfor 30 gate_q "r.get('accounts')"
+    check "su estado: una primera vez" waitfor 30 gate_state empty
+    sleep 20
+    check "sin aviso crítico del estado del gate" \
+        bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl"
+else
+    echo "  (sin el LSM bpf: sin conjunto fijado, el traspaso no se prueba)"
 fi
-check "su estado: una primera vez (ni «forged» ni «gone» ni «previous»)" waitfor 30 gate_state empty
-sleep 20
-check "sin aviso crítico del estado del gate" \
-    bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl 2>/dev/null"
 
 echo "▸ la autoprotección puesta"
 arx protect on >/dev/null 2>&1
