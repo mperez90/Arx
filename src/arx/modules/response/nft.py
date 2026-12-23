@@ -6,7 +6,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
 import struct
 import subprocess
@@ -16,7 +15,8 @@ from datetime import timedelta
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import selfnet, vitals
-from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem
+from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem, policy
+from arx.textio import textlines
 
 
 # ── ejecución Tier 1 ─────────────────────────────────────────────────────────
@@ -25,7 +25,7 @@ def _ufw_active() -> bool:
         r = runcmd.run(["ufw", "status"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return False
-    first = (r.stdout.splitlines() or [""])[0].lower()
+    first = (textlines(r.stdout) or [""])[0].lower()
     return r.returncode == 0 and "inactive" not in first and "inactivo" not in first
 
 
@@ -39,7 +39,7 @@ def _ufw_has_port_rule(port: int) -> bool:
 
 
 def _nft_available() -> bool:
-    return shutil.which("nft") is not None
+    return runcmd.tool("nft") is not None
 
 
 STRUCTURE_EVERY_S = 300  # la estructura de la tabla (sets, cadenas, reglas) se comprueba entera cada tanto
@@ -181,11 +181,14 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_flood": lambda r: (f"{_flood_set(r)}{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r))),
-                "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r)))}
+                "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_sshslow": lambda r: (f"sshslow{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_sshslownet": lambda r: ("sshslow6n", str(_net64_of(r)))}
 
 # 05-B R1b: la preparación de los sets que la necesitan antes de reponer sus elementos, por herramienta (el registro la
 # da como `setup`). Con enlace tardío: lo que una prueba sustituya en nft también llega, y ruff ve los nombres
-SETUPS = {"nft_net": lambda: _nft_setup_net(), "nft_scan": lambda: _nft_setup_scan()}
+SETUPS = {"nft_net": lambda: _nft_setup_net(), "nft_scan": lambda: _nft_setup_scan(),
+          "nft_sshslow": lambda: _nft_setup_sshslow(), "nft_sshslownet": lambda: _nft_setup_sshslow_net()}
 
 
 def _element_of(r) -> tuple[str, str]:
@@ -205,6 +208,14 @@ def _net_of(r: dict):
     net = ipaddress.ip_network(raw, strict=True)
     if net.prefixlen < (16 if net.version == 4 else 32):
         raise ValueError("network too wide")
+    return net
+
+
+def _net64_of(r: dict):
+    """V1: el /64 de un freno de SSH por red, validado (IPv6, exactamente /64: nunca más ancho)."""
+    net = _net_of(r)
+    if net.version != 6 or net.prefixlen != 64:
+        raise ValueError("not a /64")
     return net
 
 
@@ -254,6 +265,9 @@ def _nft_replace(name: str, element: str, timeout: str):
         return subprocess.CompletedProcess(["nft", "-f", "-"], 1, "", str(e))
 
 
+_INTERVAL_SETS = ("block_net", "sshslow6n")   # los sets de redes (intervalos)
+
+
 def _nft_put(name: str, element: str, timeout_min: int | None):
     """Añade un elemento a un set de Arx con su plazo. Si ya estaba, `nft add` no le cambia el plazo: se cambia en una
     sola transacción (un bloqueo largo sobre uno de 60 min caducaría a los 60 min con el viejo; quitarlo y ponerlo en
@@ -261,7 +275,7 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
     antiguos no aceptan quitar y poner el mismo intervalo en una transacción."""
     timeout = _native_timeout(timeout_min)
     if _NftView().state(name, element):   # revisión I: por netlink, solo ese set (sin saberlo: se añade)
-        if not name.startswith("block_net"):
+        if not name.startswith(_INTERVAL_SETS):
             r = _nft_replace(name, element, timeout)
             if r.returncode == 0:
                 return r
@@ -423,7 +437,7 @@ def _ip_blocked_until(ip: str, now=None, tools=("nft_ip", "ufw_ip")):
     solo el bloqueo pleno)."""
     now = now or _base._now()
     best = None
-    for b in blocking._load_blocks():
+    for b in blocking._blocks_for_reading():   # M2: la lectura de esta decisión
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         if rv.get("tool") not in tools or str(rv.get("ip")) != str(ip):
             continue
@@ -871,6 +885,240 @@ def _ruleset_generation() -> int | None:
         return None
 
 
+# ── M2: los sets de bloqueo de antes, sin techo de elementos, pasan a tenerlo ────────────────────────────────
+# nftables no cambia el `size` de un set que ya existe, y un set al que apuntan reglas no se puede borrar. En UNA
+# transacción (`nft -f`, todo o nada: no hay un instante sin bloqueos ni sin reglas): se quitan las reglas que lo
+# nombran, se borra el set, se crea con su techo y con todos sus elementos (con el tiempo que le quedaba a cada uno), y
+# las reglas vuelven a su sitio exacto de cada cadena. Si nft la rechaza, no cambia nada y se vuelve a intentar en el
+# siguiente montaje. Lo que un instante antes alguien metiera en el set y se quedara fuera lo repone el barrido
+# (restore_kernel_blocks, desde el registro).
+_BLOCK_SETS = {"block_ipv4": "ipv4_addr", "block_ipv6": "ipv6_addr"}
+MIGRATE_RETRY_S = 3600.0
+MIGRATE_LOCK_S = 3.0      # V3: lo que la migración espera al cerrojo del estado
+MIGRATE_DEFER_S = 60.0    # …y si estaba ocupado, cuándo lo vuelve a intentar (el barrido siguiente)
+_migration = {"tried": float("-inf"), "done_at": float("-inf")}
+_MIGRATE_CHUNK = 500
+_DUR_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
+
+
+def _set_body(listing: str, name: str) -> str | None:
+    m = re.search(rf"\bset {re.escape(name)} \{{(.*?)\n\s*\}}", listing or "", re.S)
+    return m.group(1) if m else None
+
+
+def _needs_size(listing: str) -> list[str]:
+    """Los sets de bloqueo que existen sin techo de elementos."""
+    return [n for n in _BLOCK_SETS if (body := _set_body(listing, n)) is not None and not re.search(r"\bsize \d+", body)]
+
+
+def _seconds(text: str | None) -> int | None:
+    """«1h2m3s500ms» → segundos (redondeando hacia arriba lo que no llega a un segundo)."""
+    if not text:
+        return None
+    ms = 0
+    for n, unit in _DUR_RE.findall(str(text)):
+        ms += int(n) * {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}[unit]
+    return -(-ms // 1000) if ms else None
+
+
+def _set_elements(name: str) -> list[tuple[str, int | None]] | None:
+    """(dirección, segundos que le quedan o None si no caduca) de cada elemento de un set de bloqueo. None si no se pudo
+    leer (entonces no se migra: nunca se recrea un set sin saber qué tenía)."""
+    try:
+        r = runcmd.run(["nft", "-j", "list", "set", "inet", "arx", name], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == 0:
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            data = None
+        for item in (data.get("nftables") or []) if isinstance(data, dict) else []:
+            st = item.get("set") if isinstance(item, dict) else None
+            if isinstance(st, dict) and st.get("name") == name:
+                out = []
+                for e in st.get("elem") or []:
+                    if isinstance(e, str):
+                        out.append((e, None))
+                    elif isinstance(e, dict) and isinstance(e.get("elem"), dict):
+                        el = e["elem"]
+                        left = el.get("expires", el.get("timeout"))
+                        out.append((str(el.get("val")), int(left) if isinstance(left, (int, float)) else None))
+                    else:
+                        return None
+                return out
+    try:   # un nft sin JSON: el texto
+        r = runcmd.run(["nft", "list", "set", "inet", "arx", name], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    m = re.search(r"elements = \{(.*?)\}", r.stdout or "", re.S)
+    out = []
+    for part in (m.group(1).split(",") if m else []):
+        words = part.split()
+        if not words:
+            continue
+        opts = dict(zip(words[1::2], words[2::2]))
+        left = _seconds(opts.get("expires")) or _seconds(opts.get("timeout"))
+        out.append((words[0], left))
+    return out
+
+
+def _rules_naming(listing: str, names) -> dict[str, list[tuple[int, str, bool]]]:
+    """Por cadena, todas sus reglas en orden como (handle, texto, ¿nombra alguno de estos sets?)."""
+    out: dict[str, list] = {}
+    for m in re.finditer(r"\bchain (\S+) \{(.*?)\n\s*\}", listing or "", re.S):
+        rules = []
+        for line in textlines(m.group(2)):
+            h = re.search(r"\s# handle (\d+)\s*$", line)
+            text = line[:h.start()].strip() if h else ""
+            if not h or not text or text.startswith(("type ", "policy ")):
+                continue
+            rules.append((int(h.group(1)), text, any(re.search(rf"@{re.escape(n)}\b", text) for n in names)))
+        out[m.group(1)] = rules
+    return out
+
+
+def _registry_elements(name: str, now=None) -> dict[str, int | None]:
+    """R4: lo que el registro de Arx (bloqueos vigentes e intenciones aún sin registrar) tiene en este set, con lo que
+    le queda: la migración lo incluye, así que nada de lo que se añadía a la vez se pierde."""
+    now = now or _base._now()
+    out: dict[str, int | None] = {}
+    for b in list(blocking._load_blocks()) + list(intents._load_intents()):
+        rv = b.get("revert") if isinstance(b, dict) and isinstance(b.get("revert"), dict) else None
+        if rv is None or intents._tool_of(rv) not in ("nft_ip",):
+            continue
+        try:
+            set_name, elem = _element_of(rv)
+        except ValueError:
+            continue
+        if set_name != name:
+            continue
+        exp = _base._parse_dt(b.get("native_until") or b.get("expires_at"))
+        left = None if exp is None else int((exp - now).total_seconds()) + 60 * _base.NATIVE_MARGIN_MIN
+        if left is None or left > 0:
+            out[elem] = left if left is None or elem not in out or out[elem] is None else max(left, out[elem])
+    return out
+
+
+def _sized(count: int) -> int:
+    """R3: el techo del set: el de siempre, o lo que haya con margen (una potencia de dos, al menos el doble): un host
+    con más elementos que el techo nunca se queda sin él."""
+    return max(_base.NFT_SET_SIZE, 1 << max(0, (2 * count - 1).bit_length()))
+
+
+def migrate_block_sets(listing: str | None = None) -> bool | None:
+    """Recrea con techo los sets de bloqueo que no lo tienen. True si se migró, False si nft lo rechazó o no se pudo
+    leer lo que había, None si no hacía falta. Bajo el cerrojo del estado (R4): quien va a añadir un bloqueo anota antes
+    su intención con él, y lo anotado entra en la transacción."""
+    terse = _table_listing() if listing is None else listing
+    todo = _needs_size(terse or "")
+    if not todo:
+        if terse and _migration_state().exists():   # S3: ya tienen su techo (por la vía que sea): nada que avisar
+            try:
+                _migration_state().unlink()
+            except OSError:
+                pass
+        return None
+    with config.locked(timeout=MIGRATE_LOCK_S):   # V3: espera poco; si está ocupado, en el barrido siguiente
+        return _migrate(todo)
+
+
+def _migrate(todo: list[str]) -> bool:
+    try:
+        full = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
+                          timeout=30).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    elements = {n: _set_elements(n) for n in todo}
+    if any(v is None for v in elements.values()):
+        return False
+    chains = _rules_naming(full, todo)
+    script: list[str] = []
+    readd: list[str] = []
+    for chain, rules in chains.items():
+        anchor, group = None, []
+        for handle, text, names in rules + [(None, "", False)]:   # el centinela cierra el último grupo
+            if names:
+                script.append(f"delete rule inet arx {chain} handle {handle}")
+                group.append(text)
+                continue
+            # las de este grupo vuelven tras `anchor` (o arriba del todo), en orden inverso: así quedan como estaban
+            for text_g in reversed(group):
+                readd.append(f"add rule inet arx {chain} position {anchor} {text_g}" if anchor is not None
+                             else f"insert rule inet arx {chain} {text_g}")
+            anchor, group = handle, []
+    merged_all: dict[str, dict] = {}
+    for n in todo:
+        merged = merged_all[n] = {addr: left for addr, left in elements[n] if left is None or left > 0}
+        for addr, left in _registry_elements(n).items():   # R4: lo que se estaba añadiendo a la vez
+            if addr not in merged or (merged[addr] is not None and (left is None or left > merged[addr])):
+                merged[addr] = left
+        script.append(f"delete set inet arx {n}")
+        script.append(f"add set inet arx {n} {{ type {_BLOCK_SETS[n]}; flags timeout; size {_sized(len(merged))}; }}")
+        items = [f"{addr} timeout {left}s" if left else addr for addr, left in merged.items()]
+        for i in range(0, len(items), _MIGRATE_CHUNK):
+            script.append(f"add element inet arx {n} {{ {', '.join(items[i:i + _MIGRATE_CHUNK])} }}")
+    script += readd
+    try:
+        r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _migration_failed(str(e))
+        return False
+    from arx.modules import sweepcache
+    sweepcache.forget(("nft",))
+    if r.returncode != 0:
+        _migration_failed((r.stderr or "").strip())
+        return False
+    _reconcile_after(todo, merged_all)
+    _migration["done_at"] = time.monotonic()
+    try:
+        _migration_state().unlink()
+    except OSError:
+        pass
+    return True
+
+
+def _reconcile_after(todo: list[str], merged: dict[str, dict]) -> None:
+    """R4: lo que alguien anotó (intención o registro) mientras se preparaba la transacción y llegó a añadir al set
+    viejo justo antes de que se cambiara, otra vez al set nuevo, en el acto y sin anunciarlo: quien añade un bloqueo lo
+    anota antes de tocar el kernel, así que aquí está. Añadir un elemento que ya está no cambia nada."""
+    script = []
+    for n in todo:
+        extra = [(a, left) for a, left in _registry_elements(n).items() if a not in merged.get(n, {})]
+        for i in range(0, len(extra), _MIGRATE_CHUNK):
+            items = [f"{a} timeout {left}s" if left else a for a, left in extra[i:i + _MIGRATE_CHUNK]]
+            script.append(f"add element inet arx {n} {{ {', '.join(items)} }}")
+    if not script:
+        return
+    try:
+        runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as _err:   # lo repone el barrido siguiente desde el registro
+        vitals.swallowed("response.migrate_block_sets", _err)
+
+
+def _migration_state():
+    return config.state_dir() / "nft-migration.json"
+
+
+def _migration_failed(err: str) -> None:
+    """R3: un rechazo se dice en `arx status` y en `arx doctor`, con lo que contestó nft (y se reintenta cada hora)."""
+    vitals.swallowed("response.migrate_block_sets", RuntimeError(err[:200]))
+    prev = config.read_json(_migration_state(), {}) or {}
+    try:
+        config.write_json(_migration_state(), {"error": err[:400], "at": _base._iso(_base._now()),
+                                               "tries": int(prev.get("tries") or 0) + 1})
+    except OSError as _err:   # sin sitio para anotarlo, queda en el contador de arx doctor
+        vitals.swallowed("response.migrate_block_sets", _err)
+
+
+def migration_problem() -> dict | None:
+    """El último rechazo de la migración de los sets de bloqueo, si sigue sin resolverse: {error, at, tries}."""
+    st = config.read_json(_migration_state(), {}) or {}
+    return st if isinstance(st, dict) and st.get("error") else None
+
+
 def _nft_setup() -> bool:
     """Tabla/set/cadena de Arx en nftables, idempotente (ignora 'ya existe').
 
@@ -880,6 +1128,17 @@ def _nft_setup() -> bool:
     ruleset = _table_listing()
     if ruleset is None:
         return False
+    if _needs_size(ruleset) and time.monotonic() - _migration["tried"] >= MIGRATE_RETRY_S:
+        _migration["tried"] = time.monotonic()   # M2: los de una versión anterior, sin techo (si nft la rechaza, en una hora)
+        try:
+            migrate_block_sets(ruleset)
+        except config.LockTimeout as _err:   # S4/V3: el cerrojo ocupado: el montaje sigue, y se reintenta en el barrido
+            _migration["tried"] = time.monotonic() - MIGRATE_RETRY_S + MIGRATE_DEFER_S   # siguiente, no en cada llamada
+            vitals.swallowed("response._nft_setup", _err)
+        except Exception as _err:  # noqa: BLE001 - la migración nunca deja el montaje a medias
+            vitals.swallowed("response._nft_setup", _err)
+    elif not _needs_size(ruleset) and "table inet arx" in ruleset and _migration_state().exists():
+        migrate_block_sets(ruleset)   # S3: retira el aviso de un rechazo que ya no aplica
     cmds = []
     if "table inet arx" not in ruleset:
         cmds.append(["nft", "add", "table", "inet", "arx"])
@@ -892,11 +1151,11 @@ def _nft_setup() -> bool:
                   "{", "type", "inet_service;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "block_udp",
                   "{", "type", "inet_service;", "flags", "timeout;", "}"]]
-    if "block_ipv4" not in ruleset:
+    if "block_ipv4" not in ruleset:   # M2: con techo de elementos (Arx acota además lo suyo: VERIFIED_ACTIVE_MAX)
         cmds += [["nft", "add", "set", "inet", "arx", "block_ipv4",
-                  "{", "type", "ipv4_addr;", "flags", "timeout;", "}"],
+                  "{", "type", "ipv4_addr;", "flags", "timeout;", "size", f"{_base.NFT_SET_SIZE};", "}"],
                  ["nft", "add", "set", "inet", "arx", "block_ipv6",
-                  "{", "type", "ipv6_addr;", "flags", "timeout;", "}"]]
+                  "{", "type", "ipv6_addr;", "flags", "timeout;", "size", f"{_base.NFT_SET_SIZE};", "}"]]
     # Parejas (origen, puerto) de cada SYN entrante: la PISTA de escaneo la guarda el
     # kernel (incluso contra puertos cerrados, donde no nace socket). La lee
     # sensors.detect_port_scan.
@@ -1045,13 +1304,33 @@ def _nft_setup() -> bool:
                   "meter", "arx_tpq4", "{", "ip", "saddr", "limit", "rate", "over", "50/second", "}", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6", "saddr", "@tarpit6",
                   "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
-    if "arx_tpp4" in ruleset or "arx_tpp6" in ruleset:
+    # El meter de las reglas de antes deja su set (arx_tpp4/6) al quitarlas: mirar «arx_tpp4» en toda la tabla volvía a
+    # lanzar `nft -a list chain` en cada montaje en todo host que venía de 0.1.1.1. Se miran las reglas de input, y el
+    # set que ya no usa ninguna se quita.
+    input_rules = _nft_chain(ruleset, "input")
+    stale = []
+    if "arx_tpp4" in input_rules or "arx_tpp6" in input_rules:
         cmds += _old_tarpit_rules()
+    else:
+        stale = [["nft", "delete", "set", "inet", "arx", name] for name in ("arx_tpp4", "arx_tpp6")
+                 if f"set {name} " in ruleset]
     ok = _run_nft_cmds(cmds)
+    if ok and stale:
+        _run_nft_cmds(stale)   # aparte y sin contar: si no se pudiera quitar, el montaje sigue valiendo
     # 0.1.2 · lim-red (L2-6, L2-7; revisión #1 y #13): lo del propio Arx (marca Y cgroup de su servicio) en cabeza, en
     # su propio lote (si este núcleo no lo admite, lo demás ya está puesto)
     ensure_own_exemption(ruleset)
     return ok
+
+
+def _c2u_empty_in_kernel() -> bool:
+    """¿c2u_peer4 y c2u_peer6 están vacíos? Por netlink (sin proceso); si no se puede saber, no (se sincroniza)."""
+    from arx.modules import nftnl
+    for name in ("c2u_peer4", "c2u_peer6"):
+        els = nftnl.set_elements(name)
+        if els is None or els is nftnl.ABSENT or els:
+            return False
+    return True
 
 
 def sync_c2u_peers() -> bool:
@@ -1071,6 +1350,8 @@ def sync_c2u_peers() -> bool:
                 peers[a.version].add(f"{a} . {_port_of(rv)}")
             except ValueError:
                 continue
+    if not peers[4] and not peers[6] and _c2u_empty_in_kernel():
+        return True   # sin cortes por cuenta y los sets ya vacíos, sin un `nft -f` por barrido
     script = "".join(f"flush set inet arx c2u_peer{v}\n" + (f"add element inet arx c2u_peer{v} {{ {', '.join(sorted(p))} }}\n"
                                                             if p else "") for v, p in peers.items())
     try:
@@ -1114,7 +1395,7 @@ def _old_tarpit_rules() -> list[list[str]]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     cmds = []
-    for line in out.splitlines():
+    for line in textlines(out):
         m = re.search(r"# handle (\d+)\s*$", line)
         if m and re.search(r"\barx_tpp[46]\b", line):
             cmds.append(["nft", "delete", "rule", "inet", "arx", "input", "handle", m.group(1)])
@@ -1155,6 +1436,98 @@ def _run_nft_cmds(cmds: list[list[str]], own: bool = False) -> bool:
     finally:
         if cmds:
             sweepcache.forget(("nft",))
+
+
+SSHSLOW_RATE = "2/minute burst 2 packets"   # conexiones SSH nuevas por origen frenado
+
+
+def _nft_setup_sshslow() -> bool:
+    """R1 (revisión de la pista de respuesta): el freno de SSH por origen. Lo que no cabe ya en el techo de bloqueos
+    automáticos no se queda sin nada: sus conexiones SSH nuevas pasan por un límite por dirección en el núcleo (un set
+    con plazo y techo propios, fuera del de los bloqueos /32). Los puertos de SSH, en un set que se pone al día."""
+    if not _nft_setup():
+        return False
+    listing = _table_listing()
+    if listing is None:
+        return False
+    ports = sorted(p for p in policy.ssh_ports() if isinstance(p, int) and 0 < p < 65536) or [22]
+    script = []
+    for fam in ("4", "6"):
+        if f"set sshslow{fam} " not in listing:
+            script.append(f"add set inet arx sshslow{fam} {{ type ipv{fam}_addr; flags timeout; "
+                          f"size {_base.NFT_SET_SIZE}; }}")
+    if "set sshports " not in listing:
+        script.append("add set inet arx sshports { type inet_service; }")
+    script += ["flush set inet arx sshports", f"add element inet arx sshports {{ {', '.join(map(str, ports))} }}"]
+    if "@sshslow4" not in _nft_chain(listing, "input"):
+        for fam, addr in (("4", "ip"), ("6", "ip6")):
+            script.append(f"add rule inet arx input ct state new tcp dport @sshports {addr} saddr @sshslow{fam} "
+                          f"meter arx_sshs{fam} {{ {addr} saddr limit rate over {SSHSLOW_RATE} }} drop")
+    try:
+        r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    from arx.modules import sweepcache
+    sweepcache.forget(("nft",))
+    return r.returncode == 0
+
+
+def _sshslow_ok6() -> list[str]:
+    """W1: las direcciones IPv6 que nunca comparten el freno de su /64: los orígenes de un acceso que la base conoce, las
+    sesiones de administración recientes (ssh-peers) y lo propio del host (selfnet)."""
+    out = set()
+    try:
+        for ip in set(netmem._known_origins()) | set(selfnet.raw()):
+            c = selfnet.canon(ip)
+            if c and ":" in c and ipaddress.ip_address(c).is_global:
+                out.add(c)
+    except Exception as _err:  # noqa: BLE001 - sin saberlo, el freno del /64 no exime a nadie
+        vitals.swallowed("response._sshslow_ok6", _err)
+    return sorted(out)[:SSHSLOW_OK_MAX]
+
+
+SSHSLOW_OK_MAX = 4096
+
+
+def _nft_setup_sshslow_net() -> bool:
+    """V1/W1: el freno de SSH por /64. Un /64 es de un mismo sitio: quien rota direcciones dentro de él comparte UN límite
+    (la clave del medidor es el /64, no la dirección). Lo legítimo que haya dentro (sshslow_ok6, que se pone al día cada
+    vez) no pasa por ese límite: si no, el atacante se quedaría cada hueco y quien administra apenas entraría. Aparte
+    del freno por dirección: un nft o un kernel que no lo admita no deja al host sin aquel."""
+    if not _nft_setup_sshslow():
+        return False
+    listing = _table_listing()
+    if listing is None:
+        return False
+    script = []
+    if "set sshslow6n " not in listing:
+        script.append(f"add set inet arx sshslow6n {{ type ipv6_addr; flags interval, timeout; "
+                      f"size {_base.NFT_SET_SIZE}; }}")
+    if "set sshslow_ok6 " not in listing:
+        script.append(f"add set inet arx sshslow_ok6 {{ type ipv6_addr; size {SSHSLOW_OK_MAX}; }}")
+    ok = _sshslow_ok6()
+    script += ["flush set inet arx sshslow_ok6"] + ([f"add element inet arx sshslow_ok6 {{ {', '.join(ok)} }}"] if ok else [])
+    chain = _nft_chain(listing, "input")
+    if "@sshslow6n" in chain and "@sshslow_ok6" not in chain:   # la regla de antes, sin la excepción: se cambia
+        try:
+            handles = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
+                                 text=True, timeout=15).stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        for line in textlines(handles):
+            if "@sshslow6n" in line and (m := re.search(r"# handle (\d+)\s*$", line)):
+                script.append(f"delete rule inet arx input handle {m.group(1)}")
+    if "@sshslow_ok6" not in chain:
+        script.append("add rule inet arx input ct state new tcp dport @sshports ip6 saddr @sshslow6n "
+                      "ip6 saddr != @sshslow_ok6 meter arx_sshn6 "
+                      f"{{ ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over {SSHSLOW_RATE} }} drop")
+    try:
+        r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    from arx.modules import sweepcache
+    sweepcache.forget(("nft",))
+    return r.returncode == 0
 
 
 def _nft_setup_net() -> bool:
@@ -1219,7 +1592,7 @@ def _nft_setup_scan() -> bool:
                                          capture_output=True, text=True, timeout=15).stdout or ""
             except (OSError, subprocess.TimeoutExpired):
                 handled = ""
-            for line in (handled or listing).splitlines():
+            for line in textlines((handled or listing)):
                 m = re.search(r"# handle (\d+)\s*$", line)
                 if m and "@scan_block" in line:
                     cmds.append(["nft", "delete", "rule", "inet", "arx", chain, "handle", m.group(1)])

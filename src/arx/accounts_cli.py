@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
-import shutil
 import subprocess
 import sys
 
@@ -122,7 +121,7 @@ def _key_cmd(args, actor: str) -> tuple[bool, str]:
     line = args.key
     if args.key_file:
         try:
-            with open(args.key_file, encoding="utf-8") as f:
+            with open(args.key_file, encoding="utf-8", newline="\n") as f:
                 line = f.readline()
         except OSError as e:
             return False, tr("cannot read {f}: {e}", f=args.key_file, e=type(e).__name__)
@@ -168,7 +167,7 @@ def show_totp(name: str, secret: str) -> None:
     import socket
     uri = totp.uri(secret, f"{name}@{socket.gethostname()}")
     print(tr("\nAdd this account to your authenticator app (Google Authenticator, Microsoft Authenticator…):"))
-    if shutil.which("qrencode") and sys.stdout.isatty():
+    if runcmd.tool("qrencode") and sys.stdout.isatty():
         try:   # el QR es una ayuda: la clave y el enlace salen igual
             runcmd.run(["qrencode", "-t", "ANSIUTF8", uri], check=False, timeout=QR_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):

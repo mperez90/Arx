@@ -11,6 +11,8 @@ de publicación de DevelopDocs). Una distribución que no está aquí queda en �
 """
 from __future__ import annotations
 
+from arx.textio import textlines
+
 OFFICIAL: dict[str, dict[str, str]] = {
     # https://ftp-master.debian.org/keys.html (archive-key-NN, archive-key-NN-security, release-NN)
     "debian": {
@@ -95,11 +97,11 @@ def host_distro(root: str = "") -> str | None:
     """La distribución de este servidor (el ID de /etc/os-release), si es una de las que Arx trae llaves; None si no."""
     for path in (f"{root}/etc/os-release", f"{root}/usr/lib/os-release"):
         try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
                 text = fh.read(65536)
         except OSError:
             continue
-        for line in text.splitlines():
+        for line in textlines(text):
             k, sep, v = line.partition("=")
             if sep and k.strip() == "ID":
                 d = v.strip().strip("\"'").lower()

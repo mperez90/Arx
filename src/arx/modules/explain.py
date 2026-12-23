@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 
 from arx import redact
 from arx.i18n import tr
+from arx.textio import textlines
 
 MAX_INCIDENT_BYTES = 16 * 1024
 MAX_AUTHORS = 3
@@ -247,8 +248,8 @@ def cap_incident(inc: dict) -> dict:
 
 # ── alerta (Telegram/webhook) ────────────────────────────────────────────────
 def _diff_summary(diff: str, n: int) -> list[str]:
-    lines = [ln for ln in diff.splitlines() if ln[:1] in "+-" or ln.strip()][:n]
-    extra = max(0, len(diff.splitlines()) - n)
+    lines = [ln for ln in textlines(diff) if ln[:1] in "+-" or ln.strip()][:n]
+    extra = max(0, len(textlines(diff)) - n)
     if extra:
         lines.append(tr("… (+{n} lines)", n=extra))
     return lines
@@ -527,7 +528,7 @@ def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
         out.append(tr("  file: {path}", path=paint("path", ev["path"])))
     if ev.get("diff"):
         out.append(tr("  what changed:"))
-        out += [f"    {safe_term(ln)}" for ln in ev["diff"].splitlines()[:40]]
+        out += [f"    {safe_term(ln)}" for ln in textlines(ev["diff"])[:40]]
     if (ev.get("count") or 1) > 1:
         out.append(tr("  {n} successive changes in {secs} s (the diff above is the latest state):", n=ev["count"],
                       secs=ev.get("window_s") or 0))
@@ -554,7 +555,7 @@ def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
             out.append(tr("  AI operator: decided «{a}»{how}", a=tr(str(model["action"])),
                           how=tr(" (shadow mode: not executed)") if model.get("shadow")
                           else tr(" (executed)") if model.get("executed") else ""))
-        out += [f"    {safe_term(ln)}" for ln in str(model["analysis"]).splitlines()[:40]]
+        out += [f"    {safe_term(ln)}" for ln in textlines(str(model["analysis"]))[:40]]
     actions = incident.get("actions") or actions_for(incident)
     if actions:
         out.append(tr("  what you can do:"))

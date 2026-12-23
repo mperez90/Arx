@@ -231,7 +231,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                 N_("a domain this service never used: its connection is cut by the behavior profile")),
     "update_check": (0, N_("log and alert"), True,
                      N_("an update many services load: checked first, cut only with an untrusted verdict")),
-    "untrusted_update": (1, N_("confine the service: no outbound network, it keeps running (until you decide)"),
+    "untrusted_update": (1, N_("confine the service: no outbound network, it keeps running (it comes back when the "
+                               "update passes the trust checks; if it fails them, until you decide)"),
                          True, N_("a signed update below the minimum trust: cutting its network stops a backdoor "
                                   "from calling home without stopping the service")),
     "profile_extended": (0, N_("log and alert"), True, N_("Arx keeps observing while it has doubts")),
@@ -286,6 +287,10 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                             N_("code injected into an existing page: taking it out also takes the page down, so it "
                                "is your call")),
     "web_scan": (0, N_("log and alert"), True, N_("a scan of the site is noise until something answers it")),
+    # H21 (campo de rc3): la fuerza bruta SSH repartida por debajo del umbral; lo que se bloquea son sus direcciones
+    "ssh_campaign": (0, N_("log and alert; each address of the campaign with enough proof is blocked on its own"), True,
+                     N_("blocking a whole campaign by its pattern would also cut whoever mistypes a password once: "
+                        "only addresses that already failed several times like the campaign are blocked")),
     "web_attack": (0, N_("log"), True, N_("attack attempts are recorded for that address's story")),
     "landlock_reverted": (0, N_("log and alert"), True,
                           N_("the confinement was removed so the service runs: propose it again later")),
@@ -310,7 +315,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
 
 # la clase del freno de cada tipo que puede llevar una acción automática
 _BRAKE: dict[str, str] = {
-    "listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "net",
+    # M5 (revisión de la pista de respuesta): un puerto nuevo (una puerta trasera) va por su propio camino, y la
+    # inundación (se falsifica con SYN) por el suyo: ninguna de las dos deja sin contener a la otra
+    "listen_ports": "port", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "flood",
     "credential_guessed": "net",
     "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
     "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "attack_tool": "proc",
@@ -341,6 +348,11 @@ _TAGS = {
     "kernel_cover": frozenset({
         "agent_hijack", "data_destruction", "disk_wipe", "gid_elevation", "memory_access", "uid_elevation"
     }),
+    # H15/B4 (revisión de la pista de respuesta): lo que solo se registra para la historia de una dirección; leve y sin
+    # nada que hacer, no va al modelo
+    "record_only": frozenset({
+        "web_attack", "web_scan"
+    }),
     "hold": frozenset({
         "agent_hijack", "attack_tool", "cryptominer", "fileless_exec", "memory_access", "ptrace_attach",
         "reverse_shell"
@@ -356,14 +368,16 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "export_test",
-    "falco", "flow_overflow", "hot_stop", "incident", "incident_group", "integrity_watch_added", "intrusion",
+    "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
+    "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_queue_overflow", "log_rotated", "maintainers_tampered", "manifest_mismatch", "manifest_tamper",
-    "modules_signed", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
+    "modules_signed", "own_memory", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
-    "self_secrets_read", "sensitive_denied", "suid_scope_added", "unverified_change", "valuable_brake",
+    "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
+    "suid_scope_added", "unverified_change", "valuable_brake",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 
@@ -377,6 +391,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "cobred_window_closed", "config_changed", "confinement_lifted", "confinement_restored",
     "console_action_refused", "console_actions", "containment_extended", "crowdsec_off", "crowdsec_on",
     "decided_alone", "detector_failed", "detector_recovered", "disk_full", "disk_low", "disk_recovered",
+    "state_write_failed", "self_rpm_sealed",
     "evidence_hash_only", "evidence_moved", "evidence_neutralized", "evidence_not_neutralized",
     "evidence_overmount_lost", "export_added", "export_gap", "export_removed", "gate_reseal_prepared",
     "guard_restart_hung", "hold_area_stop_slow", "hold_ended", "hold_ended_origin_gone", "hold_ended_orphan",
@@ -386,7 +401,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "notify_result", "operator_action", "operator_block", "orphan_released", "pending_linked", "pidfd_fallback",
     "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten", "quarantine_not_removed",
     "quarantine_restored", "ransomware_recovered", "renew_failed", "repo_keys", "restore_label", "restore_refused",
-    "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_restarted", "self_stopped",
+    "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart", "self_restarted", "self_stopped",
     "self_tamper", "sensor_down", "sensor_recovered", "session_closed", "sigma_imported", "sigma_removed",
     "state_corrupt", "story_step_accepted", "sweep_failed", "sweep_recovered", "telegram_command",
     "tier2_authorized", "tier2_executed", "tier2_superseded", "trust_confirmed", "trusttime_mark",

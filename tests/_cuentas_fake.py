@@ -6,13 +6,13 @@ import base64
 import contextlib
 import hashlib
 import io
-import json
 import os
 import shutil
 import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from arx import accounts, config, ed25519, sshsig, totp  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 KEY = "una frase larga de verdad"
 MKEY = "otra frase distinta y larga"
@@ -71,12 +72,17 @@ class TestKey:
         return "\n".join([sshsig.BEGIN, *(b64[i:i + 70] for i in range(0, len(b64), 70)), sshsig.END])
 
 
+@_fakeproc.isolated
 class _Accounts(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        # el entorno vuelve a como estaba al acabar (si no, la prueba siguiente de otro fichero hereda un directorio
+        # que ya se borró)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.tmp, "s"),
+                                           "ARX_CONFIG_DIR": os.path.join(self.tmp, "c")})
+        env.start()
+        self.addCleanup(env.stop)
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
         os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
         prev = accounts.SCRYPT_N
@@ -103,12 +109,17 @@ class _Accounts(unittest.TestCase):
         return secret, seed
 
 
+@_fakeproc.isolated
 class _Gate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        # el entorno vuelve a como estaba al acabar (si no, la prueba siguiente de otro fichero hereda un directorio
+        # que ya se borró)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.tmp, "s"),
+                                           "ARX_CONFIG_DIR": os.path.join(self.tmp, "c")})
+        env.start()
+        self.addCleanup(env.stop)
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
         os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
         self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
@@ -147,28 +158,33 @@ class _Gate(unittest.TestCase):
         return self.k
 
     def ask(self, req, timeout=None, path=None, limit=None):
+        """Como selfprotect.ask_gate, con el gate de la prueba atendiendo en otro hilo (cabecera y, si lo pide, cuerpo)."""
         if self.k is None:
             return None
         a, b = socket.socketpair()
+        pid = self.pid
+        t = threading.Thread(target=lambda: self._serve(b, pid), daemon=True)
+        t.start()
         try:
-            a.sendall((json.dumps(req) + "\n").encode())
-            with mock.patch.object(selfprotect, "_peer_pid", lambda c: self.pid):
-                self.k._handle(b)
-            data = b""
-            a.settimeout(5)
-            while not data.endswith(b"\n"):
-                data += a.recv(65536)
-            return json.loads(data.decode())
+            a.settimeout(10)
+            return selfprotect.exchange(a, req, 1 << 24)
+        except (OSError, ValueError):
+            return None
         finally:
             a.close()
+            t.join(10)
             b.close()
+
+    def _serve(self, b, pid):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid):
+            self.k._handle(b)
 
     def events(self):
         return [e["action"] for e in self.k.events]
 
     def watch(self, after=0.0):
         """Un repaso del gate, `after` segundos más tarde."""
-        self.k.watch_files(time.time() + after)
+        self.k.watch_files(time.monotonic() + after)
 
     def tampered(self):
         return [e for e in self.k.events if e["action"] == "self_state_tampered"]

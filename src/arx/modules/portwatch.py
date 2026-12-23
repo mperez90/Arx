@@ -113,7 +113,7 @@ def _owner(inode: int) -> dict:
             continue
         info = {"pid": int(pid), "exe": _link(f"{PROC_ROOT}/{pid}/exe") or "?"}
         try:
-            with open(f"{PROC_ROOT}/{pid}/cgroup", encoding="utf-8") as f:
+            with open(f"{PROC_ROOT}/{pid}/cgroup", encoding="utf-8", newline="\n") as f:
                 info["cgroup"] = f.read(512).strip().rsplit("::", 1)[-1][:200]
         except OSError:
             pass

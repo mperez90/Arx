@@ -215,12 +215,14 @@ _ENTRIES = (
     StateFile("logchain.sign", "logchain", shape="bin"),
     StateFile("maintainers.pinned", "selfprotect", shape="bin"),
     StateFile("maturation-hwm.json", "baseline", run_overlay=True),
+    StateFile("memory-restarts.json", "vitals"),   # reinicios por memoria (sobreviven al reinicio)
     StateFile("mode.json", "telegram"),
     StateFile("modguard.json", "modguard"),
     StateFile("net_strikes.json", "response", locked=True, run_overlay=True),
     StateFile("netmemory.json", "response"),
     StateFile("netnew.json", "netnew"),
     StateFile("network_peer.json", "peers"),
+    StateFile("nft-migration.json", "response"),
     StateFile("node.key", "consensus", shape="bin"),
     StateFile("node.x25519", "peers", shape="bin"),
     StateFile("notify_mute.json", "notify"),
@@ -234,6 +236,13 @@ _ENTRIES = (
     StateFile("pkgdebs-dl", "pkgseal", shape="dir"),
     StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
     StateFile("pkgseal.json", "pkgseal"),
+    StateFile("smb-audit.json", "smbwatch"),   # campo rc3 (H4): la propuesta de auditoría de Samba, aplicada o no
+    StateFile("smb-monitors.json", "smbwatch"),   # R7: los monitores de Samba que declaró el operador
+    StateFile("smbprobe.json", "smbprobe"),   # S4: si los rechazos de Samba se cuentan dentro de smbd, y si no, por qué
+    StateFile("release-sums", "repoindex", shape="dir"),   # R2: SHA256SUMS de las publicaciones, solo si verifican
+    StateFile("self-rpm.json", "rpmtrust"),    # N8: la cabecera rpm de una candidata de Arx, sellada al primer uso
+    StateFile("repoindex.json", "repoindex"),  # N4: la fecha del último índice firmado del repositorio de Arx visto
+    StateFile("privwatch-exit.json", "privwatch"),   # revisión A6: las credenciales al parar, para el arranque
     StateFile("profile-gate-last.json", "selfprofile", run_overlay=True),
     StateFile("profile-gate-{}.txt", "selfprofile", shape="text"),
     StateFile("profile-gate.request", "selfprofile"),

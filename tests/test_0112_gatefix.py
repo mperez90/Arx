@@ -24,8 +24,10 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-gatefix-")
 __import__("atexit").register(__import__("shutil").rmtree, _TMP, True)
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import admins, gate, kcover, kguard, selfprotect  # noqa: E402
@@ -203,8 +205,9 @@ class StopSignal(unittest.TestCase):
         gate._stop_on_signals(g)
         self.assertGreaterEqual(g.wake_fd, 0)
         os.kill(os.getpid(), signal.SIGTERM)
-        self.assertTrue(g.stop.wait(2))
         self.assertEqual(g.stop_signal, signal.SIGTERM)
+        self.assertFalse(g.stop.is_set())            # R7a: el manejador solo la apunta
+        self.assertTrue(gate._take_stop_signal(g))   # y el bucle (o el vigía) la hace g.stop
         import select
         r, _, _ = select.select([g.wake_fd], [], [], 2)
         self.assertEqual(r, [g.wake_fd])
@@ -229,7 +232,7 @@ class StopWatch(unittest.TestCase):
             self.g = gate.Gate({}, mode="observe")
         self.g.fd = _devnull()
         self.addCleanup(lambda: os.close(self.g.fd) if self.g.fd >= 0 else None)
-        for name, v in (("STOP_BUDGET_S", 0.2), ("RELEASE_BUDGET_S", 0.2)):
+        for name, v in (("STOP_BUDGET_S", 0.2), ("RELEASE_BUDGET_S", 0.2), ("STOP_TOTAL_S", 0.6)):
             p = mock.patch.object(gate, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -241,8 +244,35 @@ class StopWatch(unittest.TestCase):
         self.exits = []
 
     def test_a_release_that_finishes_is_left_alone(self):
+        self.g.stop.set()
         self.g.release_begun.set()
         self.g.released.set()
+        self.g.finished.set()
+        self.assertTrue(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([], []))
+
+    def test_what_comes_after_the_release_is_watched_too(self):
+        """Revisión de tmpleak (T1): soltados los grupos, nadie vigilaba la espera al escritor ni lo último que se
+        escribe; colgados, systemd mataba con SIGKILL y la unidad quedaba «failed». Ahora el vigía sale a los
+        STOP_TOTAL_S de pedir parar, sin tocar el grupo (ya está suelto): con 0 si lo pidió una señal."""
+        import time
+        self.g.stop_signal = signal.SIGTERM
+        self.g.stop.set()
+        self.g.release_begun.set()
+        self.g.released.set()
+        t0 = time.monotonic()
+        self.assertFalse(gate._watch_stop(self.g, exit_=self.exits.append))
+        took = time.monotonic() - t0
+        self.assertEqual((self.retired, self.exits), ([], [0]))
+        self.assertGreater(took, 0.4)
+        self.assertLess(took, 2.0)
+
+    def test_a_service_that_finishes_in_time_is_left_alone(self):
+        import threading as _t
+        self.g.stop.set()
+        self.g.release_begun.set()
+        self.g.released.set()
+        _t.Timer(0.2, self.g.finished.set).start()
         self.assertTrue(gate._watch_stop(self.g, exit_=self.exits.append))
         self.assertEqual((self.retired, self.exits), ([], []))
 
@@ -320,6 +350,8 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate.Gate, "bpf_poll", rec("bpf_poll")),
                    mock.patch.object(gate.Gate, "loop_once", loop_once),
                    mock.patch.object(selfprotect, "Keeper", Keeper),
+                   mock.patch.object(selfprotect, "gate_places", rec("places")),
+                   mock.patch.object(selfprotect, "wait_places", lambda: True),
                    mock.patch.object(provenance, "system_root", lambda: ""),
                    mock.patch.object(gate, "_sd_notify", lambda m: calls.append(m)),
                    mock.patch.object(gate, "_stop_on_signals", rec("signals")),
@@ -347,6 +379,13 @@ class ServiceOrder(unittest.TestCase):
         self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
         self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
         self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+
+    def test_the_writer_is_done_when_the_service_returns(self):
+        """El escritor esperaba hasta un minuto a despertar y escribía después: en la suite, en el directorio de estado
+        de otra prueba (la CI dejó su temporal a medio borrar); en el servicio, con el proceso ya saliendo."""
+        import threading
+        self.run_service()
+        self.assertEqual([t.name for t in threading.enumerate() if t.name == "arx-gate-writer" and t.is_alive()], [])
 
     def test_a_failure_while_starting_still_releases(self):
         calls = self.run_service(keeper_fails=True)
@@ -554,6 +593,14 @@ class GuardToGate(unittest.TestCase):
         self._ask(k, req, peer=77)
         self.assertEqual(len(told), 1)
         self.assertEqual(len(told[0][0]), 2000)
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import struct
 import subprocess
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 MAX_RULES_BYTES = 2 * 1024 * 1024
 MAX_HEX_JUMP = 1024
@@ -189,7 +189,7 @@ def _parse_strings(sec: str, rule: str) -> dict[str, String]:
     out: dict[str, String] = {}
     anon = 0
     # una cadena por línea; en una regla de una sola línea, cada «$nombre =» empieza otra
-    pieces = [p for line in sec.splitlines() for p in re.split(r"\s(?=\$\w*\s*=)", line)]
+    pieces = [p for line in textlines(sec) for p in re.split(r"\s(?=\$\w*\s*=)", line)]
     for line in pieces:
         if not line.strip():
             continue
@@ -422,7 +422,7 @@ def import_path(path: str) -> list[tuple[str, str | None, int]]:
     out = []
     for f in files:
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 text = fh.read()
             rules = parse(text)
         except (OSError, YaraError) as e:
@@ -455,7 +455,7 @@ def load_rules() -> list[Rule]:
         out = []
         for f in fs:
             try:
-                with open(f, encoding="utf-8", errors="replace") as fh:
+                with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                     out += parse(fh.read())
             except (OSError, YaraError):
                 continue
@@ -474,20 +474,20 @@ def remove(name: str) -> bool:
 # ── en el análisis ───────────────────────────────────────────────────────────
 def _system_yara(path: str) -> list[dict] | None:
     """Con el programa yara instalado, él decide (todo YARA). None si no está o falla."""
-    exe = shutil.which("yara")
+    exe = runcmd.tool("yara")   # el del sistema (SYSTEM_PATH), nunca el primero del PATH del proceso
     fs = files()
     if not exe or not fs:
         return None
     hits = []
     for f in fs:
-        try:
-            r = runcmd.run([exe, "--no-warnings", f, path], capture_output=True, text=True,
-                               timeout=YARA_TIMEOUT_S)
+        try:   # por su ruta y con el entorno mínimo: runcmd.run
+            r = runcmd.run(["yara", "--no-warnings", f, path], capture_output=True, text=True,
+                           timeout=YARA_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if r.returncode != 0:
             return None
-        for line in r.stdout.splitlines():
+        for line in textlines(r.stdout):
             name = line.split(" ", 1)[0]
             if name:
                 hits.append({"rule": f"yara:{name}", "sev": "malicious",

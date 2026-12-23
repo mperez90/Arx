@@ -192,6 +192,10 @@ def _estado() -> str:
                 else tr("observe (the unequivocal is still contained)")),
              tr("Active blocks: {n}", n=len(response._load_blocks())) + (tr(" · ⚠ BRAKE") if response.breaker_tripped() else ""),
              tr("Waiting on your decision: {n}", n=len(pend))]
+    quotas = [q for q in response.exhausted_quotas() if q.get("quota") != "total"]
+    if quotas:   # B3: los cupos de la red agotados en la última hora
+        lines.append(tr("⚠ Hourly quotas used up: ") + ", ".join(
+            f"{response.quota_text(q)} ({q['n']}/{q['limit']})" for q in quotas))
     if locked:
         lines.append(tr("Locked accounts: ") + ", ".join(a["user"] for a in locked))
     return "\n".join(lines)
@@ -315,7 +319,7 @@ def _accounts_day(new: dict, changed: list) -> str:
 def _arx_cpu_s():
     """Segundos de CPU acumulados por el proceso de Arx (utime+stime), aprox.; None si no se puede."""
     try:
-        parts = open("/proc/self/stat", encoding="utf-8").read().rsplit(")", 1)[1].split()
+        parts = open("/proc/self/stat", encoding="utf-8", newline="\n").read().rsplit(")", 1)[1].split()
         clk = os.sysconf("SC_CLK_TCK") or 100
         return round((int(parts[11]) + int(parts[12])) / clk)
     except (OSError, IndexError, ValueError):
@@ -325,7 +329,7 @@ def _arx_cpu_s():
 def _arx_rss_mb():
     """RSS aproximado de Arx (su propio proceso), en MiB; None si no se puede."""
     try:
-        for line in open("/proc/self/status", encoding="utf-8"):
+        for line in open("/proc/self/status", encoding="utf-8", newline="\n"):
             if line.startswith("VmRSS:"):
                 return round(int(line.split()[1]) / 1024)
     except OSError:
@@ -572,7 +576,8 @@ def _mode_path():
 
 
 def set_mode(mode: str) -> None:
-    config.write_json(_mode_path(), {"mode": mode, "at": time.time()})
+    with config.locked_briefly("mode"):   # escribir y anunciarlo al gate, en orden entre procesos
+        config.write_json(_mode_path(), {"mode": mode, "at": time.time()})
 
 
 def effective_enforce(started_with: bool | None) -> bool:

@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 
+from arx import runcmd
 from arx.i18n import tr
 from arx.redact import printable
 
@@ -39,7 +39,7 @@ def run(args: argparse.Namespace) -> int:
         for f, why, n in results:
             print(tr("  ✓ {f}: {n} rule(s)", f=printable(f), n=n) if why is None
                   else tr("  ✗ {f}: {why}", f=printable(f), why=printable(why)))
-        extra = tr(" The yara program is installed: arx scan uses it.") if shutil.which("yara") else ""
+        extra = tr(" The yara program is installed: arx scan uses it.") if runcmd.tool("yara") else ""
         print(tr("{ok} file(s) imported, {bad} rejected.", ok=sum(1 for r in results if r[1] is None),
                  bad=sum(1 for r in results if r[1] is not None)) + extra)
         return 0 if any(r[1] is None for r in results) else 1
@@ -53,7 +53,7 @@ def run(args: argparse.Namespace) -> int:
         return 0
     for f in fs:
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 names = [r.name for r in yara.parse(fh.read())]
         except (OSError, yara.YaraError) as e:
             names = [f"({e})"]

@@ -14,13 +14,15 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _settled, config_read, setUpModule, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class SandboxTests(unittest.TestCase):
     """F6 (Core) — sandbox ESTÁTICO: veredicto sin ejecutar nada."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sandbox
         self.s = sandbox
 
@@ -223,11 +225,12 @@ class SandboxTests(unittest.TestCase):
         self.assertIs(self.s.enrich_finding(other), other)     # no es ejecutable
 
 
+@_fakeproc.isolated
 class ProvenanceTests(unittest.TestCase):
     """Decisión D: se avisa solo de lo que prueba su procedencia; lo demás se contiene."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import provenance
         self.p = provenance
@@ -510,7 +513,7 @@ class DocReviewTests(unittest.TestCase):
     quitar destinos de la lista permitida: la documentación de una versión envenenada la escribe el atacante."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import guard, profile
         self.p, self.g = profile, guard
@@ -570,7 +573,7 @@ class DocReviewTests(unittest.TestCase):
         self.assertIn("UNTRUSTED", sent)
 
     def test_a_human_acceptance_overrides_the_model(self):
-        _isolate()
+        _isolate(self)
         self.s["excluded"] = ["tcp|203.0.113.0/24|4444"]
         self.s["status"] = "watching"
         from arx import config
@@ -623,7 +626,7 @@ class TrustTests(unittest.TestCase):
          "source_version": "5.6.1-1"}
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import trust
         self.t = trust
@@ -673,7 +676,7 @@ class TrustTests(unittest.TestCase):
             def close(self):
                 pass
         with mock.patch.object(self.t, "_cached_deb", lambda f: deb), \
-                mock.patch.object(self.t.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.t, "_conffiles", lambda pkg: set()), \
                 mock.patch.object(self.t.maintenance, "Popen", lambda *a, **k: Proc()):
             c = self.t.check_repository_copy({"package": "acme", "version": "1.0"})
@@ -714,7 +717,7 @@ class TrustTests(unittest.TestCase):
             def close(self):
                 pass
         with mock.patch.object(self.t, "_cached_deb", lambda f: deb), \
-                mock.patch.object(self.t.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.t, "_conffiles", lambda pkg: set()), \
                 mock.patch.object(self.t, "DPKG_CFG_D", cfg_d), \
                 mock.patch.object(self.t, "DPKG_CFG", os.path.join(root, "dpkg.cfg")), \
@@ -766,7 +769,7 @@ class TrustTests(unittest.TestCase):
         def compare(data, rc):
             p = proc(data, rc)
             with mock.patch.object(self.t, "_cached_deb", lambda f: deb), \
-                    mock.patch.object(self.t.shutil, "which", lambda name: "/usr/bin/" + name), \
+                    mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/" + name), \
                     mock.patch.object(self.t, "_conffiles", lambda pkg: set()), \
                     mock.patch.object(self.t.maintenance, "Popen", lambda *a, **k: p):
                 result = self.t.check_repository_copy({"package": "acme", "version": "1.0"})
@@ -970,7 +973,7 @@ class InvestigatorTests(unittest.TestCase):
     F = {"package": "acme", "version": "2.0", "arch": "all", "source": "acme", "source_version": "2.0"}
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import trust
         self.t = trust
         self.d = tempfile.mkdtemp()
@@ -1049,7 +1052,7 @@ class ArxDropinRecognitionTests(unittest.TestCase):
     no puede bastar: el contenido tiene que ser exactamente el de Arx."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import profile, provenance
         self.p, self.v = profile, provenance
 

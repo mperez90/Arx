@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, config, totp  # noqa: E402
 from arx.modules import bpflsm, selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate, code_at  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def disk_secrets():
@@ -193,7 +194,8 @@ class TheKernelRefusesEveryoneButTheGate(unittest.TestCase):
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: calls.append(("-", struct.unpack("<QII", k)[:2]))):
             g.set_files([(2049, 111)])
             g.set_files([(2049, 222)])
-        self.assertEqual(calls, [("+", (111, 2049)), ("-", (111, 2049)), ("+", (222, 2049))])
+        # rev-gatepin8 (G2): primero lo nuevo, después se quita lo viejo (nunca queda un hueco sin guardar)
+        self.assertEqual(calls, [("+", (111, 2049)), ("+", (222, 2049)), ("-", (111, 2049))])
 
     def test_the_kernel_device_number(self):
         st_dev = os.makedev(8, 1)
@@ -255,13 +257,17 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     """Verificación de 0c8abc4, punto 2 (en curso): los cinco programas del conjunto fijado se ensamblan con los
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
-           "map_id": 9}
+           "map_id": 9, "tgid": 10, "i_generation": 11}
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
+        # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
-                 "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK}
+                 "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
+                 "ptrace": bpflsm.PTRACE_MARK,
+                 # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
+                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -301,10 +307,13 @@ class FakeSet:
         self.who = set(e)
 
     def set_files(self, f):
-        self.files = set(f)
+        self.files = {(x[0], x[1]) for x in f}     # (lab de gatepin: con su generación; aquí, solo inodo y dispositivo)
 
-    def add_file(self, d, i):
+    def add_file(self, d, i, gen=0):
         self.files.add((d, i))
+
+    def lists(self, d, i):
+        return (d, i) in self.files
 
     def attempts(self):
         return []
@@ -408,7 +417,12 @@ class V0c8_PinnedSecretsInTheGate(_Held):
             self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})   # no es el servicio
             self.assertEqual(self.adopted, [])
             self.assertTrue(self.k.totp_wait)
-            with self.as_guardian():
+            with self.as_guardian(), mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: None):
+                # revisión gatepin (H1/H2): primero lo prueba (el núcleo lo guarda), después lo adopta
+                r = self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})
+                self.assertEqual(r["why"], "not probed")
+                self.assertTrue(self.ask({"op": "secrets_probe", "path": "/sys/fs/bpf/arx-sec-1",
+                                          "contract": selfprotect.RELAY_CONTRACT})["ok"])
                 r = self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})
             self.assertTrue(r["ok"])
             self.assertFalse(self.k.totp_wait)
@@ -486,12 +500,15 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 50 if p.endswith("/who") and not f else 51), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
                 mock.patch.object(bpflsm, "map_update", lambda fd, k, v: calls.append((fd, k))), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: True), \
+                mock.patch.object(selfprotect, "probe_outsider", lambda path: None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}):
             self.assertEqual(selfprotect.secrets_handover({"started": 5.0, "totp_wait": True}), [])
         self.assertEqual(calls, [(50, bpflsm.who_key(600, bpflsm.ROLE_GATE, 4000))])
-        self.assertEqual(told[0]["op"], "secrets_handover")
-        self.assertEqual(told[0]["path"], "/sys/fs/bpf/arx-sec-9")
+        self.assertEqual([t["op"] for t in told if t["op"] != "secrets_state"],
+                         ["secrets_probe", "secrets_handover"])   # revisión gatepin (H1/H2)
+        self.assertEqual(told[1]["path"], "/sys/fs/bpf/arx-sec-9")
 
     def test_a_gate_with_foreign_lines_in_its_unit_gets_nothing(self):
         with mock.patch.object(selfprotect, "_main_pid", lambda u: 600), \
@@ -529,7 +546,8 @@ class V0c8_TheRelayIsQuick(_Held):
         self.k.totp_wait = True
         st = self.ask({"op": "secrets_state"})
         self.assertEqual(st, {"totp_wait": True, "why": None, "started": self.k.started,
-                              "accounts": selfprotect._accounts_print(self.k.accts)})
+                              "accounts": selfprotect._accounts_print(self.k.accts),
+                              "set": None, "registered": None})   # lab de gatepin: qué conjunto tiene y si sigue en él
 
     def test_the_relay_hands_over_and_leaves_the_alert_to_the_sweep(self):
         tried = []
@@ -548,6 +566,7 @@ class V0c8_TheRelayIsQuick(_Held):
         self.assertNotIn("wait_told", selfprotect._gate_seen)
 
 
+@_fakeproc.isolated
 class V0c8_TheGuardiansOwnFanotifyReadIsNotAnAttack(_Isolated):
     """Lab de totp-gate: el vigía de ransomware del guardián (fanotify) recibe un descriptor de cada fichero escrito;
     el del fichero de los secretos se lo niega el núcleo. Sin aviso por eso; el de cualquier otro, crítico."""
@@ -725,15 +744,16 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
-        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied"})
+        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode"})   # tmpleak5
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
-        import struct as st
-        maps = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
-        code = bpflsm.sec_map_program(V0c8_ThePinnedSetAssembles.OFF, maps)
-        loads = [st.unpack_from("<i", code, i + 4)[0] for i in range(0, len(code), 8)
-                 if code[i] == 0x18 and (code[i + 1] >> 4) == bpflsm.BPF_PSEUDO_MAP_FD]
-        self.assertNotIn(maps["occupied"], loads)
+        """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para
+        leer)."""
+        sys.path.insert(0, os.path.dirname(__file__))
+        from test_0112_gatepin import SetMapGuard
+        g = SetMapGuard()
+        for value in (1, bpflsm.IDS_ANY_FD):
+            self.assertEqual(g.decide(value, write=True, vacant=True, registered=False), "deny", value)
 
     def test_a_set_whose_maps_programs_can_write_is_not_adopted(self):
         infos = {n: {"id": i, "key": ks, "value": vs, "flags": 0}
@@ -781,6 +801,7 @@ class C0d_ASealedFileThatDoesNotOpenIsNeverOverwritten(_Held):
         self.assertIn("TPM", f[0]["detail"])
 
 
+@_fakeproc.isolated
 class C0d_ASeedRecoveryIsTheWayOutWithoutARestart(_Held):
     """Verificación de c0dbcc0 (media): un admin legítimo (ventana, parar el guardián, reiniciar el gate) dejaba los
     códigos inservibles hasta reiniciar. Rehacer el código con las 12 palabras y la clave (comprobadas en el gate) es

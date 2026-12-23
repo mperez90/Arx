@@ -12,7 +12,11 @@ import os
 import shutil
 
 os.environ["ARX_LANG"] = "es"
-os.environ["ARX_PIDFD"] = "0"
+from unittest import mock  # noqa: E402
+# Que ninguna prueba de este módulo abra un pidfd de verdad sobre un pid inventado, solo mientras corren sus
+# pruebas (setUpModule y tearDownModule): unittest importa todos los módulos antes de correr ninguno, y lo puesto
+# aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_PIDFD": "0"})
 
 import signal
 import sys
@@ -22,10 +26,17 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import procsig  # noqa: E402
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -37,7 +48,7 @@ def _isolate():
 class ReloadWithoutSystemd(unittest.TestCase):
 
     def setUp(self):
-        d = _isolate()
+        d = _isolate(self)
         from arx.modules import proposals
         self.p = proposals
         self.pidfile = os.path.join(d, "sshd.pid")
@@ -47,7 +58,7 @@ class ReloadWithoutSystemd(unittest.TestCase):
         def send(pid, sig, birth=None, exe=None, uid=None):
             self.sent.append((pid, sig, {k: v for k, v in (("birth", birth), ("exe", exe)) if v is not None}))
             return True
-        for obj, name, value in ((proposals, "SSHD_PIDFILE", self.pidfile), (proposals.shutil, "which", lambda c: None),
+        for obj, name, value in ((proposals, "SSHD_PIDFILE", self.pidfile), (runcmd, "tool", lambda c: None),
                                  (procsig, "send", send), (os, "kill", lambda pid, sig: self.os_kill.append((pid, sig))),
                                  (procsig, "exe_of", lambda pid: self.procs.get(pid, (None,))[0]),
                                  (procsig, "birth_of", lambda pid: self.procs[pid][1] if pid in self.procs else None),
@@ -132,7 +143,7 @@ class ReloadWithoutSystemd(unittest.TestCase):
 
         class R:
             returncode = 0
-        with mock.patch.object(self.p.shutil, "which", lambda c: "/usr/bin/systemctl"), \
+        with mock.patch.object(runcmd, "tool", lambda c: "/usr/bin/systemctl"), \
                 mock.patch.object(self.p.subprocess, "run", lambda argv, **k: calls.append(argv) or R()):
             self.assertTrue(self.p._reload_sshd())
         self.assertEqual(calls[0][:2], ["systemctl", "reload"])
@@ -142,6 +153,9 @@ class ReloadWithoutSystemd(unittest.TestCase):
 class AnIdentityIsRequired(unittest.TestCase):
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         os.environ["ARX_PIDFD"] = "0"
         self.sent = []
         patch = mock.patch.object(os, "kill", lambda pid, sig: self.sent.append((pid, sig)))
@@ -164,6 +178,14 @@ class AnIdentityIsRequired(unittest.TestCase):
         with mock.patch.object(procsig, "matches", lambda pid, **k: True):
             self.assertIsNotNone(procsig.acquire(4242, uid=0))
             self.assertIsNotNone(procsig.acquire(4242, birth=0))
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

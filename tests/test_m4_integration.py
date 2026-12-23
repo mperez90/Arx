@@ -26,7 +26,13 @@ from arx import i18n  # noqa: E402
 ORIGIN = "203.0.113.7"
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -123,7 +129,7 @@ class SealedIdentities(unittest.TestCase):
     """Las claves y CA que el `authorized_keys` SELLADO de una cuenta autoriza, y que siguen autorizando."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import integrity
         self.i = integrity
         self.home = os.path.join(self.d, "home", "ana")
@@ -219,7 +225,7 @@ class _Base:
     stub_session = True  # sin logind real: la búsqueda de la sesión se prueba aparte
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import guard, integrity, response, sensors
         self.g, self.i, self.r, self.s = guard, integrity, response, sensors
         self.home = os.path.join(self.d, "home", "ana")
@@ -462,6 +468,7 @@ class ModelAndAlertsStayAsTheyWere(_Base, unittest.TestCase):
         st = self.r.load_findings()
         for e in st.values():
             e["first_seen"] = "2020-01-01T00:00:00+00:00"
+            e["days"] = proposals.MIN_DAYS   # H5: días distintos, no barridos
         self.r._save_findings(st)
         self.assertEqual([p for p in proposals._repeat_proposals() if p["kind"] == "normalize"], [])
         # y la misma entrada, siendo de otro tipo, sí se propondría: la exclusión es lo que la calla
@@ -558,7 +565,7 @@ class SessionOfALogin(_Base, unittest.TestCase):
 class AuthLogFindingsCarryTheirAccess(unittest.TestCase):
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(self.d, "auth.log")

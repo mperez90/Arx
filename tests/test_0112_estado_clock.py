@@ -126,8 +126,9 @@ class Jumps(Base):
         real = self.clock.wall
         self.block("198.51.100.20", 60)                         # con la hora buena, antes del reinicio
         for k in range(response.MAX_TIER1_PER_HOUR):            # el freno, lleno por un ataque
-            response._note_action(now=self.clock.dt, finding={"kind": "auth_bruteforce",
-                                                              "target": {"ip": f"203.0.113.{k}"}})
+            # H3 (campo de rc3): el techo total es el de lo local; un bloqueo /32 verificado va en su cupo propio
+            response._note_action(now=self.clock.dt, finding={"kind": "unexpected_exec",
+                                                              "target": {"unit": f"u{k}.service"}})
         response.note_clock()
         self.clock.tick(60)
         response.note_clock()
@@ -176,8 +177,8 @@ class Jumps(Base):
 
     def test_the_brake_is_neither_emptied_nor_stuck_by_a_jump(self):
         f = {"kind": "port_scan", "target": {"ip": "198.51.100.10"}}
-        for _ in range(response.CLASS_LIMIT["net"]):
-            response._note_action(self.clock.dt, finding={"kind": "auth_bruteforce", "target": {"ip": "198.51.100.9"}})
+        for _ in range(response.CLASS_LIMIT["scan"]):   # H3: los escaneos, en su cupo propio
+            response._note_action(self.clock.dt, finding={"kind": "port_scan", "target": {"ip": "198.51.100.9"}})
         response.note_clock()
         self.clock.jump(3 * 3600)
         self.loop(5)

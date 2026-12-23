@@ -26,7 +26,13 @@ from arx import i18n  # noqa: E402
 import _settled  # noqa: E402
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -47,7 +53,7 @@ class _Sshd(unittest.TestCase):
     """Un /etc/ssh de mentira, y `sshd -T` como una función que se cuenta."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import integrity
         self.i = integrity
         self.ssh = os.path.join(self.d, "etc", "ssh")
@@ -217,13 +223,13 @@ class SshdTRuns(unittest.TestCase):
     """`sshd -T` de verdad (el subproceso), con un fallo de cualquier tipo = None."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import integrity
         self.i = integrity
 
     def test_it_returns_the_text_on_success(self):
         out = types.SimpleNamespace(returncode=0, stdout="port 22\n", stderr="")
-        with mock.patch("shutil.which", lambda n: "/usr/sbin/sshd"), \
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/sshd"), \
                 mock.patch("subprocess.run", return_value=out) as run:
             self.assertEqual(self.i._sshd_T(), "port 22\n")
         self.assertEqual(run.call_args.args[0], ["/usr/sbin/sshd", "-T"])
@@ -231,11 +237,11 @@ class SshdTRuns(unittest.TestCase):
 
     def test_a_failure_is_none(self):
         bad = types.SimpleNamespace(returncode=255, stdout="", stderr="Missing privilege separation directory")
-        with mock.patch("shutil.which", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", return_value=bad):
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", return_value=bad):
             self.assertIsNone(self.i._sshd_T())
-        with mock.patch("shutil.which", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", side_effect=OSError):
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", side_effect=OSError):
             self.assertIsNone(self.i._sshd_T())
-        with mock.patch("shutil.which", lambda n: None), mock.patch("os.path.exists", lambda p: False):
+        with mock.patch("arx.runcmd.tool", lambda n: None), mock.patch("os.path.exists", lambda p: False):
             self.assertIsNone(self.i._sshd_T())
 
 
@@ -425,7 +431,7 @@ class AnUpgradeAdoptsTheCaFiles(unittest.TestCase):
     """Al actualizar a una versión que vigila `ssh_ca`, la CA que ya estaba no es un hallazgo crit: se adopta y se dice."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import baseline, guard, integrity, response
         self.b, self.g, self.i, self.r = baseline, guard, integrity, response
         self.ca = os.path.join(self.d, "ca.pub")
@@ -457,7 +463,7 @@ class SshdExecutables(unittest.TestCase):
     """Qué binarios escriben de verdad las líneas de sshd: los del paquete y los compilados dentro de sshd."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.bin = os.path.join(self.d, "usr", "sbin")
@@ -551,7 +557,7 @@ class SshdExecutables(unittest.TestCase):
 class JournalOnlyTrustsSshdItself(unittest.TestCase):
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.calls = []
@@ -563,7 +569,7 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
 
         socket = os.path.join(self.d, "journal-socket")
         open(socket, "w").close()
-        for p in (mock.patch("shutil.which", lambda n: "/usr/bin/" + n),
+        for p in (mock.patch("arx.runcmd.tool", lambda n: "/usr/bin/" + n),
                   mock.patch.object(self.s, "JOURNAL_SOCKET", socket),
                   mock.patch("subprocess.run", run),
                   mock.patch.object(self.s, "sshd_exes_filter", lambda: ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"])):
@@ -578,12 +584,13 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
         self.s._journal_sshd_lines()                  # la segunda: lee
         for argv in self.calls:
             self.assertIn("_COMM=sshd", argv)
-            self.assertTrue(all(not a.startswith("_EXE=") for a in argv))   # el emisor se fija por entrada, no en la consulta
+            # el emisor de sshd se fija por entrada, no en la consulta (campo rc3: Samba va en su propio grupo, por _EXE)
+            self.assertTrue(all(not a.startswith("_EXE=") or a[5:] in self.s.SMBD_EXES for a in argv))
 
     def test_without_a_filter_it_is_what_it_was(self):
         with mock.patch.object(self.s, "sshd_exes_filter", lambda: None):
             self.s._journal_sshd_lines()
-        self.assertTrue(all(not a.startswith("_EXE=") for argv in self.calls for a in argv))
+        self.assertTrue(all(not a.startswith("_EXE=") or a[5:] in self.s.SMBD_EXES for argv in self.calls for a in argv))
         self.assertTrue(any("_COMM=sshd" in argv for argv in self.calls))
 
     def test_the_history_that_teaches_the_baseline_is_filtered_the_same_way(self):

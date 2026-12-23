@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import config  # noqa: E402
 from arx.export import schema  # noqa: E402
 from arx.modules import response, sigma  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 CURL = """title: Download to /tmp and pipe   # un comentario
 id: 0b0b7a2c-0000-4000-8000-000000000001
@@ -154,8 +155,12 @@ detection:
             self.assertIn(why, str(cm.exception))
 
 
+@_fakeproc.isolated
 class Store(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")

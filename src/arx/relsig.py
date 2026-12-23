@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+from arx.textio import textlines, textread
 
 NAMESPACE = "arx-release"
 CTX = "arx-release-v1"
@@ -44,7 +45,7 @@ def read_maintainers(text: str) -> list[str]:
     """Los base64 de las llaves del fichero (solo las que sshsig sabe verificar)."""
     from arx import sshsig
     out = []
-    for line in (text or "").splitlines():
+    for line in textlines((text or "")):
         parts = line.split("#", 1)[0].split()
         if len(parts) >= 2 and parts[0] in sshsig.KEY_TYPES:
             out.append(parts[1])
@@ -53,7 +54,7 @@ def read_maintainers(text: str) -> list[str]:
 
 def _read_text(path) -> str | None:
     try:
-        with open(path, encoding="ascii", errors="replace") as f:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
             return f.read(64 * 1024)
     except OSError:
         return None
@@ -142,6 +143,21 @@ def _record_pin(kind: str, text: str, detail: str, sev: str = "info", sig: str |
     _write_copy(text)
 
 
+# la copia que un gate que manda aún no reconoció (no escrita) y la que había en disco cuando quedó pendiente (S3: solo
+# esa, la anterior conocida, no cuenta como manipulada mientras tanto)
+_unsaid_copy: dict = {"text": None, "prev": None}
+
+
+def retry_pending() -> bool | None:
+    """La copia que el gate no tomó la vez anterior, otra vez (revisión T1: el barrido la pide antes de avisar). None si
+    no queda nada pendiente; si no, si se escribió."""
+    text = _unsaid_copy["text"]
+    if text is None:
+        return None
+    _write_copy(text)
+    return _unsaid_copy["text"] is None
+
+
 def _write_copy(text: str) -> None:
     """La copia fijada (maintainers.pinned) la escribe el guardián, y se lo dice al gate: un cambio en un fichero vigilado
     que no hace el guardián es un aviso crítico. Otra orden de arx se queda con el registro y su memoria."""
@@ -150,13 +166,22 @@ def _write_copy(text: str) -> None:
         return
     p = _pinned_path()
     try:
+        from arx import accounts
+        digest = hashlib.sha256(text.encode("ascii")).hexdigest()
+        # antes, la huella: el gate lo reconoce aunque el anuncio de después llegue tarde. Si un gate que manda no la
+        # toma, no se escribe: queda pendiente y lo vuelve a intentar la consulta siguiente (pinned)
+        if accounts.announce_intent("maintainers", digest) == "wait":
+            if _unsaid_copy["text"] is None:   # la del disco, la de cuando quedó pendiente (no la de cada reintento)
+                _unsaid_copy["prev"] = _read_text(p)
+            _unsaid_copy["text"] = text
+            return
+        _unsaid_copy.update(text=None, prev=None)
         tmp = p.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="ascii") as f:
             f.write(text)
         os.replace(tmp, p)
-        from arx import accounts
-        accounts.announce("maintainers", sha256=hashlib.sha256(text.encode("ascii")).hexdigest())
+        accounts.announce("maintainers", sha256=digest)
     except Exception:  # noqa: BLE001 - el registro manda; el fichero es una copia
         pass
 
@@ -172,6 +197,10 @@ def pinned(record: bool = True) -> dict:
     except Exception:  # noqa: BLE001 - sin registro legible: la copia, si la hay
         logged = None
     copy = _read_text(_pinned_path())
+    pending = _unsaid_copy["text"]
+    if pending is not None:   # lo que el gate no tomó la vez anterior: otra vez, antes de comparar
+        _write_copy(pending)
+        copy = _read_text(_pinned_path())
     anchor = (logged or {}).get("text") or None
     if anchor is None and copy and read_maintainers(copy):
         anchor = copy          # anotado, pero el registro ya no lo tiene a mano (lo dice la verificación del registro)
@@ -190,7 +219,9 @@ def pinned(record: bool = True) -> dict:
     state = "ok"
     if logged and logged.get("incoherent"):
         state, why = "tampered", "the chained log holds pins or rotations that do not follow from the first one"
-    if copy is not None and logged and copy != logged.get("text"):
+    waiting = _unsaid_copy["text"] is not None and _unsaid_copy["text"] == logged.get("text") \
+        and copy == _unsaid_copy["prev"] if logged else False   # la nueva, sin escribir: en disco sigue la anterior
+    if copy is not None and logged and copy != logged.get("text") and not waiting:
         state, why = "tampered", "the pinned copy is not the one in the chained log"
     if disk != anchor:
         sig = _read_text(ROTATION_SIG) or ""
@@ -357,13 +388,27 @@ def parse_statement(raw: bytes) -> tuple[dict, bytes] | None:
     return st, canonical(st)
 
 
+def _kind(path: str) -> str | None:
+    """«deb», «rpm» u otro (None): del nombre, o de la copia de una sola lectura del paquete (revisión gatepin N4: su
+    ruta es la de un memfd, sin extensión)."""
+    try:
+        from arx.modules import upgrade_permit
+        snap = upgrade_permit.snap_of(path)
+        if snap is not None:
+            return snap.kind
+    except Exception:  # noqa: BLE001
+        pass
+    return "deb" if path.endswith(".deb") else "rpm" if path.endswith(".rpm") else None
+
+
 def matches(st: dict, path: str) -> str | None:
     """El nombre del artefacto de la declaración que es este fichero, o None."""
-    if path.endswith(".deb"):
+    kind = _kind(path)
+    if kind == "deb":
         d = deb_digest(path)
         return next((n for n, a in st["artifacts"].items() if isinstance(a, dict) and d and a.get("deb_sha256") == d),
                     None)
-    if path.endswith(".rpm"):
+    if kind == "rpm":
         d = rpm_digests(path)
         return next((n for n, a in st["artifacts"].items() if isinstance(a, dict) and d
                      and a.get("header_sha256") == d["header_sha256"] and a.get("payload_sha256") == d["payload_sha256"]),
@@ -422,32 +467,71 @@ def _cache_dir():
     return config.state_dir() / "release-statements"
 
 
+_STATEMENT_HW = [True]   # lo que se guarda en la caché, firmado con una llave FIDO2 (las pruebas usan llaves de fichero)
+
+
 def statement_for(version: str, fetch: bool = True) -> tuple[bytes, str] | None:
     """(declaración, firma) de una versión: de la caché de Arx o de Pages (donde la publica la CI). Lo que se baja no se
     cree por venir de ahí: quien llama lo verifica con las llaves del mantenedor. None si no la hay."""
+    return statement_status(version, fetch)[1]
+
+
+def statement_status(version: str, fetch: bool = True) -> tuple[str, tuple[bytes, str] | None]:
+    """(«found» | «absent» | «unknown», (declaración, firma) o None). «absent»: Pages contestó que esa versión no tiene
+    declaración (404) y el índice firmado del repositorio (repoindex, N4) dice que no está publicada; «unknown»: no se
+    pudo preguntar, o el índice no se pudo verificar (sin red, Pages bloqueado, una respuesta que no es una
+    declaración) o no se preguntó (`fetch=False` sin nada en la caché). A3 (revisión): solo «absent» permite decir que
+    una versión no está firmada; lo demás no prueba nada.
+    B3 (revisión): a la caché va solo lo que verifica con las llaves del mantenedor fijadas; lo que no, se devuelve (quien
+    llama lo verifica y lo rechaza) pero no se guarda, y una copia de la caché que ya no verifica se vuelve a bajar."""
     if not re.fullmatch(r"[0-9][0-9A-Za-z.~+:-]{0,40}", str(version or "")):
-        return None
+        return "unknown", None
     d = _cache_dir()
     p, ps = d / f"{version}.json", d / f"{version}.json.sig"
     try:
-        return p.read_bytes()[:MAX_STATEMENT], ps.read_text(encoding="ascii")[:16384]
+        cached = p.read_bytes()[:MAX_STATEMENT], textread(ps, encoding="ascii")[:16384]
     except OSError:
-        pass
+        cached = None
+    if cached is not None and (_verifies(*cached) or not fetch):
+        return "found", cached
     if not fetch:
-        return None
+        return "unknown", None
+    import urllib.error
     import urllib.request
+    got = []
     try:
-        got = []
         for name in (f"{version}.json", f"{version}.json.sig"):
             req = urllib.request.Request(RELEASES_URL + name, headers={"User-Agent": "arx"})
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:   # https fijo; se verifica después
                 got.append(r.read(MAX_STATEMENT + 1))
-        if len(got[0]) > MAX_STATEMENT or parse_statement(got[0]) is None:
-            return None
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        p.write_bytes(got[0])
-        ps.write_bytes(got[1][:16384])
-        return got[0], got[1][:16384].decode("ascii", "replace")
-    except Exception:  # noqa: BLE001 - sin red o sin declaración: None (quien llama decide, cerrado)
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code != 404 or got:
+            return "unknown", None
+        # N4 (revisión): un 404 lo puede fingir root (/etc/hosts y una CA propia); «absent» solo si el índice firmado
+        # del repositorio de Arx dice que esa versión no está publicada
+        from arx import repoindex
+        return ("absent" if repoindex.published(version) is False else "unknown"), None
+    except Exception:  # noqa: BLE001 - sin red: no se sabe
+        return "unknown", None
+    if len(got[0]) > MAX_STATEMENT or parse_statement(got[0]) is None:
+        return "unknown", None
+    pair = got[0], got[1][:16384].decode("ascii", "replace")
+    if _verifies(*pair):
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            p.write_bytes(pair[0])
+            ps.write_bytes(got[1][:16384])
+        except OSError:
+            pass
+    return "found", pair
 
+
+def _verifies(raw: bytes, sig: str) -> bool:
+    parsed = parse_statement(raw)
+    if parsed is None:
+        return False
+    try:
+        keys = load_maintainers()
+    except Exception:  # noqa: BLE001
+        keys = []
+    return bool(keys) and verify_signature(parsed[1], sig, keys, hardware=_STATEMENT_HW[0]) is not None

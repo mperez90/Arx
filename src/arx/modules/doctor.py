@@ -27,6 +27,7 @@ from pathlib import Path
 
 from arx import __version__, config, redact, runcmd
 from arx.i18n import tr
+from arx.textio import textlines, textread
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 SYMBOL = {OK: "✓", WARN: "⚠", FAIL: "✗"}
@@ -48,7 +49,7 @@ def _run(argv: list[str], timeout: float = 8) -> tuple[int, str] | None:
     """(código, salida) de una orden del sistema, en inglés y sin shell. None si no se pudo ejecutar."""
     try:
         r = runcmd.run(argv, capture_output=True, text=True, timeout=timeout, errors="replace",
-                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                           env={"LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.returncode, r.stdout or ""
@@ -60,7 +61,7 @@ def _now() -> datetime:
 
 def _uptime_s() -> float | None:
     try:
-        return float(Path("/proc/uptime").read_text().split()[0])
+        return float(textread(Path("/proc/uptime")).split()[0])
     except (OSError, ValueError, IndexError):
         return None
 
@@ -111,7 +112,7 @@ def _show(unit: str, *props: str) -> dict | None:
     out = _run(argv)
     if out is None or out[0] != 0:
         return None
-    return {k: v for k, _, v in (line.partition("=") for line in out[1].splitlines())}
+    return {k: v for k, _, v in (line.partition("=") for line in textlines(out[1]))}
 
 
 def _systemd() -> bool:
@@ -270,6 +271,7 @@ def check_vitals(c: dict) -> dict:
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
         return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
+    v = vitals.with_live_memory(v)   # la memoria de su cgroup, leída ahora
     bad, warn = vitals.problems(v)
     try:   # 05-B R7: lo que el gate apartó sin decir nada (lo guarda en su estado)
         gate_silenced = gate.status().get("silenced")
@@ -286,8 +288,11 @@ def check_vitals(c: dict) -> dict:
     bad += net
     if bad:
         disk = (v.get("disk") or {})
+        mem_bad = bool(vitals.memory_problems(v.get("memory"))[0])
         fix = tr("free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and "
                  "writes it when there is room") if disk.get("full") else \
+            tr("Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile "
+               "--memory --seconds 3600") if mem_bad else \
             tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx")
         return _check("vitals", FAIL, " · ".join(bad + warn), fix)
     if warn:
@@ -316,7 +321,7 @@ def _net_watch_problems(w: dict) -> list[str]:
 # ── 5. auditd ────────────────────────────────────────────────────────────────
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
-    if not shutil.which("auditctl"):
+    if not runcmd.tool("auditctl"):
         return _check("auditd", FAIL, tr("auditd is not installed: install it and Arx also sees who opens identity files, canaries and denied reads"),
                       "sudo dnf install audit" if pkgdb.backend() == "rpm" else "sudo apt-get install auditd")
     if _systemd():
@@ -365,7 +370,7 @@ def check_auditd(c: dict) -> dict:
 
 def _audit_lag(log: str) -> int | None:
     try:
-        saved = json.loads((config.state_dir() / "audit-tail.json").read_text())
+        saved = json.loads(textread((config.state_dir() / "audit-tail.json")))
         size = os.stat(log)
         if (int(saved["dev"]), int(saved["ino"])) != (size.st_dev, size.st_ino):
             return None  # rotado: lo lee el lector en su siguiente vuelta
@@ -453,8 +458,11 @@ def check_self(c: dict) -> dict:
         return _check("self", WARN, tr("Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed"),
                       "sudo arx service install")
     parts = [tr("units sealed and intact")]
-    parts.append(tr("files match their package") if service._runs_from_package()
-                 else tr("file check skipped: this is not the packaged copy"))
+    if any(f.get("kind") == "self_unsigned_build" for f in findings) and service.host_pkg_kind() == "rpm":
+        parts.append(tr("files compared with the rpm header Arx sealed when it first ran this build"))
+    else:
+        parts.append(tr("files match their package") if service._runs_from_package()
+                     else tr("file check skipped: this is not the packaged copy"))
     if _systemd() and os.path.exists(REVIVE_TIMER):
         out = _run(["systemctl", "is-active", "arx-revive.timer"])
         if out is None or out[1].strip() != "active":
@@ -697,6 +705,46 @@ def _missing_key_sets() -> list[str] | None:
     return [k for k in KEY_SETS if k not in names]
 
 
+def _tool_effects() -> dict[str, str]:
+    """Lo que Arx deja de hacer sin cada programa del sistema que usa (para decirlo si solo está fuera de SYSTEM_PATH)."""
+    return {
+        "docker": tr("the containers are not inspected"),
+        "nft": tr("no blocks nor confinement in the firewall"),
+        "auditctl": tr("no kernel audit rules"),
+        "ausearch": tr("the kernel audit log is not read"),
+        "sshd": tr("the SSH settings are neither checked nor proposed"),
+        "sudo": tr("what sudo grants is read from sudoers only"),
+        "zfs": tr("no recovery snapshots of ZFS"),
+        "zpool": tr("the ZFS pools are not checked"),
+        "btrfs": tr("no recovery snapshots of Btrfs"),
+        "lvcreate": tr("no recovery snapshots of LVM"),
+        "yara": tr("arx scan uses its own YARA engine"),
+        "osqueryi": tr("osquery is not queried"),
+        "ufw": tr("ufw is not used for blocks"),
+        "journalctl": tr("the journal is not read"),
+        "systemctl": tr("services are not managed"),
+        "arx": tr("Arx runs itself with its own Python interpreter instead (python -m arx.cli)"),
+    }
+
+
+OUTSIDE_PLACES = "/usr/local/sbin:/usr/local/bin:/snap/bin:/opt/bin"
+
+
+def outside_tools() -> list[tuple[str, str, str]]:
+    """[(programa, dónde está, qué deja de hacer Arx)] de lo que Arx usa y no está en las carpetas del sistema
+    (runcmd.SYSTEM_PATH) pero sí fuera: en el PATH del proceso, /usr/local, /snap/bin u /opt/bin. Arx no lo ejecuta
+    desde ahí (un programa de esas carpetas se podría poner delante del del sistema)."""
+    places = os.pathsep.join([OUTSIDE_PLACES, os.environ.get("PATH", "")])
+    out = []
+    for name, effect in _tool_effects().items():
+        if runcmd.tool(name):
+            continue
+        where = shutil.which(name, path=places)
+        if where:
+            out.append((name, where, effect))
+    return out
+
+
 def check_host(c: dict) -> dict:
     from arx.modules import guard
     parts, statuses, fixes = [], [OK], []
@@ -743,6 +791,13 @@ def check_host(c: dict) -> dict:
                 parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
                 statuses.append(FAIL if enforce else WARN)
                 fixes.append(tr("the guard rebuilds it within one sweep:  sudo systemctl restart arx"))
+            from arx.modules import response as _resp
+            if (mig := _resp.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
+                parts.append(tr("the block sets could not be rebuilt with their element ceiling ({tries} tries, last "
+                                "{at}): {error}", tries=mig.get("tries") or 1, at=str(mig.get("at") or "?")[:16],
+                                error=str(mig.get("error") or "?")[:200]))
+                statuses.append(WARN)
+                fixes.append(tr("Arx retries every hour; send this line to support if it keeps failing"))
     cgroup2 = os.path.exists(CGROUP2_MARK)
     parts.append(tr("cgroup v2") if cgroup2 else tr("cgroup v1 (per-service rules need v2)"))
     if not cgroup2:
@@ -764,6 +819,39 @@ def check_host(c: dict) -> dict:
     o2 = safepath.openat2_status()
     parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
                  else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
+    for path in runcmd.untrusted_env_files():   # el proxy o el idioma de un fichero que no es solo de root: fuera
+        target = runcmd.root_link(path)
+        if target:   # R4 (rev-sudopath4): un enlace de root (un /etc hecho de enlaces, NixOS): a salvo, pero se dice
+            parts.append(tr("{file} is a link (to {target}): Arx does not follow links to take the proxy or the "
+                            "language, so it uses neither; that whole path is root's, so on a system whose /etc is "
+                            "made of links (NixOS) this is expected", file=path, target=target))
+            statuses.append(WARN)
+            fixes.append(tr("nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file "
+                            "of root", file=path))
+            continue
+        parts.append(tr("{file} is not only root's: Arx does not take the proxy nor the language from it", file=path))
+        statuses.append(WARN)
+        fixes.append(tr("sudo chown root:root {file} && sudo chmod go-w {file}", file=path))
+    from arx.modules import service
+    mine = service.install_writers()
+    if mine:      # B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro
+        parts.append(tr("others than root can write Arx's interpreter or package ({who}): they would be root through "
+                        "Arx's service and arx remote", who="; ".join(mine[:3])))
+        statuses.append(FAIL)   # R3 (rev-sudopath4): quien pueda escribir ahí es root
+        fixes.append(tr("leave Arx's interpreter and package (and the folders above them) to root only: chown root, "
+                        "chmod go-w"))
+    writers = runcmd.usr_local_writers()
+    if writers:   # el gestor de paquetes, sin /usr/local en su PATH
+        parts.append(tr("others than root can write in /usr/local ({who}): the package manager runs with the system "
+                        "folders only", who="; ".join(writers[:3])))
+        statuses.append(WARN)
+        fixes.append(tr("leave /usr/local, /usr/local/bin and /usr/local/sbin to root only (chown root, chmod go-w)"))
+    for name, where, effect in outside_tools():   # una línea por programa: dónde está y qué deja de hacer Arx
+        parts.append(tr("{name} is at {path}, outside the system folders: Arx does not run it from there ({effect})",
+                        name=name, path=where, effect=effect))
+        statuses.append(WARN)
+        fixes.append(tr("install {name} from your distribution's packages: Arx runs system programs from /usr/sbin, "
+                        "/usr/bin, /sbin and /bin", name=name))
     status = _worst(*statuses)
     return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
 
@@ -798,7 +886,7 @@ def _avc_denials(ctx: str) -> int | None:
     except OSError:
         return None
     needle = f"scontext={ctx} ".encode()
-    return sum(1 for line in data.splitlines() if line.startswith(b"type=AVC ") and b" denied " in line
+    return sum(1 for line in textlines(data) if line.startswith(b"type=AVC ") and b" denied " in line
                and needle in line + b" ")
 
 
@@ -903,7 +991,8 @@ def check_packages(c: dict) -> dict:
     bad = pkgseal.findings()
     detail = tr("{s} package(s) verified against the distribution's signature · {t} sealed, still to verify · "
                 "{l} not from a signed repository · {k} pinned repository key(s)", s=levels.get("signed", 0),
-                t=levels.get("tofu", 0) + levels.get("pending", 0), l=levels.get("local", 0),
+                t=levels.get("tofu", 0) + levels.get("pending", 0),
+                l=levels.get("local", 0) + levels.get("self_unsigned", 0),
                 k=len(st.get("anchors") or {}))
     if levels.get("tofu") and not pkgseal.snapshot_enabled():
         detail += " · " + tr("versions no signed index keeps any more stay sealed on first use; to check them against "
@@ -957,6 +1046,85 @@ def check_tpm(c: dict) -> dict:
                       tr("turn Secure Boot on in the firmware (before:  sudo arx protect reseal)"))
     return _check("tpm", OK, tr("gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a "
                                 "monotonic counter") + extra)
+
+
+def check_gate_pin(c: dict) -> dict:
+    """0.1.2 (gatepin): con el backend bpf-lsm en el núcleo y la autoprotección, el backend queda fijado en su conjunto
+    (el núcleo mantiene la protección mientras el gate vuelve) y el gate escribe su latido. Si no, se dice."""
+    from arx.modules import gate
+    st = config.read_json(gate._state_path(), {}) or {}
+    b = st.get("backend") or {}
+    if not b.get("kernel"):
+        return _check("gate_pin", OK, tr("the gate does not decide in the kernel here (bpf-lsm backend off)"))
+    problems = []
+    if b.get("pin_why"):
+        problems.append(tr("not pinned in the self-protection set: {why}", why=str(b["pin_why"])[:160]))
+    if b.get("beat_why"):
+        problems.append(tr("heartbeat not written: {why}", why=str(b["beat_why"])[:160]))
+    if problems:
+        return _check("gate_pin", WARN, "; ".join(problems),
+                      tr("look at  arx gate status  and  journalctl -u arx-gate"))
+    if b.get("pinned"):
+        return _check("gate_pin", OK, tr("bpf-lsm backend pinned in the self-protection set: the kernel keeps the "
+                                         "protection while the gate comes back"))
+    return _check("gate_pin", OK, tr("bpf-lsm backend lives with the gate (self-protection off or not pinned yet)"))
+SECRETS_OLD = re.compile(r"^kernel \((?:old programs|not mended): (.*)\)$", re.S)
+
+
+def check_gate_secrets(c: dict) -> dict:
+    """0.1.2 (gatepin): el conjunto que guarda en el núcleo los secretos de los códigos de las cuentas, según el gate
+    (status.secrets): con los programas de ahora, esperando a que se lo pasen, o con los de un gate anterior que aún no
+    pudo sustituir (lo reintenta solo)."""
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("gate_secrets", OK, tr("not checked: the gate does not answer (see the service check)"))
+    state = str(st.get("secrets") or "")
+    if state in ("", "off"):
+        return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
+                                             "(self-protection off or no bpf LSM)"))
+    if state == "kernel":
+        return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
+                                             "stopped (pinned set)") if st.get("secrets_pinned") else
+                      tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+    m = SECRETS_OLD.match(state)
+    if m:
+        return _check("gate_secrets", WARN, tr("the set that guards the accounts' code secrets keeps programs of a "
+                                               "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
+                      tr("if it lasts, look at  journalctl -u arx-gate"))
+    if state.startswith("waiting"):
+        return _check("gate_secrets", WARN, tr("the gate waits for the guardian to hand over the set that guards the "
+                                               "accounts' code secrets ({state}): meanwhile no account code can be "
+                                               "checked", state=state), tr("look at  arx protect status"))
+    if state.startswith("unpinned"):
+        return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the gate "
+                                               "runs ({state})", state=state),
+                      tr("mount bpffs at /sys/fs/bpf to keep them guarded when it stops"))
+    return _check("gate_secrets", WARN, tr("the set that guards the accounts' code secrets: {state}", state=state),
+                  tr("look at  journalctl -u arx-gate"))
+
+
+def check_kshield(c: dict) -> dict:
+    """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
+    (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
+    from arx.modules import kcover, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)"))
+    if st.get("kcover") is None and not st.get("kcover_failed"):
+        # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
+        why = st.get("kcover_why") or tr("the gate did not load it")
+        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]))
+    rep = kcover.shield_report(st)
+    parts = kcover.shield_parts(rep)
+    count = tr("{n} programs loaded", n=rep["loaded"])
+    if rep.get("total"):
+        count += " · " + tr("shield {ok}/{total} verified", ok=rep.get("verified"), total=rep.get("total"))
+    if parts:
+        return _check("kshield", WARN, count + " · " + "; ".join(parts),
+                      tr("what did not load leaves that limit open on this server; send this report "
+                         "(arx doctor --json) and look at: sudo arx protect modules status"))
+    return _check("kshield", OK, count)
 
 
 def check_log_anchor(c: dict) -> dict:
@@ -1072,13 +1240,40 @@ def check_dns_boot(c: dict) -> dict:
     return _check("dns_boot", OK, " · ".join(parts))
 
 
-CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
+def check_samba(c: dict) -> dict:
+    """S4 (cuarta revisión de detección): con Samba, ¿se cuentan sus rechazos dentro de smbd (smbprobe), y cómo? Si no,
+    la auditoría de Samba es lo que los nombra todos, se vean o no en la red. T7: el porqué, traducido."""
+    from arx.modules import smbprobe, smbwatch
+    if not smbwatch.served():
+        return _check("samba", OK, tr("no Samba on this server"))
+    st = smbprobe.status()
+    text = smbwatch._read(smbwatch.SMB_CONF) or ""
+    want = smbwatch.needs(text)
+    if st.get("active"):
+        parts = [tr("Samba's refused logins are counted inside smbd ({lib}): {mode}",
+                    lib=os.path.basename(str(st.get("lib"))), mode=smbprobe.mode_text(st))]
+        if "audit" not in want:
+            parts.append(tr("Samba also writes every login attempt and Arx reads it"))
+        if want:
+            return _check("samba", WARN, " · ".join(parts + [tr("smb.conf: {what}", what=", ".join(want))]),
+                          "sudo arx proposals apply smb-auth-audit")
+        return _check("samba", OK, " · ".join(parts))
+    if not want:
+        return _check("samba", OK, tr("Samba writes every login attempt and Arx reads it (counting inside smbd: {why})",
+                                      why=smbprobe.why_text(st)))
+    return _check("samba", WARN, tr("Samba's refused logins are counted on their way out to the network (counting "
+                                    "inside smbd: {why}); with Samba's auditing, every attempt is named",
+                                    why=smbprobe.why_text(st)),
+                  "sudo arx proposals apply smb-auth-audit")
+
+
+CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("dns_boot", check_dns_boot))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

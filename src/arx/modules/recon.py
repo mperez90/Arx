@@ -25,6 +25,7 @@ from pathlib import Path
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import pkgdb, sweepcache
+from arx.textio import textlines, textread
 
 TIMEOUT = 8  # segundos por comando; los colectores lentos lo suben explícitamente
 
@@ -49,13 +50,13 @@ def _run(args: list[str], timeout: int = TIMEOUT) -> str | None:
 
 def _read(path: str) -> str | None:
     try:
-        return Path(path).read_text(errors="replace")
+        return textread(Path(path), errors="replace")
     except OSError:
         return None
 
 
 def _has(cmd: str) -> bool:
-    return shutil.which(cmd) is not None
+    return runcmd.tool(cmd) is not None
 
 
 def _c(text: str, sev: str) -> str:
@@ -76,7 +77,7 @@ def collect_os() -> dict:
     osr = _read("/etc/os-release")
     if osr:
         kv = {}
-        for line in osr.splitlines():
+        for line in textlines(osr):
             if "=" in line:
                 k, _, v = line.partition("=")
                 kv[k] = v.strip().strip('"')
@@ -92,13 +93,13 @@ def collect_hardware() -> dict:
     d: dict = {"cpu_count": os.cpu_count()}
     cpuinfo = _read("/proc/cpuinfo")
     if cpuinfo:
-        for line in cpuinfo.splitlines():
+        for line in textlines(cpuinfo):
             if line.startswith("model name"):
                 d["cpu_model"] = line.split(":", 1)[1].strip()
                 break
     mem = _read("/proc/meminfo")
     if mem:
-        for line in mem.splitlines():
+        for line in textlines(mem):
             if line.startswith("MemTotal"):
                 d["mem_total_gb"] = round(int(line.split()[1]) / 1024 / 1024, 1)
             elif line.startswith("MemAvailable"):
@@ -112,11 +113,11 @@ def collect_hardware() -> dict:
         pass
     lsblk = _run(["lsblk", "-dno", "NAME,SIZE,TYPE"])
     if lsblk:
-        d["block_devices"] = lsblk.splitlines()
+        d["block_devices"] = textlines(lsblk)
     if _has("lsusb"):
         usb = _run(["lsusb"])
         if usb:
-            d["usb"] = usb.splitlines()
+            d["usb"] = textlines(usb)
     return d
 
 
@@ -125,17 +126,17 @@ def collect_network() -> dict:
     ipaddr = _run(["ip", "-o", "addr"])
     if ipaddr:
         addrs = []
-        for line in ipaddr.splitlines():
+        for line in textlines(ipaddr):
             f = line.split()
             if len(f) >= 4 and f[2] in ("inet", "inet6"):
                 addrs.append(f"{f[1]} {f[3]}")
         d["addresses"] = addrs
     route = _run(["ip", "route"])
     if route:
-        d["routes"] = route.splitlines()
+        d["routes"] = textlines(route)
     resolv = _read("/etc/resolv.conf")
     if resolv:
-        d["dns"] = [l.split()[1] for l in resolv.splitlines() if l.startswith("nameserver")]
+        d["dns"] = [l.split()[1] for l in textlines(resolv) if l.startswith("nameserver")]
     return d
 
 
@@ -163,7 +164,7 @@ def _procfs_host(addr: str) -> str:
 def _parse_procfs_net(text: str, proto: str, listen_state: str) -> list[dict]:
     """Parsea el contenido de un /proc/net/{tcp,tcp6,udp,udp} ya leído."""
     ports: list[dict] = []
-    for line in text.splitlines()[1:]:
+    for line in textlines(text)[1:]:
         f = line.split()
         if len(f) < 4 or f[3] != listen_state:
             continue
@@ -191,7 +192,7 @@ def _collect_ports_procfs() -> list[dict]:
                                ("/proc/net/udp", "udp", "07"),       # 07 = no conectado
                                ("/proc/net/udp6", "udp", "07")):
         try:
-            text = Path(path).read_text()
+            text = textread(Path(path))
         except OSError:
             continue
         ports += _parse_procfs_net(text, proto, state)
@@ -270,12 +271,12 @@ def _listen_signature() -> frozenset | None:
     entries = set()
     for kind, wanted in (("tcp", "0A"), ("tcp6", "0A"), ("udp", "07"), ("udp6", "07")):
         try:
-            text = Path(_NET_FILES[kind]).read_text()
+            text = textread(Path(_NET_FILES[kind]))
         except OSError:
             if kind in ("tcp", "udp"):
                 return None
             continue
-        for line in text.splitlines()[1:]:
+        for line in textlines(text)[1:]:
             f = line.split()
             if len(f) > 9 and f[3] == wanted:
                 entries.add((kind, f[1], f[9]))
@@ -289,7 +290,7 @@ def _curr_estab() -> int | None:
     """`CurrEstab` del MIB de TCP (RFC 1213 tcpCurrEstab: ESTABLISHED y CLOSE-WAIT, IPv4 e IPv6 juntos en Linux) de
     /proc/net/snmp: un número que el kernel ya lleva, sin recorrer las conexiones."""
     try:
-        with open(SNMP_FILE, encoding="ascii", errors="replace") as f:
+        with open(SNMP_FILE, encoding="ascii", errors="replace", newline="\n") as f:
             rows = [line.split() for line in f if line.startswith("Tcp:")]
     except OSError:
         return None
@@ -313,12 +314,12 @@ def count_established() -> int | None:
     total = 0
     for kind in ("tcp", "tcp6"):
         try:
-            text = Path(_NET_FILES[kind]).read_text()
+            text = textread(Path(_NET_FILES[kind]))
         except OSError:
             if kind == "tcp":
                 return None
             continue
-        total += sum(1 for line in text.splitlines()[1:] if len(line.split()) > 3 and line.split()[3] == "01")
+        total += sum(1 for line in textlines(text)[1:] if len(line.split()) > 3 and line.split()[3] == "01")
     return total
 
 
@@ -334,7 +335,7 @@ def _collect_ports() -> list[dict] | None:
     if not out:
         return _collect_ports_procfs()  # sin ss no significa sin sensor (y lo del respaldo nunca se guarda)
     ports: list[dict] = []
-    for line in out.splitlines():
+    for line in textlines(out):
         f = line.split()
         if len(f) < 5 or f[0] in ("Netid", "State"):
             continue
@@ -363,7 +364,7 @@ _services_cache: dict = {}
 def _populated(path: str) -> bool:
     """¿Corre algo en este cgroup o debajo? `cgroup.events` lo dice (cgroup v2); sin él, los procesos del propio cgroup."""
     try:
-        with open(os.path.join(path, "cgroup.events"), encoding="ascii", errors="replace") as f:
+        with open(os.path.join(path, "cgroup.events"), encoding="ascii", errors="replace", newline="\n") as f:
             return "populated 1" in f.read()
     except OSError:
         pass
@@ -409,7 +410,7 @@ def collect_services() -> list[str] | None:
     )
     if out is None:
         return None
-    names = [l.split()[0] for l in out.splitlines() if l.strip()]
+    names = [l.split()[0] for l in textlines(out) if l.strip()]
     if sig is not None:
         _services_cache["v"] = {"sig": sig, "at": now, "names": list(names)}
     return names
@@ -450,7 +451,7 @@ def _parse_procfs_conns(text: str, proto: str) -> list[dict]:
     que es lo que permite al detector de escaneo verlo en el siguiente barrido.
     """
     conns: list[dict] = []
-    for line in text.splitlines()[1:]:
+    for line in textlines(text)[1:]:
         f = line.split()
         if len(f) < 4 or f[3] == "0A":  # 0A = LISTEN: no es una conexión
             continue
@@ -480,7 +481,7 @@ def collect_connections(all_netns: bool = False) -> list[dict]:
     conns: list[dict] = []
     for path, proto in (("/proc/net/tcp", "tcp"), ("/proc/net/tcp6", "tcp6")):
         try:
-            text = Path(path).read_text()
+            text = textread(Path(path))
         except OSError:
             continue
         conns += _parse_procfs_conns(text, proto)
@@ -488,7 +489,7 @@ def collect_connections(all_netns: bool = False) -> list[dict]:
         for ns, pid in other_netns().items():
             for name in ("tcp", "tcp6"):
                 try:
-                    text = Path(f"{PROC_ROOT}/{pid}/net/{name}").read_text()
+                    text = textread(Path(f"{PROC_ROOT}/{pid}/net/{name}"))
                 except OSError:
                     continue  # el proceso murió entre medias: ese espacio se lee en el barrido siguiente
                 listening = _listen_ports_in(text)
@@ -534,7 +535,7 @@ def other_netns() -> dict[str, int]:
 
 def _listen_ports_in(text: str) -> set[int]:
     ports = set()
-    for line in text.splitlines()[1:]:
+    for line in textlines(text)[1:]:
         f = line.split()
         if len(f) > 3 and f[3] == "0A":
             try:
@@ -650,7 +651,7 @@ def default_gateways(route: str = "/proc/net/route", route6: str = "/proc/net/ip
     """Las puertas de enlace por defecto (IPv4 e IPv6) de las tablas del núcleo. Nunca lanza."""
     out: set[str] = set()
     try:
-        with open(route) as f:
+        with open(route, newline="\n") as f:
             for line in list(f)[1:]:
                 parts = line.split()
                 if len(parts) > 3 and parts[1] == "00000000" and int(parts[3], 16) & 0x2:   # destino 0/0, RTF_GATEWAY
@@ -658,7 +659,7 @@ def default_gateways(route: str = "/proc/net/route", route6: str = "/proc/net/ip
     except (OSError, ValueError):
         pass
     try:
-        with open(route6) as f:
+        with open(route6, newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 10 and parts[0] == "0" * 32 and parts[1] == "00" and parts[4] != "0" * 32:
@@ -678,7 +679,7 @@ def local_ips(fib_trie: str = "/proc/net/fib_trie", if_inet6: str = "/proc/net/i
     """
     out = {"127.0.0.1", "::1"}
     try:
-        lines = Path(fib_trie).read_text().splitlines()
+        lines = textlines(textread(Path(fib_trie)))
     except OSError:
         lines = []
     candidate = None
@@ -692,7 +693,7 @@ def local_ips(fib_trie: str = "/proc/net/fib_trie", if_inet6: str = "/proc/net/i
     # «dirección índice prefijo ámbito flags interfaz», la dirección en 32 hex sin separadores; todas son propias
     # (también las de enlace local y las que aún están en DAD: son de este host)
     try:
-        lines6 = Path(if_inet6).read_text().splitlines()
+        lines6 = textlines(textread(Path(if_inet6)))
     except OSError:
         lines6 = []
     for line in lines6:
@@ -748,7 +749,7 @@ def _ssh_port_of(listen: str) -> int | None:
 
 def _sshd_from_effective(text: str) -> dict:
     d: dict = {"source": "sshd -T", "ports": []}
-    for line in text.splitlines():
+    for line in textlines(text):
         kw, _, val = line.strip().partition(" ")
         kw, val = kw.lower(), val.strip()
         if kw == "port" and val.isdigit():
@@ -774,8 +775,8 @@ def _sshd_walk(path: str, depth: int = 0, seen: set | None = None, unreadable: l
         return
     seen.add(path)
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except FileNotFoundError:
         return
     except OSError:
@@ -885,7 +886,7 @@ def suid_scope(text: str | None = None) -> list[str]:
     from arx.modules.execfanwatch import _unescape
     text = (_read("/proc/self/mountinfo") or "") if text is None else text
     rows = []
-    for line in text.splitlines():
+    for line in textlines(text):
         fields = line.split()
         try:
             sep = fields.index("-")
@@ -940,7 +941,7 @@ def suid_scan() -> tuple[list[str], list[str]] | None:
                 return None
             continue
         scope.append(mount)
-        found += out.splitlines() if out else []
+        found += textlines(out) if out else []
     result = (scope, sorted(set(found)))
     _sgid_last[0] = sorted(set(sgid)) if sgid is not None else None
     _suid_cache[:] = [time.monotonic(), result]
@@ -1027,7 +1028,7 @@ def collect_users() -> dict:
     passwd = _read("/etc/passwd")
     if passwd:
         humans = []
-        for line in passwd.splitlines():
+        for line in textlines(passwd):
             p = line.split(":")
             if len(p) >= 7:
                 try:
@@ -1039,7 +1040,7 @@ def collect_users() -> dict:
         d["human_users"] = humans
     grp = _read("/etc/group")
     if grp:
-        for line in grp.splitlines():
+        for line in textlines(grp):
             name = line.split(":", 1)[0]
             if name in ("sudo", "admin", "wheel"):
                 members = line.split(":")[3].strip()
@@ -1054,7 +1055,7 @@ def collect_users() -> dict:
         d["cron_files"] = cron
     last = _run(["last", "-n", "5", "-w"])
     if last:
-        d["recent_logins"] = [l for l in last.splitlines()[:5] if l.strip()]
+        d["recent_logins"] = [l for l in textlines(last)[:5] if l.strip()]
     return d
 
 
@@ -1064,7 +1065,7 @@ def collect_containers() -> dict | None:
     ps = _run(["docker", "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"])
     if ps is None:
         return None
-    return {"running": ps.splitlines() if ps else []}
+    return {"running": textlines(ps) if ps else []}
 
 
 def collect_firewall() -> dict | None:
@@ -1072,11 +1073,11 @@ def collect_firewall() -> dict | None:
     if _has("ufw"):
         out = _run(["ufw", "status"])
         if out:
-            d["ufw"] = out.splitlines()
+            d["ufw"] = textlines(out)
     if not d and _has("nft"):
         out = _run(["nft", "list", "ruleset"], timeout=5)
         if out is not None:
-            d["nftables_rules"] = len(out.splitlines())
+            d["nftables_rules"] = len(textlines(out))
     return d or None
 
 

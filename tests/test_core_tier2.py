@@ -13,13 +13,15 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _undo_service_switches, legacy_signals, setUpModule, system_binaries, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class Tier2ExecutorTests(unittest.TestCase):
     """F5 — lo autorizado se EJECUTA: restauración desde el vault + cuarentena de evidencia."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         p = mock.patch.object(response, "_is_linux_root", lambda: True)
@@ -117,12 +119,13 @@ class Tier2ExecutorTests(unittest.TestCase):
         self.assertEqual(open(good).read(), "* * * * * root /bin/legit\n")
 
 
+@_fakeproc.isolated
 @legacy_signals
 class Tier2ExecutorGapTests(unittest.TestCase):
     """Si una amenaza reaparece y autorizas, algo debe pasar: antes respondía "plan registrado"."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -135,7 +138,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
             return R()
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "ssh_ports", lambda: {22}),
                                  (response, "_never_block_ips", lambda: set()), (response, "_nft_setup", lambda: True),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
                                  (response.subprocess, "run", fake_run)):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -285,7 +288,7 @@ class AcceptFlowTests(unittest.TestCase):
     """Si dices que algo es normal, debe dejar de molestar en ese momento y sin reiniciar nada."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import cli
         from arx.modules import baseline, guard, response
         self.cli, self.b, self.g, self.r = cli, baseline, guard, response
@@ -299,7 +302,7 @@ class AcceptFlowTests(unittest.TestCase):
             return R()
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "ssh_ports", lambda: {22}),
                                  (response, "_nft_setup", lambda: True),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
                                  (response.subprocess, "run", fake_run)):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -429,7 +432,7 @@ class ProposalTests(unittest.TestCase):
     """Arx propone, tú apruebas. Nunca se aplica solo y nunca te deja fuera."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import proposals, response
         self.p, self.r = proposals, response
         self.effective = {"passwordauthentication": "yes", "permitrootlogin": "no"}
@@ -506,7 +509,9 @@ class ProposalTests(unittest.TestCase):
 
     def _old(self, kind="services", sev="med", seen=30, days=5, item="x.service"):
         first = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        self.r._save_findings({"abc": {"kind": kind, "sev": sev, "set": kind, "item": item, "seen": seen, "first_seen": first}})
+        # H5 (campo de rc3): cuentan los días distintos en que se vio (aquí, uno por cada día que lleva)
+        self.r._save_findings({"abc": {"kind": kind, "sev": sev, "set": kind, "item": item, "seen": seen, "first_seen": first,
+                                       "days": days}})
 
     def test_what_has_been_around_for_days_is_proposed_as_normal(self):
         self._old()

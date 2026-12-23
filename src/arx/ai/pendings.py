@@ -62,6 +62,7 @@ from arx.ai import privacy as priv
 from arx.ai import GUESTS_RULE, tools, usage
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
+from arx.textio import textlines
 
 EVERY_S = 1800
 AFTER_H = 6
@@ -309,7 +310,7 @@ def session_login(auid: str, ses: str, before: float | None = None, logdir: str 
                     timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             continue
-        for line in (r.stdout or "").splitlines():
+        for line in textlines((r.stdout or "")):
             if not line.startswith("type=USER_START"):
                 continue
             f = {k: v.strip('"') for k, v in _FIELD.findall(line)}
@@ -714,7 +715,7 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
             return leave(tr("certainty {v} below the {n} this action needs", v=value, n=ver.MIN_CERTAINTY[1]))
         if c["source"] == "tier2":
             try:
-                why = response.protected_reason(_finding(c), cfg)
+                why = response.protected_reason({**_finding(c), "decided": True}, cfg)
             except Exception:  # noqa: BLE001
                 why = None
             if why:
@@ -736,7 +737,7 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
         if not evident:
             problems.append(tr("code sees no evident harm"))
         try:
-            why = response.protected_reason(_finding(c), cfg)
+            why = response.protected_reason({**_finding(c), "decided": True}, cfg)
         except Exception:  # noqa: BLE001
             why = None
         if why:

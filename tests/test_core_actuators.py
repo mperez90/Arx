@@ -13,14 +13,17 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, host_network, legacy_signals, setUpModule, strict, system_binaries, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
+@_fakeproc.isolated
 @legacy_signals
 class SuspendActuatorTests(unittest.TestCase):
     """F5 — suspensión real de procesos (SIGSTOP) con reversión automática (SIGCONT)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.kills = []
@@ -116,7 +119,7 @@ class NftActuatorTests(unittest.TestCase):
     """F5 — nftables como ejecutor nativo cuando no hay ufw activo (timeout nativo)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -133,7 +136,7 @@ class NftActuatorTests(unittest.TestCase):
             p = mock.patch.object(response, target, value)
             p.start()
             self.addCleanup(p.stop)
-        self._patch(response.shutil, "which",  # host sin ufw, con nft
+        self._patch(runcmd, "tool",  # host sin ufw, con nft
                     lambda c: "/usr/sbin/nft" if c == "nft" else None)
         self._patch(response.subprocess, "run", fake_run)
 
@@ -169,7 +172,7 @@ class NftActuatorTests(unittest.TestCase):
                          ["nft delete element inet arx block_tcp { 4444 }"])
 
     def test_no_executor_is_honest(self):
-        self._patch(self.r.shutil, "which", lambda c: None)
+        self._patch(runcmd, "tool", lambda c: None)
         o = self.r.handle(self._port(4444), enforce=True, cfg={})
         self.assertIn("no hay ejecutor", o["status"])
         self.assertEqual(self.r._load_blocks(), [])
@@ -195,7 +198,7 @@ class NftScanTrackTests(unittest.TestCase):
 """
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1", "172.18.0.2"})
@@ -212,7 +215,7 @@ class NftScanTrackTests(unittest.TestCase):
         return lambda *a, **k: R()
 
     def test_parses_kernel_track_and_fires(self):
-        self._p1 = mock.patch.object(self.s.shutil, "which", lambda c: "/usr/sbin/nft")
+        self._p1 = mock.patch.object(runcmd, "tool", lambda c: "/usr/sbin/nft")
         self._p1.start()
         self.addCleanup(self._p1.stop)
         self._p2 = mock.patch.object(self.s.subprocess, "run",
@@ -226,14 +229,14 @@ class NftScanTrackTests(unittest.TestCase):
         self.assertEqual([e["target"]["ip"] for e in ev], ["172.18.0.3"])
 
     def test_no_nft_means_fallback(self):
-        p = mock.patch.object(self.s.shutil, "which", lambda c: None)
+        p = mock.patch.object(runcmd, "tool", lambda c: None)
         p.start()
         self.addCleanup(p.stop)
         self.assertIsNone(self.s._scan_from_nft())
 
     def test_nft_setup_creates_track_sets_and_syn_rules(self):
         """La pista se instala con la tabla: sets scan4/6 + reglas SYN por familia."""
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         calls = []
 
@@ -262,7 +265,7 @@ class BlockIpActuatorTests(unittest.TestCase):
     """F5 — bloqueo de IP (escaneo/fuerza bruta) vía nftables con timeout nativo."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -281,7 +284,7 @@ class BlockIpActuatorTests(unittest.TestCase):
             p = mock.patch.object(response, target, value)
             p.start()
             self.addCleanup(p.stop)
-        self._patch(response.shutil, "which",  # host sin ufw, con nft
+        self._patch(runcmd, "tool",  # host sin ufw, con nft
                     lambda c: "/usr/sbin/nft" if c == "nft" else None)
         self._patch(response.subprocess, "run", fake_run)
         self._patch(response.recon, "local_ips", lambda: {"127.0.0.1", "::1", "10.0.0.9"})
@@ -382,7 +385,7 @@ class TarpitActuatorTests(unittest.TestCase):
     """
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -399,7 +402,7 @@ class TarpitActuatorTests(unittest.TestCase):
                               ("_ufw_active", lambda: False),
                               ("ssh_ports", lambda: {22})]:
             self._patch(response, target, value)
-        self._patch(response.shutil, "which",
+        self._patch(runcmd, "tool",
                     lambda c: "/usr/sbin/nft" if c == "nft" else None)
         self._patch(response.subprocess, "run", fake_run)
         self._patch(response.recon, "local_ips", lambda: {"127.0.0.1", "::1", "10.0.0.9"})
@@ -476,7 +479,7 @@ class TarpitActuatorTests(unittest.TestCase):
 
     def test_tarpit_without_nft_falls_back_to_block_honestly(self):
         """Sin nftables no hay estrangulamiento posible → se cae a bloqueo (ufw), no se finge."""
-        self._patch(self.r.shutil, "which", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
+        self._patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         self._patch(self.r, "_ufw_active", lambda: True)
         o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg=self.tarpit)
         self.assertTrue(any("ufw prepend deny from 203.0.113.7" in c for c in self._flat()))
@@ -510,12 +513,13 @@ class TarpitActuatorTests(unittest.TestCase):
         self.assertIsNone(self.r._revert_argv({"tool": "nft_tarpit", "ip": "no-es-ip"}))
 
 
+@_fakeproc.isolated
 @legacy_signals
 class RevShellActuatorTests(unittest.TestCase):
     """L6 — bloqueo del canal C2 en nftables + suspensión del proceso dueño (reversibles)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls, self.kills = [], []
@@ -530,7 +534,7 @@ class RevShellActuatorTests(unittest.TestCase):
             return R()
         for target, value in [("_is_linux_root", lambda: True), ("ssh_ports", lambda: {22})]:
             self._patch(response, target, value)
-        self._patch(response.shutil, "which", lambda c: f"/usr/bin/{c}")
+        self._patch(runcmd, "tool", lambda c: f"/usr/bin/{c}")
         self._patch(response.subprocess, "run", fake_run)
         self._patch(response.recon, "local_ips", lambda: {"127.0.0.1", "::1", "10.0.0.9"})
         self._patch(response.recon, "collect_connections", lambda: [])
@@ -619,7 +623,7 @@ class RevShellActuatorTests(unittest.TestCase):
     def test_without_nft_says_the_channel_stays_open(self):
         """Sin ejecutor no se finge contención: se suspende y se avisa de que sigue abierto."""
         import signal
-        self._patch(self.r.shutil, "which", lambda c: None)
+        self._patch(runcmd, "tool", lambda c: None)
         o = self.r.handle(self._rev(), enforce=True, cfg={})
         self.assertIn("SIGUE ABIERTO", o["status"])
         self.assertEqual(self.kills, [(4242, signal.SIGSTOP)])
@@ -719,7 +723,7 @@ class IdentityActuatorTests(unittest.TestCase):
     `arx unlock`, solo si sigue siendo la misma cuenta. Jamás root, sistema ni la última admin."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -740,7 +744,7 @@ class IdentityActuatorTests(unittest.TestCase):
         self._patch(response, "_leaves_no_admin", lambda u: False)
         self._patch(response, "_close_sessions", fake_close)
         self._patch(response, "_never_block_ips", lambda: set())
-        self._patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None)
+        self._patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None)
         self._patch(response.subprocess, "run", fake_run)
 
     def _patch(self, obj, name, value):
@@ -974,7 +978,7 @@ class FirewallOrderTests(unittest.TestCase):
     destruye (B21). Medido contra ufw real en lab/systemd-lab.sh."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -986,7 +990,9 @@ class FirewallOrderTests(unittest.TestCase):
 
             class R:
                 returncode, stderr = 0, ""
-                stdout = test.show_added if argv[:3] == ["ufw", "show", "added"] else ""
+                # lo que contesta ufw de verdad al añadir (W2: solo «Rule inserted/added» es una regla de Arx)
+                stdout = test.show_added if argv[:3] == ["ufw", "show", "added"] else \
+                    "Rule inserted\n" if argv[:2] in (["ufw", "prepend"], ["ufw", "insert"]) else ""
             return R()
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_ufw_active", lambda: True),
                                  (response, "ssh_ports", lambda: {22}), (response, "_never_block_ips", lambda: set()),
@@ -996,7 +1002,7 @@ class FirewallOrderTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def _tools(self, *present):
-        p = mock.patch.object(self.r.shutil, "which", lambda c: f"/usr/sbin/{c}" if c in present else None)
+        p = mock.patch.object(runcmd, "tool", lambda c: f"/usr/sbin/{c}" if c in present else None)
         p.start()
         self.addCleanup(p.stop)
 
@@ -1045,7 +1051,7 @@ class FirewallResetTests(unittest.TestCase):
     """Un reinicio o `systemctl restart nftables` vacían el firewall: decir "contenido" sería falso (B19)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -1061,7 +1067,7 @@ class FirewallResetTests(unittest.TestCase):
             return R()
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_nft_setup", lambda: True),
                                  (response.subprocess, "run", fake_run),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}")):
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}")):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -1125,7 +1131,7 @@ class NftOwnTableTests(unittest.TestCase):
 """
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -1170,12 +1176,13 @@ class NftOwnTableTests(unittest.TestCase):
         self.assertNotIn("@block_ipv4", self.r._nft_chain(self.LISTING, "forward"))
 
 
+@_fakeproc.isolated
 @legacy_signals
 class ConfinementTests(unittest.TestCase):
     """Decisión E. Los comandos exactos aquí; el efecto, medido en un kernel real (lab Lima)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import provenance, response
         self.r, self.p = response, provenance
@@ -1519,7 +1526,7 @@ class ConfinementTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         self._patch(self.r, "_systemd_nftset", lambda: False)
         self._patch(self.r, "_SYSTEMD_DIR", d)
-        self._patch(self.r.shutil, "which", lambda c: "/usr/sbin/nft" if c == "nft" else None)
+        self._patch(runcmd, "tool", lambda c: "/usr/sbin/nft" if c == "nft" else None)
         self._live([300], {300: ("system.slice/app.service", "app.service")})
         o = self.r.handle(self._exe("/opt/app/server"), enforce=True, cfg={})
         dropin = os.path.join(d, "app.service.d", "90-arx-confine.conf")

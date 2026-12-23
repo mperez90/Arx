@@ -25,6 +25,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config, consensus, jury  # noqa: E402
 from arx.modules import baseline, peers, response, sensors  # noqa: E402
 
@@ -125,7 +126,7 @@ class FirstAcceptedLoginFromTheJournal(unittest.TestCase):
             calls.append(args)
             return "\n".join(lines)
 
-        with mock.patch.object(sensors.shutil, "which", lambda name: "/usr/bin/journalctl"), \
+        with mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/journalctl"), \
                 mock.patch.object(sensors.os.path, "exists", lambda p: True), \
                 mock.patch.object(sensors, "sshd_exes_filter", lambda: ["/usr/sbin/sshd"]), \
                 mock.patch.object(sensors.recon, "_run", run):
@@ -151,7 +152,7 @@ class FirstAcceptedLoginFromTheJournal(unittest.TestCase):
 
     def test_nothing_on_record_or_no_journal_is_none(self):
         self.assertEqual(self._first([])[0], None)
-        with mock.patch.object(sensors.shutil, "which", lambda name: None):
+        with mock.patch.object(runcmd, "tool", lambda name: None):
             self.assertIsNone(sensors.first_accepted_login(IP))
         self.assertIsNone(sensors.first_accepted_login("not an ip"))
 

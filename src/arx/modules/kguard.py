@@ -44,6 +44,7 @@ import time
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
          "agent": "bpf_lsm_unix_stream_connect", "userns": "bpf_lsm_userns_create", "blkpg": "bpf_lsm_file_ioctl",
@@ -183,7 +184,13 @@ def offsets(btf: b.BTF) -> dict:
         tid = btf.find(btf.KIND_FUNC, func)
         params = kbrake.func_params(btf, func) or []
         names, fields = need[hook]
-        if tid is None or not all(n in params for n in names) or any(out.get(f) is None for f in fields):
+        if tid is None:
+            continue                                         # el núcleo no trae esa función: lo normal
+        lack = [n for n in names if n not in params] + [f for f in fields if out.get(f) is None]
+        if lack:
+            # revisión de kshieldfix: la función existe pero falta un parámetro o un campo (un núcleo que los renombró):
+            # no es «el núcleo no lo trae», es algo que Arx no sabe seguir aquí, y se dice
+            out.setdefault("incomplete", {})[hook] = ", ".join(lack[:4])
             continue
         out["hooks"][hook] = tid
         out["arg"][hook] = {n: params.index(n) for n in names}
@@ -693,12 +700,12 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
     btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
     if mountinfo is None:
         try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
                 mountinfo = f.read()
         except OSError:
             mountinfo = ""
     best, dev = -1, None
-    for line in mountinfo.splitlines():
+    for line in textlines(mountinfo):
         parts = line.split()
         if len(parts) < 5 or ":" not in parts[2]:
             continue
@@ -1056,6 +1063,10 @@ class KernelCover:
         self.loaded: dict[str, bool] = {}
         self.why: dict[str, str] = {}
         self.modes: dict[str, str] = {}          # gancho → «full» o «nolu» (sin loginuid: solo apunta)
+        # revisión de kshieldfix (T1): los ganchos que cargaron en un reintento porque el verificador rechazó la
+        # variante completa ({gancho: motivo}). Los caminos previstos (setgroups por fentry sin task_fix_setgroups, la
+        # excepción de runc sin resumen) no van aquí
+        self.retried: dict[str, str] = {}
         self.task_btf = self.off.get("loginuid") is not None
         self.own_maps = maps is None
         try:
@@ -1095,6 +1106,11 @@ class KernelCover:
                 if hook not in self.off["hooks"]:
                     if hook == "setgroups" and self._load_setgroups_fentry(fds):
                         continue
+                    lack = (self.off.get("incomplete") or {}).get(hook)
+                    if lack:   # existe y le falta algo: cuenta como lo que no cargó (estado, doctor, hallazgo)
+                        self.why[hook] = tr("this kernel has the {h} hook but not what Arx reads from it ({what})",
+                                            h=HOOKS[hook].removeprefix("bpf_lsm_"), what=lack)
+                        continue
                     self.absent = {*getattr(self, "absent", set()), hook}   # el núcleo no lo trae (#7)
                     self.why[hook] = tr("this kernel has no {h} hook", h=HOOKS[hook].removeprefix("bpf_lsm_"))
                     continue
@@ -1128,6 +1144,7 @@ class KernelCover:
                                 self.modes[hook] = "full"
                                 self.why[hook] = tr("loaded without the exemption for learned file capabilities "
                                                     "(this kernel's verifier refused it): {e}", e=str(first_err)[:160])
+                                self.retried[hook] = self.why[hook]
                             except b.BpfError:
                                 fd = None
                     if fd is None:
@@ -1137,6 +1154,7 @@ class KernelCover:
                         self.modes[hook] = "nolu"
                         self.why[hook] = tr("loaded without the login session (only records): {e}",
                                             e=str(first_err)[:160])
+                        self.retried[hook] = self.why[hook]
                     self._link(hook, fd)
                     self.loaded[hook] = True
                 except b.BpfError as e:
@@ -1535,7 +1553,7 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
     todo: list[tuple[int, int]] = []
     zfs = False
-    for line in mountinfo.splitlines():
+    for line in textlines(mountinfo):
         pre, sep, post = line.partition(" - ")
         f, tail = pre.split(), post.split()
         if len(f) > 3 and ":" in f[2]:
@@ -1554,7 +1572,7 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
                         todo.append(rd)
     if swaps is None:
         swaps = _read("/proc/swaps", 65536)
-    for line in swaps.splitlines()[1:]:
+    for line in textlines(swaps)[1:]:
         dev = line.split()[0] if line.split() else ""
         if dev.startswith("/dev/"):
             rd = _rdev(dev_root + dev)
@@ -1652,20 +1670,19 @@ _zfs_cache: dict = {"at": -1e9, "devs": []}
 def zfs_mounted(mountinfo: str | None = None) -> bool:
     if mountinfo is None:
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
-    return any(line.partition(" - ")[2].split()[:1] == ["zfs"] for line in mountinfo.splitlines())
+    return any(line.partition(" - ")[2].split()[:1] == ["zfs"] for line in textlines(mountinfo))
 
 
 def _zfs_devices() -> list[str]:
     """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos. Solo en el guardián (y la línea
     de órdenes): el gate los recibe de él (gatefix3)."""
-    import shutil
     import subprocess
     now = time.monotonic()
     if now - _zfs_cache["at"] < 300:
         return list(_zfs_cache["devs"])
     _zfs_cache["at"] = now
     devs = []
-    if shutil.which("zpool"):
+    if runcmd.tool("zpool"):
         try:
             r = runcmd.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
             devs = re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M)
@@ -1910,8 +1927,8 @@ def findings(events: list[dict]) -> list[dict]:
     from arx.modules import privwatch, selfprotect
     out = []
     for e in events:
-        if e.get("action") != "kcover":
-            continue
+        if e.get("action") != "kcover" or e.get("own"):
+            continue   # H14 (campo rc3): lo del propio gate (su canario de credforge) no es un hallazgo
         hook, who = e.get("hook"), _who(e)
         lu = e.get("loginuid")
         cls = e.get("class") or ("admin" if e.get("admin") else "unknown")
@@ -2032,8 +2049,8 @@ def _fdinfo(fd: int) -> dict:
     """Lo que el núcleo dice de un descriptor BPF propio (/proc/self/fdinfo): prog_id, prog_tag, link_type…"""
     out: dict = {}
     try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
-            for line in f.read(4096).splitlines():
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
+            for line in textlines(f.read(4096)):
                 k, _, v = line.partition(":")
                 v = v.strip()
                 out[k.strip()] = int(v) if v.isdigit() else v

@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import attack, ransomware, response  # noqa: E402
 from _system_fake import system_binaries  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def cipher(n):
@@ -47,6 +48,9 @@ class Clock:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
@@ -166,6 +170,7 @@ class Roots(Base):
 
 
 
+@_fakeproc.isolated
 class Finding(Base):
     def info(self):
         return {"pid": 4242, "start": 777, "exe": "/tmp/.x/locker", "unit": "session-3.scope", "uid": os.getuid(),
@@ -414,6 +419,7 @@ class Parse(unittest.TestCase):
 NO_PID_A, NO_PID_B, NO_PID_C = 999_904_242, 999_905_151, 999_906_161
 
 
+@_fakeproc.isolated
 class DestroyedFormat(Base):
     """rc8: el fichero destruido desde el primero (la firma de su formato ya no está). Cubre el cifrado intermitente,
     solo de la cabecera o por porcentaje, que la entropía no ve."""

@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 WINDOW_S = 24 * 3600
 DECIDE_AFTER_S = 60
@@ -110,7 +111,7 @@ def _name_of_uid(uid) -> str | None:
 
 def _owner_of_pid(pid) -> str | None:
     try:
-        with open(f"/proc/{int(pid)}/status", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{int(pid)}/status", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     return _name_of_uid(line.split()[1])
@@ -177,8 +178,15 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
             if name and name != "root":
                 return name, []
         return None, []
+    # tmpleak3: con el inicio del proceso en el hallazgo, la cuenta sale de ESE proceso (el inicio en ticks antes y
+    # después de leerla); un hallazgo se mira barridos después, y su pid puede ser ya de otro usuario. Sin él, como antes
+    start = t.get("start") if isinstance(t.get("start"), int) and not isinstance(t.get("start"), bool) else None
     for pid in _pids_of(t):
+        birth = start if pid == t.get("pid") else None
+        if not _same_birth(pid, birth):
+            continue
         owner = _owner_of_pid(pid)
+        origin = None
         if owner == "root":
             # 0.1.2 (idea B, revisión 0.1.2 anexo 06): un root que desciende de una escalada sin razón sigue siendo de la
             # cuenta que la hizo (`test` que se hizo root sigue siendo `test`): lo que haga cuenta en su historia
@@ -187,11 +195,23 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
                 origin = privwatch.origin_of(pid)
             except Exception:  # noqa: BLE001
                 origin = None
-            if origin:
-                return origin, []
+        if not _same_birth(pid, birth):
+            continue
+        if origin:
+            return origin, []
         if owner:
             return owner, []
     return None, []
+
+
+def _same_birth(pid: int, birth: int | None) -> bool:
+    """¿Sigue siendo el proceso que nació en `birth` (ticks)? Sin inicio que comparar, o si ya no está, no se sabe: sí
+    (lo que se lea de él fallará igual)."""
+    if birth is None:
+        return True
+    from arx.modules import procsig
+    now = procsig.birth_of(pid)
+    return now is None or now == birth
 
 
 def _verified_origins(user: str, ip: str, finding: dict) -> list[str]:
@@ -509,7 +529,7 @@ def _proc_ctx(pid: int) -> dict | None:
     """Un proceso tal como era al verlo: su programa, su padre, su arranque y su sesión de auditoría (la del acceso que
     lo trajo: sobrevive a sudo y a un exploit, la pone el núcleo al entrar)."""
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
             rest = f.read().rsplit(")", 1)[1].split()
         ppid, start = int(rest[1]), int(rest[19])
     except (OSError, ValueError, IndexError):
@@ -520,7 +540,7 @@ def _proc_ctx(pid: int) -> dict | None:
     except OSError:
         pass
     try:
-        with open(f"/proc/{pid}/sessionid", encoding="ascii") as f:
+        with open(f"/proc/{pid}/sessionid", encoding="ascii", newline="\n") as f:
             ses = f.read().strip()
         if ses and ses != "4294967295":
             out["ses"] = ses
@@ -623,6 +643,17 @@ def story_for_fp(fp: str) -> tuple[str, dict] | None:
     return None
 
 
+def _mark_incident(fps, why: str) -> None:
+    """H5 (campo de rc3): los hallazgos de una historia de ataque o de una intrusión quedan atados a ella en su entrada:
+    `arx proposals` nunca los propone como normales (el malware del bot salía como «aceptar como normal»)."""
+    try:
+        from arx.modules import response
+        response.mark_incident([fp for fp in fps or () if fp], why)
+    except Exception as _err:  # noqa: BLE001 - marcar nunca frena una contención
+        from arx.modules import vitals
+        vitals.swallowed("intrusion._mark_incident", _err)
+
+
 STORY_OPEN = 35   # desde aquí la historia se registra como UN incidente que crece (sin avisar: avisa la contención)
 
 
@@ -646,6 +677,7 @@ def _record_story(user: str, actor: dict, priv: str) -> None:
         actor["story_recorded"] = stamp   # la historia solo menguó (caducó la ventana, se aceptó algo): no es noticia
         return
     actor["story_recorded"] = stamp
+    _mark_incident([sg.get("fp") for sg in sigs if isinstance(sg, dict)], "story")   # H5
     lines = story_lines(user, {**actor, "privilege": priv}, priv)
     # alta con la misma regla que confirmaría una intrusión: a quien administra, sus cambios de configuración
     # (escalada y persistencia) no le hacen una historia de ataque sin ejecución, C2 o impacto (señuelo, B92: un
@@ -1181,9 +1213,15 @@ def _drop_jobs(user: str) -> list[str]:
         if n:
             out.append(tr("{n} at job(s) moved to quarantine", n=n))
     if os.path.exists(os.path.join(LINGER_DIR, user)):
+        from arx import sdbus
         try:
             import subprocess
-            if runcmd.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
+            if sdbus.sysinit_active() is False:
+                # tras un apagado cancelado tarde: loginctl arrancaría logind por D-Bus y, con él, sysinit.target;
+                # quitar su marca de linger es lo que hace loginctl, y logind lo lee al arrancar
+                os.unlink(os.path.join(LINGER_DIR, user))
+                out.append(tr("its user services no longer run without a session (linger off)"))
+            elif runcmd.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
                 out.append(tr("its user services no longer run without a session (linger off)"))
         except (OSError, subprocess.SubprocessError):
             pass
@@ -1211,6 +1249,7 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
            "signals": [s["detail"] for s in actor["signals"]][:12], "ips": actor.get("ips") or [], "done": [],
            "enforce": enforce, "story": story_lines(user, actor, priv), "score": score(actor["signals"])[0],
            "fps": [sig.get("fp") for sig in actor["signals"] if sig.get("fp")]}
+    _mark_incident(rep["fps"], "intrusion")   # H5: nada de esta intrusión se propone nunca como «normal»
     if not enforce:
         rep["done"].append(tr("observe mode: with --enforce the account would have been locked, its processes ended "
                               "and its persistence removed"))
@@ -1268,7 +1307,7 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
                      "why": tr("an account that gets in, runs hidden or obfuscated programs, plants persistence or "
                                "reaches for privileges is not a user having a bad day"),
                      "new": True, "fp": f"intrusion:{user}", "graph": graph(user, actor),
-                     "story": rep["story"]})
+                     "story": rep["story"], "fps": rep["fps"][:MAX_SIGNALS]})
     # rc11: su origen y su C2, candidatos a la red de Arx (si este host participa). Solo se apunta: la IA de este host
     # y el envío van en el hilo de la red, nunca aquí.
     try:
@@ -1353,7 +1392,7 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     out = []
-    for line in r.stdout.splitlines()[-RETRO_LINES_MAX:]:
+    for line in textlines(r.stdout)[-RETRO_LINES_MAX:]:
         try:
             e = _json.loads(line)
         except ValueError:

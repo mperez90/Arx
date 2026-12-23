@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import shutil
 import signal
 import subprocess
 import time
@@ -13,6 +12,7 @@ from arx import runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, actuators, confinement, policy
+from arx.textio import textlines
 
 
 HOLD_STOP_S = 20   # lo que se espera a que systemd pare la zona antes de matarla
@@ -81,7 +81,7 @@ def _stop_hold_area() -> None:
 
 def _cell_procs(cell: str) -> list[int]:
     try:
-        with open(f"{CGROUP_FS}/{cell}/cgroup.procs", encoding="ascii") as f:
+        with open(f"{CGROUP_FS}/{cell}/cgroup.procs", encoding="ascii", newline="\n") as f:
             return [int(p) for p in f.read().split() if p.isdigit()]
     except OSError:
         return []
@@ -111,7 +111,7 @@ _ORIGIN_RE = re.compile(r"[A-Za-z0-9@_.:\\-]{1,200}(?:/[A-Za-z0-9@_.:\\-]{1,200}
 def _can_freeze() -> bool:
     """Linux + root + systemd + cgroup v2 con congelador (cgroup.freeze llegó en Linux 5.2: con un 4.18 de cgroup v2 se
     creaba la zona para nada; tercera ronda, O-N5)."""
-    if not (_base._is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(shutil.which("busctl"))
+    if not (_base._is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(runcmd.tool("busctl"))
             and os.path.isdir("/run/systemd/system") and os.path.exists(f"{CGROUP_FS}/cgroup.controllers")):
         return False
     own = confinement._cgroup_of(os.getpid()) or "init.scope"
@@ -142,7 +142,7 @@ def _cgroup_frozen(path: str) -> bool:
     if not isinstance(path, str) or not _CGROUP_REL_RE.fullmatch(path) or ".." in path.split("/"):
         return False
     try:
-        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", encoding="ascii") as f:
+        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", encoding="ascii", newline="\n") as f:
             return f.read().strip() == "1"
     except OSError:
         return False
@@ -170,7 +170,7 @@ def _hold_area() -> str | None:
             return path
     except OSError:
         pass
-    sleep = shutil.which("sleep")
+    sleep = runcmd.tool("sleep")
     if not sleep:
         return None
     sigs = [str(int(s)) for s in sorted(signal.valid_signals()) if 0 < int(s) < 65]
@@ -192,7 +192,7 @@ def _hold_area() -> str | None:
         procs: list[str] = []
         for _ in range(30):
             try:
-                with open(f"{CGROUP_FS}/{path}/cgroup.procs", encoding="ascii") as f:
+                with open(f"{CGROUP_FS}/{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
                     procs = f.read().split()
             except OSError:
                 procs = []
@@ -212,7 +212,7 @@ def _hold_area() -> str | None:
 
 def _task_field(pid: int, tid: int, name: str) -> str:
     try:
-        with open(f"/proc/{pid}/task/{tid}/{name}", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/task/{tid}/{name}", encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read()
     except OSError:
         return ""
@@ -236,7 +236,7 @@ def _live_tasks(pid: int) -> list[int]:
 
 
 def _task_cgroup(pid: int, tid: int) -> str:
-    for line in _task_field(pid, tid, "cgroup").splitlines():
+    for line in textlines(_task_field(pid, tid, "cgroup")):
         if line.startswith("0::"):
             return line[3:].strip().strip("/")
     return ""
@@ -526,7 +526,7 @@ def _unit_pids(cg: str) -> set[int]:
 
 def _proc_status_uid(pid: int) -> int | None:
     try:
-        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     return int(line.split()[2])   # el efectivo
@@ -539,7 +539,7 @@ def _subreaper(pid: int) -> bool:
     """¿Recoge huérfanos ese proceso? (systemd --user y los gestores de sesión lo son: PR_SET_CHILD_SUBREAPER). No hay
     campo en /proc: se juzga por su nombre de proceso de sesión (systemd, init de un contenedor)."""
     try:
-        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
             comm = f.read().strip()
     except OSError:
         return False
@@ -548,7 +548,7 @@ def _subreaper(pid: int) -> bool:
 
 def _cgroup_procs(cg: str) -> list[int]:
     try:
-        with open(f"{CGROUP_FS}/{cg}/cgroup.procs", encoding="ascii") as f:
+        with open(f"{CGROUP_FS}/{cg}/cgroup.procs", encoding="ascii", newline="\n") as f:
             return [int(x) for x in f.read().split()]
     except (OSError, ValueError):
         return []

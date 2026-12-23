@@ -21,10 +21,12 @@ ninguna):
     fuera-de-límites nunca reciben una acción automática — solo se observan.
   · Un bloqueo que expira y cuyo hallazgo REAPARECE no se re-bloquea en bucle: escala a
     Tier 2 (lo decide el humano).
-  · Freno de seguridad: más de MAX_TIER1_PER_HOUR acciones automáticas en una hora →
-    Arx deja de actuar y solo observa (algo raro pasa, o es él quien se equivoca). Los
+  · Freno de seguridad: más de MAX_TIER1_PER_HOUR acciones automáticas sobre el propio host en
+    una hora → Arx deja de actuar y solo observa (algo raro pasa, o es él quien se equivoca). Los
     hallazgos críticos tienen un cupo aparte: agotar el freno a propósito no debe dejar sin
-    respuesta a un reverse shell.
+    respuesta a un reverse shell. El bloqueo de un origen de red tiene cupos propios que no
+    gastan ese techo (H3, campo de rc3): uno grande para lo que no se falsifica y otro para lo
+    que solo tiene SYN.
 
 Nota de honestidad: la EJECUCIÓN real de acciones de sistema requiere Linux + root en el
 host destino. Fuera de eso se decide y se registra el plan, nunca se finge hecho.

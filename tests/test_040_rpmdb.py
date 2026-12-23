@@ -16,7 +16,9 @@ import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import rpmdb  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 T = rpmdb.TAG
 
@@ -196,11 +198,19 @@ class Database(Base):
 class _ReviewOfW9Base(Base):
     def setUp(self):
         super().setUp()
+        import tempfile
         from unittest import mock
 
         from arx.modules import rpmtrust
         self.rt = rpmtrust
         self.mock = mock
+        # su propio estado (rpmtrust lee las anclas de pkgseal en state_dir): no el que haya dejado otra prueba
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "state"),
+                                           "ARX_CONFIG_DIR": os.path.join(d, "cfg")})
+        env.start()
+        self.addCleanup(env.stop)
 
     def db(self):
         db = rpmdb.Db(self.dbfile)
@@ -384,7 +394,7 @@ class Multilib(Base):
 
     def test_what_would_be_an_option_to_dnf_is_never_asked(self):
         from unittest import mock
-        with mock.patch.object(self.trust.shutil, "which", lambda name: "/usr/bin/dnf"), \
+        with mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/dnf"), \
                 mock.patch.object(self.trust, "_run_in", side_effect=AssertionError("no debe bajar nada")):
             for f in ({"package": "--installroot=/tmp/x", "version": "1-1", "arch": "x86_64"},
                       {"package": "bash", "version": "--setopt=x=1", "arch": "x86_64"},
@@ -393,7 +403,7 @@ class Multilib(Base):
 
     def test_without_an_architecture_nothing_is_downloaded(self):
         from unittest import mock
-        with mock.patch.object(self.trust.shutil, "which", lambda name: "/usr/bin/dnf"), \
+        with mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/dnf"), \
                 mock.patch.object(self.trust, "_run_in", side_effect=AssertionError("no debe bajar nada")):
             c = self.trust._rpm_repository_copy({"package": "glibc", "version": "2.34-1.el9"})
         self.assertEqual(c["result"], "unknown")
@@ -520,6 +530,10 @@ class RpmAuditOps(unittest.TestCase):
     """W9: dnf5 (Fedora 41+) no escribe dnf.rpm.log. Las transacciones salen del plugin de auditoría de rpm."""
 
     def setUp(self):
+        from unittest import mock
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         import tempfile
         from unittest import mock
         from arx.modules import pkgdb, pkgtx
@@ -623,6 +637,7 @@ class _ManagerStillRunningBase(unittest.TestCase):
         return c
 
 
+@_fakeproc.isolated
 class ManagerStillRunning(_ManagerStillRunningBase):
     """Lo que escribe un gestor aún vivo espera a que cierre su transacción (el plugin escribe al cerrar)."""
 

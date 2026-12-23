@@ -18,7 +18,6 @@ import glob
 import hashlib
 import os
 import re
-import shutil
 import stat
 import subprocess
 import time
@@ -27,6 +26,7 @@ from arx import config, redact, runcmd
 from arx.i18n import tr
 from arx.modules import cfgsem
 from arx.modules import statsig
+from arx.textio import textlines
 
 MAX_FILES_PER_GROUP = 2_000
 MAX_HASH = 64 << 20   # se hashea entero hasta aquí: añadir detrás del primer MB no puede pasar inadvertido
@@ -165,7 +165,7 @@ def _account_homes() -> list[tuple[str, str]]:
 def _sshd_T() -> str | None:
     """La configuración efectiva de sshd según `sshd -T`, o None si aquí no se puede pedir (no hay sshd, no es root,
     falta /run/sshd con la activación por socket…)."""
-    exe = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
+    exe = runcmd.tool("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
     if not exe:
         return None
     try:
@@ -183,8 +183,8 @@ def _directives(path: str, depth: int = 0, seen: set | None = None):
         return
     seen.add(path)
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except OSError:
         return
     for line in lines:
@@ -220,7 +220,7 @@ def _generation() -> tuple:
 
 def _ssh_ca_from_text(effective: str) -> dict:
     out: dict = {"trusted": [], "principals": []}
-    for line in effective.splitlines():
+    for line in textlines(effective):
         kw, _, val = line.strip().partition(" ")
         val = val.strip()
         if not val or val.lower() == "none":
@@ -380,7 +380,7 @@ def local_accounts(path: str = PASSWD) -> list:
         return _local_cache["rows"]
     rows = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 p = line.rstrip("\n").split(":")
                 if len(p) >= 7 and p[2].isdigit():
@@ -783,8 +783,8 @@ def unified_diff(path: str, good: bytes | None, now: bytes | None) -> str:
     """Diff redactado y acotado entre la copia buena y lo que hay ahora (vacío si no se puede)."""
     if good is None and now is None:
         return ""
-    a = (good or b"").decode("utf-8", errors="replace").splitlines()
-    b = (now or b"").decode("utf-8", errors="replace").splitlines()
+    a = textlines((good or b"").decode("utf-8", errors="replace"))
+    b = textlines((now or b"").decode("utf-8", errors="replace"))
     lines = list(difflib.unified_diff(a, b, f"{path} (sellado)", f"{path} (ahora)", lineterm="", n=1))
     if len(lines) > MAX_DIFF_LINES:
         lines = lines[:MAX_DIFF_LINES] + [tr("… ({n} more lines)", n=len(lines) - MAX_DIFF_LINES)]
@@ -835,7 +835,7 @@ def pip_recorded(path: str, data: bytes | None = None) -> str | None:
     digest = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
     for rec in sorted(glob.glob(f"{glob.escape(d)}/*.dist-info/RECORD"))[:2000]:
         _m, text = _read_safely(rec)
-        for line in (text or b"").decode("utf-8", "replace").splitlines():
+        for line in textlines((text or b"").decode("utf-8", "replace")):
             f = line.split(",")
             if len(f) >= 2 and f[0] == name:
                 if f[1] != digest:

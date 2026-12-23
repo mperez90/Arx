@@ -246,7 +246,7 @@ and
 .B undo
 change one of them, checking the service and undoing it if it fails. off, apply and undo ask for an account.
 .TP
-.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | trust | reseal | modules ]"
+.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | trust | reseal | tpm\-sync | modules ]"
 Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or a window opened with an account, and
 where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for an account.
 A change to the accounts, the configuration, the mode or the pause with no account behind it is a critical alert, and
@@ -363,10 +363,12 @@ writes it as a static page with a strict CSP and no JavaScript;
 .B \-\-from
 checks a summary from another server in full before drawing it.
 .TP
-.BR "profile " [ "\-\-seconds \fIn\fP" ] " " [ \-\-no\-wait ] " " [ \-\-last ]
+.BR "profile " [ "\-\-seconds \fIn\fP" ] " " [ \-\-no\-wait ] " " [ \-\-last ] " " [ \-\-gate ] " " [ \-\-memory ]
 Where the running guard spends its CPU, measured inside the service without restarting it: CPU of each thread and of
-the programs it runs, how many it runs, and sampled stacks of each thread. The report stays in Arx's state, readable
-only by root.
+the programs it runs, how many it runs, and sampled stacks of each thread. With
+.BR \-\-memory ,
+what memory grows instead (tracemalloc, by line of code and by stack; the guard only).
+The report stays in Arx's state, readable only by root.
 .TP
 .BR "verify-disk " [ \fIdevice\fR ] " " [ \-\-manifest " " \fIfile\fR ] " " [ \-\-make\-manifest " " \fIfile\fR ] " " [ \-\-json ]
 Checks a server's disk from outside it (a rescue system, or another machine with an image): reads the ext2/3/4 file

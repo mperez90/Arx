@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from arx import runcmd  # noqa: E402
 
 from pidfd_shim import legacy_signals, strict  # noqa: E402,F401
 
@@ -25,7 +26,13 @@ ORIGIN = "198.51.100.9"
 LISTENER, SESSION, SHELL, CMD, OTHER_ROOT, ANA_SESSION, SECOND = 700, 4100, 4101, 4102, 5000, 4300, 4200
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -40,7 +47,7 @@ class _R:
 
 class SessionOnly(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import recon, response
         self.r, self.recon = response, recon
         self.calls, self.kills = [], []
@@ -87,7 +94,7 @@ class SessionOnly(unittest.TestCase):
                 (response, "_is_linux_root", lambda: True), (response, "_shadow_state", lambda u: (False, "")),
                 (response, "_leaves_no_admin", lambda u: self.admin_is_last),
                 (response, "_never_block_ips", lambda: set()),
-                (response.shutil, "which", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
+                (runcmd, "tool", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
                 (response.subprocess, "run", fake_run), (response.os, "kill", fake_kill),
                 (response, "_proc_uid", lambda pid: self.procs[pid][0] if pid in self.procs else None),
                 (response, "_proc_title", lambda pid: self.procs.get(pid, (0, "", 0))[1]),

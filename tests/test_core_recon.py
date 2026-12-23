@@ -5,15 +5,19 @@ import os
 
 os.environ["ARX_LANG"] = "es"  # los textos de estas pruebas fijan el catálogo: si cambia uno sin querer, falla
 
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _settled, setUpModule, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class BaselineTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline
         self.baseline = baseline
 
@@ -71,7 +75,7 @@ class BaselineTests(unittest.TestCase):
 
 class SensorCursorTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
 
@@ -117,10 +121,11 @@ class ProcfsConnsTests(unittest.TestCase):
 \t        |-- 172.17.0.0
 \t           /16 link UNICAST
 """
-        fake = mock.Mock()
-        fake.read_text.return_value = trie
-        with mock.patch.object(recon, "Path", lambda *a: fake):
-            ips = recon.local_ips()
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "fib_trie"), "w") as f:
+            f.write(trie)
+        ips = recon.local_ips(fib_trie=os.path.join(d, "fib_trie"), if_inet6=os.path.join(d, "none"))
         self.assertIn("10.0.0.9", ips)      # /32 host LOCAL
         self.assertIn("127.0.0.1", ips)     # loopback siempre
         self.assertNotIn("172.17.0.0", ips)  # un /16 link no es IP propia
@@ -132,7 +137,7 @@ class PortScanTests(unittest.TestCase):
     LISTEN = set(range(9001, 9013)) | {22}
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1", "10.0.0.5"})
@@ -212,6 +217,7 @@ class ProcfsPortsTests(unittest.TestCase):
         self.assertEqual(recon._procfs_host("0A000001"), "0A000001")  # iface: hex crudo
 
 
+@_fakeproc.isolated
 class ConnOwnersTests(unittest.TestCase):
     """Correlación conexión→proceso por inode de socket (base del L6)."""
 
@@ -257,6 +263,7 @@ class ConnOwnersTests(unittest.TestCase):
         self.assertEqual(ev[0]["target"]["pids"], [10, 11])
 
 
+@_fakeproc.isolated
 class AuditLogTailTests(unittest.TestCase):
     """B50: `ausearch --checkpoint` no entregaba los eventos nuevos en auditd 4.0 (Debian 13, medido); Arx sigue el
     log de auditd por su cuenta, como el JSONL de Falco: sin historia al empezar, sin perder ni repetir eventos."""
@@ -264,7 +271,7 @@ class AuditLogTailTests(unittest.TestCase):
     NOW = 1794571200.0
 
     def setUp(self):
-        d = _isolate()
+        d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(d, "audit.log")
@@ -356,7 +363,7 @@ class AuditLogTailTests(unittest.TestCase):
             n = kw["input"].count("type=SYSCALL")
             return mock.Mock(returncode=0, stdout="".join(f"At 06:58:40 www-data opened-file #{i}\n"
                                                           for i in range(n)))
-        with mock.patch.object(self.s.shutil, "which", return_value="/usr/sbin/ausearch"), \
+        with mock.patch.object(runcmd, "tool", return_value="/usr/sbin/ausearch"), \
                 mock.patch.object(self.s.subprocess, "run", side_effect=fake_run):
             got = self.s.read_auditd_events()
         self.assertEqual([e["kind"] for e in got], ["auditd", "canary"])
@@ -365,7 +372,7 @@ class AuditLogTailTests(unittest.TestCase):
         self.assertIn('name="/etc/passwd"', fed[0][1])
         self.assertNotIn("-k", fed[0][0])  # nada de buscar en el log ni de checkpoints
         self.write(self.event(602, key="arx_canary", name="/root/.aws/credentials"))
-        with mock.patch.object(self.s.shutil, "which", return_value=None):
+        with mock.patch.object(runcmd, "tool", return_value=None):
             got = self.s.read_auditd_events()
         self.assertEqual(len(got), 1)
         self.assertIn("/usr/bin/cat", got[0]["detail"])
@@ -380,7 +387,7 @@ class AuditLogTailTests(unittest.TestCase):
         done = [l.replace("success=no exit=-13", "success=yes exit=0") for l in
                 self.event(702, key="arx_ident", name="/etc/passwd")]
         self.write(gone + perm + done)
-        with mock.patch.object(self.s.shutil, "which", return_value=None):
+        with mock.patch.object(runcmd, "tool", return_value=None):
             got = self.s.read_auditd_events()
         self.assertEqual(len(got), 2)
         self.assertFalse([e for e in got if "sudoers.d/" in e["detail"]])
@@ -397,7 +404,7 @@ class AuditLogTailTests(unittest.TestCase):
 
 class LogVanishedTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(self.d, "auth.log")
@@ -421,7 +428,7 @@ class WhoCacheTests(unittest.TestCase):
     """`arx profile`: `who` era el programa más lanzado (2 por minuto). Se reutiliza mientras las sesiones no cambien."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import baseline
         self.b = baseline
         self.utmp = os.path.join(self.d, "utmp")

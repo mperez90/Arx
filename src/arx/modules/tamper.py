@@ -26,7 +26,6 @@ import glob
 import json
 import os
 import re
-import shutil
 import socket
 import struct
 import subprocess
@@ -34,6 +33,7 @@ import time
 
 from arx import runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 # ── el cortafuegos del host ──────────────────────────────────────────────────
 NFNLGRP_NFTABLES = 7
@@ -216,11 +216,11 @@ def weakenings(before: dict, after: dict) -> list[dict]:
 
 
 def _list_ruleset() -> dict | None:
-    if not shutil.which("nft"):
+    if not runcmd.tool("nft"):
         return None
     try:
         r = runcmd.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, timeout=LIST_TIMEOUT_S,
-                           env={**os.environ, "LC_ALL": "C"})
+                           env={"LC_ALL": "C"})
         return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
@@ -308,7 +308,7 @@ def sysctl_items(proc_sys: str = PROC_SYS) -> list[str]:
     out = []
     for key in SYSCTLS:
         try:
-            with open(os.path.join(proc_sys, *key.split(".")), encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(proc_sys, *key.split(".")), encoding="utf-8", errors="replace", newline="\n") as f:
                 out.append(f"{key}={f.read(4096).strip()}")
         except OSError:
             continue
@@ -510,9 +510,9 @@ def _journald_storage(paths=JOURNALD_CONF) -> str:
     value = "auto"
     for path in ([main] if main else []) + [files[n] for n in sorted(files)]:
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                 section = ""
-                for line in f.read(65536).splitlines():
+                for line in textlines(f.read(65536)):
                     s = line.strip()
                     if s.startswith("["):
                         section = s

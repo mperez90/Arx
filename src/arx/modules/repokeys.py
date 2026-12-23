@@ -45,7 +45,7 @@ def _pgp():
 
 def retired(path: str = RETIRED) -> set[str]:
     try:
-        with open(path, encoding="ascii") as f:
+        with open(path, encoding="ascii", newline="\n") as f:
             return {ln.split("#", 1)[0].strip().upper() for ln in f if ln.split("#", 1)[0].strip()}
     except (OSError, UnicodeDecodeError):
         return set()
@@ -135,8 +135,9 @@ def clear_dnf_caches(roots=DNF_CACHES) -> list[str]:
 
 
 def upkeep(run=runcmd.run, record=None, rpm_key: str = RPM_KEY, retired_path: str = RETIRED,
-           caches=DNF_CACHES, which=shutil.which) -> list[str]:
+           caches=DNF_CACHES, which=None) -> list[str]:
     """Pone la base de rpm de acuerdo con las llaves que trae el paquete. Devuelve lo que hizo."""
+    which = which or runcmd.tool   # rpm, el de las carpetas del sistema: el mismo que se lanza
     if not os.path.isfile(rpm_key) or not which("rpm"):
         return []
     want = wanted(rpm_key)
@@ -218,7 +219,7 @@ def _same(a: str, b: str) -> bool:
 def _remote_gpgkey(repofile: str) -> bool:
     """El arx.repo de Pages de antes de 0.1.2 tomaba la llave de la red (gpgkey=https://…, S-H6)."""
     try:
-        with open(repofile, encoding="utf-8", errors="replace") as f:
+        with open(repofile, encoding="utf-8", errors="replace", newline="\n") as f:
             return any(ln.strip().lower().startswith(("gpgkey=http://", "gpgkey=https://")) for ln in f)
     except OSError:
         return False
@@ -251,7 +252,7 @@ def status(run=runcmd.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = APT_PK
         if not same_keys:
             problems.append(tr("{path} is not the key this Arx brings", path=dnf_keyfile))
             fixes.append(tr("sudo cp {src} {dst}", src=rpm_key, dst=dnf_keyfile))
-        if shutil.which("rpm"):
+        if runcmd.tool("rpm"):
             erase, _ = plan(wanted(rpm_key), imported(run), retired())
             if erase:
                 problems.append(tr("the rpm database has an outdated Arx key ({n}): the service renews it",

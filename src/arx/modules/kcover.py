@@ -37,6 +37,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.textio import textlines
 
 AUDIT_PROCMEM, AUDIT_USERNS = "arx_procmem", "arx_userns"
 CLONE_NEWUSER = 0x10000000
@@ -219,10 +220,38 @@ def shield_health(now: float) -> list[dict]:
         return []
     from arx.modules import selfprotect
     st = selfprotect.ask_gate({"op": "status"}, timeout=2.0) or {}
-    if not st or st.get("kcover") is None:
-        _state["shield"] = None
+    if not st or (st.get("kcover") is None and not st.get("kcover_failed")):
+        _state["shield"] = None          # apagado o sin LSM bpf: no aplica (lo dice `arx protect`)
         return []
+    rep = shield_report(st)
+    missing, bad, canary, full = rep["missing"], rep["bad"], rep["canary"], rep["full"]
+    degraded = rep["degraded"]
+    _state["shield"] = {"loaded": rep["loaded"], "verified": rep["verified"], "total": rep["total"],
+                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {}),
+                        **({"degraded": sorted(degraded)} if degraded else {})}
+    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)), tuple(sorted(degraded)))
+    if not missing and not bad and canary is not False and not full and not degraded:
+        _state["shield_sig"] = sig
+        return []
+    if sig == _state.get("shield_sig"):
+        return []
+    _state["shield_sig"] = sig
+    parts = shield_parts(rep)
+    return [{"kind": "kernel_shield_degraded", "sev": "med",
+             "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
+             "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
+             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full, "degraded": degraded},
+             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad + sorted(degraded))}|"
+                       f"{canary is False}"}]
+
+
+def shield_report(st: dict) -> dict:
+    """Del estado del gate: lo que este núcleo tiene y no cargó (con su porqué), enlaces que ya no son los suyos, el
+    canario de credforge y las marcas que no cupieron. Lo comparten el hallazgo de cada 5 min y `arx doctor`. Si no
+    cargó nada porque falló (no porque esté apagado), eso es lo que falta; lo cargado en una variante menor, aparte."""
     missing = dict(st.get("kcover_missing") or {})
+    if st.get("kcover") is None and st.get("kcover_failed"):
+        missing["kernel_cover"] = str(st.get("kcover_why") or "?")
     if st.get("lineage") is None and st.get("lineage_why"):
         missing["lineage"] = str(st.get("lineage_why"))
     elif st.get("lineage") is not None:
@@ -238,29 +267,23 @@ def shield_health(now: float) -> list[dict]:
                                                           "its image shipped ({why}): it may not start containers "
                                                           "from memory", why=r.get("why") or "?")
     ver = st.get("shield_verified") or {}
-    bad = list(ver.get("bad") or [])
-    canary = ver.get("canary")
-    _state["shield"] = {"loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
-                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {})}
-    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)))
-    if not missing and not bad and canary is not False and not full:
-        _state["shield_sig"] = sig
-        return []
-    if sig == _state.get("shield_sig"):
-        return []
-    _state["shield_sig"] = sig
-    parts = [tr("missing: {h} → {why}", h=h, why=str(w)[:120]) for h, w in sorted(missing.items())]
-    parts += [tr("link no longer its own: {h}", h=h) for h in bad]
-    if canary is False:
+    return {"missing": missing, "bad": list(ver.get("bad") or []), "canary": ver.get("canary"), "full": full,
+            "loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
+            "degraded": {str(h): str(w) for h, w in (st.get("kcover_degraded") or {}).items()}}
+
+
+def shield_parts(rep: dict) -> list[str]:
+    """Lo que falta del escudo, en frases (cada una con su porqué)."""
+    parts = [tr("missing: {h} → {why}", h=h, why=str(w)[:120]) for h, w in sorted(rep["missing"].items())]
+    parts += [tr("{h} loaded in a lesser variant (the kernel refused the full one) → {why}", h=h, why=str(w)[:120])
+              for h, w in sorted((rep.get("degraded") or {}).items())]
+    parts += [tr("link no longer its own: {h}", h=h) for h in rep["bad"]]
+    if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
-    if full:
+    if rep["full"]:
         parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
-                        h=full.get("holds_full", 0), c=full.get("ctrs_full", 0)))
-    return [{"kind": "kernel_shield_degraded", "sev": "med",
-             "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
-             "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
-             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full},
-             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
+                        h=rep["full"].get("holds_full", 0), c=rep["full"].get("ctrs_full", 0)))
+    return parts
 
 
 SNAP_EVERY_S = 3600
@@ -338,9 +361,12 @@ def _send_state(now: float) -> None:
     # gatefix3: los discos de los pools de ZFS (`zpool status`, que el gate no puede lanzar), para que el gate los
     # cuente entre los montados que nadie escribe en crudo
     st["zfs"] = _quiet(lambda: kguard._zfs_devices() if kguard.zfs_mounted() else [], [])
+    # gatepin: lo que diría `apt-cache policy` de los dueños de los ejecutables que pasan por el TPM (el gate no lo lanza)
+    from arx.modules import tpmusers
+    st["tpm_origins"] = _quiet(tpmusers.origins, {})
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
-           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]))
+           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
@@ -426,10 +452,47 @@ PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "sshd-auth", "login", "cron", 
                           "usermin", "dropbear", "openvpn", "guacd"})
 
 
+# un script que abre sesiones con pam_loginuid (Webmin, Usermin): su intérprete es el ejecutable y su nombre, el comm
+SCRIPT_PAM = frozenset({"miniserv.pl", "usermin"})
+_LOCAL_DIRS = ("/usr/local/bin/", "/usr/local/sbin/", "/usr/local/lib/", "/opt/")   # Teleport, Webmin: de root también
+_SCRIPT_INTERPRETERS = re.compile(r"^(?:perl[\d.]*|python[\d.]*)$")
+
+
+def _cgroup_text(pid: int) -> str:
+    try:
+        with open(f"/proc/{int(pid)}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+            return fh.read(4096)
+    except (OSError, ValueError):
+        return ""
+
+
+def _login_program(exe: str, comm: str, uid, pid: int) -> bool:
+    """M1 (revisión): ¿es un programa de inicio de sesión de verdad? pam_loginuid corre siempre como root: el registro
+    LOGIN tiene que traer uid=0 (un webshell de www-data con el nombre de sshd, LD_PRELOAD en un binario del sistema o
+    un python con prctl, no). Y además: en un directorio del sistema; en /opt o /usr/local, un fichero de root que nadie
+    más puede cambiar (ni su directorio); Webmin y Usermin (un script de perl, por su nombre), dentro de su unidad."""
+    from arx.modules import procid
+    if str(uid) != "0" or not exe:
+        return False
+    base = os.path.basename(exe)
+    if comm in SCRIPT_PAM and _SCRIPT_INTERPRETERS.match(base) and exe.startswith(procid.SYSTEM_DIRS):
+        cg = _cgroup_text(pid)
+        return any(f"/{u}.service" in cg for u in ("webmin", "usermin"))
+    if base not in PAM_PROGRAMS:
+        return False
+    if exe.startswith(procid.SYSTEM_DIRS):
+        return True
+    return exe.startswith(_LOCAL_DIRS) and procid.trusted_file(exe) is not None
+
+
 def login_records(events=None) -> list[dict]:
     """Los registros type=LOGIN de auditd (el núcleo los escribe cada vez que cambia un loginuid): de algo que no es un
     programa de inicio de sesión (PAM), medio. Un servicio o un webshell que escribe 0 o la cuenta de otro en
-    /proc/self/loginuid se hace pasar por una sesión (revisión 0.1.2, S5)."""
+    /proc/self/loginuid se hace pasar por una sesión (revisión 0.1.2, S5).
+
+    H9 (campo rc3): quién fue lo dice el SYSCALL del mismo evento (`exe`, del núcleo en ese instante); /proc solo si no
+    llegó, y entonces puede que el proceso ya no exista. Lo que no se sabe quién fue no es medio: bajo, «sin identificar»
+    (un cron o un sshd que salió antes del barrido salían «?» en medio, y la IA los leía como amenaza)."""
     from arx.modules import sensors
     out = []
     for ev in (sensors._audit_new("arx_login") if events is None else events):
@@ -440,20 +503,33 @@ def login_records(events=None) -> list[dict]:
         pid, old, new = _int(f.get("pid")), _int(f.get("old-auid")), _int(f.get("auid"))
         if pid is None or old == new:
             continue
-        exe = ""
-        try:
-            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
-        except OSError:
-            pass
-        comm = os.path.basename(exe) or (f.get("comm") or "")
-        if comm in PAM_PROGRAMS or (f.get("comm") or "") in PAM_PROGRAMS:   # un script (Webmin): su comm
+        sc = next(({k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(r)}
+                   for r in ev[1:] if r.startswith("type=SYSCALL")), {})
+        exe = str(sc.get("exe") or "").removesuffix(" (deleted)") if _int(sc.get("pid")) == pid else ""
+        if not exe.startswith("/"):
+            exe = ""
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            except OSError:
+                pass
+        comm = str(sc.get("comm") or f.get("comm") or "") if exe else ""
+        if _login_program(exe, comm, f.get("uid"), pid):
+            continue   # un programa de inicio de sesión del sistema, como root (no uno con su nombre en /tmp)
+        olds = "-" if old in (None, 4294967295) else old
+        if not exe:
+            out.append({"kind": "self_tamper", "sev": "low",
+                        "detail": tr("a process (pid {pid}), already ended, changed its login session (loginuid) "
+                                     "from {old} to {new}", pid=pid, old=olds, new=new),
+                        "why": tr("the login session is how Arx tells an administrator from someone who is not; which "
+                                  "program did this is not recorded"),
+                        "target": {"pid": pid, "exe": "", "old_loginuid": old, "loginuid": new},
+                        "fp_key": f"self_tamper|loginuid|?|{new}"})
             continue
         # tercera ronda (O-N4): medio; escribir un loginuid ya no hace a nadie administrador (fuera de su user-<lu>.slice
         # cuenta como servicio: S5)
         out.append({"kind": "self_tamper", "sev": "med",
                     "detail": tr("{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and it "
-                                 "is not a login program", exe=exe or comm or "?", pid=pid,
-                                 old="-" if old in (None, 4294967295) else old, new=new),
+                                 "is not a login program", exe=exe, pid=pid, old=olds, new=new),
                     "why": tr("the login session is how Arx tells an administrator from someone who is not; a "
                               "service that sets its own is trying to pass for someone else"),
                     "target": {"pid": pid, "exe": exe, "old_loginuid": old, "loginuid": new},
@@ -506,7 +582,7 @@ def rule_present(rule: list[str], current: str) -> bool:
     key = rule[-1]
     arch = next(v for k, v in zip(rule, rule[1:]) if k == "-F" and v.startswith("arch="))
     sc = rule[rule.index("-S") + 1]
-    return any(f"-S {sc} " in f"{line} " and f"key={key}" in line and arch in line for line in current.splitlines())
+    return any(f"-S {sc} " in f"{line} " and f"key={key}" in line and arch in line for line in textlines(current))
 
 
 def audit_events(admins, events=None, proc: str = "/proc") -> list[dict]:
@@ -574,7 +650,7 @@ def _audit_actor(pid: int | None, exe: str | None, at: float | None, proc: str =
     if at is None:
         return pid
     try:
-        btime = next(int(line.split()[1]) for line in _read(f"{proc}/stat", 1 << 16).splitlines()
+        btime = next(int(line.split()[1]) for line in textlines(_read(f"{proc}/stat", 1 << 16))
                      if line.startswith("btime "))
         ticks = int(_read(f"{proc}/{pid}/stat", 4096).rsplit(")", 1)[1].split()[19])
     except (StopIteration, ValueError, IndexError):
@@ -820,7 +896,7 @@ def hidden_mounts(mountinfo: str | None = None) -> list[dict]:
     learned = d.get("hidepid")
     first = learned is None
     now_hide: dict[str, str] = {}
-    for line in text.splitlines():
+    for line in textlines(text):
         pre, sep, post = line.partition(" - ")
         f = pre.split()
         if len(f) < 5 or not sep:
@@ -1281,7 +1357,7 @@ def agent_scan(unix: str | None = None) -> None:
     from arx.modules import kguard
     text = unix if unix is not None else (_read("/proc/net/unix", 1 << 21))
     fwd = any(re.match(r"^/tmp/ssh-[A-Za-z0-9_.-]+/agent\.\d+$", ln.split()[7])
-              for ln in text.splitlines()[1:] if len(ln.split()) > 7 and kguard.AGENT_RE.match(ln.split()[7]))
+              for ln in textlines(text)[1:] if len(ln.split()) > 7 and kguard.AGENT_RE.match(ln.split()[7]))
     if fwd:
         d = _load()
         a = d.setdefault("agent", {})

@@ -19,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import sensors  # noqa: E402
 
 ENTRIES = [{"__CURSOR": "s=1;i=a", "MESSAGE": "Accepted publickey for ana from 203.0.113.9 port 1 ssh2"},
@@ -33,6 +34,9 @@ def _fake_journalctl(lines, then_sleep=30):
 
 class JournalFollower(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "s"), os.path.join(d, "c")
@@ -41,7 +45,7 @@ class JournalFollower(unittest.TestCase):
         with open(self.cursor, "w") as f:
             f.write("s=1;i=0")
         sensors._follow.update(proc=None, lines=[], lost=0, started=0.0, on=False)
-        for p in (mock.patch.object(sensors.shutil, "which", return_value="/usr/bin/journalctl"),
+        for p in (mock.patch.object(runcmd, "tool", return_value="/usr/bin/journalctl"),
                   mock.patch.object(sensors.os.path, "exists", return_value=True),
                   # 0.1.2 (04-B7): la cola guarda las entradas ya leídas y compactas, no las líneas JSON enteras
                   mock.patch.object(sensors, "_sshd_entries",

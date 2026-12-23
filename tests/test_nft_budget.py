@@ -20,13 +20,20 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from arx import runcmd  # noqa: E402
 
 NOW = datetime(2026, 11, 14, tzinfo=timezone.utc)
 STEP = 30  # s entre barridos
 SVC = ["app", "db", "web"]
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -155,7 +162,7 @@ class _Sweeps(unittest.TestCase):
     """Un host con tres servicios y la clase base de los barridos con reloj simulado."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import profile, provenance, response, sweepcache
         self.p, self.r, self.sc = profile, response, sweepcache
         self.fake = FakeNft()
@@ -308,7 +315,7 @@ class IdleBudgetTests(_Sweeps):
     def test_the_scan_track_is_still_read_every_sweep(self):
         from arx.modules import sensors
         with mock.patch.object(sensors.subprocess, "run", self.fake.run), \
-                mock.patch.object(sensors.shutil, "which", lambda c: "/usr/sbin/nft"):
+                mock.patch.object(runcmd, "tool", lambda c: "/usr/sbin/nft"):
             for i in range(10):
                 self.sweep(i * STEP)
                 self.sc.begin_sweep()
@@ -854,7 +861,7 @@ class ObserveNoveltyTests(_Sweeps):
 
 class TheSweepEndsItsReadingBeforeTheResponses(unittest.TestCase):
     def test_actions_run_after_the_cache_ended_and_the_profile_inside_it(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, canaries, guard, profile, response, sensors, service, sweepcache, vaccines
         seen = {}
         finding = {"sev": "low", "kind": "x", "detail": "d"}
@@ -880,7 +887,7 @@ class TheSweepEndsItsReadingBeforeTheResponses(unittest.TestCase):
 
 class MemoTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import profile, sweepcache
         self.p, self.sc = profile, sweepcache
         self.fake = FakeNft()

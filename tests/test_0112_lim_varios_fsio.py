@@ -61,6 +61,8 @@ ALLOWED = {
     ("modules/admins.py", "signature"): "sudoers.d (root)",
     ("modules/admins.py", "pam_wheel_groups"): "/etc/pam.d (root)",
     ("modules/admins.py", "_doas_rules"): "doas.conf (root)",
+    ("modules/admins.py", "_includes"): "lo que sudoers incluye (@include, #includedir: root)",
+    ("modules/admins.py", "network_sources"): "/etc/nsswitch.conf (root)",
     ("modules/execcaps.py", "_man_text"): "páginas de manual del sistema (root)",
     ("modules/execcaps.py", "systemd_version"): "bibliotecas de systemd (root)",
 }

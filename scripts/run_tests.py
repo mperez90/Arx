@@ -36,6 +36,7 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -58,9 +59,29 @@ SKIP = {"__pycache__", ".pytest_cache", ".ruff_cache", ".DS_Store"}
 PRIVATE_TOP_SKIP = {".git", ".github", ".gitignore", "README.md"}
 
 
+# Cada entrada que aparece en el temporal de la ejecución, con la prueba durante la que apareció (o tras cuál, si fue
+# entre dos: un hilo o un proceso que llega tarde). Al acabar, cada resto se dice con la suya (_say_leftovers): el
+# nombre (tmpXXXXXXXX) no dice de quién es, y así un resto que solo sale en otra máquina (la CI) se encuentra a la primera.
+_APPEARED: dict[str, str] = {}
+
+
+def _temp_entries(base: str | None = None) -> set:
+    try:
+        return {n for n in os.listdir(base or tempfile.gettempdir()) if n not in (DEFAULT, TREE)}
+    except OSError:
+        return set()
+
+
 class _EnvResult(unittest.TextTestResult):
+    base: str | None = None   # el temporal que se mira (None: el de esta ejecución)
+
     def startTest(self, test):
         self._env = {k: os.environ.get(k) for k in ENV_DIRS}
+        now = _temp_entries(self.base)
+        prev = getattr(self, "_prev", None)
+        for n in now - getattr(self, "_after", now):
+            _APPEARED[n] = f"tras {prev}" if prev else "antes de la primera prueba"
+        self._before = now
         super().startTest(test)
 
     def stopTest(self, test):
@@ -70,9 +91,25 @@ class _EnvResult(unittest.TextTestResult):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        self._after = _temp_entries(self.base)
+        for n in self._after - getattr(self, "_before", self._after):
+            _APPEARED[n] = test.id()
+        self._prev = test.id()
+
+
+def _say_leftovers(base: str | None = None) -> list[str]:
+    """Lo que queda en el temporal al acabar, cada entrada con la prueba durante la que apareció (lo que tiene dentro
+    lo dice el lanzador de fuera). Devuelve las líneas."""
+    lines = [f"▸ en el temporal queda {n}: apareció durante {_APPEARED.get(n, 'ninguna prueba (al importar o al salir)')}"
+             for n in sorted(_temp_entries(base))]
+    for line in lines:
+        print(line, file=sys.stderr, flush=True)
+    return lines
 
 
 def _inner(argv: list[str]) -> int:
+    # lo primero que se registra sale lo último: después de lo que las pruebas borran al salir (sus atexit)
+    atexit.register(_say_leftovers)
     start = "tests"
     if argv[:1] == ["--start"]:
         start, argv = argv[1], argv[2:]
@@ -117,6 +154,7 @@ def _load(start: str, patterns: list[str]) -> list:
 def _inner_public(argv: list[str]) -> int:
     """La suite pública, a la vista como siempre; antes de correr, deja la lista de lo que cargó (argv[0])."""
     ids_out, argv = argv[0], argv[1:]
+    atexit.register(_say_leftovers)   # el último en salir (ver _inner)
     patterns, verbose, failfast = _sealed_args(argv)
     tests = _load(os.path.abspath("tests"), patterns)
     with open(ids_out, "w", encoding="utf-8") as f:
@@ -192,6 +230,23 @@ def build_tree(dst: str, priv: str, root: str = ROOT) -> int:
     return _merge(dst, root, priv, top=True)
 
 
+def _left(base: str, skip: tuple) -> list[str]:
+    """Lo que la suite dejó en su temporal, cada entrada con lo que tiene dentro: el nombre (tmpXXXXXXXX) no dice de
+    quién es, y lo de dentro (state/obstime.json…) sí."""
+    out = []
+    for name in sorted(os.listdir(base)):
+        if name in skip:
+            continue
+        path, inside = os.path.join(base, name), []
+        for top, dirs, files in os.walk(path):
+            dirs.sort()
+            inside += [os.path.relpath(os.path.join(top, n), path) for n in sorted(files) + [d + "/" for d in dirs]]
+            if len(inside) > 8:
+                break
+        out.append(f"{name} ({', '.join(inside[:8])}{', …' if len(inside) > 8 else ''})" if inside else name)
+    return out
+
+
 def _base_env(base: str) -> dict:
     default = os.path.join(base, DEFAULT)
     return {**os.environ, "TMPDIR": base, "TEMP": base, "TMP": base,
@@ -218,10 +273,10 @@ def _sealed(argv: list[str], priv: str, log: str) -> int:
         r1 = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner-public", ids, *argv], cwd=ROOT,
                             env=_base_env(base))
         rc = r1.returncode
-        left = sorted(n for n in os.listdir(base) if n != DEFAULT)
+        left = _left(base, (DEFAULT,))
         if left:
             print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
-                  f"suyo. Las primeras: {left[:15]}", file=sys.stderr)
+                  f"suyo. Las primeras, con lo que tienen dentro: {left[:15]}", file=sys.stderr)
             rc = rc or 3
         try:
             with open(ids, encoding="utf-8") as f:
@@ -313,10 +368,10 @@ def main(argv: list[str]) -> int:
             why = "apagadas" if explicit else f"no hay {priv}"
             print(f"▸ suite pública sola (pruebas privadas: {why})", file=sys.stderr, flush=True)
         r = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner", *start, *argv], cwd=ROOT, env=env)
-        left = sorted(n for n in os.listdir(base) if n not in (DEFAULT, TREE))
+        left = _left(base, (DEFAULT, TREE))
         if left:
             print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
-                  f"suyo. Las primeras: {left[:15]}", file=sys.stderr)
+                  f"suyo. Las primeras, con lo que tienen dentro: {left[:15]}", file=sys.stderr)
             return r.returncode or 3
         return r.returncode
     finally:

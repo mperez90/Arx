@@ -27,7 +27,8 @@ import time
 
 from arx import __version__, term
 from arx.redact import printable
-from arx.i18n import tr
+from arx.i18n import N_, tr
+from arx.textio import textlines, textread
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
@@ -335,7 +336,18 @@ def _status_data() -> dict:
                         for p in response.list_pending()],
             "locked_accounts": response.locked_accounts(), "quarantine": len(response.list_quarantine()),
             "observation": profile.summary(), "watch": guard.watch_status(),
-            "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg)}
+            "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg),
+            "samba": _samba_info()}
+
+
+def _samba_info() -> dict | None:
+    """T7: si los rechazos de Samba se cuentan dentro de smbd, cómo, y si no, por qué (traducido)."""
+    from arx.modules import smbprobe, smbwatch
+    if not smbwatch.served():
+        return None
+    st = smbprobe.status()
+    return {"inside_smbd": bool(st.get("active")), "mode": st.get("mode") if st.get("active") else None,
+            "text": smbprobe.mode_text(st) if st.get("active") else smbprobe.why_text(st)}
 
 
 def _pause_info() -> dict | None:
@@ -411,8 +423,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
                  d=brake.get("denied", 0)) if brake.get("on") else
               tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
+    from arx.modules import smbwatch
+    if smbwatch.served():   # T7 (quinta revisión de detección): si los rechazos de Samba se cuentan dentro de smbd
+        from arx.modules import smbprobe
+        sp = smbprobe.status()
+        print(tr("  samba          refusals counted inside smbd: {mode}", mode=smbprobe.mode_text(sp))
+              if sp.get("active") else
+              tr("  samba          refusals counted on the network only: {why}  ·  arx doctor",
+                 why=smbprobe.why_text(sp)))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
+    if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
+        print(tr("                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  "
+                 "arx doctor", error=str(mig.get("error") or "?")[:160]))
+    for q in response.exhausted_quotas():   # B3: también los cupos propios de la red
+        if q.get("quota") != "total":
+            print(tr("                 ⚠ hourly quota used up: {quota} ({n} of {limit})", quota=response.quota_text(q),
+                     n=q["n"], limit=q["limit"]))
     pend = sum(e["n"] for e in response.pending_decisions())
     if pend:   # rc7: lo que una intrusión dejó bloqueado sin plazo y espera tu decisión
         print(tr("  decisions      {n} block(s) with no time limit wait for you   ⚠ arx blocks", n=pend))
@@ -428,7 +455,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("  " + pl)
     from arx import accounts as _accounts
     if (aw := _accounts.warning(cfg)):
-        print("\n".join("  " + line for line in aw.splitlines()))   # 0.1.2 (O16): cada aviso con su sangría
+        print("\n".join("  " + line for line in textlines(aw)))   # 0.1.2 (O16): cada aviso con su sangría
     watch = guard.watch_status()
     if watch:
         process = watch.get("process") or {}
@@ -447,7 +474,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                 gate_silenced = gate.status().get("silenced")
             except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
                 gate_silenced = None
-            print(tr("  guard health   {v}", v=vitals.summary(watch.get("vitals"), gate_silenced)))
+            # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
+            print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
+                                                              gate_silenced)))
     else:
         print(tr("  watch status   not reported by the guard"))
     print(tr("  alerts         {v}", v=', '.join(notify.channels(cfg)) or tr("none  (arx setup)")))
@@ -493,21 +522,59 @@ def cmd_status(args: argparse.Namespace) -> int:
         recent = [r for r in pendings.records(100) if str(r.get("at", "")) >= cut]
         print(tr("  AI on pending  {mode} · {n} analyzed in 24 h · {w} waiting more than {h} h   (arx ai pending)",
                  mode=ps["mode"], n=len(recent), w=len(pendings.collect(cfg)), h=int(ps["after_h"])))
-    inc = config.state_dir() / "incidents.jsonl"
-    try:
-        lines = inc.read_text().splitlines()[-5:]
-    except OSError:
-        lines = []
-    if lines:
+    recent, internal = recent_incidents(config.state_dir() / "incidents.jsonl")
+    if recent:
         print(tr("  recent incidents:"))
-        for line in lines:
-            try:
-                e = json.loads(line)
-                print(f"    {e.get('at', '')[:19]}  {printable(e.get('detail') or e.get('kind'))}")
-            except ValueError:
-                pass
+        for e in recent:
+            print(f"    {str(e.get('at', ''))[:19]}  {printable(e.get('detail') or e.get('kind'))}")
+    if internal:
+        print(tr("    (and Arx's own records of the last 24 h: {what})",
+                 what=", ".join(f"{tr(label)} ×{n}" for label, n in sorted(internal.items()))))
     print()
     return 0
+
+
+# H19 (campo rc3): lo que Arx anota de sí mismo (cada cierre de época del sello público, unos 170 al día en el servidor
+# de pruebas, el sello de los paquetes, las vacunas) llenaba «incidentes recientes»: va aparte, contado
+INTERNAL_KINDS = {"log_epoch": N_("public seal of the log"), "pkg_manifest_sealed": N_("package seal"),
+                  "maintainers_pinned": N_("maintainer keys"), "maintainers_rotated": N_("maintainer keys"),
+                  "log_rotated": N_("log rotation"), "log_compacted": N_("log compaction"),
+                  "vaccine_applied": N_("vaccines")}
+RECENT_TAIL_BYTES = 512 * 1024
+
+
+def recent_incidents(path, n: int = 5, now: float | None = None) -> tuple[list[dict], dict[str, int]]:
+    """(los `n` últimos incidentes, {etiqueta de lo interno: cuántos en 24 h}), del final del registro (no entero)."""
+    import json
+    import os
+    from datetime import datetime, timezone
+    now = time.time() if now is None else now
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - RECENT_TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return [], {}
+    lines = textlines(data.decode("utf-8", "replace"))[1 if size > RECENT_TAIL_BYTES else 0:]
+    shown: list[dict] = []
+    internal: dict[str, int] = {}
+    cut = datetime.fromtimestamp(now - 86400, timezone.utc).isoformat(timespec="seconds")
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        label = INTERNAL_KINDS.get(str(e.get("kind")))
+        if label is not None:
+            if str(e.get("at", "")) >= cut:
+                internal[label] = internal.get(label, 0) + 1
+        elif len(shown) < n:
+            shown.append(e)
+    return list(reversed(shown)), internal
 
 
 def cmd_authorize(args: argparse.Namespace) -> int:
@@ -836,7 +903,7 @@ def cmd_explain(args: argparse.Namespace) -> int:
     path = config.state_dir() / "incidents.jsonl"
     incidents = []
     try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in textlines(textread(path, encoding="utf-8", errors="replace")):
             try:
                 incidents.append(json.loads(line))
             except ValueError:
@@ -897,7 +964,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
     from arx.modules import selfprofile
     if args.last:
         return selfprofile.print_last(gate=args.gate)
-    return selfprofile.run_cli(args.seconds, wait=not args.no_wait, gate=args.gate)
+    return selfprofile.run_cli(args.seconds, wait=not args.no_wait, gate=args.gate, memory=args.memory)
 
 
 def cmd_verify_disk(args: argparse.Namespace) -> int:
@@ -1185,6 +1252,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--last", action="store_true", help=tr("show the last report"))
     p_prof.add_argument("--gate", action="store_true",
                         help=tr("profile the gate (arx-gate.service) instead of the guard"))
+    p_prof.add_argument("--memory", action="store_true",
+                        help=tr("what memory grows instead of where the CPU goes (tracemalloc, by line of code)"))
     p_vd = sub.add_parser("verify-disk", help=tr("check a server's disk from outside it (a rescue system or "
                                                  "another machine): packages, persistence and your manifest"))
     p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (read-only, never mounted)"))
@@ -1234,6 +1303,7 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("restore", help=tr("put Arx's containment back in the kernel (runs at boot)"))
     ssub.add_parser("stopped", help=tr("report that Arx was stopped (systemd runs it)"))
     ssub.add_parser("down", help=tr("report Arx's real systemd restart state (systemd runs it)"))
+    ssub.add_parser("shutdown-check", help=tr("say whether a shutdown Arx stopped for did happen (systemd runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))
     p_acc = sub.add_parser("accept", help=tr("accept a legitimate change as normal (adds it to the "

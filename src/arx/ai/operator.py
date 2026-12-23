@@ -22,7 +22,7 @@ import signal
 import threading
 import time
 
-from arx import config, redact
+from arx import config, kinds, redact
 from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprint, tools, usage
 from arx.ai import privacy as priv
 from arx.ai import verdict as ver
@@ -92,7 +92,7 @@ def _who(lead: dict) -> str:
     pids = [p for p in [t.get("pid"), *(t.get("pids") or [])] if isinstance(p, int)]
     if pids:
         try:
-            with open(f"/proc/{pids[0]}/status", encoding="utf-8", errors="replace") as f:
+            with open(f"/proc/{pids[0]}/status", encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     if line.startswith("Uid:"):
                         return "uid:" + line.split()[1]
@@ -109,6 +109,40 @@ _STEP_SCHEMA = {
         **ver.VERDICT_SCHEMA["properties"],
     },
 }
+
+
+def step_schema(kind: str | None = None) -> dict:
+    """H15 (campo de rc3): la acción, solo entre las que existen para este tipo de hallazgo. El modelo proponía
+    «bloquear» un web_attack (que solo se registra), el código lo rechazaba y el aviso decía «no actué: esa acción no
+    existe»: un juicio pagado para nada y un mensaje que se contradice."""
+    if not kind:
+        return _STEP_SCHEMA
+    allowed = [a for a in ver.ACTIONS if a in ver.allowed_actions(kind)]
+    return {**_STEP_SCHEMA, "properties": {**_STEP_SCHEMA["properties"],
+                                           "action": {"type": "string", "enum": allowed}}}
+
+
+def actionable(kind: str | None) -> bool:
+    """¿Hay para este tipo alguna acción que de verdad haga algo (contener, bloquear, restaurar…)? Sin ella, el modelo
+    solo puede «mantener» o «preguntarte»: con lo leve no aporta nada que la capa determinista no diga ya."""
+    return bool(ver.KIND_ACTIONS.get(str(kind or "")))
+
+
+_RECORD_ONLY = kinds.tagged("record_only")
+
+
+def worth_judging(members) -> bool:
+    """H15/B4: lo leve deja de ir al modelo solo si TODOS sus miembros son de lo que solo se registra para la historia de
+    una dirección (web_attack, web_scan), sin acción posible y sin nada que la capa determinista hiciera y se pudiera
+    soltar: el modelo ni puede cambiarlo ni aporta, y agotaba cada día el presupuesto de lo leve. Lo demás leve sigue
+    yendo (también para «preguntarte»)."""
+    for m in members or ():
+        if not (isinstance(m, (list, tuple)) and len(m) == 2 and isinstance(m[0], dict)):
+            return True
+        kind = str(m[0].get("kind") or "")
+        if kind not in _RECORD_ONLY or actionable(kind) or (isinstance(m[1], dict) and m[1].get("revert")):
+            return True
+    return False
 
 
 def system_prompt() -> str:
@@ -236,7 +270,7 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
     if rev:
         ctx["reverted"] = rev.get("at")
     try:
-        ctx["protected"] = response.protected_reason(lead, cfg)
+        ctx["protected"] = response.protected_reason({**lead, "decided": True}, cfg)
     except Exception:  # noqa: BLE001
         ctx["protected"] = None
     unit = t.get("unit")
@@ -429,7 +463,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         obj = None
         for i in range(steps):
             try:
-                obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), _STEP_SCHEMA,
+                obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), step_schema(kind),
                                                name="step")
             except engine.BudgetExhausted:
                 return None   # no salió: no gasta un paso de la hora
@@ -555,7 +589,7 @@ def refusal(action: str, finding: dict, cfg: dict | None) -> str | None:
     if action == "restore" and kind not in RESTORE_KINDS:
         return tr("that action does not exist for this kind of finding")
     if action in autonomy.HARDENING:
-        reason = response.protected_reason(finding, cfg)
+        reason = response.protected_reason({**finding, "decided": True}, cfg)
         if reason:
             return tr("protected: {why}", why=reason)
     return None

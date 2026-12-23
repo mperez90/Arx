@@ -19,7 +19,9 @@ con el análisis del motor si lo hubo. Nada se repite cada barrido.
 """
 from __future__ import annotations
 
+import collections
 import copy
+import errno
 import functools
 import glob
 import hashlib
@@ -27,7 +29,6 @@ import json
 import queue
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -40,7 +41,8 @@ from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, vitals, webroots)
-from arx.modules import fusefence, hangguard   # 0.1.2 · límites (L4-7, L4-8)
+from arx.modules import fusefence, hangguard
+from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -108,6 +110,7 @@ LEARNING_KINDS = frozenset({
     "hidden_mount", "system_binary_modified", "bpf_load",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
+    "own_memory",   # su memoria cerca del tope
     # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
     "kernel_shield_degraded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
@@ -200,7 +203,7 @@ def _adopt_old_arx_dropins(now_files: dict) -> None:
         if not path.endswith("/" + profile.DROPIN) or path in integrity.own_artifacts():
             continue
         try:
-            text = open(path, encoding="utf-8").read()
+            text = open(path, encoding="utf-8", newline="\n").read()
         except OSError:
             continue
         if provenance._is_arx_dropin(path, text):
@@ -255,12 +258,12 @@ def _install_targets(unit_file: str) -> dict[str, set[str]]:
     """Lo que la sección [Install] de una unidad pide: {"wantedby": {...}, "requiredby": {...}, "upheldby": {...}}."""
     out: dict[str, set[str]] = {k: set() for k in _INSTALL_DIRS.values()}
     try:
-        with open(unit_file, encoding="utf-8", errors="replace") as f:
+        with open(unit_file, encoding="utf-8", errors="replace", newline="\n") as f:
             text = f.read(1 << 16)
     except OSError:
         return out
     section = ""
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = raw.strip()
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1].strip().lower()
@@ -655,7 +658,10 @@ def _quietly(fn, default):
             out = fn()
     except Exception as e:
         name = _detector_name(fn)
-        print(tr("  ⚠ {fn} failed ({name}); the rest continues.", fn=name, name=type(e).__name__))
+        err = errno.errorcode.get(e.errno) if isinstance(e, OSError) and isinstance(e.errno, int) else None
+        # H17: con el código del error del sistema («OSError EBUSY»): «OSError» solo no dice qué pasó
+        print(tr("  ⚠ {fn} failed ({name}); the rest continues.", fn=name,
+                 name=type(e).__name__ + (f" {err}" if err else "")))
         vitals.detector_result(label, name, e)
         return default
     vitals.detector_result(label, "", None)
@@ -735,7 +741,7 @@ def _unit_files(unit: str) -> tuple[str, list[str]]:
     """(FragmentPath, DropInPaths) de una unidad; vacío si no se puede saber."""
     out = recon._run(["systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths", unit]) or ""
     frag, drops = "", []
-    for line in out.splitlines():
+    for line in textlines(out):
         k, _, v = line.partition("=")
         if k == "FragmentPath":
             frag = v.strip()
@@ -758,7 +764,7 @@ def _exec_entries(unit: str) -> list[tuple[str, list[str]]]:
         args += ["-p", p]
     out = recon._run(["systemctl", "show", *args, unit]) or ""
     entries = []
-    for line in out.splitlines():
+    for line in textlines(out):
         k, _, v = line.partition("=")
         if not k.startswith("Exec") or not v.strip():
             continue
@@ -789,7 +795,7 @@ def _unit_env_files(unit: str) -> list[str]:
     cualquier cosa."""
     out = recon._run(["systemctl", "show", "-p", "EnvironmentFiles", unit]) or ""
     files = []
-    for line in out.splitlines():
+    for line in textlines(out):
         k, _, v = line.partition("=")
         if k != "EnvironmentFiles" or not v.strip():
             continue
@@ -1206,6 +1212,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     out += _quietly(lambda: authsvc.scan(learning=learning, known=set(sets.get("service_logins") or ())), [])
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
+    from arx.modules import smbwatch
+    out += _quietly(smbwatch.sweep, [])   # H4 (campo rc3): la de Samba que Samba no escribe, por sus conexiones
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
@@ -1217,7 +1225,49 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
+    out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
+    return out
+
+
+def _places_findings() -> list[dict]:
+    """Los directorios donde escribe Arx, borrados o sustituidos en su sitio, o con otro sistema de ficheros montado
+    encima, sin desmontar nada: no es un reposo, es otra cosa. Uno borrado se vuelve a crear con sus permisos; los tres
+    se avisan en crítico, y Arx sigue en marcha (con lo de ahora como sus directorios)."""
+    got = config.places_check()
+    out = []
+    from arx.modules import selfprotect
+    # lo de encima, mientras siga ahí (en la vista del sistema), se repite: una vez por hora
+    covered = list(got["covered"]) + [p for p in _quietly(selfprotect.host_covered, []) if p not in got["covered"]]
+    for path in covered:
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("there is something mounted over {paths} (another filesystem, or another directory "
+                                 "of the same one), where Arx keeps its state: it was not expected, and Arx neither "
+                                 "takes it nor reads or writes in it; it goes on with its own directory", paths=path),
+                    "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look at who "
+                              "mounted it and what is in it"),
+                    "fp_key": f"self_tamper|place_covered|{path}|{int(time.time()) // 3600}"})
+    for path in got["gone"]:
+        mode = 0o750 if path == str(config.log_dir()) else 0o700
+        try:
+            os.makedirs(path, mode=mode, exist_ok=True)
+            os.chmod(path, mode)
+        except OSError as _err:
+            vitals.swallowed("guard._places_findings", _err)
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("{path}, where Arx writes, was deleted while Arx was running: Arx created it again "
+                                 "and goes on", path=path),
+                    "why": tr("nothing legitimate deletes Arx's directories while it runs: look at who did it"),
+                    "fp_key": f"self_tamper|place_gone|{path}|{int(time.time()) // 3600}"})
+    for path in got["replaced"]:
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("{path}, where Arx writes, was replaced by another directory while Arx was running; "
+                                 "Arx goes on writing there", path=path),
+                    "why": tr("nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with "
+                              "Arx stopped): look at who did it and what is missing from the one before"),
+                    "fp_key": f"self_tamper|place_replaced|{path}|{int(time.time()) // 3600}"})
+    if got["gone"]:
+        config.places_check()           # el que se acaba de crear es el de ahora
     return out
 
 
@@ -1314,11 +1364,11 @@ def _sudoers_names() -> frozenset:
     names: set[str] = set()
     for f in files:
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 text = fh.read(1 << 20)
         except OSError:
             continue
-        for line in text.replace("\\\n", " ").splitlines():
+        for line in textlines(text.replace("\\\n", " ")):
             line = line.strip()
             if not line or line.startswith(("#include", "@include", "Defaults")) or line.startswith("#") \
                     and not re.match(r"#\d", line):
@@ -1338,7 +1388,7 @@ def _sudoers_names() -> frozenset:
 def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
     """`sudo -n -l -U`: lo que de verdad concede sudo (también reglas de LDAP). None si no se pudo (o se gastó el
     cupo de la hora)."""
-    if not shutil.which("sudo"):
+    if not runcmd.tool("sudo"):   # el sudo del sistema (SYSTEM_PATH), nunca uno que el PATH del proceso ponga delante
         return None
     now = time.monotonic() if now is None else now
     _sudo_runs[:] = [t for t in _sudo_runs if now - t < 3600]
@@ -1346,13 +1396,35 @@ def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
         return None
     _sudo_runs.append(now)
     try:
-        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
-                           env={**os.environ, "LC_ALL": "C"})
+        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5)   # PATH fijo, LC_ALL=C
     except (OSError, subprocess.TimeoutExpired):
         return None
     if "may run the following" in (r.stdout or ""):
         return True
     return False if r.returncode in (0, 1) else None
+
+
+_sudo_said: dict = {}   # cuenta → (firma de admins, monotonic, respuesta)
+SUDO_SAID_MAX = 1024
+
+
+def _sudo_says_admin_cached(name: str, now: float | None = None) -> bool | None:
+    """`_sudo_says_admin`, guardado con la firma de `admins` (sudoers y lo que incluye, passwd, group, nsswitch.conf…) y
+    una hora como mucho: sin `sudo -l` en cada repaso, y quitarle sudo a alguien se ve en una hora aunque la firma no
+    lo recoja."""
+    from arx.modules import admins
+    now = time.monotonic() if now is None else now
+    sig = admins.signature()
+    hit = _sudo_said.get(name)
+    if hit and hit[0] == sig and 0 <= now - hit[1] < GATE_ADMINS_EVERY_S:
+        return hit[2]
+    said = _sudo_says_admin(name, now)
+    if said is not None:
+        _sudo_said.pop(name, None)
+        _sudo_said[name] = (sig, now, said)
+        while len(_sudo_said) > SUDO_SAID_MAX:
+            _sudo_said.pop(next(iter(_sudo_said)))
+    return said
 
 
 def _is_admin_uid(uid: int) -> bool:
@@ -1379,8 +1451,8 @@ def _is_admin_uid(uid: int) -> bool:
         if "ALL" in listed or p.pw_name in listed or any(f"%{g}" in listed for g in names) \
                 or f"#{uid}" in listed:
             return True
-        if shutil.which("sudo"):
-            said = _sudo_says_admin(p.pw_name)
+        if runcmd.tool("sudo"):
+            said = _sudo_says_admin_cached(p.pw_name)
             return True if said is None else said
         return p.pw_name in response._admin_accounts()
     except OSError:
@@ -1481,16 +1553,19 @@ def _vulns_tick() -> list[dict]:
     from arx.modules import maintenance, vulns
     cfg = config.load_config()
     if vulns.settings(cfg)["enabled"] and vulns.due() and not _vulns_running.is_set() and sensors._is_root():
-        exe = shutil.which("arx")
-        if exe:
+        from arx.modules import service
+        exe = runcmd.tool("arx")
+        base = [exe] if exe else service.arx_command()   # con pip, arx vive en /usr/local/bin: el módulo de Arx
+        if base:
             _vulns_running.set()
 
             def go():
                 try:
-                    argv = [exe, "vulns", "update"]
+                    argv = [*base, "vulns", "update"]
                     launch, _scope = maintenance._scope_launch(argv, "/", None) if maintenance._in_arx_service() \
                         else (argv, None)
-                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
+                    # Q1 (rev-sudopath3): desde /, como el servicio; nunca el directorio de quien lanzó el guardián
+                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600, cwd="/")
                 except Exception as _err:  # noqa: BLE001 - mañana otra vez
                     vitals.swallowed("guard._vulns_tick.go", _err)
                     pass
@@ -1788,7 +1863,7 @@ def parse_verdicts(text: str) -> tuple[str, list[dict]]:
     Tolerancia cero: lo que no tenga exactamente la forma pedida no cuenta, y sin veredicto no
     se actúa. El modelo puede estar manipulado, así que nada de esto se interpreta: se valida.
     """
-    lines = text.rstrip().splitlines()
+    lines = textlines(text.rstrip())
     if not lines or not lines[-1].lstrip().startswith(VERDICT_PREFIX):
         return text, []
     analysis = "\n".join(lines[:-1]).rstrip()
@@ -2283,8 +2358,11 @@ def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
     empezó el anterior; MIN_GAP_BUSY_S si los adelantos ya gastaron su presupuesto). Un evento llegado DURANTE el barrido
     también adelanta el siguiente: el cambio pudo ser posterior a lo que se leyó. Lo aplazado por su pausa (M4) cuenta
-    como un evento a su hora. Devuelve los motivos."""
-    left = burst.next_deadline()  # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
+    como un evento a su hora. Devuelve los motivos. Nunca lanza: va fuera del try del barrido, y sin directorio de
+    estado (ARX_STATE_DIR quitado con su carpeta, revisión de tmpleak T2) tumbaba al guardián; ahora ese fallo cuenta
+    como el de un detector (aviso al repetirse) y se espera el intervalo entero."""
+    # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
+    left = _quietly(burst.next_deadline, None)
     first = interval if left is None else max(1.0, min(interval, left))
     end = time.monotonic() + first
     rounds = 0
@@ -2513,6 +2591,10 @@ class SlowLayer:
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
         groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
+        # H15 (campo de rc3): lo leve sin ninguna acción posible (web_attack, web_scan: solo se registran) no va al
+        # modelo, tampoco al análisis de texto de abajo: ni puede cambiar nada ni aporta, y agotaba cada día el
+        # presupuesto de lo leve. Lo grave va siempre
+        groups = [g for g in groups if g["sev"] in ("crit", "high") or operator.worth_judging(g["members"])]
         if not groups:
             return None, [], []
         started, low, serious_n, skipped, why = time.monotonic(), 0, 0, 0, set()
@@ -2826,14 +2908,117 @@ def _vitals_tick() -> None:
     """Cada vuelta, antes del barrido: sitio en disco, estado corrupto, hilos de sensores, y lo que esperaba en memoria
     por el disco lleno (al volver el sitio, se escribe en orden)."""
     from arx.modules import logchain
+    _quietly(_drain_stray_signals, None)   # las señales que apuntó su manejador
     # primero lo que esperaba en memoria (si ya cabe, el disco deja de contar como lleno en esta misma vuelta)
     _quietly(lambda: logchain.flush_queued(response._incidents_path()), 0)
     _quietly(config.flush_overlays, 0)
     _quietly(vitals.check_disk, None)
+    _quietly(vitals.check_writes, None)   # M5: lo que no se pudo escribir por otra cosa que el disco lleno
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
+    from arx.modules import selfprotect
+    _quietly(selfprotect.poll_stop, None)   # R7b: un SIGTERM apuntado sin el hilo que decide, decidido aquí
     for rec in vitals.take_records():
         _quietly(lambda rec=rec: response.record(rec), None)
+
+
+# ── la memoria propia ───────────────────────────────────
+# Un hilo propio, no el barrido: ahogado por memoria, el barrido es justo lo que se frena. Mira el cgroup cada
+# vitals.MEM_CHECK_S; si toca, el guardián se reinicia él mismo de forma ordenada: lo apunta en el registro, avisa por
+# los canales, deja la marca para su ExecStopPost (no es una parada) y sale por el mismo camino que una parada
+# (atexit: la memoria de red, la de DNS, las ventanas de autenticación y el tiempo observado se guardan). systemd lo
+# vuelve a arrancar a los RestartSec (Restart=always); si no pudiera, arx-revive.timer.
+_memwatch_on = [False]
+
+
+_stray_signals: collections.deque = collections.deque(maxlen=32)
+
+
+def _stray_signal(signum, _frame) -> None:
+    """SIGHUP o SIGINT al guardián del servicio: nadie de Arx los manda y systemd da por limpia la salida que causan (así
+    pasaría por una parada ordenada). No se sale. Solo se apunta (un manejador corre entre dos instrucciones del hilo
+    principal: ni cerrojos ni E/S aquí, que ese hilo puede tenerlos tomados); lo dice la vuelta siguiente."""
+    _stray_signals.append(signum)
+
+
+def _drain_stray_signals() -> None:
+    """Lo que apuntó el manejador, como aviso (una vez por hora y señal)."""
+    import signal as _signal
+    while _stray_signals:
+        try:
+            signum = _stray_signals.popleft()
+        except IndexError:
+            return
+        name = _signal.Signals(signum).name
+        vitals.report({"sev": "high", "kind": "self_tamper", "item": name,
+                       "detail": tr("the guard received {sig} and ignored it: only a stop that Arx decides ends it",
+                                    sig=name),
+                       "why": tr("nothing in Arx sends that signal to its guard; look at who did"),
+                       "fp_key": f"self_tamper|signal|{name}|{int(time.time()) // 3600}"})
+
+
+def _ignore_stray_signals() -> None:
+    import signal as _signal
+    for sig in (_signal.SIGHUP, _signal.SIGINT):
+        _signal.signal(sig, _stray_signal)
+
+
+def _memwatch_start(cfg: dict) -> bool:
+    if _memwatch_on[0] or not vitals.own_cgroup():
+        return False
+    _memwatch_on[0] = True
+
+    from arx.modules import selfprotect
+
+    def loop() -> None:
+        while True:
+            time.sleep(vitals.MEM_CHECK_S)
+            try:
+                _drain_stray_signals()   # también si el barrido está parado
+                selfprotect.poll_stop()   # R7b: el SIGTERM apuntado sin el hilo que decide, a los 10 s como mucho
+                vitals.trim_malloc()   # cada 5 min, lo que glibc retiene libre vuelve al sistema
+                act = vitals.check_memory()
+            except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
+                vitals.swallowed("guard._memwatch_start.loop", _err)
+                continue
+            if act:
+                _memory_restart(cfg, act)
+                return
+
+    threading.Thread(target=loop, name="arx-memwatch", daemon=True).start()
+    return True
+
+
+def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
+    """El reinicio ordenado por memoria: registro, aviso, marca y salida (la hace `exit_now`; en las pruebas, otra)."""
+    import socket
+    from arx.modules import selfprotect, service
+    m = act.get("reading") or {}
+    n = vitals.memory_restart_done()
+    mem = vitals.memory_text(m)
+    detail = tr("Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping "
+                "was saved and systemd starts it again in seconds", mem=mem)
+    if n >= 3:
+        # revisión R6a: con el tope por debajo del que instala Arx, lo que se repite es el tope bajado, no que Arx crezca
+        detail += " · " + (tr("{n} recent restarts: its cap was lowered below what Arx installs (see arx doctor)", n=n)
+                           if vitals.cap_lowered(m) else
+                           tr("{n} recent restarts: its memory keeps growing (see arx doctor)", n=n))
+    _quietly(lambda: response.record({"kind": "self_memory_restart", "sev": "crit" if n >= 3 else "high",
+                                      "detail": detail, "reason": act.get("reason"), "anon": m.get("anon"),
+                                      "cap": vitals.memory_limit(m), "events_high": m.get("events_high"),
+                                      "pressure_full_avg60": vitals._full60(m), "restarts_recent": n}), None)
+    import secrets
+    nonce = secrets.token_hex(16)
+    # el valor que confirma la marca, primero al gate (solo el guardián puede anunciarlo) y después en la marca
+    _quietly(lambda: selfprotect.ask_gate({"op": "memory_restart", "invocation": os.environ.get("INVOCATION_ID") or "",
+                                           "nonce": nonce}, timeout=3.0), None)
+    _quietly(lambda: service.mark_memory_restart(nonce), False)
+    print("  ⚠ " + detail, flush=True)
+    if notify.channels(cfg):
+        _quietly(lambda: notify.send(tr("♻ {host}: {detail}", host=socket.gethostname(), detail=detail), cfg,
+                                     budget_s=20.0), None)
+    _quietly(persist_watch_status, None)
+    (exit_now or selfprotect.exit_now)(0)
 
 
 def _sweep_failed(e: BaseException, cfg: dict) -> None:
@@ -2902,27 +3087,81 @@ def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
 
 
 def shutdown_pending() -> bool:
-    """¿El gestor está apagándose (SystemState «stopping»)? Por su socket privado, comprobado."""
-    from arx import sdbus
-    return sdbus.system_state() == "stopping"
+    """¿Arranca con un apagado en curso? Lo mismo que decide el gate (selfprotect.shutdown_pending: queda algo que lo
+    vaya a terminar, o PID 1 ya es systemd-shutdown), por el socket privado de systemd, comprobado."""
+    from arx.modules import selfprotect
+    return selfprotect.shutdown_pending() is True
 
 
 def _pending_shutdown_notice(cfg: dict) -> None:
     """El aviso de un arranque con un apagado sin terminar: a la consola y a los canales (sin esperar por ellos); al
-    registro, cuando vuelva el disco."""
+    registro, cuando vuelva el disco. Con la huella del aviso del gate para ese mismo apagado (selfprotect.stuck_key):
+    cuando el gate vuelve a escribir, el suyo ya está visto y no sale otra vez."""
     from arx import notify
-    from arx.modules import response
+    from arx.modules import response, selfprotect
     text = tr("a shutdown has been going on for more than 5 min without finishing; Arx is back on guard meanwhile")
     print("  ⚠ " + text, flush=True)
-    response.record({"kind": "self_tamper", "sev": "high", "detail": text})
+    response.handle({"kind": "self_tamper", "sev": "high", "detail": text, "fp_key": selfprotect.stuck_key()})
     threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
                      name="arx-shutdown-notice", daemon=True).start()
+
+
+REMOUNT_REPEAT_S = 3600.0   # con sus directorios aún desmontados, cada cuánto se repite el aviso
+
+
+def _rest_round(cfg: dict, told: float | None) -> tuple[bool, float | None]:
+    """Una vuelta con el disco en reposo y ningún apagado en curso: lo que haya publicado el gate desde entonces (si ya
+    no está desmontado, vuelve), el disco otra vez si sus directorios están; si no, lo que espera en memoria pasa a
+    /run, y a los REMOUNT_WAIT_S se dice, y se repite cada REMOUNT_REPEAT_S. Devuelve (sigue en reposo, último aviso)."""
+    from arx.modules import logchain, selfprotect
+    if config.rest_held() is not None:
+        _quietly(selfprotect.service_places, None)
+    config.disk_rest(False)
+    if not config.disk_resting():
+        return False, None
+    _quietly(logchain.spill_queue, 0)
+    held = config.rest_held() or 0
+    if held >= selfprotect.REMOUNT_WAIT_S and (told is None or time.monotonic() - told >= REMOUNT_REPEAT_S):
+        told = time.monotonic()
+        _quietly(lambda: _disk_away_notice(cfg), None)
+    return True, told
+
+
+def _disk_away_notice(cfg: dict) -> None:
+    """Los directorios donde escribe Arx no han vuelto a montarse tras un apagado cancelado: a la consola y a los canales
+    (sin esperar por ellos); al registro, cuando vuelvan."""
+    from arx import notify
+    from arx.modules import response
+    paths = ", ".join(config.places_away())
+    text = tr("{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in "
+              "its place and keeps what it would write in memory and in /run until it is mounted again", paths=paths)
+    print("  ⚠ " + text, flush=True)
+    response.handle({"kind": "self_tamper", "sev": "high", "detail": text,
+                     "why": tr("a shutdown cancelled after unmounting leaves the empty directory of the root disk in "
+                               "place of Arx's; mount it again (for example:  sudo mount -a) "
+                               "and Arx writes everything in order"),
+                     "fp_key": f"self_tamper|disk_away|{paths}|{int(time.time()) // 3600}"})
+    threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
+                     name="arx-disk-away-notice", daemon=True).start()
+
+
+SHUTDOWN_CHECK_WAIT_S = 300   # lo que el guardián espera a que el sistema salga de «stopping» para decirlo
+
+
+def _shutdown_check_soon() -> None:
+    """service.shutdown_stop_check en su hilo (no espera a los canales ni a que el gestor salga de «stopping»)."""
+    from arx.modules import service as _service
+    threading.Thread(target=_quietly,
+                     args=(lambda: _service.shutdown_stop_check(at_start=True, wait_s=SHUTDOWN_CHECK_WAIT_S), 0),
+                     name="arx-shutdown-check", daemon=True).start()
 
 
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
         sys.stdout.reconfigure(line_buffering=True)
+    if not once and hangguard.in_service():   # el asignador, antes de que arranque ningún hilo
+        _quietly(vitals.tune_malloc, False)
     cfg = config.load_config()
     if not cfg:
         print(tr("Arx is not configured. Run:  arx setup"))
@@ -2931,10 +3170,28 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         return _chat(cfg)
     # 0.1.2 · apagado: arrancado mientras hay un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): no
     # retiene /var/log ni /var/lib/arx, que se van a desmontar. Sin el seguidor del diario y con lo que escribiría en el
-    # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre.
-    pending = bool(not once and response._is_linux_root() and _quietly(shutdown_pending, False))
-    if pending:
+    # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre en
+    # cuanto los directorios donde escribe Arx son otra vez los de este arranque (los que dejó el gate en /run): tras un
+    # apagado cancelado después de desmontarlos, en su sitio está el directorio del disco raíz, y ahí no escribe nada.
+    service = bool(not once and response._is_linux_root())
+    pending = bool(service and _quietly(shutdown_pending, False))
+    from arx.modules import selfprotect
+    pending_wait = selfprotect.ShutdownWait()
+    if service:
+        _quietly(selfprotect.service_places, None)
+        # con el disco en reposo, nada escribe en sus directorios por ningún camino (config.enforce_rest)
+        _quietly(config.enforce_rest, None)
+    resting = pending or bool(service and _quietly(config.places_away, []))
+    if resting:
         config.disk_rest(True)
+    if service and not resting:
+        # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su
+        # espacio de montajes): la configuración, de su directorio y no de lo que hubiera encima
+        cfg = config.config_after_places(fallback=cfg)
+    if service and not pending:
+        # parado antes con el sistema parándose y de vuelta en el mismo arranque: ese apagado no ocurrió (crítico, con
+        # aviso; en su hilo, para no esperar a los canales)
+        _shutdown_check_soon()
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -2945,7 +3202,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
-        if not pending:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
+        if not resting:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
             _quietly(config.clean_orphan_temps, 0)
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
@@ -3052,7 +3309,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))
         # M5.4b: un `journalctl -f`, no uno por barrido (con un apagado sin terminar, no: tiene abierto el diario)
-        following = False if pending else _quietly(sensors.follow_start, False)
+        following = False if resting else _quietly(sensors.follow_start, False)
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
@@ -3071,6 +3328,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _register_sensors(_wakeup)
         if hangguard.in_service():   # L4-8: quien vigila a los hilos (y saca al que se queda en el núcleo); solo
             _quietly(hangguard.start, None)   # en el servicio de systemd, como root en Linux
+            _quietly(lambda: _memwatch_start(cfg), False)   # su memoria, antes del tope
             _quietly(response.reapply_overmounts, None)   # revisión L4 ronda 3: lo tapado vuelve a taparse al arrancar
         _quietly(persist_watch_status, None)
         _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado
@@ -3091,6 +3349,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  else tr("none (arx export add: SIEM, Slack/Discord/Teams, email, Prometheus)")))
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
+    if not once and response._is_linux_root():   # gatepin: lo nuevo de un paquete del TPM, al gate sin esperar al barrido
+        from arx.modules import selfprotect as _sp, tpmusers as _tu
+        if any(os.path.exists(d) for d in _tu.DEVICES):
+            _spawn(_sp.guardian_tpm_watch, "arx-tpm-watch")
     started_with = enforce
     _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
@@ -3116,19 +3378,35 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # (0.1.2 · apagado: por el mismo camino que con ella, desde su hilo y sin interrumpir al principal)
         from arx import obstime
         atexit.register(lambda: _quietly(obstime.save_now, None))
+        from arx.modules import privwatch as _privwatch   # revisión A6: lo que escale hasta el siguiente guardián
+        atexit.register(lambda: _quietly(_privwatch.save_exit, False))
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
             _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit).install(), None)
+        if hangguard.in_service() and threading.current_thread() is threading.main_thread():
+            _quietly(_ignore_stray_signals, None)
     if pending:
         _quietly(lambda: _pending_shutdown_notice(cfg), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
+    away_told = None
     while True:
-        if pending and not _quietly(shutdown_pending, True):
-            pending = False             # el apagado se canceló: el disco y el seguidor del diario, otra vez
-            config.disk_rest(False)
-            _quietly(sensors.follow_start, False)
+        if pending and _quietly(pending_wait.over, False):
+            pending = False             # el apagado se canceló
+            if service:
+                _shutdown_check_soon()  # y el que paró a Arx, tampoco ocurrió
+        # con un apagado en curso, journalctl no abre el diario de /var/log (que se va a desmontar); sin él, en reposo
+        # se sigue leyendo, con su cursor en /run (sensors._cursor_dir)
+        sensors.hold_journal(pending)
+        if service and not resting and _quietly(config.places_away, []):
+            resting = True              # uno de sus directorios se desmontó con todo en marcha: el disco, en reposo
+            config.disk_rest(True)
+            _quietly(sensors.follow_stop, None)
+        if resting and not pending:     # el disco y el seguidor del diario, otra vez: con los directorios de este arranque
+            resting, away_told = _rest_round(cfg, away_told)
+            if not resting:
+                _quietly(sensors.follow_start, False)
         # Revisión 0.1.2, 04-A1/A3: la cabecera del bucle estaba FUERA del try. Con el disco lleno, el primer bloqueo
         # que vencía (expire_blocks → registro → ENOSPC) mataba al servicio; systemd lo rearrancaba y el arranque volvía
         # a escribir: un bucle de reinicios cada 10 s, ciego y sin un aviso. Ahora cada paso de la cabecera va por su

@@ -578,8 +578,9 @@ def path_identity(path: str | None = None) -> tuple[int, int] | None:
 
 def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/proc") -> None:
     """Que quien contesta en el socket privado sea systemd. Con permiso sobre PID 1: el extremo del otro lado es suyo y
-    de nadie más, y entró por su único socket en escucha llamado PRIVATE (eso se mira de nuevo solo si cambió la
-    identidad). Sin él: el socket es el que el gate comprobó. Si no se puede saber, Error; si no lo es, Foreign."""
+    de nadie más, y entró por su único socket en escucha llamado PRIVATE (las dos cosas, en cada conexión nueva: la
+    conexión comprobada se conserva, así que es un volcado de sock_diag por conexión). Sin él: el socket es el que el
+    gate comprobó. Si no se puede saber, Error; si no lo es, Foreign."""
     deadline = time.monotonic() + DEADLINE_S if deadline is None else deadline
     peer = _peer_inode(s, _left(deadline))
     if peer is None:
@@ -591,12 +592,11 @@ def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/p
     if held:
         if vfs is None:
             raise Error("diag")
-        if vfs != _bus["vfs"]:
-            unique = _unique_listener(vfs, proc, _left(deadline))
-            if unique is None:
-                raise Error("unverified")
-            if not unique:
-                raise _foreign("listener", peer=peer)
+        unique = _unique_listener(vfs, proc, _left(deadline))
+        if unique is None:
+            raise Error("unverified")
+        if not unique:
+            raise _foreign("listener", peer=peer)
         other = _held_elsewhere(peer, proc)
         if other is None:
             raise Error("unverified")
@@ -737,6 +737,20 @@ def _text(name: str, v) -> str:
     return ""
 
 
+# la interfaz del tipo de unidad, por su sufijo: ahí viven las propiedades de recursos (MemoryHigh, TasksMax…) y las
+# propias del tipo (MainPID en Service, Listen en Socket). Revisión R1 de rendimiento: preguntar siempre por Service
+# dejaba sin respuesta a un slice (system.slice: sus topes están en …systemd1.Slice)
+_TYPE_IFACES = {"service": "Service", "slice": "Slice", "scope": "Scope", "socket": "Socket", "mount": "Mount",
+                "swap": "Swap", "timer": "Timer", "path": "Path", "automount": "Automount", "device": "Device",
+                "target": "Target"}
+
+
+def type_iface(unit: str) -> str:
+    """«arx.service» → org.freedesktop.systemd1.Service; «system.slice» → …Slice (sin sufijo conocido, Service)."""
+    kind = unit.rsplit(".", 1)[-1] if "." in unit else ""
+    return "org.freedesktop.systemd1." + _TYPE_IFACES.get(kind, "Service")
+
+
 def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadline: float) -> dict:
     out = {}
     with _session(path, deadline) as (s, nxt):
@@ -745,7 +759,7 @@ def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadli
             got = _get_all(s, nxt(), obj, "org.freedesktop.systemd1.Unit", deadline)
             if any(p not in got for p in props):
                 try:
-                    got = {**_get_all(s, nxt(), obj, "org.freedesktop.systemd1.Service", deadline), **got}
+                    got = {**_get_all(s, nxt(), obj, type_iface(unit), deadline), **got}
                 except Refused:
                     pass
             out[unit] = {p: _text(p, got[p]) for p in props if p in got}
@@ -764,6 +778,32 @@ def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None
             if time.monotonic() >= deadline:
                 return None
             continue                    # la carrera de BEGIN (o una conexión cortada): otra conexión
+        except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
+            return None
+    return None
+
+
+def show_raw(units, props: tuple[str, ...], iface: str = "org.freedesktop.systemd1.Unit",
+             path: str = PRIVATE) -> dict | None:
+    """{unidad: {propiedad: valor tal cual}} de una interfaz de systemd (p. ej. Socket: `Listen`, a(ss)), por una sola
+    conexión; una unidad sin esa interfaz (o que no existe) no sale. None si no se pudo preguntar."""
+    units = tuple(units)
+    deadline = time.monotonic() + DEADLINE_S
+    for _ in range(TRIES):
+        try:
+            out = {}
+            with _session(path, deadline) as (s, nxt):
+                for unit in units:
+                    try:
+                        got = _get_all(s, nxt(), unit_path(unit), iface, deadline)
+                    except Refused:
+                        continue
+                    out[unit] = {p: got[p] for p in props if p in got}
+            return out
+        except (TimeoutError, socket.timeout, Closed, ConnectionError):
+            if time.monotonic() >= deadline:
+                return None
+            continue
         except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
             return None
     return None
@@ -822,9 +862,30 @@ def system_state(path: str = PRIVATE) -> str | None:
     return got if isinstance(got, str) else None
 
 
+def manager_property(name: str, path: str = PRIVATE):
+    """Una propiedad del gestor (p. ej. SoftRebootsCount); None si no se pudo o no la tiene."""
+    return _call(MANAGER[0], "org.freedesktop.DBus.Properties", "Get", "ss", [MANAGER[1], name], "v", path=path)
+
+
+def stop_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
+    """Para una unidad (StopUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
+    return isinstance(_call(*MANAGER, "StopUnit", "ss", [unit, mode], "o", path=path), str)
+
+
 def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     """Arranca una unidad (StartUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
     return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)
+
+
+def sysinit_active(path: str = PRIVATE) -> bool | None:
+    """¿Está sysinit.target en marcha? Solo entonces arrancar un servicio con las dependencias por defecto (también por
+    activación de D-Bus, p. ej. timedatectl → systemd-timedated) no arrastra nada más. Tras un apagado cancelado después
+    de pararlo, no lo está: arrancar uno lo volvería a arrancar, con local-fs.target (y, con un montaje que no puede
+    volver, el modo de emergencia). None si no se pudo saber."""
+    got = show("sysinit.target", ("ActiveState",), path)
+    if not got or not got.get("ActiveState"):
+        return None
+    return got["ActiveState"] == "active"
 
 
 def show(unit: str, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:

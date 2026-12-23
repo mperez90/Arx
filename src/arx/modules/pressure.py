@@ -29,6 +29,7 @@ import re
 import time
 
 from arx.i18n import tr
+from arx.textio import textlines
 
 PSI_ROOT = "/proc/pressure"
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -88,7 +89,7 @@ def psi() -> dict[str, float] | None:
     out = {}
     for res, (kind, _) in PSI_LIMITS.items():
         try:
-            with open(f"{PSI_ROOT}/{res}") as f:
+            with open(f"{PSI_ROOT}/{res}", newline="\n") as f:
                 for line in f:
                     if line.startswith(kind + " "):
                         out[res] = float(line.split("avg60=")[1].split()[0])
@@ -115,16 +116,44 @@ def _leaves() -> list[str]:
     return out
 
 
-def _read_stat(rel: str, kind: str) -> int | None:
-    """cpu: usage_usec · io: bytes leídos y escritos (todos los discos) · memory: bytes en uso."""
+def _unreclaimable(rel: str) -> int | None:
+    """La memoria que se atribuye es la que no se puede devolver sin swap: memory.current menos la caché de ficheros
+    que no es tmpfs y menos el slab recuperable. Queda la anónima, tmpfs y lo del núcleo (tuberías, sockets con el búfer
+    lleno, slab sin recuperar, tablas de páginas); la caché de leer ficheros, no. Sin memory.stat, memory.current."""
     try:
-        with open(os.path.join(CGROUP_ROOT, rel, _STAT_FILES[kind])) as f:
+        with open(os.path.join(CGROUP_ROOT, rel, "memory.stat"), newline="\n") as f:
+            text = f.read()
+        with open(os.path.join(CGROUP_ROOT, rel, "memory.current"), newline="\n") as f:
+            current = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    vals = {}
+    for line in textlines(text):
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in ("file", "shmem", "slab_reclaimable"):
+            try:
+                vals[parts[0]] = int(parts[1])
+            except ValueError:
+                return None
+    if "file" not in vals:
+        return None
+    cache = max(0, vals["file"] - vals.get("shmem", 0))
+    return max(0, current - cache - vals.get("slab_reclaimable", 0))
+
+
+def _read_stat(rel: str, kind: str) -> int | None:
+    """cpu: usage_usec · io: bytes leídos y escritos (todos los discos) · memory: bytes que no se pueden devolver
+    (anónima + tmpfs; sin memory.stat, en uso)."""
+    if kind == "memory" and (v := _unreclaimable(rel)) is not None:
+        return v
+    try:
+        with open(os.path.join(CGROUP_ROOT, rel, _STAT_FILES[kind]), newline="\n") as f:
             text = f.read()
     except OSError:
         return None
     try:
         if kind == "cpu":
-            return next(int(line.split()[1]) for line in text.splitlines() if line.startswith("usage_usec "))
+            return next(int(line.split()[1]) for line in textlines(text) if line.startswith("usage_usec "))
         if kind == "io":
             return sum(int(tok.split("=", 1)[1]) for tok in text.split() if tok.startswith(("rbytes=", "wbytes=")))
         return int(text.strip())

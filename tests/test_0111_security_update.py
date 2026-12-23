@@ -27,6 +27,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import response, sensors  # noqa: E402
 
@@ -34,7 +35,13 @@ IP = "203.0.113.7"
 T0 = 1_800_000_000.0   # un instante cualquiera, en el minuto 0 de una hora
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -48,7 +55,7 @@ def _isolate():
 # ── B104 ──────────────────────────────────────────────────────────────────────
 class NativeTimeoutTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
 
     def test_the_kernel_runs_one_minute_behind_arx(self):
         self.assertEqual(response._native_timeout(60), " timeout 61m")
@@ -74,7 +81,7 @@ class KernelCheckTests(unittest.TestCase):
     """`restore_kernel_blocks` con la caducidad nativa a la vista."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         self.calls, self.present, self.create_table = [], False, False
         test = self
 
@@ -92,7 +99,7 @@ class KernelCheckTests(unittest.TestCase):
             return True
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_nft_setup", setup),
                                  (response.subprocess, "run", run),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}")):
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}")):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -165,7 +172,7 @@ class SlowBruteForceTests(unittest.TestCase):
     inexistentes; el bloqueo dura más que su cadencia; desde una dirección por la que alguien entra, solo aviso."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         self.lines = []
         for p in (mock.patch.object(sensors, "_journal_sshd_lines", lambda: self._take()),
                   mock.patch.object(sensors, "_tail_new", lambda path, key: ([], False)),
@@ -433,7 +440,7 @@ class SlowBruteForceTests(unittest.TestCase):
 
 class SlowResponseTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         self.now = datetime.now(timezone.utc)
 
     def _finding(self, **target):
@@ -477,14 +484,17 @@ class SlowResponseTests(unittest.TestCase):
         self.assertEqual(seen, [response.DEFAULT_TTL_MIN])
 
     def test_a_known_origin_is_alert_only(self):
+        # A1 (revisión de la pista de respuesta): solo lo automático del sensor (volume) y contra las cuentas que ese
+        # origen usa de verdad: el par de la base sellada o la cuenta que entró con llave
         with mock.patch.object(response, "_never_block_ips", lambda: set()), \
-                mock.patch.object(response, "_baseline_origins", lambda: {IP}):
-            reason = response.protected_reason(self._finding(), {})
+                mock.patch.object(response, "_baseline_pairs", lambda: {IP: {"admin"}}):
+            reason = response.protected_reason(self._finding(volume=True, users=["admin"]), {})
         self.assertIn("alguien que este servidor conoce entra desde esa IP", reason)
         with mock.patch.object(response, "_never_block_ips", lambda: set()), \
-                mock.patch.object(response, "_baseline_origins", lambda: set()):
-            self.assertIn("revisa esa máquina", response.protected_reason(self._finding(known=True), {}))
-            self.assertIsNone(response.protected_reason(self._finding(), {}))
+                mock.patch.object(response, "_baseline_pairs", lambda: {}):
+            self.assertIn("revisa esa máquina", response.protected_reason(
+                self._finding(volume=True, users=["admin"], known=True, key_users=["admin"]), {}))
+            self.assertIsNone(response.protected_reason(self._finding(volume=True), {}))
 
     def test_a_live_session_of_the_attacker_is_not_a_known_origin(self):
         """`_known_origins` incluye las sesiones vivas (ssh-peers): un intruso con una credencial débil tiene una.
@@ -509,7 +519,7 @@ def _http(code: int, body: str = "") -> urllib.error.HTTPError:
 
 class HealthTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.ai import health
         self.h = health
         self.cfg = {"providers": {"kimi": "kimi-k3.1-pro"}, "fallback_order": ["kimi"]}

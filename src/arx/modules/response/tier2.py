@@ -9,6 +9,7 @@ import time
 from arx import config, obstime, statefile
 from arx.i18n import tr
 from arx.modules.response import _base, accounts_lock, actuators, blocking, findings_store, identity, intents, policy, quarantine, tier1, vault
+from arx.textio import textlines
 
 
 def restore_pending(item: dict) -> bool:
@@ -42,7 +43,7 @@ def _execute_tier2(finding: dict) -> str:
                 "flood"):
         # reapareció tras expirar y decidiste tú: la misma contención, otra hora
         cfg = config.load_config()
-        reason = policy.protected_reason(finding, cfg)
+        reason = policy.protected_reason({**finding, "decided": True}, cfg)   # C1: lo decidiste tú
         return tr("protected ({reason}): no action taken", reason=reason) if reason else tier1._execute_tier1(finding, cfg)[0]
     if kind in ("executables", "processes"):
         return quarantine._kill_and_quarantine(finding)
@@ -206,7 +207,7 @@ def _legacy_incidents() -> list[dict]:
         except OSError:
             continue
         budget -= len(raw)
-        for line in raw.splitlines():
+        for line in textlines(raw):
             if b'"fp"' not in line or b'"finding_kind"' not in line:
                 continue
             try:

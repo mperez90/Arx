@@ -39,6 +39,9 @@ def tearDownModule():
 
 class Base(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.d = d
@@ -714,6 +717,10 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
+    # los reinicios por memoria; sin disco solo se pierde el espaciado entre reinicios
+    "modules/vitals.py:memory_restart_done",
+    # revisión A6: las credenciales de privwatch al parar; sin disco, el arranque siguiente hace su foto como antes
+    "modules/privwatch.py:save_exit",
     # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes
     "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",

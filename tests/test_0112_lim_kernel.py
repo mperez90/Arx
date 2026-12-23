@@ -11,8 +11,11 @@ import tempfile
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-limk-")
 __import__("atexit").register(__import__("shutil").rmtree, _TMP, True)   # nada se queda en el disco
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+from unittest import mock  # noqa: E402
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -23,6 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import bpflsm as b  # noqa: E402
 from arx.modules import ctrescape, kguard, kshield, procid, response, safepath, selfprotect  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 PID = 3999902   # un pid de evento que no es el de la prueba (should_stop nunca para al propio proceso)
 # desplazamientos de mentira (el ensamblador no los mira; el verificador sí, en la prueba de root)
@@ -58,6 +62,7 @@ def helpers(code: bytes) -> set[int]:
     return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x85}
 
 
+@_fakeproc.isolated
 class Programs(unittest.TestCase):
     """Todo se ensambla, sin etiquetas repetidas (una repetida dejaba código inalcanzable: lo encontró el verificador
     de Debian 13 en mmapx), con y sin dormir, con y sin los mapas opcionales."""
@@ -585,6 +590,7 @@ class ProcessIdentity(unittest.TestCase):
         self.assertTrue(procid.trusted_tracer({**st, "tracerpid": 0}))
 
 
+@_fakeproc.isolated
 class ContainerLineage(unittest.TestCase):
     def test_what_runs_on_the_host_decides(self):
         ctrescape._events.clear()
@@ -1205,6 +1211,7 @@ class ThirdVerification(unittest.TestCase):
         r.assert_called_once()
 
 
+@_fakeproc.isolated
 class GateOps(unittest.TestCase):
     class Lin:
         def __init__(self):
@@ -1253,10 +1260,19 @@ class GateOps(unittest.TestCase):
         self.assertTrue(k.shield_strict)
 
 
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
 
 
+@_fakeproc.isolated
 class Wipers(unittest.TestCase):
     """L1-6."""
 

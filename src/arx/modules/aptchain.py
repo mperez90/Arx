@@ -39,6 +39,7 @@ import urllib.request
 import zlib
 
 from arx import config, openpgp
+from arx.textio import textlines
 
 LISTS = "/var/lib/apt/lists"
 CACHE = "/var/cache/apt/archives"
@@ -113,7 +114,7 @@ def _unquote_rel(name: str) -> str:
 
 # ── fuentes y llaveros ──────────────────────────────────────────────────────
 def _read_text(path: str, limit: int = 1 << 20) -> str:
-    with open(path, encoding="utf-8", errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
         return fh.read(limit)
 
 
@@ -126,7 +127,7 @@ def sources() -> list[dict]:
             text = _read_text(f)
         except OSError:
             continue
-        for line in text.splitlines():
+        for line in textlines(text):
             line = line.split("#", 1)[0].strip()
             m = re.match(r"^deb\s+(?:\[([^\]]*)\]\s+)?(\S+)\s+(\S+)\s*(.*)$", line)
             if not m:
@@ -143,7 +144,7 @@ def sources() -> list[dict]:
         for stanza in re.split(r"\n\s*\n", text):
             fields: dict[str, str] = {}
             key = None
-            for raw in stanza.splitlines():
+            for raw in textlines(stanza):
                 if raw.startswith("#"):
                     continue
                 if raw[:1] in (" ", "\t") and key:
@@ -222,7 +223,7 @@ def mirror_uris(uri: str) -> list[str]:
         return [uri]
     path = urllib.parse.urlsplit(uri.split("+", 1)[-1]).path
     try:
-        lines = _read_text(path, 1 << 24).splitlines()
+        lines = textlines(_read_text(path, 1 << 24))
     except OSError:
         return []
     return [ln.split()[0] for ln in lines if ln.strip() and not ln.startswith("#") and "://" in ln.split()[0]]
@@ -238,7 +239,7 @@ def parse_release(text: str) -> tuple[dict, dict]:
     fields: dict[str, str] = {}
     sums: dict[str, tuple[str, int]] = {}
     section = None
-    for line in text.splitlines():
+    for line in textlines(text):
         if line[:1] in (" ", "\t"):
             if section == "sha256":
                 parts = line.split()
@@ -374,7 +375,7 @@ def _open_index(path: str):
         return gzip.open(path, "rt", encoding="utf-8", errors="replace")
     if path.endswith(".xz"):
         return lzma.open(path, "rt", encoding="utf-8", errors="replace")
-    return open(path, encoding="utf-8", errors="replace")
+    return open(path, encoding="utf-8", errors="replace", newline="\n")
 
 
 def deb_records(index_path: str, wanted: set[tuple[str, str, str]], known: set | None = None) -> dict:
@@ -604,7 +605,7 @@ def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
                         md5 = parse_md5sums(files["md5sums"].decode("utf-8", "replace"))
                         if md5 is None:
                             return None
-                    for ln in files.get("conffiles", b"").decode("utf-8", "replace").splitlines():
+                    for ln in textlines(files.get("conffiles", b"").decode("utf-8", "replace")):
                         parts = ln.split()
                         if parts and parts[0] != "remove-on-upgrade":
                             conf.append(parts[-1].lstrip("/"))
@@ -616,7 +617,7 @@ def deb_manifest(path: str, need_conffiles: bool = True) -> dict | None:
             if "control" not in files:
                 return None
             out["sha256"] = src.h.hexdigest()
-            for line in files["control"].decode("utf-8", "replace").splitlines():
+            for line in textlines(files["control"].decode("utf-8", "replace")):
                 k, sep, v = line.partition(":")
                 if sep and k.strip().lower() in ("package", "version", "architecture"):
                     out[k.strip().lower()] = v.strip()

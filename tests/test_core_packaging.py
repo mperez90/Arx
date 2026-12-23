@@ -21,7 +21,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
     """Los auxiliares pesados nacen fuera del memcg de Arx; sin aislamiento no se ejecutan dentro."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import maintenance
         self.m = maintenance
 
@@ -37,7 +37,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
                 return "verified\n", ""
 
         with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
-                mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.m.subprocess, "Popen", Proc):
             result = self.m.run(["dpkg", "--verify", "arx"], capture_output=True, text=True,
                                 cwd="/tmp", env={"PATH": "/usr/bin", "LC_ALL": "C"})
@@ -47,7 +47,8 @@ class MaintenanceIsolationTests(unittest.TestCase):
                          "--property=BindsTo=arx.service", "--property=After=arx.service"):
             self.assertIn(expected, argv)
         self.assertIn("--setenv=LC_ALL=C", argv)
-        self.assertEqual(argv[-3:], ["dpkg", "--verify", "arx"])
+        self.assertEqual(argv[-3:], ["/usr/bin/dpkg", "--verify", "arx"])   # en el scope, por su ruta del sistema
+        self.assertIn("--setenv=PATH=/usr/sbin:/usr/bin:/sbin:/bin", argv)        # y con el PATH fijo
         self.assertNotIn("shell", kwargs)
         self.assertEqual(result.args, ["dpkg", "--verify", "arx"])
         self.assertEqual(result.stdout, "verified\n")
@@ -76,7 +77,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
 
     def test_no_isolation_means_unavailable_never_a_direct_retry(self):
         with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
-                mock.patch.object(self.m.shutil, "which", lambda name: None), \
+                mock.patch.object(self.m.runcmd, "tool", lambda name: None), \
                 mock.patch.object(self.m.subprocess, "Popen") as popen:
             with self.assertRaises(self.m.MaintenanceUnavailable):
                 self.m.run(["apt-get", "download", "nginx"])
@@ -87,7 +88,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
         lock = threading.Lock()
         with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
                 mock.patch.object(self.m, "_heavy_lock", lock), \
-                mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.m.subprocess, "Popen", side_effect=TypeError("invalid pipe")):
             with self.assertRaises(TypeError):
                 self.m.Popen(["dpkg", "--verify", "arx"])
@@ -101,7 +102,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
             with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
                     mock.patch.object(self.m, "_heavy_lock", lock), \
                     mock.patch.object(self.m, "LOCK_WAIT_S", 0.01), \
-                    mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                    mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                     mock.patch.object(self.m.subprocess, "Popen") as popen:
                 with self.assertRaises(self.m.SlotBusy):
                     self.m.run(["dpkg", "--verify", "nginx"], timeout=30)
@@ -128,7 +129,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
             with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
                     mock.patch.object(self.m, "_heavy_lock", heavy), mock.patch.object(self.m, "_query_lock", query), \
                     mock.patch.object(self.m, "LOCK_WAIT_S", 0.01), \
-                    mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                    mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                     mock.patch.object(self.m.subprocess, "Popen", Proc):
                 for argv in (["dpkg-query", "-S", "/usr/sbin/nginx"], ["apt-cache", "policy", "nginx"],
                              ["dpkg", "-L", "nginx"]):
@@ -154,7 +155,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
                 return "", outcome["stderr"]
 
         with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
-                mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.m.subprocess, "Popen", Proc):
             outcome["stderr"] = "Failed to start transient scope unit: Connection timed out\n"
             with self.assertRaises(self.m.MaintenanceUnavailable):
@@ -186,7 +187,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
 
         with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
                 mock.patch.object(self.m, "_heavy_lock", lock), \
-                mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.m.subprocess, "Popen", Proc):
             with self.assertRaises(OSError):
                 self.m.run(["dpkg", "--verify", "arx"], capture_output=True)
@@ -230,7 +231,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 1)  # D-Bus falla: cgroup.kill es el respaldo
 
         with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
-                mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.m.subprocess, "Popen", Proc), \
                 mock.patch.object(self.m.subprocess, "run", stop), \
                 mock.patch.object(self.m, "_kill_cgroup",
@@ -279,7 +280,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
                 self.returncode = -9
 
         with mock.patch.object(self.m, "_in_arx_service", lambda: True), \
-                mock.patch.object(self.m.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(self.m.runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.m.subprocess, "Popen", Proc), \
                 mock.patch.object(self.m.subprocess, "run", side_effect=lambda a, **k: stopped.append(a)), \
                 mock.patch.object(self.m, "_heavy_lock", threading.Lock()):
@@ -357,7 +358,7 @@ class NoAnswerIsNeverAVerdictTests(unittest.TestCase):
     ni «no fiable», ni quedarse en caché; el hallazgo se aplaza y, si sigue sin respuesta, se decide como antes."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import guard, maintenance, profile, provenance, trust
         self.g, self.m, self.p, self.v, self.t = guard, maintenance, profile, provenance, trust
         self.v.clear_cache()
@@ -461,7 +462,7 @@ class PackagingTests(unittest.TestCase):
     def test_packaged_cli_propagates_the_exit_code(self):
         """Antes, zipapp -m arx.cli:main ignoraba el retorno: `arx` siempre salía con 0."""
         import subprocess
-        d = _isolate()
+        d = _isolate(self)
         root = os.path.join(os.path.dirname(__file__), "..")
         pyz = os.path.join(d, "arx.pyz")
         subprocess.run([sys.executable, "-m", "zipapp", os.path.join(root, "src"),

@@ -9,7 +9,11 @@ import os
 import shutil
 
 os.environ["ARX_LANG"] = "es"
-os.environ["ARX_PIDFD"] = "0"  # que ninguna prueba de este módulo abra un pidfd de verdad sobre un pid inventado
+from unittest import mock  # noqa: E402
+# Que ninguna prueba de este módulo abra un pidfd de verdad sobre un pid inventado, solo mientras corren sus
+# pruebas (setUpModule y tearDownModule): unittest importa todos los módulos antes de correr ninguno, y lo puesto
+# aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_PIDFD": "0"})
 
 import re
 import signal
@@ -20,14 +24,22 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import procsig  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 REAL_BIRTH_OF = procsig.birth_of   # el de verdad, para la prueba que lee la tabla real de /proc
 
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -73,7 +85,7 @@ class World:
 
 class SiteCase(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import execwatch, response
         self.r, self.x = response, execwatch
         self.w = World()
@@ -272,6 +284,7 @@ def pids_with_births(table):
     return fake
 
 
+@_fakeproc.isolated
 class TheEnumerationAnchorsTheBirth(SiteCase):
     """Quien enumera por ejecutable (un intérprete: python, sh, nc, que otro proceso puede heredar) se queda con el nacimiento
     leído EN LA MISMA pasada, para que el respaldo sin pidfd no señale a otro programa igual que ocupó el número."""
@@ -317,6 +330,7 @@ class TheEnumerationAnchorsTheBirth(SiteCase):
             self.assertEqual(self.r._pids_for_exe("/usr/bin/python3", births), [])
 
 
+@_fakeproc.isolated
 class KillAndNewcomers(SiteCase):
 
     def test_killing_a_process_that_came_back_is_by_pidfd_and_its_executable(self):
@@ -361,6 +375,7 @@ class KillAndNewcomers(SiteCase):
         self.assertEqual(blk["revert"]["stopped"], [4343])
 
 
+@_fakeproc.isolated
 class SuspendByProgram(SiteCase):
 
     def common(self):
@@ -390,6 +405,7 @@ class SuspendByProgram(SiteCase):
         self.assertEqual(self.w.sent, [])
 
 
+@_fakeproc.isolated
 class ReverseShellOwner(SiteCase):
 
     def setUp(self):
@@ -399,7 +415,7 @@ class ReverseShellOwner(SiteCase):
             returncode, stderr, stdout = 0, "", ""
         self.calls = []
         for obj, name, value in ((self.r, "_is_linux_root", lambda: True), (self.r, "ssh_ports", lambda: {22}),
-                                 (self.r.shutil, "which", lambda c: f"/usr/bin/{c}"),
+                                 (runcmd, "tool", lambda c: f"/usr/bin/{c}"),
                                  (self.r.subprocess, "run", lambda argv, **kw: self.calls.append(argv) or R()),
                                  (self.r.recon, "local_ips", lambda: {"127.0.0.1"}),
                                  (self.r.recon, "collect_connections", lambda: []),
@@ -492,7 +508,7 @@ class ExecWatchFreezes(SiteCase):
 class FallbackIsSaidOnce(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.r._pidfd_noted[0] = False
@@ -544,6 +560,14 @@ class NothingGoesByOsKill(unittest.TestCase):
                 text = f.read()
             self.assertIsNone(re.search(r"\bos\.kill\(", text), f"{name} señala por os.kill")
             self.assertIsNone(re.search(r"\bos\.killpg\(", text), f"{name} señala por os.killpg")
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

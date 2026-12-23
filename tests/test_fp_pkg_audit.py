@@ -24,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
+from arx import runcmd  # noqa: E402
 import _settled  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
@@ -37,7 +38,13 @@ OWNERS = {"/etc/sudoers": "sudo", "/etc/sudoers.d/README": "sudo", "/usr/bin/dpk
           "/etc/ssh/sshd_config": "openssh-server", "/etc/pam.d/sshd": "openssh-server"}
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -73,7 +80,7 @@ class Base(unittest.TestCase):
     """Un host simulado: un log de auditd que se va llenando, su dpkg.log, y las respuestas de dpkg/apt."""
 
     def setUp(self):
-        d = _isolate()
+        d = _isolate(self)
         from arx.modules import pkgdb, pkgtx, provenance, sensors
         self.s, self.p, self.pkgdb, self.prov = sensors, pkgtx, pkgdb, provenance
         self.log = os.path.join(d, "audit.log")
@@ -85,7 +92,7 @@ class Base(unittest.TestCase):
         self.now = NOW
         for obj, name, value in (
                 (sensors, "AUDIT_LOG", self.log), (sensors, "AUDIT_CONF", os.path.join(d, "no-auditd.conf")),
-                (sensors.time, "time", lambda: self.now), (sensors.shutil, "which", lambda *a, **k: None),
+                (sensors.time, "time", lambda: self.now), (runcmd, "tool", lambda *a, **k: None),
                 (pkgdb, "owner", lambda path: self.owners.get(path)),
                 (provenance, "intact", lambda path, pkg: pkg not in self.not_intact),
                 (provenance, "signed_origin",

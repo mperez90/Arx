@@ -4,7 +4,6 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import shutil
 import signal
 import subprocess
 import time
@@ -13,6 +12,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procid, recon, vitals
 from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
+from arx.textio import textlines
 
 
 # ── confinamiento (decisión E): el programa sigue, pero no sale a la red ──────
@@ -62,7 +62,7 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
         target = os.path.join(d, _NFTSET_DROPIN)
     else:
         text = ("# Arx: confined without outbound network until you decide (arx accept).\n"
-                f"[Service]\nExecStartPre=-{shutil.which('nft') or '/usr/sbin/nft'} add element inet "
+                f"[Service]\nExecStartPre=-{runcmd.tool('nft') or '/usr/sbin/nft'} add element inet "
                 f"arx {set_name} '{{ \"{_exec_escape(path)}\" }}'\n")
         target = os.path.join(d, _CONFINE_DROPIN)
     try:
@@ -123,8 +123,8 @@ def _strip_arx_nftset(name: str) -> bool:
     se quita): la lista del administrador (en su unidad o en sus drop-ins) vuelve a valer tal cual."""
     path = os.path.join(_SYSTEMD_CONTROL_DIR, f"{name}.d", "50-NFTSet.conf")
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.read(65536).splitlines()
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
+            lines = textlines(fh.read(65536))
     except OSError:
         return False
     if not any(_ARX_NFTSET.match(ln.strip()) for ln in lines):
@@ -184,7 +184,7 @@ def _unpin_ssh_live() -> None:
                              capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
-    for line in out.splitlines():
+    for line in textlines(out):
         if _SSH_LIVE_MARK not in line:
             continue
         m = re.search(r"handle (\d+)", line)
@@ -227,7 +227,7 @@ def _resolve(host: str) -> list[str]:
 
 def _read_text(path: str) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(65536)
     except OSError:
         return ""
@@ -269,7 +269,7 @@ def _confine_ssh_instances(allow: list) -> list[dict]:
     queda sin salida salvo las excepciones. Lo recarga cada instancia al arrancar (ExecStartPre), así que
     vale aunque el slice desaparezca y vuelva, en cualquier versión de systemd."""
     done = []
-    nft_bin = shutil.which("nft") or "/usr/sbin/nft"
+    nft_bin = runcmd.tool("nft") or "/usr/sbin/nft"
     for t in _ssh_templates():
         path, set_name = f"system.slice/system-{t}.slice", _CONFINE_SETS[2]
         if allow and not _ensure_allow_sets(2):
@@ -374,7 +374,7 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
     """Carga las excepciones ahora y en cada arranque del servicio (su cgroup cambia al reiniciar)."""
     if not allow or not _ensure_allow_sets(path.count("/") + 1):
         return False
-    nft_bin = shutil.which("nft") or "/usr/sbin/nft"
+    nft_bin = runcmd.tool("nft") or "/usr/sbin/nft"
     lines = []
     for name, elements in _allow_elements(path, allow).items():
         runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
@@ -418,7 +418,7 @@ def _pinned_units() -> list[str]:
             names = list(fnames) if fnames else [n for n in os.listdir(os.path.join(base, d)) if n.endswith(".conf")]
             for n in names:
                 try:
-                    with open(os.path.join(base, d, n), encoding="utf-8", errors="replace") as f:
+                    with open(os.path.join(base, d, n), encoding="utf-8", errors="replace", newline="\n") as f:
                         text = f.read(4096)
                 except OSError:
                     continue
@@ -492,13 +492,13 @@ def _nft_setup_confine() -> bool:
 
 
 def _can_confine() -> bool:
-    return (_base._is_linux_root() and nft._nft_available() and bool(shutil.which("busctl"))
+    return (_base._is_linux_root() and nft._nft_available() and bool(runcmd.tool("busctl"))
             and os.path.exists("/sys/fs/cgroup/cgroup.controllers") and _nft_setup_confine())
 
 
 def _cgroup_of(pid: int) -> str | None:
     try:
-        for line in open(f"/proc/{pid}/cgroup", encoding="utf-8"):
+        for line in open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n"):
             if line.startswith("0::"):
                 return line.strip()[3:].strip("/")
     except OSError:
@@ -612,6 +612,19 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
         vitals.swallowed("response.boot_restore", _err)
         pass
+    # 0.1.2 · apagado: con el directorio de estado aún por montar (un montaje de red llega con la red; uno con nofail,
+    # cuando pueda), lo que hay en su lugar no es el estado de este arranque: ni se lee ni se escribe. El guardián
+    # repone lo contenido al arrancar, ya con él montado
+    try:
+        from arx.modules import selfprotect
+        state = config.existing_state_dir()
+        coming = selfprotect.mounts_to_come([str(state)]) if state is not None else []
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
+        vitals.swallowed("response.boot_restore", _err)
+        coming = []
+    if coming:
+        return tr("{paths} is not mounted yet: the guard puts containment back in the kernel when it starts",
+                  paths=", ".join(coming))
     # revisión de T4 (M1): cada paso por su cuenta; si uno falla, el otro se hace igual, se cuenta y se dice
     broken = tr("could not be checked (an error inside Arx, counted in arx doctor)")
     try:
@@ -677,6 +690,11 @@ def _confine(exe: str, pids: list[int], finding: dict) -> tuple[str, dict | None
             return "", None, left
         w.commit(revert)
     what = [u["unit"] for u in revert["units"]] + [f"pid {s['pid']}" for s in revert["scopes"]]
+    if (finding.get("target") or {}).get("until_trusted"):
+        # H20 (campo rc3): una actualización que se está probando: su red vuelve sola si pasa (lo de smbd tras libtalloc2)
+        return (tr("confined without outbound network: {what}. It keeps running; its network comes back by itself "
+                   "when the update passes the trust checks (if it fails them, you decide)", what=", ".join(what))), \
+            revert, left
     return (tr("confined without outbound network: {what}. It keeps running; it does not expire, "
                "you decide", what=", ".join(what))), revert, left
 

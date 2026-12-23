@@ -33,10 +33,14 @@ from arx import config, engine, redact  # noqa: E402
 from arx.ai import chat, dossier, operator, pendings, privacy, tools, usage  # noqa: E402
 from arx.ai import verdict as ver  # noqa: E402
 from arx.modules import guard, intrusion, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class _State(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
@@ -179,6 +183,7 @@ class HardBudget(_State):
         self.assertIn("tope diario", res["detail"])
 
 
+@_fakeproc.isolated
 class BudgetSecondRound(_State):
     """Revisión de la pista (corrección, seguridad, operación): la reserva, los tramos y los mensajes."""
 
@@ -631,6 +636,7 @@ class Evidence(unittest.TestCase):
                         ver.RELEASE_MIN_CERTAINTY)
 
 
+@_fakeproc.isolated
 class EvidenceThroughTheOperator(_State):
     def test_metadata_of_the_target_file_from_a_tool_does_not_contain(self):
         """Repro del revisor de corrección: el modelo, dictado por el texto, pide `file` sobre el propio programa y cita
@@ -855,6 +861,7 @@ class NeverAIAccept(_State):
 
 
 # ── 02-H8 · secretos ─────────────────────────────────────────────────────────
+@_fakeproc.isolated
 class Secrets(_State):
     LEAKS = {
         "mysql -u root -pS3cr3tPw -h db": "S3cr3tPw",

@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, accounts_cli, config  # noqa: E402
 from arx.modules import config_cli, setup, telegram  # noqa: E402
 from _cuentas_fake import KEY, _Gate  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class _Fresh(unittest.TestCase):
@@ -132,6 +133,7 @@ class TheCliInit(_Fresh):
         self.assertIn("sudo arx account key add", out.getvalue())
 
 
+@_fakeproc.isolated
 class TheFirstKeyGoesInWithTheCode(_Gate):
     """Con el gate: el superadmin recién creado no hace nada crítico con el código solo, salvo dar de alta su primera
     llave; y el aviso de `arx status` lo nombra hasta que la tenga."""

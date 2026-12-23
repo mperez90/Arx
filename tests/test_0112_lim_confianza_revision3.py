@@ -442,6 +442,12 @@ class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
     def setUp(self):
         from unittest import mock
         from test_0112_lim_confianza_retencion import Compaction
+        # Compaction fija ARX_STATE_DIR/ARX_CONFIG_DIR en os.environ y borra ese directorio al acabar: sin devolver el
+        # entorno, la prueba siguiente heredaba un directorio de estado que ya no existe (T6 fallaba al correr este
+        # fichero solo)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
         c = type("C", (Compaction,), {"runTest": lambda s: None})()
         c.setUp()
         self.addCleanup(c.doCleanups)
@@ -540,10 +546,18 @@ class T6_ArxSealsWithTheTpmItself(unittest.TestCase):
     Contra un TPM de mentira con la criptografía del TPM hecha de verdad (_tpm2fake; lo real, contra swtpm en la VM)."""
 
     def setUp(self):
+        import shutil
+        import tempfile
         from unittest import mock
         from _tpm2fake import patch_tpm
         from arx import tpmseal
         self.T = tpmseal
+        # un directorio de estado propio (ahí va el valor de autorización del TPM): no el que haya dejado otra prueba
+        d = tempfile.mkdtemp(prefix="arx-t6-")
+        self.addCleanup(shutil.rmtree, d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": d})
+        env.start()
+        self.addCleanup(env.stop)
         self.fake = patch_tpm(self)
         for p in (mock.patch("subprocess.run", side_effect=AssertionError("no external programs")),
                   mock.patch("shutil.which", side_effect=AssertionError("no PATH lookups"))):

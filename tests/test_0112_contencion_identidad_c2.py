@@ -21,6 +21,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import intrusion, netnew, procid, recon, response, selfnet  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 ME = pwd.getpwuid(os.getuid())
 C2, TELEGRAM, MIRROR = "195.24.237.240", "149.154.167.220", "151.101.1.1"
@@ -107,6 +108,7 @@ class Kernel(unittest.TestCase):
                            "pid": pid, "exe": "/tmp/.x/bot", "inode": inode})
 
 
+@_fakeproc.isolated
 class OnlyWhatTheKernelSaw(Kernel):
     def actor(self):
         return {"signals": [{"at": response._now().isoformat()}]}
@@ -233,6 +235,7 @@ class OnlyWhatTheKernelSaw(Kernel):
         self.assertIn("api.telegram.org", " ".join(out))
 
 
+@_fakeproc.isolated
 class OnlyProvenC2HasNoTimeLimit(Kernel):
     """Revisión S5: «visto por el kernel» es cualquier conexión de la cuenta: sus copias, su SMTP, su LDAP. Sin plazo
     solo lo que es un C2 con pruebas; lo demás, con plazo."""
@@ -409,6 +412,7 @@ class RenewalAndRestoreSafety(Kernel):
         self.assertIn("185.220.101.4", c["detail"])
 
 
+@_fakeproc.isolated
 class ReverseShellChannel(Kernel):
     def shell(self, ip, port=4444):
         self.conn(4242, 1000, ip, port)

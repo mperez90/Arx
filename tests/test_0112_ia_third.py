@@ -20,6 +20,7 @@ from arx import config, redact  # noqa: E402
 from arx.ai import chat, dossier, hunter, operator, pendings, privacy, tools, usage  # noqa: E402
 from arx.ai import verdict as ver  # noqa: E402
 from arx.modules import guard, intrusion, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def final(verdict="threat", confidence=100, action="contain", evidence=(), summary="pasa algo", reason="porque",
@@ -46,6 +47,9 @@ class FakeEng:
 
 class _State(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
@@ -69,6 +73,7 @@ class _State(unittest.TestCase):
 
 
 # ── 1 · un veredicto crítico nunca se aplica a otro incidente ──────────────────
+@_fakeproc.isolated
 class CriticalReuse(_State):
     """C-N1 (ALTA), S-N2, O-A: con la clave (tipo, cuenta), el segundo incidente crítico tomaba el veredicto y la certeza
     del primero, sin preguntar, y se ejecutaba sobre su propio objetivo (otro proceso, otra IP)."""
@@ -146,6 +151,7 @@ def _closed_once(test, content: str, where: str, system: str | None = None):
         test.assertIn(f"</{name}>", system, where)
 
 
+@_fakeproc.isolated
 class TelemetryBlock(_State):
     """S-N1 (MEDIA): `redact._urlenc` decodificaba en el filtro final, DESPUÉS de escapar `</telemetry`; un cierre
     codificado dos veces salía literal y el atacante escribía fuera del bloque de datos."""
@@ -433,6 +439,7 @@ class CertaintySideEffects(_State):
 
 
 # ── 5 · el escalado dice lo que propone la IA y cómo autorizarlo ──────────────
+@_fakeproc.isolated
 class EscalationShowsTheProposal(_State):
     """O-B (MEDIA): con la certeza nueva, «antes lo contenía, ahora lo propone» es lo habitual, y la alerta decía solo
     «no actué por mi cuenta: certeza 60»: ni la propuesta, ni `arx authorize ai…`, ni botón."""
@@ -821,6 +828,7 @@ class FinalHiddenPaths(_State):
 
 
 
+@_fakeproc.isolated
 class FinalFencedTags(_State):
     """Verificación final (v3_tags.py): la lista de formas prohibidas tiene huecos (`&sol;`, `／`, U+2215, U+2044,
     anchura cero, cirílico, `〈〉`). El bloque lleva un sufijo aleatorio por petición que citan las instrucciones del

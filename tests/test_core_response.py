@@ -15,11 +15,14 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, legacy_signals, setUpModule, system_binaries, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
+@_fakeproc.isolated
 class ResponseTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.response = response
 
@@ -105,7 +108,7 @@ class ResponseSafetyTests(unittest.TestCase):
     """Salvaguardas contra el auto-daño: Arx no debe tumbar su propio servidor."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -120,7 +123,7 @@ class ResponseSafetyTests(unittest.TestCase):
                               ("ssh_ports", lambda: {22})]:
             self._patch(response, target, value)
         self._patch(response, "_ufw_has_port_rule", lambda port: False)
-        self._patch(response.shutil, "which", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
+        self._patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         self._patch(response.subprocess, "run", fake_run)
 
     def _patch(self, obj, name, value):
@@ -173,7 +176,7 @@ class ResponseSafetyTests(unittest.TestCase):
 
     def test_inactive_ufw_is_not_faked(self):
         self._patch(self.r, "_ufw_active", lambda: False)
-        self._patch(self.r.shutil, "which",  # host sin nft: solo ufw inactivo
+        self._patch(runcmd, "tool",  # host sin nft: solo ufw inactivo
                     lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         o = self.r.handle(self._port(4444), enforce=True, cfg={})
         self.assertEqual(self.calls, [])
@@ -192,12 +195,13 @@ class ResponseSafetyTests(unittest.TestCase):
         self.assertEqual(self.r.fingerprint(a), self.r.fingerprint(b))
 
 
+@_fakeproc.isolated
 @legacy_signals
 class AdminLockoutTests(unittest.TestCase):
     """Pase lo que pase, siempre debe quedar alguien que pueda administrar el servidor."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
 
@@ -276,7 +280,7 @@ class AdminLockoutTests(unittest.TestCase):
 
 class LiveSessionTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, recon, response
         self.b, self.rc, self.r = baseline, recon, response
         import types
@@ -337,7 +341,7 @@ class LiveSessionTests(unittest.TestCase):
 
 class LocalPortTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
 
@@ -406,7 +410,7 @@ class ContainerRootTests(unittest.TestCase):
                                                   "system.slice/docker-abc.scope"))
 
     def test_deeper_services_get_a_deeper_set(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.assertEqual(response._CONFINE_SETS[4], "confined4")
         self.assertTrue(response._CGROUP_PATH_RE.match("system.slice/docker-abc.scope/system.slice/nginx.service"))
@@ -437,7 +441,7 @@ class ProfileSetMigrationTests(unittest.TestCase):
                '}\n')
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import profile, response
         self.p = profile
         self.cmds = []

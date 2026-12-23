@@ -81,8 +81,11 @@ def _state_path():
     return config.state_dir() / "review.json"
 
 
-def _run(argv: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return runcmd.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+def _run(argv: list[str], timeout: int = 120, admin: bool = False) -> subprocess.CompletedProcess:
+    """`admin`: lo que instala (apt-get, dnf): como lo lanzaría la distribución (runcmd.admin_env: su idioma, el PATH
+    de servicio para sus scripts, el proxy del sistema). Lo demás, con LC_ALL=C."""
+    return runcmd.run(argv, capture_output=True, text=True, timeout=timeout,
+                      env=runcmd.admin_env() if admin else {"LC_ALL": "C"})
 
 
 # ── fugas que se ven desde el servidor ───────────────────────────────────────
@@ -223,7 +226,7 @@ def exposed_units(rep: dict | None = None) -> list[str]:
         if not m:
             continue
         try:
-            with open(f"/proc/{m.group(1)}/cgroup") as f:
+            with open(f"/proc/{m.group(1)}/cgroup", newline="\n") as f:
                 cg = next((ln[3:].strip() for ln in f if ln.startswith("0::")), "")
         except OSError:
             continue
@@ -468,7 +471,7 @@ def undo(pid: str) -> tuple[bool, str]:
 def _auto_updates_on() -> tuple[bool, str, dict]:
     if os.path.isdir("/etc/apt"):
         if not os.path.exists("/usr/bin/unattended-upgrade"):
-            r = _run(["apt-get", "-y", "-q", "install", "unattended-upgrades"], timeout=900)
+            r = _run(["apt-get", "-y", "-q", "install", "unattended-upgrades"], timeout=900, admin=True)
             if r.returncode != 0:
                 return False, tr("could not install unattended-upgrades"), {}
         from arx.modules import integrity, safepath
@@ -477,7 +480,7 @@ def _auto_updates_on() -> tuple[bool, str, dict]:
             integrity.forget_own(AUTO_APT)
             return False, tr("could not write {p}", p=AUTO_APT), {}
         return True, tr("security updates now apply every day (unattended-upgrades)"), {"apt": AUTO_APT}
-    r = _run(["dnf", "-y", "-q", "install", "dnf-automatic"], timeout=900)
+    r = _run(["dnf", "-y", "-q", "install", "dnf-automatic"], timeout=900, admin=True)
     if r.returncode != 0:
         return False, tr("could not install dnf-automatic"), {}
     timer = "dnf-automatic-install.timer"
@@ -562,7 +565,7 @@ def _ports_of(unit: str) -> set[str]:
             if not m:
                 continue
             try:
-                with open(f"/proc/{m.group(1)}/cgroup") as f:
+                with open(f"/proc/{m.group(1)}/cgroup", newline="\n") as f:
                     if any(ln.strip().endswith("/" + unit) for ln in f):
                         out.add(str(p.get("local") or "").rsplit(":", 1)[-1])
             except OSError:

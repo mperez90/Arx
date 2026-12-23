@@ -105,6 +105,9 @@ class Engine(unittest.TestCase):
 
 class InScan(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
@@ -114,7 +117,7 @@ class InScan(unittest.TestCase):
         (Path(self.tmp) / "r" / "bad.yar").write_text('import "pe"\nrule x { condition: true }')
         self.shell = Path(self.tmp) / "shell.php"
         self.shell.write_text("<?php @eval($_POST['c']); ?>")
-        self.yara_bin = mock.patch.object(yara.shutil, "which", lambda name: None)   # el motor propio
+        self.yara_bin = mock.patch.object(yara.runcmd, "tool", lambda name: None)   # el motor propio
         self.yara_bin.start()
         self.addCleanup(self.yara_bin.stop)
 
@@ -147,14 +150,16 @@ class InScan(unittest.TestCase):
         calls = []
 
         def run(argv, **k):
-            calls.append(argv)
+            calls.append((argv, k.get("executable"), k.get("env")))
             return mock.Mock(returncode=0, stdout=f"Webshell_Eval {self.shell}\n", stderr="")
-        with mock.patch.object(yara.shutil, "which", lambda name: "/usr/bin/yara"), \
+        with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
                 mock.patch.object(yara.subprocess, "run", run):
             got = yara.hits(b"", 0, str(self.shell))
         self.yara_bin.start()
         self.assertEqual([h["rule"] for h in got], ["yara:Webshell_Eval"])
-        self.assertEqual(calls[0][0], "/usr/bin/yara")
+        argv, exe, env = calls[0]
+        self.assertEqual((argv[0], exe), ("yara", "/usr/bin/yara"))   # el del sistema, con el entorno mínimo
+        self.assertEqual(env["PATH"], yara.runcmd.SYSTEM_PATH)
 
 
 if __name__ == "__main__":

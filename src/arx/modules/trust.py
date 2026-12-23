@@ -29,7 +29,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -42,6 +41,7 @@ from datetime import datetime, timezone
 from arx import config, runcmd
 from arx.i18n import N_, tr
 from arx.modules import maintenance, pkgdb
+from arx.textio import textlines
 
 TRUST_MIN = 0.98
 CACHE_DAYS = 7
@@ -89,7 +89,7 @@ def _cache_path():
 def _run(argv: list[str], timeout: int = 30) -> tuple[int, str]:
     try:
         r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
+                            env=runcmd.query_env(LANG="C"), via="maintenance")
     except maintenance.MaintenanceUnavailable as e:  # sin respuesta no es un resultado: nada se cachea
         raise maintenance.NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
     except (OSError, subprocess.TimeoutExpired):
@@ -116,7 +116,7 @@ def package_facts(pkg: str) -> dict | None:
 def os_release() -> dict:
     out = {}
     try:
-        for line in open("/etc/os-release", encoding="utf-8"):
+        for line in open("/etc/os-release", encoding="utf-8", newline="\n"):
             k, _, v = line.strip().partition("=")
             out[k] = v.strip('"')
     except OSError:
@@ -159,8 +159,8 @@ def _dpkg_filters() -> list[tuple[bool, str]]:
     rules = []
     for name in [*sorted(glob.glob(os.path.join(DPKG_CFG_D, "*"))), DPKG_CFG]:
         try:
-            with open(name, encoding="utf-8", errors="replace") as fh:
-                lines = fh.read().splitlines()
+            with open(name, encoding="utf-8", errors="replace", newline="\n") as fh:
+                lines = textlines(fh.read())
         except OSError:
             continue
         for line in lines:
@@ -199,7 +199,7 @@ def check_files(f: dict) -> dict:
         return _check("files_intact", "unknown", tr("dpkg --verify did not answer"), required=True)
     conf, rules = _conffiles(f["package"]), _dpkg_filters()
     changed, recognized, ignored = [], 0, 0
-    for line in out.splitlines():
+    for line in textlines(out):
         if len(line) > 10 and line[2] == "5":
             # dpkg escribe «%.9s %c %s» («??5?????? c /etc/nginx/nginx.conf»): leer por columnas fijas tomaba un
             # conffile editado por el admin como un paquete manipulado (rc11, piloto A: nginx crit con confianza 0)
@@ -231,7 +231,7 @@ def _md5_paths(pkg: str) -> set[str] | None:
     out, read = set(), False
     for name in (pkg, pkg.partition(":")[0]):
         try:
-            with open(f"{INFO_DIR}/{name}.md5sums", encoding="utf-8", errors="replace") as fh:
+            with open(f"{INFO_DIR}/{name}.md5sums", encoding="utf-8", errors="replace", newline="\n") as fh:
                 read = True
                 for line in fh:
                     _, _, rel = line.rstrip("\n").partition("  ")
@@ -254,7 +254,7 @@ def _conffiles(pkg: str) -> set[str]:
     out = set()
     for name in (pkg, pkg.partition(":")[0]):
         try:
-            out |= {line.strip() for line in open(f"{INFO_DIR}/{name}.conffiles", encoding="utf-8")}
+            out |= {line.strip() for line in open(f"{INFO_DIR}/{name}.conffiles", encoding="utf-8", newline="\n")}
         except OSError:
             continue
     return out
@@ -266,7 +266,7 @@ def check_repository_copy(f: dict) -> dict:
     firma comprobada (rpmkeys), contra los digests de su cabecera firmada."""
     if pkgdb.backend() == "rpm":
         return _rpm_repository_copy(f)
-    if not shutil.which("apt-get"):
+    if not runcmd.tool("apt-get"):
         return _check("matches_repository", "unknown", tr("apt is not available"))
     with tempfile.TemporaryDirectory(prefix="arx-trust-") as tmp:
         deb = _cached_deb(f)  # el que apt acaba de instalar: segundos en vez de una descarga
@@ -361,7 +361,7 @@ def _rpm_installed_arch(pkg: str, version: str) -> str | None:
 
 def _rpm_repository_copy(f: dict) -> dict:
     from arx.modules import rpmdb, rpmtrust
-    if not shutil.which("dnf"):
+    if not runcmd.tool("dnf"):
         return _check("matches_repository", "unknown", tr("dnf is not available"))
     name, version = str(f.get("package") or "").partition(":")[0], str(f.get("version") or "")
     if not (_RPM_NAME_RE.fullmatch(name) and _RPM_EVR_RE.fullmatch(version)):
@@ -402,7 +402,7 @@ def _cached_deb(f: dict) -> str | None:
     (el mismo con el que `apt-get download` comprueba lo que baja)."""
     name = f["package"].partition(":")[0]
     rc, out = _run(["apt-cache", "show", f"{name}={f['version']}"])
-    expected = {line.split(":", 1)[1].strip() for line in out.splitlines() if line.startswith("SHA256:")} \
+    expected = {line.split(":", 1)[1].strip() for line in textlines(out) if line.startswith("SHA256:")} \
         if rc == 0 else set()
     if not expected:
         return None
@@ -426,7 +426,7 @@ def _cached_deb(f: dict) -> str | None:
 def _run_in(cwd: str, argv: list[str], timeout: int = 180) -> tuple[int, str]:
     try:
         r = runcmd.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
+                            env=runcmd.query_env(LANG="C"), via="maintenance")
     except maintenance.MaintenanceUnavailable as e:
         raise maintenance.NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
     except (OSError, subprocess.TimeoutExpired):
@@ -487,7 +487,7 @@ def check_install_scripts(f: dict) -> dict:
             if rep.get("verdict") in ("malicious", "suspicious"):
                 found.append(f"{kind}: {', '.join(h['rule'] for h in rep.get('hits', [])[:2])}")
             try:
-                text = open(path, encoding="utf-8", errors="replace").read(512 * 1024)
+                text = open(path, encoding="utf-8", errors="replace", newline="\n").read(512 * 1024)
             except OSError:
                 continue
             found += [f"{kind}: {tr(why)}" for rx, why in _SCRIPT_RULES if rx.search(text)]
@@ -525,7 +525,7 @@ def _installed_at(pkg: str, version: str) -> datetime | None | bool:
         return rpmtrust.installed_at(pkg) or False
     last = None
     try:
-        for line in open("/var/log/dpkg.log", encoding="utf-8", errors="replace"):
+        for line in open("/var/log/dpkg.log", encoding="utf-8", errors="replace", newline="\n"):
             parts = line.split()
             if len(parts) >= 6 and parts[2] in ("install", "upgrade") and \
                     parts[3].partition(":")[0] == pkg.partition(":")[0] and parts[-1] == version:
@@ -765,7 +765,7 @@ def _tool(f: dict, name: str, args: dict) -> str:
     if name == "install_script" and args.get("kind") in ("preinst", "postinst", "prerm", "postrm", "config"):
         for n in (f["package"], f["package"].partition(":")[0]):
             try:
-                return open(f"{INFO_DIR}/{n}.{args['kind']}", encoding="utf-8", errors="replace").read(8000)
+                return open(f"{INFO_DIR}/{n}.{args['kind']}", encoding="utf-8", errors="replace", newline="\n").read(8000)
             except OSError:
                 continue
         return "(none)"
@@ -773,7 +773,7 @@ def _tool(f: dict, name: str, args: dict) -> str:
         return profile._package_docs(f["package"]) or "(none)"
     if name == "package_files":
         rc, out = _run(["dpkg", "-L", f["package"]])
-        return "\n".join(out.splitlines()[:200]) if rc == 0 else "(unknown)"
+        return "\n".join(textlines(out)[:200]) if rc == 0 else "(unknown)"
     if name == "behavior":
         subjects = (profile.load().get("subjects") or {}).values()
         mine = [{"unit": s["unit"], "status": s["status"], "mode": s.get("mode"),
@@ -782,18 +782,18 @@ def _tool(f: dict, name: str, args: dict) -> str:
         return json.dumps(mine) if mine else "(no service of this package observed)"
     if name == "unit_files":
         rc, out = _run(["dpkg", "-L", f["package"]])
-        units = [p for p in out.splitlines() if p.endswith((".service", ".timer", ".socket"))
+        units = [p for p in textlines(out) if p.endswith((".service", ".timer", ".socket"))
                  and "/systemd/" in p][:5]
         texts = []
         for u in units:
             try:
-                texts.append(f"--- {u}\n" + open(u, encoding="utf-8", errors="replace").read(4000))
+                texts.append(f"--- {u}\n" + open(u, encoding="utf-8", errors="replace", newline="\n").read(4000))
             except OSError:
                 continue
         return "\n".join(texts) or "(none)"
     if name == "listening":
         rc, out = _run(["dpkg", "-L", f["package"]])
-        mine = {p for p in out.splitlines() if p.startswith(("/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"))}
+        mine = {p for p in textlines(out) if p.startswith(("/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"))}
         names = {os.path.basename(p) for p in mine}
         rows = [p for p in recon.collect_ports() if any(f'"{n}"' in str(p.get("process", "")) for n in names)]
         return json.dumps([{"proto": p.get("proto"), "local": p.get("local")} for p in rows]) or "[]"
@@ -807,7 +807,7 @@ def _tool(f: dict, name: str, args: dict) -> str:
     if name == "static_analysis":
         path = str(args.get("path") or "")
         rc, out = _run(["dpkg", "-L", f["package"]])
-        if rc != 0 or path not in out.splitlines() or not os.path.isfile(path):
+        if rc != 0 or path not in textlines(out) or not os.path.isfile(path):
             return "(not a file of this package)"
         from arx.modules import sandbox
         rep = sandbox.analyze(path)
@@ -823,7 +823,7 @@ def _age(pkg: str, version: str) -> str:
 
 
 def _last_json(text: str, prefix: str):
-    lines = (text or "").rstrip().splitlines()
+    lines = textlines((text or "").rstrip())
     if not lines or not lines[-1].lstrip().startswith(prefix):
         return None
     try:

@@ -16,7 +16,6 @@ from __future__ import annotations
 import glob
 import os
 import re
-import shutil
 import stat as stat_mod
 import subprocess
 import time
@@ -24,6 +23,7 @@ import time
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, statsig, sweepcache
+from arx.textio import textlines
 
 DPKG_INFO = "/var/lib/dpkg/info"
 # Lo que depende de apt (origen firmado) se guarda mientras no cambie el estado de apt (`_apt_generation`): con solo
@@ -121,7 +121,7 @@ def _q(argv: list[str], timeout: int = 10, strict: bool = False, ok: tuple = (0,
     Con `strict`, un código fuera de `ok` o la falta de respuesta lanzan NoAnswer en vez de devolver None."""
     try:
         r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
+                            env={"LC_ALL": "C", "LANG": "C"}, via="maintenance")
     except (maintenance.MaintenanceUnavailable, subprocess.TimeoutExpired) as e:
         if strict:
             raise NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
@@ -140,7 +140,7 @@ def available() -> bool:
     (rpmdb.sqlite, leída en proceso)."""
     if pkgdb.backend() == "rpm":
         return True
-    return bool(shutil.which("dpkg-query") and shutil.which("apt-cache") and os.path.isdir(DPKG_INFO))
+    return bool(runcmd.tool("dpkg-query") and runcmd.tool("apt-cache") and os.path.isdir(DPKG_INFO))
 
 
 _variants = pkgdb.variants  # la misma ruta antes y después de la fusión de /usr
@@ -186,7 +186,8 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
 def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[str], list[str]] | None, str | None]:
     """(lo de `verify_package`, por qué no se pudo probar): None si se probó; «unverified» si el manifiesto o la cabecera
     están pero no son lo verificado (un `.md5sums` que no es el que Arx selló, una cabecera sin firma comprobada: los
-    escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unreadable» si la base no se pudo leer."""
+    escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unreadable» si la base no se pudo leer. En rpm, el
+    de Arx de una versión sin declaración firmada: «self_unsigned» (ver rpmtrust)."""
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
         return rpmtrust.verify_package_why(pkg, root="" if not root or root == "/" else root.rstrip("/"))
@@ -195,8 +196,8 @@ def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[st
         sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))
         if (root in ("/", PKG_ROOT)) and _sealed_manifest(pkg, sums) is False:
             return None, "unverified"   # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada
-        with open(sums, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+        with open(sums, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read())
     except (StopIteration, OSError):
         return None, "unreadable"
     from arx.modules import aptchain
@@ -290,7 +291,7 @@ def conffile_intact(path: str, pkg: str) -> bool | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     wanted = set(_variants(path))
-    for line in r.stdout.splitlines():
+    for line in textlines(r.stdout):
         f = line.split()
         if len(f) >= 2 and f[0] in wanted:
             if "obsolete" in f[2:]:
@@ -309,7 +310,7 @@ def _intact_uncached(path: str, pkg: str) -> bool | None:
         if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
             return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada
         try:
-            with open(s, encoding="utf-8", errors="replace") as f:
+            with open(s, encoding="utf-8", errors="replace", newline="\n") as f:
                 from arx.modules import aptchain
                 parsed = aptchain.parse_md5sums(f.read())   # revisión A2: el único lector, estricto
         except OSError:
@@ -328,7 +329,7 @@ def _trusted_yes_urls() -> list[str]:
     urls = []
     for f in ["/etc/apt/sources.list", *glob.glob("/etc/apt/sources.list.d/*.list")]:
         try:
-            for line in open(f, encoding="utf-8", errors="replace"):
+            for line in open(f, encoding="utf-8", errors="replace", newline="\n"):
                 m = re.match(r"^\s*deb(?:-src)?\s+\[([^\]]*)\]\s+(\S+)", line)
                 if m and re.search(r"trusted\s*=\s*yes", m.group(1)):
                     urls.append(m.group(2).rstrip("/"))
@@ -336,7 +337,7 @@ def _trusted_yes_urls() -> list[str]:
             continue
     for f in glob.glob("/etc/apt/sources.list.d/*.sources"):
         try:
-            text = open(f, encoding="utf-8", errors="replace").read()
+            text = open(f, encoding="utf-8", errors="replace", newline="\n").read()
         except OSError:
             continue
         for stanza in re.split(r"\n\s*\n", text):
@@ -344,6 +345,88 @@ def _trusted_yes_urls() -> list[str]:
                 m = re.search(r"^URIs:\s*(.+)$", stanza, re.M | re.I)
                 urls += [u.rstrip("/") for u in (m.group(1).split() if m else [])]
     return urls
+
+
+# 0.1.2 (gatepin): arx-gate no lanza procesos (pkgdb.NO_PROCESSES). Lo que diría `apt-cache policy` de los paquetes que
+# le importan (los dueños de los ejecutables que pasan por el TPM, tpmusers) lo pregunta el guardián y se lo manda por el
+# socket (kcover_state). Habla de la versión instalada: en el gate vale mientras la lista de dpkg de ese paquete sea la
+# misma que cuando llegó (dpkg la reescribe al instalar otra versión: _pkg_mark); sin ella, TOLD_TTL_S
+TOLD_TTL_S = 3600.0
+TOLD_MAX = 64
+_told: dict = {"at": None, "pkgs": {}, "marks": {}}
+
+
+def _pkg_mark(pkg: str) -> list | None:
+    """Lo instalado de ese paquete, sin procesos: el fichero de su lista de dpkg ([nombre, inodo, mtime en ns, tamaño]),
+    mirado por fsworker. None si no está o no se puede mirar."""
+    from arx.modules import fsworker
+    found = fsworker.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(pkg) + ":*.list"), limit=8) or []
+    names = [pkg] + sorted(os.path.basename(p)[:-len(".list")] for p in found)
+    for name in names:
+        st = fsworker.stat(os.path.join(pkgdb.INFO_DIR, name + ".list"))
+        if isinstance(st, dict) and st.get("ino") is not None:
+            return [name, st["ino"], st.get("mtime_ns"), st.get("size")]
+    return None
+
+
+def tell_origins(pkgs: dict, marks: dict | None = None) -> None:
+    """En el gate: lo que dijo el guardián, {paquete: ¿la versión instalada la sirve un repositorio firmado?}. `marks`:
+    las de cuando se dijo (lo guardado en el estado del gate); sin ellas, las de ahora. Se suma a lo dicho antes (lo de
+    un paquete que no viene esta vez sigue valiendo mientras su lista de dpkg sea la misma): un guardián que a mitad de
+    una transacción no pudo preguntar por uno no borra lo que se sabía de él."""
+    got = {str(k): bool(v) for k, v in list((pkgs or {}).items())[:TOLD_MAX]
+           if isinstance(k, str) and isinstance(v, bool)}
+    new_marks = {k: (list(marks[k]) if isinstance(marks, dict) and isinstance(marks.get(k), list)
+                     else _pkg_mark(k)) for k in got}
+    keep = [k for k in _told["pkgs"] if k not in got][:max(0, TOLD_MAX - len(got))]
+    _told["pkgs"] = {**{k: _told["pkgs"][k] for k in keep}, **got}
+    _told["marks"] = {**{k: _told["marks"].get(k) for k in keep}, **new_marks}
+    _told["at"] = time.monotonic()
+
+
+def told_record() -> dict:
+    """Lo dicho, para guardarlo en el estado del gate."""
+    return {"pkgs": dict(_told["pkgs"]), "marks": {k: v for k, v in _told["marks"].items() if v is not None}}
+
+
+def restore_told(rec) -> None:
+    """Lo guardado por el gate anterior: solo los paquetes cuya lista de dpkg sigue siendo la misma."""
+    if not isinstance(rec, dict) or not isinstance(rec.get("pkgs"), dict) or not isinstance(rec.get("marks"), dict):
+        return
+    keep = {k: v for k, v in rec["pkgs"].items()
+            if isinstance(rec["marks"].get(k), list) and _pkg_mark(k) == list(rec["marks"][k])}
+    if keep:
+        tell_origins(keep, rec["marks"])
+
+
+def _told_origin(pkg: str) -> tuple[bool, str] | None:
+    at = _told["at"]
+    if at is None or pkg not in _told["pkgs"]:
+        return None
+    mark = _told["marks"].get(pkg)
+    if mark is not None:
+        if _pkg_mark(pkg) != mark:
+            return None              # otra versión instalada desde que lo dijo: hasta que lo vuelva a decir, no se sabe
+    elif not 0 <= time.monotonic() - at <= TOLD_TTL_S:
+        return None
+    if _told["pkgs"][pkg]:
+        return True, tr("served by a signed repository (as Arx's guardian found)")
+    return False, tr("the installed version is not served by a signed repository")
+
+
+def origin_unknown(pkg: str) -> bool:
+    """En el gate: ¿todavía no se sabe si la versión instalada la sirve un repositorio firmado? (ni el sello de pkgseal
+    ni el guardián lo han dicho para la versión de ahora)"""
+    if not pkgdb.NO_PROCESSES or pkgdb.backend() == "rpm":
+        return False
+    try:
+        from arx.modules import pkgseal
+        sealed = pkgseal.origin(pkg)
+    except Exception:  # noqa: BLE001
+        sealed = None
+    if sealed in ("signed", "launchpad", "mismatch", "local"):
+        return False
+    return _told_origin(pkg.partition(":")[0]) is None
 
 
 def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
@@ -378,6 +461,13 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         return False, tr("what is installed is not what the distribution signed for that version")
     if sealed == "local" and installed_only:
         return False, tr("the installed version is not served by a signed repository")
+    if pkgdb.NO_PROCESSES:
+        # H18 (campo rc3): el gate no lanza procesos (ni `apt-cache policy`). Lo que dijo el guardián (tell_origins)
+        # vale; si no ha dicho nada y el sello de los paquetes (lo hace el guardián, en segundo plano) aún no lo
+        # verificó, no cuenta todavía como firmado. No se guarda en caché: la vez siguiente puede saberse
+        told = _told_origin(pkg.partition(":")[0]) if installed_only else None
+        return told if told is not None else \
+            (False, tr("not verified against the signature yet (the guard does it in the background)"))
     # «local» sin installed_only: que el índice ya no liste la versión instalada (salió una más nueva) no la hace suelta
     # (B43); lo decide la tabla de apt como siempre (lo vio el laboratorio de CI con un openssh-server sin actualizar)
 
@@ -386,7 +476,7 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         if not out:
             return False, tr("apt does not know this package")
         installed_src, any_src, inside = [], [], False
-        for line in out.splitlines():
+        for line in textlines(out):
             if line.startswith(" *** "):
                 inside = True
                 continue
@@ -423,7 +513,7 @@ def source_package(pkg: str) -> str:
 def unit_of(pid: int) -> tuple[str, str] | None:
     """(ruta de cgroup del unit, nombre) si el proceso es de un servicio del sistema."""
     try:
-        line = next((ln for ln in open(f"/proc/{pid}/cgroup", encoding="utf-8")
+        line = next((ln for ln in open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n")
                      if ln.startswith("0::")), "")
     except OSError:
         return None
@@ -438,7 +528,7 @@ def system_root(cgroup_of_pid1: str | None = None) -> str:
     fabrique un cgroup llamado `system.slice/…` bajo su propia sesión."""
     if cgroup_of_pid1 is None:
         try:
-            cgroup_of_pid1 = next((ln.strip()[3:] for ln in open("/proc/1/cgroup", encoding="utf-8")
+            cgroup_of_pid1 = next((ln.strip()[3:] for ln in open("/proc/1/cgroup", encoding="utf-8", newline="\n")
                                    if ln.startswith("0::")), "")
         except OSError:
             return ""
@@ -472,7 +562,7 @@ def unit_from_cgroup(path: str, root: str | None = None) -> tuple[str, str] | No
 def _unit_files(unit: str) -> tuple[str | None, list[str]]:
     out = _q(["systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths", unit]) or ""
     frag, drops = None, []
-    for line in out.splitlines():
+    for line in textlines(out):
         key, _, value = line.partition("=")
         if key == "FragmentPath" and value:
             frag = value
@@ -504,7 +594,7 @@ def _risky_dropins(drops: list[str]) -> list[str]:
         if "/system.control/" in d:
             continue
         try:
-            text = open(d, encoding="utf-8", errors="replace").read()
+            text = open(d, encoding="utf-8", errors="replace", newline="\n").read()
         except OSError:
             bad.append(d)  # sin poder leerlo, no se da por bueno
             continue
@@ -639,7 +729,7 @@ def _ppid(pid: int) -> int | None:
 def _login_user(pid: int) -> str | None:
     import pwd
     try:
-        uid = int(open(f"/proc/{pid}/loginuid").read().strip())
+        uid = int(open(f"/proc/{pid}/loginuid", newline="\n").read().strip())
         return None if uid == 4294967295 else pwd.getpwuid(uid).pw_name
     except (OSError, ValueError, KeyError):
         return None

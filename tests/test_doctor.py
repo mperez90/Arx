@@ -21,19 +21,28 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from arx import runcmd  # noqa: E402
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 BOOT = NOW.timestamp() - 100000.0
-IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
+IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
        "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
-       "dns_boot"]                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
+       "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
+       "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
+       "samba"]                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -48,7 +57,7 @@ class Host(unittest.TestCase):
     SLICE = "systemctl show arx-maintenance.slice -p LoadState -p FragmentPath -p MemoryMax"
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import config, i18n
         from arx.modules import (baseline, canaries, dnsearly, doctor, fusefence, guard, hardening, mac, response,
                                  selinux, sensors, service)
@@ -57,6 +66,10 @@ class Host(unittest.TestCase):
         i18n.set_lang("en")  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
         self.addCleanup(i18n.set_lang, "es")
         self.cmds: list = []
+        self.outside: list = []
+        self.untrusted: list = []
+        self.writers: list = []
+        self.mine: list = []     # B1 (rev-sudopath3): quién puede escribir el intérprete o el paquete de Arx (pip)
         self.answers = {  # argv (como texto) → (código, salida); lo que no está contesta «no existe»
             "systemctl show arx -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestampMonotonic":
                 (0, "ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic=90000000000\n"),
@@ -123,7 +136,7 @@ class Host(unittest.TestCase):
                 (doctor, "_systemd", lambda: True), (doctor, "_is_root", lambda: self.root[0]),
                 (doctor, "REVIVE_TIMER", self.timer), (doctor, "CGROUP2_MARK", self.log),
                 (doctor, "_dpkg_busy", lambda: self.dpkg_busy[0]),
-                (doctor.shutil, "which", lambda c: self.which.get(c)),
+                (runcmd, "tool", lambda c: self.which.get(c)),
                 (doctor.shutil, "disk_usage", lambda p: type("U", (), {"free": self.free[0]})()),
                 (doctor.platform, "release", lambda: "6.8.0-test"),
                 (guard, "watch_status", lambda: self.watch), (guard, "mode_seen", lambda: True),
@@ -138,6 +151,13 @@ class Host(unittest.TestCase):
                 (fusefence, "conf_allows_other", lambda paths=None: None), (fusefence, "untrusted_mounts", lambda: ()),
                 # 0.1.2: el vigía del DNS desde el arranque, instalado y escuchando desde antes de la red
                 (doctor, "_dns_watch_units", lambda: tuple(self.dns_units)),
+                # ni los programas que el host que corre las pruebas tiene en /usr/local (docker en macOS)
+                (doctor, "outside_tools", lambda: list(self.outside)),
+                # ni sus ficheros de entorno ni quién escribe en su /usr/local (en macOS, el usuario: Homebrew)
+                (runcmd, "untrusted_env_files", lambda: list(self.untrusted)),
+                (runcmd, "usr_local_writers", lambda: list(self.writers)),
+                # ni quién puede escribir el árbol del que corren las pruebas (no es de root)
+                (service, "install_writers", lambda: list(self.mine)),
                 (dnsearly, "store", lambda force=False: self.dns)]:
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -669,7 +689,7 @@ class AlertsTests(Host):
 
 class NotifyRecordsItsResultsTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import notify
         self.n = notify
 
@@ -998,14 +1018,92 @@ class EmptiedTableTests(Host):
         self.assertEqual(self.check("host")["status"], "ok")
 
 
+class OutsideToolsTests(Host):
+    """Revisión de sudopath: un programa que Arx usa y que solo está fuera de las carpetas del sistema (docker de
+    snap, un sshd o un zfs compilados) no se ejecuta desde ahí, y doctor lo dice con lo que deja de hacer Arx."""
+
+    def test_each_program_outside_is_one_line_with_what_arx_stops_doing(self):
+        self.outside[:] = [("docker", "/snap/bin/docker", "the containers are not inspected"),
+                           ("zfs", "/usr/local/sbin/zfs", "no recovery snapshots of ZFS")]
+        host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("docker is at /snap/bin/docker, outside the system folders", host["detail"])
+        self.assertIn("(no recovery snapshots of ZFS)", host["detail"])
+        self.assertIn("install docker from your distribution's packages", host["fix"])
+
+
+class SystemEnvironmentTests(Host):
+    def test_an_environment_file_others_can_write_and_a_usr_local_of_others_are_said(self):
+        self.untrusted[:] = ["/etc/environment"]
+        self.writers[:] = ["/usr/local/bin: g+w staff (ana)"]
+        host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("/etc/environment is not only root's", host["detail"])
+        self.assertIn("others than root can write in /usr/local (/usr/local/bin: g+w staff (ana))", host["detail"])
+
+    def test_a_link_of_root_in_etc_is_explained(self):
+        """R4 (rev-sudopath4): un /etc hecho de enlaces de root (NixOS): se dice lo que es."""
+        self.untrusted[:] = ["/etc/environment"]
+        with mock.patch.object(runcmd, "root_link", lambda path: "/nix/store/abc-etc/environment"):
+            host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("/etc/environment is a link (to /nix/store/abc-etc/environment)", host["detail"])
+        self.assertIn("nothing to do if your /etc is made of links (NixOS)", host["fix"])
+
+    def test_arx_from_pip_writable_by_others_is_said(self):
+        """B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro serían root."""
+        self.mine[:] = ["/usr/local/lib/python3.12/dist-packages: g+w staff (ana)"]
+        host = self.check("host")
+        self.assertEqual(host["status"], "fail")   # R3 (rev-sudopath4): quien pueda escribir ahí es root
+        self.assertIn("others than root can write Arx's interpreter or package (/usr/local/lib/python3.12/dist-packages: "
+                      "g+w staff (ana))", host["detail"])
+
+    def test_arx_from_pip_is_in_the_list_with_what_arx_does_instead(self):
+        effects = self.doc._tool_effects()
+        self.assertIn("arx", effects)
+        self.assertIn("python -m arx.cli", effects["arx"])
+
+
+class OutsideToolsSearch(unittest.TestCase):
+    def test_only_what_the_system_folders_lack_and_lives_elsewhere(self):
+        import shutil as _sh
+        from arx import runcmd
+        from arx.modules import doctor
+        d = tempfile.mkdtemp()
+        self.addCleanup(_sh.rmtree, d, True)
+        for name in ("docker", "nft"):
+            path = os.path.join(d, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(path, 0o755)
+        system = {"nft"}   # nft está en el sistema: el de fuera no cuenta; docker solo está fuera
+        with mock.patch.object(doctor, "OUTSIDE_PLACES", d), mock.patch.dict(os.environ, {"PATH": ""}), \
+                mock.patch.object(runcmd, "tool", lambda name: f"/usr/sbin/{name}" if name in system else None):
+            got = doctor.outside_tools()
+        self.assertEqual([(n, w) for n, w, _e in got], [("docker", os.path.join(d, "docker"))])
+
+
 class DeadlineTests(Host):
     """HZ#M6-4: doctor tiene un plazo total; lo que no contesta a tiempo sale ⚠ «sin respuesta», y las demás
     comprobaciones no esperan a la colgada."""
 
+    def _hold_until_cleanup(self):
+        """Lo que retiene a las comprobaciones, soltado al acabar; y esperadas antes de seguir: una que siguiera
+        después escribiría en el directorio de estado de la prueba siguiente (carrera con su rmtree)."""
+        import threading
+        release = threading.Event()
+
+        def join_checks():
+            for t in threading.enumerate():
+                if t.name.startswith("arx-doctor-") and t.is_alive():
+                    t.join(10)
+        self.addCleanup(join_checks)
+        self.addCleanup(release.set)
+        return release
+
     def test_a_check_that_hangs_is_a_warning_and_the_rest_are_not_delayed(self):
         import time
-        release = __import__("threading").Event()
-        self.addCleanup(release.set)
+        release = self._hold_until_cleanup()
 
         def hangs(ctx):
             release.wait(30)
@@ -1024,8 +1122,7 @@ class DeadlineTests(Host):
 
     def test_a_hung_subprocess_is_cut_at_the_deadline_not_after_its_own_timeout(self):
         import time
-        release = __import__("threading").Event()
-        self.addCleanup(release.set)
+        release = self._hold_until_cleanup()
         self.answers.clear()
         real_run = self.doc._run
 
@@ -1077,7 +1174,7 @@ class DpkgLockTests(unittest.TestCase):
     """`_dpkg_busy` con un cerrojo real: dpkg y apt lo toman con fcntl, no con flock."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import doctor
         self.doc = doctor
         tmp = tempfile.mkdtemp()

@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.modules import response as r  # noqa: E402
+from unittest import mock  # noqa: E402
 
 NOW = datetime(2026, 12, 7, 18, 0, tzinfo=timezone.utc)
 
@@ -40,6 +41,9 @@ def exe(path, sev="high"):
 
 class Brake(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -64,7 +68,7 @@ class Brake(unittest.TestCase):
                                                                                            "exe": "/usr/bin/python3"}}))
 
     def test_network_noise_does_not_blind_process_containment(self):
-        for i in range(r.CLASS_LIMIT["net"]):
+        for i in range(r.CLASS_LIMIT["scan"]):   # H3: los escaneos tienen su propio cupo
             self.spend(scan(f"198.51.100.{i}"))
         self.assertTrue(r.breaker_tripped(NOW, "high", scan("198.51.100.250")))
         self.assertFalse(r.breaker_tripped(NOW, "high", exe("/tmp/.x")))
@@ -98,7 +102,7 @@ class Brake(unittest.TestCase):
         self.assertEqual(r.brake_origin(scan("203.0.113.9")), "ip:203.0.113.9")
         self.assertEqual(r.brake_origin(exe("/tmp/.x")), "unit:app.service")
         self.assertTrue(r.brake_origin({"kind": "x", "detail": "y"}).startswith("fp:"))
-        self.assertEqual(r.brake_class(scan("1.2.3.4")), "net")
+        self.assertEqual(r.brake_class(scan("1.2.3.4")), "scan")   # H3: lo que solo tiene SYN, en su cupo
         self.assertEqual(r.brake_class(exe("/tmp/.x")), "proc")
         self.assertEqual(r.brake_class({"kind": "algo_nuevo"}), "other")
 

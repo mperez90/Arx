@@ -24,13 +24,13 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 PID = "boot:lockdown-integrity"
 PARAM = "lockdown=integrity"
@@ -65,16 +65,19 @@ _STRIP = re.compile(r"\s+lockdown=integrity(?=[\s\"']|$)|(?:(?<=[\"'=])|^)lockdo
 
 def _read(path: str, limit: int = 65536) -> str | None:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(limit).strip()
     except OSError:
         return None
 
 
-def _cmd(argv: list[str]) -> tuple[int, str]:
-    """(código, salida) de un programa del sistema con plazo; (-1, "") si no se pudo lanzar o no acabó."""
+def _cmd(argv: list[str], admin: bool = False) -> tuple[int, str]:
+    """(código, salida) de un programa del sistema con plazo; (-1, "") si no se pudo lanzar o no acabó. `admin`: lo que
+    reescribe el arranque (update-grub, grubby), como lo lanzaría la distribución: con su idioma (los títulos del menú
+    de GRUB) y el PATH de servicio (runcmd.admin_env)."""
     try:
-        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT_S)
+        r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=CMD_TIMEOUT_S,
+                       **({"env": runcmd.admin_env()} if admin else {}))
     except (OSError, subprocess.TimeoutExpired):
         return -1, ""
     return r.returncode, (r.stdout or "") + (r.stderr or "")
@@ -105,9 +108,9 @@ def _in_container() -> bool:
 
 def backend() -> str | None:
     """Cómo escribe Arx la línea de arranque aquí: «grubby» (familia RHEL), «grub.d» (Debian, Ubuntu) o None."""
-    if shutil.which("grubby"):
+    if runcmd.tool("grubby"):
         return "grubby"
-    if shutil.which("update-grub") and os.path.isfile(GRUB_DEFAULT):
+    if runcmd.tool("update-grub") and os.path.isfile(GRUB_DEFAULT):
         return "grub.d"
     return None
 
@@ -137,7 +140,7 @@ def _tuned_running() -> bool:
 
 
 def _unit_active(unit: str) -> bool:
-    if not shutil.which("systemctl"):
+    if not runcmd.tool("systemctl"):
         return False
     try:
         return runcmd.run(["systemctl", "is-active", "--quiet", unit], capture_output=True, timeout=5).returncode == 0
@@ -214,7 +217,7 @@ def _grub_cfg_has() -> bool | None:
     for path in GRUB_CFGS:
         text = _read(path, 8 * 1024 * 1024)
         if text is not None:
-            return any(_TOKEN.search(ln) for ln in text.splitlines() if ln.strip().startswith("linux"))
+            return any(_TOKEN.search(ln) for ln in textlines(text) if ln.strip().startswith("linux"))
     return None
 
 
@@ -229,7 +232,7 @@ def _grubd_on() -> bool:
     if safepath.replace_file(GRUB_DROPIN, DROPIN_TEXT.encode(), 0o644, owner=owner) != "ok":
         integrity.retire_own(GRUB_DROPIN)
         return False
-    if _cmd(["update-grub"])[0] != 0 or _grub_cfg_has() is not True:
+    if _cmd(["update-grub"], admin=True)[0] != 0 or _grub_cfg_has() is not True:
         _grubd_off()
         return False
     return True
@@ -244,24 +247,25 @@ def _grubd_off() -> bool:
         pass
     except OSError:
         return False
-    return _cmd(["update-grub"])[0] == 0
+    return _cmd(["update-grub"], admin=True)[0] == 0
 
 
 # ── grubby (RHEL, Rocky, Alma, Fedora, Amazon Linux) ─────────────────────────
 def _grubby_default_has() -> bool:
     code, out = _cmd(["grubby", "--info=DEFAULT"])
-    return code == 0 and any(ln.startswith("args=") and _TOKEN.search(ln) for ln in out.splitlines())
+    return code == 0 and any(ln.startswith("args=") and _TOKEN.search(ln) for ln in textlines(out))
 
 
 def _grubby_on() -> bool:
-    if _cmd(["grubby", "--update-kernel=ALL", f"--args={PARAM}"])[0] == 0 and _grubby_default_has():
+    if _cmd(["grubby", "--update-kernel=ALL", f"--args={PARAM}"], admin=True)[0] == 0 and _grubby_default_has():
         return True
     _grubby_off()
     return False
 
 
 def _grubby_off() -> bool:
-    return _cmd(["grubby", "--update-kernel=ALL", f"--remove-args={PARAM}"])[0] == 0 and not _grubby_default_has()
+    return _cmd(["grubby", "--update-kernel=ALL", f"--remove-args={PARAM}"], admin=True)[0] == 0 and \
+        not _grubby_default_has()
 
 
 def _save(entry: dict) -> None:
@@ -454,9 +458,11 @@ def _decompressed_tail(path: str) -> bytes | None:
                 return _tail_of_stream(_read_chunks(f))
         except ImportError:
             pass
-        if not shutil.which("zstd"):
+        exe, env = runcmd.prepare(["zstd"])   # el del sistema y con el entorno mínimo, como runcmd.run
+        if not os.path.exists(exe):
             return None
-        p = subprocess.Popen(["zstd", "-dcq", "--", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen(["zstd", "-dcq", "--", path], executable=exe, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
         try:
             return _tail_of_stream(_read_chunks(p.stdout))
         finally:

@@ -11,8 +11,11 @@ import tempfile
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-cobk-")
 __import__("atexit").register(__import__("shutil").rmtree, _TMP, True)   # nada se queda en el disco
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+from unittest import mock  # noqa: E402
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 
 import shutil  # noqa: E402
 import struct  # noqa: E402
@@ -25,6 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import (attack, intrusion, kcover, kexec, kguard, modguard, privwatch, ransomware,  # noqa: E402
                          response)
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def cn_msg(what: int, a: int, b: int, c: int, d: int, ts: int = 123) -> bytes:
@@ -717,8 +721,13 @@ class LoginRecords(unittest.TestCase):
         # O-N4: Teleport, xinetd o Webmin (un script de perl: por su comm) abren sesiones con pam_loginuid
         webmin = ['type=LOGIN msg=audit(1700000000.3:7): pid=999999903 uid=0 old-auid=4294967295 auid=1000 '
                   'tty=(none) old-ses=4294967295 ses=11 comm="miniserv.pl" res=1']
-        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/bin/perl"):
+        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/bin/perl"), \
+                mock.patch.object(kcover, "_cgroup_text", lambda pid: "0::/system.slice/webmin.service\n"):
             self.assertEqual(kcover.login_records([webmin]), [])
+        # campo rc3 (M1 de la revisión): con ese nombre pero fuera de la unidad de Webmin, no
+        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/bin/perl"), \
+                mock.patch.object(kcover, "_cgroup_text", lambda pid: "0::/system.slice/php-fpm.service\n"):
+            self.assertEqual(len(kcover.login_records([webmin])), 1)
 
     def test_auditd_and_the_connector_agree_on_the_same_act(self):
         """O-N3: el `sudo strace -p sshd` de quien administra, por auditd, es informativo como por el conector."""
@@ -773,6 +782,7 @@ class Attack(unittest.TestCase):
                 self.assertIn(t, attack.NAMES)
 
 
+@_fakeproc.isolated
 class KernelPrograms(unittest.TestCase):
     """kguard: los programas se ensamblan (el verificador del núcleo los prueba en el test de root)."""
     OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
@@ -1422,6 +1432,7 @@ def _pe64(rest: bytes) -> bytes:
     return bytes(h)
 
 
+@_fakeproc.isolated
 class Wipers(unittest.TestCase):
     """H7: borrados masivos (FAN_DELETE con FID) y ficheros del sistema machacados."""
 
@@ -2052,6 +2063,14 @@ class Settings(unittest.TestCase):
         self.assertEqual(k.events[-1]["action"], "self_kcover_config_refused")
         got = selfprotect.findings(k.events)
         self.assertEqual((got[0]["kind"], got[0]["sev"]), ("self_tamper", "high"))
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":
