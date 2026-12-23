@@ -54,13 +54,14 @@ class Counter:
 
 
 class Silent:
-    """El transporte del TPM de mentira; con `down`, cada CreatePrimary contesta TPM_RC_RETRY."""
+    """El transporte del TPM de mentira; con `down`, cada CreatePrimary contesta TPM_RC_RETRY (y se cuentan)."""
 
     def __init__(self, fake: FakeTPM2):
-        self.fake, self.down = fake, False
+        self.fake, self.down, self.refused = fake, False, 0
 
     def __call__(self, _t, cmd: bytes) -> bytes:
         if self.down and struct.unpack(">I", cmd[6:10])[0] == T.CC_CREATE_PRIMARY:
+            self.refused += 1
             return struct.pack(">HII", T.TPM_ST_NO_SESSIONS, 10, 0x922)
         return self.fake.raw(cmd)
 
@@ -92,6 +93,7 @@ class _Waiting(_Gate):
 
     def _back(self):
         self.net.down = False
+        T._busy["until"] = 0.0                     # pasado BUSY_TTL_S (la recomprobación llega a los AUTH_RECHECK_S)
         self.k._recheck_auth(now=10 ** 10)
 
     def _said(self, *actions):
@@ -112,6 +114,24 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.assertEqual(len(self._said("self_state_unchecked")), 1)
         found = selfprotect.findings([{"action": "self_state_unchecked", "at": 0}])
         self.assertEqual([x["sev"] for x in found], ["high"])
+
+    def test_a_tpm_that_did_not_answer_is_not_waited_for_again_in_each_operation(self):
+        self.start()
+        self.k.close()
+        T._keys.clear()
+        self.net.down = True
+        self.net.refused = 0
+        self.start()                                    # gate_config, el estado, los secretos: muchas aperturas
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        once = self.net.refused
+        self.assertGreater(once, 0)
+        with self.assertRaises(T.SealUnavailable):
+            T.unseal(selfprotect.GATE_SEAL, b"arx-sealed-v2 tpm2\n{}")
+        self.assertEqual(self.net.refused, once)        # en BUSY_TTL_S no se le vuelve a preguntar
+        T._busy["until"] = 0.0
+        self.net.down = False
+        self.k._recheck_auth(now=10 ** 10)
+        self.assertEqual(self.k.auth_seal, "ok")        # pasado el plazo, sí
 
     def test_the_watcher_waits_for_the_check_before_telling(self):
         self._restart_silent()

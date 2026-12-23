@@ -47,6 +47,20 @@ DEVICES = ("/dev/tpmrm0", "/dev/tpm0")
 # módulo; ninguna variable de entorno cambia de TPM a Arx fuera de ellas (antes, ARX_TPM_DEVICE)
 TEST_DEVICE: str | None = None
 NEGATIVE_TTL_S = 60.0      # A1: un «no hay TPM» se vuelve a mirar pasado esto (un fallo pasajero no dura todo el proceso)
+# A1: un TPM que no contestó en todo RETRY_BUDGET_S (ocupado, sin sesiones libres) no se vuelve a esperar en cada sellado
+# o apertura durante BUSY_TTL_S: el gate arranca a tiempo, con su estado por comprobar, y lo comprueba después
+BUSY_TTL_S = 20.0
+_busy: dict = {"until": 0.0}
+
+
+def _busy_now() -> bool:
+    import time as _time
+    return _time.monotonic() < _busy["until"]
+
+
+def _mark_busy() -> None:
+    import time as _time
+    _busy["until"] = _time.monotonic() + BUSY_TTL_S
 
 
 class SealUnavailable(ValueError):
@@ -99,9 +113,13 @@ def seal(name: str, data: bytes, pcrs: str | None = None, require_tpm: bool = Fa
     if pcrs is not None and not _PCRS.fullmatch(pcrs):
         raise ValueError("bad pcr list")
     if available():
+        if _busy_now():
+            raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
         try:
             return _seal_tpm(name, bytes(data), [int(x) for x in pcrs.split("+")] if pcrs else [])
         except (OSError, TPMError, ValueError) as e:
+            if not isinstance(e, TPMError) or not e.definitive:
+                _mark_busy()
             raise SealUnavailable(f"the TPM did not seal ({e})"[:200]) from None
     if require_tpm:
         raise SealUnavailable("no TPM now, and what is there was sealed with one")
@@ -130,15 +148,23 @@ def unseal(name: str, blob: bytes) -> bytes:
             raise SealGone("broken plain blob") from None
     if parts != [HEADER2, b"tpm2"]:
         raise SealGone("cannot open this blob here")
+    if _busy_now():
+        raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
     try:
         return _unseal_tpm(name, body)
-    except (SealGone, SealUnavailable):
+    except SealGone:
+        raise
+    except SealUnavailable:
+        _mark_busy()
         raise
     except TPMError as e:
         # A1: solo lo definitivo es «no abre»; lo demás (un aviso que no pasó en el plazo, una respuesta rota) se reintenta
+        if not e.definitive:
+            _mark_busy()
         cls = SealGone if e.definitive else SealUnavailable
         raise cls(f"the TPM2 blob does not open ({e})"[:200]) from None
     except OSError as e:
+        _mark_busy()
         raise SealUnavailable(f"the TPM did not answer ({e})"[:200]) from None
     except (KeyError, TypeError, ValueError, struct.error) as e:
         raise SealGone(f"broken TPM2 blob ({e})"[:200]) from None
