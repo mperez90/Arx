@@ -9,6 +9,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import hashlib  # noqa: E402
 import json  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
@@ -20,6 +21,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config, totp, tpmseal  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
+from test_0112_cuentas_gate import KEY  # noqa: E402
 from test_0112_cuentas_totp_gate import _Held  # noqa: E402
 
 NAMES = ("mperez", "ana", "luis")
@@ -140,6 +142,299 @@ class WithTheStateNotCheckedYet(_Plant):
         self.start_unchecked()
         st = self.ask({"op": "secrets_state"})
         self.assertTrue(st["totp_wait"], "espera los secretos: el guardián le pasa el conjunto")
+
+
+class EachSeedHasItsPrint(_Plant):
+    """rev-gatepin15: cada semilla del fichero tiene su huella en el estado sellado, sin mirar accounts.json; lo que el
+    estado conoce y falta en el fichero (una baja) no lo bloquea."""
+
+    def test_a_seed_the_state_has_no_print_for_is_not_taken(self):
+        self.held_and_scrubbed()
+        self.start()
+        other = {"otra": totp.new_secret(), **{n: self.secrets[n] for n in ("ana", "luis")}}
+        self.k.accts["accounts"] = {n: {"status": "active"} for n in other}
+        self.assertFalse(self.k._totp_fits(other))
+        self.assertFalse(self.k._totp_check(other))
+        self.assertEqual(self.k.totp_wait_why, "replaced")
+
+    def test_what_accounts_json_lists_does_not_decide(self):
+        self.held_and_scrubbed()
+        self.start()
+        mine = {n: self.secrets[n] for n in NAMES}
+        for listed in ({}, {"otra": {}}, {n: {} for n in NAMES}):
+            self.k.accts["accounts"] = listed
+            self.assertTrue(self.k._totp_fits(mine))
+            self.assertFalse(self.k._totp_fits({**mine, "otra": totp.new_secret()}))
+
+    def test_an_account_missing_from_the_file_does_not_block(self):
+        self.held_and_scrubbed()
+        self.start()
+        self.assertTrue(self.k._totp_fits({n: self.secrets[n] for n in ("mperez", "ana")}))
+        self.assertFalse(self.k._totp_fits({}))
+
+    def _restarted(self):
+        self.k._sync_totp()
+        self.start()
+        self.assertFalse(self.k.totp_wait, self.k.totp_wait_why)
+        return self.k
+
+    def test_an_account_added_with_an_account_survives_a_restart(self):
+        self.held_and_scrubbed()
+        self.manage("mperez", KEY)
+        ok, code = accounts.invite("mperez", "eva", "eva", "subadmin", ["read"])
+        self.assertTrue(ok, code)
+        ok, why, secret, _seed = accounts.enroll("eva", code, "frase larga de la invitada")
+        self.assertTrue(ok, why)
+        self.k._sync_totp()
+        self.assertEqual(self._restarted().accts["secrets"]["eva"], secret)
+
+    def test_an_account_removed_with_an_account_survives_a_restart(self):
+        self.held_and_scrubbed()
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account remove"), "mperez")
+        self.assertTrue(accounts.remove("mperez", "luis")[0])
+        k = self._restarted()
+        self.assertEqual(k.accts["secrets"]["mperez"], self.secrets["mperez"])
+        self.assertNotIn("luis", k.accts.get("accounts") or {})
+
+    def test_an_account_replaced_by_another_name_survives_a_restart(self):
+        """Lo más parecido a cambiar el nombre de una cuenta: quitarla y dar de alta otra (las dos con cuenta)."""
+        self.held_and_scrubbed()
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account remove"), "mperez")
+        self.assertTrue(accounts.remove("mperez", "luis")[0])
+        self.k._sync_totp()
+        self.manage("mperez", KEY)
+        ok, code = accounts.invite("mperez", "luisa", "luisa", "subadmin", ["read"])
+        self.assertTrue(ok, code)
+        ok, why, secret, _seed = accounts.enroll("luisa", code, "otra frase larga de la invitada")
+        self.assertTrue(ok, why)
+        self.k._sync_totp()
+        k = self._restarted()
+        self.assertEqual(k.accts["secrets"]["luisa"], secret)
+        self.assertNotIn("luis", k.accts["secrets"])
+
+
+class OnlyWithTheStateChecked(_Plant):
+    """rev-gatepin15: el fichero se compara con las huellas de un estado comprobado, también cuando se lee al llegar el
+    conjunto; y el gate no lo escribe mientras su estado sigue sin comprobar."""
+
+    def _start_kernel_wait(self, state="unavailable"):
+        """El fichero no se deja leer al arrancar (lo guarda el conjunto)."""
+        def unreadable(*a, **k):
+            raise selfprotect.TotpUnreadable("kernel")
+        opener = (lambda name, d: (state, dict(d))) if state else tpmseal.state_open
+        with mock.patch.object(tpmseal, "state_open", opener), \
+                mock.patch.object(selfprotect, "load_totp", unreadable):
+            self.start()
+        self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "kernel"))
+
+    def check_now(self):
+        self.k._auth_recheck_at = 0.0
+        self.k._recheck_auth(now=time.time() + 3600)
+
+    def test_read_when_the_set_comes_and_not_checked_yet_it_waits(self):
+        self.held_and_scrubbed()
+        self._start_kernel_wait()
+        self.assertIsNotNone(self.k._auth_recheck)
+        self.plant({n: totp.new_secret() for n in NAMES})
+        self.k._load_held()
+        self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "unchecked"))
+        self.check_now()
+        self.assertEqual(self.k.totp_wait_why, "replaced")
+
+    def test_read_when_the_set_comes_its_own_file_is_taken_once_checked(self):
+        self.held_and_scrubbed()
+        self._start_kernel_wait()
+        self.k._load_held()
+        self.assertEqual(self.k.totp_wait_why, "unchecked")
+        self.check_now()
+        self.assertFalse(self.k.totp_wait)
+        self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+
+    def test_with_the_state_checked_a_file_read_later_is_compared_too(self):
+        """El estado se comprobó al arrancar y el fichero no se dejaba leer: el que se lee al llegar el conjunto se
+        compara con las huellas (mutante g2)."""
+        self.held_and_scrubbed()
+        self._start_kernel_wait(state=None)
+        self.assertIsNone(self.k._auth_recheck)
+        self.plant({n: totp.new_secret() for n in NAMES})
+        self.k._load_held()
+        self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "replaced"))
+        self.assertIn("self_secrets_replaced", self.actions())
+
+    def test_the_state_is_checked_as_soon_as_the_set_is_adopted(self):
+        self.held_and_scrubbed()
+        self._start_kernel_wait()
+        from arx.modules import bpflsm
+        from test_0112_cuentas_totp_gate import FakeSet
+        with mock.patch.object(bpflsm.SecretGuard, "adopt", classmethod(lambda c, p, i: FakeSet(p))), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: []), \
+                mock.patch.object(self.k, "_record_set", lambda: None):
+            self.k._handover = {"path": "/sys/fs/bpf/arx-sec-9", "ids": {}}
+            self.k._establish_secrets()
+        self.assertIsNone(self.k._auth_recheck, "comprobado al adoptarlo, antes de leer el fichero")
+        self.assertFalse(self.k.totp_wait)
+        self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+
+    def test_not_written_while_the_state_is_not_checked(self):
+        self.held_and_scrubbed()
+        before = self.path().read_bytes()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))):
+            self.start()
+        self.assertFalse(self.k._write_totp({**{n: self.secrets[n] for n in NAMES}, "ana": totp.new_secret()}))
+        self.assertEqual(self.path().read_bytes(), before)
+
+    def test_the_new_prints_are_sealed_before_the_file_changes(self):
+        """Mutante g4: cuando el fichero nuevo ocupa su sitio, el estado del disco ya tiene sus huellas."""
+        self.held_and_scrubbed()
+        new = {**{n: self.secrets[n] for n in NAMES}, "ana": totp.new_secret()}
+        seen, real = [], os.replace
+        state = config.state_dir() / accounts.GATE_STATE
+
+        def replace(a, b, *args, **kw):
+            if os.path.basename(str(b)) == selfprotect.TOTP_FILE:
+                seen.append(json.loads(state.read_text(encoding="utf-8")).get("totp_prints"))
+            return real(a, b, *args, **kw)
+        with mock.patch.object(selfprotect.os, "replace", replace):
+            self.assertTrue(self.k._write_totp(new))
+        self.assertEqual(len(seen), 1)
+        self.assertIn(selfprotect._totp_prints(new), seen[0])
+
+    def test_what_was_taken_before_the_check_is_compared_then(self):
+        """Mutante g19: lo que estuviera tomado antes de comprobar el estado se compara con las huellas al comprobarlo."""
+        self.held_and_scrubbed()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))):
+            self.start()
+        self.k._held_pending = None
+        other = {n: totp.new_secret() for n in NAMES}
+        self.k.totp_wait, self.k.totp_wait_why, self.k.totp_saved = False, None, dict(other)
+        self.check_now()
+        self.assertEqual(self.k.totp_wait_why, "replaced")
+
+    def test_its_own_taken_before_the_check_stays(self):
+        self.held_and_scrubbed()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))):
+            self.start()
+        self.k._held_pending = None
+        self.k.totp_wait, self.k.totp_wait_why = False, None
+        self.k.totp_saved = {n: self.secrets[n] for n in NAMES}
+        self.check_now()
+        self.assertFalse(self.k.totp_wait)
+
+
+class WhatTheSeedsGaveGoesWithThem(_Plant):
+    """rev-gatepin15: un fichero que deja de tomarse se lleva lo que dieron los códigos de esas cuentas: sus pases de
+    código, su ventana y sus permisos (lo de una llave de seguridad se queda)."""
+
+    def test_passes_window_and_permits_of_those_accounts(self):
+        self.held_and_scrubbed()
+        self.start()
+        now = time.time()
+        self.k.grants = {"a": {"account": "mperez", "factor": "totp", "exp": now + 99},
+                         "b": {"account": "mperez", "factor": "key", "exp": now + 99},
+                         "c": {"account": "otra", "factor": "totp", "exp": now + 99}}
+        self.k.unlocked_until = now + 300
+        self.k.windows = [{"account": "mperez", "until": now + 300}]
+        self.k.mod_unlocked_until, self.k._mod_unlocked_by = now + 300, "ana"
+        self.k.permits = {"remove": {"by": "luis", "until": now + 300}, "downgrade": {"by": "otra", "until": now + 9}}
+        closed = []
+        with mock.patch.object(self.k, "_unlock_until", lambda until, pid, what, account=None: closed.append(what)):
+            self.k._totp_check({n: totp.new_secret() for n in NAMES})
+        self.assertEqual(sorted(self.k.grants), ["b", "c"])
+        self.assertEqual(closed, ["lock"])
+        self.assertEqual(self.k.mod_unlocked_until, 0.0)
+        self.assertEqual(sorted(self.k.permits), ["downgrade"])
+
+    def test_nothing_of_other_accounts(self):
+        self.held_and_scrubbed()
+        self.start()
+        now = time.time()
+        self.k.grants = {"c": {"account": "otra", "factor": "totp", "exp": now + 99}}
+        self.k.unlocked_until, self.k.windows = now + 300, [{"account": "otra", "until": now + 300}]
+        closed = []
+        with mock.patch.object(self.k, "_unlock_until", lambda until, pid, what, account=None: closed.append(what)):
+            self.k._totp_check({"mperez": totp.new_secret()})
+        self.assertEqual(sorted(self.k.grants), ["c"])
+        self.assertEqual(closed, [])
+
+
+class APlainFileWhereTheGateEncrypts(_Plant):
+    """rev-gatepin15: con la llave de datos de antes del arranque, el fichero va cifrado: uno en claro no es el del
+    gate. Sin ella (una instalación que venía en claro y ahora cifra por primera vez), en claro se toma y se reescribe
+    cifrado."""
+
+    def setUp(self):
+        self.calls = []
+
+        def seal(name, data, *a, **k):
+            return tpmseal.HEADER + b" tpm2\n" + bytes(reversed(data))
+
+        def unseal(name, blob):
+            head, _, body = blob.partition(b"\n")
+            if head != tpmseal.HEADER + b" tpm2":
+                raise ValueError("no abre")
+            return bytes(reversed(body))
+        # lo que un arranque anterior del proceso dejó preparado (la llave de datos) no vale aquí: la abre el gate
+        for p in (mock.patch.object(tpmseal, "available", lambda: True), mock.patch.object(tpmseal, "seal", seal),
+                  mock.patch.object(tpmseal, "unseal", unseal), mock.patch.dict(selfprotect._PREPARED, {}, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+
+    def write_plain(self, secrets):
+        self.path().write_text(json.dumps({"v": 1, "secrets": secrets}), encoding="utf-8")
+        os.chmod(self.path(), 0o600)
+
+    def test_plain_where_the_key_was_already_there_is_not_taken(self):
+        self.held_and_scrubbed()
+        self.assertTrue((config.state_dir() / selfprotect.TOTP_KEY_FILE).exists())
+        self.write_plain({n: self.secrets[n] for n in NAMES})
+        self.start()
+        self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "replaced"))
+        self.assertIn("self_secrets_replaced", self.actions())
+
+    def test_load_totp_says_so(self):
+        self.held_and_scrubbed()
+        self.write_plain({"mperez": "JBSWY3DPEHPK3PXP"})
+        with self.assertRaises(selfprotect.TotpPlain):
+            selfprotect.load_totp(strict=True, key=b"k" * 32, open_key=False, plain_ok=False)
+        self.assertEqual(selfprotect.load_totp(strict=False, plain_ok=False), {})
+        self.assertEqual(selfprotect.load_totp(strict=True, plain_ok=True), {"mperez": "JBSWY3DPEHPK3PXP"})
+
+    def test_a_plain_install_that_now_encrypts_is_taken_and_rewritten(self):
+        self.held_and_scrubbed()
+        mine = {n: self.secrets[n] for n in NAMES}
+        (config.state_dir() / selfprotect.TOTP_KEY_FILE).unlink()
+        self.write_plain(mine)
+        self.start()
+        self.assertFalse(self.k.totp_wait, self.k.totp_wait_why)
+        self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+        self.k.totp_saved, self.k._totp_sig = {}, None          # lo que hay, a escribir (cifrado ya)
+        self.k._sync_totp()
+        self.assertEqual(json.loads(self.path().read_text(encoding="utf-8"))["v"], 2)
+
+
+class TheStateAndItsPrintFromOneRead(_Plant):
+    def test_one_read_of_the_state_file(self):
+        """rev-gatepin15 (Q4): el contenido juzgado y la huella que vigila watch_auth_file, de los mismos bytes."""
+        self.held_and_scrubbed()
+        state = config.state_dir() / accounts.GATE_STATE
+        raw = state.read_bytes()
+        real = config.read_json
+
+        def no_second_read(path, default=None):
+            if os.path.basename(str(path)) == accounts.GATE_STATE:
+                raise AssertionError("segunda lectura del estado")
+            return real(path, default)
+        real_sha = selfprotect._file_sha
+
+        def no_second_sha(path):
+            if os.path.basename(str(path)) == accounts.GATE_STATE:
+                raise AssertionError("segunda lectura del estado")
+            return real_sha(path)
+        with mock.patch.object(config, "read_json", no_second_read), \
+                mock.patch.object(selfprotect, "_file_sha", no_second_sha):
+            self.start()
+        self.assertEqual(self.k._auth_sig, hashlib.sha256(raw).hexdigest())
 
 
 if __name__ == "__main__":
