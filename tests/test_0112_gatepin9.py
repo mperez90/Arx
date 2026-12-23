@@ -249,7 +249,7 @@ class Rev9TheGenerationAfterTheSchema(unittest.TestCase):
         k.lock, k.events = __import__("threading").Lock(), []
         k._me = lambda: (1, 2)
         k._registered = lambda: True
-        k._auth_guard = lambda: set()           # sin tpm-auth.key en este disco de mentira
+        k._extra_guard = lambda: set()          # sin tpm-auth.key en este disco de mentira
 
         def guard_key():
             k.totp_gen = ((8, 77), 5)

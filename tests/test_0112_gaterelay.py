@@ -2458,7 +2458,7 @@ class RevGatepin8(unittest.TestCase):
         src = inspect.getsource(selfprotect.Keeper._write_totp)
         self.assertIn("bpflsm.file_generation(fd)", src)
         self.assertIn("self.sec.add_file(*ino, gen)", src)
-        self.assertIn("self.sec.set_files({(*ino, gen)} | self._auth_guard())", src)
+        self.assertIn("self.sec.set_files({(*ino, gen)} | self._extra_guard())", src)
 
     # ── m9: la segunda búsqueda en files ──
     def test_the_program_looks_twice_in_files(self):
@@ -2542,7 +2542,7 @@ class RevGatepin8(unittest.TestCase):
         k._load_held = lambda: None
         k._record_set = lambda: None
         k._totp_guard_key = lambda: (*k.totp_inode, 77)
-        k._auth_guard = lambda: set()           # sin tpm-auth.key en este disco de mentira
+        k._extra_guard = lambda: set()          # sin tpm-auth.key en este disco de mentira
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)

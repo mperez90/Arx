@@ -1674,7 +1674,10 @@ class Keeper:
         self.auth: dict = accounts.new_state()
         self._load_auth()
         if held and not self.totp_wait:
-            self._totp_check(held)          # U1: el fichero, contra las huellas del estado sellado
+            if getattr(self, "_auth_recheck", None) is not None:
+                self._totp_defer(held)      # U1: sin poder comprobar aún el estado, no se toma todavía
+            else:
+                self._totp_check(held)      # U1: el fichero, contra las huellas del estado sellado
         self.state_lock = threading.RLock()    # el estado del verificador (varios clientes a la vez: revisión O5)
         self.heavy = threading.BoundedSemaphore(heavy_max())
         self.bodies = threading.BoundedSemaphore(BODIES_MAX)
@@ -1775,7 +1778,7 @@ class Keeper:
                 self.totp_saved = held
         if self.sec is not None and self.totp_inode is not None:
             try:
-                self.sec.set_files({self._totp_guard_key()} | self._auth_guard())
+                self.sec.set_files({self._totp_guard_key()} | self._extra_guard())
             except Exception as _err:  # noqa: BLE001 - el núcleo suma; el fichero ya es 0600
                 vitals.swallowed("selfprotect.Keeper._sync_totp", _err)
                 pass
@@ -1832,7 +1835,7 @@ class Keeper:
         dropped = self.sec is None
         if self.sec is not None:
             try:
-                self.sec.set_files({(*ino, gen)} | self._auth_guard())
+                self.sec.set_files({(*ino, gen)} | self._extra_guard())
                 dropped = True
             except Exception as _err:  # noqa: BLE001 - si el núcleo aún lo lista, el de antes se queda aparte
                 vitals.swallowed("selfprotect.Keeper._write_totp", _err)
@@ -1938,13 +1941,13 @@ class Keeper:
             key = (*tuple(self.totp_inode), known[1])
             listed = set(getattr(self.sec, "files", None) or ())
             if not key[2] or getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.GEN_SCHEMA or \
-                    (key in listed and self._auth_guard() <= listed):
+                    (key in listed and self._extra_guard() <= listed):
                 return
         else:
             key = self._totp_guard_key()
             if not key[2]:
                 return
-        self.sec.set_files({key} | self._auth_guard())
+        self.sec.set_files({key} | self._extra_guard())
 
     def _establish_secrets(self, force: bool = False) -> None:
         """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
@@ -2007,7 +2010,7 @@ class Keeper:
                 self.totp_inode = _totp_ident()
             if self.totp_inode is not None:
                 with contextlib.suppress(Exception):
-                    self.sec.set_files({self._totp_guard_key()} | self._auth_guard())   # antes de quitar los vacantes
+                    self.sec.set_files({self._totp_guard_key()} | self._extra_guard())   # antes de quitar los vacantes
         for p in sets:
             if p != self.sec.path and not _set_occupied(p):
                 # 0.1.2 (gatepin): una actualización del paquete no deja el conjunto vacante (el relevo lo sujeta y se
@@ -2058,6 +2061,11 @@ class Keeper:
         if probed.get("path") != path or time.monotonic() - float(probed.get("at") or 0) > PROBE_VALID_S:
             return "not probed"
         return set_not_arx(path, registered=True)
+
+    def _extra_guard(self) -> set:
+        """Lo que el conjunto fijado guarda además del fichero de los secretos (en cada set_files): tpm-auth.key (U2).
+        Otras llaves del estado que solo lee el gate se suman aquí, con la misma forma (inodo, dispositivo, generación)."""
+        return self._auth_guard()
 
     def _auth_guard(self) -> set:
         """rev-gatepin14 (U2): tpm-auth.key en el conjunto fijado (la abre solo el gate registrado o el relevo, también
@@ -2305,9 +2313,39 @@ class Keeper:
             self.__dict__.setdefault("_early_events", []).append(ev)
         return False
 
+    def _totp_defer(self, held: dict) -> None:
+        """U1: un fichero de secretos que se deja leer (ningún conjunto lo guarda) con el estado sellado aún sin
+        comprobar (el TPM no contesta, o tpm-auth.key la guarda el conjunto que el guardián le pasará): no se toma
+        hasta comprobarlo contra las huellas (_recheck_auth). Mientras, el gate espera los secretos (totp_wait
+        «unchecked»: el guardián le pasa el conjunto)."""
+        from arx import accounts
+        self._held_pending = dict(held)
+        self.totp_wait, self.totp_wait_why = True, "unchecked"
+        self._totp_sig, self.totp_saved = None, {}
+        try:
+            self.accts = accounts.snapshot(held={}, prefer_held=True)
+        except Exception:  # noqa: BLE001
+            self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
+
+    def _totp_settle(self) -> None:
+        """U1: el estado ya comprobado (o que ya no se podrá comprobar): lo que se dejó sin tomar, contra sus huellas."""
+        pending = self.__dict__.pop("_held_pending", None)
+        if pending is None or self.totp_wait_why != "unchecked":
+            return
+        self.totp_wait, self.totp_wait_why = False, None
+        if not self._totp_check(pending):
+            return
+        from arx import accounts
+        try:
+            self.accts = accounts.snapshot(held=pending, prefer_held=True)
+        except Exception:  # noqa: BLE001
+            pass
+        self._totp_sig, self.totp_saved = _totp_sig(pending), dict(pending)
+        self.totp_inode = _totp_ident()
+
     def _load_held(self) -> None:
         """Ya con acceso: lo del fichero, por encima de lo de secrets.json (como al arrancar con `prefer_held`)."""
-        if not self.totp_wait or self.totp_wait_why == "replaced":
+        if not self.totp_wait or self.totp_wait_why in ("replaced", "unchecked"):
             return
         try:
             held = load_totp(strict=True, key=getattr(self, "_totp_key", None), open_key=False)
@@ -4783,12 +4821,13 @@ class Keeper:
             if isinstance(d.get("tpm_origins"), dict) and not isinstance(self.auth.get("tpm_origins"), dict):
                 self.auth["tpm_origins"] = d["tpm_origins"]
             if isinstance(d.get("totp_prints"), list):
-                # U1, comprobado ahora: lo que el gate tomó al arrancar (sin poder compararlo), contra esas huellas
+                # U1, comprobado ahora: las huellas (lo que se dejó sin tomar al arrancar se compara con ellas abajo)
                 self.auth["totp_prints"] = [p for p in d["totp_prints"] if isinstance(p, dict)][-2:]
                 if self.totp_saved and not self.totp_wait:
                     self._totp_check(dict(self.totp_saved))
             if (self.auth.get("prudent") or {}).get("why") == "unavailable":
                 self.auth.pop("prudent", None)
+        self._totp_settle()            # U1: lo que se dejó sin tomar al arrancar, ya contra las huellas
         if getattr(self, "_auth_nv", None) is None:
             cur = tpmseal.nv_read()
             if cur is not None:
