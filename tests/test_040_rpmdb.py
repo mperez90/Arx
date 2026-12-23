@@ -543,7 +543,20 @@ class RpmAuditOps(unittest.TestCase):
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
         pkgtx.clear_cache()
         self.addCleanup(pkgtx.clear_cache)
-        for obj, name, value in ((pkgdb, "backend", lambda: "rpm"), (pkgtx, "DNF_LOGS", ())):
+        import time as real_time
+
+        class DataClock:
+            """El reloj de los datos de la prueba: sus líneas son del 2026-12-08 y las operaciones se guardan
+            RPM_OPS_TTL_S; con el reloj de verdad, pasado ese plazo ya no estarían."""
+
+            def __getattr__(self, name):
+                return getattr(real_time, name)
+
+            def time(self):
+                return 1796707200.0
+
+        for obj, name, value in ((pkgdb, "backend", lambda: "rpm"), (pkgtx, "DNF_LOGS", ()),
+                                 (pkgtx, "time", DataClock())):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
