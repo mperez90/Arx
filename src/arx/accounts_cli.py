@@ -71,6 +71,9 @@ def register(sub) -> None:
                                          "with none, the channel only reads and hardens)"))
     ch.add_argument("channel", choices=list(accounts.CHANNELS))
     ch.add_argument("name", nargs="?", help=tr("the account; without it, shows the current one"))
+    ch.add_argument("--person", metavar="ID", help=tr("Telegram only: the Telegram user id of one person, who then "
+                                                       "gives orders from a group with this account of their own"))
+    ch.add_argument("--remove", action="store_true", help=tr("undo the link"))
 
 
 # ── preguntas ────────────────────────────────────────────────────────────────
@@ -258,13 +261,32 @@ def run(args: argparse.Namespace) -> int:
         if not accounts.exist():
             print(tr("No Arx accounts yet: create the superadmin first (sudo arx account init <name>)."))
             return 1
+        channel = args.channel
+        if getattr(args, "person", None):
+            channel = f"telegram:{args.person}"
+            if args.channel != "telegram" or not accounts.TG_PERSON.fullmatch(channel):
+                print(tr("--person is a Telegram user id (only digits), and only for telegram"))
+                return 1
+            if args.person in accounts.TG_SERVICE_IDS:
+                print(tr("{p} is a Telegram service account (an anonymous administrator, a channel or Telegram "
+                         "itself), not a person: it never gives orders to Arx", p=args.person))
+                return 1
+        if getattr(args, "remove", False):
+            if accounts.authorize("configure", f"account channel {channel} --remove") is None:
+                return 1
+            ok, msg = accounts.unbind_channel(channel)
+            print(("✓ " if ok else "⚠ ") + msg)
+            return 0 if ok else 1
         if not args.name:
-            print(tr("{c} acts as {a}", c=args.channel,
-                     a=accounts.channel_account(args.channel) or tr("nobody (reads and hardens only)")))
+            if channel == "telegram":
+                for pid, name in sorted(accounts.telegram_people().items()):
+                    print(tr("  Telegram user {id} gives orders from a group as {a}", id=pid, a=name))
+            print(tr("{c} acts as {a}", c=channel,
+                     a=accounts.channel_account(channel) or tr("nobody (reads and hardens only)")))
             return 0
-        if accounts.authorize("configure", f"account channel {args.channel}") is None:
+        if accounts.authorize("configure", f"account channel {channel}") is None:
             return 1
-        ok, msg = accounts.bind_channel(args.channel, args.name)
+        ok, msg = accounts.bind_channel(channel, args.name)
         print(("✓ " if ok else "⚠ ") + msg)
         return 0 if ok else 1
     if cmd == "init":

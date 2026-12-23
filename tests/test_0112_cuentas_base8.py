@@ -59,7 +59,9 @@ class V1OnlyExactlyWhatWasSealedComesBack(_Restart):
         p.write_text(json.dumps(loose))
         self.watch()
         self.watch(after=START)
-        self.assertEqual(self.k.files["config"], sealed)                            # no se toma
+        got = self.k.files["config"]
+        self.assertNotIn("loosen", got.get("channels") or {})                      # lo que afloja no se toma
+        self.assertEqual({k: v for k, v in got.items() if k != "gate"}, sealed)    # gate.mode off es el de serie
         self.assertFalse(self.ask({"op": "attest", "file": "config"})["same"])
         self.assertTrue([e for e in self.tampered() if e.get("file") == "config"])
 

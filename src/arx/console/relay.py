@@ -236,9 +236,9 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
 
 
 def _tell(url: str, action: str, ref: str, ok: bool) -> None:
-    """Lo que se aflojó desde la consola, por los canales de ESTE host (en otro hilo: el latido no espera). El código
-    TOTP no va atado a una acción: una consola comprometida que recibe tu código para «silenciar» podría pedir otra
-    cosa. Así te enteras por un camino que la consola no controla."""
+    """Lo que se aflojó desde la consola, y los bloqueos que pidió (R1), por los canales de ESTE host (en otro hilo: el
+    latido no espera). El código TOTP no va atado a una acción: lo que hace la consola se dice por un camino que ella no
+    controla."""
     from arx import notify
     try:
         if not notify.channels():
@@ -330,12 +330,47 @@ def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
         why = _check_code(None, "operate")
     if why:
         return _refused(action, ref, why)
+    if action == "block" and not _block_quota(url):
+        # R1: pasado su cupo de bloqueos de la hora, la consola no bloquea más hasta que pase; se avisa igual
+        _tell(url, action, ref, False)
+        return _refused(action, ref, tr("too many blocks asked from this console in the last hour"))
     response.record({"kind": "operator_action", "sev": "info", "action": action, "ref": ref, "by": _by(),
                      "detail": tr("from the console: {a} {r}", a=action, r=ref)})
     try:
         ok, msg = _do(action, ref)
     except Exception as e:  # noqa: BLE001 - una acción rota no tumba el latido
         ok, msg = False, f"{type(e).__name__}"
-    if action in NEEDS_CODE:
+    if action in NEEDS_CODE or action == "block":   # R1: un bloqueo pedido desde la consola también se avisa
         _tell(url, action, ref, ok)
     return {"ok": bool(ok), "msg": _txt(msg, 400)}
+
+
+CONSOLE_BLOCKS_PER_H = 20   # R1: bloqueos que una consola puede pedir en una hora
+
+
+_BLOCKS_MEM: dict[str, list[float]] = {}   # R1: lo mismo en memoria (el disco lleno no quita el tope)
+
+
+def _block_quota(url: str, now: float | None = None) -> bool:
+    """R1: ¿le queda a esta consola cupo de bloqueos en la última hora? Si sí, lo gasta. Se apunta en el estado y en
+    la memoria del proceso: sin disco, el bloqueo (que endurece) se hace igual, y el tope sigue contando."""
+    now = time.time() if now is None else now
+    with _lock:
+        mem = [t for t in _BLOCKS_MEM.get(url) or [] if now - t < 3600]
+        try:
+            with config.locked("console-relay"):
+                d = _load()
+                box = d.setdefault("blocks", {})
+                disk = [float(t) for t in box.get(url) or [] if isinstance(t, (int, float)) and now - float(t) < 3600]
+                seen = disk if len(disk) >= len(mem) else mem
+                granted = len(seen) < CONSOLE_BLOCKS_PER_H
+                seen = seen + [now] if granted else seen
+                box[url] = seen
+                for u in [u for u, ts in box.items() if not [t for t in ts or [] if now - float(t) < 3600]]:
+                    del box[u]
+                config.write_json(_state_path(), d)
+        except OSError:
+            granted = len(mem) < CONSOLE_BLOCKS_PER_H
+            seen = mem + [now] if granted else mem
+        _BLOCKS_MEM[url] = seen[-CONSOLE_BLOCKS_PER_H:]
+        return granted

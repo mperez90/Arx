@@ -413,6 +413,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(tr("  accounts       {n} · superadmin {o}  (arx account)", n=n_acc, o=_acc.owner() or "?"))
             if (adv := _acc.require_key_advice()):   # alta12 (5): se propone, nunca se pone solo
                 print("                 ⚠ " + adv)
+            from arx.modules import selfprotect as _sp
+            if (line := _sp.unvouched_text()):
+                print(line)
         else:
             print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
     base = baseline.load()
@@ -459,6 +462,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     from arx.modules import pkgseal as _pkgseal   # rev-pkgtofu2: una llave que espera a su paquete, al momento
     for line in _quiet_lines(_pkgseal.waiting_lines):
         print("  " + line)
+    from arx.modules import telegram as _tg   # T1-b, T1-e: un grupo desde el que no manda nadie, y quién pidió mandar
+    for line in _quiet_lines(lambda: _tg.status_lines(cfg)):
+        print("  ⚠ " + line)
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
