@@ -649,6 +649,10 @@ def _removable(source: str, sys_root: str = "/sys") -> bool:
     return _read(os.path.join(base, "removable"), 8).strip() == "1"
 
 
+def _unescape_mount(text: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+
 def _local_system_fs(pid: int, path: str, proc: str) -> bool:
     """¿Vive ese programa en un sistema de ficheros local del sistema (ext4, xfs, btrfs, zfs…) y no extraíble? Tercera
     ronda (S-N4): un set-uid de root servido por NFS (no_root_squash), CIFS, FUSE, iso9660, udf, vfat o exfat, o desde
@@ -660,7 +664,7 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
         f, t = pre.split(), post.split()
         if len(f) < 5 or not sep or not t:
             continue
-        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
+        mp = _unescape_mount(f[4])
         if (path == mp or path.startswith(mp.rstrip("/") + "/")) and (best is None or len(mp) > len(best[0])):
             best = (mp, t[0], t[1] if len(t) > 1 else "")
     if best is None or best[1] not in LOCAL_FS:

@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import collections
 import hashlib
-import mmap
 import os
 import re
 import stat
@@ -103,34 +102,24 @@ def digest(fd: int, algos=("sha256",), limit: int = MAX_BYTES) -> dict[str, str]
 
 def disk_digest(fd: int, size: int) -> str | None:
     """El sha256 de lo que hay en el DISCO, sin pasar por la caché (O_DIRECT); None si ese sistema de ficheros no lo
-    garantiza. Se comprueba antes: una lectura desalineada tiene que fallar; donde sale bien, O_DIRECT se atiende
-    desde la caché (btrfs, tmpfs, ZFS) y no diría nada."""
-    flag = getattr(os, "O_DIRECT", None)
-    if flag is None or not size:
+    garantiza (cachecheck.direct_ok)."""
+    if not hasattr(os, "O_DIRECT") or not size:
         return None
+    from arx.modules import cachecheck
     try:
-        dfd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | flag | os.O_CLOEXEC)
+        with cachecheck.Direct(fd) as d:
+            if not cachecheck.direct_ok(fd, os.fstat(fd), d):
+                return None
+            h, off = hashlib.sha256(), 0
+            while off < size:
+                data = d.read(off // cachecheck.CHUNK)
+                if not data:
+                    return None
+                h.update(data)
+                off += len(data)
+            return h.hexdigest() if off == size else None
     except OSError:
         return None
-    buf = mmap.mmap(-1, CHUNK)   # alineado a página, como pide O_DIRECT
-    try:
-        try:
-            if os.preadv(dfd, [memoryview(buf)[:512]], 1) >= 0:
-                return None
-        except OSError:
-            pass
-        h, off = hashlib.sha256(), 0
-        while off < size:
-            n = os.preadv(dfd, [buf], off)
-            if n <= 0:
-                return None
-            h.update(memoryview(buf)[:n])
-            off += n
-        return h.hexdigest() if off == size else None
-    except OSError:
-        return None
-    finally:
-        os.close(dfd)
 
 
 def _path(fd: int) -> str:
@@ -250,7 +239,7 @@ def finding(got: dict, who: str | None = None, denied: bool = False) -> dict:
 
 
 # ── las ejecuciones ──────────────────────────────────────────────────────────
-def _submit(fd: int, st: os.stat_result, run: dict | None) -> bool:
+def _submit(fd: int, st: os.stat_result, run: dict | None, login: bool = False) -> bool:
     """A la cola del hilo que resume (se queda con `fd`). Las del mismo fichero que aún no empezó se juntan."""
     key = (st.st_dev, st.st_ino)
     keep = False
@@ -262,6 +251,8 @@ def _submit(fd: int, st: os.stat_result, run: dict | None) -> bool:
             else:
                 job = _queue[key] = {"fd": fd, "st": st, "runs": []}
                 keep = True
+        if job is not None and login:
+            job["login"] = True
         if job is not None and run is not None:
             if len(job["runs"]) < RUNS_MAX:
                 job["runs"].append(run)
@@ -280,6 +271,10 @@ def offer(fd: int, pid: int) -> bool:
     if not privileged(st, fd):
         if pid in _ran:
             _ran_other(fd, st, pid)
+        from arx.modules import cachecheck
+        if (st.st_dev, st.st_ino) in cachecheck.login_ids and cachecheck.login():
+            _submit(os.dup(fd), st, None, login=True)   # abre sesiones: lo que lee para decidir quién entra
+            return True
         return False
     from arx.modules import privwatch
     path = _path(fd)
@@ -451,17 +446,30 @@ def _check(job: dict) -> dict:
     verdict = got["verdict"]
     _state[verdict] += 1
     _state["last_ms"] = round((time.monotonic_ns() - start) / 1e6, 3)
-    if verdict not in ("memory", "package"):
+    if verdict not in ("memory", "package") and not job["runs"] and not job.get("login"):
         return got
-    from arx.modules import privwatch
+    from arx.modules import cachecheck, privwatch
     if verdict == "memory":   # primero, parar; contarlo, después
         for run in job["runs"]:
             try:
                 privwatch.content_elevation(run["pid"], run["birth"], got["path"], run["uid"], run["ts"])
             except Exception as _err:  # noqa: BLE001 - uno que falle no deja sin parar a los demás
                 vitals.swallowed("privcontent._check", _err)
-    privwatch._push(finding(got))
+    # lo que ese programa va a leer (sus bibliotecas, PAM, las cuentas) y, si no casa, su evidencia y su recuperación
+    found = _quiet_look(cachecheck.after_run, got["path"], job["runs"], job["fd"])
+    if verdict in ("memory", "package") and not any(f["target"]["path"] == got["path"] for f in found):
+        found.insert(0, finding(got))
+    for f in found:
+        privwatch._push(f)
     return got
+
+
+def _quiet_look(look, *args) -> list[dict]:
+    try:
+        return look(*args)
+    except Exception as _err:  # noqa: BLE001 - lo ya visto se cuenta igual
+        vitals.swallowed("privcontent._quiet_look", _err)
+        return []
 
 
 def status() -> dict:

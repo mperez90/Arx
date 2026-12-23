@@ -124,7 +124,7 @@ def _quiet(fn, default):
 def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None = None,
           connector: bool = True) -> list[dict]:
     """Desde el barrido del guardián (guard._detectors_010), después de los eventos del gate."""
-    from arx.modules import privcontent, privwatch
+    from arx.modules import cachecheck, privcontent, privwatch
     now = time.monotonic() if now is None else now
     sets = sets or {}
     out: list[dict] = []
@@ -133,6 +133,7 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
                         fcaps=sorted(set(learned) | set(_quiet(packaged_fcaps, []))))
     _quiet(lambda: privcontent.prime(privileged_paths(sets)), None)   # el contenido comprobado de cada versión nueva
+    out += _quiet(lambda: cachecheck.sweep(privileged_paths(sets)), [])   # lo que hay en memoria, frente al disco
     # revisión de L1 (#4, #9): las excepciones de kshield aprendidas o aceptadas (arx accept), al gate
     from arx.modules import kshield
     _state["exempt"] = kshield.learned_exemptions(sets.get("kernel_exempt") or ())
@@ -1389,9 +1390,10 @@ def agent_scan(unix: str | None = None) -> None:
 
 
 def status() -> dict:
-    from arx.modules import kexec, privcontent, privwatch
+    from arx.modules import cachecheck, kexec, privcontent, privwatch
     d = _load()
     return {"privwatch": privwatch.status(), "exec_tap": kexec.status(), "privcontent": privcontent.status(),
+            "cachecheck": cachecheck.status(),
             "observed_days": round(_observed_days(d), 1),
             "touched": len(_state["timestomp"]),
             "io_uring": d.get("io_uring") or {}, "userns": d.get("userns") or {}}

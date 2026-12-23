@@ -7904,6 +7904,14 @@ ES = {
         "este programa da root (o parte de sus poderes) a quien lo ejecuta, y nadie lo cambia así con un buen motivo. No lo uses: actualiza el núcleo, reinicia y compáralo con su paquete",
     "this program gives root (or part of it) to whoever runs it; reinstall the package from your distribution and find out who changed it":
         "este programa da root (o parte de sus poderes) a quien lo ejecuta; reinstala el paquete desde tu distribución y averigua quién lo cambió",
+    "{path}: the copy the kernel keeps in memory is not what is on the disk (from byte {at})":
+        "{path}: la copia que el núcleo tiene en memoria no es lo que hay en el disco (desde el byte {at})",
+    " · Arx dropped that copy and checked it again: it is the disk's":
+        " · Arx tiró esa copia y la volvió a comprobar: ya es la del disco",
+    " · it is still in use and could not be dropped: restart what uses it, or the server":
+        " · sigue en uso y no se pudo tirar: reinicia lo que lo usa, o el servidor",
+    "the kernel runs and reads files from that copy; changing it without touching the disk is what a kernel flaw allows. Update the kernel and look at who was on the server":
+        "el núcleo ejecuta y lee los ficheros desde esa copia; cambiarla sin tocar el disco es lo que permite un fallo del núcleo. Actualiza el núcleo y mira quién estaba en el servidor",
     " · Arx denied it to {who} before it ran":
         " · Arx se lo negó a {who} antes de que corriera",
     "a set-uid root program planted or changed is a backdoor that hands out root":

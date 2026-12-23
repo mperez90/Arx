@@ -1749,6 +1749,7 @@ resumen:
 | «… pidió hacerse root con setuid()…» o «… tomó el grupo shadow/disk/docker…» (crítico) (desde 0.1.2) | El núcleo lo negó (a un servicio o a una sesión que no administra) y Arx paró el proceso. Un programa cuya capacidad de fichero se aprendió en la base (el `selinux_child` de SSSD) pasa y solo se apunta | Un programa con una capacidad que no debería tener (`getcap -r /`): quítasela con `setcap -r` |
 | «… lanzó sudo con --chroot (-R) sin administrar» (crítico) (desde 0.1.2) | Congeló ese sudo y lo que lanzó | El exploit de CVE-2025-32463: actualiza sudo a 1.9.17p1 o posterior |
 | «… no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió…» (crítico), y «la cuenta … ejecutó …, y su contenido no es el comprobado» (crítico) (desde 0.1.2) | Para el proceso de la cuenta que lo ejecutó y lo congela con lo que lanzó; en modo `prevent`, el gate se lo niega antes de que corra. Root y quien administra reciben el aviso y no se les para | No uses ese programa: actualiza el núcleo, reinicia y compáralo con su paquete (`dpkg -V`, `rpm -V`). `sudo arx undo <id>` suelta el proceso. Quien lo ejecutó puede no ser quien lo cambió |
+| «…: la copia que el núcleo tiene en memoria no es lo que hay en el disco…» (crítico) (desde 0.1.3) | Guardó en el vault lo que había en memoria, tiró la copia y volvió a comparar; el aviso dice si ya es la del disco | Actualiza el núcleo y mira quién estaba en el servidor. Si dice que sigue en uso, reinicia lo que usa ese fichero, o el servidor |
 | «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
 | «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
@@ -2464,6 +2465,17 @@ firmada de rpm) o el que hay en el disco. La fecha y el tamaño nunca valen como
 y se para el proceso de la cuenta que no administra; con el gate en modo `prevent`, no llega a correr. Cuesta el resumen
 de un fichero pequeño por ejecución, en su propio hilo, y una actualización no es un aviso: la versión nueva se
 comprueba contra su paquete antes de contar.
+
+**Lo que el núcleo tiene en memoria se compara con el disco (desde 0.1.3).** El núcleo ejecuta y lee los ficheros
+desde su copia en memoria. Arx compara esa copia con el disco en todo lo que decide quién es root: los programas que
+dan poderes y sus bibliotecas, los módulos de PAM y de NSS, `/etc/passwd`, `/etc/shadow`, sudoers, cron, y los programas
+y bibliotecas de los procesos de root. Todo cada 5 minutos, las cuentas en cada barrido, y lo que lee un programa cada
+vez que alguien ejecuta uno que da poderes. Si no casan, Arx para a la cuenta que lo ejecutaba, guarda en el vault lo
+que había en memoria, tira esa copia y vuelve a comparar; el aviso dice si quedó limpio. Con `--enforce` limpia también
+lo que está en uso: termina lo que acababa de parar por eso; escribe en el disco los mismos bytes que ya tiene, y el
+núcleo suelta su copia; y retira de la memoria esas páginas, con lo que los procesos que las usan (también un servicio en
+marcha) siguen y las vuelven a leer del disco. El núcleo apunta ese último paso como `Memory failure: … Recovered` y
+cuenta 4 KiB por página en `HardwareCorrupted` hasta reiniciar: es Arx, no un módulo de memoria averiado.
 
 **Qué niega el núcleo y qué solo apunta.** Con el LSM bpf (sección 10.5) y `kernel.guard: enforce` (lo de fábrica):
 
