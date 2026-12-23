@@ -134,6 +134,8 @@ class Plan(Isolated):
         by = {i["id"]: i for i in pl["items"]}
         self.assertEqual(by["lock"]["danger"], "last_admin")
         self.assertEqual(by["group:sudo"]["danger"], "last_admin")
+        self.assertEqual(by["keys:/home/alice/.ssh/authorized_keys"]["danger"], "last_admin")
+        self.assertEqual(by["sudoers:/etc/sudoers.d/90-alice"]["danger"], "last_admin")
         self.assertIsNone(by["group:docker"]["danger"])
         self.assertNotIn("lock", self.ids(pl, True))
         self.assertTrue(any("última cuenta" in n for n in pl["notes"]))
@@ -143,6 +145,8 @@ class Plan(Isolated):
         by = {i["id"]: i for i in pl["items"]}
         self.assertEqual(by["freeze"]["danger"], "own_session")
         self.assertEqual(by["lock"]["danger"], "self")
+        self.assertEqual(by["keys:/home/alice/.ssh/authorized_keys"]["danger"], "self")
+        self.assertEqual(by["sudoers:/etc/sudoers.d/90-alice"]["danger"], "self")
         self.assertEqual(by["kill"]["danger"], "own_session")
         self.assertTrue(any("estás usando" in n for n in pl["notes"]))
 
@@ -283,6 +287,9 @@ class Tools(Isolated):
         fs = os.path.join(self.d, "cg")
         os.makedirs(os.path.join(fs, "user.slice", "user-1001.slice"))
         Path(fs, "user.slice", "user-1001.slice", "cgroup.freeze").write_text("0")
+        for other in (("user.slice", "user-0.slice"), ("system.slice",)):    # they exist: nothing but the slice
+            os.makedirs(os.path.join(fs, *other), exist_ok=True)
+            Path(fs, *other, "cgroup.freeze").write_text("0")
         a = actuators.REGISTRY["user_freeze"]
         rv = {"tool": "user_freeze", "uid": 1001, "slice": "user.slice/user-1001.slice"}
         with mock.patch.object(freezer, "CGROUP_FS", fs):
@@ -293,6 +300,8 @@ class Tools(Isolated):
             for bad in ({**rv, "uid": 0, "slice": "user.slice/user-0.slice"}, {**rv, "slice": "system.slice"},
                         {**rv, "slice": "user.slice/user-1001.slice/../../system.slice"}):
                 self.assertFalse(a.apply(bad))     # never the system's processes
+            self.assertEqual(Path(fs, "system.slice", "cgroup.freeze").read_text(), "0")
+            self.assertEqual(Path(fs, "user.slice", "user-0.slice", "cgroup.freeze").read_text(), "0")
 
     def test_gpasswd_only_for_that_same_account(self):
         a = actuators.REGISTRY["gpasswd"]
