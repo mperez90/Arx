@@ -429,9 +429,10 @@ class SessionWindows(unittest.TestCase):
         k._sync_modules = lambda procs=None: synced.append(1)
         k.mod_unlocked_until = time.time() + 300
         k.mod_window = {"account": "ana", "loginuid": 1000, "ses": 7, "anchor": [os.getpid(), -5]}
+        k._mod_unlocked_by = "ana"
         k._valuable_windows(kc)
         self.assertLessEqual(k.mod_unlocked_until, time.time())
-        self.assertEqual((synced, k.mod_window), ([1], None))
+        self.assertEqual((synced, k.mod_window, k._mod_unlocked_by), ([1], None, None))
         k.mod_unlocked_until = time.time() + 300                         # con la palabra: sin sesión que la cierre
         k._valuable_windows(kc)
         self.assertGreater(k.mod_unlocked_until, time.time())
@@ -448,6 +449,7 @@ class SessionWindows(unittest.TestCase):
             r = selfprotect.Keeper._unlock_account(k, {"grant": "g", "scope": "modules", "minutes": 5}, 99)
         self.assertTrue(r["ok"])
         self.assertEqual(k.mod_window, {"account": "ana", "loginuid": 1000, "ses": 7, "anchor": [5, 6]})
+        self.assertEqual(k._mod_unlocked_by, "ana")
         with mock.patch.object(config, "verify_word", return_value=True):
             selfprotect.Keeper._unlock_modules(k, "w", 5, 99)
         self.assertIsNone(k.mod_window)                                  # con la palabra, sin sesión

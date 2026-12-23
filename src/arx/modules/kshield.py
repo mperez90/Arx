@@ -1075,6 +1075,21 @@ def pod_levels(root: str = "/sys/fs/cgroup") -> dict:
     return out
 
 
+def deep_levels(root: str = "/sys/fs/cgroup") -> dict:
+    """{id de cgroup de nivel 2: nivel}: los que agrupan servicios o pods, para que cuente el de debajo. Un servicio dentro
+    de un slice de nivel 2 (las instancias de una plantilla, system.slice/system-x.slice/x@1.service, o Slice=: como lo
+    reconoce el gate, unitpath) y los pods de Kubernetes (pod_levels)."""
+    from arx.modules import unitpath
+    out = {}
+    for path, _unit in unitpath.running(root, (3,)):
+        try:
+            out[os.stat(os.path.join(root, path.rsplit("/", 1)[0])).st_ino] = 3
+        except OSError:
+            continue
+    out.update(pod_levels(root))
+    return out
+
+
 def subvol_dev(path: str, st=None) -> int:
     """El dispositivo del subvolumen de btrfs de esa carpeta (MKDEV del núcleo: lo que da stat), o 0 si no es btrfs."""
     try:
@@ -1427,8 +1442,9 @@ def _vt_hold(fds: dict, name: str) -> list:
 
 def _vt_cg_key(fds: dict) -> list:
     """[VT_GK] = {el cgroup que cuenta, cuenta << 32 | árbol}. El cgroup, el antepasado de VT_CG_LEVEL (el de su
-    servicio o contenedor: uno hijo recién creado no estrena cuenta); si ese es de los que agrupan pods (vcgdeep, lo pone
-    el gate), el de más abajo que dice (el pod o el contenedor); sin antepasado, el suyo. Usa r0-r3."""
+    servicio o contenedor: uno hijo recién creado no estrena cuenta); si ese es de los que agrupan servicios o pods
+    (vcgdeep, lo pone el gate: deep_levels), el de más abajo que dice (el servicio, el pod); sin antepasado, el suyo. Usa
+    r0-r3."""
     if fds.get("vcgc") is None:
         return []
     out = [b.mov_imm(1, VT_CG_LEVEL), b.call(HELPER_ANCESTOR_CGROUP), ("jne_imm", 0, 0, "ck_have"),

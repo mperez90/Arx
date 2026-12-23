@@ -4994,8 +4994,8 @@ class Keeper:
             if blind and ("blind", tuple(blind)) not in told:
                 told.add(("blind", tuple(blind)))
                 self._event("valuable_btrfs_blind", trees=blind)
-            if hasattr(kc, "valuable_set_cgdeep"):   # en Kubernetes cuenta el pod, no la clase de QoS entera
-                kc.valuable_set_cgdeep(kshield.pod_levels())
+            if hasattr(kc, "valuable_set_cgdeep"):   # cuenta el servicio o el pod, no el slice que los agrupa
+                kc.valuable_set_cgdeep(kshield.deep_levels())
             if hasattr(kc, "valuable_tree_keys"):
                 learner.set_roots(kc.valuable_tree_keys())
             if hasattr(kc, "valuable_set_self"):   # el gate: el único que reanuda antes de tiempo lo detenido

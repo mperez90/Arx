@@ -2450,9 +2450,22 @@ class Round6Survivors(unittest.TestCase):
         kc = types.SimpleNamespace(set_valuable=lambda *a, **kw: {}, valuable=None,
                                    valuable_set_cgdeep=lambda lv: got.append(lv))
         k = _keeper(kc)
-        with mock.patch.object(kshield, "pod_levels", return_value={300: 3}):
+        with mock.patch.object(kshield, "deep_levels", return_value={300: 3}):
             _sync(k, kc)
         self.assertEqual(got, [{300: 3}])
+
+    def test_a_service_inside_a_slice_counts_on_its_own(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for rel in ("system.slice/system-postgresql.slice/postgresql@16-main.service",
+                        "system.slice/ssh.service", "web.slice/app.service",
+                        "user.slice/user-1000.slice/user@1000.service",
+                        "kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice"):
+                os.makedirs(os.path.join(d, rel))
+            got = kshield.deep_levels(d)
+            ino = lambda rel: os.stat(os.path.join(d, rel)).st_ino   # noqa: E731
+            self.assertEqual(got, {ino("system.slice/system-postgresql.slice"): 3,
+                                   ino("kubepods.slice/kubepods-burstable.slice"): 3})
 
     def test_pod_levels_and_the_map(self):
         import tempfile
