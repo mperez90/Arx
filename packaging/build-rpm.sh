@@ -144,15 +144,7 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
   # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (D en fsnotify_destroy_group) si
   # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), como
   # el preinst del .deb
-  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
-  if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
-     && \$TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
-$GATE_RESCUE_B64
-ARXRESCUE
-  then :
-  else
-    systemctl stop arx-gate.service 2>/dev/null || true
-  fi
+  guard_left=0
   state=\$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "\$state" in
     inactive|failed) ;;  # parado; una marca superviviente es de una operación que no llegó a arrancarlo
@@ -175,8 +167,29 @@ ARXRESCUE
         exit 1
       fi
       rm -f /run/arx/planned-stop
+      guard_left=1
       ;;
   esac
+  # el gate, después del guardián (que se lo dice al irse por esta transacción); con la autoprotección puesta y sin
+  # eso, solo con la ventana (arx protect unlock): como el preinst del .deb
+  GD=/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+  if [ -f "\$GD" ]; then
+    if [ "\$guard_left" != 1 ] && [ "\$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
+      echo "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock" >&2
+      exit 1
+    fi
+    rm -f "\$GD"
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
+  if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
+     && \$TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
+$GATE_RESCUE_B64
+ARXRESCUE
+  then :
+  else
+    systemctl stop arx-gate.service 2>/dev/null || true
+  fi
 fi
 exit 0
 
@@ -261,7 +274,10 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
       /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \\
       /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \\
       /etc/audit/rules.d/50-arx.rules
-    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d 2>/dev/null || true
+    rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+    rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \\
+      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
+    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
     rm -f /var/lib/arx/dns_early.json
     systemctl daemon-reload 2>/dev/null || true
   fi

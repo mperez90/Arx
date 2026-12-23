@@ -166,7 +166,7 @@ class WhatTheGateProtects(_Tree):
         got = selfprotect._arx_cgfiles(self.sl)
         self.assertEqual(got[self.ino("system.slice", "arx.service")], bpflsm.ROLE_GUARD)
         self.assertEqual(got[self.ino("system.slice", "arx.service", "cgroup.kill")], bpflsm.ROLE_GUARD)
-        self.assertEqual(got[self.ino("system.slice", "arx.service", "memory.max")], bpflsm.ROLE_GATE)
+        self.assertEqual(got[self.ino("system.slice", "arx.service", "memory.max")], bpflsm.ROLE_LIMITS)
         self.assertNotIn(self.ino("system.slice", "arx.service", "cgroup.procs"), got)
         self.assertEqual(selfprotect._cgfiles_view["units"], ("arx.service", "arx-gate.service"))
 
@@ -292,7 +292,7 @@ class TheMountProgram(unittest.TestCase):
     def kernel(self, pid, ino=UNIT_DIR, magic=bpflsm.CGROUP2_MAGIC, ns=HOST_NS, arg=1, nsproxy=True):
         tables = {"protect": {struct.pack("<I", GUARD): struct.pack("<I", bpflsm.ROLE_GUARD)},
                   "files": {struct.pack("<Q", UNIT_DIR): struct.pack("<I", bpflsm.ROLE_GUARD)},
-                  "mnts": {struct.pack("<Q", ROOT_DIR): struct.pack("<I", bpflsm.ROLE_GATE)},
+                  "mnts": {struct.pack("<Q", ROOT_DIR): struct.pack("<I", bpflsm.ROLE_SLICE_LIMITS)},
                   "mntns": {struct.pack("<I", HOST_NS): struct.pack("<I", 1)},
                   "state": {struct.pack("<I", 0): struct.pack("<QQ", 0, 0)}}
         task, nsp, mntns = 0x6000, 0x6100, 0x6200
