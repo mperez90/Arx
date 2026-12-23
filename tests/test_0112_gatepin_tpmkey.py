@@ -128,6 +128,28 @@ class AGateThatCannotReadItYet(_Gate):
         self.k._recheck_auth()
         self.assertIn(self.k.auth_seal, ("ok", "plain"))
 
+    def test_while_it_waits_with_nothing_changed_it_leaves_no_unsaved_mark(self):
+        """Lab de relevo: sin poder sellar aún su estado (espera el conjunto), el gate que no ha cambiado nada desde que lo
+        leyó no deja la marca de «sin guardar»: el siguiente no rechazaría los códigos de la ventana ni haría esperar a
+        lo remoto. Con algo cambiado (un código usado), sí."""
+        self.start()
+        self.k.close()
+        unsealable = mock.Mock(side_effect=tpmseal.SealUnavailable("u2"))
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: True), \
+                mock.patch.object(tpmseal, "state_seal", unsealable), mock.patch("sys.stdout"):
+            self.start()
+            self.assertTrue(unsealable.called, "lo intentó")
+            run = selfprotect._unsaved_paths()[0]
+            self.assertIsNone(getattr(self.k, "auth_unsaved", None))
+            self.assertFalse(run and os.path.exists(run))
+            self.assertFalse(self.k._persist_auth())
+            self.assertIsNone(getattr(self.k, "auth_unsaved", None))
+            self.k.auth.setdefault("counters", {})["mperez"] = int(self.k.auth["counters"].get("mperez", 0)) + 3
+            self.assertFalse(self.k._persist_auth())
+        self.assertIsNotNone(self.k.auth_unsaved, "con un cambio, la marca")
+        self.assertTrue(run and os.path.exists(run))
+
     def test_if_the_set_never_comes_it_is_told(self):
         self._start_waiting()
         self.k._auth_handover_at = time.monotonic() - selfprotect.AUTH_HANDOVER_S - 1

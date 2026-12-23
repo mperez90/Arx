@@ -4880,6 +4880,7 @@ class Keeper:
         # antes dejaría el estado del disco «de antes» y la comprobación lo daría por restaurado)
         cur = tpmseal.nv_read() if verdict != "unavailable" else None
         self._auth_nv = cur + 1 if cur is not None else None
+        self._auth_loaded = self._auth_digest()   # relevo: lo que el gate siguiente rehará igual de este estado
         if known or self._auth_nv is not None:
             self._persist_auth()
             if self._auth_nv is not None:
@@ -5196,15 +5197,7 @@ class Keeper:
         try:
             from arx import tpmseal
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
-                d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
-                     **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
-                     **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
-                     **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {}),
-                     **({"set": self.auth["set"]} if isinstance(self.auth.get("set"), dict) else {}),
-                     **({"tpm_origins": self.auth["tpm_origins"]} if isinstance(self.auth.get("tpm_origins"), dict)
-                        else {}),
-                     **({"totp_prints": self.auth["totp_prints"]} if isinstance(self.auth.get("totp_prints"), list)
-                        else {})}
+                d = self._auth_body()
             nv = getattr(self, "_auth_nv", None)
             ending = nv is not None and getattr(self, "_nv_episode", False)
             d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
@@ -5219,9 +5212,36 @@ class Keeper:
             return True
         except (OSError, TypeError, ValueError) as e:
             self._auth_dirty = self._auth_dirty or config.disk_resting()
+            from arx import tpmseal
+            if isinstance(e, tpmseal.SealUnavailable) and getattr(self, "_auth_handover", False) and \
+                    self._auth_digest() == getattr(self, "_auth_loaded", None):
+                # relevo: un gate que espera su conjunto (aún no le deja leer tpm-auth.key) y no ha cambiado nada desde
+                # que leyó su estado no tiene nada sin guardar: el gate siguiente rehace lo mismo de ese estado (y sube
+                # los contadores a su arranque). Sin marca de «sin guardar» (que haría al siguiente rechazar los
+                # códigos de la ventana y hacer esperar a lo remoto); se vuelve a intentar
+                self._auth_dirty = True
+                return False
             if not config.disk_resting():   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
                 self._auth_unsaved(e)
             return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
+
+    def _auth_body(self) -> dict:
+        """Lo que se guarda del verificador en gate-auth.json (sin el sello)."""
+        return {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
+                **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
+                **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
+                **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {}),
+                **({"set": self.auth["set"]} if isinstance(self.auth.get("set"), dict) else {}),
+                **({"tpm_origins": self.auth["tpm_origins"]} if isinstance(self.auth.get("tpm_origins"), dict)
+                   else {}),
+                **({"totp_prints": self.auth["totp_prints"]} if isinstance(self.auth.get("totp_prints"), list)
+                   else {})}
+
+    def _auth_digest(self) -> str | None:
+        try:
+            return hashlib.sha256(json.dumps(self._auth_body(), sort_keys=True, default=str).encode()).hexdigest()
+        except (TypeError, ValueError):
+            return None
 
     def _state_writable(self) -> bool:
         """¿El directorio de estado sigue siendo el de este arranque (no se desmontó: config.places_away, o sin ella el
