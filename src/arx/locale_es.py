@@ -11166,4 +11166,16 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    "no transaction of the Arx package is running":
+        "no hay en marcha una transacción del paquete de Arx",
+    "arx: could not ask whether Arx would let this package stop it ({name})":
+        "arx: no se pudo preguntar si Arx dejaría que este paquete lo parara ({name})",
+    "⚠ {units} did not stop (still running): nothing was removed. Open the window first:  sudo arx protect unlock":
+        "⚠ {units} no se paró (sigue en marcha): no se quitó nada. Abre antes la ventana:  sudo arx protect unlock",
+    "⚠ arx-gate did not stop (still running): what it holds stays; remove the package with the window open:  sudo arx "
+    "protect unlock":
+        "⚠ arx-gate no se paró (sigue en marcha): lo que guarda se queda; quita el paquete con la ventana abierta:  sudo "
+        "arx protect unlock",
+    " (Arx recognizes its package by the file name: arx_<version>_<arch>.deb or arx-<version>.rpm)":
+        " (Arx reconoce su paquete por el nombre del fichero: arx_<versión>_<arquitectura>.deb o arx-<versión>.rpm)",
 }

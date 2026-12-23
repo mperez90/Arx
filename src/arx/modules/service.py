@@ -1439,6 +1439,7 @@ def _own_dropin(path: str) -> bool:
 
 
 UNINSTALL_PROTECTED = 3
+UNINSTALL_STILL_RUNNING = 4   # 0.1.2: el guardián (o el vigía del DNS) negó la parada y sigue: no se quitó nada
 
 
 def _in_package_script() -> bool:
@@ -1482,6 +1483,23 @@ def uninstall() -> int:
         pass
     # 0.1.2: el vigía del DNS se va con el guardián, mientras el gate (que dice si la ventana está abierta) sigue
     systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly", check=False)
+    # 0.1.2: el código de `systemctl` no dice si se fue (sale con 0 aunque el proceso negara la parada y siga): sin el
+    # guardián de verdad parado, no se quita nada más y la autoprotección vuelve a quedar como estaba
+    alive = [u for u in ("arx.service", "arx-dnsearly.service") if not selfprotect.unit_gone(u)]
+    if alive:
+        try:
+            os.unlink(PLANNED_STOP)
+        except OSError:
+            pass
+        for unit in ("arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly"):   # cada una: una que falte no frena
+            systemctl("enable", unit, check=False, capture_output=True)                 # a las demás
+            if unit != "arx":
+                systemctl("start", unit, check=False, capture_output=True)
+        if selfprotect.settings(config.load_config())["enabled"]:
+            selfprotect.write_dropin()
+        print(tr("⚠ {units} did not stop (still running): nothing was removed. Open the window first:  sudo arx protect "
+                 "unlock", units=", ".join(alive)))
+        return UNINSTALL_STILL_RUNNING
     # y el gate, todavía en marcha, deja de recordarlo (si no, una instalación posterior sin vigía lo echaría en falta)
     try:
         Path(DNSEARLY_UNIT_PATH).unlink()
@@ -1504,15 +1522,20 @@ def uninstall() -> int:
                  "apt remove arx  (or dnf remove arx)"))
     else:
         systemctl("disable", "--now", "arx-gate", check=False)
-        try:   # y, ya sin gate, los conjuntos que quedaron sin nadie
-            selfprotect.release_relay(wait=0.0)
-        except Exception:  # noqa: BLE001
-            pass
-        try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
-            from arx.modules import kshield
-            kshield.PinStore(create=False).clear()
-        except Exception:  # noqa: BLE001
-            pass
+        if not selfprotect.unit_gone("arx-gate.service"):
+            # 0.1.2: el gate negó su parada y sigue: lo suyo (el conjunto, el linaje en bpffs) no se suelta bajo él
+            print(tr("⚠ arx-gate did not stop (still running): what it holds stays; remove the package with the window "
+                     "open:  sudo arx protect unlock"))
+        else:
+            try:   # y, ya sin gate, los conjuntos que quedaron sin nadie
+                selfprotect.release_relay(wait=0.0)
+            except Exception:  # noqa: BLE001
+                pass
+            try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
+                from arx.modules import kshield
+                kshield.PinStore(create=False).clear()
+            except Exception:  # noqa: BLE001
+                pass
     maintenance.stop_all()
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary

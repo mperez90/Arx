@@ -3172,8 +3172,15 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # cuanto los directorios donde escribe Arx son otra vez los de este arranque (los que dejó el gate en /run): tras un
     # apagado cancelado después de desmontarlos, en su sitio está el directorio del disco raíz, y ahí no escribe nada.
     service = bool(not once and response._is_linux_root())
-    pending = bool(service and _quietly(shutdown_pending, False))
     from arx.modules import selfprotect
+    if service and hangguard.in_service():
+        # otro guardián de Arx sigue haciendo su trabajo (systemd dio por parado al que negó su parada y arrancó este):
+        # este espera sin hacer nada y, cuando el otro se va, arranca como él (selfprotect.standby, que no vuelve)
+        other = _quietly(selfprotect.other_guard, None)
+        if other is not None:
+            from arx.modules import gate as _gate
+            selfprotect.standby(other, "guardian", _gate._sd_notify)
+    pending = bool(service and _quietly(shutdown_pending, False))
     pending_wait = selfprotect.ShutdownWait()
     if service:
         _quietly(selfprotect.service_places, None)

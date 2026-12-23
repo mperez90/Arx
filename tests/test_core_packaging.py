@@ -514,7 +514,12 @@ class MaintainerScriptTests(unittest.TestCase):
     SYSTEMCTL = """#!/bin/sh
 echo "$*" >> "$FAKE/calls"
 # el estado simulado es el de arx.service; otra unidad (arx-gate, 0.1.0) solo queda anotada en las llamadas
-case "$*" in *arx-gate*) exit 0 ;; esac
+case "$*" in
+  "show -p ActiveState -p MainPID arx-gate.service") echo ActiveState=inactive; echo MainPID=0; exit 0 ;;
+  "show -p ActiveState -p MainPID arx.service") [ -f "$FAKE/show_fails" ] && exit 1
+    echo "ActiveState=$(cat "$FAKE/state")"; echo MainPID=0; exit 0 ;;
+  *arx-gate*) exit 0 ;;
+esac
 case "$1" in
   show) [ -f "$FAKE/show_fails" ] && exit 1; cat "$FAKE/state" ;;
   stop)
@@ -570,7 +575,9 @@ exit 0
     def run_script(self, name, *args):
         import subprocess
         text = self.build.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF", 1)[0]
-        for prefix in ("/run/", "/etc/", "/var/lib/"):  # nada fuera del tmp, ni siquiera un purge
+        from _pkg_scripts import inline
+        text = inline(text)   # como build-deb.sh
+        for prefix in ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/"):  # nada fuera del tmp, ni siquiera un purge
             text = text.replace(prefix, self.d + prefix)
         path = os.path.join(self.d, name)
         with open(path, "w") as f:
@@ -643,7 +650,8 @@ exit 0
         self.flag("stop_fails")
         r = self.run_script("preinst", "upgrade", "0.0.8~rc5")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("could not be stopped", r.stderr)
+        self.assertIn("did not stop", r.stderr)
+        self.assertIn("nothing was changed", r.stderr)
         self.assertFalse(os.path.exists(self.mark))
         self.assertFalse(os.path.exists(self.planned))
 

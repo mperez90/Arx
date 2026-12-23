@@ -1755,6 +1755,48 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
     return peer if _stat(peer) else None
 
 
+STANDBY_EVERY_S = 1.0
+
+
+def other_guard(timeout: float = GATE_PROBE_S) -> int | None:
+    """El pid de otro guardián de Arx que sigue haciendo su trabajo: el que el gate tiene registrado, vivo (el mismo
+    arranque), en el cgroup de arx.service, con el programa de Arx, y que no es este. None si no lo hay o no se sabe."""
+    try:
+        st = ask_gate({"op": "status"}, timeout=timeout)
+    except Exception:  # noqa: BLE001 - sin gate que conteste no se sabe: se arranca como siempre
+        return None
+    g = st.get("guard") if isinstance(st, dict) else None
+    if not isinstance(g, dict) or not isinstance(g.get("pid"), int) or g["pid"] == os.getpid():
+        return None
+    pid = g["pid"]
+    now = _stat(pid)
+    if not now or now[1] != g.get("start") or not _looks_like_arx(pid, "arx.service") \
+            or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+        return None
+    return pid
+
+
+def standby(other: int, what: str, notify) -> None:
+    """Otro proceso de Arx de la misma unidad sigue vivo y haciendo su trabajo (uno cuya parada negó y que systemd dio
+    por parado, con este arrancado en su sitio): este no le quita el sitio ni deja la unidad sin proceso principal.
+    Le dice a systemd que está listo, no hace nada más y, cuando el otro se va (o deja de ser ese proceso), vuelve a
+    arrancar como él mismo (exec: el mismo proceso de la unidad, sin hueco). Nunca dos haciendo el trabajo, ni ninguno.
+    Antes de abrir nada: sin secretos ni barreras todavía (las barreras del gate no dejan hacer exec)."""
+    print(tr("▸ {what}: another Arx {what} (pid {pid}) is still running and doing its work: this one waits for it to "
+             "leave and then takes over", what=what, pid=other), flush=True)
+    first = _stat(other)
+    notify("READY=1")
+    while True:
+        time.sleep(STANDBY_EVERY_S)
+        notify("WATCHDOG=1")
+        now = _stat(other)
+        if now is None or first is None or now[1] != first[1]:
+            break
+    print(tr("▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over", what=what, pid=other), flush=True)
+    import sys
+    os.execv(sys.executable, list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv]))
+
+
 def _second_gate(pid) -> bool:
     """¿Quien pregunta es otro gate de Arx en el cgroup de su unidad (uno que systemd lanzó con este vivo)?"""
     return bool(pid) and pid != os.getpid() and _looks_like_arx(pid, "arx-gate.service") \
@@ -3949,6 +3991,11 @@ class Keeper:
                 keep: set[int] = set(_lineage(main))
                 if named:
                     keep.update(_lineage(named))
+                # el que systemd nombra AHORA (no el de la última comprobación): uno que arrancó con el de antes vivo y
+                # espera a que se vaya (standby) es de Arx y no se toca; matarlo dejaría la unidad sin proceso principal
+                claimed = _systemd_main(unit)
+                if claimed and claimed != main and _looks_like_arx(claimed, unit):
+                    keep.update(_lineage(claimed))
                 ctl = _int(state.get("ControlPID"))
                 if ctl > 0 and (not stuck or _arx_argv(ctl) is not None):
                     line = _lineage(ctl)
@@ -6085,6 +6132,9 @@ class Keeper:
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
+                     # el guardián que este gate tiene registrado (otro arx.service que arranque mira si sigue vivo)
+                     "guard": ({"pid": self._guard_known[0], "start": self._guard_known[2]}
+                               if getattr(self, "_guard_known", None) else None),
                      "secrets_set": self.sec.path if self.sec is not None else None,
                      "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})
                      if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,
@@ -9037,6 +9087,19 @@ def _unit_procs(unit: str) -> bool:
     return False
 
 
+def unit_gone(unit: str) -> bool:
+    """0.1.2: ¿se paró de verdad? `systemctl stop` sale con 0 también cuando un proceso negó la parada y sigue: systemd se
+    rinde y da la unidad por parada. Parada es sin estado en marcha, sin proceso principal y sin nadie en su cgroup ni
+    en los de dentro; lo que no se puede leer no cuenta como parado."""
+    from arx import sdbus
+    got = sdbus.show(unit, ("ActiveState", "MainPID"))
+    if not got or got.get("ActiveState") in (None, "active", "activating", "reloading", "deactivating"):
+        return False
+    if str(got.get("MainPID") or "0").strip() not in ("", "0"):
+        return False
+    return not _cgroup_members(unit) and not _unit_procs(unit)
+
+
 def units_down(units: list[str]) -> list[str]:
     """De esas unidades, las que no están en marcha (ni en systemd ni con procesos en su cgroup)."""
     return [u for u in units if _unit_state(u) not in ("active", "activating", "reloading", "deactivating")
@@ -9871,21 +9934,41 @@ class StopPolicy:
             if self.why_refused is None:
                 return "package"
             # sin permiso: solo la ventana de una cuenta (arx protect unlock), que ya deja parar Arx, la deja pasar
+        return "unlocked" if self._window() else None
+
+    def _window(self) -> bool:
+        """¿Está abierta la ventana de una cuenta (arx protect unlock), la del gate que este proceso sigue?"""
         st = self._ask()({"op": "status"})
         if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
             if st.get("accounts"):
                 # revisión 0.1.2 (S3): la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
                 # con lo que hay ahora en disco (root lo escribe, reinicia el gate y abre con su propia cuenta)
-                if gate_trusted(st):
-                    return "unlocked"
-            elif st.get("word") and st.get("word") in {w for w in self._words() if w}:
-                return "unlocked"   # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
-        return None
+                return gate_trusted(st)
+            # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
+            return bool(st.get("word") and st.get("word") in {w for w in self._words() if w})
+        return False
+
+    def package_verdict(self, background: bool = False) -> str | None:
+        """0.1.2: lo que decidiría el guardián si ahora le pidiera parar el paquete de Arx que se está instalando: None
+        si se iría, o por qué no (con la orden que lo permite). El preinst (y el %pre de rpm) lo pregunta ANTES de
+        parar nada: lo que el guardián va a negar no se le pide, y nada se toca."""
+        if not settings(self.cfg)["enabled"]:
+            return None
+        if package_transaction():
+            why = self._package_without_permit(background=background)
+            if why is None:
+                return None
+        else:
+            why = tr("no transaction of the Arx package is running")
+            if os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"):
+                # desde el script de un paquete: sí la hay, pero Arx reconoce su paquete por el nombre del fichero
+                why += tr(" (Arx recognizes its package by the file name: arx_<version>_<arch>.deb or arx-<version>.rpm)")
+        return None if self._window() else why
 
     def _ask(self):
         return self.ask or ask_gate
 
-    def _package_without_permit(self) -> str | None:
+    def _package_without_permit(self, background: bool = False) -> str | None:
         """Por qué no se deja parar para esta transacción (una versión menor, o quitar Arx, sin permiso), o None.
         Revisión rc14 (pista D, B4): lo que no se puede leer falla CERRADO; la salida es la ventana de una cuenta (arx
         protect unlock). Revisión 0.1.2 (01-H3): una transacción de paquetes que no instala ninguna versión de Arx lo
@@ -9895,20 +9978,20 @@ class StopPolicy:
             from arx.modules import upgrade_permit as up
             targets = up.transaction_packages(strict=True)
             if not targets:
-                ok, why = up.check("remove", ask=self._ask())
+                ok, why = up.check("remove", ask=self._ask(), background=background)
                 if not ok:
                     return why
             from arx import __version__
             for path, v in targets:
                 if up.is_downgrade(v) or up.same_version(v, __version__):
                     # la misma versión que la instalada, como una bajada: con el permiso de una cuenta (o la ventana)
-                    ok, why = up.check("downgrade", v, ask=self._ask())
+                    ok, why = up.check("downgrade", v, ask=self._ask(), background=background)
                 else:
                     # 0.1.2 · lim-confianza (L3-5): una versión mayor solo aparta al guardián si es un paquete que
                     # firmó el mantenedor (relsig); un paquete fabricado con una versión alta ya no basta. Revisión
                     # gatepin N4: `path` es la copia de una sola lectura del paquete (la misma de la que sale el
                     # resumen del programa que el relevo espera)
-                    ok, why = up.check("upgrade", v, path=path, ask=self._ask())
+                    ok, why = up.check("upgrade", v, path=path, ask=self._ask(), background=background)
                 if not ok:
                     return why
         except Exception as e:  # noqa: BLE001
