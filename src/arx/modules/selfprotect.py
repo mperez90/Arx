@@ -507,14 +507,18 @@ def _missing_verdict() -> str:
 
 
 def _anchors_now() -> tuple:
-    """(conjuntos, anclas) de bpffs ahora (anclas None si alguno no se puede leer)."""
+    """(conjuntos, anclas, los de Arx, los que quedan sin nadie) de bpffs ahora (anclas None si alguno no se puede leer).
+    P5 (rev-pinancla): «es de Arx» y «sin nadie» se miran aquí, con los conjuntos de ahora: el gate descarta después el
+    vacante del traspaso, y mirarlo entonces lo daba por no ser de Arx (una retirada con permiso, tomada por «forged»)."""
     from arx.modules import bpflsm
     try:
         sets = bpflsm.secret_sets()
-        return sets, (bpflsm.anchor_entries() if sets else [])
+        entries = bpflsm.anchor_entries() if sets else []
+        arx, doubt = _arx_sets_settled(sets)
+        return sets, entries, arx, _left_alone(arx + doubt)
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect._anchors_now", _err)
-        return ["?"], None
+        return ["?"], None, [], []
 
 
 _handoff: dict = {"used": None}    # el traspaso de este arranque que tomó este gate (se da por usado en su conjunto)
@@ -543,8 +547,11 @@ def _purge_handoff(nv: int, seen_then: tuple | None = None) -> tuple[bool, bool]
     algún conjunto fijado?). Los conjuntos fijados no pasan de un arranque a otro (un soft-reboot sí: va su cuenta).
     `seen_then`: lo de bpffs de antes ((conjuntos, anclas), de _anchors_now), en vez de mirarlo ahora."""
     from arx.modules import bpflsm
+    arx = alone = None
     if seen_then is not None:
-        sets, entries = seen_then
+        sets, entries = seen_then[0], seen_then[1]
+        if len(seen_then) >= 4:
+            arx, alone = list(seen_then[2]), list(seen_then[3])
     else:
         try:
             sets = bpflsm.secret_sets()
@@ -557,15 +564,17 @@ def _purge_handoff(nv: int, seen_then: tuple | None = None) -> tuple[bool, bool]
     if entries is None:
         return False, True
     # pinroot (H1 de rev-cuentasfix4h): solo las anclas de un conjunto de Arx (sus programas por tag, gancho y mapas)
-    arx = _arx_sets(sets)
+    if arx is None:
+        arx, doubt = _arx_sets_settled(sets)
+        alone = _left_alone(arx + doubt)
     entries = [e for e in entries if e.get("set") in arx]
     seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
     want, soft = _purge_digest("remove", _boot_id(), nv), _soft_count()
     for e in entries:
         if e["kind"] == bpflsm.ANCHOR_PURGE_HANDOFF and e["aux"] == soft and e["id"] == int(nv) and \
                 hmac.compare_digest(e["digest"], want) and (e["aux"], e["id"], e["digest"]) not in seen:
-            if _orphans_besides(arx, e["set"]):
-                return False, True
+            if [p for p in alone if p != e["set"]]:
+                return False, True     # H1: con uno de Arx ocupado y sin nadie al lado, el traspaso no vale
             _handoff["used"] = e
             return True, True
     return False, True
@@ -575,6 +584,37 @@ def _arx_sets(sets) -> list:
     """pinroot (H1, A1): de los conjuntos fijados, los de Arx (_set_shape_why: sus programas, por tag, gancho y mapas).
     Un directorio con mapas sueltos, o con programas que no son los de Arx, no aporta anclas."""
     return [p for p in sets if _set_shape_why(p) is None]
+
+
+def _arx_sets_settled(sets, tries: int = 3) -> tuple[list, list]:
+    """(los de Arx, los dudosos): lo que no se pudo mirar ahora (UNSURE) se vuelve a mirar enseguida, unas pocas veces
+    con espera creciente (lab de soft-reboot: un fallo pasajero no decide). Lo que siga dudoso no aporta anclas, y cuenta
+    como de Arx para ver si queda uno sin nadie (lo prudente para un traspaso)."""
+    arx, doubt = [], []
+    wait = 0.1
+    pending = list(sets)
+    for i in range(max(1, tries)):
+        left = []
+        for p in pending:
+            why = _set_shape_why(p)
+            if why is None:
+                arx.append(p)
+            elif unsure(why):
+                left.append(p)
+        pending = left
+        if not pending or i == tries - 1:
+            break
+        for p in pending:
+            _shape_cache.pop(p, None)
+        time.sleep(wait)
+        wait *= 2
+    doubt = pending
+    return [p for p in sets if p in arx], [p for p in sets if p in doubt]
+
+
+def _left_alone(sets) -> list:
+    """Los conjuntos ocupados sin nadie vivo registrado (_set_holder «none»), de entre `sets`."""
+    return [p for p in sets if _set_occupied(p) and _set_holder(p) == "none"]
 
 
 def _orphans_besides(arx, path) -> list:
@@ -2929,8 +2969,14 @@ class Keeper:
             self._establish_secrets()
         if self.sec is None:
             return
-        if not self.sec.pinned and str(getattr(self, "sec_state", "") or "").startswith("unpinned"):
+        if str(getattr(self, "sec_state", "") or "").startswith("unpinned") and not getattr(self.sec, "pinned", True):
             self._repin()
+        if getattr(self, "_adopt_unverified", False):
+            self._check_adopted()
+            if self.sec is None:
+                return
+        if getattr(self.sec, "created", None) is True:
+            self._record_set()             # P1: lo que no se pudo guardar al crearlo, en cada vuelta hasta que quede
         me = self._me()
         want = {(me[0], bpflsm.ROLE_GATE, me[1])}
         guard = self._live_guard()
@@ -2980,6 +3026,7 @@ class Keeper:
                 new = bpflsm.SecretGuard.create(self._me())
         except OSError:
             return                         # el sitio sigue guardado por otro: la vez siguiente, más tarde
+        self._record_set(new)              # P1: anotado antes de que guarde nada
         try:
             new.set_files(set(old.files))
             for (kind, eid), (since, sha) in old.episodes().items():
@@ -3102,6 +3149,7 @@ class Keeper:
                 self.sec = bpflsm.SecretGuard.adopt(os.path.join(bpflsm.pin_root(), name), ho.get("ids") or {})
                 self._relay_cg = _cgroup_inodes(getattr(self.sec, "files", None) or ())
                 self.sec_state = "kernel"
+                self._adopt_unverified = True   # P1: se compara con lo anotado en cuanto su estado esté comprobado
                 if getattr(self, "_auth_recheck", None) is not None:
                     # registrado ya: lee tpm-auth.key y comprueba su estado ahora, antes de leer el fichero de los
                     # secretos (rev-gatepin15, Q2: _load_held lo aplaza mientras siga sin comprobar)
@@ -3144,6 +3192,9 @@ class Keeper:
                 with self.creating():
                     self.sec = bpflsm.SecretGuard.create(me)
                 self.sec_state = "kernel"
+                # P1 (rev-pinancla): anotado ANTES de que guarde nada: el guardián solo pasa el conjunto anotado, y uno que
+                # guardara los ficheros sin estarlo (el gate muerto entre medias) no lo pasaría nadie
+                self._record_set()
             except OSError as e:
                 try:                       # sin bpffs donde fijarlo: con el gate, como antes
                     with self.creating():
@@ -3184,10 +3235,23 @@ class Keeper:
         se dice (crítico, una vez por conjunto y motivo)."""
         out = []
         told = self.__dict__.setdefault("_foreign_told", {})
+        me = self._me()
         for p in occupied:
-            why = set_foreign_why(p)
-            if why is None and _set_holder(p) == "other":
+            # lab de soft-reboot: el guardián (o el relevo) registra a este gate entre secrets_probe y secrets_handover,
+            # y una vuelta de aquí en medio veía «who» escribible: un conjunto de Arx a medio pasar dado por ajeno, y otro
+            # al lado. Con este gate ya en su «who» con su nacimiento, esa prueba no aplica: forma y titular, y se espera
+            mine = _gate_in_who(p, me)
+            why = set_foreign_why(p, registered=mine)
+            if unsure(why):
+                out.append(p)               # no se pudo mirar ahora: se espera y se vuelve a mirar en la vuelta siguiente
+                continue
+            holder = _set_holder(p) if why is None else None
+            if holder == "other":
                 why = "held by a process that is not Arx"
+            elif holder in ("arx", "unknown"):
+                # P1 (rev-pinancla): quién lo sujeta se lee del propio conjunto, y su «who» lo escribe quien lo hizo; se
+                # espera solo al que anotó el gate de este arranque (mismo nombre e ids, únicos en un arranque)
+                why = recorded_set_ok(p, self._record_for_wait())
             if why is None:
                 out.append(p)               # sin nadie vivo, lo de siempre: guarda el fichero de ahora (_set_orphan)
                 continue
@@ -3359,19 +3423,72 @@ class Keeper:
             return False
         return True
 
-    def _record_set(self) -> None:
+    def _record_set(self, sec=None) -> None:
         """Revisión gatepin N5: el conjunto de este gate (nombre, ids de sus mapas y arranque), en su estado
         (gate-auth.json, que solo escribe él; con TPM, sellado). Del relevo, el gate siguiente de este arranque solo
-        acepta este; y los clientes solo le preguntan al relevo registrado en este."""
-        if self.sec is None or not getattr(self.sec, "pinned", False):
+        acepta este; y los clientes solo le preguntan al relevo registrado en este. P1 (rev-pinancla): el guardián solo
+        pasa el anotado; lo que no se pudo guardar se vuelve a intentar (como mucho cada RECORD_RETRY_S) hasta verlo en el
+        disco."""
+        sec = sec if sec is not None else self.sec
+        if sec is None or not getattr(sec, "pinned", False):
+            return
+        if sec is self.sec and getattr(self, "_adopt_unverified", False):
+            return          # P1: el que le pasaron, solo después de compararlo con lo anotado (_check_adopted)
+        done = getattr(self, "_recorded", None)
+        if isinstance(done, dict) and done.get("name") == os.path.basename(sec.path):
             return
         try:
-            rec = {"name": os.path.basename(self.sec.path), "ids": set_ids(self.sec.path), "boot": _boot_id()}
+            rec = {"name": os.path.basename(sec.path), "ids": set_ids(sec.path), "boot": _boot_id()}
         except OSError:
             return
-        if rec["boot"] and self.auth.get("set") != rec:
+        if not rec["boot"]:
+            return
+        if self.auth.get("set") != rec:
             self.auth["set"] = rec
             self._persist_auth(now=True)
+        elif time.monotonic() >= getattr(self, "_record_retry_at", 0.0) and gate_record() != rec:
+            self._record_retry_at = time.monotonic() + RECORD_RETRY_S
+            self._persist_auth(now=True)   # en memoria y no en el disco (no se pudo guardar): otra vez
+        if gate_record() == rec:
+            self._recorded = rec
+
+    def _record_for_wait(self) -> dict | None:
+        """P1: el conjunto anotado por el gate anterior de este arranque, para esperar a que se lo pasen: el de su estado,
+        comprobado o, mientras no se pueda comprobar (el TPM tarde), el del disco, como lo ve el guardián; nada si el
+        estado resultó falseado o vuelto atrás."""
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back"):
+            return None
+        rec = (getattr(self, "auth", None) or {}).get("set")
+        return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
+
+    def _check_adopted(self) -> None:
+        """P1 (rev-pinancla), punto 3: el conjunto que le pasaron, con su estado ya comprobado, contra el que anotó el gate
+        anterior de este arranque (_trusted_record). El guardián lo compara con lo del disco (gate_record), que root
+        escribe sin el TPM; aquí, con el sello. Si no casa: lo suelta, lo dice en crítico y no lo vuelve a esperar; el
+        repaso siguiente hace el suyo. Sin un estado que creer (falseado, o sin la llave del TPM), vale lo que comprobó el
+        guardián."""
+        sec = self.sec
+        if sec is None:
+            self._adopt_unverified = False
+            return
+        if getattr(self, "_auth_recheck", None) is not None:
+            return                          # su estado aún sin comprobar: la vuelta siguiente
+        self._adopt_unverified = False
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
+            self._record_set()
+            return
+        why = recorded_set_ok(sec.path, self._trusted_record())
+        if why is None:
+            self._record_set()
+            return
+        from arx.modules import bpflsm
+        me = self._me()
+        with contextlib.suppress(OSError):
+            sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
+        sec.close()
+        self.sec, self.sec_state = None, "waiting"
+        self.__dict__.setdefault("_not_recorded", set()).add(str(sec.path))
+        self._event("self_set_not_recorded", path=str(sec.path)[:120], why=why)
 
     def _trusted_record(self) -> dict | None:
         """El conjunto anotado por el gate anterior de este arranque, si el estado se pudo comprobar."""
@@ -10984,6 +11101,15 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("it happens after removing Arx while part of it could not leave in order; the kernel "
                                   "keeps that set until the server restarts, and it denies nothing to new files"),
                         "fp_key": f"self_tamper|set_orphan|{','.join(e.get('sets') or [])}"})
+        elif a == "self_set_not_recorded":   # P1 (rev-pinancla): le pasaron uno que no es el anotado en su estado
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate was handed a set that is not the one recorded in its sealed state for "
+                                     "this boot ({path}: {why}): it let it go and keeps the secrets of the codes in its "
+                                     "own", path=os.path.basename(str(e.get("path") or "")) or "?",
+                                     why=e.get("why") or "?"),
+                        "why": tr("only the set the gate made in this boot is handed over; look at who made that one:  "
+                                  "ls -l /sys/fs/bpf"),
+                        "fp_key": f"self_tamper|set_not_recorded|{e.get('path')}"})
         elif a == "self_set_pinned":   # pinroot (lab): sin fijar al principio, fijado al volver a intentarlo
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("Arx's gate now keeps the accounts' code secrets in a pinned set ({path}): they "
@@ -12233,6 +12359,40 @@ def _set_held_alive(path: str) -> bool:
 
 _SHAPE_CACHE_S = 60.0
 _shape_cache: dict = {}
+# lab de soft-reboot: un fallo pasajero (sin memoria, un descriptor que no se pudo abrir, el hijo de la prueba que no
+# terminó) no es un veredicto: no se recuerda un minuto como si lo fuera (el guardián dejaba de pasar el conjunto ese
+# minuto, y otro reinicio en medio lo perdía). Lo dudoso empieza por UNSURE y se vuelve a mirar pronto, cada vez algo más
+# tarde (UNSURE_FIRST_S, el doble, hasta UNSURE_MAX_S)
+UNSURE = "unsure"
+UNSURE_FIRST_S, UNSURE_MAX_S = 1.0, 16.0
+
+
+def unsure(why) -> bool:
+    """¿Es un «no se pudo mirar ahora» (UNSURE...) y no un veredicto?"""
+    return isinstance(why, str) and why.startswith(UNSURE)
+
+
+def _cache_hit(cache: dict, path: str, who_ino: int, firm_s: float):
+    """Lo recordado para ese conjunto (su «who» de ahora) mientras valga: lo firme, `firm_s`; lo dudoso, su espera.
+    (False, None) si no hay nada que valga."""
+    hit = cache.get(path)
+    if not hit or hit[0] != who_ino:
+        return False, None
+    ttl = hit[3] if len(hit) > 3 else firm_s
+    return (True, hit[1]) if time.monotonic() - hit[2] < ttl else (False, None)
+
+
+def _cache_put(cache: dict, path: str, who_ino: int, why, firm_s: float) -> None:
+    prev = cache.get(path)
+    if unsure(why):
+        wait = UNSURE_FIRST_S
+        if prev and prev[0] == who_ino and unsure(prev[1]) and len(prev) > 3:
+            wait = min(UNSURE_MAX_S, prev[3] * 2)
+        cache[path] = (who_ino, why, time.monotonic(), wait)
+    else:
+        cache[path] = (who_ino, why, time.monotonic(), firm_s)
+    if len(cache) > 64:
+        cache.pop(next(iter(cache)))
 
 
 def set_foreign_why(path: str, registered: bool = False) -> str | None:
@@ -12267,14 +12427,31 @@ def _set_shape_why(path: str, who_ino: int | None = None) -> str | None:
             who_ino = os.stat(os.path.join(path, "who")).st_ino
         except OSError:
             return "who"
-    hit = _shape_cache.get(path)
-    if hit and hit[0] == who_ino and time.monotonic() - hit[2] < _SHAPE_CACHE_S:
-        return hit[1]
-    why = bpflsm.set_shape_why(path)
-    _shape_cache[path] = (who_ino, why, time.monotonic())
-    if len(_shape_cache) > 64:
-        _shape_cache.pop(next(iter(_shape_cache)))
+    ok, why = _cache_hit(_shape_cache, path, who_ino, _SHAPE_CACHE_S)
+    if ok:
+        return why
+    try:
+        why = bpflsm.set_shape_why(path)
+    except OSError as e:          # lo que no se pudo abrir o crear ahora (sin memoria, sin descriptores): dudoso
+        why = f"{UNSURE}: {type(e).__name__} {getattr(e, 'errno', '?')}"
+    _cache_put(_shape_cache, path, who_ino, why, _SHAPE_CACHE_S)
     return why
+
+
+def _gate_in_who(path: str, me: tuple[int, int]) -> bool:
+    """¿Está este gate (pid y nacimiento en ticks) registrado como gate en el «who» de `path`? Leído con un descriptor de
+    solo lectura (el núcleo no lo niega a nadie). False si no se puede leer."""
+    from arx.modules import bpflsm
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+    except OSError:
+        return False
+    try:
+        return bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1]) in bpflsm.map_items(fd, 16, 4, bpflsm.MAX_WHO)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _set_holder(path: str) -> str:
@@ -12434,6 +12611,8 @@ def _try_handover_locked(st: dict) -> str | None:
                 continue
             if set_foreign_why(path, registered=True):   # pinroot: y con los programas de Arx (tag, gancho y mapas)
                 continue
+            if recorded_set_ok(path, gate_record()):     # P1: y es el que dejó anotado el gate de este arranque
+                continue
             # sus sondas no son intentos; y (rev-gatepin15, Q1) lo que el guardián sabe del origen de los paquetes del
             # TPM: el gate lo toma de aquí, no de su estado del disco sin comprobar
             r = hand_set(path, who, gate, extra={"probes": list(_probe_pids), **_handover_origins()})
@@ -12543,10 +12722,9 @@ def secrets_handover(st: dict) -> list[dict]:
                           "and the guardian could not hand it over ({why})", why=why),
              "why": tr("while this lasts nobody can use an Arx account's code. It happens when the gate came back while "
                        "the guardian was not there to vouch for it (stopped, failed or killed), when the gate may carry "
-                       "foreign code, or when someone with root made a set that lists that file before Arx started "
-                       "(look at the critical about the sets in /sys/fs/bpf). Way out: restart the server (keeps every "
-                       "code), or each account makes its code again with its 12 words:  sudo arx account recover <name>  "
-                       "(the codes of the others are then left behind)"),
+                       "foreign code, or when the set is not Arx's (look at the critical about the sets in /sys/fs/bpf). Way "
+                       "out: restart the server (keeps every code), or each account makes its code again with its 12 "
+                       "words:  sudo arx account recover <name>  (the codes of the others are then left behind)"),
              "fp_key": f"self_tamper|secrets_wait|{st.get('started')}"}]
 
 
@@ -12578,6 +12756,7 @@ def start_secrets_relay() -> None:
 GUARD_REGISTER_WAIT_S = 20.0   # `arx protect on`: lo más que espera a que el gate registre al guardián nuevo
 LEAVE_GUARD_WAIT_S = 1.0       # el gate que se va: lo más que espera a ver al guardián recién arrancado
 REPIN_FIRST_S, REPIN_MAX_S = 30.0, 600.0   # pinroot: volver a intentar fijar el conjunto (el doble cada vez, con tope)
+RECORD_RETRY_S = 10.0          # P1: anotar el conjunto en el estado del disco, otra vez si no quedó
 
 
 def _guard_in_sets(pid: int, start: int) -> bool | None:
@@ -13306,9 +13485,9 @@ def probe_outsider(path: str) -> str | None:
         who_ino = os.stat(os.path.join(path, "who")).st_ino
     except OSError:
         return "who"
-    hit = _probe_cache.get(path)
-    if hit and hit[0] == who_ino and time.monotonic() - hit[2] < _PROBE_CACHE_S:
-        return hit[1]
+    ok, why = _cache_hit(_probe_cache, path, who_ino, _PROBE_CACHE_S)
+    if ok:
+        return why
     nr = bpflsm.SYS_BPF.get(platform.machine())
     why = None
     if nr is None:
@@ -13326,8 +13505,10 @@ def probe_outsider(path: str) -> str | None:
             rc = None
         if rc == 0:
             why = "gives its maps to who is not registered"
+        elif rc in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+            why = f"probe: {rc}"           # sin «who» que se pueda pedir: firme
         elif rc != errno.EPERM:
-            why = f"probe: {rc}"
+            why = f"{UNSURE}: probe {rc}"   # el hijo no terminó, o un fallo pasajero: se vuelve a probar pronto
     if why is None:
         idents = [i for _p, i in _guarded_idents()]
         if idents:
@@ -13339,9 +13520,9 @@ def probe_outsider(path: str) -> str | None:
                         why = "does not guard the secrets file"
                 finally:
                     os.close(ffd)
-            except OSError:
-                why = "files"
-    _probe_cache[path] = (who_ino, why, time.monotonic())
+            except OSError as e:
+                why = "files" if getattr(e, "errno", None) == errno.ENOENT else f"{UNSURE}: files"
+    _cache_put(_probe_cache, path, who_ino, why, _PROBE_CACHE_S)
     return why
 
 

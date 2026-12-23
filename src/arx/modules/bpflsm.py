@@ -24,6 +24,7 @@ servicio) este backend no se activa: no puede casar rutas en el núcleo.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import stat
@@ -2749,6 +2750,12 @@ def pin_root_ok(root: str | None = None) -> bool | None:
     return None if kind is None else kind == BPF_FS_MAGIC
 
 
+# lab de soft-reboot: los errores que no dicen nada del conjunto (sin memoria, sin descriptores, ocupado, una señal); con
+# ellos set_shape_why responde «unsure: …» y quien pregunta lo vuelve a mirar pronto en vez de recordarlo un minuto
+SHAPE_TRANSIENT = frozenset({errno.ENOMEM, errno.EAGAIN, errno.EINTR, errno.EMFILE, errno.ENFILE, errno.EBUSY,
+                             errno.ENOBUFS})
+
+
 def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
     """pinroot: ¿es `path` un conjunto de Arx, mirado desde un proceso que no está registrado en él? Sus mapas tienen la
     forma de los de Arx y su `ids` los lista; cada enlace fijado es un programa de Arx (de esta versión o de una
@@ -2757,11 +2764,14 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
     sustituye, para calcular el tag, por uno de la misma forma (el tag no depende de los mapas): en su sitio, el
     programa fijado tiene que usar un mapa que el conjunto lista con IDS_ANY_FD. None si lo es; si no, por qué."""
     import errno as _errno
+
+    def passing(e) -> bool:      # lab de soft-reboot: lo que no dice nada del conjunto (selfprotect.UNSURE)
+        return getattr(e, "errno", None) in SHAPE_TRANSIENT
     try:
         with open(btf_path, "rb") as f:
             off = sec_offsets(BTF(f.read()))
     except (OSError, ValueError):
-        off = None
+        return "unsure: btf"
     if off is None:
         return "btf"
     fds: dict[str, int] = {}
@@ -2771,8 +2781,8 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
             fds["ids"] = obj_get(os.path.join(path, "ids"), BPF_F_RDONLY)
             listed = {struct.unpack("<I", k)[0]: struct.unpack("<I", v)[0]
                       for k, v in map_items(fds["ids"], 4, 4, MAX_IDS).items()}
-        except OSError:
-            return "ids"
+        except OSError as e:
+            return "unsure: ids" if passing(e) else "ids"
         for name in SEC_MAPS + SEC_OPTIONAL:
             if name in fds:
                 continue
@@ -2783,9 +2793,12 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                 if name in SEC_OPTIONAL and e.errno == _errno.ENOENT:
                     continue
                 if name in SEC_ANY_FD and e.errno == _errno.EPERM:
-                    fds[name] = stand[name] = map_create(ks, vs, n, kname)
+                    try:
+                        fds[name] = stand[name] = map_create(ks, vs, n, kname)
+                    except OSError:
+                        return f"unsure: map {name}"
                     continue
-                return f"map {name}"
+                return f"unsure: map {name}" if passing(e) else f"map {name}"
             got = map_info(fds[name])
             if (got["key"], got["value"]) != (ks, vs) or got["id"] not in listed or \
                     (name in SEC_RDONLY_PROG and not got["flags"] & BPF_F_RDONLY_PROG):
@@ -2795,7 +2808,9 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
         for hook, link, build, kname in SEC_PROGRAMS:
             try:
                 lfd = obj_get(os.path.join(path, link))
-            except OSError:
+            except OSError as e:
+                if passing(e):
+                    return f"unsure: {link}"
                 if hook in SEC_OPTIONAL_HOOKS:
                     continue
                 return f"missing {link}"
@@ -2803,13 +2818,14 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
             try:
                 pfd, linfo, pinfo = link_program(lfd)
                 tag, used = prog_tag(pinfo), prog_map_ids(pfd)
-                want = None
+                want, doubt = None, False
                 for bld in (build, *old_builds(link)):
                     if off.get(hook) is None:
                         break
                     try:
                         qfd, _log = prog_load(bld(off, fds), off[hook], kname)
-                    except (BpfError, KeyError):
+                    except (BpfError, KeyError) as e:
+                        doubt = doubt or passing(e)   # sin memoria para el verificador: no dice que no sea este
                         continue
                     try:
                         qinfo = obj_info(qfd, PROG_INFO_SIZE)
@@ -2818,6 +2834,8 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                             break
                     finally:
                         os.close(qfd)
+                if want is None and doubt:
+                    return f"unsure: {link}"
                 if want is None or not link_hook_ok(linfo, pinfo, off.get(hook) or 0, want[1]) or \
                         len(used) != len(want[0]):
                     return f"foreign {link}"
@@ -2827,8 +2845,8 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                             return f"foreign {link}"
                     elif a != e:
                         return f"foreign {link}"
-            except OSError:
-                return f"foreign {link}"
+            except OSError as e:
+                return f"unsure: {link}" if passing(e) else f"foreign {link}"
             finally:
                 for fd in (lfd, pfd):
                     if fd is not None:

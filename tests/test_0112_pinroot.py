@@ -12,7 +12,9 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import io  # noqa: E402
 import struct  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -514,10 +516,17 @@ class WhatAnArxSetLooksLikeFromOutside(unittest.TestCase):
 
 
 class TheGateWaitsOnlyForArx(unittest.TestCase):
+    def setUp(self):
+        # el anotado por el gate de este arranque: lo comprueba cada prueba que lo necesita (TheRecordedSetOnly)
+        p = mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def keeper(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock = __import__("threading").Lock()
         k.events = []
+        k._me = lambda: (1, 2)
         return k
 
     def test_what_is_not_arx_is_not_waited_for_and_is_said(self):
@@ -572,7 +581,8 @@ class TheGateMakesItsOwnInstead(unittest.TestCase):
         return k, made
 
     def test_arx_held_by_its_guardian_is_waited_for(self):
-        k, made = self.gate_with(None)
+        with mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):
+            k, made = self.gate_with(None)
         self.assertEqual((made, k.sec_state), ([], "waiting"))
 
     def test_not_arx_it_makes_its_own(self):
@@ -751,6 +761,573 @@ class WhatTheKernelStoppedIsSaid(unittest.TestCase):
                                      "uid": 0, "sig": bpflsm.ROOT_MARK, "n": 1, "target": 1}])
         self.assertEqual(got[0]["sev"], "crit")
         self.assertIn("bpffs", got[0]["detail"])
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class _Who:
+    """El «who» de un conjunto en un núcleo de mentira: quién está registrado, y si a este proceso le da descriptor
+    para escribir (solo al registrado, como el de Arx; o a cualquiera, como uno ajeno)."""
+
+    def __init__(self, me, registered=False, writable_to_anyone=False):
+        self.key = bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1])
+        self.registered, self.anyone = registered, writable_to_anyone
+
+    def obj_get(self, path, flags=0):
+        if flags & bpflsm.BPF_F_RDONLY:
+            return 50
+        if self.registered or self.anyone:
+            return 51
+        raise OSError(1, "EPERM")
+
+    def map_items(self, fd, ks, vs, limit=0):
+        return {self.key: b"\1\0\0\0"} if self.registered else {}
+
+
+class WhileItIsBeingHandedOver(unittest.TestCase):
+    """Lab de soft-reboot: el guardián (o el relevo) registra al gate entre secrets_probe y secrets_handover. Una vuelta
+    del gate en medio no lo da por ajeno ni hace otro: registrado antes o después de la comprobación, se espera."""
+    SET = "/sys/fs/bpf/arx-sec-41"
+    ME = (300, 9)
+
+    def keeper(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock = __import__("threading").Lock()
+        k.events, k.sec, k._handover, k.totp_inode = [], None, None, None
+        k._me = lambda: self.ME
+        k.creating = lambda: contextlib.nullcontext()
+        k._load_held = lambda: None
+        k._record_set = lambda sec=None: None
+        return k
+
+    def waitable(self, who, k=None):
+        k = k or self.keeper()
+        with mock.patch.object(bpflsm, "obj_get", who.obj_get), \
+                mock.patch.object(bpflsm, "map_items", who.map_items), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: None), \
+                mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=7)), \
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "arx"), \
+                mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):
+            return k._waitable([self.SET]), k
+
+    def test_registered_before_the_check(self):
+        got, k = self.waitable(_Who(self.ME, registered=True))
+        self.assertEqual((got, k.events), ([self.SET], []))
+
+    def test_registered_after_the_check(self):
+        got, k = self.waitable(_Who(self.ME, registered=False))
+        self.assertEqual((got, k.events), ([self.SET], []))
+
+    def test_a_set_that_gives_its_who_to_anyone_is_still_said(self):
+        got, k = self.waitable(_Who(self.ME, registered=False, writable_to_anyone=True))
+        self.assertEqual(got, [])
+        self.assertEqual(k.events[0]["why"], "gives its maps to who is not registered")
+
+    def test_registered_in_the_middle_it_waits_and_makes_no_other(self):
+        k, made = self.keeper(), []
+        who = _Who(self.ME, registered=True)
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET]), \
+                mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
+                mock.patch.object(selfprotect, "_set_orphan", lambda p: None), \
+                mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me)):
+            self.waitable(who, k)
+            got, k = self.waitable(who, k)
+            with mock.patch.object(bpflsm, "obj_get", who.obj_get), \
+                    mock.patch.object(bpflsm, "map_items", who.map_items), \
+                    mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                    mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: None), \
+                    mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=7)), \
+                    mock.patch.object(selfprotect, "_set_holder", lambda p: "arx"), \
+                    mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):
+                k._establish_secrets()
+        self.assertEqual((made, k.sec_state, k.events), ([], "waiting", []))
+
+    def test_who_is_read_with_a_read_only_descriptor(self):
+        who = _Who(self.ME, registered=True)
+        with mock.patch.object(bpflsm, "obj_get", who.obj_get), \
+                mock.patch.object(bpflsm, "map_items", who.map_items), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            self.assertTrue(selfprotect._gate_in_who(self.SET, self.ME))
+            self.assertFalse(selfprotect._gate_in_who(self.SET, (self.ME[0], self.ME[1] + 1)), "otro nacimiento")
+        with mock.patch.object(bpflsm, "obj_get", mock.Mock(side_effect=OSError(2, "ENOENT"))):
+            self.assertFalse(selfprotect._gate_in_who(self.SET, self.ME))
+
+
+class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
+    """Lab de soft-reboot: lo que no se pudo mirar ahora no se recuerda un minuto; se vuelve a mirar pronto, cada vez
+    algo más tarde, y lo firme sí se recuerda."""
+    SET = "/sys/fs/bpf/arx-sec-42"
+
+    def setUp(self):
+        self.clock = _Clock()
+        selfprotect._shape_cache.clear()
+        selfprotect._probe_cache.clear()
+        self.addCleanup(selfprotect._shape_cache.clear)
+        self.addCleanup(selfprotect._probe_cache.clear)
+
+    def shape(self, answers):
+        calls = []
+
+        def ask(path):
+            calls.append(path)
+            a = answers.pop(0)
+            if isinstance(a, BaseException):
+                raise a
+            return a
+        return ask, calls
+
+    def test_a_doubt_is_looked_at_again_soon_and_later_each_time(self):
+        ask, calls = self.shape(["unsure: ids", "unsure: ids", "unsure: ids", None])
+        with mock.patch.object(bpflsm, "set_shape_why", ask), \
+                mock.patch.object(selfprotect.time, "monotonic", self.clock):
+            self.assertTrue(selfprotect.unsure(selfprotect._set_shape_why(self.SET, 7)))
+            self.clock.t += 0.5
+            selfprotect._set_shape_why(self.SET, 7)
+            self.assertEqual(len(calls), 1, "dentro de su primera espera")
+            self.clock.t += selfprotect.UNSURE_FIRST_S
+            selfprotect._set_shape_why(self.SET, 7)
+            self.assertEqual(len(calls), 2)
+            self.clock.t += selfprotect.UNSURE_FIRST_S + 0.1
+            selfprotect._set_shape_why(self.SET, 7)
+            self.assertEqual(len(calls), 2, "la segunda espera es el doble")
+            self.clock.t += selfprotect.UNSURE_FIRST_S
+            selfprotect._set_shape_why(self.SET, 7)
+            self.assertEqual(len(calls), 3)
+            self.clock.t += selfprotect.UNSURE_MAX_S
+            self.assertIsNone(selfprotect._set_shape_why(self.SET, 7))
+            self.clock.t += selfprotect._SHAPE_CACHE_S - 1
+            self.assertIsNone(selfprotect._set_shape_why(self.SET, 7))
+        self.assertEqual(len(calls), 4, "lo firme se recuerda su minuto")
+
+    def test_a_firm_no_is_remembered(self):
+        ask, calls = self.shape(["foreign l_open", None])
+        with mock.patch.object(bpflsm, "set_shape_why", ask), \
+                mock.patch.object(selfprotect.time, "monotonic", self.clock):
+            self.assertEqual(selfprotect._set_shape_why(self.SET, 7), "foreign l_open")
+            self.clock.t += selfprotect._SHAPE_CACHE_S - 1
+            self.assertEqual(selfprotect._set_shape_why(self.SET, 7), "foreign l_open")
+        self.assertEqual(len(calls), 1)
+
+    def test_what_could_not_be_opened_is_a_doubt(self):
+        ask, _calls = self.shape([OSError(12, "ENOMEM")])
+        with mock.patch.object(bpflsm, "set_shape_why", ask):
+            self.assertTrue(selfprotect.unsure(selfprotect._set_shape_why(self.SET, 7)))
+
+    def probe(self, run):
+        with mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=7)), \
+                mock.patch.object(selfprotect.runcmd, "run", run), \
+                mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
+                mock.patch.object(selfprotect.time, "monotonic", self.clock):
+            return selfprotect.probe_outsider(self.SET)
+
+    def test_a_probe_that_did_not_finish_is_tried_again_soon(self):
+        runs = []
+
+        def slow(*a, **kw):
+            runs.append(1)
+            raise subprocess.TimeoutExpired("probe", 10)
+        self.assertTrue(selfprotect.unsure(self.probe(slow)))
+        self.clock.t += selfprotect.UNSURE_FIRST_S + 0.1
+        self.assertTrue(selfprotect.unsure(self.probe(slow)))
+        self.assertEqual(len(runs), 2, "no se recuerda un minuto")
+        ok = mock.Mock(returncode=selfprotect.errno.EPERM, stdout=b"123\n")
+        self.clock.t += selfprotect.UNSURE_MAX_S
+        self.assertIsNone(self.probe(lambda *a, **kw: ok))
+        self.clock.t += 1
+        self.assertIsNone(self.probe(slow), "lo firme, recordado")
+        self.assertEqual(len(runs), 2)
+
+    def test_the_gate_waits_while_in_doubt_and_says_nothing(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k._me = __import__("threading").Lock(), [], lambda: (1, 2)
+        with mock.patch.object(selfprotect, "_gate_in_who", lambda p, me: False), \
+                mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: "unsure: ids"):
+            self.assertEqual(k._waitable([self.SET]), [self.SET])
+        self.assertEqual(k.events, [])
+
+    def test_the_kernel_side_tells_a_doubt_from_a_no(self):
+        def btf_ok(*a, **kw):
+            return mock.mock_open(read_data=b"")(*a, **kw)
+        with mock.patch.object(bpflsm, "sec_offsets", lambda btf: {"x": 1}), \
+                mock.patch.object(bpflsm, "BTF", lambda data: None), \
+                mock.patch("builtins.open", btf_ok):
+            with mock.patch.object(bpflsm, "obj_get", mock.Mock(side_effect=bpflsm.BpfError(12, "ENOMEM"))):
+                self.assertEqual(bpflsm.set_shape_why(self.SET), "unsure: ids")
+            with mock.patch.object(bpflsm, "obj_get", mock.Mock(side_effect=bpflsm.BpfError(2, "ENOENT"))):
+                self.assertEqual(bpflsm.set_shape_why(self.SET), "ids")
+        with mock.patch("builtins.open", mock.Mock(side_effect=OSError(5, "EIO"))):
+            self.assertEqual(bpflsm.set_shape_why(self.SET), "unsure: btf")
+
+    def test_at_start_a_doubt_is_looked_at_again_before_deciding(self):
+        answers = {self.SET: ["unsure: ids", None], "/sys/fs/bpf/arx-sec-43": ["unsure: ids"] * 5}
+        with mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: answers[p].pop(0)), \
+                mock.patch.object(selfprotect.time, "sleep", lambda s: None):
+            arx, doubt = selfprotect._arx_sets_settled([self.SET, "/sys/fs/bpf/arx-sec-43"])
+        self.assertEqual((arx, doubt), ([self.SET], ["/sys/fs/bpf/arx-sec-43"]))
+
+
+class TheRecordedSetOnly(unittest.TestCase):
+    """P1 (rev-pinancla): quién sujeta un conjunto se lee de su propio «who», que escribe quien lo hizo. Se espera, se
+    pasa y se toma solo el que anotó el gate de este arranque; y el gate lo anota antes de guardar nada en él."""
+    SET = "/sys/fs/bpf/arx-sec-44"
+    REC = {"name": "arx-sec-44", "ids": {"who": 5}, "boot": "b1"}
+
+    def keeper(self, rec=None, seal="ok"):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k._me = __import__("threading").Lock(), [], lambda: (1, 2)
+        k.auth, k.auth_seal, k._auth_recheck = ({"set": rec} if rec else {}), seal, None
+        return k
+
+    def test_the_gate_waits_only_for_the_recorded_one(self):
+        for holder in ("arx", "unknown"):
+            for rec, ids, waited in ((self.REC, {"who": 5}, True), (self.REC, {"who": 50}, False), (None, {}, False)):
+                k = self.keeper(rec)
+                with mock.patch.object(selfprotect, "_gate_in_who", lambda p, me: False), \
+                        mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
+                        mock.patch.object(selfprotect, "_set_holder", lambda p, h=holder: h), \
+                        mock.patch.object(selfprotect, "set_ids", lambda p, i=ids: i), \
+                        mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+                    got = k._waitable([self.SET])
+                self.assertEqual(got == [self.SET], waited, (holder, rec, ids))
+                self.assertEqual(bool(k.events), not waited)
+
+    def test_nobody_alive_is_waited_for_as_before(self):
+        k = self.keeper(None)
+        with mock.patch.object(selfprotect, "_gate_in_who", lambda p, me: False), \
+                mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "none"):
+            self.assertEqual(k._waitable([self.SET]), [self.SET])
+
+    def test_a_forged_state_records_nothing_to_wait_for(self):
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            self.assertEqual(self.keeper(self.REC)._record_for_wait(), self.REC)
+            self.assertEqual(self.keeper(self.REC, seal="unavailable")._record_for_wait(), self.REC,
+                             "con el TPM tarde, lo del disco, como lo ve el guardián")
+            self.assertIsNone(self.keeper(self.REC, seal="forged")._record_for_wait())
+            self.assertIsNone(self.keeper(dict(self.REC, boot="b0"))._record_for_wait())
+
+    def guardian(self, recorded_why):
+        handed = []
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 77), \
+                mock.patch.dict(selfprotect._ambiguous, {}, clear=True), \
+                mock.patch.dict(selfprotect._forged, {}, clear=True), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda unit: ([], [])), \
+                mock.patch.object(selfprotect, "_gate_tampered", lambda gate: None), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET]), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda p: True), \
+                mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 60), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect, "probe_outsider", lambda p: None), \
+                mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
+                mock.patch.object(selfprotect, "gate_record", lambda: self.REC), \
+                mock.patch.object(selfprotect, "recorded_set_ok", lambda p, rec: recorded_why), \
+                mock.patch.object(selfprotect, "_handover_origins", lambda: {}), \
+                mock.patch.object(selfprotect, "_relay_holding", lambda: None), \
+                mock.patch.object(selfprotect, "hand_set",
+                                  lambda path, who, gate, extra=None: handed.append(path) or {"ok": True}):
+            return selfprotect._try_handover_locked({"started": 1.0}), handed
+
+    def test_the_guardian_hands_over_only_the_recorded_one(self):
+        self.assertEqual(self.guardian(None), (None, [self.SET]))
+        self.assertEqual(self.guardian("not the recorded set"), ("no-set", []))
+
+    def adopted(self, rec, seal="ok", ids=None, unchecked=False):
+        k = self.keeper(rec, seal)
+        k._auth_recheck = object() if unchecked else None
+        sec = mock.Mock(path=self.SET, pinned=True)
+        k.sec, k.sec_state, k._adopt_unverified = sec, "kernel", True
+        k._record_set = mock.Mock()
+        with mock.patch.object(selfprotect, "set_ids", lambda p: ids if ids is not None else {"who": 5}), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            k._check_adopted()
+        return k, sec
+
+    def test_once_its_state_is_checked_the_gate_compares_what_it_was_handed(self):
+        k, sec = self.adopted(self.REC)
+        self.assertIs(k.sec, sec)
+        k._record_set.assert_called_once_with()
+        self.assertFalse(k._adopt_unverified)
+
+    def test_one_that_is_not_the_recorded_is_let_go_and_said(self):
+        k, sec = self.adopted(self.REC, ids={"who": 50})
+        self.assertIsNone(k.sec)
+        self.assertEqual(k.sec_state, "waiting")
+        sec.vacate.assert_called_once_with((1, bpflsm.ROLE_GATE, 2))
+        sec.close.assert_called_once_with()
+        k._record_set.assert_not_called()
+        self.assertEqual(k.events[0]["action"], "self_set_not_recorded")
+        got = selfprotect.findings([dict(k.events[0], at=1.0)])
+        self.assertEqual(got[0]["sev"], "crit")
+        self.assertIn("arx-sec-44", got[0]["detail"])
+
+    def test_while_unchecked_it_waits_and_with_a_state_it_cannot_believe_it_keeps_it(self):
+        k, sec = self.adopted(self.REC, ids={"who": 50}, unchecked=True)
+        self.assertTrue(k._adopt_unverified)
+        self.assertIs(k.sec, sec)
+        k, sec = self.adopted(self.REC, seal="key_lost", ids={"who": 50})
+        self.assertIs(k.sec, sec, "sin estado que creer, vale lo que comprobó el guardián")
+
+    def test_what_it_was_handed_is_not_recorded_before_the_comparison(self):
+        k = self.keeper(self.REC)
+        k.sec, k._adopt_unverified = mock.Mock(path=self.SET, pinned=True), True
+        k._persist_auth = mock.Mock()
+        with mock.patch.object(selfprotect, "set_ids", lambda p: {"who": 50}), \
+                mock.patch.object(selfprotect, "gate_record", lambda: None), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            k._record_set()
+            k._persist_auth.assert_not_called()
+            k._adopt_unverified = False
+            k._record_set()
+        k._persist_auth.assert_called_once_with(now=True)
+
+    def test_a_new_set_is_recorded_before_it_guards_anything(self):
+        k = self.keeper(None)
+        k.sec, k._handover, k.totp_inode = None, None, (5, 42)
+        k.creating = lambda: contextlib.nullcontext()
+        k._load_held = lambda: None
+        k._totp_guard_key = lambda: (5, 42, 7)
+        k._extra_guard = lambda: set()
+        order = []
+        guard = mock.Mock(path=self.SET, pinned=True)
+        guard.set_files.side_effect = lambda files: order.append("files")
+        k._record_set = lambda sec=None: order.append("record")
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []), \
+                mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: guard):
+            k._establish_secrets()
+        self.assertEqual(order[:2], ["record", "files"])
+
+
+class TheHandoffAsItWasAtStart(unittest.TestCase):
+    """P5 (rev-pinancla): «es de Arx» y «sin nadie» se miran al arrancar, con los conjuntos de entonces: el gate descarta
+    después el vacante del traspaso, y mirarlo entonces lo daba por no ser de Arx."""
+    H, O = "/sys/fs/bpf/arx-sec-50", "/sys/fs/bpf/arx-sec-51"
+
+    def test_the_snapshot_carries_what_is_arx_and_what_is_left_alone(self):
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.H, self.O]), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: []), \
+                mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: None), \
+                mock.patch.object(selfprotect, "_set_occupied", lambda p: p == self.O), \
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "none"):
+            sets, entries, arx, alone = selfprotect._anchors_now()
+        self.assertEqual((sets, entries, arx, alone), ([self.H, self.O], [], [self.H, self.O], [self.O]))
+
+    def purge(self, snapshot):
+        nv = 3
+        with mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: "missing l_open"), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
+                mock.patch.object(selfprotect, "_soft_count", lambda: 0), \
+                mock.patch.dict(selfprotect._handoff, {"used": None}):
+            return selfprotect._purge_handoff(nv, snapshot)
+
+    def entry(self):
+        return {"set": self.H, "kind": bpflsm.ANCHOR_PURGE_HANDOFF, "aux": 0, "id": 3, "at": 1.0,
+                "digest": selfprotect._purge_digest("remove", "boot", 3)}
+
+    def test_a_handoff_seen_at_start_is_believed_after_its_set_is_gone(self):
+        self.assertEqual(self.purge(([self.H], [self.entry()], [self.H], [])), (True, True))
+
+    def test_and_not_with_one_left_alone_beside_it(self):
+        self.assertEqual(self.purge(([self.H, self.O], [self.entry()], [self.H, self.O], [self.O])), (False, True))
+
+    def test_an_old_snapshot_without_them_looks_now(self):
+        self.assertEqual(self.purge(([self.H], [self.entry()])), (False, True), "sin la foto, lo de ahora")
+
+
+class TheGateTriesToPinItAgain(unittest.TestCase):
+    """_repin: sin fijar al crearlo (otro guardaba el sitio), se vuelve a intentar con espera creciente y tope; al
+    conseguirlo, el nuevo se anota y guarda lo mismo antes de soltar el de ahora, y se dice una vez."""
+
+    def setUp(self):
+        self.clock = _Clock()
+        self.old = mock.Mock(pinned=False, path=None, files={(1, 2, 3)})
+        self.old.episodes.return_value = {(1, 5): (2.0, "ab" * 32)}
+        self.old.anchors.return_value = {(5, 0, 7): (3.0, b"x" * 32)}
+        self.old.attempts.return_value = [{"sender": 9, "sig": 1, "n": 1, "target": 0}]
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock = __import__("threading").Lock()
+        k.events, k.sec = [], self.old
+        k.sec_state = "unpinned (PermissionError: [Errno 1] Operation not permitted)"
+        k._me = lambda: (1, 2)
+        k.creating = lambda: contextlib.nullcontext()
+        self.recorded = []
+        k._record_set = lambda sec=None: self.recorded.append(sec)
+        self.k = k
+        self.made = []
+        self.results = []
+
+    def create(self, me, pin=True):
+        self.made.append((me, pin))
+        r = self.results.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
+    def at(self, t, root_ok=True):
+        self.clock.t = 1000.0 + t
+        with mock.patch.object(selfprotect.time, "monotonic", self.clock), \
+                mock.patch.object(bpflsm, "pin_root_ok", lambda root=None: root_ok), \
+                mock.patch.object(bpflsm.SecretGuard, "create", self.create), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.k._repin()
+
+    def test_it_waits_more_each_time_and_up_to_a_cap(self):
+        self.results = [OSError(1, "EPERM")] * 20
+        self.at(0)
+        self.assertEqual(self.made, [], "la primera vez solo se apunta")
+        self.at(29)
+        self.assertEqual(self.made, [])
+        self.at(31)
+        self.assertEqual(len(self.made), 1)
+        self.at(80)
+        self.assertEqual(len(self.made), 1, "ahora espera 60 s")
+        self.at(92)
+        self.assertEqual(len(self.made), 2)
+        t = 92
+        for _ in range(8):
+            t += selfprotect.REPIN_MAX_S + 1
+            self.at(t)
+        self.assertEqual(self.k._repin_wait, selfprotect.REPIN_MAX_S)
+        self.assertIs(self.k.sec, self.old)
+        self.assertEqual(self.k.events, [])
+
+    def test_without_bpffs_in_its_place_it_does_not_try(self):
+        self.at(0)
+        self.at(31, root_ok=False)
+        self.at(200, root_ok=None)
+        self.assertEqual(self.made, [])
+
+    def test_once_pinned_the_new_guards_the_same_before_the_old_goes(self):
+        new = mock.Mock(pinned=True, path="/sys/fs/bpf/arx-sec-88")
+        order = []
+        new.set_files.side_effect = lambda files: order.append("new")
+        self.old.close.side_effect = lambda: order.append("old")
+        self.results = [new]
+        self.at(0)
+        self.at(31)
+        self.assertIs(self.k.sec, new)
+        self.assertEqual(self.k.sec_state, "kernel")
+        new.set_files.assert_called_once_with({(1, 2, 3)})
+        new.episode_put.assert_called_once_with(1, 5, 2.0, "ab" * 32)
+        new.anchor_put.assert_called_once_with(5, 0, 7, 3.0, b"x" * 32)
+        self.assertEqual(order, ["new", "old"])
+        self.assertEqual(self.recorded[0], new, "anotado antes de que guarde nada")
+        self.assertEqual(self.k._attempts_carry, [{"sender": 9, "sig": 1, "n": 1, "target": 0}],
+                         "lo negado en el de antes no se pierde")
+        self.assertEqual([e["action"] for e in self.k.events], ["self_set_pinned"])
+        self.assertIn("Errno 1", self.k.events[0]["why"])
+        got = selfprotect.findings([dict(self.k.events[0], at=1.0)])
+        self.assertEqual(got[0]["sev"], "info")
+        self.assertIn("arx-sec-88", got[0]["detail"])
+        self.assertIn("fijado", got[0]["detail"])
+
+    def test_if_the_new_cannot_take_the_files_it_goes_and_the_old_stays(self):
+        new = mock.Mock(pinned=True, path="/sys/fs/bpf/arx-sec-88")
+        new.set_files.side_effect = OSError(28, "ENOSPC")
+        self.results = [new]
+        self.at(0)
+        self.at(31)
+        self.assertIs(self.k.sec, self.old)
+        new.unpin.assert_called_once_with()
+        self.old.close.assert_not_called()
+        self.assertEqual(self.k.events, [])
+
+    def test_the_keeper_asks_for_it_only_while_unpinned(self):
+        k = self.k
+        k._repin = mock.Mock()
+        k._establish_secrets = mock.Mock()
+        k._live_guard = lambda: None
+        k.sec = mock.Mock(pinned=True, path=SET)
+        k.sec.set_who.side_effect = RuntimeError("stop")
+        with self.assertRaises(RuntimeError):
+            k._sync_secrets()
+        k._repin.assert_not_called()
+        k.sec = mock.Mock(pinned=False, path=None)
+        k.sec.set_who.side_effect = RuntimeError("stop")
+        with self.assertRaises(RuntimeError):
+            k._sync_secrets()
+        k._repin.assert_called_once_with()
+
+
+class TheSetsNobodyIsGoingToHandOver(unittest.TestCase):
+    A, B = "/sys/fs/bpf/arx-sec-1", "/sys/fs/bpf/arx-sec-2"
+
+    def orphaned(self, holders, shape=None, occupied=None):
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(holders)), \
+                mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: (shape or {}).get(path)), \
+                mock.patch.object(selfprotect, "_set_occupied",
+                                  lambda path: path in (holders if occupied is None else occupied)), \
+                mock.patch.object(selfprotect, "_set_holder", lambda path: holders[path]):
+            return selfprotect.secrets_orphaned()
+
+    def test_occupied_by_the_dead_and_nothing_else(self):
+        self.assertEqual(self.orphaned({self.A: "none", self.B: "none"}), [self.A, self.B])
+
+    def test_not_with_one_that_arx_holds_alive_or_that_systemd_does_not_tell(self):
+        self.assertEqual(self.orphaned({self.A: "none", self.B: "arx"}), [])
+        self.assertEqual(self.orphaned({self.A: "none", self.B: "unknown"}), [])
+
+    def test_only_arx_sets_that_are_occupied(self):
+        self.assertEqual(self.orphaned({self.A: "none"}, shape={self.A: "foreign l_open"}), [])
+        self.assertEqual(self.orphaned({self.A: "none"}, occupied=()), [])
+        self.assertEqual(self.orphaned({self.A: "other"}), [])
+
+    def test_if_it_cannot_be_looked_at_nothing_is_said(self):
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.A]), \
+                mock.patch.object(selfprotect, "_set_shape_why", mock.Mock(side_effect=RuntimeError("x"))):
+            self.assertEqual(selfprotect.secrets_orphaned(), [])
+
+
+class WhatDoctorSaysOfTheSet(unittest.TestCase):
+    def check(self, state, orphaned=()):
+        from arx.modules import doctor
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: {"secrets": state}), \
+                mock.patch.object(selfprotect, "secrets_orphaned", lambda: list(orphaned)):
+            return doctor.check_gate_secrets({})
+
+    def test_waiting_for_a_set_nobody_alive_holds(self):
+        from arx.modules import doctor
+        got = self.check("waiting", ["/sys/fs/bpf/arx-sec-5"])
+        self.assertEqual(got["status"], doctor.FAIL)
+        self.assertIn("arx-sec-5", got["detail"])
+        self.assertIn("nadie vivo", got["detail"])
+        self.assertIn("sudo arx account recover", got["fix"])
+        self.assertIn("reiniciar el servidor", got["fix"])
+
+    def test_waiting_for_the_guardian_as_before(self):
+        from arx.modules import doctor
+        got = self.check("waiting")
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertIn("guardián", got["detail"])
+
+    def test_unpinned_because_another_held_the_place(self):
+        from arx.modules import doctor
+        got = self.check("unpinned (PermissionError: [Errno 1] Operation not permitted: '/sys/fs/bpf/arx-sec-9')")
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertIn("otro proceso", got["detail"])
+        self.assertIn("ls -l /sys/fs/bpf", got["fix"])
+        got = self.check("unpinned (FileNotFoundError: [Errno 2] No such file or directory)")
+        self.assertIn("monta bpffs", got["fix"])
+
+
+class TheGuardianSaysWhoKeepsThem(unittest.TestCase):
+    def test_the_set_may_be_one_that_is_not_arx(self):
+        with mock.patch.object(selfprotect, "_try_handover", lambda st: "no-set"), \
+                mock.patch.object(selfprotect, "HANDOVER_GRACE_S", 0.0), \
+                mock.patch.dict(selfprotect._gate_seen, {}, clear=True):
+            got = selfprotect.secrets_handover({"started": 1.0})
+        self.assertEqual(got[0]["sev"], "crit")
+        self.assertIn("no es de Arx", got[0]["detail"])
+        self.assertIn("cuando el conjunto no es de Arx", got[0]["why"])
+        self.assertIn("12 palabras", got[0]["why"])
 
 
 if __name__ == "__main__":

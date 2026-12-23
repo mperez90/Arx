@@ -2248,13 +2248,36 @@ class N5OnlyTheRecordedSetFromTheRelay(unittest.TestCase):
     def test_the_gate_records_its_set(self):
         k = self.keeper()
         k.sec = mock.Mock(path=SET, pinned=True)
-        saved = []
-        k._persist_auth = lambda now=False: saved.append(dict(k.auth["set"]))
+        saved, disk = [], {}
+        k._persist_auth = lambda now=False: saved.append(dict(k.auth["set"])) or disk.update(rec=dict(k.auth["set"]))
         with mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 5}), \
+                mock.patch.object(selfprotect, "gate_record", lambda: disk.get("rec")), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
             k._record_set()
             k._record_set()
         self.assertEqual(saved, [{"name": "arx-sec-77", "ids": {"who": 5}, "boot": "b1"}])
+
+    def test_what_did_not_reach_the_disk_is_tried_again_and_not_at_every_pass(self):
+        k = self.keeper()
+        k.sec = mock.Mock(path=SET, pinned=True)
+        saved, disk, clock = [], {}, [1000.0]
+        k._persist_auth = lambda now=False: saved.append(1)
+        with mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 5}), \
+                mock.patch.object(selfprotect, "gate_record", lambda: disk.get("rec")), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            k._record_set()
+            self.assertEqual(len(saved), 1, "anotado en memoria; el disco no lo tiene")
+            k._record_set()
+            self.assertEqual(len(saved), 2, "otra vez, en la vuelta siguiente")
+            k._record_set()
+            self.assertEqual(len(saved), 2, "y no en cada vuelta: espera RECORD_RETRY_S")
+            clock[0] += selfprotect.RECORD_RETRY_S + 1
+            disk["rec"] = {"name": "arx-sec-77", "ids": {"who": 5}, "boot": "b1"}
+            k._record_set()
+            self.assertEqual(len(saved), 2, "ya en el disco: nada más")
+            k._record_set()
+        self.assertEqual(len(saved), 2)
 
 
 class ProbesAreNotAttempts(unittest.TestCase):
@@ -2628,8 +2651,16 @@ class RevGatepin8(unittest.TestCase):
         self.assertEqual(got[0]["sev"], "crit")
 
     def test_held_by_someone_alive_waits_without_events(self):
-        k, made = self.gate_with(None)
+        with mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):
+            k, made = self.gate_with(None)
         self.assertEqual((made, k.events, k.sec_state), ([], [], "waiting"))
+
+    def test_held_alive_but_not_the_recorded_one_is_not_waited_for(self):
+        """P1 (rev-pinancla): quien lo sujeta se lee de su propio «who»; sin ser el anotado, no se espera y se dice."""
+        with mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: "not the recorded set"):
+            k, made = self.gate_with(None)
+        self.assertEqual((len(made), k.sec_state), (1, "kernel"))
+        self.assertEqual((k.events[0]["action"], k.events[0]["why"]), ("self_set_not_arx", "not the recorded set"))
 
 
 class N6TheRelayPassesItsCounters(unittest.TestCase):
