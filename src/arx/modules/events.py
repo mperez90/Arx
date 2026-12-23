@@ -4,9 +4,8 @@ Hasta 0.0.9 todo iba por sondeo cada 30 s: un cambio en sudoers, cron o systemd 
 Aquí, inotify vigila los DIRECTORIOS de lo que vigila la integridad (nunca menos que el barrido) y el estado de dpkg;
 ante un cambio llama a `on_event(motivo)`, y guard adelanta el barrido. El barrido sigue: es la red de seguridad.
 
-Fuentes (`available()`): inotify (integridad), dpkg (fin de una transacción, por inotify en /var/lib/dpkg) y sdbus
-(señales de systemd por D-Bus: aún no, se dice). Sin inotify, o si una vigilancia no se pudo poner, se dice
-(`status`) y guard no alarga el barrido: degradar es volver al sondeo, nunca quedarse ciego.
+Fuentes (`available()`): inotify (integridad) y dpkg (fin de una transacción, por inotify en /var/lib/dpkg). Sin inotify,
+o si una vigilancia no se pudo poner, se dice (`status`) y guard no alarga el barrido: el sondeo de siempre lo mira todo.
 
 Cuidado con el ruido: en un directorio compartido (/etc, ~/.ssh) solo cuentan los nombres vigilados; en uno propio de
 la configuración (sudoers.d, cron.d, las unidades de systemd) cuenta cualquiera. Un directorio que aún no existe se
