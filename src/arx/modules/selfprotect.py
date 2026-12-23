@@ -5731,6 +5731,11 @@ class Keeper:
         fichero vigilado que el gate tiene avalado. De lo desconocido se conserva lo sellado de antes (nunca se sella una
         marca)."""
         old = getattr(self, "sealed", None) or {}
+        waiting = getattr(self, "_auth_recheck", None)
+        if isinstance(waiting, dict):
+            # A1: con el estado aún sin comprobar se vuelve a sellar lo que dejó el gate de antes, no lo de ahora (lo
+            # tomado del disco sin aflojar es provisional hasta comprobarlo)
+            return {k: waiting[k] for k in ("accounts_photo", "photos") if k in waiting}
         if not getattr(self, "_seal_ready", False):
             # al arrancar, hasta comparar el disco con lo sellado no se sella nada nuevo (lo del disco aún no está avalado)
             return {k: old[k] for k in ("accounts_photo", "photos") if k in old}

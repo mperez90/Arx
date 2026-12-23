@@ -146,6 +146,17 @@ class TheGateWaitingForTheTPM(_Waiting):
             T.set_budget(30.0)
             self.assertEqual(T.retry_budget(), 10.0)                     # nunca más que el de siempre
 
+    def test_meanwhile_what_it_seals_is_what_the_gate_before_left(self):
+        self.start()
+        self.k.close()
+        before = json.loads((config.state_dir() / "gate-auth.json").read_text())
+        T._keys.clear()
+        self.net.down = True
+        self.start()
+        sealed = self.k._sealed_memory()
+        self.assertEqual(sealed.get("photos"), before.get("photos"))                # no lo provisional de ahora
+        self.assertEqual(sealed.get("accounts_photo"), before.get("accounts_photo"))
+
     def test_the_watcher_waits_for_the_check_before_telling(self):
         self._restart_silent()
         t0 = time.monotonic()

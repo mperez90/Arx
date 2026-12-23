@@ -886,6 +886,8 @@ def _nv_seen() -> int | None:
     """El valor del contador de Arx sin crearlo: 0 si nunca se creó; None si el TPM no contesta ahora. ¿Ya selló Arx en
     esta máquina?"""
     c = _nv["counter"] or _nv_raw()   # el que ya usa este proceso, si lo hay
+    if not c.device:
+        return 0                      # sin dispositivo no hay contador que leer (ni que Arx haya podido crear)
     try:
         rc, _ = c._xfer(c._cmd(TPM_ST_NO_SESSIONS, CC_NV_READPUBLIC, struct.pack(">I", c.index)))
         if rc & 0xFF == RC_HANDLE:

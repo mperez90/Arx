@@ -76,6 +76,9 @@ class _WithTPM(unittest.TestCase):
         self.tpm = tpm = FakeTPM()
 
         class Counter(tpmseal.NVCounter):
+            def __init__(self, index=tpmseal.NV_INDEX, device=None):
+                super().__init__(index, device or "/dev/fake-tpm")
+
             def _xfer(self, cmd):
                 return tpm.xfer(cmd)
         self.counter = Counter(device="/dev/fake-tpm")
@@ -123,6 +126,11 @@ class TheTPMSaysWhetherArxWasHereBefore(_WithTPM):
         self.assertEqual(tpmseal.state_missing(selfprotect.GATE_SEAL), "unavailable")
         with mock.patch.object(tpmseal.NVCounter, "_xfer", mock.Mock(side_effect=OSError("busy"))):
             self.assertIsNone(tpmseal._nv_seen())
+
+    def test_without_a_device_there_is_no_counter_to_read(self):
+        with mock.patch.object(tpmseal.NVCounter, "__init__", lambda c, index=0, device=None: (
+                setattr(c, "index", tpmseal.NV_INDEX), setattr(c, "device", None), setattr(c, "_lock", None))[0]):
+            self.assertEqual(tpmseal._nv_seen(), 0)
 
     def test_with_the_owner_password_set_nothing_is_defined_and_nothing_is_forged(self):
         real = self.tpm.xfer
