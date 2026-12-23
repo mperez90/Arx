@@ -2553,7 +2553,7 @@ class Keeper:
         núcleo si el núcleo debe guardarlo, y el inodo se mira en cada repaso (uno cambiado o borrado se reescribe).
         Nada mientras el disco reposa (un apagado, o sus directorios aún sin volver a montarse): un fichero que ya no se ve
         porque se desmontó no es uno cambiado, y en su lugar no se escribe; se mira otra vez cuando vuelve el disco."""
-        if self.totp_wait or config.disk_resting():
+        if self.totp_wait or config.disk_resting() or getattr(self, "_exiting", False):
             return
         if self._secrets_expected() and self.sec is None:
             return
@@ -2580,6 +2580,8 @@ class Keeper:
         núcleo ANTES de escribir nada, y se renombra encima. Verificación de e8f946b: el de antes no se libera hasta que
         el núcleo deja de guardarlo (un enlace aparte; set_files con el nuevo; y entonces se borra): un inodo guardado
         que el sistema de ficheros reutiliza deja a otro fichero cualquiera sin poder abrirse."""
+        if getattr(self, "_exiting", False):
+            return False
         path = _totp_path()
         tmp = path.with_name(f".{TOTP_FILE}.{os.getpid()}.tmp")
         old = path.with_name(f".{TOTP_FILE}.{os.getpid()}.old")
@@ -2961,10 +2963,13 @@ class Keeper:
         if listed:
             return (*ino, listed[0])         # G2: lo que ya lista el conjunto (no se pone 0 encima de su generación)
         gen = 0
-        try:
-            fd = os.open(_totp_path(), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-        except OSError:
-            fd = None
+        fd = None
+        with self.__dict__.setdefault("_files_lock", threading.Lock()):
+            if not getattr(self, "_exiting", False):
+                try:
+                    fd = os.open(_totp_path(), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+                except OSError:
+                    fd = None
         if fd is not None:
             from arx.modules import bpflsm
             try:
@@ -3008,8 +3013,13 @@ class Keeper:
             return
         fd = None
         try:
-            fd = os.open(_totp_path(), O_NO_ACCESS | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) |
-                         getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+            with self.__dict__.setdefault("_files_lock", threading.Lock()):
+                if getattr(self, "_exiting", False):
+                    # se va: ya no está registrado (o lo deja ahora), y abrirlo lo negaría el núcleo como ajeno
+                    c.sendall(b'{"ok": false, "why": "leaving"}\n')
+                    return
+                fd = os.open(_totp_path(), O_NO_ACCESS | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) |
+                             getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
             socket.send_fds(c, [b'{"ok": true}\n'], [fd])
         except OSError as e:
             c.sendall((json.dumps({"ok": False, "why": f"proof: {getattr(e, 'errno', '?')}"}) + "\n").encode())
@@ -3300,7 +3310,8 @@ class Keeper:
 
     def _load_held(self) -> None:
         """Ya con acceso: lo del fichero, por encima de lo de secrets.json (como al arrancar con `prefer_held`)."""
-        if not self.totp_wait or self.totp_wait_why in ("replaced", "unchecked", "unverified"):
+        if not self.totp_wait or self.totp_wait_why in ("replaced", "unchecked", "unverified") or \
+                getattr(self, "_exiting", False):
             return
         if getattr(self, "_totp_key", None) is None and getattr(self, "_totp_key_retry", False):
             self._totp_key = totp_data_key(create=False)   # U2: con el conjunto ya, tpm-auth.key se deja leer
@@ -3385,7 +3396,12 @@ class Keeper:
     def leave_secrets(self, reason: str | None = None) -> None:
         """Al irse (o al apagar la protección): según la razón, quita el conjunto, deja su registro (y vacante si no
         queda nadie) o lo deja como está (una parada sin razón: sigue guardado y ocupado). Una vez: al parar lo llama
-        el `finally` del gate y, si la parada pasa de su tope, también su vigía (gate._leave_secrets_before_exit)."""
+        el `finally` del gate y, si la parada pasa de su tope, también su vigía (gate._leave_secrets_before_exit).
+        Sin razón es la salida del gate: desde aquí nada suyo abre el fichero de los secretos (_exiting), que el núcleo
+        ya no le dejaría abrir sin registro y lo contaría como un intento ajeno."""
+        if reason is None:
+            with self.__dict__.setdefault("_files_lock", threading.Lock()):
+                self._exiting = True
         if self.sec is None:
             return
         with self.__dict__.setdefault("_leaving", threading.Lock()):
@@ -3434,6 +3450,8 @@ class Keeper:
             elif reason in ("window", "package"):
                 me = self._me()
                 from arx.modules import bpflsm
+                with contextlib.suppress(OSError):   # aún registrado: lo que este gate intente ya sin registro, suyo
+                    sec.anchor_put(bpflsm.ANCHOR_GATE_LEFT, me[0], me[1], time.time(), bytes(32), only=True)
                 sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
         except OSError:
             pass
@@ -5102,6 +5120,25 @@ class Keeper:
         except OSError:
             return False
 
+    def _gates_that_left(self, now: float | None = None) -> set:
+        """Los pid de los gates que dejaron su registro en este conjunto al irse (ANCHOR_GATE_LEFT: el mapa de las anclas
+        solo lo escribe quien está registrado) hace menos de GATE_LEFT_S y que siguen siendo ese mismo proceso (su
+        comienzo). Uno que ya no vive no cuenta: ese pid pudo ser de otro después (lo suyo, como siempre, se dice)."""
+        from arx.modules import bpflsm
+        now = time.time() if now is None else now
+        out = set()
+        try:
+            anchors = self.sec.anchors()
+        except (OSError, AttributeError):
+            return out
+        for (kind, pid, ticks), (at, _digest) in anchors.items():
+            if kind != bpflsm.ANCHOR_GATE_LEFT or not 0 <= now - at < GATE_LEFT_S:
+                continue
+            st = _stat(pid)
+            if st is not None and st[1] == ticks:
+                out.add(pid)
+        return out
+
     def poll(self) -> list[dict]:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
         from arx.modules import bpflsm
@@ -5123,6 +5160,7 @@ class Keeper:
             except OSError:
                 got = []
             guard = _main_pid("arx.service") if got else None
+            left = self._gates_that_left() if got else set()
             # revisión R3: las sondas del guardián antes de irse (las trae el relevo) se descuentan una vez, la primera
             # vez que se lee lo acumulado, y la lista se vacía: un pid que se vuelva a ocupar no queda sin aviso
             probes, self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()), set()
@@ -5140,6 +5178,11 @@ class Keeper:
                     continue        # y el propio gate, al arrancar antes del relevo (espera; no es un intento)
                 if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK) and a["sender"] == os.getpid():
                     continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos
+                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.ARXFILE_MARK) and a["sender"] in left:
+                    # el gate anterior, aún el mismo proceso, ya sin registro al irse (lo anotó él, registrado aún): se
+                    # cuenta en el estado sin avisar
+                    self.left_gate_tries = int(getattr(self, "left_gate_tries", 0) or 0) + int(a.get("n") or 1)
+                    continue
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
@@ -5635,6 +5678,7 @@ class Keeper:
                                          and self.sec.lists(*self.totp_inode)),
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
+                     "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      "secrets_set": self.sec.path if self.sec is not None else None,
                      "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})
                      if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,
@@ -6694,7 +6738,8 @@ class Keeper:
             self._persist_auth()
             w.update(sig=sigs, since=0.0)   # C2: la firma de los bytes adoptados (lo no declarado, a volver a mirar)
             _announced(w)
-            if self.totp_wait and g and g.get("factor") == "seed" and g["account"] in renewed:
+            if self.totp_wait and g and g.get("factor") == "seed" and g["account"] in renewed and \
+                    not getattr(self, "_exiting", False):
                 self._abandon_locked(g["account"])   # rehizo su código con sus 12 palabras: salida sin reiniciar
             if refused:
                 self._event("self_state_tampered", file="accounts", what=refused[:12], by=g["account"] if g else None)
@@ -9586,6 +9631,7 @@ TPM_KEEP_MAX_S = 600.0    # lo de antes de una actualización que PID 1 sigue us
                           # llega en segundos, en el postinst de systemd)
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
+GATE_LEFT_S = 120.0        # lo que el gate anterior intente ya sin registro al irse, suyo durante esto
 AUTH_RECHECK_S = 10.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 10 s (con el TPM
 #                            que no contesta, tpmseal no le vuelve a preguntar en BUSY_TTL_S: lo de en medio no espera)
 AUTH_HANDOVER_S = 60.0     # U2: lo que se espera el conjunto que le deja leer tpm-auth.key antes de decir que no se

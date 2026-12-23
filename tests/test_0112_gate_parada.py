@@ -208,6 +208,113 @@ class TheGateSaysItIsAlive(unittest.TestCase):
         selfprotect.Keeper.alive(SimpleNamespace(sg=None))
 
 
+class NothingOfTheGateOpensTheSecretsAsItLeaves(unittest.TestCase):
+    """Lab de cgvista2: al parar, el gate viejo abría el fichero de los secretos ya sin registro en su conjunto, el núcleo
+    se lo negaba y salía como un intento ajeno. Desde que se va (leave_secrets sin razón), nada suyo lo abre."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d}),):
+            p.start()
+            self.addCleanup(p.stop)
+        (selfprotect._totp_path()).write_text("{}")
+        self.opened = []
+        real = os.open
+
+        def opening(path, flags, *a, **k):
+            if str(path) == str(selfprotect._totp_path()):
+                self.opened.append(flags)
+            return real(path, flags, *a, **k)
+        p = mock.patch.object(selfprotect.os, "open", opening)
+        p.start()
+        self.addCleanup(p.stop)
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec, k.totp_inode, k.totp_wait, k.totp_wait_why = None, (1, 2), True, "kernel"
+        k.ops, k.proof_sets = ("relay_proof",), ["/sys/fs/bpf/arx-sec-1"]
+        self.k = k
+
+    def test_after_leaving_it_opens_nothing(self):
+        self.k.leave_secrets()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        with mock.patch.object(selfprotect, "set_fd_guarded", lambda p: True):
+            self.k._relay_proof(b)
+        self.assertEqual(json.loads(a.recv(4096).decode()), {"ok": False, "why": "leaving"})
+        self.assertEqual(self.k._totp_guard_key(), (1, 2, 0))
+        self.k._load_held()
+        self.assertTrue(self.k.totp_wait)
+        self.assertFalse(self.k._write_totp({}))
+        self.assertEqual(self.opened, [])
+
+    def test_while_it_stays_the_proof_opens_the_file(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        with mock.patch.object(selfprotect, "set_fd_guarded", lambda p: True), \
+                mock.patch.object(selfprotect.socket, "send_fds", lambda c, msgs, fds: c.sendall(msgs[0])):
+            self.k._relay_proof(b)
+        self.assertNotEqual(json.loads(a.recv(4096).decode()).get("why"), "leaving")
+        self.assertEqual(len(self.opened), 1)                  # lo intenta (O_NO_ACCESS: solo en Linux)
+
+    def test_turning_the_protection_off_is_not_leaving(self):
+        self.k.leave_secrets("off")
+        self.assertFalse(getattr(self.k, "_exiting", False))
+
+
+class WhatThePreviousGateTriedAsItLeftIsItsOwn(unittest.TestCase):
+    """Lo que el gate anterior intentara ya sin registro al irse, mientras siga siendo ese proceso (lo anotó él en el
+    conjunto, registrado aún: ANCHOR_GATE_LEFT), se cuenta sin avisar; otro proceso con ese pid, uno que ya no vive (el
+    pid pudo ser de otro), o pasado GATE_LEFT_S, se dice como siempre."""
+    OLD, TICKS = 4242, 777
+
+    def keeper(self, anchors):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sg = k.mg = k.kc = None
+        k.events, k.lock = [], selfprotect.threading.Lock()
+        k.sec = SimpleNamespace(
+            attempts=lambda: [{"sender": self.OLD, "sig": bpflsm.SECRET_MARK, "n": 1, "target": 9, "comm": "python3"}],
+            anchors=lambda: anchors)
+        return k
+
+    def denied(self, anchors, alive=None):
+        k = self.keeper(anchors)
+        with mock.patch.object(selfprotect, "_stat", lambda pid: alive if pid == self.OLD else None), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit: None), \
+                mock.patch.object(selfprotect, "_exe", lambda pid: None), \
+                mock.patch.object(selfprotect, "_comm", lambda pid: "python3"):
+            got = [e for e in k.poll() if e["action"] == "self_denied"]
+        self.counted = getattr(k, "left_gate_tries", 0)
+        return got
+
+    def test_the_gate_that_left_is_counted_without_a_notice(self):
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (time.time() - 3, bytes(32))}
+        self.assertEqual(self.denied(mine, alive=(1, self.TICKS)), [])             # aún se está yendo
+        self.assertEqual(self.counted, 1)
+
+    def test_it_says_so_while_still_registered(self):
+        order = []
+        sec = SimpleNamespace(anchor_put=lambda kind, aux, aid, at, digest, only=False: order.append(("anchor", kind)),
+                              vacate=lambda who: order.append(("vacate", who[1])), close=lambda: order.append("close"))
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        with mock.patch.object(selfprotect.Keeper, "_leave_to_guard", lambda self, sec: None), \
+                mock.patch.object(selfprotect.Keeper, "_me", lambda self: (4242, 777)):
+            k._leave_held(sec, "window")
+        self.assertEqual(order, [("anchor", bpflsm.ANCHOR_GATE_LEFT), ("vacate", bpflsm.ROLE_GATE), "close"])
+
+    def test_anyone_else_still_is(self):
+        mine = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (time.time() - 3, bytes(32))}
+        self.assertEqual(len(self.denied({})), 1)
+        self.assertEqual(len(self.denied(mine)), 1)                                  # ya no vive: pudo ser otro
+        self.assertEqual(self.counted, 0)
+        self.assertEqual(len(self.denied(mine, alive=(1, self.TICKS + 1))), 1)     # otro proceso con ese pid
+        old = {(bpflsm.ANCHOR_GATE_LEFT, self.OLD, self.TICKS): (time.time() - selfprotect.GATE_LEFT_S - 1, bytes(32))}
+        self.assertEqual(len(self.denied(old)), 1)
+        other = {(bpflsm.ANCHOR_PURGE_HANDOFF, self.OLD, self.TICKS): (time.time(), bytes(32))}
+        self.assertEqual(len(self.denied(other)), 1)
+
+
 class TheLimitsSystemdReapplies(unittest.TestCase):
     """Los topes de las unidades de Arx (ROLE_LIMITS): pid 1 solo cuando puede con Arx (la ventana, un apagado, el
     guardián colgado). Los de los cgroups de encima (ROLE_SLICE_LIMITS): pid 1 siempre."""
