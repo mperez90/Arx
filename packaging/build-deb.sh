@@ -73,6 +73,13 @@ printf '%s\n' "# Arx: no instalar un Arx anterior sin el permiso de una cuenta (
   "post-invoke=test ! -x /usr/bin/arx || ! { test -e /dev/tpmrm0 || test -e /dev/tpm0; } || timeout -k 5 130 /usr/bin/arx protect tpm-sync || true" \
   > "$PKG/etc/dpkg/dpkg.cfg.d/arx"
 chmod 0644 "$PKG/etc/dpkg/dpkg.cfg.d/arx"
+# needrestart, tras actualizar bibliotecas, reiniciaría los servicios de Arx; con la autoprotección esa parada se niega.
+# Arx los vuelve a arrancar él mismo con su actualización (preinst y postinst): needrestart no los toca
+mkdir -p "$PKG/etc/needrestart/conf.d"
+printf '%s\n' "# Arx: its services restart with Arx's own updates; needrestart leaves them alone (with Arx's" \
+  "# self-protection on, a restart from here would be refused)." \
+  '$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\.service$)} = 0;' > "$PKG/etc/needrestart/conf.d/50-arx.conf"
+chmod 0644 "$PKG/etc/needrestart/conf.d/50-arx.conf"
 
 # lo que ocupa en KiB, sin depender del sistema de ficheros de quien construye (du cuenta bloques: 05-A7)
 INSTALLED_KB="$(python3 -c 'import os,sys; print(sum((os.lstat(os.path.join(d, f)).st_size + 1023) // 1024 for d, _, fs in os.walk(sys.argv[1]) for f in fs) + 1)' "$PKG")"
@@ -129,15 +136,7 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
   # fsnotify_destroy_group, y detrás sudo y systemctl) si alguien esperaba su respuesta a una apertura. Desde esas
   # versiones lo para packaging/gate-rescue.py (aquí en base64: el paquete nuevo aún no está en el disco), que contesta
   # por él o, si no puede, mata solo a quien lo retiene y lo anota.
-  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
-  if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
-     && $TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
-@ARX_GATE_RESCUE@
-ARXRESCUE
-  then :
-  else
-    systemctl stop arx-gate.service 2>/dev/null || true
-  fi
+  guard_left=0
   state=$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "$state" in
     inactive|failed)
@@ -170,8 +169,30 @@ ARXRESCUE
       fi
       # stop es síncrono: si ExecStopPost no la consumió (auto-restart), no puede tragarse una parada posterior.
       rm -f /run/arx/planned-stop
+      guard_left=1
       ;;
   esac
+  # El gate, después del guardián: el guardián que se va por esta transacción (la versión firmada, o el permiso de una
+  # cuenta) se lo dice al gate, que se va por la misma. Con la autoprotección puesta y sin eso (el guardián no corría),
+  # solo con la ventana (arx protect unlock, que quita el drop-in): sin ella no se sustituye Arx bajo un gate en marcha.
+  GD=/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+  if [ -f "$GD" ]; then
+    if [ "$guard_left" != 1 ] && [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
+      echo "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock" >&2
+      exit 1
+    fi
+    rm -f "$GD"
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
+  if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
+     && $TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
+@ARX_GATE_RESCUE@
+ARXRESCUE
+  then :
+  else
+    systemctl stop arx-gate.service 2>/dev/null || true
+  fi
 fi
 exit 0
 EOF
@@ -279,7 +300,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \
         /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \
         /etc/audit/rules.d/50-arx.rules
-      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d 2>/dev/null || true
+      rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
       rm -f /var/lib/arx/dns_early.json
       systemctl daemon-reload 2>/dev/null || true
     fi
