@@ -273,6 +273,12 @@ class Services(unittest.TestCase):
         with mock.patch.object(beacon, "_bad_reputation", lambda ip: True):
             found, learn = self.look(True)
         self.assertEqual(([f["sev"] for f in found], learn), (["high"], []))
+        # ni aunque el servicio ya hablara con ella
+        key = f"tcp|{profile._net_of('93.184.216.10')}|443"
+        before = subject("nginx.service", dest={key: {"first": iso(NOW - 9 * DAY), "n": 4}})
+        with mock.patch.object(beacon, "_bad_reputation", lambda ip: True):
+            found, learn = self.look(True, subjects={WEB: before}, since=NOW - DAY)
+        self.assertEqual(([f["sev"] for f in found], learn), (["high"], []))
 
     def test_one_notice_per_service_and_one_accept_for_all(self):
         ips = ["93.184.216.10", "93.184.217.10", "93.184.218.10"]

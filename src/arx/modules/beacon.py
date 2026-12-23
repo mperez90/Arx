@@ -910,6 +910,9 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r, ey
     strong = bad or (literal and not (unit and learning))
     period = r["period"]
     shown = r.get("shown") or (", ".join(rotating) if rotating else dst)
+    name = _dest_name(ip)
+    if unit and name != ip and name not in shown:
+        shown = f"{name} ({shown})"   # de un servicio, su nombre delante: es lo que se reconoce y lo que se acepta
     return {
         "sev": "high" if strong else "med", "kind": "beacon", "set": SET_KEY, "item": item,
         "detail": tr("{who} connects to {ip}:{port} every {p} s or so ({n} times, {t} of 3 tests)", who=label,
