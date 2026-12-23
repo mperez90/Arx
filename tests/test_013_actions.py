@@ -1251,14 +1251,37 @@ class Retention(Isolated):
 
     def test_the_size_cap_removes_the_oldest_day_and_says_so(self):
         self.fill(4)
+        sent = []
         with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": 90,
                                                                     "max_bytes": 3000}):
-            actionlog.retention_tick({}, now=T0 + 4 * DAY, notify_send=lambda t: None)
+            actionlog.retention_tick({}, now=T0 + 4 * DAY, notify_send=sent.append)
         st = actionlog.load_chain()
         self.assertTrue(st["removed"])
         self.assertEqual(st["removed"][0]["how"], "size_cap")
         self.assertTrue(actionlog.verify()["ok"])
-        self.assertEqual(self.recorded[-1]["sev"], "med")
+        self.assertIn("actions_removed", [r["kind"] for r in self.recorded])
+        self.assertTrue(any("quitó" in t and "no habían llegado" in t for t in sent), sent)   # never silently
+
+    def test_the_size_cap_is_told_in_advance_at_80_percent(self):
+        self.fill(3)
+        actionlog.retention_tick({}, now=T0 + 3 * DAY, notify_send=lambda t: None)   # the last day closes first
+        size = actionlog.status({}, now=T0 + 3 * DAY)["bytes"]
+        sent = []
+        cap = int(size / 0.85)
+        with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": 90,
+                                                                    "max_bytes": cap}):
+            actionlog.retention_tick({}, now=T0 + 3 * DAY, notify_send=sent.append)
+            actionlog.retention_tick({}, now=T0 + 3 * DAY + 60, notify_send=sent.append)
+        warn = [t for t in sent if "tope" in t]
+        self.assertEqual(len(warn), 1, sent)                # once, not every sweep
+        self.assertIn("aunque no haya llegado a su plazo", warn[0])
+        self.assertEqual(actionlog.load_chain().get("removed") or [], [])     # warned, nothing removed yet
+        self.assertEqual([r["kind"] for r in self.recorded if r["kind"] == "actions_size_warning"],
+                         ["actions_size_warning"])
+        with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": 90,
+                                                                    "max_bytes": size * 4}):
+            actionlog.retention_tick({}, now=T0 + 3 * DAY + 120, notify_send=sent.append)
+        self.assertNotIn("cap_warned", actionlog.load_state().get("retention", {}))   # rearmed below 70 %
 
     def test_the_settings_are_bounded(self):
         self.assertEqual(actionlog.settings({"actions": {"retention_days": 1}})["retention_days"], 7)

@@ -390,7 +390,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "accepted", "account_kept_locked",
     # 0.1.3 (F2): the per-account action log (its own lines and what it leaves in the incident log)
     "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_expired", "actions_overflow",
-    "actions_removed", "actions_retention", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
+    "actions_removed", "actions_retention", "actions_size_warning", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

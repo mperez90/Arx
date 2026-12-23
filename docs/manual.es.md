@@ -861,7 +861,8 @@ con líneas nuevas, la cabeza de la cadena (solo su número de línea y su hash)
 testigo. `arx users actions --verify` lo comprueba todo. Nada del registro sale del servidor salvo que lo exportes.
 
 **Plazo.** 90 días por defecto (`actions.retention_days`, de 7 a 3650), con un tope de tamaño que protege el disco
-(`actions.max_mb`, 256 MiB). Cada 8 días Arx te recuerda por tus canales que lo más antiguo se borrará, para que puedas
+(`actions.max_mb`, 256 MiB): al 80 % Arx te dice qué día se iría primero, para que lo subas o saques lo vencido, y si un
+día tiene que irse te lo vuelve a decir, con si había llegado a su plazo. Cada 8 días Arx te recuerda por tus canales que lo más antiguo se borrará, para que puedas
 guardarlo más tiempo con `arx users retention --days N`. Cuando un día llega al plazo, Arx no borra nada por su cuenta:
 te avisa, y `arx users expired` te pregunta qué hacer con él:
 
@@ -1504,7 +1505,7 @@ Las claves:
 | Clave | Valores | Por defecto | Qué hace |
 |---|---|---|---|
 | `actions.enabled` | true / false | true | registrar lo que hace cada cuenta en el servidor (5.1.4) |
-| `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: pasado, se va el día más antiguo, y queda registrado |
+| `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: Arx avisa al 80 %; pasado, se va el día más antiguo, Arx vuelve a avisar y queda registrado |
 | `actions.retention_days` | 7–3650 | 90 | días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar (5.1.4) |
 | `accounts.require_key` | true / false | false (true en una instalación nueva) | lo crítico pide a todas las cuentas la firma de una llave; una cuenta sin llave no hace nada crítico hasta que da de alta una (7.12) |
 | `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores |

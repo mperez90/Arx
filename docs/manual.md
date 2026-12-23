@@ -845,7 +845,8 @@ witness keeps. `arx users actions --verify` checks all of it. Nothing of the log
 it.
 
 **Retention.** 90 days by default (`actions.retention_days`, from 7 to 3650), with a size cap that protects the disk
-(`actions.max_mb`, 256 MiB). Every 8 days Arx reminds you on your channels that what is older will be deleted, so you
+(`actions.max_mb`, 256 MiB): at 80 % of it Arx tells you which day would go first, so you can raise it or take out what
+expired, and if a day has to go it tells you again, saying whether it had reached its retention. Every 8 days Arx reminds you on your channels that what is older will be deleted, so you
 can keep it longer with `arx users retention --days N`. When a day reaches the retention, Arx deletes nothing on its
 own: it tells you, and `arx users expired` asks what to do with it:
 
@@ -1488,7 +1489,7 @@ The keys:
 | Key | Values | Default | What it does |
 |---|---|---|---|
 | `actions.enabled` | true / false | true | record what each account does on the server (5.1.4) |
-| `actions.max_mb` | 16–65536 | 256 | size cap of the account action log, in MiB: past it, the oldest day goes, and that is recorded |
+| `actions.max_mb` | 16–65536 | 256 | size cap of the account action log, in MiB: Arx tells you at 80 %; past it, the oldest day goes, Arx tells you again and that is recorded |
 | `actions.retention_days` | 7–3650 | 90 | days the account action log keeps; Arx reminds you every 8 days and asks before deleting (5.1.4) |
 | `accounts.require_key` | true / false | false (true in a new install) | what is critical asks every account for a key's signature; an account without a key does nothing critical until it enrolls one (7.12) |
 | `ai.anonymize` | true / false | false | account names, host name and internal IPs go to the model as tokens |
