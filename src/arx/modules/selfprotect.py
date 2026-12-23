@@ -2320,6 +2320,7 @@ class _nolock:
 FCAPS_STATE = "kcover-fcaps.json"
 RUNTIMES_STATE = "kshield-runtimes.json"   # verificación de dd5b203: los runtimes aprendidos por self_clone
 KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que quedó cargado ya no manda descargarlo
+KDUMP_READY_S = 5.0         # lo que espera, al empezar, a poder reconocer al kdump de la distribución
 CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que lo cuente quien vio la llamada
 
 
@@ -5694,15 +5695,20 @@ class Keeper:
         from arx.modules.selfprofile import section
         try:
             until, mw = self.mod_unlocked_until, self.__dict__.get("mod_window") or {}
+            kexec = bool(settings(self.cfg)["enabled"] or self.sg is not None)
+            with section("modules.kdump"):
+                try:
+                    self._sync_kdump(mode, kexec)
+                except Exception as e:  # noqa: BLE001 - sin reconocerlo, kdump pide la ventana; lo demás sigue
+                    self.kdump_why = f"{type(e).__name__}: {str(e)[:200]}"
+                    vitals.swallowed("selfprotect.Keeper._sync_modules", e)
             with section("modules.set"):
                 # 0.1.2: con la autoprotección puesta, kexec pide la ventana a todos, también a un servicio; y la
                 # ventana es de la sesión que la abrió
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
                             time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0,
-                            kexec=bool(settings(self.cfg)["enabled"] or self.sg is not None),
+                            kexec=kexec and self._kexec_ready(),
                             kdump=self.kdump_turn(), session=(mw.get("loginuid"), mw.get("ses")) if mw else None)
-            with section("modules.kdump"):
-                self._sync_kdump(mode)
             with section("modules.procs"):
                 self.mg.protect(arx_procs() if procs is None else procs)
             with section("modules.fds"):
@@ -5772,12 +5778,27 @@ class Keeper:
     def kdump_event(self, action: str, **extra) -> None:
         self._event(action, **extra)
 
-    def _sync_kdump(self, mode: str) -> None:
-        """Quien reconoce al kdump de la distribución, mientras haga falta: con la autoprotección puesta y memoria
-        reservada para un kernel de volcado. Y lo que se mira de los dos kernels preparados."""
+    def _kexec_ready(self) -> bool:
+        """¿Se pide ya la ventana a todos para un kernel de kexec? Al empezar, cuando el gate ya puede reconocer al kdump de
+        la distribución, que arranca a la vez que él: como mucho, KDUMP_READY_S después. Y ya no se vuelve atrás."""
+        from arx.modules import modguard
+        loaded, turn = modguard.crash_kernel()[0], self.kdump_turn()
+        if loaded and turn:
+            self.kdump_done()                        # cargó antes de que el gate mirase: esa fue la vez de este arranque
+        if not self.__dict__.get("kexec_on"):
+            now = time.monotonic()
+            since = self.__dict__.setdefault("kexec_since", now)
+            wait = self.__dict__.get("kd") is not None and loaded is False and \
+                (self.__dict__.get("sec") is None or (turn and not self.__dict__.get("kd_ready")))
+            self.kexec_on = not wait or now - since >= KDUMP_READY_S
+        return self.kexec_on
+
+    def _sync_kdump(self, mode: str, kexec: bool) -> None:
+        """Quien reconoce al kdump de la distribución, mientras haga falta: con la autoprotección puesta (`kexec`) y
+        memoria reservada para un kernel de volcado. Y lo que se mira de los dos kernels preparados."""
         from arx.modules import kdumpid
         kd = self.__dict__.get("kd")
-        want = mode == "enforce" and self.mg.kexec_all is True and self.mg.kdump_ready
+        want = mode == "enforce" and kexec and self.mg.kdump_ready
         if kd is not None and (not want or kd.stop_ev.is_set()):
             kd.stop()
             self.kdump_why = kd.why
@@ -5790,6 +5811,7 @@ class Keeper:
             else:
                 self.kdump_why, kd = kd.why, None
                 self.retry["kdump"].failed()
+        self.kd_ready = kd is not None and kd.ready.is_set()     # antes de leer sus ejecutables: listo es con ellos puestos
         keys = set(kd.exes.values()) if kd is not None else set()
         if keys != getattr(self.mg, "exe_keys", set()):
             self.mg.kexec_exe(keys)

@@ -527,6 +527,34 @@ class Reader(Case):
         self.w._event(kd.FAN_OPEN_PERM, 7, 30)                           # ya tiene respuesta: lo demás, al momento
         self.assertEqual(self.answered, [5, 6, 7])
 
+    def test_the_one_that_was_already_running(self):
+        """El kexec que abrió sus ficheros antes de las marcas se comprueba igual; el gate no está listo hasta entonces."""
+        seen = []
+        self.patch(kd.os, "listdir", lambda p: ["1", "30", "40", "self"])
+        self.patch(self.w, "_mark_all", lambda: True)
+        self.patch(self.w, "refresh_exes", lambda: None)
+        self.patch(self.w, "_adopt_first", lambda: None)
+
+        def load(job):
+            seen.append((job["key"], self.w.ready.is_set()))
+            self.w.stop_ev.set()
+        self.patch(self.w, "_load", load)
+        self.w._work_loop()
+        self.assertEqual(seen, [((30, 300), False)])
+        self.assertTrue(self.w.ready.is_set())
+        self.assertEqual(self.w.held, {})
+
+    def test_ready_before_waiting_for_it_to_end(self):
+        w, seen = self.w, []
+        w.gate.kdump_grant = lambda *a: seen.append("granted")
+        w.gate.kdump_drop = lambda *a: seen.append("dropped")
+        self.patch(w, "judge", lambda pid, start, leases: {"unit": "u", "kernel": "k", "initrd": "i", "exe": "e",
+                                                            "ids": [(1, 2), (3, 4)], "window": False})
+        self.patch(w, "_until_done", lambda *a: seen.append(w.ready.is_set()))
+        w.held[(30, 300)] = {"op": "load", "key": (30, 300), "fds": [], "at": 0.0}
+        w._load(w.held[(30, 300)])
+        self.assertEqual(seen, ["granted", True, "dropped"])
+
     def test_not_for_ever(self):
         self.w._event(kd.FAN_OPEN_PERM, 5, 30)
         self.w._overdue(time.monotonic() + kd.HOLD_S - 1)
@@ -704,29 +732,56 @@ class Keeper(Case):
 
             def __init__(self, gate):
                 made.append(self)
-                self.stop_ev, self.stopped = threading.Event(), False
+                self.stop_ev, self.ready, self.stopped = threading.Event(), threading.Event(), False
 
             def start(self):
                 return True
 
             def stop(self):
                 self.stopped = True
-        mg = mock.Mock(kexec_all=True, kdump_ready=True, exe_keys=set())
+        mg = mock.Mock(kdump_ready=True, exe_keys=set())
         k = self.keeper(mg=mg, retry={"kdump": selfprotect.Backoff()})
         with mock.patch.object(kd, "Watch", Fake), mock.patch.object(kd, "present", lambda: here[0]), \
                 mock.patch.object(m, "crash_kernel", lambda: (False, True)):
             here = [False]
-            k._sync_kdump("enforce")
+            k._sync_kdump("enforce", True)
             self.assertEqual(made, [])
             here[0] = True
-            k._sync_kdump("enforce")
-            k._sync_kdump("enforce")
-            self.assertEqual(len(made), 1)
+            k._sync_kdump("enforce", True)
+            self.assertFalse(k.kd_ready)
+            made[0].ready.set()
+            k._sync_kdump("enforce", True)
+            self.assertEqual((len(made), k.kd_ready), (1, True))
             mg.kexec_exe.assert_called_once_with({b"k"})
-            mg.kexec_all = False                                        # sin la autoprotección
-            k._sync_kdump("enforce")
+            k._sync_kdump("enforce", False)                             # sin la autoprotección
             self.assertTrue(made[0].stopped)
-            self.assertIsNone(k.kd)
+            self.assertEqual((k.kd, k.kd_ready), (None, False))
+
+    def test_the_gate_and_kdump_start_together(self):
+        """La ventana se pide a todos cuando el gate ya puede reconocer al de kdump; con un tope, y sin vuelta atrás."""
+        loaded, now = [False], [100.0]
+        self.patch(m, "crash_kernel", lambda: (loaded[0], True))
+        self.patch(selfprotect.time, "monotonic", lambda: now[0])
+        k = self.keeper(kd=object())
+        self.assertFalse(k._kexec_ready())                              # aún sin el conjunto fijado
+        k.sec = self.secrets()
+        self.assertFalse(k._kexec_ready())
+        k.kd_ready = True
+        self.assertTrue(k._kexec_ready())
+        k.kd_ready = False
+        self.assertTrue(k._kexec_ready())
+        k = self.keeper(kd=object(), sec=self.secrets())
+        self.assertFalse(k._kexec_ready())
+        now[0] += selfprotect.KDUMP_READY_S
+        self.assertTrue(k._kexec_ready())
+        self.assertTrue(self.keeper(sec=self.secrets())._kexec_ready())                  # sin kdump que reconocer
+        k = self.keeper(kd=object(), sec=self.secrets())
+        k.kdump_done()
+        self.assertTrue(k._kexec_ready())                               # la vez de este arranque ya se gastó
+        k = self.keeper(kd=object(), sec=self.secrets())
+        loaded[0] = True
+        self.assertTrue(k._kexec_ready())                               # cargó antes que el gate: esa fue la vez
+        self.assertFalse(k.kdump_turn())
 
 
 class Kernel(Case):

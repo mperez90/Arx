@@ -1084,10 +1084,11 @@ def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
         return None
     for top in tops:
         try:
-            for e in os.scandir(os.path.join(root, top)):
-                if e.is_dir(follow_symlinks=False) and e.inode() == cg_id:
-                    return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", e.name) else \
-                        e.name if top == "system.slice" else f"{top}/{e.name}"
+            with os.scandir(os.path.join(root, top)) as units:
+                for e in units:
+                    if e.is_dir(follow_symlinks=False) and e.inode() == cg_id:
+                        return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", e.name) else \
+                            e.name if top == "system.slice" else f"{top}/{e.name}"
         except OSError:
             continue
     return ""

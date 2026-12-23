@@ -391,6 +391,7 @@ class Watch:
         self.exe_sig = None
         self.last_written: tuple[str, str] | None = None  # qué pasó con el último initramfs que se escribió
         self.snap: dict | None = None                     # la configuración al abrirse la ventana
+        self.ready = threading.Event()                    # ya reconoce al de kdump, también al que estaba en marcha
         self.threads: list[threading.Thread] = []
         self.why: str | None = None
 
@@ -572,9 +573,12 @@ class Watch:
                 self._mark_all()
                 self.refresh_exes()
                 self._adopt_first()
+                if not self.ready.is_set():
+                    self._already()
             except Exception as e:  # noqa: BLE001
                 vitals.swallowed("kdumpid.Watch._work_loop", e)
-            self.wake.wait(30.0)
+            if self.ready.is_set():
+                self.wake.wait(30.0)
             self.wake.clear()
             while not self.stop_ev.is_set():
                 with self.lock:
@@ -591,6 +595,22 @@ class Watch:
                         self._settle(job["key"])
                     elif "fd" in job:
                         os.close(job["fd"])
+            self.ready.set()
+
+    def _already(self) -> None:
+        """El kexec del paquete que ya estaba en marcha (kdump arranca a la vez que el gate): pudo abrir sus ficheros antes
+        de las marcas, así que se comprueba igual, sin esperar a que abra otro."""
+        for name in os.listdir("/proc"):
+            if not name.isdigit() or _exe_id(int(name)) not in self.exes:
+                continue
+            st = _stat(int(name))
+            if st is None:
+                continue
+            key = (int(name), st[1])
+            with self.lock:
+                if key not in self.settled and key not in self.held:
+                    self.held[key] = {"op": "load", "key": key, "fds": [], "at": time.monotonic()}
+                    self.jobs.append(self.held[key])
 
     def refresh_exes(self) -> None:
         """El kexec del paquete, si está como lo instaló: solo ese puede ser el de kdump."""
@@ -631,6 +651,7 @@ class Watch:
                                 "exe": plan["exe"]}
             self.gate.kdump_grant(pid, start, until, plan["ids"][0], plan["ids"][1], plan["window"])
             self._settle(job["key"])
+            self.ready.set()
             try:
                 self._until_done(pid, start, plan)
             finally:
