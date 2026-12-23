@@ -113,7 +113,7 @@ ES = {
     "could not open the official package":
         "no se pudo abrir el paquete oficial",
     "the official package could not be read to the end":
-        "no se pudo leer el paquete oficial hasta el final",
+        "el paquete oficial no se pudo leer hasta el final",
     "the model flagged {dest} of {unit} against its documentation: {reason}":
         "el modelo marcó {dest} de {unit} frente a su documentación: {reason}",
     "it will be cut the first time it is used; accept it if it is legitimate":
@@ -473,8 +473,6 @@ ES = {
         "\nAutoriza una con:  arx authorize <id>",
     "No pending action with id '{pending_id}'.":
         "No hay ninguna acción pendiente con id '{pending_id}'.",
-    "No authorization word configured. Run:  arx setup":
-        "No hay palabra de autorización configurada. Ejecuta:  arx setup",
     "Wrong word. Action NOT authorized.":
         "Palabra incorrecta. Acción NO autorizada.",
     "Accounts locked by Arx (they do not unlock on their own):":
@@ -1353,7 +1351,7 @@ ES = {
     "account '{user}' was already locked by Arx. Your call:  arx unlock {user}":
         "la cuenta '{user}' ya estaba bloqueada por Arx. Decide tú:  arx unlock {user}",
     "could not read the state of '{user}' in /etc/shadow: not locked":
-        "no pude leer el estado de '{user}' en /etc/shadow: no se bloquea",
+        "no se pudo leer el estado de '{user}' en /etc/shadow: no se bloquea",
     "'{user}' is the last admin account with access: locking it would lock you out of the server. Not locked":
         "'{user}' es la última cuenta de administración con acceso: bloquearla te dejaría fuera del servidor. No se bloquea",
     "could not lock the account ({v})":
@@ -2396,7 +2394,7 @@ ES = {
     'copy kept in quarantine: {q}':
         'copia guardada en cuarentena: {q}',
     'no copy could be kept':
-        'no se pudo guardar una copia',
+        'la copia no se pudo guardar',
     'process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)':
         'proceso suspendido ({n} pid): SIGCONT automático al caducar ({m} min)',
     '{exe} (pid {pid}) attached to {victim} (pid {vpid}) and can read its memory':
@@ -2549,7 +2547,7 @@ ES = {
     'run doctor with sudo':
         'ejecuta doctor con sudo',
     'could not read the audit rules':
-        'no se pudieron leer las reglas de auditoría',
+        'no se pudo leer las reglas de auditoría',
     "auditd is running but Arx's rules are not loaded: {keys}":
         'auditd corre pero las reglas de Arx no están cargadas: {keys}',
     "auditd running · rules loaded · {n} canary file(s) are gone: {paths}":
@@ -2755,7 +2753,7 @@ ES = {
     "Arx's table exists but its sets are missing (emptied?): {names}":
         'la tabla de Arx existe pero le faltan sus sets (¿vaciada?): {names}',
     "could not list the sets of Arx's table":
-        'no se pudieron listar los sets de la tabla de Arx',
+        'no se pudo listar los sets de la tabla de Arx',
     'sudo nft list sets':
         'sudo nft list sets',
     'the guard rebuilds it within one sweep:  sudo systemctl restart arx':
@@ -2862,7 +2860,7 @@ ES = {
     'saturation alone can be legitimate: who causes it decides':
         'la saturación sola puede ser legítima: decide quién la causa',
     'no source of the flood could be identified: observed only':
-        'no se pudo identificar el origen de la inundación: solo se observa',
+        'el origen de la inundación no se pudo identificar: solo se observa',
     'the flood comes from a system service ({unit}): never slowed down automatically, review it':
         'la inundación viene de un servicio del sistema ({unit}): nunca se frena solo, revísalo',
     'the flood comes from an administrator or root ({unit}): never slowed down automatically, review it':
@@ -5353,7 +5351,7 @@ ES = {
     'invalid IP ({ip}): not throttled':
         'IP no válida ({ip}): sin frenar',
     'could not turn SYN cookies on ({e})':
-        'no se pudieron encender las SYN cookies ({e})',
+        'no se pudo encender las SYN cookies ({e})',
     'account {uid} (no administration) tried to run a file from a writable place ({zone})':
         'la cuenta {uid} (sin administración) intentó ejecutar un fichero de un sitio escribible ({zone})',
     'account {name}':
@@ -5395,7 +5393,7 @@ ES = {
     'this incident has no list of files to bring back':
         'este incidente no tiene lista de ficheros que devolver',
     'nothing could be brought back ({m} file(s) without a version from before the attack)':
-        'no se pudo devolver nada ({m} fichero(s) sin versión de antes del ataque)',
+        'nada se pudo devolver ({m} fichero(s) sin versión de antes del ataque)',
     'the thin pool is {p} % full: no snapshot (it would fill it)':
         'el pool fino está al {p} %: sin instantánea (lo llenaría)',
     'versions of {root} for ransomware recovery: {err}':
@@ -5637,7 +5635,7 @@ ES = {
     "a private key readable by others ({mode}): {p}":
         "una clave privada legible por otros ({mode}): {p}",
     "could not put the permissions back ({e})":
-        "no se pudieron restaurar los permisos ({e})",
+        "no se pudo restaurar los permisos ({e})",
     "a secret-looking file inside the web root: {p}":
         "un fichero con pinta de secreto dentro de la raíz web: {p}",
     "{p} is now 0600":
@@ -5840,7 +5838,7 @@ ES = {
     "kept with no time limit":
         "mantenido(s) sin plazo",
     "made permanent":
-        "hecho(s) permanente(s)",
+        "convertido(s) en permanente(s)",
     "{n} block(s) {what}.":
         "{n} bloqueo(s) {what}.",
     "{n} block(s) with no time limit are waiting for your decision (keep, make permanent or lift): arx blocks":
@@ -6188,7 +6186,7 @@ ES = {
     "Samples from this intrusion's quarantine that its sandbox would analyse before sending (only those it finds malicious travel): {list}":
         "Muestras de la cuarentena de esa intrusión que su sandbox analizaría antes de enviar (solo viajan las que dé por maliciosas): {list}",
     "made permanent and reported to the Arx network ({n} report(s) queued)":
-        "hecho permanente y avisado a la red de Arx ({n} informe(s) en cola)",
+        "convertido en permanente y avisado a la red de Arx ({n} informe(s) en cola)",
     "TCP port {port} is listening (the kernel's socket diagnostics say so) but /proc/net hides it":
         "el puerto TCP {port} está en escucha (lo dicen los diagnósticos de sockets del núcleo) pero /proc/net lo esconde",
     "two paths of the kernel disagree about who listens: something rewrites what /proc shows (a rootkit hiding its backdoor)":
@@ -6290,9 +6288,9 @@ ES = {
     'Joined, but this host has no AI provider: it cannot report or judge until you configure one (arx setup).':
         'Te has unido, pero este host no tiene proveedor de IA: no puede informar ni juzgar hasta que configures uno (arx setup).',
     'made permanent and handed to the Arx network ({n} report(s) for the AI on this host to review)':
-        'hecho permanente y entregado a la red de Arx ({n} informe(s) para que los revise la IA de este host)',
+        'convertido en permanente y entregado a la red de Arx ({n} informe(s) para que los revise la IA de este host)',
     'made permanent; not reported: this host is not in the Arx network or nothing here is reportable (arx network status)':
-        'hecho permanente; sin informe: este host no está en la red de Arx o aquí no hay nada que se pueda informar (arx network status)',
+        'convertido en permanente; sin informe: este host no está en la red de Arx o aquí no hay nada que se pueda informar (arx network status)',
     'sample too large':
         'muestra demasiado grande',
     'the isolated analysis did not finish':
@@ -6399,7 +6397,7 @@ ES = {
     'accepting needs trustworthy evidence and certainty ≥ {n} (it was {v})':
         'aceptar exige evidencia de fiar y certeza ≥ {n} (fue {v})',
     'who made the change could not be verified: {why}':
-        'no se pudo verificar quién hizo el cambio: {why}',
+        'sin poder verificar quién hizo el cambio: {why}',
     'no acceptable finding':
         'no hay un hallazgo aceptable',
     'no pending action with id {id}':
@@ -7798,9 +7796,9 @@ ES = {
     '  accounts       checked on this side, against the files (the gate is not running or holds none)':
         '  cuentas        se comprueban aquí, contra los ficheros (el gate no corre o no tiene ninguna)',
     'the use of this code could not be recorded (is the disk full?): nothing was done':
-        'no se pudo apuntar el uso de este código (¿el disco está lleno?): no se hizo nada',
+        'el uso de este código no se pudo apuntar (¿el disco está lleno?): no se hizo nada',
     'the Arx accounts file could not be written ({e}): codes and failures are kept in memory and what depends on them is refused':
-        'no se pudo escribir el fichero de cuentas de Arx ({e}): los códigos y los fallos se guardan en memoria y se rechaza lo que depende de ellos',
+        'el fichero de cuentas de Arx no se pudo escribir ({e}): los códigos y los fallos se guardan en memoria y se rechaza lo que depende de ellos',
     'The use of this code could not be recorded (is the disk full?). Nothing was done.':
         'No se pudo apuntar el uso de este código (¿el disco está lleno?). No se hizo nada.',
     'not done ({name})':
@@ -8036,7 +8034,7 @@ ES = {
     "this kernel has no {h} hook":
         "este núcleo no tiene el gancho {h}",
     "no kernel-cover program could load: {why}":
-        "no se pudo cargar ningún programa de la cobertura del núcleo: {why}",
+        "ningún programa de la cobertura del núcleo pudo cargar: {why}",
     "{who} asked to become root with setuid() without being root in any of its ids: {verdict}":
         "{who} pidió hacerse root con setuid() sin ser root en ninguno de sus ids: {verdict}",
     "only a process with CAP_SETUID can do that: a capability given to the wrong program (an interpreter with cap_setuid) or stolen; nothing legitimate on a server needs it":
@@ -8244,7 +8242,7 @@ ES = {
     "another account or a system service talked to it recently: cutting it would cut it for them too":
         "otra cuenta o un servicio del sistema habló con él hace poco: cortarlo se lo cortaría también",
     "the scan set could not be prepared in nftables: {ip} is not blocked (a scan is only SYNs, and anyone can forge them with another's address)":
-        "no se pudo preparar el set de escaneos en nftables: {ip} no se bloquea (un escaneo son solo SYN, y cualquiera los falsifica con la dirección de otro)",
+        "el set de escaneos no se pudo preparar en nftables: {ip} no se bloquea (un escaneo son solo SYN, y cualquiera los falsifica con la dirección de otro)",
     "someone this server knows logged in from that IP: a vaccine never blocks it":
         "alguien que este servidor conoce entró desde esa IP: una vacuna nunca la bloquea",
     "an address this host trusts (its own networks, sessions or learned logins): a vaccine never blocks it":
@@ -8516,7 +8514,7 @@ ES = {
     '{base} is a shared or system program: nothing is ended by its name, only the concrete processes Arx held':
         '{base} es un programa compartido o del sistema: no se termina nada por su nombre, solo los procesos concretos que Arx retuvo',
     'could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)':
-        'no se pudieron encender las SYN cookies ({e}): hazlo con  sysctl -w net.ipv4.tcp_syncookies=1  (y net.ipv4.tcp_syncookies = 1 en /etc/sysctl.d/ para que dure)',
+        'no se pudo encender las SYN cookies ({e}): hazlo con  sysctl -w net.ipv4.tcp_syncookies=1  (y net.ipv4.tcp_syncookies = 1 en /etc/sysctl.d/ para que dure)',
     'files left by {user}':
         'ficheros que dejó {user}',
     '      only its hash and metadata: too large or the vault was full; the file was not moved':
@@ -9027,7 +9025,7 @@ ES = {
     'its subscription was refused':
         'su suscripción fue rechazada',
     'the anchor could not be applied: it is older than the oldest log file kept and the key steps in between are not on this server; only the witness can vouch for this history':
-        'no se pudo aplicar el ancla: es anterior al fichero más viejo que se guarda y los pasos de llave de entre medias no están en este servidor; solo el testigo puede responder de esta historia',
+        'el ancla no se pudo aplicar: es anterior al fichero más viejo que se guarda y los pasos de llave de entre medias no están en este servidor; solo el testigo puede responder de esta historia',
     'lines {a}-{b} of the chain are not on this server (retention, or someone): only the witness that received them can prove what they said':
         'las líneas {a}-{b} de la cadena no están en este servidor (la retención, o alguien): solo el testigo que las recibió puede probar lo que decían',
     'the history it says its retention removed (lines {a}-{b}) is NOT what the witness received: it was changed before being removed. The witness keeps the original.':
@@ -9762,7 +9760,7 @@ ES = {
     "Arx runs inside a container with its own pid namespace: the kernel's pids are not the ones it sees, so escapes and holds are left to the sweep":
         "Arx corre dentro de un contenedor con su propio espacio de pids: los pids del núcleo no son los que ve, así que los escapes y la retención quedan para el barrido",
     "the host's root could not be read: escapes are left to the sweep":
-        "no se pudo leer la raíz del host: los escapes quedan para el barrido",
+        "la raíz del host no se pudo leer: los escapes quedan para el barrido",
     "kernel marks that did not fit (map full): holds {h}, containers {c}":
         "marcas del núcleo que no cupieron (mapa lleno): retención {h}, contenedores {c}",
     "could not pin the lineage in bpffs ({p}): a restart of the gate starts it afresh":
@@ -9852,7 +9850,7 @@ ES = {
     "Arx's {name} thread has been stuck for {s} s waiting for the FUSE filesystem {mount} ({where}{at}): if it does not answer within {n} min, Arx aborts its connection":
         "el hilo {name} de Arx lleva {s} s esperando al sistema de ficheros FUSE {mount} ({where}{at}): si no contesta en {n} min, Arx aborta su conexión",
     "it could not be read in time (its filesystem did not answer)":
-        "no se pudo leer a tiempo (su sistema de ficheros no contestó)",
+        "no se leyó a tiempo (su sistema de ficheros no contestó)",
     "{n} pending action(s) from before 0.1.2 found their finding again and were linked to it":
         "{n} acción(es) pendiente(s) de antes de 0.1.2 volvieron a encontrar su hallazgo y quedaron enlazadas a él",
     # 0.1.2 · lim-red
@@ -10205,9 +10203,9 @@ ES = {
     'the baits keep the key they had (if it was read, whoever read it can still compute their tokens). Check the TPM and try again:  sudo arx canaries rotate --new-key':
         'los cebos siguen con la llave que tenían (si se leyó, quien la leyó aún puede calcular sus tokens). Revisa el TPM y vuelve a probar:  sudo arx canaries rotate --new-key',
     'no new key could be sealed: the baits were rotated with the key that was read':
-        'no se pudo sellar una llave nueva: los cebos se rotaron con la llave que se leyó',
+        'ninguna llave nueva se pudo sellar: los cebos se rotaron con la llave que se leyó',
     '  ⚠ no new key could be sealed: the baits were rotated with the key they had':
-        '  ⚠ no se pudo sellar una llave nueva: los cebos se rotaron con la llave que tenían',
+        '  ⚠ ninguna llave nueva se pudo sellar: los cebos se rotaron con la llave que tenían',
     "arx: the guard's answer could not be opened":
         'arx: la respuesta del guardián no se pudo abrir',
     'arx: the request to the guard was lost':
@@ -10361,6 +10359,45 @@ ES = {
         "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
     "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":
         "hay un apagado en curso: el gate de Arx vuelve a tomar códigos cuando termine o se cancele",
+    "⚠ Self-protection is in the configuration, but Arx's gate does not answer, so nothing says it is in force: {fix}":
+        "⚠ La autoprotección está en la configuración, pero el gate de Arx no contesta, así que nada dice que esté "
+        "puesta: {fix}",
+    "⚠ Self-protection is in the configuration on disk, but Arx's gate keeps the one an account vouched, where it is "
+    "off: vouch it with an account:  sudo arx protect adopt":
+        "⚠ La autoprotección está en la configuración del disco, pero el gate de Arx mantiene la que avaló una cuenta, "
+        "donde está apagada: aválala con una cuenta:  sudo arx protect adopt",
+    "⚠ Self-protection is in the configuration, but Arx's gate did not put it in the kernel ({why}): look at  sudo arx "
+    "protect status  and  journalctl -u arx-gate":
+        "⚠ La autoprotección está en la configuración, pero el gate de Arx no la puso en el núcleo ({why}): mira  sudo "
+        "arx protect status  y  journalctl -u arx-gate",
+    "⚠ Self-protection is on, but Arx's gate is still taking the accounts and the secrets of their codes ({state}): "
+    "run  sudo arx protect status  in a moment":
+        "⚠ La autoprotección está puesta, pero el gate de Arx aún está tomando las cuentas y los secretos de sus códigos "
+        "({state}): ejecuta  sudo arx protect status  en un momento",
+    "Arx's gate still does not have the code secret of {name} after {s} s ({why}): its codes do not work":
+        "el gate de Arx sigue sin el secreto del código de {name} tras {s} s ({why}): sus códigos no valen",
+    "something keeps the gate from taking the secrets of the accounts' codes: look at  sudo arx protect status  and  "
+    "journalctl -u arx-gate":
+        "algo impide al gate tomar los secretos de los códigos de las cuentas: mira  sudo arx protect status  y  "
+        "journalctl -u arx-gate",
+    "The Arx command to change it (with an account for what asks for one): {cmds}":
+        "La orden de Arx para cambiarlo (con una cuenta lo que la pide): {cmds}",
+    "Arx's gate does not have the code secret of {name} and something keeps it from taking it: nothing was counted "
+    "against the account. Look at  sudo arx protect status  and  journalctl -u arx-gate":
+        "el gate de Arx no tiene el secreto del código de {name} y algo le impide tomarlo: no se contó nada contra la "
+        "cuenta. Mira  sudo arx protect status  y  journalctl -u arx-gate",
+    "the code secret of {name} is not here (Arx's gate keeps it and it does not answer): {fix}  ·  if it is lost:  "
+    "sudo arx account recover {name}":
+        "el secreto del código de {name} no está aquí (lo guarda el gate de Arx, que no contesta): {fix}  ·  si se "
+        "perdió:  sudo arx account recover {name}",
+    "  waiting for Arx's gate to put it in force…":
+        "  esperando a que el gate de Arx la ponga…",
+    "⛔ This needs an Arx account and there is none yet: create it first:  sudo arx setup":
+        "⛔ Esto pide una cuenta de Arx y aún no hay ninguna: créala antes:  sudo arx setup",
+    "Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing was counted "
+    "against the account; try again in a few seconds. If it lasts:  sudo arx protect status":
+        "el gate de Arx aún no tiene el código de {name} (todavía está tomando los secretos de las cuentas): no se contó "
+        "nada contra la cuenta; prueba otra vez en unos segundos. Si sigue:  sudo arx protect status",
     "Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for example:  sudo mount -a)":
         "el directorio de estado de Arx no está montado: el gate de Arx vuelve a tomar códigos en cuanto se monte (por "
         "ejemplo:  sudo mount -a)",
@@ -10793,7 +10830,7 @@ ES = {
     'this kernel ({kernel}) returns from probes with a system call that a process with a system call filter may not make (tested here): Arx puts none':
         'este núcleo ({kernel}) vuelve de las sondas con una llamada al sistema que un proceso con filtro de llamadas no puede hacer (probado aquí): Arx no pone ninguna',
     'the probe could not be attached ({error})':
-        'no se pudo poner la sonda ({error})',
+        'la sonda no se pudo poner ({error})',
     'each refusal by the address of its connection':
         'cada rechazo, por la dirección de su conexión',
     'by the address of its connection once it matches the sockets of smbd (Samba {version})':

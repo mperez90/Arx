@@ -55,3 +55,14 @@ def tr(text: str, **values) -> str:
 
         text = ES.get(text, text)
     return text.format(**values) if values else text
+
+
+def starts(text, template: str) -> bool:
+    """¿`text` empieza como la plantilla `template` (hasta su primer «{»), en inglés o en español? Lo que decide por el
+    principio de un mensaje no depende del idioma del proceso que lo escribió ni del que lo lee."""
+    if not text:
+        return False
+    from arx.locale_es import ES
+
+    heads = {template.split("{", 1)[0], ES.get(template, template).split("{", 1)[0]}
+    return any(h and str(text).startswith(h) for h in heads)
