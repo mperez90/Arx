@@ -3249,7 +3249,8 @@ def run_service(cfg: dict | None = None) -> int:
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
     other = selfprotect.other_gate()
-    if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo
+    if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo; este espera a que se vaya
+        selfprotect.standby(other, "gate", _sd_notify)   # no vuelve: exec cuando el otro se va
         return _gate_taken(other)
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,

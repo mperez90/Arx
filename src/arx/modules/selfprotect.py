@@ -1737,6 +1737,48 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
     return peer if _stat(peer) else None
 
 
+STANDBY_EVERY_S = 1.0
+
+
+def other_guard(timeout: float = GATE_PROBE_S) -> int | None:
+    """El pid de otro guardián de Arx que sigue haciendo su trabajo: el que el gate tiene registrado, vivo (el mismo
+    arranque), en el cgroup de arx.service, con el programa de Arx, y que no es este. None si no lo hay o no se sabe."""
+    try:
+        st = ask_gate({"op": "status"}, timeout=timeout)
+    except Exception:  # noqa: BLE001 - sin gate que conteste no se sabe: se arranca como siempre
+        return None
+    g = st.get("guard") if isinstance(st, dict) else None
+    if not isinstance(g, dict) or not isinstance(g.get("pid"), int) or g["pid"] == os.getpid():
+        return None
+    pid = g["pid"]
+    now = _stat(pid)
+    if not now or now[1] != g.get("start") or not _looks_like_arx(pid, "arx.service") \
+            or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+        return None
+    return pid
+
+
+def standby(other: int, what: str, notify) -> None:
+    """Otro proceso de Arx de la misma unidad sigue vivo y haciendo su trabajo (uno cuya parada negó y que systemd dio
+    por parado, con este arrancado en su sitio): este no le quita el sitio ni deja la unidad sin proceso principal.
+    Le dice a systemd que está listo, no hace nada más y, cuando el otro se va (o deja de ser ese proceso), vuelve a
+    arrancar como él mismo (exec: el mismo proceso de la unidad, sin hueco). Nunca dos haciendo el trabajo, ni ninguno.
+    Antes de abrir nada: sin secretos ni barreras todavía (las barreras del gate no dejan hacer exec)."""
+    print(tr("▸ {what}: another Arx {what} (pid {pid}) is still running and doing its work: this one waits for it to "
+             "leave and then takes over", what=what, pid=other), flush=True)
+    first = _stat(other)
+    notify("READY=1")
+    while True:
+        time.sleep(STANDBY_EVERY_S)
+        notify("WATCHDOG=1")
+        now = _stat(other)
+        if now is None or first is None or now[1] != first[1]:
+            break
+    print(tr("▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over", what=what, pid=other), flush=True)
+    import sys
+    os.execv(sys.executable, list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv]))
+
+
 def _second_gate(pid) -> bool:
     """¿Quien pregunta es otro gate de Arx en el cgroup de su unidad (uno que systemd lanzó con este vivo)?"""
     return bool(pid) and pid != os.getpid() and _looks_like_arx(pid, "arx-gate.service") \
@@ -3931,6 +3973,11 @@ class Keeper:
                 keep: set[int] = set(_lineage(main))
                 if named:
                     keep.update(_lineage(named))
+                # el que systemd nombra AHORA (no el de la última comprobación): uno que arrancó con el de antes vivo y
+                # espera a que se vaya (standby) es de Arx y no se toca; matarlo dejaría la unidad sin proceso principal
+                claimed = _systemd_main(unit)
+                if claimed and claimed != main and _looks_like_arx(claimed, unit):
+                    keep.update(_lineage(claimed))
                 ctl = _int(state.get("ControlPID"))
                 if ctl > 0 and (not stuck or _arx_argv(ctl) is not None):
                     line = _lineage(ctl)
@@ -6066,6 +6113,9 @@ class Keeper:
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
+                     # el guardián que este gate tiene registrado (otro arx.service que arranque mira si sigue vivo)
+                     "guard": ({"pid": self._guard_known[0], "start": self._guard_known[2]}
+                               if getattr(self, "_guard_known", None) else None),
                      "secrets_set": self.sec.path if self.sec is not None else None,
                      "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})
                      if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,

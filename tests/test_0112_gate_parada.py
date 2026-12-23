@@ -906,17 +906,19 @@ class ASecondGate(_Env):
         f = selfprotect.findings([{"at": 1_800_000_000.0, "action": "self_gate_second", "pid": 4242}])
         self.assertEqual([(x["sev"], x["kind"]) for x in f], [("high", "self_tamper")])
 
-    def test_run_service_leaves_before_opening_anything(self):
+    def test_run_service_waits_for_the_other_before_opening_anything(self):
         from arx.modules import gate
         out = []
         with mock.patch.object(gate.sys, "platform", "linux"), \
                 mock.patch.object(selfprotect, "other_gate", lambda *a, **k: 4242), \
+                mock.patch.object(selfprotect, "standby", lambda pid, what, notify: out.append(("standby", pid, what))), \
                 mock.patch.object(selfprotect, "gate_places", lambda: out.append("places"), create=True), \
                 mock.patch.object(gate.Gate, "open", lambda g: out.append("open")), \
                 mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
-            self.assertEqual(gate.run_service({}), gate.GATE_TAKEN_EXIT)
-        self.assertEqual(len(out), 1)
-        self.assertIn("4242", out[0])
+            self.assertEqual(gate.run_service({}), gate.GATE_TAKEN_EXIT)   # (standby no vuelve: exec)
+        self.assertEqual(out[0], ("standby", 4242, "gate"))
+        self.assertNotIn("open", out)
+        self.assertNotIn("places", out)
 
 
 class TheReviveTimer(unittest.TestCase):
