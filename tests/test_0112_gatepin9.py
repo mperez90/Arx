@@ -440,7 +440,7 @@ class TheUpgradeSaysWhatWasForeign(unittest.TestCase):
 class TheGateStateKeepsTheOrigins(unittest.TestCase):
     def test_written_and_read(self):
         import inspect
-        self.assertIn('"tpm_origins"', inspect.getsource(selfprotect.Keeper._persist_auth))
+        self.assertIn('"tpm_origins"', inspect.getsource(selfprotect.Keeper._auth_body))
         self.assertIn('d.get("tpm_origins")', inspect.getsource(selfprotect.Keeper._load_auth))
         self.assertIn('d.get("tpm_origins")', inspect.getsource(selfprotect.Keeper._recheck_auth))
 
