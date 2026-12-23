@@ -34,9 +34,9 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
        "d_flags": 4, "dcache_disconnected": 0x20}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
-       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4}
+       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 4}
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
@@ -398,14 +398,13 @@ class Directories(unittest.TestCase):
         fs.vm.put(dst + OFF["d_inode"], 8, 0)
         self.assertEqual(fs.rename(fs.dir(fs.tree), dst), -bpflsm.EPERM)
 
-    def test_the_tree_root_itself_and_directories_outside_count_as_before(self):
+    def test_the_tree_root_does_not_move_and_directories_outside_go(self):
         fs = Fs()
         dst = fs.dentry(fs.outside)
         fs.vm.put(dst + OFF["d_inode"], 8, 0)
-        self.assertEqual(fs.rename(fs.tree, dst), 0)          # la raíz: el árbol va con ella
-        self.assertEqual(fs.spent(), 1)
+        self.assertEqual(fs.rename(fs.tree, dst), -bpflsm.EPERM)   # la raíz, sin ventana: no
         self.assertEqual(fs.rename(fs.dir(fs.outside), dst), 0)
-        self.assertEqual(fs.spent(), 1)
+        self.assertEqual(fs.spent(), 0)
 
 
     def test_a_directory_created_in_the_window_moves_out_freely(self):
@@ -675,6 +674,96 @@ class TheTreeRootAndDepth(unittest.TestCase):
         self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
 
 
+class TheTreeStays(unittest.TestCase):
+    def test_moving_the_tree_root_or_a_folder_above_leaves_only_with_a_window(self):
+        fs = Fs()
+        top = fs.dir(None)
+        mid = fs.dir(top)
+        tree2 = fs.dir(mid)
+        for d in (mid,):
+            ino = fs.vm.get(fs.vm.get(d + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+            fs.vm.update(16, struct.pack("<QQ", ino, DEV), struct.pack("<I", 1))   # una carpeta de encima (vanc)
+        self.assertEqual(fs.rename(fs.tree, fs.free(fs.outside)), -bpflsm.EPERM)   # la raíz del árbol
+        self.assertEqual(fs.rename(mid, fs.free(fs.outside)), -bpflsm.EPERM)      # una carpeta de encima
+        self.assertEqual(fs.dir_notes(), (2, 0))
+        fs.window(300)
+        self.assertEqual(fs.rename(fs.tree, fs.free(fs.outside)), 0)
+        self.assertEqual((fs.spent(), fs.dir_notes()), (1, (2, 1)))
+        self.assertEqual(fs.rename(tree2, fs.free(fs.outside)), 0)               # una carpeta cualquiera: no
+        self.assertEqual(fs.spent(), 1)
+
+    def brake(self):
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vtrees, vb.vstate, vb.vsb, vb.vanc = 3, 4, 15, 16
+        vb._sb_dev = lambda path: 9
+        maps = {3: {}, 4: {}, 15: {}, 16: {}}
+        orig = (bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items)
+        bpflsm.map_update = lambda fd, k, v: maps[fd].__setitem__(k, v)
+        bpflsm.map_delete = lambda fd, k: maps[fd].pop(k, None) is not None
+        bpflsm.map_items = lambda fd, ks, vs, limit=0: dict(maps[fd])
+        self.addCleanup(lambda: setattr(bpflsm, "map_update", orig[0]) or setattr(bpflsm, "map_delete", orig[1])
+                        or setattr(bpflsm, "map_items", orig[2]))
+        return vb, maps
+
+    def test_a_tree_whose_path_leads_elsewhere_keeps_its_folder_and_says_so(self):
+        import os
+        import tempfile
+        vb, maps = self.brake()
+        mount = "1 0 0:9 / / rw - ext4 /dev/x rw\n"
+        with tempfile.TemporaryDirectory() as d:
+            tree = os.path.join(d, "datos")
+            os.mkdir(tree)
+            vb.set([tree], 10, 60, mountinfo=mount)
+            first = set(maps[3])
+            self.assertTrue(maps[16])                         # sus carpetas de encima
+            os.rename(tree, tree + ".viejo")
+            os.mkdir(tree)                                    # otra carpeta con el nombre de antes
+            vb.set([tree], 10, 60, mountinfo=mount)
+            self.assertEqual(len(maps[3]), 2)                 # las dos
+            self.assertTrue(first <= set(maps[3]))
+            self.assertEqual(list(vb.lost), [tree])
+            vb.set([tree], 10, 60, accept=True, mountinfo=mount)   # con una ventana: toma solo la nueva
+            self.assertEqual(len(maps[3]), 1)
+            self.assertFalse(first & set(maps[3]))
+            os.rename(tree, tree + ".otro")
+            os.mkdir(tree)
+            vb.set([tree], 10, 60, mountinfo=mount)
+            self.assertEqual(len(maps[3]), 2)
+            vb.set([tree], 10, 60, mountinfo="1 0 0:7 / / rw - ext4 /dev/y rw\n")   # ese disco ya no está montado
+            self.assertEqual(len(maps[3]), 1)
+
+    def test_the_gate_says_the_path_moved_once(self):
+        import threading
+        import types
+
+        from arx import config
+        from arx.modules import selfprotect
+        vb = types.SimpleNamespace(lost={"/srv/datos": b"\x01" * 16})
+        calls = []
+        kc = types.SimpleNamespace(valuable=vb, set_valuable=lambda *a, **k: calls.append(k))
+        k = types.SimpleNamespace(windows=[], lock=threading.Lock(), events=[])
+        orig = config.load_config
+        config.load_config = lambda: {"kernel": {"valuable": {"trees": ["/srv/datos"]}}}
+        try:
+            selfprotect.Keeper._valuable_sync(k, kc)
+            selfprotect.Keeper._valuable_sync(k, kc)
+        finally:
+            config.load_config = orig
+        self.assertEqual([e["action"] for e in k.events], ["valuable_tree_moved"])
+        self.assertEqual(calls[0], {"accept": False})
+        import time
+        k.windows = [{"account": "ana", "loginuid": 1000, "ses": 1, "since": time.time(), "until": time.time() + 60}]
+        config.load_config = lambda: {"kernel": {"valuable": {"trees": ["/srv/datos"]}}}
+        try:
+            selfprotect.Keeper._valuable_sync(k, kc)
+        finally:
+            config.load_config = orig
+        self.assertEqual(calls[-1], {"accept": True})               # con una ventana abierta, se toma lo nuevo
+        f = kshield.valuable_tree_moved_finding(k.events[0])
+        self.assertEqual((f["sev"], f["kind"]), ("med", "valuable_tree_moved"))
+        self.assertIn("sudo arx protect unlock", f["why"])
+
+
 class Creating(unittest.TestCase):
     def test_past_the_quota_what_is_inside_a_new_folder_does_not_count(self):
         quota = kshield.VT_CREATE_QUOTA
@@ -852,7 +941,7 @@ class TheTreesFilesystems(unittest.TestCase):
     def test_each_tree_filesystem_goes_to_vsb(self):
         import tempfile
         vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
-        vb.vtrees, vb.vstate, vb.vsb = 3, 4, 15
+        vb.vtrees, vb.vstate, vb.vsb, vb.vanc = 3, 4, 15, 16
         vb._sb_dev = lambda path: 9
         calls = []
         orig = (bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items)

@@ -9502,6 +9502,12 @@ ES = {
         "hay una ventana abierta desde otra sesión de {person}; solo vale para esa. ",
     "the window of {person} is closed. ":
         "la ventana de {person} está cerrada. ",
+    "the path of the valuable tree {tree} no longer leads to its folder (renamed, replaced or something mounted on top): Arx keeps protecting that folder and what is at the path now":
+        "la ruta del árbol valioso {tree} ya no lleva a su carpeta (renombrada, sustituida o con algo montado encima): "
+        "Arx sigue protegiendo esa carpeta y lo que hay ahora en la ruta",
+    "if you changed it on purpose, open a window with your Arx account (sudo arx protect unlock): Arx then takes only what is at the path":
+        "si lo cambiaste a propósito, abre una ventana con tu cuenta de Arx (sudo arx protect unlock): Arx toma entonces "
+        "solo lo que hay en la ruta",
     "kernel shield not active: {why}":
         "escudo del núcleo sin activar: {why}",
     "the gate did not load it":

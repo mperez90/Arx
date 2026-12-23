@@ -868,6 +868,7 @@ VT_SRC_TREE, VT_DIROUT = -72, -80  # el árbol de un directorio que se mueve; 1:
 VT_WIN = -128                     # (loginuid, sesión) de quien llama: [-128, -120)
 VT_DV = -144                      # un valor de vdir: [-144, -128) (16 bytes)
 VT_WINDOWS_MAX = 16
+VT_ANC_MAX = 256                  # las carpetas de encima de los árboles (moverlas es sacar el árbol)
 BPF_NOEXIST = 1                   # map_update: solo si no estaba (lo marcado como de antes no vuelve a ser nuevo)
 VT_OK = -176                      # la clave de vout: [-176, -152) (24 bytes)
 VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
@@ -936,6 +937,26 @@ def _vt_walk(off: dict, fds: dict, p: str, hit: str, miss: str) -> list:
                 ("jeq_imm", 2, 0, miss), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -16),
                 b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
                 ("jne_imm", 0, 0, hit), ("ja", miss)]
+    return out
+
+
+def _mounted_sb_devs(mountinfo: str | None = None) -> set | None:
+    """Los s_dev (mayor << 20 | menor) de lo montado, de mountinfo; None si no se puede leer."""
+    if mountinfo is None:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
+                mountinfo = f.read()
+        except OSError:
+            return None
+    out = set()
+    for line in mountinfo.split("\n"):
+        parts = line.split()
+        if len(parts) > 2 and ":" in parts[2]:
+            try:
+                ma, mi = (int(x) for x in parts[2].split(":"))
+            except ValueError:
+                continue
+            out.add((ma << 20) | mi)
     return out
 
 
@@ -1119,6 +1140,22 @@ def _vt_dir_note(off: dict, fds: dict, field: int, tag: str) -> list:
         f"{tag}_done"]
 
 
+def _vt_is_root_or_above(off: dict, fds: dict) -> list:
+    """r7 = el dentry que se mueve: si es la raíz de un árbol (vtrees) o una carpeta de encima de uno (vanc), a
+    «dirout» con su árbol: sale si no hay ventana. r7 sigue igual."""
+    if fds.get("vanc") is None:
+        return []
+    return [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "anc_no"),
+            b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -24), b.ldx_dw(2, 1, off["i_sb"]),
+            ("jeq_imm", 2, 0, "anc_no"), b.ldx_w(2, 2, off["s_dev"]), b.stx_dw(10, 2, -16),
+            b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
+            ("jne_imm", 0, 0, "anc_yes"),
+            b.ld_map_fd(1, fds["vanc"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "anc_no"),
+            "anc_yes", b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE), ("ja", "dirout"),
+            "anc_no"]
+
+
 def _vt_dir_out(off: dict, fds: dict, src: int = 1, dst: int = 3, outside: str = "src", recent: str = "dst") -> list:
     """En un renombre, r7 = el dentry de un directorio que se mueve. Si está dentro de un árbol valioso (sin ser su
     raíz) y no se creó en los últimos VT_RECENT_S:
@@ -1128,7 +1165,8 @@ def _vt_dir_out(off: dict, fds: dict, src: int = 1, dst: int = 3, outside: str =
         abrió una ventana de Arx con su cuenta; si no, se niega y se apunta en vdir.
     Recién creado, o fuera de todo árbol, lo de siempre («src» / «dst»)."""
     return [
-        "sdir", b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, outside),
+        "sdir", *_vt_is_root_or_above(off, fds),
+        b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, outside),
         *_vt_walk(off, fds, "sd", "sdhit", outside),
         "sdhit", b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE),
         b.ldx_dw(7, 6, 8 * src),
@@ -1315,6 +1353,19 @@ def valuable_dir_findings(e: dict) -> list[dict]:
     return out
 
 
+def valuable_tree_moved_finding(e: dict) -> dict:
+    """Medio: la ruta de un árbol valioso ya no lleva a su carpeta. Se siguen protegiendo las dos."""
+    tree = str(e.get("tree") or "?")
+    return {"sev": "med", "kind": "valuable_tree_moved", "set": "valuable_tree_moved", "item": tree,
+            "detail": tr("the path of the valuable tree {tree} no longer leads to its folder (renamed, replaced or "
+                         "something mounted on top): Arx keeps protecting that folder and what is at the path now",
+                         tree=tree),
+            "why": tr("if you changed it on purpose, open a window with your Arx account (sudo arx protect unlock): Arx "
+                      "then takes only what is at the path"),
+            "target": {"tree": tree},
+            "fp_key": f"valuable_tree_moved|{tree}|{e.get('key')}"}
+
+
 def valuable_finding(e: dict) -> dict:
     """El hallazgo (alto) de un freno de árbol valioso."""
     tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
@@ -1352,9 +1403,10 @@ class ValuableBrake:
             self.vout = self._map(24, 8, VT_OUT_MAX, b"arx_vt_out", 9)              # LRU, aparte de lo contado
             self.vcquota = self._map(8, 16, 4096, b"arx_vt_cquota", 9)
             self.vsb = self._map(4, 4, VT_TREES_MAX, b"arx_vt_sb")
+            self.vanc = self._map(16, 4, VT_ANC_MAX, b"arx_vt_anc")
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
-                   "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "arxcg": arxcg_fd,
+                   "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "vanc": self.vanc, "arxcg": arxcg_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
@@ -1443,18 +1495,35 @@ class ValuableBrake:
         self.fds.append(fd)
         return fd
 
-    def set(self, trees, budget: int, window_s: int) -> dict[str, int]:
-        """Pone los árboles (los que existen) y el presupuesto. Devuelve {ruta: id}."""
+    def set(self, trees, budget: int, window_s: int, accept: bool = False, mountinfo: str | None = None) -> dict:
+        """Pone los árboles y el presupuesto. Devuelve {ruta: id}. Un árbol es la carpeta que su ruta daba: si la ruta
+        deja de llevar a ella (renombrada, sustituida, un montaje encima), se siguen protegiendo las dos y queda en
+        `lost` para el aviso, salvo con `accept` (una ventana de Arx abierta: el administrador la cambió) o si su sistema
+        de ficheros ya no está montado. Sus carpetas de encima van a vanc: moverlas es sacar el árbol."""
+        live = _mounted_sb_devs(mountinfo)
+        roots = getattr(self, "roots", {})
         want: dict[bytes, tuple[str, int]] = {}
+        lost: dict[str, bytes] = {}
+        kept: dict[str, set] = {}
         for i, t in enumerate(list(trees)[:VT_TREES_MAX], 1):
+            cur = None
             try:
                 st = os.stat(t)
+                dev = self._sb_dev(t)
+                if dev is not None and stat.S_ISDIR(st.st_mode):
+                    cur = struct.pack("<QQ", st.st_ino, dev)
             except OSError:
-                continue
-            dev = self._sb_dev(t)
-            if dev is None or not stat.S_ISDIR(st.st_mode):
-                continue
-            want[struct.pack("<QQ", st.st_ino, dev)] = (t, i)
+                pass
+            keys = {cur} if cur else set()
+            for k in roots.get(t, set()):
+                if k == cur or accept or (live is not None and struct.unpack("<QQ", k)[1] not in live):
+                    continue
+                keys.add(k)
+                lost[t] = k
+            kept[t] = keys
+            for k in keys:
+                want[k] = (t, i)
+        self.roots, self.lost = kept, lost
         for k in list(b.map_items(self.vtrees, 16, 4, limit=VT_TREES_MAX)):
             if k not in want:
                 b.map_delete(self.vtrees, k)
@@ -1463,13 +1532,29 @@ class ValuableBrake:
         b.map_update(self.vstate, struct.pack("<I", 1), struct.pack("<Q", int(budget)))
         b.map_update(self.vstate, struct.pack("<I", 2), struct.pack("<Q", int(window_s) * 1_000_000_000))
         sbs = {}
-        for k, (_t, i) in want.items():   # el sistema de ficheros de cada árbol (para lo suelto: N2), el primero
+        for k, (_t, i) in want.items():   # el sistema de ficheros de cada árbol (para lo suelto o muy hondo), el primero
             sbs.setdefault(struct.unpack("<QQ", k)[1] & 0xFFFFFFFF, i)
         for k in list(b.map_items(self.vsb, 4, 4, limit=VT_TREES_MAX)):
             if struct.unpack("<I", k)[0] not in sbs:
                 b.map_delete(self.vsb, k)
         for dev, i in sbs.items():
             b.map_update(self.vsb, struct.pack("<I", dev), struct.pack("<I", i))
+        anc = {}
+        for i, t in enumerate(list(trees)[:VT_TREES_MAX], 1):   # las carpetas de encima de cada árbol, hasta /
+            up = os.path.dirname(t.rstrip("/") or "/")
+            while up and up != "/":
+                try:
+                    st, dev = os.stat(up), self._sb_dev(up)
+                except OSError:
+                    break
+                if dev is not None:
+                    anc.setdefault(struct.pack("<QQ", st.st_ino, dev), i)
+                up = os.path.dirname(up)
+        for k in list(b.map_items(self.vanc, 16, 4, limit=VT_ANC_MAX)):
+            if k not in anc:
+                b.map_delete(self.vanc, k)
+        for k, i in list(anc.items())[:VT_ANC_MAX]:
+            b.map_update(self.vanc, k, struct.pack("<I", i))
         b.map_update(self.vstate, struct.pack("<I", 0), struct.pack("<Q", len(want)))
         self.trees = {t: i for t, i in want.values()}
         self.budget, self.window_s = int(budget), int(window_s)

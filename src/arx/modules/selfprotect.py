@@ -3498,7 +3498,17 @@ class Keeper:
         from arx.modules import kshield
         try:
             v = kshield.valuable_settings(config.load_config())
-            kc.set_valuable(v["trees"], v["budget"], v["window_s"])
+            now = time.time()
+            accept = any(float(w.get("until") or 0) > now for w in list(getattr(self, "windows", []) or []))
+            kc.set_valuable(v["trees"], v["budget"], v["window_s"], accept=accept)
+            vb = getattr(kc, "valuable", None)
+            told = self.__dict__.setdefault("_vt_lost_told", set())
+            for tree, key in (getattr(vb, "lost", None) or {}).items():   # la ruta ya no lleva a su carpeta: se dice
+                if (tree, key) not in told:
+                    told.add((tree, key))
+                    with self.lock:
+                        self.events.append({"at": now, "action": "valuable_tree_moved", "tree": tree,
+                                            "key": key.hex() if isinstance(key, bytes) else str(key)})
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_sync", _err)
             pass

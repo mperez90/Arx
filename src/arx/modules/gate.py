@@ -3529,6 +3529,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
             groups[(f["fp_key"],)] = f
             continue
+        if action == "valuable_tree_moved":   # la ruta de un árbol valioso ya no lleva a su carpeta
+            from arx.modules import kshield
+            f = kshield.valuable_tree_moved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
         if action == "valuable_dir":     # un directorio que no salió de un árbol valioso, o salió con una ventana
             from arx.modules import kshield
             for f in kshield.valuable_dir_findings(e):
