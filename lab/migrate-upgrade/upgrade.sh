@@ -142,27 +142,18 @@ if [ "${5:-}" = after-boot ]; then
         check "sin TPM: una primera vez" waitfor 30 gate_state empty
         GONE=gone
     fi
-    arx protect on >/dev/null 2>&1
     if waitfor 60 pinned; then
-        echo "▸ quitar Arx con permiso y volver a instalarlo en el mismo arranque: una primera vez"
-        check "el permiso de quitar, con la cuenta, y Arx quitado" purge_with_permit
-        check "queda el conjunto con el traspaso" bash -c "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
-        fresh_install
-        check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
-        check "su estado: una primera vez" waitfor 30 gate_state empty
-        sleep 20
-        check "sin aviso crítico del estado del gate" \
-            bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl"
+        # con el conjunto fijado de este arranque y sin traspaso, la instalación siguiente no es una primera vez
         echo "▸ quitado sin permiso (el gate parado a mano y el paquete a la fuerza) y vuelto a instalar: «$GONE»"
-        arx protect on >/dev/null 2>&1
-        check "el conjunto fijado, de nuevo" waitfor 60 pinned
         remove_arx
         fresh_install
         check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
         check "su estado: «$GONE»" waitfor 30 gate_state "$GONE"
         check "aviso crítico del estado desaparecido" waitfor 90 gone_said
+        check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
+            gate_q "not str(r.get('why') or '').startswith('off')"
     else
-        echo "  (sin el LSM bpf: el traspaso del conjunto fijado no se prueba aquí)"
+        echo "  (sin el LSM bpf: sin conjunto fijado, no se prueba)"
     fi
     remove_arx
     echo "migrate-upgrade ($KIND, otro arranque): $PASS bien, $FAIL mal"
@@ -300,7 +291,8 @@ sleep 100
 check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_Y5"
 
 echo "▸ quitar Arx con permiso (purga) y volver a instalarlo"
-PINNED=0; pinned && PINNED=1    # con el conjunto fijado, el traspaso decide; sin él, con TPM, el contador
+# con el conjunto fijado (el LSM bpf), el traspaso decide: una primera vez; sin él, con TPM, el contador: «previous»
+PINNED=0; waitfor 60 pinned && PINNED=1
 R=$(acct "$CURKEY" authorize-upgrade --remove)
 check "el permiso de quitar, con la cuenta" grep -q "allowed removing Arx" <<<"$R"
 if [ "$KIND" = deb ]; then
@@ -326,7 +318,7 @@ if [ "$SWTPM" = 1 ] && [ "$PINNED" = 0 ]; then
     check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
         gate_q "not str(r.get('why') or '').startswith('off')"
     echo "▸ con TPM: un TPM que Arx nunca usó y la instalación de cero: una primera vez"
-    remove_arx
+    remove_arx                      # sin el LSM bpf no hay conjunto fijado que se quede
     check "un TPM nuevo" swtpm_restart new
     fresh_install
     check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate

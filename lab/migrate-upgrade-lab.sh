@@ -34,6 +34,12 @@ for spec in "${VMS[@]}"; do
     limactl list --format '{{.Status}}' "$VM" | grep -q Running || limactl start "$VM" >/dev/null 2>&1 \
         || { echo "  ✗ no arrancó $VM"; RC=1; continue; }
     vb() { limactl shell "$VM" sudo bash -c "$1"; }
+    if vb "test -e /usr/lib/arx || systemctl list-unit-files 'arx*' 2>/dev/null | grep -q arx"; then
+        # una VM reusada con Arx de antes: sin él y en un arranque nuevo (sin conjuntos fijados que queden de antes)
+        vb "systemctl disable --now arx arx-gate arx-firewall >/dev/null 2>&1; true"
+        limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1 \
+            || { echo "  ✗ no volvió $VM"; RC=1; continue; }
+    fi
     if [ "$KIND" = deb ]; then
         vb "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
             DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd \
