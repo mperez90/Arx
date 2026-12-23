@@ -291,6 +291,7 @@ class BriefPrograms(Base):
     """Un programa que da poderes y termina enseguida, o que una actualización sustituye mientras corre."""
     def setUp(self):
         super().setUp()
+        self.applies = self.local = True
         self.proc = os.path.join(self.dir, "proc")
         os.makedirs(os.path.join(self.proc, "60"))
         self.root = mock.patch.object(os, "fstat", self._as_root(os.fstat))
@@ -299,6 +300,9 @@ class BriefPrograms(Base):
         for target, name, new in ((os, "stat", self._as_root(os.stat)),
                                   (execfanwatch, "caught_up", lambda *a, **k: True),
                                   (privwatch, "_stat", lambda pid, proc=None: (1, 500)),
+                                  (privwatch, "_suid_applies", lambda pid, proc: self.applies),
+                                  (privwatch, "suid_applies_fd", lambda fd: self.applies),
+                                  (privwatch, "_local_system_fs", lambda pid, path, proc: self.local),
                                   (privwatch, "_status", lambda pid, proc=None: {"uid": (1000, 0, 0, 0)})):
             p = mock.patch.object(target, name, new)
             p.start()
@@ -329,7 +333,7 @@ class BriefPrograms(Base):
         su = self.program()
         self.assertIsNone(self.reason(su))                  # sin su aviso de exec no hay razón
         self.assertTrue(self.runs(su))
-        self.assertEqual(self.reason(su), "suid")
+        self.assertEqual(self.reason(su), "suid-unverified")
         self.assertIsNone(self.reason(su, birth=501))       # otro proceso con ese número
         self.assertIsNone(self.reason(self.program("sudo", data=b"s" * 10)))   # no es lo que ejecutó
 
@@ -339,7 +343,7 @@ class BriefPrograms(Base):
         old = os.path.join(self.dir, "su.old")
         os.link(su, old)
         os.rename(self.program("su.dpkg-new", data=b"B" * 30), su)
-        self.assertEqual(self.reason(su, exe=old), "suid")
+        self.assertEqual(self.reason(su, exe=old), "suid-unverified")
 
     def test_only_while_it_is_what_the_process_runs(self):
         su, tool = self.program(), self.program("tool", data=b"t" * 40, mode=0o755)
@@ -351,7 +355,7 @@ class BriefPrograms(Base):
         asked.assert_not_called()
         with mock.patch.object(execfanwatch, "is_loader", return_value=True):
             self.assertFalse(self.runs(tool))               # su cargador va con él
-        self.assertEqual(self.reason(su), "suid")
+        self.assertEqual(self.reason(su), "suid-unverified")
         self.assertFalse(self.runs(tool))                   # ejecutó otra cosa después
         self.assertIsNone(self.reason(su))
 
@@ -360,6 +364,44 @@ class BriefPrograms(Base):
         self.paths[os.stat(other).st_ino] = su              # se ve con esa ruta en otro espacio de montajes
         self.runs(other)
         self.assertIsNone(self.reason(su))
+
+    def test_its_mount_decides_like_for_a_living_one(self):
+        """Lo mismo que se le pide al que se compara con su ruta: que el bit valga en su montaje, uno local y fijo."""
+        su = self.program()
+        for self.applies, self.local, want in ((False, True, None), (True, False, None), (True, True, "suid-unverified")):
+            self.runs(su)
+            self.assertEqual(self.reason(su), want, (self.applies, self.local))
+        self.runs(su)
+        old = os.path.join(self.dir, "su.old")
+        os.link(su, old)
+        os.rename(self.program("su.new", data=b"B" * 30), su)
+        self.assertEqual(self.reason(su, exe=old), "suid-unverified")
+        self.applies = False                                # sustituido, y su montaje ya no deja
+        self.assertIsNone(self.reason(su, exe=old))
+        with mock.patch.object(privwatch, "SYSTEM_DIRS", (self.dir,)):
+            self.applies, self.local = False, False
+            self.runs(old)
+            self.runs(su)
+            self.assertEqual(self.reason(su), "suid")       # los del sistema: su paquete lo dice, no el montaje
+
+    def test_what_ran_belongs_to_root(self):
+        """Un set-uid de otra cuenta no da root a nadie: ni se apunta, ni justifica si se hubiera apuntado."""
+        mine = self.program()
+        st = os.stat(mine)
+        theirs = mock.Mock(st_dev=st.st_dev, st_ino=st.st_ino, st_uid=1000, st_gid=1000, st_mode=st.st_mode)
+        with mock.patch.object(os, "fstat", lambda fd: mock.Mock(
+                st_dev=st.st_dev, st_ino=st.st_ino, st_uid=1000, st_gid=1000, st_mode=st.st_mode, st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns, st_ctime_ns=st.st_ctime_ns)):
+            self.assertTrue(self.runs(mine))
+        self.assertNotIn(60, pc._ran)
+        with mock.patch.object(pc, "ran", return_value=theirs), mock.patch.object(pc, "ran_applies", return_value=True):
+            self.assertIsNone(self.reason(mine))
+        with mock.patch.object(pc, "ran", return_value=os.stat(mine)), \
+                mock.patch.object(pc, "ran_applies", return_value=True):
+            self.assertEqual(self.reason(mine), "suid-unverified")
+        loose = mock.Mock(st_dev=st.st_dev, st_ino=st.st_ino, st_uid=0, st_gid=0, st_mode=st.st_mode | 0o020)
+        with mock.patch.object(pc, "ran", return_value=loose), mock.patch.object(pc, "ran_applies", return_value=True):
+            self.assertIsNone(self.reason(mine))            # lo pueden escribir los de su grupo
 
     def test_the_connector_asks_for_it(self):
         with mock.patch.object(privwatch, "_exe", return_value="/usr/bin/su"), \

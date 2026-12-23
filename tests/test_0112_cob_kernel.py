@@ -76,10 +76,12 @@ class Connector(unittest.TestCase):
     def test_parse_reads_uid_gid_ptrace_and_process_exits(self):
         data = (cn_msg(privwatch.PROC_EVENT_UID, 50, 50, 1000, 0) + cn_msg(privwatch.PROC_EVENT_GID, 51, 51, 7, 0)
                 + cn_msg(privwatch.PROC_EVENT_PTRACE, 60, 60, 70, 70) + cn_msg(privwatch.PROC_EVENT_EXIT, 80, 80, 0, 0)
-                + cn_msg(privwatch.PROC_EVENT_EXIT, 81, 80, 0, 0) + cn_msg(0x2, 90, 90, 0, 0))
+                + cn_msg(privwatch.PROC_EVENT_EXIT, 81, 80, 0, 0) + cn_msg(privwatch.PROC_EVENT_EXEC, 90, 90, 0, 0)
+                + cn_msg(0x200, 91, 91, 0, 0))
         got = privwatch.parse(data)
         self.assertEqual([g[0] for g in got], [privwatch.PROC_EVENT_UID, privwatch.PROC_EVENT_GID,
-                                               privwatch.PROC_EVENT_PTRACE, privwatch.PROC_EVENT_EXIT])
+                                               privwatch.PROC_EVENT_PTRACE, privwatch.PROC_EVENT_EXIT,
+                                               privwatch.PROC_EVENT_EXEC])
         self.assertEqual(got[0][1:5], (50, 50, 1000, 0))
         self.assertEqual(got[2][3:5], (70, 70))   # quien se engancha
 
@@ -384,12 +386,16 @@ class Elevation(unittest.TestCase):
         learned.start()
         self.addCleanup(learned.stop)
         self.p.add(901, 900, 700, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "woot", "woot"])
-        f = privwatch.on_uid(901, 1000, 0, 0)
+        self.assertIsNone(privwatch.on_uid(901, 1000, 0, 0))
+        privwatch.on_exec(901)                                # termina su exec: ya se sabe con qué argumentos
+        f, = privwatch.take()
         self.assertEqual(f["target"]["via"], "sudo-chroot")
         self.assertEqual(attack.technique_ids("uid_elevation", f["target"]), ["T1068", "T1548.003"])
         privwatch.set_admins({0, 1000}, nonadmins=set())     # quien administra puede usar -R
         self.p.add(902, 900, 710, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "/srv/jail", "id"])
         self.assertIsNone(privwatch.on_uid(902, 1000, 0, 0))
+        privwatch.on_exec(902)
+        self.assertEqual(privwatch.take(), [])
 
     def test_sudo_chroot_seen_at_exec_when_the_uid_event_came_before_its_command_line(self):
         """El aviso de uid llega en mitad del exec: la línea de órdenes puede no estar; el exec (kexec) la trae."""
@@ -583,6 +589,7 @@ class AdminSessions(unittest.TestCase):
         self.p.add(300, 200, 500, uids=(1000, 0, 0, 0), exe=su, loginuid=1000, cgroup=scope)
         with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
             self.assertIsNone(privwatch.on_uid(300, 1000, 0, 0))       # el exec set-uid: aún no autenticó
+            privwatch.on_exec(300)
             self.assertFalse(privwatch.admin_session(300))
             self.p.add(300, 200, 500, uids=(0,) * 4, exe=su, loginuid=1000, cgroup=scope)
             self.assertIsNone(privwatch.on_uid(300, 0, 0, 0))          # uid real 0: autenticó
@@ -595,7 +602,7 @@ class AdminSessions(unittest.TestCase):
         scope = "user.slice/user-1000.slice/session-8.scope"
         sudo = os.path.join(self.p.root, "sudo")
         open(sudo, "w").close()
-        self.p.add(400, 1, 150, uids=(1000,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
+        self.p.add(400, 1, 150, uids=(1000, 0, 0, 0), exe=sudo, loginuid=1000, cgroup=scope)   # ya dado su exec
         self.snap()
         self.p.add(400, 1, 150, uids=(0,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
         with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
@@ -627,7 +634,7 @@ class AdminSessions(unittest.TestCase):
         scope = "user.slice/user-1000.slice/session-11.scope"
         sudo = os.path.join(self.p.root, "sudo")
         open(sudo, "w").close()
-        self.p.add(500, 1, 150, uids=(1000,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
+        self.p.add(500, 1, 150, uids=(1000, 0, 0, 0), exe=sudo, loginuid=1000, cgroup=scope)
         self.snap()
         self.p.add(500, 1, 150, uids=(0,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
         with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
@@ -654,6 +661,7 @@ class AdminSessions(unittest.TestCase):
         genuine = mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid")
         with genuine:
             self.assertIsNone(privwatch.on_uid(900, 1000, 0, 0))
+            privwatch.on_exec(900)
             self.p.add(900, 200, 500, uids=(0,) * 4, exe=pk, argv=[""], loginuid=1000, cgroup=scope)
             privwatch.on_uid(900, 0, 0, 0)                              # el payload: setuid(0) sin autenticar
         self.assertNotIn(scope, privwatch._admin_scopes)

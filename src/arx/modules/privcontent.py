@@ -284,8 +284,10 @@ def offer(fd: int, pid: int) -> bool:
     from arx.modules import privwatch
     path = _path(fd)
     if st.st_uid == 0 and (path if _here(path, st) else _known_path(st)):
+        applies = path.startswith(privwatch.SYSTEM_DIRS) or (privwatch.suid_applies_fd(fd) and
+                                                             privwatch._local_system_fs(pid, path, "/proc"))
         with _cond:
-            _ran[pid] = {"birth": None, "at": time.monotonic(), "path": path, "st": st}
+            _ran[pid] = {"birth": None, "at": time.monotonic(), "path": path, "st": st, "applies": applies}
             _ran.move_to_end(pid)
             while len(_ran) > RAN_MAX:
                 _ran.popitem(last=False)
@@ -328,6 +330,13 @@ def ran(pid: int, birth: int, exe: str, wait: float = 0.1) -> os.stat_result | N
             from arx.modules import execfanwatch
             execfanwatch.caught_up(wait, since=time.monotonic())
     return None
+
+
+def ran_applies(pid: int) -> bool:
+    """¿Vale en su montaje lo que da el fichero que ejecutó ese proceso? (no en uno nosuid, de la red o extraíble)"""
+    with _cond:
+        r = _ran.get(pid)
+    return r is not None and bool(r["applies"])
 
 
 def note(pid: int, birth: int, uid: int | None, ts: int, proc: str = "/proc") -> bool:
