@@ -3900,9 +3900,11 @@ its counter in the TPM. With the counter gone and nothing of Arx left, installin
 installation. While the counter is there, a new installation asks for the 12 words of an account (or
 `--start-over`, said on every channel).
 
-Removing gives the network back to everything Arx confined and takes its units, drop-ins and
-nftables table with it. Its auditd rules disappear on reboot. auditd itself stays installed; remove
-it with `sudo apt autoremove` if nothing else needs it. Your Telegram bot keeps existing; delete it in
+Removing gives the network back to everything Arx confined and takes its units, drop-ins (and their
+directories) and nftables table with it. Its auditd rules go from the kernel too, by their Arx keys (the
+rules of other programs stay), and from `/etc/audit/rules.d`. None of its units is left failed, and its
+slices stop once they are empty. auditd itself stays installed; remove it with `sudo apt autoremove` if
+nothing else needs it. Your Telegram bot keeps existing; delete it in
 BotFather with `/deletebot` if you no longer need it.
 
 ---

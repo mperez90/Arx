@@ -497,6 +497,24 @@ def _state_traces() -> bool:
     return _present(tpmseal._key_path(GATE_SEAL)) or _chain_says_sealed()
 
 
+def _disk_counters(names, now: float) -> dict:
+    """B2: el último código gastado de cada cuenta según accounts.json (lo que apuntó una versión anterior, que no
+    pasaba por el gate). Solo sube los del gate, y nunca por encima de la ventana de ahora (más alto no lo da ningún
+    código: sería solo dejar la cuenta sin códigos)."""
+    from arx import accounts, totp
+    try:
+        disk = (read_capped(accounts._path()) or {}).get("accounts") or {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    top = int(now // totp.STEP_S) + 1
+    out = {}
+    for n in names:
+        c = (disk.get(n) or {}).get("totp_counter") if isinstance(disk.get(n), dict) else None
+        if isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= top:
+            out[n] = c
+    return out
+
+
 def _gate_was_here() -> bool:
     """alta12: ¿dejó aquí algo suyo un gate de antes? Su llave del estado, la anotación de su primer sellado en el
     registro encadenado, el fichero cifrado de los códigos y su llave (solo los escribe el gate) o un conjunto fijado.
@@ -3463,8 +3481,9 @@ class Keeper:
             if unchecked:
                 continue                     # se mira al comprobar el estado (_recheck_auth vuelve a pasar por aquí)
             known = [p[n] for p in prints if n in p]
-            if unverified or (known and _totp_prints({n: v}).get(n) not in known):
-                refused.append(n)
+            if unverified or (known and _totp_prints({n: v}).get(n) not in known) or \
+                    (known and not self._same_on_disk(n)):
+                refused.append(n)                # B2: y el que vuelve, solo para la misma cuenta (clave y semilla)
                 continue
             keep[n] = v
         self.accts = {**self.accts, "secrets": keep}
@@ -3486,6 +3505,18 @@ class Keeper:
                 self.events.append(ev)
         else:
             self.__dict__.setdefault("_early_events", []).append(ev)
+
+    def _same_on_disk(self, name: str) -> bool:
+        """B2: ¿la cuenta de accounts.json es la que guarda el gate (su registro de la clave y el de la semilla)? Sin
+        poder leerlo, no."""
+        from arx import accounts
+        mine = (self.accts.get("accounts") or {}).get(name) or {}
+        try:
+            disk = ((read_capped(accounts._path()) or {}).get("accounts") or {}).get(name) or {}
+        except (OSError, ValueError, RecursionError):
+            return False
+        return bool(mine) and isinstance(disk, dict) and disk.get("pw") == mine.get("pw") and \
+            disk.get("seed") == mine.get("seed")
 
     def _seal_locked(self, names=None, persist: bool = True) -> None:
         """P1 (rev-integra2): lo que no se toma por no tener referencia, sellado al decidirlo y no solo en la memoria del
@@ -3584,6 +3615,8 @@ class Keeper:
         ev = {"at": time.time(), "action": "self_secrets_replaced", "file": TOTP_FILE} if why == "replaced" else \
             {"at": time.time(), "action": "self_secrets_unverified", "file": TOTP_FILE,
              "seal": getattr(self, "_unverified_why", None) or getattr(self, "auth_seal", None)}
+        if names:
+            ev["accounts"] = sorted(str(n) for n in names)[:12]
         if revoked:
             ev["revoked"] = revoked
         if hasattr(self, "events"):
@@ -3778,6 +3811,8 @@ class Keeper:
             with self.__dict__.setdefault("_files_lock", threading.Lock()):
                 self._exiting = True
         if self.sec is None:
+            if (reason or self._exit_reason()) == "remove" and self._totp_handed_back():
+                self._drop_handed_back()     # B2: también sin conjunto fijado (sin bpf-lsm)
             return
         with self.__dict__.setdefault("_leaving", threading.Lock()):
             if self.sec is None:
@@ -3793,11 +3828,9 @@ class Keeper:
             if reason in ("off", "remove"):
                 sec.unpin()             # quitar Arx con permiso o la protección apagada: el conjunto se quita entero
             if reason == "remove" and self._totp_handed_back():
-                # bajando a un Arx que los lee de secrets.json (ya están allí): ninguna copia más, sin guarda, en el disco.
-                # Después de quitar la guarda: un inodo que se libera con el núcleo aún listándolo envenena otro fichero
-                for p in (_totp_path(), _totp_key_path()):
-                    with contextlib.suppress(OSError):
-                        os.unlink(p)
+                # bajando a un Arx que los lee de secrets.json: lo devuelto, ya allí, sale del fichero. Después de quitar
+                # la guarda: un inodo que se libera con el núcleo aún listándolo envenena otro fichero
+                self._drop_handed_back()
             elif reason in ("window", "package"):
                 me = self._me()
                 from arx.modules import bpflsm
@@ -3811,6 +3844,45 @@ class Keeper:
         finally:
             sec.close()
         self.sec_state = "off"
+
+    def _drop_handed_back(self) -> list[str]:
+        """B2: al irse por una bajada autorizada, del fichero de los secretos sale solo lo que se devolvió a esa versión
+        y está escrito en secrets.json (el mismo secreto). Lo de las demás cuentas se queda en él, sellado como está:
+        lo toma el gate al volver (y solo lo borra `arx uninstall`). Sin nada más en él, el fichero y su llave se
+        quitan. Devuelve las cuentas que salieron."""
+        p = (getattr(self, "permits", None) or {}).get("downgrade") or {}
+        held = dict(getattr(self, "totp_saved", None) or {})
+        try:
+            disk = (read_capped(config.secrets_path()) or {}).get("accounts_totp") or {}
+        except (OSError, ValueError, RecursionError):
+            disk = {}
+        gone = [n for n in (p.get("totp_names") or []) if isinstance(n, str) and held.get(n)
+                and isinstance(disk, dict) and disk.get(n) == held[n]]
+        if not gone:
+            return []
+        rest = {n: v for n, v in held.items() if n not in gone}
+        if not rest:
+            for path in (_totp_path(), _totp_key_path()):
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            return gone
+        path = _totp_path()
+        tmp = path.with_name(f".{TOTP_FILE}.{os.getpid()}.left")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.write(fd, json.dumps(self._totp_doc(rest), sort_keys=True).encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            vitals.swallowed("selfprotect.Keeper._drop_handed_back", e)
+            return []
+        self.totp_saved = rest
+        return gone
 
     def _sync_cgfiles(self, procs: dict[int, int]) -> None:
         """Lo de los cgroups de Arx en el núcleo (cgvista): con una vista que no se puede comprobar no se quita nada, y
@@ -6436,9 +6508,10 @@ class Keeper:
                          "for the account's code the first time it is used"), flush=True)
         step = max(step, accounts._boot_counter(accounts._now()))
         counters = self.auth.setdefault("counters", {})
+        used = _disk_counters(known, accounts._now())   # B2: lo gastado con una versión anterior (accounts.json)
         for n in known:
-            if int(counters.get(n, -1)) < step:
-                counters[n] = step
+            if int(counters.get(n, -1)) < max(step, used.get(n, -1)):
+                counters[n] = max(step, used.get(n, -1))
         # una época nueva del contador por arranque; A1: con el estado sin comprobar, después de comprobarlo (subirlo
         # antes dejaría el estado del disco «de antes» y la comprobación lo daría por restaurado). Una primera vez, el
         # contador se crea después de escribir el estado: un corte entre ambas cosas no deja un contador sin su estado
@@ -7813,6 +7886,7 @@ class Keeper:
             mine = self._held().get(g["account"])
             out["totp"] = {g["account"]: mine} if mine else {}
             self.permits[what]["totp_back"] = True
+            self.permits[what]["totp_names"] = sorted(out["totp"])   # B2: al irse, solo eso sale de su fichero
             self._event("self_totp_handed_back", account=g["account"], to=self.permits[what]["to"],
                         n=len(out["totp"]))
         return out
@@ -10918,7 +10992,8 @@ def findings(events: list[dict]) -> list[dict]:
                                      "sealed: the gate does not take them, and those accounts' codes do not work",
                                      accounts=", ".join(e.get("accounts") or []) or "?"),
                         "why": tr("someone put them there while Arx was not running: whoever writes them would decide "
-                                  "those accounts' codes.") + " " + _secrets_way_out(),
+                                  "those accounts' codes.") + _recover_each(e.get("accounts")) + " "
+                               + _secrets_way_out(),
                         "fp_key": f"self_tamper|secrets_json_replaced|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_secrets_unverified" and e.get("file") == "secrets.json":   # S1: sin referencia, tampoco
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -10926,22 +11001,24 @@ def findings(events: list[dict]) -> list[dict]:
                                      "{accounts}: its own sealed state does not check out, so nothing tells they are "
                                      "the accounts' own", accounts=", ".join(e.get("accounts") or []) or "?"),
                         "why": tr("with its state and those secrets both put there while Arx was not running, whoever "
-                                  "did it would decide the accounts' codes.") + " " + _secrets_way_out(),
+                                  "did it would decide the accounts' codes.") + _recover_each(e.get("accounts")) + " "
+                               + _secrets_way_out(),
                         "fp_key": f"self_tamper|secrets_json_unverified|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_secrets_missing":   # S1: el fichero que el estado sellado recuerda no está
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the secrets file of the Arx accounts' codes is gone, and Arx's gate had sealed "
                                      "it: the codes of {accounts} do not work, and the gate does not take others for "
                                      "them from secrets.json", accounts=", ".join(e.get("accounts") or []) or "?"),
-                        "why": tr("someone deleted it while Arx was not running.") + " " + _secrets_way_out(),
+                        "why": tr("someone deleted it while Arx was not running.") + _recover_each(e.get("accounts"))
+                               + " " + _secrets_way_out(),
                         "fp_key": f"self_tamper|secrets_missing|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_secrets_replaced":   # rev-gatepin14 (U1): el fichero no es el que el estado sellado recuerda
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the secrets file of the Arx accounts' codes is not the one Arx's gate sealed "
                                      "(its sealed state remembers others): the gate does not take it and waits"),
                         "why": tr("someone replaced it while Arx was not running: whoever writes that file would "
-                                  "decide the accounts' codes.") + _revoked_text(e.get("revoked")) + " "
-                               + _secrets_way_out(),
+                                  "decide the accounts' codes.") + _revoked_text(e.get("revoked"))
+                               + _recover_each(e.get("accounts")) + " " + _secrets_way_out(),
                         "fp_key": f"self_tamper|secrets_replaced|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_secret_untaken":   # el gate sigue sin el secreto del código de una cuenta pasado su tope
             out.append({"sev": "crit", "kind": "self_tamper",

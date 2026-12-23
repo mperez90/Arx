@@ -57,7 +57,7 @@ class FakeTPM:
             self.nv[idx] = {"value": None}
             return 0, b""
         idx = struct.unpack(">I", body[4:8])[0]
-        if cc == tpmseal.CC_NV_UNDEFINE:
+        if cc == 0x00000122:                 # TPM_CC_NV_UndefineSpace (TPM 2.0, parte 2)
             assert struct.unpack(">I", body[:4])[0] == tpmseal.TPM_RH_OWNER
             if idx not in self.nv:
                 return 0x28B, b""

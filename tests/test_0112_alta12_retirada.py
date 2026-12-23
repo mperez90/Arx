@@ -49,8 +49,7 @@ class TheCounterComesOff(_WithTPM):
     def test_a_tpm_that_does_not_remove_it_says_so_and_keeps_it(self):
         self.sealed()
         real = self.tpm.xfer
-        self.tpm.xfer = lambda cmd: (0x9A2, b"") if cmd[6:10] == tpmseal.CC_NV_UNDEFINE.to_bytes(4, "big") \
-            else real(cmd)
+        self.tpm.xfer = lambda cmd: (0x9A2, b"") if cmd[6:10] == (0x122).to_bytes(4, "big") else real(cmd)
         with self.assertRaises(tpmseal.TPMError):
             tpmseal.nv_remove()
         self.assertEqual(tpmseal._nv_seen(), 3)
@@ -208,6 +207,130 @@ def _cut_at(at):
 
 for _at in uninstall.STEPS[1:]:
     setattr(Uninstalling, f"test_a_cut_at_{_at}_leaves_the_rest_undone_and_no_free_installation", _cut_at(_at))
+
+
+class TheServiceLeavesNothingOfArx(unittest.TestCase):
+    """`arx service uninstall` (el prerm del paquete, también en un purge): las reglas de auditd de Arx cargadas en el
+    núcleo, sus directorios de drop-ins vacíos (también el del gate), ninguna unidad suya «failed» y sus slices
+    vacías paradas."""
+
+    def setUp(self):
+        from _core_fixture import _isolate
+        _isolate(self)
+        self.calls, self.rmdirs = [], []
+        from arx.modules import auditnl, kshield, maintenance, profile, ransomcanary, response, sensors
+        stubs = [mock.patch.object(service, "_systemd_available", lambda: True),
+                 mock.patch.object(service, "_is_root", lambda: True),
+                 mock.patch.object(service, "systemctl", self._systemctl),
+                 mock.patch.object(service, "_seal_extra", lambda paths, add: None),
+                 mock.patch.object(service, "_gate_holds_removal", lambda: False),
+                 mock.patch.object(service, "PLANNED_STOP", os.path.join(os.environ["ARX_STATE_DIR"], "stop")),
+                 mock.patch.object(service.os, "rmdir", lambda d, *a, real=os.rmdir, **k: self.rmdirs.append(d)
+                                   if str(d).startswith("/etc/systemd/") else real(d, *a, **k)),
+                 mock.patch.object(selfprotect, "settings", lambda cfg=None: {"enabled": False}),
+                 mock.patch.object(selfprotect, "remove_dropin", lambda: None),
+                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None),
+                 mock.patch.object(selfprotect, "release_relay", lambda wait=0.0: None),
+                 mock.patch.object(auditnl, "restore_held", lambda: 0),
+                 mock.patch.object(kshield, "PinStore", mock.Mock()),
+                 mock.patch.object(maintenance, "stop_all", lambda: None),
+                 mock.patch.object(ransomcanary, "remove_all", lambda: 0),
+                 mock.patch.object(profile, "release_all", lambda: None),
+                 mock.patch.object(response, "release_all_confinements", lambda: 0),
+                 mock.patch.object(service.runcmd, "tool", lambda name: None),
+                 mock.patch.object(sensors, "remove_loaded_rules", lambda: self.calls.append(("rules",)) or 0),
+                 mock.patch.object(sensors, "remove_audit_rules_file", lambda: self.calls.append(("rules_file",)))]
+        for p in stubs:
+            p.start()
+            self.addCleanup(p.stop)
+        self.cg = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.cg, True)
+        p = mock.patch.object(service, "CGROUP_FS", self.cg)
+        p.start()
+        self.addCleanup(p.stop)
+        self.populated = {"arx.slice": "0", "arx.slice/arx-maintenance.slice": "0", "arxconfine.slice": "1"}
+        for cg, v in self.populated.items():
+            os.makedirs(os.path.join(self.cg, cg))
+            with open(os.path.join(self.cg, cg, "cgroup.events"), "w") as f:
+                f.write(f"populated {v}\nfrozen 0\n")
+
+    def _systemctl(self, *args, **kw):
+        self.calls.append(args)
+        out = ""
+        if args[:3] == ("show", "-p", "ControlGroup"):
+            out = {"arx.slice": "/arx.slice", "arx-maintenance.slice": "/arx.slice/arx-maintenance.slice",
+                   "arxconfine.slice": "/arxconfine.slice"}.get(args[-1], "")
+        return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+
+    def run_it(self):
+        with redirect_stdout(io.StringIO()):
+            return service.uninstall()
+
+    def test_nothing_of_arx_is_left(self):
+        from arx.modules import gate
+        self.assertEqual(self.run_it(), 0)
+        verbs = [c[0] for c in self.calls]
+        self.assertLess(verbs.index("rules"), verbs.index("rules_file"))       # las claves, del fichero aún
+        self.assertIn(gate.UNIT_PATH + ".d", self.rmdirs)
+        for d in service.DROPIN_DIRS:
+            self.assertIn(d, self.rmdirs)
+        reset = [c for c in self.calls if c[0] == "reset-failed"]
+        self.assertEqual(len(reset), 1)
+        self.assertIn("arx-dnsearly.service", reset[0])
+        self.assertIn("arx-gate.service", reset[0])
+        self.assertLess(verbs.index("daemon-reload"), verbs.index("reset-failed"))
+        stopped = [c[1] for c in self.calls if c[0] == "stop"]
+        self.assertEqual(stopped, ["arx-maintenance.slice", "arx.slice"])        # la que tiene procesos, no
+
+    def test_while_the_gate_holds_the_removal_its_unit_and_slices_stay(self):
+        from arx.modules import gate
+        with mock.patch.object(service, "_gate_holds_removal", lambda: True), \
+                mock.patch.object(service, "_in_package_script", lambda: False):
+            self.run_it()
+        self.assertNotIn(gate.UNIT_PATH + ".d", self.rmdirs)
+        self.assertNotIn("arx-gate.service", [x for c in self.calls if c[0] == "reset-failed" for x in c])
+        self.assertEqual([c for c in self.calls if c[0] == "stop"], [])
+
+
+class OnlyArxsAuditRulesGo(unittest.TestCase):
+    def setUp(self):
+        from _core_fixture import _isolate
+        _isolate(self)
+        from arx.modules import auditnl, sensors
+        self.auditnl, self.sensors = auditnl, sensors
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.file = os.path.join(self.dir, "50-arx.rules")
+        with open(self.file, "w") as f:
+            f.write("-c\n-w /etc/passwd -p wa -k arx_ident\n-w /etc/x -p wa -k arx_old_key\n-w /y -k otro_programa\n")
+        p = mock.patch.object(sensors, "ARX_AUDIT_RULES", self.file)
+        p.start()
+        self.addCleanup(p.stop)
+        self.rules = [{"key": k, "raw": k.encode()} for k in ("arx_ident", "arx_cfg", "arx_old_key", "otro_programa",
+                                                              "arx-lltrial", "auditd_propia")]
+        self.deleted = []
+
+    def test_every_key_of_arx_and_none_other(self):
+        with mock.patch.object(self.auditnl, "list_rules", lambda: self.rules), \
+                mock.patch.object(self.auditnl, "rule", lambda add, raw: self.deleted.append((add, raw)) or True):
+            n = self.sensors.remove_loaded_rules()
+        self.assertEqual(n, 4)
+        self.assertEqual(sorted(r for _a, r in self.deleted),
+                         sorted([b"arx_ident", b"arx_cfg", b"arx_old_key", b"arx-lltrial"]))
+        self.assertTrue(all(a is False for a, _r in self.deleted))
+
+    def test_without_the_audit_netlink_auditctl_by_key(self):
+        ran = []
+        with mock.patch.object(self.auditnl, "list_rules", lambda: None), \
+                mock.patch.object(self.sensors.runcmd, "tool", lambda name: "/sbin/auditctl" if name == "auditctl"
+                                  else None), \
+                mock.patch.object(self.sensors.runcmd, "run",
+                                  lambda argv, **kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0)):
+            self.sensors.remove_loaded_rules()
+        keys = [a[3] for a in ran]
+        self.assertTrue(all(a[:3] == ["/sbin/auditctl", "-D", "-k"] for a in ran))
+        self.assertIn("arx_old_key", keys)
+        self.assertNotIn("otro_programa", keys)
 
 
 class SetupSaysItOnce(unittest.TestCase):

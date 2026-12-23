@@ -3962,9 +3962,11 @@ su contador en el TPM. Sin el contador y sin nada de Arx, instalarlo otra vez es
 Mientras el contador siga, una instalación nueva pide las 12 palabras de una cuenta (o `--start-over`, dicho
 por todos los canales).
 
-Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus unidades, drop-ins y la tabla de
-nftables. Sus reglas de auditd desaparecen al reiniciar. auditd sigue instalado; quítalo con
-`sudo apt autoremove` si nada más lo necesita. Tu bot de Telegram sigue existiendo; bórralo en
+Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus unidades, sus drop-ins (y sus
+directorios) y la tabla de nftables. Sus reglas de auditd se van también del núcleo, por sus claves de Arx
+(las de otros programas se quedan), y de `/etc/audit/rules.d`. Ninguna de sus unidades queda fallida, y sus
+slices se paran en cuanto se vacían. auditd sigue instalado; quítalo con `sudo apt autoremove` si nada más
+lo necesita. Tu bot de Telegram sigue existiendo; bórralo en
 BotFather con `/deletebot` si ya no lo necesitas.
 
 ---

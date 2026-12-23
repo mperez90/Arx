@@ -11282,4 +11282,6 @@ ES = {
         'El TPM de este servidor ya recordaba contadores de antes (de otro Arx o de otro programa): Arx empieza aquí como una instalación nueva. Si nadie desinstaló Arx de este servidor, investígalo.',
     "remove Arx's configuration, accounts, state and TPM counter (with the permit of  arx authorize-upgrade --remove ), before removing the package":
         'borrar la configuración, las cuentas, el estado y el contador del TPM de Arx (con el permiso de  arx authorize-upgrade --remove ), antes de quitar el paquete',
+    'All of them get in again with their codes when you come back to this version.':
+        'Todas vuelven a entrar con sus códigos cuando vuelvas a esta versión.',
 }
