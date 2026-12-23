@@ -377,7 +377,7 @@ class ProbeOutsider(unittest.TestCase):
         selfprotect._probe_cache.clear()
         with mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=5)), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda cmd, **kw: mock.Mock(returncode=rc)), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: (1, 2)), \
+                mock.patch.object(selfprotect, "_guarded_idents", lambda: [("/s/gate-totp.json", (1, 2))]), \
                 mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0:
                                   {bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}), \
@@ -401,7 +401,8 @@ class SetNotArx(unittest.TestCase):
     """Lo que prueba el gate desde sí mismo: sin registrar, el núcleo le niega escribir en «who» y abrir el fichero
     de los secretos; registrado, le da las dos cosas."""
 
-    def check(self, registered, who_writable, file_opens, listed=True, totp=True):
+    def check(self, registered, who_writable, file_opens, listed=True, totp=True, tpmkey=None):
+        """`tpmkey`: None sin tpm-auth.key; «listed» o «unlisted» con ella (en el conjunto, o no)."""
         def obj_get(path, flags=0):
             if path.endswith("/who") and not flags and not who_writable:
                 raise bpflsm.BpfError(selfprotect.errno.EPERM, "Operation not permitted")
@@ -411,10 +412,15 @@ class SetNotArx(unittest.TestCase):
             if not file_opens:
                 raise PermissionError(selfprotect.errno.EPERM, "Operation not permitted")
             return 10
+
+        def idents():
+            return ([("/s/gate-totp.json", (1, 2))] if totp else []) + \
+                ([("/s/tpm-auth.key", (1, 3))] if tpmkey else [])
+        keys = ({bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}) | \
+            ({bpflsm.file_key(1, 3): b"\1\0\0\0"} if tpmkey == "listed" else {})
         with mock.patch.object(bpflsm, "obj_get", obj_get), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: (1, 2) if totp else None), \
-                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0:
-                                  {bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}), \
+                mock.patch.object(selfprotect, "_guarded_idents", idents), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: keys), \
                 mock.patch.object(selfprotect.os, "open", open_), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None):
             return selfprotect.set_not_arx(SET, registered)
@@ -430,6 +436,24 @@ class SetNotArx(unittest.TestCase):
                          "the secrets file does not open while registered")     # lo guarda otro conjunto, el de verdad
         self.assertEqual(self.check(False, who_writable=False, file_opens=False, listed=False),
                          "does not guard the secrets file")
+
+    def test_the_tpm_key_it_guards_proves_it_too(self):
+        """rev-gatepin14 (U2): con otro fichero de secretos (puesto con todo parado: el conjunto no lo lista), el
+        conjunto de verdad sigue guardando tpm-auth.key: es de Arx, y el relevo lo pasa."""
+        self.assertIsNone(self.check(False, who_writable=False, file_opens=False, listed=False, tpmkey="listed"))
+        self.assertEqual(self.check(False, who_writable=False, file_opens=False, listed=False, tpmkey="unlisted"),
+                         "does not guard the secrets file")
+
+    def test_what_it_guards_is_the_secrets_file_and_the_tpm_key(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}):
+            from arx import tpmseal
+            for p in (selfprotect._totp_path(), tpmseal.auth_path()):
+                open(p, "w").close()
+            got = [os.path.basename(p) for p, _i in selfprotect._guarded_idents()]
+        self.assertEqual(got, ["gate-totp.json", "tpm-auth.key"])
 
     def test_without_a_secrets_file_the_maps_decide(self):
         self.assertIsNone(self.check(False, who_writable=False, file_opens=True, totp=False))
@@ -2256,7 +2280,7 @@ class ProbesAreNotAttempts(unittest.TestCase):
                 mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=1)), \
                 mock.patch.object(selfprotect, "_probe_cache", {}), \
                 mock.patch.object(selfprotect, "_probe_pids", []), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: None), \
+                mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda *a, **kw: subprocess.CompletedProcess(
                     a[0], 1, stdout=b"4242\n", stderr=b"")):
             selfprotect.probe_outsider(SET)

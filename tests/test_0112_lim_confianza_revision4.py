@@ -197,7 +197,11 @@ class M1_TheSealedObjectNeedsArxsAuthValue(Base):
         own = os.path.join(d, "tpm2-abrmd")
         with open(own, "w") as f:
             f.write("#!/bin/sh\n")
-        with mock.patch.object(tpmusers, "EXES", (("tpm2-abrmd", (own,)),)):
+        from arx.modules import bpflsm
+        # con generación (ext4, xfs, btrfs): el directorio temporal de la prueba puede no darla (tmpfs, macOS), y sin
+        # ella no pasa nunca (rev-gatepin14, N2; lo prueba test_0112_gatepin9)
+        with mock.patch.object(tpmusers, "EXES", (("tpm2-abrmd", (own,)),)), \
+                mock.patch.object(bpflsm, "file_generation_or_none", lambda fd: 1):
             with mock.patch.object(tpmusers, "verdict", lambda p: False):
                 self.assertEqual(tpmusers.allowed_exes(), {})          # un binario puesto a mano en la ruta: no
             with mock.patch.object(tpmusers, "verdict", lambda p: None):

@@ -15,8 +15,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import tpmseal  # noqa: E402
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx import accounts, config, tpmseal  # noqa: E402
+from arx.modules import bpflsm, provenance, selfprotect  # noqa: E402
 from _cuentas_fake import CLI, GUARD, _Gate  # noqa: E402
 
 
@@ -135,6 +135,153 @@ class AGateThatCannotReadItYet(_Gate):
             self.k._recheck_auth(now=time.time() + 3600)
         self.assertEqual(len(self._said("self_state_unchecked")), 1)
         self.assertEqual(len(selfprotect.findings(self._said("self_state_unchecked"))), 1)
+
+
+class TheDataKeyOpensOnceTheSetComes(_Gate):
+    """Lab de swtpm: un gate que arranca sin el conjunto no abre la llave de datos de los secretos (gate-totp.key la
+    sella el TPM con tpm-auth.key, que el conjunto le niega aún). No es «sellado» (eso no lo arregla un relevo, y el
+    guardián no se lo pasaría): espera el conjunto como «kernel» y la abre en cuanto lo tiene."""
+
+    def test_it_waits_for_the_set_and_opens_it_then(self):
+        keys, denied = [None], [True]
+
+        def data_key(create=False):
+            return keys[0]
+
+        def load(path=None, strict=False, key=None, open_key=True):
+            if key is None:
+                raise selfprotect.TotpSealed("no key")
+            return {"mperez": self.secrets["mperez"]}
+        with mock.patch.object(selfprotect, "totp_data_key", data_key), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: denied[0]), \
+                mock.patch.object(selfprotect, "load_totp", load):
+            self.start()
+            self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "kernel"), "no «sealed»: espera el conjunto")
+            self.k._load_held()
+            self.assertEqual(self.k.totp_wait_why, "kernel", "aún sin el conjunto")
+            keys[0], denied[0] = b"k" * 32, False                        # el relevo: ya registrado
+            self.k._load_held()
+        self.assertFalse(self.k.totp_wait)
+        self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+
+    def test_a_real_sealed_file_is_still_sealed(self):
+        def load(path=None, strict=False, key=None, open_key=True):
+            raise selfprotect.TotpSealed("no key")
+        with mock.patch.object(selfprotect, "totp_data_key", lambda create=False: None), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: False), \
+                mock.patch.object(selfprotect, "load_totp", load):
+            self.start()
+        self.assertEqual(self.k.totp_wait_why, "sealed")
+
+
+class TheOriginsWhileTheSetComes(_Gate):
+    """Lab de swtpm: needrestart reinicia el gate a mitad de una actualización de systemd y el gate nuevo aún no puede
+    comprobar su estado (espera el conjunto). Lo que el guardián dijo del origen de los paquetes del TPM, de ese estado,
+    a prueba: un servicio que arranca entonces abre el TPM. Si el estado no resulta bueno (o el conjunto no llega), fuera
+    lo que el guardián no haya vuelto a decir."""
+    REC = {"pkgs": {"systemd": True, "tpm2-abrmd": True},
+           "marks": {"systemd": ["systemd", 1, 2, 3], "tpm2-abrmd": ["tpm2-abrmd", 4, 5, 6]}}
+
+    def setUp(self):
+        super().setUp()
+        saved = {k: (dict(v) if isinstance(v, dict) else v) for k, v in provenance._told.items()}
+        self.addCleanup(lambda: provenance._told.update(saved))
+        self._forget()
+        marks = {k: list(v) for k, v in self.REC["marks"].items()}
+        p = mock.patch.object(provenance, "_pkg_mark", lambda pkg: marks.get(pkg))
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _forget():
+        provenance._told.update({"at": None, "pkgs": {}, "marks": {}})
+
+    def _restart(self, denied=True):
+        self.start()
+        self.k.auth["tpm_origins"] = self.REC
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        self._forget()                                          # otro proceso: aún no le ha dicho nada el guardián
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: denied):
+            self.start()
+        self.k._restore_origins()
+
+    def _judge(self, verdict, late=False):
+        self.k._auth_recheck_at = 0.0
+        if late:
+            self.k._auth_handover_at = time.monotonic() - selfprotect.AUTH_HANDOVER_S - 1
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: (verdict, dict(d))):
+            self.k._recheck_auth(now=time.time() + 3600)
+
+    def test_meanwhile_it_uses_them(self):
+        self._restart()
+        self.assertEqual(provenance._told["pkgs"], self.REC["pkgs"])
+        self.assertEqual(self.k._origins_unchecked, set(self.REC["pkgs"]))
+
+    def test_a_good_state_keeps_them_and_lists_again_at_once(self):
+        self._restart()
+        self.k._tpm_exes_at = time.time()
+        self._judge("ok")
+        self.assertEqual(provenance._told["pkgs"], self.REC["pkgs"])
+        self.assertEqual(self.k._origins_unchecked, set())
+        self.assertEqual(self.k._tpm_exes_at, 0.0)
+
+    def test_a_bad_state_takes_back_what_the_guardian_did_not_say_again(self):
+        for verdict in ("forged", "rolled_back", "key_lost"):
+            with self.subTest(verdict=verdict):
+                self._restart()
+                self.k._tell_origins({"systemd": True})              # el guardián, otra vez: ya no es a prueba
+                self.k._tpm_exes_at = time.time()
+                self._judge(verdict)
+                self.assertEqual(provenance._told["pkgs"], {"systemd": True})
+                self.assertEqual(self.k.auth["tpm_origins"]["pkgs"], {"systemd": True})
+                self.assertEqual(self.k._tpm_exes_at, 0.0)
+                self.k.close()
+
+    def test_a_bad_state_with_nothing_said_again_leaves_nothing(self):
+        self._restart()
+        self._judge("forged")
+        self.assertIsNone(provenance._told["at"])
+        self.assertEqual(provenance._told["pkgs"], {})
+        self.assertNotIn("tpm_origins", self.k.auth)
+
+    def test_if_the_set_never_comes_they_go(self):
+        self._restart()
+        self._judge("unavailable", late=True)
+        self.assertEqual(provenance._told["pkgs"], {})
+        self.assertNotIn("tpm_origins", self.k.auth)
+
+    def test_a_tpm_that_does_not_answer_takes_nothing(self):
+        """A1 (el TPM no contesta, no es el conjunto): como antes, nada de un estado sin comprobar."""
+        self._restart(denied=False)
+        self.assertIsNone(provenance._told["at"])
+        self.assertNotIn("tpm_origins", self.k.auth)
+
+
+class ItsOwnStateWhileItCannotWriteIt(_Gate):
+    """Lab de swtpm: el gate que no puede sellar su estado aún (espera el conjunto) no da por cambiado por otro el
+    fichero que leyó al arrancar; un cambio ajeno sí se dice, una vez."""
+
+    def _tampered(self):
+        return [e for e in self.k.events if e["action"] == "self_state_tampered" and e.get("file") == "gate-auth.json"]
+
+    def test_what_it_read_is_not_a_foreign_write(self):
+        self.start()
+        self.k.close()
+        with mock.patch.object(tpmseal, "state_seal", mock.Mock(side_effect=tpmseal.SealUnavailable("u2"))), \
+                mock.patch("sys.stdout"):
+            self.start()
+            self.assertFalse(self.k._persist_auth())
+            self.k.watch_auth_file()
+            self.assertEqual(self._tampered(), [])
+            path = config.state_dir() / accounts.GATE_STATE
+            d = config.read_json(path, {})
+            d["counters"] = {}
+            config.write_json(path, d)
+            self.k.watch_auth_file()
+            self.k.watch_auth_file()
+        self.assertEqual(len(self._tampered()), 1, "dicho una vez")
 
 
 if __name__ == "__main__":
