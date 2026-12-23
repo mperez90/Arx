@@ -36,6 +36,7 @@ import shutil
 import stat
 import subprocess
 import time
+from pathlib import Path
 
 from arx import config, runcmd
 from arx.i18n import tr
@@ -499,7 +500,9 @@ class _View:
             dev = f"/dev/{self.b['vg']}/{self.name}"
             if _run(["lvchange", "-q", "-ay", "-K", f"{self.b['vg']}/{self.name}"])[0] != 0:
                 raise OSError(errno.EIO, "lvchange")
-            self.mnt = str(config.state_dir() / "recovery-mnt" / self.name)
+            # fuera de los directorios de Arx (en /run): lo montado dentro de ellos es «algo encima» para el gate y el
+            # sistema, también si lo monta otro proceso de Arx (la consola, arx recover)
+            self.mnt = str((config.run_dir() or Path("/run/arx")) / "recovery-mnt" / self.name)
             os.makedirs(self.mnt, mode=0o700, exist_ok=True)
             opts = "ro,nouuid" if self.b.get("fstype") == "xfs" else "ro,noload"
             if _run(["mount", "-o", opts, dev, self.mnt])[0] != 0:

@@ -624,7 +624,8 @@ def _fd_in_place(fd: int, path: str) -> bool:
         return True
     pm, _real = mount_at(place)
     if pm is not None and b is not None and pm["id"] != b:
-        return True     # un montaje dentro del directorio de Arx: lo suyo, sin nada recordado de él
+        # dentro del directorio de Arx, solo lo que /etc/fstab declara ahí (y ya se aceptó)
+        return inner_accepted(next((m for m in (mount_table() or []) if m["id"] == b), None))
     if st.st_dev != want["dev"]:
         try:
             fsid = int(os.fstatvfs(fd).f_fsid)
@@ -1049,12 +1050,49 @@ def take_covered() -> list[str]:
 
 
 def _raw_away() -> list[str]:
-    """De los directorios recordados, los que no están como eran: en otro sistema de ficheros, o con otro directorio
-    del mismo montado encima (otro place_src: lo decide el montaje por el que se llega, no el dispositivo)."""
+    """De los directorios recordados, los que no están como eran: en otro sistema de ficheros, con otro directorio
+    del mismo montado encima (otro place_src: lo decide el montaje por el que se llega, no el dispositivo), o con
+    algo montado dentro (inner_foreign)."""
     ref = _places["ref"]
     if not ref:
         return []
-    return [path for path, want in ref.items() if isinstance(want, dict) and not _same_place(_fs_id(path), want)]
+    table = mount_table()
+    return [path for path, want in ref.items() if isinstance(want, dict) and
+            (not _same_place(_fs_id(path), want) or inner_foreign(path, table))]
+
+
+# lo montado dentro de un directorio de Arx que /etc/fstab declara ahí (fstab_matches: su origen y su tipo): es de este
+# arranque, como un montaje esperado en la raíz. Por su identidad entera (mnt_id, punto, origen y tipo): un número que el
+# núcleo dé después a otro montaje no lo hereda
+_inner: dict = {"accepted": set(), "lock": threading.Lock()}
+
+
+def _inner_key(m: dict) -> tuple:
+    return (m.get("id"), m.get("point"), m.get("source"), m.get("fstype"))
+
+
+def accept_inner(m: dict) -> None:
+    """Lo montado dentro que /etc/fstab declara en ese punto (lo comprueba quien juzga): de este arranque."""
+    with _inner["lock"]:
+        _inner["accepted"].add(_inner_key(m))
+
+
+def inner_accepted(m: dict | None) -> bool:
+    with _inner["lock"]:
+        return m is not None and _inner_key(m) in _inner["accepted"]
+
+
+def inner_foreign(path, table: list[dict] | None = None, own: bool = True) -> list[dict]:
+    """Los montajes con su punto dentro de `path` (no en `path` mismo), salvo los que /etc/fstab declara ahí y ya se
+    aceptaron (accept_inner; con `own` falso, la tabla de otro espacio de montajes, todos). Del de arriba al de abajo,
+    para quitarlos en ese orden."""
+    if table is None:
+        table = mount_table()
+    if not table:
+        return []
+    inside = os.path.normpath(str(path)).rstrip("/") + "/"
+    got = [m for m in table if m["point"].startswith(inside) and not (own and inner_accepted(m))]
+    return list(reversed(got))
 
 
 def _judged(raw: list[str]) -> list[str]:

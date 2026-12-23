@@ -206,7 +206,7 @@ class ProtectIdsCost(unittest.TestCase):
         k.mg_mode = "enforce"
         calls = []
         with mock.patch.object(selfprotect, "arx_procs", lambda: calls.append(1) or {1: 1}), \
-                mock.patch.object(selfprotect, "arx_cgfiles", lambda: {}), \
+                mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: {}), \
                 mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \
                 mock.patch.object(modguard, "user_slice_id", lambda: 1), \
                 mock.patch("arx.modules.bindtrace.settings", return_value={"enabled": False}), \

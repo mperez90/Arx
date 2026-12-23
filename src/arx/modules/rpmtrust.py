@@ -305,9 +305,11 @@ VERIFIED_CACHE_MAX = 8192
 
 
 def repo_certs() -> list:
-    """Las llaves de los ficheros `gpgkey=file://` de los repositorios habilitados con gpgcheck, que Arx fijó."""
+    """Las llaves de los repositorios que Arx fijó (sus `gpgkey=file://` y las aceptadas de la base de rpm). Dentro de una
+    pasada de pkgseal, en su hilo, las de esa pasada (rev-pkgtofu2, N4: en el primer sello aún no hay sello guardado)."""
     from arx.modules import pkgseal
-    return pkgseal.anchor_certs(pkgseal.load())
+    certs = pkgseal.pass_certs()
+    return certs if certs is not None else pkgseal.anchor_certs(pkgseal.load())
 
 
 def header_verified(h, certs: list | None = None):
@@ -327,7 +329,7 @@ def header_verified(h, certs: list | None = None):
     v = None
     if not stored or stored == digest:   # el resumen que guardó rpm, si lo hay, tiene que ser el de esta región
         for sig in sigs:
-            v = openpgp.verify_bytes(sig, region, certs)
+            v = openpgp.verify_bytes(sig, region, certs, v3=True)   # rpm acepta las v3 RSA (pkgs.k8s.io)
             if v is not None:
                 break
     if len(_verified_cache) >= VERIFIED_CACHE_MAX:
