@@ -71,6 +71,10 @@ class Isolated(unittest.TestCase):
         gate = mock.patch.object(actionlog, "_gate_seals", return_value=False)
         gate.start()
         self.addCleanup(gate.stop)
+        # the cap these tests give through settings() counts as one that went through arx config (H2 has its own)
+        self.cap_rec = mock.patch.object(actionlog, "recorded_cap", side_effect=lambda t, caps=None: 0)
+        self.cap_rec.start()
+        self.addCleanup(self.cap_rec.stop)
         self.recorded = []
         p = mock.patch("arx.modules.response.record", side_effect=self._record)
         p.start()
@@ -1328,8 +1332,10 @@ class Retention(Isolated):
         mk = lambda uid, ses, i: actionlog.action("exec_file", actionlog.who_session(uid, ses, euid=uid),  # noqa: E731
                                                   {"path": f"/tmp/f/x{i}", "args": "y" * 200}, t, "strong",
                                                   ["kernel_session"], None, src="test", now=t)
-        flood = actionlog._many("bob", actionlog.who_session(1001, 9), "exec_file", "/tmp/f", [mk(1001, 9, 0)], t,
-                                "quota", n=5000)
+        sample = actionlog._Sample()
+        sample.add(mk(1001, 9, 0))
+        flood = actionlog._many("bob", actionlog.who_session(1001, 9), "exec_file", "/tmp/f", sample, mk(1001, 9, 0),
+                                t, "quota")
         actionlog.append([mk(1000, 3, i) for i in range(20)] + [mk(1001, 9, i) for i in range(40)] + [flood], now=t)
         actionlog.append([self.act(t=T0 + DAY)], now=T0 + DAY)
         size = actionlog.status({}, now=T0 + DAY)["bytes"]

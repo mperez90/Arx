@@ -106,6 +106,8 @@ class ChainStarts(Isolated):
             self.assertFalse(actionlog.verify()["ok"])      # the witness does not have it
 
     def test_a_removal_passed_off_as_the_size_cap_is_seen(self):
+        self.cap_rec.stop()
+        self.addCleanup(self.cap_rec.start)
         for d in range(3):
             actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
         segs = actionlog.load_chain()["segs"]
@@ -115,6 +117,35 @@ class ChainStarts(Isolated):
         r = actionlog.verify()
         self.assertFalse(r["ok"])
         self.assertTrue(any("tope de tamaño" in p for p in r["problems"]), r["problems"])
+
+    def test_a_cap_claimed_by_a_line_that_lies_about_its_size_is_seen(self):
+        """H2: the size and the cap a removal line claims are not trusted: recomputed from what is sealed."""
+        self.cap_rec.stop()
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        segs = actionlog.load_chain()["segs"]
+        with mock.patch.object(actionlog, "status", return_value={"bytes": 10 ** 12, "max_bytes": 1 << 28,
+                                                                   "days": 90, "expired": []}):
+            actionlog.remove(segs[:1], "size_cap", by="arx", now=T0 + 3 * DAY)    # the process lies about its size
+        r = actionlog.verify()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("tope de tamaño" in p for p in r["problems"]), r["problems"])
+        self.cap_rec.start()
+
+    def test_the_cap_is_the_one_that_went_through_arx_config(self):
+        self.cap_rec.stop()
+        self.addCleanup(self.cap_rec.start)
+        self._record({"kind": "config_changed", "sev": "med", "key": "actions.max_mb", "new": 64,
+                      "at": actionlog.iso(T0), "fp_key": "cfg"})
+        self.assertEqual(actionlog.recorded_cap(T0 + 10), 64 << 20)
+        self.assertEqual(actionlog.recorded_cap(T0 - 10), actionlog.MAX_MB << 20)
+        # a cap lowered by hand in config.json (16) takes nothing out while the one that went through arx config is 64
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": 90,
+                                                                    "max_bytes": 100}):
+            actionlog.retention_tick({}, now=T0 + 3 * DAY, notify_send=lambda t: None)
+        self.assertEqual(actionlog.load_chain().get("removed") or [], [])
 
     def test_deleting_without_an_authorization_the_gate_checked_is_high(self):
         for d in range(3):
@@ -270,6 +301,46 @@ class Rationing(Isolated):
         self.assertEqual({a["what"] for a in out} - {"exec_file"},
                          {"ssh_key_add", "task_change", "service_create", "port_open", "container_cmd"})
         self.assertNotIn("many", [a["what"] for a in out])
+
+    def test_the_last_program_before_root_is_never_left_out(self):
+        """20 written, 20 decoys of distinct hashes, then the exploit, then root in that same session."""
+        t = T0
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                 {"path": f"/tmp/w/d{i}", "sha256": f"{i:064d}"}, t + i * 0.01, "strong",
+                                 ["kernel_session"], None, src="test", now=t) for i in range(40)]
+        acts.append(actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                     {"path": "/tmp/w/pwnkit", "sha256": "e" * 64}, t + 1, "strong",
+                                     ["kernel_session"], None, src="test", now=t))
+        root = actionlog.action("file_write", actionlog.who_session(1001, 9, euid=0), {"path": "/etc/passwd"},
+                                t + 2, "strong", ["kernel_audit"], None, src="test", now=t)
+        out, _ = self.sweep(acts + [root], t + 3)
+        written = [a["object"].get("path") for a in out if a["what"] == "exec_file"]
+        self.assertIn("/tmp/w/pwnkit", written)
+        pw = [a for a in out if a["object"].get("path") == "/tmp/w/pwnkit"][0]
+        self.assertIn("before_root", pw["why"])
+
+    def test_and_also_when_root_comes_in_a_later_sweep(self):
+        t = T0
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                 {"path": f"/tmp/w/d{i}", "sha256": f"{i:064d}"}, t + i * 0.01, "strong",
+                                 ["kernel_session"], None, src="test", now=t) for i in range(25)]
+        out, _ = self.sweep(acts, t + 1)
+        self.assertNotIn("/tmp/w/d24", [a["object"].get("path") for a in out if a["what"] == "exec_file"])
+        root = actionlog.action("sudo", actionlog.who_session(1001, 9, euid=0), {"command": "id"}, t + 40,
+                                "strong", ["kernel_audit"], None, src="test", now=t + 40)
+        out, _ = self.sweep([root], t + 41)
+        self.assertIn("/tmp/w/d24", [a["object"].get("path") for a in out if a["what"] == "exec_file"])
+
+    def test_a_many_line_keeps_the_first_and_the_last_and_counts_distinct(self):
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                 {"path": f"/tmp/f/x{i}", "sha256": f"{i:064d}"}, T0, "strong",
+                                 ["kernel_session"], None, src="test", now=T0) for i in range(60)]
+        out, _ = self.sweep(acts, T0)
+        many = [a for a in out if a["what"] == "many"][0]["object"]
+        self.assertEqual((many["n"], many["distinct"]), (40, 40))
+        self.assertIn("/tmp/f/x20", many["paths"])           # the first ones after the burst
+        self.assertIn("/tmp/f/x59", many["paths"])           # and the last ones: decoys go before
+        self.assertLessEqual(len(many["paths"]), actionlog.MANY_KEEP)
 
     def test_a_many_line_keeps_the_distinct_paths_and_hashes(self):
         acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
