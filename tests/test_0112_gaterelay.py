@@ -71,6 +71,10 @@ class ByteVM:
                 r[dst] &= imm & self.M64
             elif op == 0x77:
                 r[dst] >>= imm
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & self.M64
+            elif op == 0x4F:
+                r[dst] |= r[src]
             elif op == 0x37:
                 r[dst] //= imm
             elif op in (0x79, 0x61):
@@ -89,6 +93,9 @@ class ByteVM:
                     pc += off
             elif op == 0x1D:
                 if r[dst] == r[src]:
+                    pc += off
+            elif op == 0x2D:
+                if r[dst] > r[src]:
                     pc += off
             elif op == 0x05:
                 pc += off

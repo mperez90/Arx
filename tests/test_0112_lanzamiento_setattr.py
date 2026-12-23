@@ -58,6 +58,10 @@ def run_prog(code: bytes, ctx: int, vm) -> str:
                 r[dst] = (r[dst] + imm) & M64
             elif op == 0x77:
                 r[dst] >>= imm
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & M64
+            elif op == 0x4F:
+                r[dst] |= r[src]
             elif op in (0x79, 0x61):
                 r[dst] = self.get(r[src] + off, 8 if op == 0x79 else 4)
             elif op in (0x7B, 0x63):
@@ -114,7 +118,7 @@ class TheSetattrProgram(unittest.TestCase):
     def test_root_cannot_touch_the_unit_directory(self):
         got, tables = self.kernel(ROOT)
         self.assertEqual(got, "deny")
-        self.assertIn(struct.pack("<I", ROOT), tables.get("tries", {}))        # y queda anotado
+        self.assertIn(bpflsm.try_key(ROOT, bpflsm.CG_MARK), tables.get("tries", {}))        # y queda anotado
 
     def test_in_both_argument_positions(self):
         """5.14: (dentry, attr); 6.3 en adelante: (idmap, dentry, attr)."""

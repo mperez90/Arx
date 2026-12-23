@@ -4235,6 +4235,7 @@ class Keeper:
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {})})
+            out += _tries_full(self.sg)
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
                 got = self.sec.attempts()
@@ -4258,9 +4259,12 @@ class Keeper:
                     continue        # y el propio gate, al arrancar antes del relevo (espera; no es un intento)
                 if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK) and a["sender"] == os.getpid():
                     continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos
+                exe = _exe(a["sender"])
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
-                            "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
-                            "sig": a["sig"], "n": a["n"], "target": a["target"]})
+                            "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
+                            "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {})})
+            out += _tries_full(self.sec)
         if self.mg is not None or self.kc is not None:
             try:
                 got = self.mg.attempts() if self.mg is not None else []
@@ -7937,6 +7941,16 @@ def bpflsm_dev_mark() -> int:
     return bpflsm.DEV_MARK
 
 
+def _tries_full(guard) -> list[dict]:
+    """El evento de los intentos negados que no cupieron en el registro de ese programa desde la última lectura (n: None
+    si no se sabe cuántos), una vez por lectura."""
+    lost = getattr(guard, "lost", 0)
+    if lost is not None and not (isinstance(lost, int) and lost > 0):
+        return []
+    guard.lost = 0
+    return [{"at": time.time(), "action": "self_tries_full", "n": lost}]
+
+
 TPM_EXES_EVERY_S = 60.0
 TPM_CHECK_EVERY_S = 1.0   # tpm_check (lo pide tpm-sync al terminar dpkg): la lista, rehecha como mucho esto a menudo
 TPM_RETRY_S = 5.0         # con rutas sin veredicto (unas listas de dpkg que no contestaban), la lista otra vez a esto
@@ -7948,8 +7962,10 @@ AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al 
 
 
 # Verificación de 0c8abc4, punto 3: herramientas de copia de seguridad, de integridad y antivirus que recorren /var/lib.
-# Por el nombre del programa o del proceso: quien quiera puede llamarse así, pero el núcleo lo niega igual; solo cambia
-# la gravedad del aviso (alto, uno por herramienta, con la indicación de excluir el fichero).
+# Lo que baja la gravedad del aviso (alto, uno al día por ejecutable, con la indicación de excluir el fichero) es el
+# ejecutable: uno de estos, de un paquete de un repositorio firmado, sin cambios, y el mismo fichero que corre el proceso.
+# El nombre que el proceso se pone solo añade la indicación: una herramienta escrita en Python o Perl corre con el
+# ejecutable del intérprete, y ese no dice cuál es.
 BACKUP_TOOLS = frozenset({
     "restic", "borg", "borgbackup", "rsync", "rclone", "duplicity", "duply", "rdiff-backup", "rsnapshot", "kopia",
     "bacula-fd", "bareos-fd", "urbackupclientbackend", "urbackupclientb", "tar", "bsdtar", "cpio", "dar", "zip", "7z",
@@ -7960,12 +7976,61 @@ BACKUP_TOOLS = frozenset({
 })
 
 
+def _exe_ident(pid, exe: str | None) -> list | None:
+    """[dispositivo del núcleo, inodo] del ejecutable que corre ese proceso, de /proc/<pid>/maps (sin abrir el fichero: su
+    ruta puede ser de otro espacio de montajes o de un FUSE). None si no se sabe."""
+    if not exe:
+        return None
+    try:
+        with open(f"/proc/{int(pid)}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                parts = line.rstrip("\n").split(None, 5)
+                if len(parts) == 6 and parts[5] == exe and parts[4] != "0":
+                    major, minor = (int(x, 16) for x in parts[3].split(":"))
+                    return [(major << 20) | minor, int(parts[4])]
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _same_exe(path: str, ident) -> bool:
+    """¿Lo que hay en esa ruta es el fichero de `ident` (_exe_ident)?"""
+    from arx.modules import bpflsm
+    try:
+        fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return isinstance(ident, (list, tuple)) and list(ident) == [bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino]
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _backup_tool(e: dict) -> str | None:
-    """El nombre de la herramienta de copia o de análisis que intentó abrir los secretos, si lo es."""
+    """El nombre de la herramienta de copia o de análisis que intentó abrir los secretos, si su ejecutable es de verdad
+    el de su paquete; None si no (o si ahora no se puede comprobar)."""
+    exe = str(e.get("exe") or "")
+    tool = os.path.basename(exe).lower()
+    if tool not in BACKUP_TOOLS:
+        return None
+    from arx.modules import provenance
+    try:
+        pkg = provenance.package_of(exe) if provenance.available() else None
+        good = bool(pkg and _same_exe(exe, e.get("exe_id")) and provenance.intact(exe, pkg)
+                    and provenance.signed_origin(pkg)[0])
+    except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, el aviso es el de cualquiera
+        vitals.swallowed("selfprotect._backup_tool", _err)
+        return None
+    return tool if good else None
+
+
+def _called_like_a_tool(e: dict) -> str | None:
+    """El nombre de una de esas herramientas, si el proceso o su ejecutable se llaman así (no dice que lo sea)."""
     for name in (os.path.basename(str(e.get("exe") or "")), str(e.get("comm") or "")):
         base = name.split(" ")[0].lower()
-        if base.startswith("python") or base.startswith("perl"):
-            continue
         if base in BACKUP_TOOLS:
             return base
     return None
@@ -8056,11 +8121,10 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": ((e.get("holders") or [{}])[0]).get("pid")},
                         "fp_key": f"self_tamper|tpm_held|{names}"})
             continue
-        if a == "self_denied" and e.get("sig") == 253 and _backup_tool(e):
+        if a == "self_denied" and e.get("sig") == 253 and (tool := _backup_tool(e)):
             # verificación de 0c8abc4, punto 3: una copia de seguridad o un antivirus que recorre /var/lib tropieza con el
             # fichero de los secretos. El núcleo lo niega igual; el aviso es alto (no crítico), uno por herramienta, y
             # dice cómo dejar de verlo. Las copias nunca llevan esos secretos (están solo con el gate)
-            tool = _backup_tool(e)
             out.append({"sev": "high", "kind": "self_secrets_read",
                         "detail": tr("the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx "
                                      "accounts' codes ({n} time(s))", comm=e.get("comm") or tool, pid=e.get("sender"),
@@ -8070,7 +8134,7 @@ def findings(events: list[dict]) -> list[dict]:
                                   "on another server, the accounts enrol their codes again). If {tool} is not yours, "
                                   "treat it as an attempt", tool=tool),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
-                        "fp_key": f"self_secrets_read|{tool}"})
+                        "fp_key": f"self_secrets_read|{e.get('exe')}|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
             # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
             # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd
@@ -8095,13 +8159,29 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
                 else tr("Arx reads its cgroup tree from its root; nothing legitimate is mounted over it") \
                 if e.get("sig") == 248 else tr("nobody legitimate kills or traces the guard without the word")
+            named = _called_like_a_tool(e) if e.get("sig") == 253 else None
+            if named:
+                why += ". " + tr("It is called {tool}, like a backup or antivirus tool, but its executable is not the one "
+                                 "of a signed package, or it could not be checked: if it is yours, exclude {path} from it",
+                                 tool=named, path=str(_totp_path()))
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
                                      uid=e.get("uid") if e.get("uid") is not None else "?", what=what, n=e.get("n")),
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
-                        "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+                        "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"
+                                  + (f"|{int(float(e.get('at') or 0)) // 86400}" if e.get("sig") == 253 else "")})
+        elif a == "self_tries_full":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the kernel stopped {n} more attempt(s) against Arx than its record holds between two "
+                                     "reads: they were denied, but who made them and what they tried was not noted", n=e.get("n"))
+                        if e.get("n") else
+                        tr("the kernel's record of attempts against Arx was full when it was read: some may have been "
+                           "denied without being noted"),
+                        "why": tr("thousands of processes trying to touch Arx at once is not normal use: look at what was "
+                                  "running on the server then"),
+                        "fp_key": f"self_tamper|tries_full|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_set_pin_replaced":   # pinguard: lo fijado en el conjunto de los secretos no es de Arx
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("in the set that guards the secrets of the Arx accounts' codes ({set}), what was "

@@ -317,7 +317,7 @@ class TheMountProgram(unittest.TestCase):
     def test_root_cannot_mount_over_the_unit_or_the_tree(self):
         self.assertEqual(self.kernel(ROOT)[0], "deny")
         self.assertEqual(self.kernel(ROOT, ino=ROOT_DIR)[0], "deny")
-        self.assertIn(struct.pack("<I", ROOT), self.kernel(ROOT)[1].get("tries", {}))
+        self.assertIn(bpflsm.try_key(ROOT, bpflsm.MOUNT_MARK), self.kernel(ROOT)[1].get("tries", {}))
 
     def test_it_is_said_as_a_mount(self):
         """Lo que se anota es un montaje (MOUNT_MARK), no un fichero de control (CG_MARK)."""

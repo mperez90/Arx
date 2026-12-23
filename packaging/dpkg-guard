@@ -20,9 +20,12 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
 # se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json \
   || grep -qs '"governs": *true' /var/lib/arx/gate-auth.json; }   # L3-5: también la marca del gate (/etc/arx es de root)
-# L3-5: ¿trae este Arx una llave de mantenedor? Entonces una versión mayor tiene que venir firmada por él
-# (revisión A5: también si las fijó Arx en su estado: borrar el fichero del paquete no apaga la comprobación)
-enforced() { grep -qsE '^(sk-|ssh-|ecdsa-)' /usr/lib/arx/keys/maintainers /var/lib/arx/maintainers.pinned; }
+# L3-5: ¿exige este Arx la firma del mantenedor en una versión mayor? MAINTAINER_KEYS lo escribe build-deb.sh: 1 si el
+# paquete trae llaves de mantenedor. También si las fijó Arx en su estado (revisión A5). Aquí solo decide qué pasa si Arx
+# no contesta a tiempo: a Arx se le pregunta siempre, y si se exige o no lo dice él.
+MAINTAINER_KEYS=0
+enforced() { [ "$MAINTAINER_KEYS" = 1 ] \
+  || grep -qsE '^[[:space:]]*(sk-|ssh-|ecdsa-)' /usr/lib/arx/keys/maintainers /var/lib/arx/maintainers.pinned; }
 
 # la línea de órdenes del dpkg que nos llama (este script es hijo de un sh que es hijo de dpkg)
 pid=$PPID
@@ -73,21 +76,20 @@ keep_deb() {
 check() {   # $1: un fichero regular; 3 si es un Arx anterior sin permiso
   [ "$($T dpkg-deb -f "$1" Package 2>/dev/null)" = arx ] || return 0
   v=$($T dpkg-deb -f "$1" Version 2>/dev/null) || return 0
-  # O-N1: a una versión mayor que la instalada no se pregunta (con cuentas, un Arx colgado impediría instalar justo la
-  # que lo arregla). Si no se sabe la instalada, se pregunta.
+  # O-N1: una versión mayor que la instalada no pide permiso a una cuenta: si Arx no contesta (colgado), con cuentas
+  # tampoco estorba (sería impedir la que lo arregla), salvo que se exija la firma del mantenedor.
   cur=$($T dpkg-query -W -f='${Version}' arx 2>/dev/null) || cur=""
   # 0.1.2 · lim-confianza (L3-5): una versión mayor ya no pasa por serlo cuando este Arx trae una llave de mantenedor:
   # Arx comprueba en local (sin el gate ni el servicio) que es un paquete que firmó el mantenedor (relsig)
   higher=0
-  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then
-    enforced || return 0
-    higher=1
-  fi
+  if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then higher=1; fi
   rc=0
   $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" --file "$1" || rc=$?
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-    if governed || [ "$higher" = 1 ]; then
-      msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)"
+    if { [ "$higher" = 0 ] && governed; } || { [ "$higher" = 1 ] && enforced; }; then
+      why="this server is governed by Arx accounts"
+      [ "$higher" = 1 ] && why="a newer Arx has to be one its maintainer signed"
+      msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s and $why: refused (fix Arx: systemctl status arx)"
       rc=3
     else
       msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s; not blocking dpkg"

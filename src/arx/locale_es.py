@@ -10658,4 +10658,16 @@ ES = {
     "as used":
         "{comm} (pid {pid}) preguntó por el permiso de {a} para {what}; no es un gestor de paquetes, así que el permiso no "
         "cuenta como usado",
+    "the kernel stopped {n} more attempt(s) against Arx than its record holds between two reads: they were denied, but "
+    "who made them and what they tried was not noted":
+        "el núcleo paró {n} intento(s) contra Arx más de los que caben en su registro entre dos lecturas: se negaron, pero "
+        "no quedó anotado quién los hizo ni qué intentó",
+    "the kernel's record of attempts against Arx was full when it was read: some may have been denied without being noted":
+        "el registro del núcleo de intentos contra Arx estaba lleno al leerlo: puede que se negara alguno sin quedar anotado",
+    "thousands of processes trying to touch Arx at once is not normal use: look at what was running on the server then":
+        "miles de procesos intentando tocar a Arx a la vez no es un uso normal: mira qué corría entonces en el servidor",
+    "It is called {tool}, like a backup or antivirus tool, but its executable is not the one of a signed package, or it "
+    "could not be checked: if it is yours, exclude {path} from it":
+        "Se llama {tool}, como una herramienta de copia o un antivirus, pero su ejecutable no es el de un paquete firmado, o "
+        "no se pudo comprobar: si es tuya, excluye {path} de ella",
 }
