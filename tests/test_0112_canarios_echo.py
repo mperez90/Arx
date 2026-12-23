@@ -611,6 +611,23 @@ class Keys(Base):
         st.enter_context(mock.patch.object(tpmseal, "TEST_DEVICE", "/dev/fake-tpmrm0"))
         st.enter_context(mock.patch.object(tpmseal._Tpm, "__enter__", lambda t: t))
         st.enter_context(mock.patch.object(tpmseal._Tpm, "_raw", raw))
+        # el llavero lo sella y lo abre el gate (el único que lee tpm-auth.key): aquí, su respuesta en el mismo proceso
+        from arx.modules import selfprotect
+        in_gate = self._in_gate = threading.local()
+        real_auth = tpmseal._auth_value
+
+        def gate(req, timeout=None, limit=None, **_k):
+            in_gate.on = True
+            try:
+                return selfprotect.ring_answer(req)
+            finally:
+                in_gate.on = False
+
+        def auth(create):
+            assert getattr(in_gate, "on", False), "tpm-auth.key, leída fuera del gate"
+            return real_auth(create)
+        st.enter_context(mock.patch.object(selfprotect, "ask_gate", gate))
+        st.enter_context(mock.patch.object(tpmseal, "_auth_value", auth))
         return st
 
     def test_r5_tpm_sealing_when_available(self):
@@ -624,6 +641,32 @@ class Keys(Base):
             self.assertEqual(ce.key_for(kid), k)
         tpmseal._state["available"] = False
         self.assertEqual(ce._keys_mode(open(ce._keys_path(), "rb").read()), "tpm2")
+
+    def test_the_keyring_with_the_tpm_goes_through_the_gate_and_waits_if_it_does_not_answer(self):
+        from arx.modules import selfprotect
+        with self._tpm():
+            tpmseal._state["available"] = None
+            kid, k = ce.current_key()
+            self.assertEqual(ce.keyring()["mode"], "tpm2")
+            ce._ring_cache["stamp"] = None
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None):     # el gate no contesta
+                ring = ce.keyring()
+                self.assertEqual((ring["keys"], ring["mode"]), ({}, "tpm2"))          # se aplaza: ni abre ni rota
+                self.assertIsNone(ce._new_key())
+            ce._ring_cache["stamp"] = None
+            self.assertEqual(ce.key_for(kid), k)                                      # y vuelve con el gate
+        tpmseal._state["available"] = False
+
+    def test_the_gate_opens_only_the_canary_keyring(self):
+        from arx.modules import selfprotect
+        with self._tpm():
+            tpmseal._state["available"] = None
+            self._in_gate.on = True                       # un sobre de otra cosa, sellado por el gate
+            other = tpmseal.seal("arx-gate-auth", b"x" * 32)
+            self._in_gate.on = False
+            r = selfprotect.ask_gate({"op": "ring_open", "data": base64.b64encode(other).decode()})
+            self.assertEqual(r, {"ok": False, "why": "invalid"})
+        tpmseal._state["available"] = False
 
     def test_t1_the_sealed_keyring_never_downgrades(self):
         """PoC T1: un fallo pasajero del TPM no deja el llavero en claro: se queda el sellado y no hay llave nueva."""
