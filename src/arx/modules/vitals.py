@@ -1108,6 +1108,15 @@ def kubelet_installed(status_path: str | None = None) -> bool:
         return False
 
 
+def seal_stamp() -> int | None:
+    """La hora del sello de pkgseal (lo que cambia cuando verifica una versión nueva), o None."""
+    from arx.modules import pkgseal
+    try:
+        return os.stat(pkgseal._path()).st_mtime_ns
+    except OSError:
+        return None
+
+
 def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str | None = None) -> bool:
     """¿`exe` es el fichero del paquete kubelet, tal como lo instaló, y ese paquete lo verificó pkgseal contra el índice
     firmado? (revisión R1b: la base de dpkg o rpm la puede editar root; lo que vale es el sello). dpkg: el paquete
@@ -1120,11 +1129,7 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
         st = os.stat(exe)
     except OSError:
         return False
-    try:
-        seal = os.stat(pkgseal._path()).st_mtime_ns
-    except OSError:
-        seal = None
-    sig = (exe, statsig.settling(st), seal)
+    sig = (exe, statsig.settling(st), seal_stamp())
     if _kubelet_pkg["sig"] == sig:
         return _kubelet_pkg["ok"]
     ok = False
@@ -1205,14 +1210,16 @@ def slice_writer(proc: str = "/proc", now: float | None = None, mode: str | None
     cgroupfs (su reserva para el sistema, system-reserved, sobre /system.slice). Con él, memory.max y pids.max de los
     slices de encima se avisan pero no se reponen ni se guardan en el núcleo (pelearían con kubelet cada 10 s);
     memory.high y memory.swap.max, como siempre, y los topes del propio guardián también. Con el driver systemd,
-    kubelet pasa por pid 1 y no hace falta. None si nadie. Lo automático se mira como mucho cada SLICE_WRITER_S."""
+    kubelet pasa por pid 1 y no hace falta. None si nadie. Lo automático se mira como mucho cada SLICE_WRITER_S, y otra
+    vez en cuanto cambia el sello de pkgseal (un kubelet recién actualizado cuenta en cuanto se verifica su versión)."""
     mode = slice_mode() if mode is None else mode
     if mode == "none":
         return None
     if mode == "kubelet":
         return "kubelet (protect.slice_writer)"
     now = time.monotonic() if now is None else now
-    if 0 <= now - _slice_writer["at"] < SLICE_WRITER_S:
+    seal = seal_stamp()
+    if 0 <= now - _slice_writer["at"] < SLICE_WRITER_S and _slice_writer.get("seal") == seal:
         return _slice_writer["who"]
     who = None
     try:
@@ -1225,7 +1232,7 @@ def slice_writer(proc: str = "/proc", now: float | None = None, mode: str | None
         if _real_kubelet(pid, proc) and _kubelet_driver(pid, proc) == "cgroupfs":
             who = "kubelet (cgroupfs)"
             break
-    _slice_writer.update(at=now, who=who)
+    _slice_writer.update(at=now, who=who, seal=seal)
     return who
 
 
@@ -1236,24 +1243,25 @@ _slice_gate: dict = {"at": float("-inf"), "who": None}
 def effective_slice_writer(now: float | None = None) -> str | None:
     """En el guardián (revisión R2 de rendimiento3): lo que dice el gate, de su configuración buena y su detección (la
     misma que decide el núcleo), no el config.json del disco. Con un gate que manda y no contesta, nadie (se repone
-    como siempre). Sin gate, lo de aquí. Se pregunta como mucho cada SLICE_GATE_S."""
+    como siempre). Sin gate, lo de aquí. Se pregunta como mucho cada SLICE_GATE_S, salvo si lo que dijo el gate era de
+    otro sello de pkgseal que el de ahora (`slice_seal`): entonces otra vez, hasta que el gate lo diga con este."""
     now = time.monotonic() if now is None else now
-    if 0 <= now - _slice_gate["at"] < SLICE_GATE_S:
+    if 0 <= now - _slice_gate["at"] < SLICE_GATE_S and _slice_gate.get("seal") in (None, seal_stamp()):
         return _slice_gate["who"]
-    who = None
+    who, said = None, None
     try:
         from arx import accounts
         from arx.modules import selfprotect
         st = selfprotect.ask_gate({"op": "status"})
         if isinstance(st, dict) and "slice_writer" in st:
-            who = st.get("slice_writer") or None
+            who, said = st.get("slice_writer") or None, st.get("slice_seal")
         elif st is None and (accounts.gate_was_ruling() or accounts.governed()):   # R2b: con cuentas, nunca el disco
             who = None
         else:
             who = slice_writer()
     except Exception as _err:  # noqa: BLE001
         swallowed("vitals.effective_slice_writer", _err)
-    _slice_gate.update(at=now, who=who)
+    _slice_gate.update(at=now, who=who, seal=said)
     return who
 
 
@@ -1568,8 +1576,8 @@ def reset() -> None:
         _mem.update(reading=None, level="ok", reason=None, episode=None, clear_since=None, pending=None, held=None,
                     episode_sev=None)
         _caps.update(unit=None, first=None, told=set(), asked=None, above={})
-        _slice_writer.update(at=float("-inf"), who=None, told=None)
-        _slice_gate.update(at=float("-inf"), who=None)
+        _slice_writer.update(at=float("-inf"), who=None, told=None, seal=None)
+        _slice_gate.update(at=float("-inf"), who=None, seal=None)
         _kubelet_pkg.update(sig=None, ok=False)
 
 
