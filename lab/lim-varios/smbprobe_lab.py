@@ -224,13 +224,21 @@ def traced(ports: set) -> None:
     finally:
         tr.terminate()
         tr.wait(timeout=30)
+    hooked = smbprobe._live.get("tainted") is not None
+    marked = None
+    if hooked:   # con el gancho de ptrace, el principal tocado queda marcado hasta que muera: se reinicia
+        smbprobe.ensure()
+        marked = main in (smbprobe._live.get("touched") or {})
+        _restart(_unit())
+        smbprobe.ensure()
     for n in range(12):
         sh(["ip", "netns", "exec", NS, "smbclient", "-L", f"//{HOST}", "-U", f"{USER}%mal{n}", "-m", "SMB3"],
            stdin=subprocess.DEVNULL, timeout=60)
     time.sleep(2)
     after, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
-    check("D3. con el smbd principal bajo ptrace no suman sus hijos; sin ptrace, sí",
-          not under.get(CLIENT) and after.get(CLIENT, 0) >= 12, f"bajo ptrace {under} · después {after}")
+    check("D3. con el smbd principal bajo ptrace no suman sus hijos; sin ptrace (reiniciado, si quedó marcado), sí",
+          not under.get(CLIENT) and after.get(CLIENT, 0) >= 12 and marked is not False,
+          f"bajo ptrace {under} · marcado {marked} · después {after}")
     try:
         import impacket  # noqa: F401
     except ImportError:
@@ -368,10 +376,12 @@ def rewritten(ports: set, unit: str) -> None:
         hold.stdin.flush()
         fails = hold.stdout.readline().strip()
         got, _s = smbprobe.take(ports, assured=set)
-        kids = smbprobe._live.get("untrusted_kids") or {}
+        kids = dict(smbprobe._live.get("untrusted_kids") or {})
+        smbprobe.ensure()
+        said = {f["target"]["pid"] for f in smbprobe.findings()}
         check("D4. un hijo vivo con su código reescrito no suma, y se avisa",
-              poked and fails == "12" and not got.get(CLIENT) and child in kids,
-              f"hijo {child} · rechazos {fails} · {got} · {kids.get(child)}")
+              poked and fails == "12" and not got.get(CLIENT) and child in said,
+              f"hijo {child} · rechazos {fails} · {got} · {kids.get(child) or (smbprobe._live.get('touched') or {}).get(child)}")
     finally:
         try:
             hold.stdin.write("\n")
@@ -379,6 +389,81 @@ def rewritten(ports: set, unit: str) -> None:
         except OSError:
             pass
         hold.wait(timeout=60)
+
+
+D5_C = r"""
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+typedef uint32_t (*auth_fn)(void *, void *, void *, void *, void *);
+__attribute__((constructor)) static void d5(void) {
+    char lib[512] = {0}, ip[64] = {0};
+    FILE *c = fopen("/run/arxlab-d5", "r");
+    if (!c) return;
+    if (fscanf(c, "%511s %63s", lib, ip) != 2) { fclose(c); return; }
+    fclose(c);
+    if (fork() != 0) return;          /* el principal sigue; el hijo espera a que se suelte y forja */
+    sleep(3);
+    void *h = dlopen(lib, RTLD_NOW);
+    if (!h) _exit(2);
+    auth_fn f = (auth_fn)dlsym(h, "auth_check_ntlm_password");
+    if (!f) _exit(3);
+    static unsigned char bsd[48];
+    struct sockaddr_in *sin = (struct sockaddr_in *)(bsd + 8);
+    sin->sin_family = AF_INET;
+    inet_pton(AF_INET, ip, &sin->sin_addr);
+    void *ta[3] = {0, 0, bsd};
+    void *ui[8] = {0, ta};
+    for (int i = 0; i < 60; i++) f(0, 0, ui, 0, 0);
+    _exit(0);
+}
+"""
+
+
+def dlopened(ports: set, unit: str) -> None:
+    """D5: con gdb, dlopen en el principal de una biblioteca que deja un hijo que forja cuando gdb ya soltó, y dlclose.
+    Con el gancho de ptrace, el principal queda tocado en el mismo instante: no cuenta y se avisa."""
+    from arx.modules import smbprobe
+    cc, gdb = shutil.which("cc") or shutil.which("gcc"), shutil.which("gdb")
+    if not cc or not gdb:
+        print("  · D5: sin compilador de C o sin gdb, no se prueba el dlopen inyectado", flush=True)
+        return
+    if smbprobe._live.get("tainted") is None:
+        print(f"  · D5: sin el gancho de ptrace ({smbprobe.mode_text()[-120:]}), no se prueba", flush=True)
+        return
+    src, lib = os.path.join(WORK, "d5.c"), "/usr/local/lib/arxlab-d5.so"
+    with open(src, "w") as f:
+        f.write(D5_C)
+    os.makedirs("/usr/local/lib", exist_ok=True)
+    if sh([cc, "-shared", "-fPIC", "-O0", "-o", lib, src, "-ldl"]).returncode != 0:
+        check("D5. dlopen inyectado con gdb", False, "no compila")
+        return
+    with open("/run/arxlab-d5", "w") as f:
+        f.write(f"{smbprobe._live['lib']} {CLIENT}\n")
+    smbprobe.ensure()
+    main, _o = smbprobe.main_smbd()
+    try:
+        r = sh([gdb, "-p", str(main), "-batch", "-ex", f'call (void*)dlopen("{lib}", 2)', "-ex", "call (int)dlclose($1)"],
+               timeout=120)
+        time.sleep(6)   # el hijo forja cuando gdb ya soltó al principal
+        smbprobe.ensure()
+        why = [c for c, _a in (smbprobe._live.get("untrusted") or {}).get(main, [])]
+        got, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+        alert = [f["sev"] for f in smbprobe.findings() if f["target"]["pid"] == main]
+        check("D5. un dlopen inyectado con gdb en el principal, soltado, que forja y hace dlclose: no cuenta y avisa",
+              "touched" in why and not got.get(CLIENT) and "high" in alert,
+              f"{why} · {got} · {alert} · gdb {r.returncode} {(r.stdout or '').strip()[-80:]}")
+    finally:
+        for path in (lib, "/run/arxlab-d5"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        _restart(unit)
 
 
 def injected(ports: set) -> None:
@@ -443,6 +528,7 @@ def injected(ports: set) -> None:
         print("  · D4: sin gdb, no se prueba la memoria inyectada", flush=True)
     updated(ports, unit)
     rewritten(ports, unit)
+    dlopened(ports, unit)
     smbprobe.ensure()
     main, _o = smbprobe.main_smbd()
     _fails()

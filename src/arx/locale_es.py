@@ -10630,4 +10630,8 @@ ES = {
         'los rechazos de Samba no se cuentan dentro de smbd: Arx no puede leer lo que carga smbd ({pid}): {why}',
     'a security profile (such as AppArmor) for smbd that does not let root read its /proc':
         'un perfil de seguridad (como AppArmor) para smbd que no deja a root leer su /proc',
+    'process {by} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing from it counts until smbd restarts':
+        'el proceso {by} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): nada de él cuenta hasta que se reinicie smbd',
+    'without the bpf LSM active, a change to smbd between two sweeps is not seen ({why})':
+        'sin el LSM bpf activo, un cambio en smbd entre dos barridos no se ve ({why})',
 }

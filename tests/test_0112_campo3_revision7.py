@@ -425,6 +425,90 @@ class EighthReview(MainAdmission):
         self.assertEqual([smbprobe._bucket(x) for x in (2.6, 47.0, 314.0)], [3, 50, 300])
 
 
+OFF_T = {**OFF, "group_leader": 0x5d0, "start": 0x6b8, "ptrace_hook": 4242}
+
+
+class PtraceHook(unittest.TestCase):
+    """1c: el gancho LSM ptrace_access_check marca en el núcleo al smbd tocado, sin ventana entre barridos."""
+
+    def test_the_hook_marks_a_main_or_its_child_opened_to_attach_and_never_denies(self):
+        ins = _insns(smbprobe.ptrace_program(OFF_T, 7, 8))
+        k = next(k for k, i in enumerate(ins) if i[0] == 0x57)                    # mode & ATTACH…
+        self.assertEqual(ins[k][3], smbprobe.PTRACE_MODE_ATTACH)
+        self.assertEqual(ins[k + 1][:2], (0x15, 2))                               # …y si no, fuera
+        at = [k for k, i in enumerate(ins) if i[0] == 0x18 and i[3] == 7]
+        self.assertEqual(len(at), 2)                                              # el principal, o su padre…
+        for k in at:                                                              # …buscados de verdad
+            look = ins[k + 2:k + 6]
+            j = next(j for j, i in enumerate(look) if i[0] == 0x85 and i[3] == 1)
+            self.assertIn(look[j + 1][:2], ((0x55, 0), (0x15, 0)))
+        par = [struct.unpack_from("<h", smbprobe.ptrace_program(OFF_T, 7, 8), k * 8 + 2)[0] for k, i in enumerate(ins)
+               if i[0] == 0x79 and i[2] == 7]
+        self.assertIn(OFF_T["real_parent"], par)                                  # se mira el padre del destino
+        upd = next(k for k, i in enumerate(ins) if i[0] == 0x18 and i[3] == 8)
+        self.assertIn((0x85, 0, 0, 2), ins[upd:upd + 8])                          # se apunta en `tainted`
+        self.assertTrue(any(i[0] == 0x37 and i[3] == 10_000_000 for i in ins))   # el arranque, en ticks
+        self.assertEqual({i[3] for i in ins if i[0] == 0xB7 and i[1] == 0}, {0})  # siempre devuelve 0: no niega
+
+    def test_the_probes_skip_whoever_or_whose_parent_was_marked(self):
+        for arch in ("x86_64", "aarch64"):
+            for prog in (smbprobe.entry_program(4, smbprobe.ARG2_OFF[arch], off=OFF_T, exes_fd=6, mains_fd=7,
+                                                tainted_fd=9),
+                         smbprobe.program(3, smbprobe.RC_OFF[arch], 4, 5, off=OFF_T, exes_fd=6, mains_fd=7,
+                                          tainted_fd=9)):
+                ins = _insns(prog)
+                at = [k for k, i in enumerate(ins) if i[0] == 0x18 and i[3] == 9]
+                self.assertEqual(len(at), 2)                                      # quien llama, y su padre
+                for k in at:
+                    look = ins[k + 2:k + 6]
+                    j = next(j for j, i in enumerate(look) if i[0] == 0x85 and i[3] == 1)
+                    self.assertEqual(look[j + 1][:2], (0x55, 0))                  # si está marcado, fuera
+            plain = smbprobe.program(3, smbprobe.RC_OFF[arch], 4, 5, off=OFF_T, exes_fd=6, mains_fd=7)
+            self.assertFalse(any(i[0] == 0x18 and i[3] == 9 for i in _insns(plain)))
+
+    def test_marks_of_live_processes_stay_and_the_rest_go(self):
+        saved = dict(smbprobe._live)
+        self.addCleanup(lambda: (smbprobe._live.clear(), smbprobe._live.update(saved)))
+        smbprobe._live["tainted"] = 9
+        m = {struct.pack("<IIQ", 100, 0, 5000): struct.pack("<II", 77, 2),
+             struct.pack("<IIQ", 101, 0, 6000): struct.pack("<II", 78, 2)}
+        starts = {100: "5000", 101: "6999"}                                     # 101 es ahora otro proceso
+        with mock.patch("arx.modules.bpflsm.map_items", lambda fd, ks, vs, limit=0: dict(m)), \
+                mock.patch("arx.modules.bpflsm.map_delete", lambda fd, k: m.pop(k, None) is not None), \
+                mock.patch.object(smbprobe, "_start", lambda pid: starts.get(pid)):
+            self.assertEqual(smbprobe.touched(), {100: {"by": "77", "mode": "2"}})
+        self.assertEqual(list(m), [struct.pack("<IIQ", 100, 0, 5000)])
+
+    def test_without_the_bpf_lsm_there_is_no_hook_and_it_is_said(self):
+        saved = dict(smbprobe._live)
+        self.addCleanup(lambda: (smbprobe._live.clear(), smbprobe._live.update(saved)))
+        with mock.patch("arx.modules.bpflsm.available", lambda: (False, "el LSM bpf no está activo")):
+            self.assertIsNone(smbprobe._hook_ptrace(OFF_T, 7))
+        self.assertEqual(smbprobe._live["hook_why"], "nolsm")
+        self.assertIsNone(smbprobe._hook_ptrace({**OFF, "ptrace_hook": None}, 7))
+        text = smbprobe.mode_text({"mode": "address", "ptrace_hook": {"on": False, "why": "nolsm",
+                                                                      "detail": "el LSM bpf no está activo"}})
+        self.assertIn("sin el LSM bpf activo", text)
+        self.assertNotIn("LSM", smbprobe.mode_text({"mode": "address", "ptrace_hook": {"on": True}}))
+
+
+class TouchedIsOut(MainAdmission):
+    def test_a_touched_main_is_not_admitted_and_a_touched_child_is_said(self):
+        maps: dict = {}
+        smbprobe._live.update(mains=9, main_keys=set(), trusted=None, untrusted={})
+        with mock.patch("arx.modules.bpflsm.map_update", lambda fd, k, v: maps.__setitem__(k, v)), \
+                mock.patch("arx.modules.bpflsm.map_delete", lambda fd, k: maps.pop(k, None) is not None), \
+                mock.patch.object(smbprobe, "touched", lambda: {100: {"by": "4242", "mode": "2"},
+                                                                 6000: {"by": "4243", "mode": "2"}}):
+            smbprobe._fill_mains(100)
+        self.assertEqual(maps, {})
+        self.assertEqual(smbprobe._live["trusted"], set())
+        f = {x["target"]["pid"]: x for x in smbprobe.findings()}
+        self.assertEqual((f[100]["sev"], f[6000]["sev"]), ("high", "high"))
+        self.assertIn("4242", f[100]["detail"])
+        self.assertIn("hasta que se reinicie smbd", f[6000]["detail"])
+
+
 class FileVerdicts(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
