@@ -69,6 +69,20 @@ def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None
 # estable; lo que falte toma el valor por defecto, como en el asistente.
 _ANSWERS: dict | None = None
 _MIGRATION_WORD: str | None = None   # rc14: la palabra ya comprobada, para que el gate adopte las cuentas
+_HAND_OVER = False   # se creó la primera cuenta: se le entrega al gate en marcha al final, con todo escrito
+
+
+def _hand_over() -> None:
+    """La primera cuenta, al gate en marcha: después de escribir la configuración entera, así el gate avala todo lo que
+    se contestó (en cualquier orden de gate on · la cuenta · protect on). Si setup se corta antes, no se entrega nada:
+    el gate la toma al arrancar, con lo que haya entonces."""
+    global _HAND_OVER
+    if not _HAND_OVER:
+        return
+    _HAND_OVER = False
+    from arx.modules import selfprotect
+    if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
+        print("   " + warn)
 SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
@@ -192,7 +206,7 @@ def show() -> int:
 
 
 def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = False, word_stdin: bool = False) -> int:
-    global _ANSWERS
+    global _ANSWERS, _HAND_OVER
     if show_only:
         return show()
     _ANSWERS = load_answers(answers, key_stdin or word_stdin) if answers else None
@@ -200,6 +214,7 @@ def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = F
         return _run()
     finally:
         _ANSWERS = None
+        _HAND_OVER = False
 
 
 def _superadmin_step(cfg: dict):
@@ -238,9 +253,8 @@ def _superadmin_step(cfg: dict):
         return False
     if accounts.require_key():
         print("   " + accounts.first_key_text(name))
-    from arx.modules import selfprotect
-    if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
-        print("   " + warn)
+    global _HAND_OVER
+    _HAND_OVER = True   # al gate en marcha, al final: con la configuración entera ya escrita (_hand_over)
     if _ANSWERS is None:
         accounts_cli._finish_enrollment(name, secret, seed)
     else:
@@ -550,6 +564,7 @@ def _run() -> int:
     # licencia parecía manipulada y Pro/Business quedaban negados hasta la validación siguiente). Se relee lo que hay en
     # disco y se le aplica solo lo que el asistente cambió (y lo que quitó).
     config.save_secrets(_merge_secrets(config.load_secrets(), start_secrets, store))
+    _hand_over()
 
     print(tr("\n✓ Configuration saved:"))
     print(f"    {config.config_path()}  (0600)")
