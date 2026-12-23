@@ -637,14 +637,15 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
             continue
         cwd = None
         for a in argv[1:]:
-            if selfprotect._PKG_FILE.fullmatch(os.path.basename(a)):
+            if selfprotect._PKG_EXT.search(a):
                 if not a.startswith("/"):
                     try:
                         cwd = cwd or os.readlink(f"{proc}/{p}/cwd")
                     except OSError:
                         continue
                     a = os.path.join(cwd, a)
-                paths.add(a)
+                if selfprotect.arx_package_file(a):      # por lo que dice dentro, no por el nombre del fichero
+                    paths.add(a)
         try:
             fds = os.listdir(f"{proc}/{p}/fd")
         except OSError:
@@ -654,7 +655,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
                 t = os.readlink(f"{proc}/{p}/fd/{fd}")
             except OSError:
                 continue
-            if t.startswith("/") and selfprotect._PKG_FILE.fullmatch(os.path.basename(t)):
+            if t.startswith("/") and selfprotect.arx_package_file(t):
                 paths.add(t)
     if strict and len(paths) > MAX_PACKAGES:
         raise ValueError("too many packages")

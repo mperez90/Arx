@@ -75,7 +75,7 @@ class TheStopVerdict(unittest.TestCase):
             self.assertIn("transacción", self.pol.package_verdict())
             self.assertNotIn("nombre del fichero", self.pol.package_verdict())
             with mock.patch.dict(os.environ, {"DPKG_MAINTSCRIPT_NAME": "preinst"}):
-                self.assertIn("arx_<versión>", self.pol.package_verdict())   # desde un paquete con otro nombre
+                self.assertIn("por dentro diga que es arx", self.pol.package_verdict())   # desde un paquete
             self.window = True
             self.assertIsNone(self.pol.package_verdict())
         self.assertEqual(self.seen, [])
