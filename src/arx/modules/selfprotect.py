@@ -963,15 +963,24 @@ INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (cgroup
 
 
 def cg_kind() -> str | None:
-    """rev-cgvista2 (3): «v1» si no hay ningún cgroup2 montado (cgroup v1 sin la jerarquía unificada), «ns» si este
-    proceso está en un espacio de cgroups que no es el inicial (un contenedor); None si nada de eso. En los dos casos la
-    vista de los cgroups de Arx no aplica: lo dice doctor, sin aviso."""
+    """rev-cgvista2 (3): «v1» si no hay ningún cgroup2 montado (cgroup v1 sin la jerarquía unificada); «ns» si este
+    proceso está en un espacio de cgroups que no es el inicial y pid 1 también (todo el sistema en un contenedor); None
+    si nada de eso. En esos casos la vista de los cgroups de Arx no aplica: lo dice doctor, sin aviso.
+    rev-cgvista3 (4): «private» si el espacio es solo de este proceso (pid 1 está en otro: ProtectControlGroups=private
+    o un drop-in parecido en la unidad) o no se puede saber (con PrivatePIDs=, /proc/1 es el propio proceso): ahí sí
+    hay aviso, en crítico."""
     from arx import cgroupfs
     try:
-        if os.stat("/proc/self/ns/cgroup").st_ino != INIT_CGROUP_NS:
-            return "ns"
+        mine = os.stat("/proc/self/ns/cgroup").st_ino
     except OSError:
-        pass
+        mine = None
+    if mine is not None and mine != INIT_CGROUP_NS:
+        if os.getpid() == 1:
+            return "private"
+        try:
+            return "ns" if os.stat("/proc/1/ns/cgroup").st_ino == mine else "private"
+        except OSError:
+            return "private"
     return "v1" if sys.platform.startswith("linux") and cgroupfs.cgroup2_options() is None else None
 
 
@@ -1006,7 +1015,26 @@ def _cg_root():
         return r
     r, why = _open_cg_root()
     _cgroot.update(root=r, why=why, at=now, kind=None if r is not None else cg_kind())
+    _say_restored()
     return r
+
+
+_restored_said: list = [None]
+
+
+def _say_restored() -> None:
+    """rev-cgvista3 (bajo): lo que tuvo que reponer el respaldo con fsmount de las opciones de cgroup2, también cuando
+    abre la raíz el guardián o la orden de la línea de órdenes (el gate lo dice con su evento): al guardián, como un
+    hallazgo de su salud; en una terminal, por la salida de error. Una vez por reposición."""
+    from arx import cgroupfs
+    from arx.modules import pkgdb
+    if not cgroupfs._restored or _restored_said[0] == cgroupfs._restored[0] or pkgdb.NO_PROCESSES:
+        return   # nada que decir, ya dicho, o en el gate (que lo dice él)
+    _restored_said[0] = e = cgroupfs._restored[0]
+    for f in findings([{"at": time.time(), "action": "self_cgroup_options", **e}]):
+        vitals.report(f)
+        if sys.stderr.isatty():
+            print(f"⚠ {f['detail']}", file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -2027,6 +2055,56 @@ def mount_namespaces(procs: dict[int, int]) -> list[int]:
 CGVIEW_TELL_S = 30.0           # una vista incompleta que dura más que esto se dice (un rearranque la deja segundos)
 CGVIEW_OWN = ("arx-gate.service", "arx.service")   # el cgroup del gate y el del guardián: sin verlos, crítico al momento
 CGVIEW_BLIND_N = 2             # el del guardián, en dos vistas seguidas (un reinicio suyo lo quita un instante)
+CG_MOUNTS_EVERY_S = 10.0       # rev-cgvista3 (3b): los montajes de cgroup2 y sus opciones, cada esto
+_cgmounts: dict = {}           # quién → {"base": {punto de montaje: ¿solo lectura?}, "at": cuándo, "told": {…}}
+CG_WHO = {"pid1": "1", "gate": "$(systemctl show -p MainPID --value arx-gate)",
+          "guardian": "$(systemctl show -p MainPID --value arx)"}
+
+
+def cg_mounts_watch(who: str, pid: int | None = None, now: float | None = None) -> list[dict]:
+    """rev-cgvista3 (3b): los montajes de cgroup2 del espacio de montajes de `pid` (None: el propio) que eran de
+    escritura la primera vez que se miraron y ahora son de solo lectura (sin escribir ahí, systemd no lleva los cgroups
+    de las unidades, ni Arx contiene): se les quita el solo lectura y se vuelve a mirar. Eventos self_cgroup_mount: uno
+    por cada vez que se repone y, si no se puede, uno hasta que vuelva a ser de escritura. Cada CG_MOUNTS_EVERY_S."""
+    from arx import cgroupfs
+    now = time.monotonic() if now is None else now
+    st = _cgmounts.setdefault(who, {"base": None, "at": None, "told": {}})
+    if st["at"] is not None and now - st["at"] < CG_MOUNTS_EVERY_S:
+        return []
+    st["at"] = now
+    info = f"/proc/{int(pid) if pid else 'self'}/mountinfo"
+    cur = cgroupfs.cgroup2_mounts(info)
+    if not cur:
+        return []
+    if st["base"] is None:
+        st["base"] = dict(cur)
+    out = []
+    for mount, ro in sorted(cur.items()):
+        st["base"].setdefault(mount, ro)   # uno nuevo: como llega
+        if not ro:
+            st["base"][mount] = False
+            st["told"].pop(mount, None)
+            continue
+        if st["base"][mount] or st["told"].get(mount):
+            continue   # de solo lectura desde el principio (un contenedor), o ya dicho
+        try:
+            cgroupfs.make_writable(mount, pid)
+            ok = cgroupfs.cgroup2_mounts(info).get(mount) is False
+            why = None if ok else "still read-only"
+        except OSError as e:
+            ok, why = False, e.strerror or str(e)
+        st["told"][mount] = not ok   # repuesto: si vuelve a pasar, es otra vez
+        out.append({"at": time.time(), "action": "self_cgroup_mount", "who": who, "mount": mount, "restored": ok,
+                    **({"why": why} if why else {})})
+    return out
+
+
+def cg_mount_findings() -> list[dict]:
+    """rev-cgvista3 (3b), en cada barrido del guardián: los montajes de cgroup2 del espacio de montajes de pid 1 y los
+    del suyo (el gate mira los del suyo). Solo root en Linux."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return []
+    return findings(cg_mounts_watch("pid1", 1) + cg_mounts_watch("guardian"))
 _UP_STATES = ("active", "reloading", "deactivating")
 
 
@@ -3908,6 +3986,7 @@ class Keeper:
         st = self.__dict__.setdefault("_cgblind", {"n": {}, "told": None, "first": True, "restored": None})
         if not v.get("real"):
             return
+        self._cg_watch(st)
         if cgroupfs._restored and st["restored"] != cgroupfs._restored[0]:   # rev-cgvista2 (1): lo que tuvo que reponer
             st["restored"] = cgroupfs._restored[0]
             with self.lock:
@@ -3917,14 +3996,20 @@ class Keeper:
         rootless = v.get("why") is not None and not units
         if rootless and v.get("kind") in ("v1", "ns"):
             return   # rev-cgvista2 (3): cgroup v1 o un espacio de cgroups: no aplica (lo dice doctor)
+        if v.get("kind") == "private":   # rev-cgvista3 (4): un espacio de cgroups solo del gate
+            if not st.get("private"):
+                st["private"] = True
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_cgroup_private"})
+            return
         if first and not rootless and v.get("how") == "path":
             with self.lock:   # rev-cgvista2 (2): un gate recién arrancado que no puede comprobar su vista
                 self.events.append({"at": time.time(), "action": "self_cgroup_unverified",
                                     "why": getattr(_cgroot.get("root"), "why", None)})
         expected = set(_cg_expected())
         blind = [] if not rootless else ["cgroup2"]
-        main = {CGVIEW_OWN[0]: os.getpid(), CGVIEW_OWN[1]: _int((_systemd_show(CGVIEW_OWN[1], ("MainPID",)) or {})
-                                                                  .get("MainPID"))}
+        # el del guardián, el comprobado (rev-cgvista3: el MainPID que dice systemd lo cambia root con sd_notify)
+        main = {CGVIEW_OWN[0]: os.getpid(), CGVIEW_OWN[1]: _main_pid(CGVIEW_OWN[1]) or 0}
         members = v.get("members") or {}
         for unit in CGVIEW_OWN:
             # el cgroup que se ve es el de verdad si su proceso principal está en él (cgroup.procs lo escribe el núcleo:
@@ -3946,6 +4031,40 @@ class Keeper:
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_cgroup_blind", "missing": list(key),
                                 "why": v.get("why")})
+
+    def _cg_watch(self, st: dict, now: float | None = None) -> None:
+        """rev-cgvista3 (3b): en el gate, las opciones de todo el sistema de cgroup2 que había al empezar (montar cgroup2
+        otra vez sin ellas las quita, sin volver a montar nada: se reponen) y los montajes de cgroup2 de su espacio de
+        montajes (los de escritura de su unidad). Cada CG_MOUNTS_EVERY_S, y solo en el gate."""
+        from arx import cgroupfs
+        from arx.modules import pkgdb
+        if not pkgdb.NO_PROCESSES:
+            return
+        now = time.monotonic() if now is None else now
+        if st.get("optsat") is not None and now - st["optsat"] < CG_MOUNTS_EVERY_S:
+            return
+        st["optsat"] = now
+        events = cg_mounts_watch("gate", None, now=now)
+        cur = cgroupfs.cgroup2_options()
+        if st.get("opts") is None:
+            st["opts"] = list(cgroupfs._restored[0]["was"]) if cgroupfs._restored else cur
+        elif cur is not None and set(cur) != set(st["opts"]):
+            if st.get("optstold") != tuple(sorted(cur)):
+                st["optstold"] = tuple(sorted(cur))
+                try:   # se reponen y se vuelve a mirar: «repuestas» solo si quedaron
+                    again = cgroupfs.restore_options(st["opts"])
+                    ok = again is not None and set(again) == set(st["opts"])
+                    why = None if ok else "still " + (",".join(sorted(again or [])) or "—")
+                except OSError as e:
+                    ok, why = False, e.strerror or str(e)
+                events.append({"at": time.time(), "action": "self_cgroup_options", "later": True,
+                               "was": sorted(st["opts"]), "found": sorted(cur), "restored": ok,
+                               **({"why": why} if why else {})})
+        else:
+            st["optstold"] = None
+        if events:
+            with self.lock:
+                self.events.extend(events)
 
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
@@ -10917,6 +11036,13 @@ def findings(events: list[dict]) -> list[dict]:
                                   "are running. Something mounted over the tree or a changed tree. Look at:  "
                                   "findmnt -R /sys/fs/cgroup"),
                         "fp_key": f"self_tamper|cgblind|{what}"})
+        elif a == "self_cgroup_private":   # rev-cgvista3 (4)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate runs in a cgroup namespace of its own: it does not see the cgroup tree "
+                                     "of the system nor protect Arx's cgroups in it"),
+                        "why": tr("its unit does not ask for it; a drop-in can (ProtectControlGroups=private, "
+                                  "PrivatePIDs=). Look at:  systemctl cat arx-gate"),
+                        "fp_key": "self_tamper|cgprivate"})
         elif a == "self_cgroup_unverified":   # rev-cgvista2 (2)
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's gate started without being able to check that what it reads under "
@@ -10926,6 +11052,30 @@ def findings(events: list[dict]) -> list[dict]:
                                   "drop-in with SystemCallFilter=, a security policy). Look at:  systemctl cat "
                                   "arx-gate"),
                         "fp_key": "self_tamper|cgunverified"})
+        elif a == "self_cgroup_options" and e.get("later"):   # rev-cgvista3 (3b): en un repaso del gate
+            found, was = ",".join(e.get("found") or []) or "—", ",".join(e.get("was") or []) or "—"
+            out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
+                        "detail": (tr("the system's cgroup2 options changed ({found} instead of {was}): Arx's gate put "
+                                      "them back", found=found, was=was) if e.get("restored") else
+                                   tr("the system's cgroup2 options changed ({found} instead of {was}) and Arx's gate "
+                                      "could not put them back: {err}", found=found, was=was, err=e.get("why") or "?")),
+                        "why": tr("those options are the whole system's (nsdelegate, memory_recursiveprot…); mounting "
+                                  "cgroup2 again changes them. Look at:  findmnt -no OPTIONS /sys/fs/cgroup"),
+                        "fp_key": "self_tamper|cgoptions"})
+        elif a == "self_cgroup_mount":   # rev-cgvista3 (3b)
+            whom = {"pid1": tr("of systemd (PID 1)"), "gate": tr("of Arx's gate"),
+                    "guardian": tr("of Arx's guardian")}.get(e.get("who"), e.get("who") or "?")
+            mount = e.get("mount") or "?"
+            out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
+                        "detail": (tr("the cgroup tree at {mount}, in the mount namespace {whom}, became read-only: "
+                                      "Arx made it writable again", mount=mount, whom=whom) if e.get("restored") else
+                                   tr("the cgroup tree at {mount}, in the mount namespace {whom}, became read-only "
+                                      "and Arx could not make it writable again: {err}", mount=mount, whom=whom,
+                                      err=e.get("why") or "?")),
+                        "why": tr("systemd manages the services' cgroups through it, and Arx contains through it. "
+                                  "Look at:  findmnt -t cgroup2 -o TARGET,OPTIONS -N {pid}",
+                                  pid=CG_WHO.get(e.get("who"), "<pid>")),
+                        "fp_key": f"self_tamper|cgmount|{e.get('who')}|{mount}"})
         elif a == "self_cgroup_options":   # rev-cgvista2 (1)
             out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
                         "detail": (tr("the system's cgroup2 options changed when Arx's gate opened the cgroup tree "
@@ -13650,6 +13800,10 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # pinguard: el directorio y los enlaces de cada conjunto, sujetos también por el guardián
         guardian_hold_sets(st)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin", _err)
+    try:     # rev-cgvista3 (3b): los montajes de cgroup2 de pid 1 y del guardián, de escritura
+        extra += cg_mount_findings()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?

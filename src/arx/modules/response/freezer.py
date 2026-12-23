@@ -28,7 +28,7 @@ def _stop_hold_area() -> None:
     las celdas vacías se quitan; y la parada tiene plazo: si no basta, `systemctl kill --signal=SIGKILL`. Un plazo
     vencido se dice, nunca lanza."""
     area = confinement._confine_root() + _HOLD_UNIT
-    base = f"{CGROUP_FS}/{area}"
+    base = f"{_cgfs()}/{area}"
     if not os.path.isdir(base):
         return
     try:
@@ -81,7 +81,7 @@ def _stop_hold_area() -> None:
 
 def _cell_procs(cell: str) -> list[int]:
     try:
-        with open(f"{CGROUP_FS}/{cell}/cgroup.procs", encoding="ascii", newline="\n") as f:
+        with open(f"{_cgfs()}/{cell}/cgroup.procs", encoding="ascii", newline="\n") as f:
             return [int(p) for p in f.read().split() if p.isdigit()]
     except OSError:
         return []
@@ -112,10 +112,10 @@ def _can_freeze() -> bool:
     """Linux + root + systemd + cgroup v2 con congelador (cgroup.freeze llegó en Linux 5.2: con un 4.18 de cgroup v2 se
     creaba la zona para nada; tercera ronda, O-N5)."""
     if not (_base._is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(runcmd.tool("busctl"))
-            and os.path.isdir("/run/systemd/system") and os.path.exists(f"{CGROUP_FS}/cgroup.controllers")):
+            and os.path.isdir("/run/systemd/system") and os.path.exists(f"{_cgfs()}/cgroup.controllers")):
         return False
     own = confinement._cgroup_of(os.getpid()) or "init.scope"
-    return any(os.path.exists(f"{CGROUP_FS}/{c}/cgroup.freeze") for c in (own, "init.scope") if c)
+    return any(os.path.exists(f"{_cgfs()}/{c}/cgroup.freeze") for c in (own, "init.scope") if c)
 
 
 def _ours_frozen_path(path: str) -> bool:
@@ -125,7 +125,7 @@ def _ours_frozen_path(path: str) -> bool:
             and path.startswith(confinement._confine_root())):
         return False
     try:
-        return os.stat(f"{CGROUP_FS}/{path}/cgroup.freeze").st_uid == 0
+        return os.stat(f"{_cgfs()}/{path}/cgroup.freeze").st_uid == 0
     except OSError:
         return False
 
@@ -142,7 +142,7 @@ def _cgroup_frozen(path: str) -> bool:
     if not isinstance(path, str) or not _CGROUP_REL_RE.fullmatch(path) or ".." in path.split("/"):
         return False
     try:
-        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", encoding="ascii", newline="\n") as f:
+        with open(f"{_cgfs()}/{path}/cgroup.freeze", encoding="ascii", newline="\n") as f:
             return f.read().strip() == "1"
     except OSError:
         return False
@@ -166,7 +166,7 @@ def _hold_area() -> str | None:
     (Debian 11, Ubuntu 22.04) no conoce haría fallar StartTransientUnit y dejaría ese servidor sin congelador."""
     path = confinement._confine_root() + _HOLD_UNIT
     try:
-        if os.stat(f"{CGROUP_FS}/{path}/cgroup.procs").st_uid == 0:
+        if os.stat(f"{_cgfs()}/{path}/cgroup.procs").st_uid == 0:
             return path
     except OSError:
         pass
@@ -192,7 +192,7 @@ def _hold_area() -> str | None:
         procs: list[str] = []
         for _ in range(30):
             try:
-                with open(f"{CGROUP_FS}/{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
+                with open(f"{_cgfs()}/{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
                     procs = f.read().split()
             except OSError:
                 procs = []
@@ -201,9 +201,9 @@ def _hold_area() -> str | None:
             time.sleep(0.1)
         if not procs:
             return None
-        os.makedirs(f"{CGROUP_FS}/{path}/keep", exist_ok=True)
+        os.makedirs(f"{_cgfs()}/{path}/keep", exist_ok=True)
         for pid in procs:   # el guardián, a su subgrupo (Delegate: la zona es nuestra)
-            with open(f"{CGROUP_FS}/{path}/keep/cgroup.procs", "w") as f:
+            with open(f"{_cgfs()}/{path}/keep/cgroup.procs", "w") as f:
                 f.write(pid)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -259,7 +259,7 @@ def _move_into(cell: str, pid: int, birth: int | None) -> str | None:
         if not origin or confinement._in_container(pid):
             return None
         try:
-            with open(f"{CGROUP_FS}/{cell}/cgroup.procs", "w") as f:
+            with open(f"{_cgfs()}/{cell}/cgroup.procs", "w") as f:
                 f.write(str(pid))
         except OSError:
             return None
@@ -287,7 +287,7 @@ def _freeze_held(revert: dict) -> list[str]:
         return []
     cell = f"{area}/h-{pids[0]}-{births.get(str(pids[0])) or 0}-{secrets.token_hex(2)}"
     try:
-        os.mkdir(f"{CGROUP_FS}/{cell}")
+        os.mkdir(f"{_cgfs()}/{cell}")
     except OSError:
         return []
     if not (_ours_frozen_path(cell) and _freeze_cgroup(cell, True)):   # congelada ANTES de que entre nadie
@@ -344,7 +344,7 @@ def _drop_cell(cell: str) -> None:
     """Una celda vacía se quita (rmdir de un cgroup sin procesos)."""
     if isinstance(cell, str) and cell.startswith(confinement._confine_root() + _HOLD_UNIT + "/"):
         try:
-            os.rmdir(f"{CGROUP_FS}/{cell}")
+            os.rmdir(f"{_cgfs()}/{cell}")
         except OSError:
             pass
 
@@ -378,14 +378,14 @@ def _release_cells(revert: dict) -> set[int]:
             if (confinement._cgroup_of(pid) or "") not in cells and not any(_task_cgroup(pid, t) in cells
                                                                  for t in _live_tasks(pid)):
                 continue
-            if not os.path.isdir(f"{CGROUP_FS}/{origin}"):
+            if not os.path.isdir(f"{_cgfs()}/{origin}"):
                 if proc.send(signal.SIGKILL):
                     ended.add(pid)
                     _base.record({"kind": "hold_ended_origin_gone", "sev": "med", "detail": str(revert.get("exe") or pid),
                             "result": tr("released, but its service or session ({origin}) no longer exists: ended "
                                          "instead of resuming it outside any unit", origin=origin)})
                 continue
-            with open(f"{CGROUP_FS}/{origin}/cgroup.procs", "w") as f:
+            with open(f"{_cgfs()}/{origin}/cgroup.procs", "w") as f:
                 f.write(str(pid))
         except OSError:
             pass
@@ -548,7 +548,7 @@ def _subreaper(pid: int) -> bool:
 
 def _cgroup_procs(cg: str) -> list[int]:
     try:
-        with open(f"{CGROUP_FS}/{cg}/cgroup.procs", encoding="ascii", newline="\n") as f:
+        with open(f"{_cgfs()}/{cg}/cgroup.procs", encoding="ascii", newline="\n") as f:
             return [int(x) for x in f.read().split()]
     except (OSError, ValueError):
         return []
@@ -579,7 +579,7 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
     if not (confinement._CGROUP_PATH_RE.match(path) and ".." not in path and f"{confinement._CONFINE_SLICE}/" in f"{path}/"):
         return False
     try:
-        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", "w") as f:
+        with open(f"{_cgfs()}/{path}/cgroup.freeze", "w") as f:
             f.write("1" if on else "0")
         return True
     except OSError:
@@ -587,6 +587,17 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
 
 
 CGROUP_FS = "/sys/fs/cgroup"
+_OWN_CG: list = [None]   # rev-cgvista3 (3b): la raíz de cgroup2 en un montaje propio de escritura del guardián
+
+
+def use_cgroup_root(path: str | None) -> None:
+    """rev-cgvista3 (3b): la contención lee y escribe los cgroups por `path` (/proc/self/fd/N de un montaje propio de
+    escritura, sin colgar); None: por CGROUP_FS."""
+    _OWN_CG[0] = path
+
+
+def _cgfs() -> str:
+    return _OWN_CG[0] or CGROUP_FS
 
 
 def _freeze_container(cgroup: str, on: bool) -> bool:
@@ -598,7 +609,7 @@ def _freeze_container(cgroup: str, on: bool) -> bool:
     if not box or box["cgroup"] != path or ".." in path.split("/") or not re.fullmatch(r"[A-Za-z0-9@_.:/\\-]{1,512}", path):
         return False
     try:
-        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", "w") as f:
+        with open(f"{_cgfs()}/{path}/cgroup.freeze", "w") as f:
             f.write("1" if on else "0")
         return True
     except OSError:

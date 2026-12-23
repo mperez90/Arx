@@ -1523,6 +1523,16 @@ def _gate_admins_compute(now: float | None = None) -> bool:
 _protect_cfg: list = [None]   # la configuración con la que arrancó el guardián (B4: cambiarla en disco no lo desarma)
 
 
+def _own_cgroup_mount() -> str | None:
+    """rev-cgvista3 (3b): la contención escribe en los cgroups por un montaje propio de escritura, sin colgar: lo que le
+    pase al de /sys/fs/cgroup en el espacio de montajes del guardián no la deja sin poder escribir. Sin él, la ruta."""
+    from arx import cgroupfs
+    own = cgroupfs.writable_root()
+    if own:
+        response.use_cgroup_root(own)
+    return own
+
+
 def _selfprotect_keep() -> list[dict]:
     from arx.modules import dnsearly, selfprotect
     out = selfprotect.keep_dropin(_protect_cfg[0]) if _protect_cfg[0] is not None else []
@@ -3195,6 +3205,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
         from arx.modules import netnew as _netnew, selfnet
         _quietly(selfnet.mark_own_sockets, False)
+        _quietly(_own_cgroup_mount, None)
         # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
         _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada

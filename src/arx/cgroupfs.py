@@ -25,6 +25,7 @@ import errno
 import os
 import struct
 import sys
+import threading
 
 CGROUP2_SUPER_MAGIC = 0x63677270
 # la tabla unificada de llamadas (424 en adelante): el mismo número en x86_64 y aarch64
@@ -34,10 +35,15 @@ RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0
 RESOLVE = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
 FSOPEN_CLOEXEC, FSCONFIG_SET_FLAG, FSCONFIG_CMD_CREATE, FSCONFIG_CMD_RECONFIGURE, FSMOUNT_CLOEXEC = 0x01, 0, 6, 7, 0x01
 FSPICK_CLOEXEC = 0x01
-# las opciones de cgroup2 que son de todo el sistema (kernel/cgroup/cgroup.c, apply_cgroup_root_flags): montar cgroup2
-# sin ellas las QUITA a todos; con fsmount se pasan las activas
-CG2_GLOBAL = ("nsdelegate", "favordynmods", "memory_localevents", "memory_recursiveprot", "memory_hugetlb_accounting",
-              "pids_localevents")
+SYS_MOUNT_SETATTR = 442
+SYS_UNSHARE = {"x86_64": 272, "aarch64": 97}
+SYS_SETNS = {"x86_64": 308, "aarch64": 268}
+CLONE_FS, CLONE_NEWNS = 0x200, 0x20000
+# las opciones del superbloque de cgroup2 son de todo el sistema (kernel/cgroup/cgroup.c, apply_cgroup_root_flags):
+# montar cgroup2 sin ellas las QUITA a todos; con fsmount se pasan todas las que estén puestas, sin lista cerrada, menos
+# rw/ro y las que añade un LSM a la línea (seclabel y los contextos de SELinux, las de Smack)
+CG2_SKIP = ("rw", "ro", "seclabel")
+CG2_SKIP_PREFIX = ("context=", "fscontext=", "defcontext=", "rootcontext=", "smackfs")
 MOUNTINFOS = ("/proc/self/mountinfo", "/proc/1/mountinfo")
 INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (include/linux/proc_ns.h)
 _restored: list = []   # lo que el respaldo con fsmount tuvo que reponer de las opciones de cgroup2 (para decirlo)
@@ -93,9 +99,25 @@ def _syscall(nr: int, *args) -> int:
     return int(r)
 
 
-def cgroup2_options(paths=None) -> list[str] | None:
-    """Las opciones de todo el sistema de cgroup2 que están puestas (las de su superbloque, en mountinfo: son las mismas
-    en todos sus montajes), o None si no hay ningún cgroup2 montado (cgroup v1 sin la jerarquía unificada)."""
+def _cg2_opts(superopts: str) -> list[str]:
+    return [o for o in superopts.split(",") if o and o not in CG2_SKIP and not o.startswith(CG2_SKIP_PREFIX)]
+
+
+def _unescape(field: str) -> str:
+    """mountinfo escribe el espacio, el tabulador, el salto de línea y la barra invertida en octal (\\ooo)."""
+    out, i = [], 0
+    while i < len(field):
+        if field[i] == "\\" and len(field[i + 1:i + 4]) == 3 and field[i + 1:i + 4].isdigit():
+            out.append(chr(int(field[i + 1:i + 4], 8)))
+            i += 4
+            continue
+        out.append(field[i])
+        i += 1
+    return "".join(out)
+
+
+def _cg2_line(paths=None) -> tuple[list[str], list[str]] | None:
+    """Los campos (de antes y de después del « - ») del primer cgroup2 de mountinfo."""
     for p in MOUNTINFOS if paths is None else paths:
         try:
             with open(p, "rb") as f:
@@ -103,17 +125,67 @@ def cgroup2_options(paths=None) -> list[str] | None:
         except OSError:
             continue
         for line in raw.decode("utf-8", "replace").split("\n"):
-            _left, sep, right = line.partition(" - ")
-            parts = right.split(" ")
-            if sep and len(parts) >= 3 and parts[0] == "cgroup2":
-                return [o for o in parts[2].split(",") if o in CG2_GLOBAL]
+            left, sep, right = line.partition(" - ")
+            parts, lparts = right.split(" "), left.split(" ")
+            if sep and len(parts) >= 3 and parts[0] == "cgroup2" and len(lparts) > 4:
+                return lparts, parts
     return None
 
 
+def cgroup2_mount(paths=None) -> tuple[str, list[str]] | None:
+    """(punto de montaje, opciones de su superbloque) del primer cgroup2 de mountinfo, o None si no hay ninguno (cgroup
+    v1 sin la jerarquía unificada). Las opciones son las mismas en todos sus montajes: son de todo el sistema."""
+    got = _cg2_line(paths)
+    return None if got is None else (_unescape(got[0][4]), _cg2_opts(got[1][2]))
+
+
+def cgroup2_dev(paths=None) -> int | None:
+    """El dispositivo de su superbloque (sb->s_dev, en el formato del núcleo: mayor << 20 | menor), o None."""
+    got = _cg2_line(paths)
+    try:
+        major, minor = (int(x) for x in got[0][2].split(":")) if got else (None, None)
+    except ValueError:
+        return None
+    return None if major is None else (major << 20) | minor
+
+
+def cgroup2_mounts(path: str) -> dict[str, bool]:
+    """rev-cgvista3 (3b): los montajes de cgroup2 de un mountinfo (el de un proceso: su espacio de montajes), punto de
+    montaje → ¿de solo lectura? (las banderas de ESE montaje, no las del superbloque). Con varios en el mismo punto,
+    el de encima (el último). {} si no se puede leer."""
+    out: dict[str, bool] = {}
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 22)
+    except OSError:
+        return out
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        left, sep, right = line.partition(" - ")
+        parts, lparts = right.split(" "), left.split(" ")
+        if sep and parts and parts[0] == "cgroup2" and len(lparts) > 5:
+            out[_unescape(lparts[4])] = "ro" in lparts[5].split(",")
+    return out
+
+
+def cgroup2_options(paths=None) -> list[str] | None:
+    """Las opciones de todo el sistema de cgroup2 que están puestas, o None si no hay ningún cgroup2 montado."""
+    got = cgroup2_mount(paths)
+    return None if got is None else got[1]
+
+
+FSCONFIG_SET_STRING = 1
+
+
 def _set_flags(fsfd: int, flags) -> None:
+    """Cada opción a fsconfig: una bandera, o «clave=valor» como cadena."""
     for o in flags:
-        _syscall(SYS_FSCONFIG, ctypes.c_int(fsfd), ctypes.c_uint(FSCONFIG_SET_FLAG), ctypes.c_char_p(o.encode()), None,
-                 ctypes.c_int(0))
+        key, eq, val = o.partition("=")
+        if eq:
+            _syscall(SYS_FSCONFIG, ctypes.c_int(fsfd), ctypes.c_uint(FSCONFIG_SET_STRING), ctypes.c_char_p(key.encode()),
+                     ctypes.c_char_p(val.encode()), ctypes.c_int(0))
+        else:
+            _syscall(SYS_FSCONFIG, ctypes.c_int(fsfd), ctypes.c_uint(FSCONFIG_SET_FLAG), ctypes.c_char_p(o.encode()),
+                     None, ctypes.c_int(0))
 
 
 def _restore_options(want: list[str], path: str = "/sys/fs/cgroup") -> None:
@@ -126,7 +198,103 @@ def _restore_options(want: list[str], path: str = "/sys/fs/cgroup") -> None:
         os.close(fd)
 
 
-def detached_cgroup2(path: str = "/sys/fs/cgroup", fsmount_only: bool = False) -> tuple[int, str]:
+def _attr_clr(dirfd: int, path: str, flags: int, clr: int) -> None:
+    attr = ctypes.create_string_buffer(struct.pack("<QQQQ", 0, clr, 0, 0), 32)   # struct mount_attr (VER0)
+    _syscall(SYS_MOUNT_SETATTR, ctypes.c_int(dirfd), ctypes.c_char_p(path.encode()), ctypes.c_uint(flags), attr,
+             ctypes.c_size_t(32))
+
+
+def _arch() -> str:
+    return os.uname().machine
+
+
+def make_writable(path: str, pid: int | None = None, timeout: float = 10.0, proc: str = "/proc") -> None:
+    """rev-cgvista3 (3b): quita el solo lectura al montaje de `path` (mount_setattr; volver a ponerlo de escritura no
+    pasa por ningún gancho). Con `pid`, en SU espacio de montajes: desde un hilo propio, que deja de compartir con los
+    demás su raíz y su directorio (unshare(CLONE_FS)) y entra en él (setns); el resto del proceso no cambia de espacio
+    y el hilo termina ahí. OSError si no se pudo."""
+    if pid is None:
+        _attr_clr(-100, path, 0, MOUNT_ATTR_RDONLY)
+        return
+    arch = _arch()
+    if arch not in SYS_SETNS:
+        raise OSError(errno.ENOSYS, "setns")
+    err: list = []
+
+    def run() -> None:
+        try:
+            nsfd = os.open(f"{proc}/{int(pid)}/ns/mnt", os.O_RDONLY | O_CLOEXEC)
+            try:
+                _syscall(SYS_UNSHARE[arch], ctypes.c_int(CLONE_FS))
+                _syscall(SYS_SETNS[arch], ctypes.c_int(nsfd), ctypes.c_int(CLONE_NEWNS))
+            finally:
+                os.close(nsfd)
+            _attr_clr(-100, path, 0, MOUNT_ATTR_RDONLY)
+        except OSError as e:
+            err.append(e)
+
+    t = threading.Thread(target=run, name="arx-cgns", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise OSError(errno.ETIMEDOUT, "mount_setattr")
+    if err:
+        raise err[0]
+
+
+_own_rw: dict = {"fd": None, "why": None}
+
+
+def writable_root(path: str = "/sys/fs/cgroup") -> str | None:
+    """rev-cgvista3 (3b): la raíz de cgroup2 en un montaje propio sin colgar y de escritura (open_tree(OPEN_TREE_CLONE)
+    y mount_setattr, que le quita el solo lectura), como /proc/self/fd/N: lo que se escribe por ahí no depende de las
+    banderas del montaje de `path` en el espacio de montajes del proceso (un mount_setattr de fuera puede dejarlo de solo
+    lectura). Sin fsmount (montar cgroup2 de nuevo no es para esto). None si no se puede; queda abierto mientras viva
+    el proceso."""
+    if _own_rw["fd"] is not None:
+        return f"/proc/self/fd/{_own_rw['fd']}"
+    try:
+        mfd = _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(path.encode()),
+                       ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC))
+        try:
+            _attr_clr(mfd, "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY)
+            fd = os.open(".", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir_fd=mfd)
+        finally:
+            os.close(mfd)
+    except OSError as e:
+        _own_rw["why"] = e.strerror or str(e)
+        return None
+    why = None
+    if fstype(fd) != CGROUP2_SUPER_MAGIC:
+        why = "not cgroup2"
+    else:
+        try:
+            os.stat("cgroup.events", dir_fd=fd, follow_symlinks=False)
+            why = "not the root of the cgroup tree"
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            why = e.strerror or str(e)
+    if why is not None:
+        os.close(fd)
+        _own_rw["why"] = why
+        return None
+    _own_rw.update(fd=fd, why=None)
+    return f"/proc/self/fd/{fd}"
+
+
+def restore_options(want: list[str]) -> list[str] | None:
+    """Vuelve a poner las opciones `want` en el cgroup2 que esté montado (su punto de montaje, de mountinfo) y las vuelve
+    a leer: las que quedaron (iguales a `want` si se pudo), o None sin cgroup2."""
+    got = cgroup2_mount()
+    if got is None:
+        return None
+    _restore_options(want, got[0])
+    return cgroup2_options()
+
+
+def detached_cgroup2(path: str = "/sys/fs/cgroup", fsmount_only: bool = False,
+                     open_tree_only: bool = False) -> tuple[int, str]:
     """(descriptor, cómo) de la raíz de cgroup2 en un montaje propio sin colgar, de solo lectura.
     Primero open_tree(OPEN_TREE_CLONE) de `path` sin AT_RECURSIVE: el montaje de esa ruta sin nada de lo que tiene
     debajo, sin tocar las opciones de cgroup2. Si no se puede, fsmount de cgroup2 con las opciones de todo el sistema que
@@ -140,6 +308,8 @@ def detached_cgroup2(path: str = "/sys/fs/cgroup", fsmount_only: bool = False) -
             return _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(path.encode()),
                             ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC)), "open_tree"
         except OSError as e:
+            if open_tree_only:
+                raise
             first = e
     before = cgroup2_options()
     if before is None:
@@ -162,9 +332,11 @@ def detached_cgroup2(path: str = "/sys/fs/cgroup", fsmount_only: bool = False) -
         raise OSError(e.errno, f"open_tree: {first.strerror}; fsmount: {e.strerror}") from e
     after = cgroup2_options()
     if after is not None and set(after) != set(before):
-        try:
-            _restore_options(before, path)
-            _restored[:] = [{"was": sorted(before), "found": sorted(after), "restored": True}]
+        try:   # se reponen y se vuelve a mirar: «repuestas» solo si quedaron
+            again = restore_options(before)
+            ok = again is not None and set(again) == set(before)
+            _restored[:] = [{"was": sorted(before), "found": sorted(after), "restored": ok,
+                             **({} if ok else {"why": "still " + (",".join(sorted(again or [])) or "—")})}]
         except OSError as e:
             _restored[:] = [{"was": sorted(before), "found": sorted(after), "restored": False,
                              "why": e.strerror or str(e)}]
@@ -241,23 +413,34 @@ class Root:
         if detached is None:
             detached = magic is not None and self.path in ("/sys/fs/cgroup", "/sys/fs/cgroup/unified")
         if detached:
-            try:   # open_tree; si lo de la ruta no es la raíz de cgroup2 (algo montado encima), el respaldo con fsmount
-                self._open_detached(magic, False)
+            # open_tree de la ruta; si lo que hay no es la raíz de cgroup2 (un árbol híbrido, con tmpfs en
+            # /sys/fs/cgroup y cgroup2 en unified/; o algo montado encima), open_tree de unified/ y, si tampoco,
+            # el respaldo con fsmount (que es el único que pasa por montar cgroup2)
+            try:
+                self._open_detached(magic, self.path)
                 return
             except ViewError as e:
+                errs = [e.strerror]
+                if self.path == "/sys/fs/cgroup":
+                    try:
+                        self._open_detached(magic, self.path + "/unified", open_tree_only=True)
+                        return
+                    except OSError as e1:
+                        errs.append(f"unified: {e1.strerror or e1}")
                 try:
-                    self._open_detached(magic, True)
+                    self._open_detached(magic, self.path, fsmount_only=True)
                     return
                 except OSError as e2:   # por la ruta se vería lo mismo que no vale
-                    raise ViewError(errno.EXDEV, f"{e.strerror}; fsmount: {e2.strerror or e2}", path) from e2
+                    raise ViewError(errno.EXDEV, "; ".join(errs + [f"fsmount: {e2.strerror or e2}"]), path) from e2
             except OSError as e:
                 self.why = str(e)   # ni open_tree ni fsmount: por la ruta
             self.how, self.detached = "path", False
         self.fd = os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         self._settle(magic)
 
-    def _open_detached(self, magic: int | None, fsmount_only: bool) -> None:
-        mfd, self.how = detached_cgroup2(self.path, fsmount_only)
+    def _open_detached(self, magic: int | None, path: str, fsmount_only: bool = False,
+                       open_tree_only: bool = False) -> None:
+        mfd, self.how = detached_cgroup2(path, fsmount_only, open_tree_only)
         try:
             self.fd = os.open(".", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir_fd=mfd)
         finally:

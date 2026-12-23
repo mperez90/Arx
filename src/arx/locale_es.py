@@ -10028,6 +10028,14 @@ ES = {
     "/sys/fs/cgroup":
         "esas opciones son de todo el sistema (nsdelegate, memory_recursiveprot…). Mira:  findmnt -no OPTIONS "
         "/sys/fs/cgroup",
+    "Arx's gate runs in a cgroup namespace of its own: it does not see the cgroup tree of the system nor protect "
+    "Arx's cgroups in it":
+        "el gate de Arx corre en un espacio de cgroups propio: no ve el árbol de cgroups del sistema ni protege en él "
+        "los cgroups de Arx",
+    "its unit does not ask for it; a drop-in can (ProtectControlGroups=private, PrivatePIDs=). Look at:  systemctl cat "
+    "arx-gate":
+        "su unidad no lo pide; un drop-in puede (ProtectControlGroups=private, PrivatePIDs=). Mira:  systemctl cat "
+        "arx-gate",
     "in a cgroup namespace (a container): Arx's own cgroup view does not apply":
         "en un espacio de cgroups (un contenedor): la vista de los cgroups de Arx no aplica",
     "nothing guards them in the kernel now":
@@ -11192,4 +11200,30 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    "the system's cgroup2 options changed ({found} instead of {was}): Arx's gate put them back":
+        "las opciones de cgroup2 de todo el sistema cambiaron ({found} en vez de {was}): el gate de Arx las repuso",
+    "the system's cgroup2 options changed ({found} instead of {was}) and Arx's gate could not put them back: {err}":
+        "las opciones de cgroup2 de todo el sistema cambiaron ({found} en vez de {was}) y el gate de Arx no pudo "
+        "reponerlas: {err}",
+    "those options are the whole system's (nsdelegate, memory_recursiveprot…); mounting cgroup2 again changes them. "
+    "Look at:  findmnt -no OPTIONS /sys/fs/cgroup":
+        "esas opciones son de todo el sistema (nsdelegate, memory_recursiveprot…); montar cgroup2 otra vez las cambia. "
+        "Mira:  findmnt -no OPTIONS /sys/fs/cgroup",
+    "of systemd (PID 1)":
+        "de systemd (PID 1)",
+    "of Arx's gate":
+        "del gate de Arx",
+    "of Arx's guardian":
+        "del guardián de Arx",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, became read-only: Arx made it writable again":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, pasó a solo lectura: Arx lo volvió a dejar "
+        "de escritura",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, became read-only and Arx could not make it writable "
+    "again: {err}":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, pasó a solo lectura y Arx no pudo volver a "
+        "dejarlo de escritura: {err}",
+    "systemd manages the services' cgroups through it, and Arx contains through it. Look at:  findmnt -t cgroup2 -o "
+    "TARGET,OPTIONS -N {pid}":
+        "por ahí lleva systemd los cgroups de los servicios, y por ahí contiene Arx. Mira:  findmnt -t cgroup2 -o "
+        "TARGET,OPTIONS -N {pid}",
 }

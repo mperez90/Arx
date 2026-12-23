@@ -30,6 +30,7 @@ import struct
 import threading
 import time
 
+from arx import cgroupfs
 from arx.i18n import tr
 
 LSM_LIST = "/sys/kernel/security/lsm"
@@ -853,6 +854,11 @@ def self_offsets(btf: BTF) -> dict | None:
         out[key + "_flags_arg"] = names.index("flags") if "flags" in names else None
     out["p_mnt"] = btf.member("path", "mnt")
     out["mnt_flags"] = btf.member("vfsmount", "mnt_flags")
+    # rev-cgvista3 (3b): volver a montar el superbloque de cgroup2 (sus opciones son de todo el sistema), también por
+    # fspick + fsconfig(RECONFIGURE), que no pasa por sb_mount
+    names = kbrake.func_params(btf, "bpf_lsm_sb_remount") or []
+    out["sb_remount"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_sb_remount")
+    out["sb_remount_arg"] = names.index("sb") if "sb" in names else None
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -1305,10 +1311,13 @@ MS_PROPAGATION = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)   # MS_UNBINDABLE
 MNT_READONLY = 0x40
 
 
-def _mount_flags(off: dict, arg: int, flags_arg: int | None) -> list:
-    """rev-cgvista2 (4): lo que no pone nada encima pasa: un cambio de propagación, y un remontaje de las banderas de
-    un montaje (MS_REMOUNT|MS_BIND) salvo si quita el solo lectura a uno que lo tiene. El remontaje del superbloque
-    (MS_REMOUNT solo: las opciones de todo el sistema de cgroup2) y lo demás, a las reglas de siempre (mnt_check)."""
+def _mount_flags(off: dict, arg: int, flags_arg: int | None, mntns_fd: int) -> list:
+    """rev-cgvista2 (4) y rev-cgvista3 (3a): lo que no pone nada encima pasa: un cambio de propagación y, FUERA de los
+    espacios de montajes de `mntns` (donde systemd prepara las unidades: ReadOnlyPaths=, ProtectControlGroups=…), un
+    remontaje de las banderas de un montaje (MS_REMOUNT|MS_BIND) salvo si quita el solo lectura a uno que lo tiene.
+    Dentro (el de pid 1 y los de Arx: dejar de solo lectura /sys/fs/cgroup es dejar sin cgroups a systemd), el
+    remontaje del superbloque (MS_REMOUNT solo: las opciones de todo el sistema de cgroup2) y lo demás, a las reglas de
+    siempre (mnt_check)."""
     if flags_arg is None or off.get("p_mnt") is None or off.get("mnt_flags") is None:
         return []
     return [
@@ -1318,15 +1327,29 @@ def _mount_flags(off: dict, arg: int, flags_arg: int | None) -> list:
         mov_reg(5, 4), and_imm(5, MS_BIND),
         ("jeq_imm", 5, 0, "mnt_check"),        # el superbloque: como siempre
         mov_reg(5, 4), and_imm(5, MS_RDONLY),
-        ("jne_imm", 5, 0, "allow"),            # se queda (o se pone) de solo lectura
+        ("jne_imm", 5, 0, "mnt_rbind_ns"),     # se queda (o se pone) de solo lectura
         ldx_dw(2, 6, 8 * arg),
         ("jeq_imm", 2, 0, "mnt_check"),
         ldx_dw(2, 2, off["p_mnt"]),
         ("jeq_imm", 2, 0, "mnt_check"),
         ldx_w(3, 2, off["mnt_flags"]),
         and_imm(3, MNT_READONLY),
-        ("jeq_imm", 3, 0, "allow"),            # no era de solo lectura: nada que quitar
+        ("jeq_imm", 3, 0, "mnt_rbind_ns"),     # no era de solo lectura: nada que quitar
         ("ja", "mnt_check"),                   # le quitaría el solo lectura
+        "mnt_rbind_ns",                        # ¿desde un espacio de montajes de mntns?
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "mnt_check"),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, "mnt_check"),
+        ldx_dw(1, 1, off["mnt_ns"]),
+        ("jeq_imm", 1, 0, "mnt_check"),
+        ldx_w(1, 1, off["mntns_inum"]),
+        stx_w(10, 1, -44),
+        ld_map_fd(1, mntns_fd),
+        mov_reg(2, 10), add_imm(2, -44),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),            # fuera: una unidad que se prepara
+        ("ja", "mnt_check"),                   # dentro: las reglas de siempre
         "mnt_noremount",
         mov_reg(5, 4), and_imm(5, MS_BIND),
         ("jne_imm", 5, 0, "mnt_check"),        # un bind: pone algo encima
@@ -1345,7 +1368,7 @@ def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
     r8 = el inodo, r7 = MOUNT_MARK. `flags_arg`: la posición de las banderas de sb_mount (rev-cgvista2, 4)."""
     return assemble([
         mov_reg(6, 1),
-        *_mount_flags(off, arg, flags_arg),
+        *_mount_flags(off, arg, flags_arg, mntns_fd),
         ldx_dw(2, 6, 8 * arg),                 # struct path * del destino
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(2, 2, off["p_dentry"]),
@@ -1384,6 +1407,27 @@ def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol
         "mnt_rules",
+        mov_imm(7, MOUNT_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
+def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, arg: int,
+                    dev: int | None = None) -> bytes:
+    """rev-cgvista3 (3b): sb_remount(sb, …) del superbloque de cgroup2 (mount -o remount, o fspick + RECONFIGURE): sus
+    opciones son de todo el sistema (nsdelegate, memory_recursiveprot…). Con el papel de los topes de encima: pid 1
+    pasa siempre (systemd las pone al arrancar), Arx también (repone las suyas) y lo demás con la ventana. r8 = 1 (la
+    raíz del árbol), r7 = MOUNT_MARK. `dev`: el s_dev del superbloque de cgroup2 del sistema; el de un contenedor con su
+    propio espacio de cgroups es otro superbloque y sus opciones no salen de él."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8 * arg),                 # struct super_block *
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        *([ldx_w(3, 2, off["s_dev"]), ("jne_imm", 3, dev, "allow")] if dev is not None else []),
+        mov_imm(8, 1),
+        st_w(10, -8, ROLE_SLICE_LIMITS),
         mov_imm(7, MOUNT_MARK),
         *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
@@ -1931,6 +1975,18 @@ class SelfGuard:
                         self.mounts_guarded.append(key)
                     except BpfError:
                         continue
+            self.remount_guarded = False
+            if self.off.get("sb_remount") is not None and self.off.get("sb_remount_arg") is not None:
+                try:   # rev-cgvista3 (3b): si este núcleo no lo admite, sigue lo demás (y el repaso de las opciones)
+                    fd, _log = prog_load(remount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                         self.off["sb_remount_arg"], cgroupfs.cgroup2_dev()),
+                                         self.off["sb_remount"],
+                                         b"arx_self_remnt")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.remount_guarded = True
+                except BpfError:
+                    self.remount_guarded = False
             self.setattr_guarded = False
             if all(self.off.get(k) is not None for k in ("setattr", "setattr_dentry", "d_inode")):
                 try:   # rev-lanzamiento (N2): si este núcleo no lo admite, sigue lo demás
