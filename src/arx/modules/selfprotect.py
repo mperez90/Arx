@@ -2341,8 +2341,8 @@ class Keeper:
         from arx import accounts
         try:
             self.accts = accounts.snapshot(held=pending, prefer_held=True)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._totp_settle", _err)
         self._totp_sig, self.totp_saved = _totp_sig(pending), dict(pending)
         self.totp_inode = _totp_ident()
 
