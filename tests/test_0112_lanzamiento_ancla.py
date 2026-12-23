@@ -147,6 +147,7 @@ class TheSlowLaunchOfSystemd252(_Launch):
         self.rocky()
         self.show[UNIT]["ActiveExitTimestampMonotonic"] = str(int((self.IE + 3600) * 1e6))
         self.show[UNIT]["ActiveExitTimestamp"] = str(int((self.IE + 3600 + OFF) * 1e6))
+        self.show[UNIT]["ExecMainStartTimestampMonotonic"] = str(int((self.IE - 0.0002) * 1e6))
         self.proc(500, self.IE - 0.0550)
         self.main[UNIT] = 500
         self.assertEqual(selfprotect._main_pid(UNIT), 500)
@@ -250,6 +251,39 @@ class ProcessesBornBeforeTheLaunch(_Launch):
         self.main[UNIT] = 500
         self.assertEqual(selfprotect._main_pid(UNIT), 500)
 
+    def test_with_the_condition_check_a_slow_pid_1_does_not_bound_it(self):
+        """rev-lanzamiento2 (L1-b): con ConditionTimestamp el suelo ya está a milisegundos del fork. Si pid 1 tarda 1,5 s
+        entre el fork y la salida de «inactive», el tope h − 1 s dejaría al de verdad «de antes»: no se aplica."""
+        self.systemd(ConditionTimestamp=509.999, InactiveExitTimestamp=511.5, ActiveEnterTimestamp=511.5)
+        self.cgroup(509.9995)
+        self.proc(500, 510.0)
+        self.main[UNIT] = 500
+        self.assertEqual(selfprotect._main_pid(UNIT), 500)
+
+    def gate_after_restart_252(self, real_argv):
+        """systemd 252: el gate muere (salida de «active» a los 500 s), RestartSec=2 y el nuevo, a los 502; la salida de
+        «inactive» es la del primer arranque y «active» (READY) aún la del anterior. Sin la comprobación de condiciones."""
+        gate = "arx-gate.service"
+        self.systemd(gate, "notify", InactiveExitTimestamp=100.060, ActiveExitTimestamp=500.0,
+                     ActiveEnterTimestamp=103.2)
+        self.show[gate]["ExecMainStartTimestampMonotonic"] = str(int(502.0002 * 1e6))
+        self.cgroup(100.0003, unit=gate)
+        self.proc(600, 502.0, real_argv)
+        self.main[gate] = 600
+        return gate
+
+    def test_a_notify_unit_restarted_by_systemd_252_is_bounded_by_exec_main_start(self):
+        """rev-lanzamiento2 (L1-c): sin ninguna hora de después del fork, ExecMainStart. Una copia nacida en la espera
+        de RestartSec es de antes."""
+        gate = self.gate_after_restart_252(OTHER_ARGV)
+        self.proc(950, 500.5, GATE_ARGV)
+        self.assertIsNone(selfprotect._main_pid(gate))
+        self.assertEqual(selfprotect._doubt.get(gate), "early")
+
+    def test_and_the_real_gate_keeps_its_identity(self):
+        gate = self.gate_after_restart_252(GATE_ARGV)
+        self.assertEqual(selfprotect._main_pid(gate), 600)
+
     def test_a_notify_unit_is_not_bounded_by_ready(self):
         """Type=notify: «active» es READY, segundos después del fork; acotar con ella dejaría al gate de verdad «de
         antes». Rearranque automático de systemd 252, sin la comprobación de condiciones."""
@@ -330,7 +364,7 @@ class WhatTheAnchorIsMadeOf(_Launch):
 
     def test_the_gate_keeps_them_in_its_cache(self):
         props = selfprotect._gate_props()
-        for p in selfprotect.LAUNCH_PROPS:
+        for p in selfprotect.LAUNCH_PROPS + ("Type", "ExecStartPost", "ExecMainStartTimestampMonotonic"):
             self.assertIn(p, props)
         self.assertEqual(len(props), len(set(props)))
 

@@ -45,6 +45,16 @@ class TheGateDoesNotTakeItsOwnWriteForAForeignOne(_Gate):
         self.assertFalse(watcher[0].is_alive())
         self.assertEqual(self.tampered(), [])
 
+    def test_the_set_of_the_gate_is_kept(self):
+        """rev-lanzamiento2 (s13): el conjunto del gate (gatepin N5) va en su estado: el gate siguiente de este arranque
+        solo acepta ese."""
+        self.start()
+        self.assertEqual(self.login("mperez", KEY), "mperez")
+        rec = {"name": "arx-sec-77", "ids": [11, 12], "boot": "b0b0"}
+        self.k.auth["set"] = rec
+        self.assertTrue(self.k._persist_auth())
+        self.assertEqual(config.read_json(config.state_dir() / accounts.GATE_STATE, {}).get("set"), rec)
+
     def test_a_foreign_write_is_still_noticed(self):
         self.start()
         self.assertEqual(self.login("mperez", KEY), "mperez")

@@ -571,8 +571,8 @@ def _identity_units() -> tuple[str, ...]:
 def _gate_props() -> tuple[str, ...]:
     return ("MainPID", "ControlPID", "ActiveState", "Type", "InactiveExitTimestampMonotonic",
             "ActiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic", "DropInPaths", "InvocationID",
-            "NRestarts") + UNIT_EXEC_PROPS + tuple(p for p in LAUNCH_PROPS if p not in (
-                "InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
+            "NRestarts", "ExecMainStartTimestampMonotonic") + UNIT_EXEC_PROPS + \
+        tuple(p for p in LAUNCH_PROPS if p not in ("InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
 
 
 def _refresh_units() -> None:
@@ -796,6 +796,10 @@ LAUNCH_TOL_S = 0.05
 # anterior, RestartSec antes del fork. El ancla nunca queda más de LAUNCH_MAX_S antes de la primera hora de systemd de
 # justo después del fork de este lanzamiento: la salida de «inactive», si no es anterior al suelo; y con Type=simple sin
 # ExecStartPost, la entrada en «active» (llega al lanzarlo). No la de un Type=notify: «active» es READY, segundos después.
+# rev-lanzamiento2: solo si el suelo NO es la comprobación de condiciones (L1-b: esa ya está a milisegundos del fork, y
+# con pid 1 parado más de LAUNCH_MAX_S el tope dejaría al de verdad «de antes»); y si no hay ninguna de esas horas (un
+# Type=notify rearrancado por systemd < 254), ExecMainStart (L1-c): se apunta al lanzarlo, y solo la mueve un MAINPID=
+# del propio proceso principal (NotifyAccess=main). Como suelo de último recurso, nunca como techo (r8).
 LAUNCH_FLOOR = ("ConditionTimestamp", "InactiveEnterTimestamp", "ActiveExitTimestamp")
 LAUNCH_CEIL = ("InactiveExitTimestamp", "ActiveEnterTimestamp")
 LAUNCH_PROPS = tuple(f"{k}{m}" for k in LAUNCH_FLOOR + LAUNCH_CEIL for m in ("", "Monotonic"))
@@ -816,7 +820,7 @@ def _cgroup_born(unit: str) -> float | None:
 def _launch_anchor(unit: str) -> float | None:
     """La hora de antes del fork de este lanzamiento de la unidad, en segundos del reloj monotónico (ver arriba); None
     si systemd no da con qué."""
-    sh = _systemd_show(unit, LAUNCH_PROPS + ("Type", "ExecStartPost"))
+    sh = _systemd_show(unit, LAUNCH_PROPS + ("Type", "ExecStartPost", "ExecMainStartTimestampMonotonic"))
 
     def stamp(key):
         try:
@@ -834,10 +838,17 @@ def _launch_anchor(unit: str) -> float | None:
     if not ceils:
         return None
     ceil = max(ceils, key=lambda c: c[0])
-    floors = [f for f in (stamp(k) for k in LAUNCH_FLOOR) if f and f[0] <= ceil[0]]
+    try:
+        main = int(sh.get("ExecMainStartTimestampMonotonic") or 0) / 1e6
+    except ValueError:
+        main = 0.0
+    # L1-c: un Type=notify rearrancado por systemd < 254 tiene las dos horas del techo del lanzamiento anterior (la
+    # muerte, su salida de «active», queda después): para elegir el suelo cuenta también ExecMainStart (solo eso: el
+    # techo de la hora del cgroup sigue sin ella, r8)
+    floors = [(f, k) for f, k in ((stamp(k), k) for k in LAUNCH_FLOOR) if f and f[0] <= max(ceil[0], main)]
     if not floors:
         return None
-    floor = max(floors, key=lambda f: f[0])
+    floor, floor_key = max(floors, key=lambda fk: fk[0][0])
     anchor = floor[0]
     born = _cgroup_born(unit)
     if born is not None and floor[1] is not None and ceil[1] is not None:
@@ -847,7 +858,9 @@ def _launch_anchor(unit: str) -> float | None:
     after = [s[0] for s in (stamp("InactiveExitTimestamp"),) if s and s[0] >= floor[0]]
     if str(sh.get("Type") or "") == "simple" and not str(sh.get("ExecStartPost") or "").strip():
         after += [s[0] for s in (stamp("ActiveEnterTimestamp"),) if s and s[0] >= floor[0]]
-    if after:
+    if not after and main > 0:
+        after = [main]                         # la de un lanzamiento anterior queda bajo el suelo: max() la ignora
+    if after and floor_key != "ConditionTimestamp":
         anchor = max(anchor, min(after) - LAUNCH_MAX_S)
     return anchor
 
