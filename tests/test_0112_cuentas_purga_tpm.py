@@ -26,10 +26,10 @@ RC_RETRY = 0x922
 
 
 class FakeTPM:
-    """Lo justo de un TPM 2.0 para el contador de Arx: NV_ReadPublic, NV_DefineSpace, NV_Increment y NV_Read, sobre los
-    bytes que manda NVCounter. Con `down`, no contesta (TPM_RC_RETRY). Como la especificación (y swtpm, medido): el
-    primer incremento de un contador recién definido parte del mayor valor que tuvo cualquier contador de este TPM,
-    también uno ya quitado (`highest`)."""
+    """Lo justo de un TPM 2.0 para el contador de Arx: NV_ReadPublic, NV_DefineSpace, NV_UndefineSpace, NV_Increment y
+    NV_Read, sobre los bytes que manda NVCounter. Con `down`, no contesta (TPM_RC_RETRY). Como la especificación (y
+    swtpm, medido): el primer incremento de un contador recién definido parte del mayor valor que tuvo cualquier
+    contador de este TPM, también uno ya quitado (`highest`)."""
 
     def __init__(self):
         self.nv: dict[int, dict] = {}
@@ -57,6 +57,12 @@ class FakeTPM:
             self.nv[idx] = {"value": None}
             return 0, b""
         idx = struct.unpack(">I", body[4:8])[0]
+        if cc == tpmseal.CC_NV_UNDEFINE:
+            assert struct.unpack(">I", body[:4])[0] == tpmseal.TPM_RH_OWNER
+            if idx not in self.nv:
+                return 0x28B, b""
+            del self.nv[idx]                 # `highest` se queda: el TPM lo recuerda
+            return 0, b""
         if idx not in self.nv:
             return 0x18B, b""
         slot = self.nv[idx]
@@ -232,19 +238,15 @@ def _permit(what="remove", used=True, live=True):
             "until": time.time() + (600 if live else -1), "used_at": time.time() if used else None, "gate": True}
 
 
-class TheGateLeavesAHandoffWhenRemovedWithAPermit(_Gate):
-    """Al quitarse Arx con el permiso ya usado y su paquete en marcha, el gate deja en su conjunto el traspaso para el
-    gate siguiente de este arranque; el conjunto no guarda ya nada y queda vacante. Cualquier otra salida, como antes."""
+class TheGateTakesItsSetAwayWhenRemovedWithAPermit(_Gate):
+    """alta12: al quitarse Arx con el permiso vivo, el gate quita su conjunto fijado entero (sin dejar nada para el gate
+    siguiente). Con el permiso ya caducado, como una parada de una actualización: vacante con su registro."""
 
     SET = "/sys/fs/bpf/arx-sec-1"
 
     def setUp(self):
         super().setUp()
         self.fs = Bpffs(self)
-        for p in (mock.patch.object(selfprotect, "_soft_count", lambda: 0),
-                  mock.patch.object(selfprotect, "_boot_id", lambda: "boot-a")):
-            p.start()
-            self.addCleanup(p.stop)
 
     def _leave(self, permit=None, what="remove", transaction=True):
         self.start()
@@ -258,42 +260,32 @@ class TheGateLeavesAHandoffWhenRemovedWithAPermit(_Gate):
             self.k.leave_secrets()
         return self.fs.sets.get(self.SET)
 
-    def test_with_the_permit_used_it_leaves_the_handoff_in_a_vacant_set_that_guards_nothing(self):
-        got = self._leave(_permit())
-        self.assertIsNotNone(got)
-        self.assertEqual(self.fs.anchors(self.SET, bpflsm.ANCHOR_PURGE_HANDOFF), [(bpflsm.ANCHOR_PURGE_HANDOFF, 0, 0)])
-        self.assertEqual(got["files"], {})
-        self.assertEqual(got["occupied"], {})
-        self.assertTrue(selfprotect._holds_handoff(self.SET))
-
-    def test_the_package_removal_keeps_a_set_with_a_handoff_and_drops_the_others(self):
-        self._leave(_permit())
-        other = self.fs.make("/sys/fs/bpf/arx-sec-2")
-        other.vacate(next(iter(other.who)))
-        with mock.patch.object(selfprotect, "_relay_holding", lambda: None):
-            selfprotect.release_relay(wait=0)
-        self.assertEqual(sorted(self.fs.sets), [self.SET])
-
-    def test_without_the_permit_used_or_the_package_running_there_is_no_handoff(self):
-        for permit, transaction, left in ((_permit(used=False), True, False), (_permit(), False, False),
-                                          (_permit(live=False), True, True)):
+    def test_with_the_permit_alive_the_set_goes(self):
+        for permit, transaction in ((_permit(), True), (_permit(used=False), True), (_permit(), False)):
             with self.subTest(permit=permit, transaction=transaction):
                 self.fs.sets.clear()
-                got = self._leave(permit, transaction=transaction)
-                self.assertEqual(got is not None, left)                  # quitado, o vacante como en una actualización
-                self.assertFalse(got and self.fs.anchors(self.SET, bpflsm.ANCHOR_PURGE_HANDOFF))
+                self.assertIsNone(self._leave(permit, transaction=transaction))
+
+    def test_with_the_permit_expired_it_is_left_vacant_with_no_anchor_for_a_removal(self):
+        got = self._leave(_permit(live=False))
+        self.assertIsNotNone(got)
+        self.assertEqual(self.fs.anchors(self.SET, bpflsm.ANCHOR_PURGE_HANDOFF), [])
 
     def test_a_downgrade_takes_the_set_away_as_before(self):
         self.assertIsNone(self._leave(_permit("downgrade"), what="downgrade"))
+
+    def test_the_vacant_sets_are_dropped_when_the_relay_goes(self):
+        self._leave(_permit(live=False))
+        with mock.patch.object(selfprotect, "_relay_holding", lambda: None):
+            selfprotect.release_relay(wait=0)
+        self.assertEqual(self.fs.sets, {})
 
     def test_the_permit_check_of_the_package_is_what_uses_it(self):
         self.start()
         self.k.permits["remove"] = _permit(used=False)
         with self.from_package():
             self.assertTrue(self.ask({"op": "permit_check", "what": "remove"})["permit"])
-        self.assertFalse(self.k._removed_with_permit())                           # sin el paquete en marcha, no
-        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
-            self.assertTrue(self.k._removed_with_permit())
+        self.assertTrue(self.k.permits["remove"]["used_at"])
 
 
 class TheAnchorsMap(unittest.TestCase):
@@ -314,7 +306,6 @@ class TheAnchorsMap(unittest.TestCase):
         self.assertEqual(len(bpflsm.anchor_entries()), 1)
         with mock.patch.object(bpflsm, "map_items", mock.Mock(side_effect=OSError(errno.EPERM, "denied"))):
             self.assertIsNone(bpflsm.anchor_entries())
-            self.assertTrue(selfprotect._holds_handoff("/sys/fs/bpf/arx-sec-1"))   # sin leerlo, no se descarta
 
     def test_an_anchors_pin_denied_on_opening_is_not_a_set_without_the_map(self):
         """c38: un error al abrirlo que no es «no está» (EPERM) no es «un conjunto de antes sin el mapa»."""
@@ -355,24 +346,22 @@ class ThePackageOfArxRunning(unittest.TestCase):
 
 
 class TheNextGateOfThisBoot(_WithTPM, _Gate):
-    """Sin estado, en el mismo arranque: el traspaso decide antes que el contador."""
+    """Sin estado, en el mismo arranque: un conjunto fijado decide antes que el contador (desapareció con el gate
+    parado); quitado Arx con permiso, el conjunto ya no está y decide el contador."""
 
     SET = "/sys/fs/bpf/arx-sec-1"
 
     def setUp(self):
         super().setUp()
         self.fs = Bpffs(self)
-        self.soft, self.boot = 0, "boot-a"
-        for p in (mock.patch.object(selfprotect, "_soft_count", lambda: self.soft),
-                  mock.patch.object(selfprotect, "_boot_id", lambda: self.boot),
-                  mock.patch.dict(selfprotect._handoff, {"used": None})):
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.dict(selfprotect._at_start, {"sets": False})
+        p.start()
+        self.addCleanup(p.stop)
         tpmseal._keys.clear()
         self.addCleanup(tpmseal._keys.clear)
 
     def _removed(self):
-        """Arx en marcha, quitado con el permiso y purgado (el estado, fuera)."""
+        """Arx en marcha, quitado con el permiso y su estado borrado (el contador, aún)."""
         self.start()
         self.k.sec = self.fs.make(self.SET, gate=self.k._me())
         self.k.permits["remove"] = _permit()
@@ -387,55 +376,14 @@ class TheNextGateOfThisBoot(_WithTPM, _Gate):
     def _said(self, *actions):
         return [e["action"] for e in self.k.events if e["action"] in actions]
 
-    def test_with_the_handoff_it_is_a_first_time(self):
+    def test_removed_with_a_permit_the_set_is_gone_and_the_counter_says_previous(self):
         self._removed()
-        self._restart()
-        self.assertEqual(self.k.auth_seal, "empty")
-        self.assertEqual(self._said("self_state_previous", "self_state_gone", "self_state_tampered"), [])
-        self.assertEqual(selfprotect._handoff["used"]["kind"], bpflsm.ANCHOR_PURGE_HANDOFF)
-
-    def test_without_the_counter_at_that_moment_there_is_no_handoff(self):
-        """rev-integra (N2): el TPM que no contesta justo al irse: sin el valor del contador, ningún traspaso (con 0, el
-        gate siguiente lo daba por «forged» tras una retirada con permiso); el conjunto se quita, como siempre."""
-        with mock.patch.object(tpmseal, "nv_read", lambda: None):
-            self._removed()
         self.assertEqual(self.fs.sets, {})
         self._restart()
-        self.assertNotEqual(self.k.auth_seal, "empty")
+        self.assertEqual(self.k.auth_seal, "previous")
+        self.assertEqual(self._said("self_state_previous"), ["self_state_previous"])
 
-    def test_once_used_it_is_not_taken_again(self):
-        with mock.patch.object(tpmseal, "available", lambda: False):   # sin TPM: el contador no lo distingue
-            self._removed()
-            self._restart()
-            used = selfprotect._handoff["used"]
-            self.assertIsNotNone(used)
-            mine = self.fs.make("/sys/fs/bpf/arx-sec-2")
-            mine.anchor_put(bpflsm.ANCHOR_PURGE_SEEN, used["aux"], used["id"], 1.0, used["digest"])
-            self.k.close()
-            os.unlink(config.state_dir() / accounts.GATE_STATE)
-            self._restart()
-            self.assertEqual(self.k.auth_seal, "gone")
-
-    def test_a_handoff_of_another_boot_or_soft_reboot_does_not_count(self):
-        for change in ("boot", "soft"):
-            with self.subTest(change=change):
-                self.fs.sets.clear()
-                self._removed()
-                if change == "boot":
-                    self.boot = "boot-b"
-                else:
-                    self.soft = 1
-                self._restart()
-                self.assertEqual(self.k.auth_seal, "forged")
-                self.boot, self.soft = "boot-a", 0
-
-    def test_a_handoff_with_the_counter_moved_since_does_not_count(self):
-        self._removed()
-        self.counter.increment()
-        self._restart()
-        self.assertEqual(self.k.auth_seal, "forged")
-
-    def test_a_set_of_this_boot_without_a_handoff_is_forged(self):
+    def test_a_set_of_this_boot_is_forged(self):
         self.start()
         self.k.sec = self.fs.make(self.SET, gate=self.k._me())
         self.k.close()                                                    # una parada sin permiso
@@ -444,53 +392,31 @@ class TheNextGateOfThisBoot(_WithTPM, _Gate):
         self.assertEqual(self.k.auth_seal, "forged")
         self.assertEqual(self._said("self_state_gone"), ["self_state_gone"])
 
-    def test_with_the_tpm_silent_at_the_start_the_handoff_counts_once_it_answers(self):
-        """A1-c: retirada con permiso, instalación en el mismo arranque con el TPM callado justo al arrancar."""
+    def test_bpffs_that_cannot_be_read_counts_as_a_set(self):
         self._removed()
-        self.tpm.down = True
-        self._restart()
-        self.assertEqual(self.k.auth_seal, "unavailable")
-        self.tpm.down = False
-        tpmseal._busy["until"] = 0.0
-        self.k.sec = self.fs.make("/sys/fs/bpf/arx-sec-2")                  # el suyo, creado mientras esperaba
-        self.k._recheck_auth(now=time.time() + 3600)
-        self.assertEqual(self.k.auth_seal, "empty")
-        self.assertEqual(self.fs.anchors("/sys/fs/bpf/arx-sec-2", bpflsm.ANCHOR_PURGE_SEEN)[0][0],
-                         bpflsm.ANCHOR_PURGE_SEEN)
-        self.assertEqual(self._said("self_state_previous", "self_state_gone"), [])
-
-    def test_the_gate_that_takes_the_handoff_marks_it_used_in_its_own_set(self):
-        """c13: lo marca el propio gate al crear su conjunto (no la prueba)."""
-        self._removed()
-        self._restart()
-        self.assertIsNotNone(selfprotect._handoff["used"])
-        mine = self.fs.make("/sys/fs/bpf/arx-sec-3")
-        with mock.patch.object(bpflsm.SecretGuard, "create", classmethod(lambda cls, me, *a, **k: mine)), \
-                mock.patch.object(selfprotect, "_set_occupied", lambda p: p != self.SET), \
-                mock.patch.object(self.k, "_load_held", lambda: None), \
-                mock.patch.object(self.k, "_record_set", lambda: None), \
-                mock.patch.object(self.k, "_totp_guard_key", lambda: (1, 2, 0)), \
-                mock.patch.object(self.k, "_extra_guard", lambda: set(), create=True):
-            self.k.sec = None
-            self.k.totp_inode = (1, 2)
-            self.k._establish_secrets()
-        self.assertEqual([k[0] for k in self.fs.anchors("/sys/fs/bpf/arx-sec-3", bpflsm.ANCHOR_PURGE_SEEN)],
-                         [bpflsm.ANCHOR_PURGE_SEEN])
-
-    def test_an_unreadable_anchors_map_is_a_set_with_no_handoff(self):
-        """c7: sin poder leer las anclas, como un conjunto sin traspaso (nunca como «no hay conjuntos»)."""
-        self._removed()
-        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: None):
+        with mock.patch.object(bpflsm, "secret_sets", mock.Mock(side_effect=OSError(errno.EACCES, "no"))):
             self._restart()
         self.assertEqual(self.k.auth_seal, "forged")
 
-    def test_without_any_set_it_is_the_counter_that_says(self):
-        self._removed()
-        self.fs.sets.clear()                                              # otro arranque: bpffs vacío
-        self._restart()
-        self.assertEqual(self.k.auth_seal, "previous")
+    def test_with_the_tpm_silent_at_the_start_what_bpffs_had_then_decides(self):
+        """A1-c: el conjunto de este gate, creado mientras espera, no cuenta; uno de antes de arrancar, sí."""
+        for before, want in ((False, "previous"), (True, "forged")):
+            with self.subTest(before=before):
+                self.fs.sets.clear()
+                self._removed()
+                if before:
+                    self.fs.make(self.SET)
+                self.tpm.down = True
+                self._restart()
+                self.assertEqual(self.k.auth_seal, "unavailable")
+                self.tpm.down = False
+                tpmseal._busy["until"] = 0.0
+                self.fs.sets.clear()
+                self.k.sec = self.fs.make("/sys/fs/bpf/arx-sec-2")          # el suyo, creado mientras esperaba
+                self.k._recheck_auth(now=time.time() + 3600)
+                self.assertEqual(self.k.auth_seal, want)
 
-    def test_without_a_tpm_the_handoff_also_makes_it_a_first_time(self):
+    def test_without_a_tpm_a_removal_with_a_permit_is_a_first_time_and_a_set_is_gone(self):
         with mock.patch.object(tpmseal, "available", lambda: False):
             self._removed()
             self._restart()
@@ -592,23 +518,44 @@ class TheGateWithATPM(_WithTPM, _Gate):
         self._restart()
         self.assertEqual(self.k.auth_seal, "ok")
 
-    def test_a_counter_born_above_one_is_an_earlier_counter_of_this_tpm(self):
-        """H3-b: el contador de Arx se quitó (o otro programa usó contadores): el nuevo nace por encima del mayor."""
+    def test_a_counter_born_above_one_with_nothing_of_a_gate_before_is_a_first_time(self):
+        """alta12: el TPM ya tuvo contadores (otro Arx quitado con arx uninstall, u otro programa) y aquí no hay nada de
+        un gate de antes: una primera vez. Queda anotado en el estado, y arx setup lo pide una vez."""
         self._sealing_key()
         self.tpm.highest = 5
         self._loosen()
         self._restart()
-        self.assertEqual(self.k.auth_seal, "previous")
-        ev = [e for e in self.k.events if e["action"] == "self_state_previous"]
-        self.assertEqual([e.get("counter") for e in ev], [6])
-        found = selfprotect.findings(ev)
-        self.assertEqual([x["sev"] for x in found], ["crit"])
-        self.assertIn("otro programa", found[0]["detail"])
-        self.assertIs(self.k.files["config"]["protect"]["enabled"], True)        # nada que afloje
-        self.assertEqual(json.loads((config.state_dir() / accounts.GATE_STATE).read_text())["tpm"]["nv"], 6)
+        self.assertEqual(self.k.auth_seal, "empty")
+        self.assertEqual(self._said("self_state_previous", "self_state_gone", "self_state_tampered"), [])
+        self.assertIs(self.k.files["config"]["protect"]["enabled"], False)       # lo que contestó root
+        state = json.loads((config.state_dir() / accounts.GATE_STATE).read_text())
+        self.assertEqual((state["tpm"]["nv"], state["first_counter"]), (6, 6))
+        self.assertEqual([e.get("counter") for e in self.k.events if e["action"] == "self_state_sealed"], [6])
+        self.assertEqual(self.ask({"op": "first_counter"})["counter"], 6)
+        self.assertIsNone(self.ask({"op": "first_counter"})["counter"])           # una vez
+        self.assertNotIn("first_counter", json.loads((config.state_dir() / accounts.GATE_STATE).read_text()))
         self.k.close()
         self._restart()
         self.assertEqual(self.k.auth_seal, "ok")                                  # H3: ni «rolled_back» después
+
+    def test_a_counter_born_above_one_with_what_a_gate_left_is_the_strictest(self):
+        """alta12: alguien quitó el contador y dejó lo de un gate de antes (aquí, el fichero cifrado de los códigos):
+        nunca una primera vez."""
+        self._sealing_key()
+        self.tpm.highest = 5
+        selfprotect._totp_path().write_bytes(b"{}")
+        self._loosen()
+        self._restart()
+        self.assertEqual(self.k.auth_seal, "previous")
+        ev = [e for e in self.k.events if e["action"] == "self_state_previous"]
+        self.assertEqual([(e.get("counter"), e.get("removed")) for e in ev], [(6, True)])
+        found = selfprotect.findings(ev)
+        self.assertEqual([x["sev"] for x in found], ["crit"])
+        self.assertIn("se quitó", found[0]["detail"])
+        self.assertIn("sudo arx account recover mperez", found[0]["why"])
+        self.assertIs(self.k.files["config"]["protect"]["enabled"], True)        # nada que afloje
+        self.assertNotIn("first_counter", self.k.auth)
+        self.assertEqual(json.loads((config.state_dir() / accounts.GATE_STATE).read_text())["tpm"]["nv"], 6)
 
     def test_a_first_start_cut_before_its_counter_is_still_a_first_time_after(self):
         with mock.patch.object(tpmseal, "state_commit", lambda obj: None):

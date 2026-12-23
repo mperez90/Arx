@@ -1,0 +1,313 @@
+"""0.1.2 · alta12: quitar Arx y todo lo que guarda (`sudo arx uninstall`, y `apt purge arx` por el gancho de dpkg).
+
+· El contador de Arx en el TPM se borra (NV_UndefineSpace); el que se cree después nace por encima del que hubo.
+· En orden: el permiso, el registro sellado cerrado y avisado, los servicios parados, el estado borrado, los conjuntos
+  fijados quitados y el contador, lo último. Un corte en cualquier paso deja lo de después sin hacer, y una instalación
+  nueva no empieza libre mientras quede el contador.
+· Hecho entero, lo siguiente es una instalación nueva: el alta sin las 12 palabras y el gate, una primera vez.
+· El gancho de dpkg lo hace en un purge de Arx, y no en un remove ni en el purge de otro paquete.
+Corre con:  python3 scripts/run_tests.py -k alta12_retirada
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from contextlib import redirect_stdout  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import accounts, config, tpmseal  # noqa: E402
+from arx.modules import selfprotect, service, uninstall  # noqa: E402
+from _cuentas_fake import _Gate  # noqa: E402
+from test_0112_cuentas_purga_tpm import Bpffs, _WithTPM  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+
+
+class TheCounterComesOff(_WithTPM):
+    def test_removed_it_is_gone_and_the_next_one_is_born_above_it(self):
+        self.sealed(times=4)
+        self.assertTrue(tpmseal.nv_remove())
+        self.assertEqual(tpmseal._nv_seen(), 0)
+        self.assertFalse(tpmseal.nv_remove())                          # ya no estaba
+        self.assertEqual(self.counter.ensure(), 5)
+
+    def test_without_a_tpm_there_is_none_to_remove(self):
+        with mock.patch.object(tpmseal, "available", lambda: False):
+            self.assertIsNone(tpmseal.nv_remove())
+
+    def test_a_tpm_that_does_not_remove_it_says_so_and_keeps_it(self):
+        self.sealed()
+        real = self.tpm.xfer
+        self.tpm.xfer = lambda cmd: (0x9A2, b"") if cmd[6:10] == tpmseal.CC_NV_UNDEFINE.to_bytes(4, "big") \
+            else real(cmd)
+        with self.assertRaises(tpmseal.TPMError):
+            tpmseal.nv_remove()
+        self.assertEqual(tpmseal._nv_seen(), 3)
+
+
+def _permit(live=True):
+    return {"what": "remove", "to": None, "by": "mperez", "until": time.time() + (600 if live else -1),
+            "used_at": None, "gate": True}
+
+
+class Uninstalling(_WithTPM, _Gate):
+    """Con el gate de verdad (el del arnés), el TPM y bpffs falsos; parar los servicios es parar ese gate."""
+
+    SET = "/sys/fs/bpf/arx-sec-1"
+
+    def setUp(self):
+        super().setUp()
+        self.fs = Bpffs(self)
+        tpmseal._keys.clear()
+        self.addCleanup(tpmseal._keys.clear)
+        self.notified = []
+        for p in (mock.patch.object(uninstall.os, "geteuid", lambda: 0),
+                  mock.patch.object(service, "uninstall", self._services_stop),
+                  mock.patch("arx.notify.send", lambda text, cfg=None, **kw: self.notified.append(text) or {}),
+                  mock.patch.object(uninstall, "GATE_GONE_WAIT_S", 0.5),
+                  mock.patch.dict(selfprotect._at_start, {"sets": False})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.start()
+        self.k.sec = self.fs.make(self.SET, gate=self.k._me())
+        self.assertEqual(tpmseal._nv_seen(), 1)                       # el contador de esta instalación
+
+    def _services_stop(self):
+        if self.k is not None:
+            self.k.close()
+            self.k = None
+        return 0
+
+    def run_it(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = uninstall.run()
+        return rc, out.getvalue()
+
+    def fresh(self):
+        """Lo que ve una instalación nueva en este servidor."""
+        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        return accounts.governed_traces(scope="install")
+
+    def test_it_goes_in_this_order(self):
+        done = []
+        with mock.patch.multiple(uninstall, **{"_" + n: (lambda n: lambda ctx: done.append(n))(n)
+                                               for n in uninstall.STEPS}):
+            rc, _ = self.run_it()
+        self.assertEqual((rc, done), (0, ["permit", "close_log", "stop", "state", "sets", "counter"]))
+
+    def test_without_the_permit_nothing_is_done(self):
+        later = []
+        with mock.patch.multiple(uninstall, **{"_" + n: (lambda n: lambda ctx: later.append(n))(n)
+                                               for n in uninstall.STEPS[1:]}):
+            rc, out = self.run_it()
+        self.assertEqual((rc, later), (uninstall.DENIED, []))
+        self.assertIn("authorize-upgrade --remove", out)
+        self.assertEqual(tpmseal._nv_seen(), 1)
+
+    def test_done_whole_what_comes_next_is_a_new_installation(self):
+        self.k.permits["remove"] = _permit()
+        self.fs.make("/sys/fs/bpf/arx-sec-7").vacate((1, 0, 1))            # uno que nadie sujeta
+        rc, out = self.run_it()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("sudo apt purge arx", out)
+        self.assertEqual(self.notified[0].count("desinstalado por mperez"), 1, self.notified)
+        for d in (os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"]):
+            self.assertFalse(os.path.exists(d), d)
+        self.assertEqual((self.fs.sets, self.tpm.nv), ({}, {}))
+        self.assertEqual(self.fresh(), [])                                   # el alta, sin las 12 palabras
+        k = selfprotect.Keeper(selfprotect.gate_config())                    # y el gate, una primera vez
+        self.assertEqual(k.auth_seal, "empty")
+        said = [(e["action"], e.get("counter")) for e in k.events if e["action"].startswith("self_state_")]
+        self.assertEqual(said, [("self_state_sealed", tpmseal._nv_seen())])     # anotado al registro encadenado
+        self.assertEqual(k.auth.get("first_counter"), tpmseal._nv_seen())
+        self.assertGreater(k.auth["first_counter"], 1)
+
+    def test_it_closes_the_sealed_log_before_anything_goes(self):
+        self.k.permits["remove"] = _permit()
+        seen = []
+        real = uninstall._stop
+
+        def stop(ctx):
+            from arx.modules import logchain, response
+            seen.extend(r.get("by") for r in logchain.records(response._incidents_path(), ("arx_uninstalled",)))
+            return real(ctx)
+        with mock.patch.object(uninstall, "_stop", stop):
+            self.assertEqual(self.run_it()[0], 0)
+        self.assertEqual(seen, ["mperez"])
+
+    def test_a_cut_in_the_middle_of_the_files_lands_on_the_strict_side(self):
+        """Lo de /etc/arx ya borrado y lo de /var/lib/arx aún no: el gate que vuelve no lo da por una primera vez."""
+        self.k.permits["remove"] = _permit()
+        real, n = shutil.rmtree, []
+
+        def second_fails(path, *a, **kw):
+            n.append(path)
+            if len(n) == 2:
+                raise OSError(5, "Input/output error")
+            return real(path, *a, **kw)
+        with mock.patch.object(uninstall.shutil, "rmtree", second_fails):
+            rc, out = self.run_it()
+        self.assertEqual(rc, 1, out)
+        self.assertNotEqual(self.fresh(), [])
+        k = selfprotect.Keeper(selfprotect.gate_config())
+        self.assertNotEqual(k.auth_seal, "empty")
+        self.assertIsNone(k.auth.get("first_counter"))
+
+    def test_without_accounts_no_permit_is_asked_and_root_is_who_did_it(self):
+        self._services_stop()
+        os.unlink(config.config_dir() / "accounts.json")
+        cfg = config.load_config()
+        cfg.pop("accounts_since", None)
+        config.save_config(cfg)
+        os.unlink(config.state_dir() / accounts.GATE_STATE)
+        with mock.patch.object(accounts, "governed", lambda: False), \
+                mock.patch("arx.modules.upgrade_permit.permitted", lambda what, *a, **k: {}):
+            rc, out = self.run_it()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("desinstalado por root", self.notified[0])
+
+    def test_as_a_normal_user_it_does_nothing(self):
+        with mock.patch.object(uninstall.os, "geteuid", lambda: 1000):
+            rc, out = self.run_it()
+        self.assertEqual(rc, 1)
+        self.assertIn("sudo arx uninstall", out)
+        self.assertEqual(tpmseal._nv_seen(), 1)
+
+
+def _cut_at(at):
+    def test(self):
+        """Un corte en ese paso: lo de después, sin hacer; el contador sigue y una instalación nueva no empieza libre."""
+        self.k.permits["remove"] = _permit()
+        later = []
+        after = uninstall.STEPS[uninstall.STEPS.index(at) + 1:]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(uninstall, "_" + at, lambda ctx: "corte"))
+            for n in after:
+                stack.enter_context(mock.patch.object(uninstall, "_" + n, (lambda n: lambda ctx: later.append(n))(n)))
+            rc, out = self.run_it()
+        self.assertEqual((rc, later), (1, []))
+        self.assertIn("12 palabras", out)
+        self.assertTrue(tpmseal._nv_seen())                                  # el contador, ahí
+        self.assertNotEqual(self.fresh(), [])                                # el alta pide las 12 palabras
+    test.__name__ = f"test_a_cut_at_{at}_leaves_the_rest_undone_and_no_free_installation"
+    return test
+
+
+for _at in uninstall.STEPS[1:]:
+    setattr(Uninstalling, f"test_a_cut_at_{_at}_leaves_the_rest_undone_and_no_free_installation", _cut_at(_at))
+
+
+class SetupSaysItOnce(unittest.TestCase):
+    """El gate que empezó como una instalación nueva en un TPM con contadores de antes: arx setup lo dice al crear la
+    primera cuenta (se lo pide al gate, que lo da una vez)."""
+
+    def setUp(self):
+        from _core_fixture import _isolate
+        _isolate(self)
+
+    def run_setup(self, counter):
+        import json
+        from arx.modules import setup
+        asked = []
+
+        def gate(req, **kw):
+            asked.append(req.get("op"))
+            return {"ok": True, "counter": counter} if req.get("op") == "first_counter" else None
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "respuestas.json")
+        with open(path, "w") as f:
+            json.dump({"lang": "es", "admin_name": "mperez", "admin_key": "una frase larga de verdad",
+                       "telemetry": False, "require_key": False}, f)
+        os.chmod(path, 0o600)
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO("")), \
+                mock.patch.object(selfprotect, "ask_gate", gate):
+            rc = setup.run(answers=path)
+        self.assertEqual(rc, 0, out.getvalue())
+        return out.getvalue(), asked
+
+    def test_with_earlier_counters_it_says_so(self):
+        out, asked = self.run_setup(6)
+        self.assertEqual(out.count("ya recordaba contadores de antes"), 1, out)
+        self.assertIn("first_counter", asked)
+
+    def test_on_a_tpm_without_them_it_says_nothing(self):
+        out, _ = self.run_setup(None)
+        self.assertNotIn("recordaba contadores", out)
+
+
+GUARD_STUB = """#!/bin/sh
+echo "$@" >> "$ARX_CALLS"
+[ "$FAKE_ARX" = deny ] && exit 3
+exit 0
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.path.exists("/bin/bash") and shutil.which("timeout"),
+                     "dpkg-guard lee /proc (Linux)")
+class TheDpkgHookOnAPurge(unittest.TestCase):
+    """El gancho de dpkg con DPKG_HOOK_ACTION=purge: el padre «dpkg» es un bash con ese argv[0] y los argumentos de
+    verdad; /usr/bin/arx, un guion que apunta cómo lo llamaron."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        arx = os.path.join(self.d, "arx")
+        with open(arx, "w") as f:
+            f.write(GUARD_STUB)
+        os.chmod(arx, 0o755)
+        self.calls = os.path.join(self.d, "calls")
+        self.guard = os.path.join(self.d, "dpkg-guard")
+        with open(os.path.join(ROOT, "packaging", "dpkg-guard"), newline="\n") as f:
+            text = f.read()
+        with open(self.guard, "w") as f:
+            f.write(text.replace("/usr/bin/arx", arx))
+
+    def dpkg(self, action, *args, mode="ok"):
+        env = {**os.environ, "FAKE_ARX": mode, "DPKG_HOOK_ACTION": action, "ARX_CALLS": self.calls}
+        r = subprocess.run(["/usr/bin/dpkg", "-c", f"sh {self.guard}; echo GUARD=$?", *args],
+                           executable="/bin/bash", capture_output=True, text=True, env=env, timeout=60)
+        try:
+            with open(self.calls) as f:
+                calls = f.read().splitlines()
+        except FileNotFoundError:
+            calls = []
+        return r, calls
+
+    def test_a_purge_of_arx_runs_arx_uninstall_first(self):
+        for pkg in ("arx", "arx:all"):
+            with self.subTest(pkg=pkg):
+                if os.path.exists(self.calls):
+                    os.unlink(self.calls)
+                r, calls = self.dpkg("purge", "--purge", pkg)
+                self.assertIn("GUARD=0", r.stdout, r.stderr)
+                self.assertEqual(calls, ["uninstall --package"])
+
+    def test_refused_it_stops_dpkg(self):
+        r, _ = self.dpkg("purge", "--purge", "arx", mode="deny")
+        self.assertIn("GUARD=1", r.stdout, r.stderr)
+
+    def test_a_remove_or_the_purge_of_another_package_does_not(self):
+        for action, args in (("remove", ("--remove", "arx")), ("purge", ("--purge", "arx-tools", "nginx"))):
+            with self.subTest(action=action):
+                r, calls = self.dpkg(action, *args)
+                self.assertIn("GUARD=0", r.stdout, r.stderr)
+                self.assertEqual(calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

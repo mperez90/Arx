@@ -253,6 +253,7 @@ def _superadmin_step(cfg: dict):
     if (why := gate_cannot_save()):   # alta12: sin poder guardar su estado, el siguiente arranque no sabría de la cuenta
         print("   ⛔ " + why)
         return False
+    say_first_counter()
     if _ANSWERS is not None:
         key = str(_ANSWERS.get("admin_key") or "")
     else:
@@ -284,6 +285,16 @@ SAVE_FIX = {
     "EROFS": N_("a systemd drop-in leaves /var/lib/arx read-only for arx-gate: look at  systemctl cat arx-gate , remove "
                 "it, and then:  sudo systemctl daemon-reload && sudo systemctl restart arx-gate"),
 }
+
+
+def say_first_counter() -> None:
+    """alta12: si el gate empezó aquí como una instalación nueva en un TPM que ya tenía contadores, se dice una vez."""
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "first_counter"})
+    if r and r.get("counter"):
+        print("   ℹ " + tr("This server's TPM already remembered earlier counters (from another Arx or from another "
+                         "program): Arx starts here as a new installation. If nobody uninstalled Arx from this "
+                         "server, look into it."))
 
 
 def gate_cannot_save() -> str | None:
@@ -615,6 +626,7 @@ def _run() -> int:
         print(tr("\n▸ Protection"))
         try:
             service.install()
+            say_first_counter()
         except Exception as e:  # noqa: BLE001
             print(tr("   ⚠ The service could not be installed ({e}):  arx service install", e=type(e).__name__))
         print(tr("\nArx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse "

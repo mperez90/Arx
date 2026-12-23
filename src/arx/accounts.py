@@ -900,12 +900,11 @@ def no_free_first_text(traces: list[str]) -> str:
 def start_installed_gate(wait_s: float = 15.0) -> bool:
     """El gate instalado y parado se arranca antes de decidir nada (quien guarda la foto de las cuentas es él). True si
     contesta."""
-    import shutil
     from arx import runcmd
     if _ask_gate({"op": "status"}, timeout=2.0) is not None:
         return True
     unit = "/etc/systemd/system/arx-gate.service"
-    if not (os.path.exists(unit) and os.path.isdir("/run/systemd/system") and shutil.which("systemctl")
+    if not (os.path.exists(unit) and os.path.isdir("/run/systemd/system") and runcmd.tool("systemctl")
             and hasattr(os, "geteuid") and os.geteuid() == 0):
         return False
     runcmd.run(["systemctl", "start", "arx-gate"], check=False, timeout=60)

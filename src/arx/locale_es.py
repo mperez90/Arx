@@ -11182,4 +11182,36 @@ ES = {
         "Las demás, sin código allí ({names}), vuelven a entrar con sus 12 palabras:  sudo arx account recover <nombre>",
     "{names} cannot get in there at all: their 12 words were saved with a cost Arx {to} cannot read. If one of them signs, only that one gets in":
         "{names} no pueden entrar allí de ningún modo: sus 12 palabras se guardaron con un coste que Arx {to} no lee. Si firma una de ellas, solo entra esa",
+    'Arx uninstalled by {by}: its configuration, accounts, state and TPM counter are deleted; what is installed on this server after this is a new installation':
+        'Arx desinstalado por {by}: se borran su configuración, sus cuentas, su estado y su contador del TPM; lo que se instale en este servidor después es una instalación nueva',
+    "Arx's self-protection is on: open it first (sudo arx protect unlock)":
+        'La autoprotección de Arx está activa: ábrela antes (sudo arx protect unlock)',
+    'arx: removing Arx needs a permit:  sudo arx authorize-upgrade --remove':
+        'arx: quitar Arx necesita un permiso:  sudo arx authorize-upgrade --remove',
+    'the sealed log could not be closed ({e})':
+        'no se pudo cerrar el registro sellado ({e})',
+    "Arx's gate is still running: look at  systemctl status arx-gate":
+        'el gate de Arx sigue en marcha: mira  systemctl status arx-gate',
+    "the TPM did not delete Arx's counter ({e}); run  sudo arx uninstall  again":
+        'el TPM no borró el contador de Arx ({e}); repite  sudo arx uninstall',
+    'This needs root:  sudo arx uninstall':
+        'Esto necesita root:  sudo arx uninstall',
+    "✓ Arx's configuration, accounts, state and TPM counter are deleted. Now remove the package:  sudo apt purge arx  (or dnf remove arx)":
+        '✓ Borrados la configuración, las cuentas, el estado y el contador del TPM de Arx. Ahora quita el paquete:  sudo apt purge arx  (o dnf remove arx)',
+    '{d} could not be deleted ({e})':
+        'no se pudo borrar {d} ({e})',
+    'the pinned set {p} could not be removed ({e})':
+        'no se pudo quitar el conjunto fijado {p} ({e})',
+    '  Nothing after that was done; the TPM counter is still there, so a new installation asks for the 12 words. Fix it and run  sudo arx uninstall  again.':
+        '  De ahí en adelante no se hizo nada; el contador del TPM sigue ahí, así que una instalación nueva pide las 12 palabras. Arréglalo y repite  sudo arx uninstall .',
+    "Arx's counter in this server's TPM was removed while what its gate left here stayed: nobody does that in normal use (sudo arx uninstall removes the counter last, after everything else): self-protection takes from the disk only what does not loosen it":
+        'el contador de Arx en el TPM de este servidor se quitó y lo que dejó aquí su gate se quedó: nadie hace eso en un uso normal (sudo arx uninstall quita el contador lo último, después de todo lo demás): la autoprotección toma del disco solo lo que no la afloja',
+    'if it was not you, someone with root acted while the gate was stopped. If it was you, make the configuration yours with  sudo arx protect adopt':
+        'si no fuiste tú, alguien con root actuó con el gate parado. Si fuiste tú, haz tuya la configuración con  sudo arx protect adopt',
+    '; the TPM already remembered earlier counters (its new counter was born at {n}): from another Arx or from another program':
+        '; el TPM ya recordaba contadores de antes (su contador nuevo nació en {n}): de otro Arx o de otro programa',
+    "This server's TPM already remembered earlier counters (from another Arx or from another program): Arx starts here as a new installation. If nobody uninstalled Arx from this server, look into it.":
+        'El TPM de este servidor ya recordaba contadores de antes (de otro Arx o de otro programa): Arx empieza aquí como una instalación nueva. Si nadie desinstaló Arx de este servidor, investígalo.',
+    "remove Arx's configuration, accounts, state and TPM counter (with the permit of  arx authorize-upgrade --remove ), before removing the package":
+        'borrar la configuración, las cuentas, el estado y el contador del TPM de Arx (con el permiso de  arx authorize-upgrade --remove ), antes de quitar el paquete',
 }

@@ -269,6 +269,12 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    """alta12: quitar Arx y todo lo que guarda, en orden (arx.modules.uninstall)."""
+    from arx.modules import uninstall
+    return uninstall.run(package=bool(args.package))
+
+
 def cmd_confirm(args: argparse.Namespace) -> int:
     """0.1.2 (01-M2): lo que se pidió desde un canal (Telegram, la consola) y afloja se confirma aquí, con una cuenta."""
     from arx.modules import confirm
@@ -1161,6 +1167,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
     p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
+    p_uni = sub.add_parser("uninstall", help=tr("remove Arx's configuration, accounts, state and TPM counter (with the "
+                                                "permit of  arx authorize-upgrade --remove ), before removing the "
+                                                "package"))
+    p_uni.add_argument("--package", action="store_true", help=argparse.SUPPRESS)   # el gancho de dpkg en un purge
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
@@ -1384,7 +1394,7 @@ def main(argv: list[str] | None = None) -> int:
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,
                 "account": cmd_account, "pause": cmd_pause, "resume": cmd_resume, "confirm": cmd_confirm,
-                "authorize-upgrade": cmd_authorize_upgrade}
+                "authorize-upgrade": cmd_authorize_upgrade, "uninstall": cmd_uninstall}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.
