@@ -251,7 +251,10 @@ class Learner:
             key = str(int(uid))
             prev = peak(st["tops"].get(key))
             top = [int(n), int(start), self.boot]
-            if self._overlaps(t, top, window_ns):
+            if self._overlaps(t, top, window_ns):   # (lo de todas a la vez ya no se aprende; lo alto se dice igual)
+                if n > HIGH_X * int(floor):
+                    out.append({"action": "valuable_learning_peak", "tree": t, "uid": int(uid), "n": int(n),
+                                "ceiling": st["ceiling"], "why": "high", "peak": prev, "floor": int(floor)})
                 continue
             why = "high" if n > HIGH_X * int(floor) else "near" if n >= SUSPECT * st["ceiling"] else \
                 "jump" if st["watched_s"] >= JUMP_AFTER_S and prev >= JUMP_MIN and n > JUMP * prev else None

@@ -116,16 +116,23 @@ class NotLearned(unittest.TestCase):
         self.assertIn("5 veces el presupuesto general (200)", f["detail"])
         self.assertEqual(kshield.valuable_learning_finding({**evs[0], "why": "near"})["sev"], "med")
 
-    def test_all_accounts_at_once_near_the_ceiling_is_not_learned_either(self):
+    def test_an_encryptor_flagged_with_all_accounts_is_still_high(self):
         lr = learner()
         lr.plan([T], {}, 200)
-        evs = lr.observe(windows([(T, 1000, 2000, W + 5), (T, 1001, 2000, W + 9)], [(T, 4000, W)]), 1, [T], {}, 200,
+        evs = lr.observe(windows([(T, 1000, 4500, W + 5), (T, 1001, 300, W + 6)], [(T, 4800, W)]), 1, [T], {}, 200, W)
+        self.assertEqual([(e["uid"], e["why"]) for e in evs], [(None, "near"), (1000, "high")])
+        self.assertEqual(lr.state["trees"][T]["tops"], {})                # nada de esa ventana se aprende
+
+    def test_all_accounts_at_once_near_the_ceiling_is_not_learned_either(self):
+        lr = learner()
+        lr.plan([T], {}, 1000)
+        evs = lr.observe(windows([(T, 1000, 2000, W + 5), (T, 1001, 2000, W + 9)], [(T, 4000, W)]), 1, [T], {}, 1000,
                          W)
         self.assertEqual([e["uid"] for e in evs], [None])
         self.assertEqual(lr.state["trees"][T]["tops"], {})
-        lr.observe(windows([(T, 1002, 2000, W + 30)]), 1, [T], {}, 200, W)   # y lo que llegue después de esa ventana
+        lr.observe(windows([(T, 1002, 2000, W + 30)]), 1, [T], {}, 1000, W)   # y lo que llegue después de esa ventana
         self.assertEqual(lr.state["trees"][T]["tops"], {})
-        lr.observe(windows([(T, 1002, 100, 10 * W)]), 1, [T], {}, 200, W)    # otra ventana, sí
+        lr.observe(windows([(T, 1002, 100, 10 * W)]), 1, [T], {}, 1000, W)    # otra ventana, sí
         self.assertEqual(vbudget.peak(lr.state["trees"][T]["tops"]["1002"]), 100)
 
     def test_a_sudden_jump_of_an_account_is_not_learned(self):
