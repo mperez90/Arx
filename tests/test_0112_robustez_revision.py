@@ -725,6 +725,8 @@ SOFT_CALLS = {
     "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",
+    # Z1: las direcciones de un freno de /64 levantado a mano; sin disco, alguna podría volver a ponerlo como antes
+    "modules/response.py:note_lifted64",
     "modules/response.py:remind_decisions", "modules/response.py:_never_block_ips",
     "modules/response.py:note_own_write", "modules/response.py:_save_pending",
     "modules/guard.py:_spend_budget", "modules/guard.py:persist_watch_status", "modules/guard.py:_ai_notices",
