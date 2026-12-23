@@ -744,6 +744,21 @@ class TheSetListsTheKeys(_Signed):
         self.assertTrue(self.ask({"op": "sign_keys"})["ok"])
         self.assertTrue(self.ask({"op": "lc_state"})["ok"])
 
+    def test_only_keyfiles_lets_a_held_key_file_go(self):
+        """A hold or a key file leaves the set only through keyfiles (identity, descriptor closed, then out): nowhere
+        else in Arx is release_file or settle_file called."""
+        import ast
+        src = Path(gatesign.__file__).resolve().parent.parent
+        found = []
+        for p in sorted(src.rglob("*.py")):
+            with open(p, encoding="utf-8", newline="\n") as f:
+                tree = ast.parse(f.read())
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and \
+                        n.func.attr in ("release_file", "settle_file"):
+                    found.append(str(p.relative_to(src)))
+        self.assertEqual(sorted(set(found)), ["modules/keyfiles.py"])
+
     def test_the_gate_starts_its_signer_as_starting(self):
         import ast
         from arx.modules import gate
@@ -1319,12 +1334,15 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         with self.assertRaises(OSError):
             self.k.signer.guard_new(r)
         self.assertEqual(sec.files, full)
-        sec.files = {*list(full)[:-1], self._ident(self.key)}                # el que se sustituye sale antes
+        sec.files = {*list(full)[:-1], self._ident(self.key)}                # lleno, con el que se sustituye
         kfd = os.open(self.key, os.O_RDONLY)
         self.addCleanup(os.close, kfd)
-        self.k.signer.guard_new(r, kfd)
-        self.assertNotIn(self._ident(self.key), sec.files)
-        self.assertEqual(len(sec.files), room)
+        self.k.signer.guard_new(r, kfd)              # el nuevo, en el sitio reservado; el de antes sigue dentro
+        self.assertIn(self._ident(self.key), sec.files)
+        self.assertEqual(len(sec.files), room + 1)
+        with self.assertRaises(OSError):            # ni así cabe otro: ninguno sale para hacerle sitio
+            self.k.signer.guard_new(w, kfd)
+        self.assertEqual(len(sec.files), room + 1)
         small = self._set([(1, 2000 + n, 0) for n in range(3)])             # un conjunto de antes, más pequeño
         small.files_cap = 4
         with self.assertRaises(OSError):
@@ -1490,7 +1508,7 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.k.signer.cache.pop(gatesign.NODE, None)
         with mock.patch.object(gatesign.os, "write", mock.Mock(side_effect=OSError(28, "ENOSPC"))), \
                 self.assertRaises(OSError):
-            gatesign._create_hex(self.state / "node.key", self.k.signer.guard_new, unguard=self.k.signer.released)
+            gatesign._create_hex(self.state / "node.key", self.k.signer)
         self.assertEqual((len(self.g.files), self.g.held), (n, {}))
 
     def test_a_file_held_by_a_gate_that_died_leaves_the_set_and_the_disk(self):
@@ -1732,92 +1750,129 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(self.g.held, {})                    # vista en su ruta: suelta, y su descriptor cerrado
         self.assertIn(new, {i for _d, i, _g in self.g.files})
 
-    def test_a_hold_whose_file_has_no_name_left_leaves_the_set(self):
+    def test_a_hold_stays_while_its_file_is_open_even_without_a_name(self):
         for name in ("witness.key", "node.key"):
             (self.state / name).unlink()
         self.sync()
         tmp = self.state / f".node.key.{'12' * 8}.tmp"
         fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-        key = self.k.signer._ident(fd)
-        before = self._open_fds()
-        self.k.signer.guard_new(fd, path=self.state / "node.key")
-        os.close(fd)
-        self.sync()
+        self.addCleanup(os.close, fd)
+        key = self.k.signer.guard_new(fd, path=self.state / "node.key")
+        tmp.unlink()                                         # sin nombre, y el gate aún lo tiene abierto
+        for _ in range(3):
+            self.sync()
         self.assertIn(key, self.g.files)
-        self.assertEqual(self._open_fds(), before)           # la retención tiene el suyo (el de quien escribía, cerrado)
-        tmp.unlink()                                         # sin nombre: nadie lo abre ya por una ruta
-        self.sync()
-        self.assertNotIn(key, self.g.files)
-        self.assertEqual((self.g.held, self._open_fds()), ({}, before - 1))
+        self.assertIn(key, self.g.held)
 
-    def test_a_hold_seen_at_another_path_is_kept(self):
+    def test_the_turn_of_the_gate_never_lets_a_hold_go(self):
         (self.state / "witness.key").unlink()
         self.sync()
         tmp = self.state / f".witness.key.{'34' * 8}.new"
         fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         self.addCleanup(os.close, fd)
-        key = self.k.signer._ident(fd)
-        self.k.signer.guard_new(fd, path=self.state / "witness.key")
-        self.g.set_files({self.totp, key} | self.k._extra_guard())   # pedido, pero su ruta aún no es él
-        self.assertIn(key, self.g.held)
-        os.link(tmp, self.state / "witness.key")
+        key = self.k.signer.guard_new(fd, path=self.state / "witness.key")
+        os.link(tmp, self.state / "witness.key")             # ya en su ruta, y el repaso lo pide
+        self.g.set_files({self.totp, key} | self.k._extra_guard())
         self.sync()
-        self.assertEqual(self.g.held, {})
+        self.assertIn(key, self.g.held)                      # solo su dueño lo suelta (keyfiles)
 
-    def test_a_write_that_fails_midway_removes_the_temporary_before_it_leaves_the_set(self):
-        order, real_unlink, real_released = [], os.unlink, self.k.signer.released
+    def _order(self):
+        """What happens to a file written apart, in order: its name removed, a descriptor closed, a hold settled or
+        released (as keyfiles does it)."""
+        events, real_close, real_unlink = [], os.close, os.unlink
+        g = self.g
+        real_release, real_settle = g.release_file, g.settle_file
+
+        def close(fd):
+            try:
+                ino = os.fstat(fd).st_ino
+            except OSError:
+                ino = None
+            events.append(("close", ino))
+            return real_close(fd)
 
         def unlink(p, *a, **kw):
-            if ".new" in str(p):
-                order.append("unlink")
+            try:
+                ino = os.stat(p, follow_symlinks=False).st_ino
+            except OSError:
+                ino = None
+            events.append(("unlink", ino))
             return real_unlink(p, *a, **kw)
+        patches = [mock.patch.object(os, "close", close), mock.patch.object(os, "unlink", unlink),
+                   mock.patch.object(g, "release_file", lambda d, i, owner="": (events.append(("release", i)),
+                                                                                real_release(d, i, owner=owner))),
+                   mock.patch.object(g, "settle_file", lambda d, i, owner="": (events.append(("settle", i)),
+                                                                               real_settle(d, i, owner=owner)))]
+        return events, patches
 
-        def released(fd):
-            order.append("released")
-            return real_released(fd)
+    def test_a_write_that_fails_midway_closes_before_it_leaves_the_set(self):
         before = self._open_fds()
         held_before = dict(self.g.held)
         ep = logchain._read_key_file()[0]
-        logchain._KEY_HOOKS["released"] = released
+        events, patches = self._order()
+        for p in patches:
+            p.start()
         try:
             with mock.patch.object(logchain.os, "pwrite", mock.Mock(side_effect=OSError(5, "EIO"))), \
-                    mock.patch.object(logchain.os, "unlink", unlink), self.assertRaises(OSError):
+                    self.assertRaises(OSError):
                 logchain.gate_op("lc_rekey", {"ep": ep})
         finally:
-            logchain._KEY_HOOKS["released"] = real_released
-        self.assertEqual(order[:2], ["unlink", "released"])
+            for p in reversed(patches):
+                p.stop()
+        gone = [i for what, i in events if what == "release"]
+        self.assertEqual(len(gone), 1)
+        mine = [what for what, i in events if i == gone[0]]
+        self.assertEqual(mine, ["unlink", "close", "release"])
         self.assertEqual([n for n in os.listdir(self.state) if statefile.KEY_TEMP.match(n)], [])
         self.sync()
         self.assertEqual((self.g.held, self._open_fds()), (held_before, before))
-        order.clear()                                        # lo mismo en una llave que se repone (gatesign)
-        (self.state / "node.key").unlink()
+        (self.state / "node.key").unlink()                   # lo mismo en una llave que se repone (gatesign)
         self.sync()
-
-        def unlink_tmp(p, *a, **kw):
-            if str(p).endswith(".tmp"):
-                order.append("unlink")
-            return real_unlink(p, *a, **kw)
-
-        def unguard(fd):
-            order.append("released")
-            return real_released(fd)
-        with mock.patch.object(gatesign.os, "write", mock.Mock(side_effect=OSError(5, "EIO"))), \
-                mock.patch.object(gatesign.os, "unlink", unlink_tmp), self.assertRaises(OSError):
-            gatesign._create_hex(self.state / "node.key", self.k.signer.guard_new, unguard=unguard)
-        self.assertEqual(order, ["unlink", "released"])
+        events, patches = self._order()
+        for p in patches:
+            p.start()
+        try:
+            with mock.patch.object(gatesign.os, "write", mock.Mock(side_effect=OSError(5, "EIO"))), \
+                    self.assertRaises(OSError):
+                gatesign._create_hex(self.state / "node.key", self.k.signer)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        gone = [i for what, i in events if what == "release"]
+        self.assertEqual([what for what, i in events if i == gone[0]], ["unlink", "close", "release"])
         self.assertEqual((self.g.held, self._open_fds()), (held_before, before))
 
-    def test_closing_the_set_closes_what_its_holds_keep(self):
-        (self.state / "witness.key").unlink()
+    def test_a_key_that_reaches_its_path_passes_from_held_to_named_without_leaving_the_set(self):
+        ep = logchain._read_key_file()[0]
+        old = os.stat(self.state / "logchain.key").st_ino
+        events, patches = self._order()
+        for p in patches:
+            p.start()
+        try:
+            self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        new = os.stat(self.state / "logchain.key").st_ino
+        self.assertEqual([what for what, i in events if i == new and what != "unlink"], ["close", "settle"])
+        self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])   # nunca fuera del mapa
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+        self.assertEqual(self.g.held, {})                    # ya no retenida: la guarda como fichero de la llave
+        self.assertEqual([what for what, i in events if i == old][-2:], ["close", "release"])   # la de antes: cerrada y fuera
         self.sync()
-        tmp = self.state / f".witness.key.{'78' * 8}.new"
-        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-        before = self._open_fds()
-        self.k.signer.guard_new(fd, path=self.state / "witness.key")
-        os.close(fd)
-        self.g.fds = {}                                      # (el conjunto de la prueba no tiene mapas que cerrar)
-        self.g.close()
-        self.assertEqual((self.g.held, self._open_fds()), ({}, before - 1))
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+
+    def test_a_thousand_failures_in_a_row_leave_the_set_as_it_was(self):
+        before, files = self._open_fds(), set(self.g.files)
+        fails = [("pwrite", OSError(28, "ENOSPC")), ("fsync", OSError(30, "EROFS")), ("rename", OSError(5, "EIO"))]
+        for i in range(1000):
+            what, err = fails[i % 3]
+            ep = logchain._read_key_file()[0]
+            with mock.patch.object(logchain.os, what, mock.Mock(side_effect=err)), self.assertRaises(OSError):
+                logchain.gate_op("lc_rekey", {"ep": ep})
+        self.sync()
+        self.assertEqual((self.g.files, self.g.held, self._open_fds()), (files, {}, before))
+        self.assertEqual([n for n in os.listdir(self.state) if statefile.KEY_TEMP.match(n)], [])
 
     def test_the_names_of_the_temporaries_are_the_ones_the_state_registry_knows(self):
         names, real_rename, real_link = [], os.rename, os.link

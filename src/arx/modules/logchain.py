@@ -352,7 +352,7 @@ def _read_key_file() -> tuple[int, bytes] | None:
 # con el que sustituye, si lo hay), lo último escrito se guarda en memoria («written»: lo repone si desaparece con el
 # gate en marcha), solo se escribe en su sitio en un fichero que el conjunto guarda («listed») y el de antes se suelta
 # del conjunto al sustituirlo («released»)
-_KEY_HOOKS: dict = {"new": None, "written": None, "listed": None, "released": None, "retire_later": None}
+_KEY_HOOKS: dict = {"new": None, "written": None, "listed": None, "set": None, "retire_later": None}
 
 
 def _ours(fd: int) -> bool:
@@ -384,60 +384,40 @@ def _key_file_open(path: Path) -> int | None:
 
 
 def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
-    """La llave en un fichero NUEVO: creado aparte con un nombre que no se adivina (O_EXCL), vacío al conjunto fijado
-    antes de escribirle nada y puesto en su ruta de una vez (rename). El de antes, si era suyo, se sobrescribe con ceros
-    y se suelta del conjunto; uno ajeno se aparta sin tocarlo. Para sustituir una llave (otra cadena, lc_rekey), crear la
-    primera y reponer la que desapareció: nada de lo escrito aquí llega a un descriptor abierto antes."""
+    """La llave en un fichero NUEVO (keyfiles.Apart): creado aparte con un nombre que no se adivina (O_EXCL), retenido
+    en el conjunto fijado vacío, escrito y puesto en su ruta de una vez (rename). El de antes, si era suyo, se sobrescribe
+    con ceros y sale del conjunto ya cerrado (keyfiles.retire); uno ajeno se aparta sin tocarlo. Para sustituir una
+    llave (otra cadena, lc_rekey), crear la primera y reponer la que desapareció: nada de lo escrito aquí llega a un
+    descriptor abierto antes."""
+    from arx.modules import keyfiles
     d = path.parent
-    fd = tmp = None
-    for _ in range(4):
-        tmp = d / f".{path.name}.{secrets.token_hex(8)}.new"
-        try:
-            fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
-            break
-        except FileExistsError:
-            continue
-    if fd is None:
-        raise FileExistsError(errno.EEXIST, "no new name for the key file", str(path))
+    sec = _KEY_HOOKS["set"]() if _KEY_HOOKS["set"] is not None else None
     old = None
-    guarded = False
     try:
+        old = os.open(path, os.O_RDWR | NOFOLLOW | CLOEXEC)
+    except OSError:
+        old = None
+    if old is not None:
+        # suyo: el conjunto lo guarda; sin conjunto, un fichero normal con un solo nombre (no se sobrescribe lo que otro
+        # enlazó aquí)
         try:
-            old = os.open(path, os.O_RDWR | NOFOLLOW | CLOEXEC)
-        except OSError:
-            old = None
-        if old is not None:
-            # suyo: el conjunto lo guarda; sin conjunto, un fichero normal con un solo nombre (no se sobrescribe lo que
-            # otro enlazó aquí)
             if not _ours(old) or (_KEY_HOOKS["listed"] is None and os.fstat(old).st_nlink != 1):
                 os.close(old)
                 old = None
-        if _KEY_HOOKS["new"] is not None:
-            _KEY_HOOKS["new"](fd, old, path=path)
-            guarded = True
-        _nocow(fd)
-        os.pwrite(fd, data, 0)
-        os.fsync(fd)
-        st = os.fstat(fd)
-        ident = (st.st_dev, st.st_ino)       # M1b: este, el que escribió el gate (no lo que haya después en la ruta)
-        os.rename(tmp, path)
-    except BaseException:
-        try:              # no llegó a su sitio: primero sin nombre (nadie lo abre ya por una ruta)
-            os.unlink(tmp)
-        except OSError:
-            pass
-        if guarded and _KEY_HOOKS["released"] is not None:
-            try:          # después fuera del conjunto, y el de antes (que sigue ahí) dentro otra vez
-                _KEY_HOOKS["released"](fd)
-                if old is not None:
-                    _KEY_HOOKS["new"](old, path=path)
-            except Exception:  # noqa: BLE001 - el repaso del gate lo vuelve a poner (sigue en su ruta)
-                pass
-        os.close(fd)
-        if old is not None:
+        except BaseException:
             os.close(old)
+            raise
+    try:
+        with keyfiles.Apart(path, _KEY_HOOKS["new"], sec, old) as w:
+            _nocow(w.fd)
+            os.pwrite(w.fd, data, 0)
+            os.fsync(w.fd)
+            ident = w.ident                  # M1b: este, el que escribió el gate (no lo que haya después en la ruta)
+            w.place()
+    except BaseException:
+        if old is not None:
+            os.close(old)                    # el de antes sigue en su ruta y en el conjunto
         raise
-    os.close(fd)
     _key_file_written(path, data, ident)    # K1c: en cuanto está en su ruta, lo que el gate repondría es esto
     if old is not None:
         _retire(old, d)                      # con el nombre nuevo en disco (lo asegura antes de poner a ceros)
@@ -465,25 +445,12 @@ def _dir_sync(d: Path) -> None:
 
 def _retire(old: int, d: Path | None = None) -> None:
     """El fichero que una llave acaba de sustituir: a ceros y fuera del conjunto, cuando el nombre nuevo ya está en disco
-    (`d`, su directorio: si no se pudo asegurar, aún no: la ruta podría volver a él tras un corte). Lo que falle no
-    deshace la llave nueva (ya en su sitio): se cuenta y el gate lo reintenta en su repaso, con el mismo descriptor; sin
-    gate, se suelta."""
-    try:
-        if d is not None:
-            _dir_sync(d)
-        n = os.fstat(old).st_size
-        if n:
-            os.pwrite(old, bytes(n), 0)
-            os.fsync(old)
-        if _KEY_HOOKS["released"] is not None:
-            _KEY_HOOKS["released"](old)
-    except Exception as err:  # noqa: BLE001
-        from arx.modules import vitals
-        vitals.counted("logchain._retire", err)
-        if _KEY_HOOKS["retire_later"] is not None:
-            _KEY_HOOKS["retire_later"](old, d)
-            return
-    os.close(old)
+    (`d`, su directorio: si no se pudo asegurar, aún no: la ruta podría volver a él tras un corte), y con su descriptor
+    ya cerrado (keyfiles.retire). Lo que falle no deshace la llave nueva (ya en su sitio): se cuenta y el gate lo
+    reintenta en su repaso, con el mismo descriptor; sin gate, se cierra."""
+    from arx.modules import keyfiles
+    keyfiles.retire(old, _KEY_HOOKS["set"]() if _KEY_HOOKS["set"] is not None else None, d, _dir_sync,
+                    _KEY_HOOKS["retire_later"])
 
 
 def _key_file_written(path: Path, data: bytes, ident: tuple[int, int] | None = None) -> None:

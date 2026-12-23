@@ -39,6 +39,7 @@ import threading
 import time
 
 from arx import config, ed25519
+from arx.modules import keyfiles
 
 WITNESS, NODE, X25519 = "witness", "node", "x25519"
 FILES = {WITNESS: "witness.key", NODE: "node.key", X25519: "node.x25519"}
@@ -274,7 +275,7 @@ def _read_hex(path) -> bytes:
     return key
 
 
-HOLD_OWNER = "gatesign"   # sus retenciones en el conjunto (bpflsm.SecretGuard.hold_file): solo las suelta él
+HOLD_OWNER = keyfiles.OWNER   # sus retenciones en el conjunto (bpflsm.SecretGuard.hold_file): solo las suelta keyfiles
 ORPHAN_AGE_S = 300.0   # un temporal más reciente puede ser de un gate que aún vive (un relevo): no se toca
 
 
@@ -335,43 +336,22 @@ def _drop_orphans(now: float | None = None, young: bool = False, held=None) -> i
     return n
 
 
-def _create_hex(path, guard=None, raw: bytes | None = None, unguard=None) -> bytes:
-    """A new key (0600), unless another one appeared meanwhile (then that one). `guard(fd)`: the empty file goes to
-    the pinned set before the key is written into it (as the secrets file: Keeper._write_totp). `raw`: the key (a key
-    put back from memory)."""
+def _create_hex(path, signer=None, raw: bytes | None = None) -> bytes:
+    """A new key (0600), unless another one appeared meanwhile (then that one), written apart (keyfiles.Apart): held in
+    the pinned set while still empty (`signer`: its guard_new and its set) and linked into place (never over another).
+    `raw`: the key (a key put back from memory)."""
+    from arx.modules import keyfiles
     raw = os.urandom(32) if raw is None else raw
-    fd = tmp = None
-    for _ in range(4):   # N3: un nombre que no se adivina (uno que otro dejara ahí no impide crearla)
-        tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    guard, sec = (signer.guard_new, signer._sec()) if signer is not None else (None, None)
+    there = False
+    with keyfiles.Apart(path, guard, sec, suffix="tmp") as w:   # N3: un nombre que no se adivina
+        os.write(w.fd, (raw.hex() + "\n").encode("ascii"))
+        os.fsync(w.fd)
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
-            break
+            w.place(link=True)
         except FileExistsError:
-            continue
-    if fd is None:
-        raise FileExistsError(errno.EEXIST, "no new name for the key file", str(path))
-    guarded = False
-    try:
-        if guard is not None:
-            guard(fd, path=path)
-            guarded = True
-        os.write(fd, (raw.hex() + "\n").encode("ascii"))
-        os.fsync(fd)
-        os.link(tmp, path)
-    except BaseException as e:
-        # no llegó a su sitio: primero sin nombre (nadie lo abre ya por una ruta), después fuera del conjunto
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        if guarded and unguard is not None:
-            with contextlib.suppress(Exception):
-                unguard(fd)
-        os.close(fd)
-        if isinstance(e, FileExistsError):
-            return _read_hex(path)      # otra apareció entretanto: esa
-        raise
-    os.close(fd)
-    os.unlink(tmp)
-    return raw
+            there = True                 # otra apareció entretanto: esa (lo de aquí sale, cerrado, del conjunto)
+    return _read_hex(path) if there else raw
 
 
 def proc_started(pid: int) -> float | None:
@@ -425,14 +405,14 @@ class Signer:
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
-                                   released=self.released, retire_later=self._retire_later)
+                                   set=self._sec, retire_later=self._retire_later)
 
 
     def close(self) -> None:
         if _SIGNER[0] is self:
             _SIGNER[0] = None
             from arx.modules import logchain
-            logchain._KEY_HOOKS.update(new=None, written=None, listed=None, released=None, retire_later=None)
+            logchain._KEY_HOOKS.update(new=None, written=None, listed=None, set=None, retire_later=None)
         for entry in self._retiring:
             with contextlib.suppress(OSError):
                 os.close(entry[0])
@@ -455,40 +435,31 @@ class Signer:
     # reescribe poniendo el nuevo antes de soltar el de antes (Keeper._write_totp), y eso no puede quedarse sin sitio
     TOTP_ROOM = 1
 
-    def guard_new(self, fd: int, old: int | None = None, path=None) -> None:
+    def guard_new(self, fd: int, old: int | None = None, path=None):
         """The pinned set keeps this (still empty) file before anything is written into it, and no update of the set
-        drops it while it is written apart (hold_file), until it is seen at `path` (where it goes) or has no name left;
-        `old`, the file it replaces (released after it). The keys leave
-        TOTP_ROOM free: with no room for both, the one being replaced leaves first; with no room at all, nothing is
-        written (OSError, said in the gate's status until the next reboot): the set never drops another file to make
-        room. Without a set there is nothing to wait for."""
+        drops it while it is written apart (hold_file): only keyfiles lets it go, once its descriptor is closed. `old`,
+        the file it replaces, stays in the set until it is overwritten and closed (keyfiles.retire). The keys leave
+        TOTP_ROOM free; a key that replaces another may use it for that while (the secrets file waits a turn): with no
+        room even so, nothing is written (OSError, said in the gate's status until the next reboot): the set never drops
+        another file to make room. Without a set there is nothing to wait for. Its key in the set, or None."""
         sec = self._sec()
         if sec is None:
-            return
+            return None
         from arx.modules import bpflsm
         new = self._ident(fd)
         cap = getattr(sec, "files_cap", None)
         cap = cap if isinstance(cap, int) else bpflsm.MAX_SEC_FILES   # el tope de ESE conjunto (uno de antes, menor)
-        room = cap - self.TOTP_ROOM
-        if old is not None and len(sec.files) >= room:
-            d, i, _g = self._ident(old)
-            self._release(sec, d, i)
+        room = cap if old is not None else cap - self.TOTP_ROOM
         if len(sec.files) >= room:
             self.full = {"at": time.time(), "cap": cap}
             raise OSError(errno.ENOSPC, "the pinned set has no room for another key file")
         if isinstance(sec, bpflsm.SecretGuard):
-            sec.hold_file(*new, owner=HOLD_OWNER, fd=fd, path=path)
+            st = os.fstat(fd)
+            sec.hold_file(*new, owner=HOLD_OWNER, ident=(st.st_dev, st.st_ino))
         else:
             sec.add_file(*new)
         self.full = None
-
-    @staticmethod
-    def _release(sec, d: int, i: int) -> None:
-        from arx.modules import bpflsm
-        if isinstance(sec, bpflsm.SecretGuard):
-            sec.release_file(d, i, owner=HOLD_OWNER)
-        else:
-            sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
+        return new
 
     def listed(self, fd: int) -> bool:
         """Is this one of the key files the pinned set keeps? (only those are written in place, and only those are
@@ -523,16 +494,6 @@ class Signer:
             finally:
                 os.close(fd)
         return out
-
-    def released(self, fd: int) -> None:
-        """A key file just replaced (already overwritten), or one that did not reach its place: out of the pinned
-        set."""
-        sec = self._sec()
-        if sec is None:
-            return
-        d, i, _g = self._ident(fd)
-        if sec.lists(d, i):
-            self._release(sec, d, i)
 
     def _log_written(self, name: str, data: bytes, ident: tuple[int, int] | None = None) -> None:
         self.log_copy[name] = bytes(data)
@@ -587,7 +548,7 @@ class Signer:
             path = config.state_dir() / FILES[name]
             if not os.path.lexists(path):
                 try:
-                    _create_hex(path, self.guard_new, raw=key, unguard=self.released)
+                    _create_hex(path, self, raw=key)
                 except OSError as err:
                     self._unrestored(FILES[name], err)   # N3: dicho; se intenta otra vez en la vuelta siguiente
                     continue
@@ -639,7 +600,7 @@ class Signer:
             try:
                 key = _read_hex(path)
             except FileNotFoundError:
-                key = _create_hex(path, self.guard_new, unguard=self.released)
+                key = _create_hex(path, self)
                 created = True
             except PermissionError:
                 self.waiting = name

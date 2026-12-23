@@ -2871,107 +2871,56 @@ class SecretGuard:
         self.files = want
 
     def _held(self) -> dict:
-        """{clave: (dueño, descriptor, ruta)}. Lo retenido sin ningún nombre ya (st_nlink 0: lo borraron antes de que
-        llegara a su ruta, o no llegó) se suelta: nadie lo abre ya por una ruta. Nada se suelta por el tiempo que pase."""
-        held = self.__dict__.setdefault("held", {})
-        for key, (_owner, fd, _path) in list(held.items()):
-            if fd is None:
-                continue
-            try:
-                gone = os.fstat(fd).st_nlink == 0
-            except OSError as e:      # el descriptor es de la retención: no debería pasar; se queda retenido
-                from arx.modules import vitals
-                vitals.counted("bpflsm.SecretGuard._held", e)
-                continue
-            if gone:
-                self._unhold(held, key)
-        return held
-
-    @staticmethod
-    def _unhold(held: dict, key) -> None:
-        got = held.pop(key, None)
-        if got is not None and got[1] is not None:
-            try:
-                os.close(got[1])
-            except OSError:
-                pass
-
-    @staticmethod
-    def _in_place(hold) -> bool:
-        """¿Está ya en su ruta? El mismo fichero (dispositivo e inodo) que la ruta a la que va. Sin descriptor (quien
-        retuvo no lo dio), basta con que lo pida quien lo ve en su ruta."""
-        _owner, fd, path = hold
-        if fd is None or path is None:
-            return fd is None
-        try:
-            st, fst = os.stat(path, follow_symlinks=False), os.fstat(fd)
-        except OSError:
-            return False
-        return (st.st_dev, st.st_ino) == (fst.st_dev, fst.st_ino)
+        """{clave: (dueño, (dispositivo, inodo) de su stat)}. Solo las suelta su dueño (keyfiles): ni el tiempo ni que el
+        fichero se quede sin nombre (mientras el gate lo tiene abierto, el conjunto lo guarda)."""
+        return self.__dict__.setdefault("held", {})
 
     def set_files(self, files) -> None:
         """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0), más los que
-        se están escribiendo aparte (hold_file), hasta que quien pide los vea en su ruta (el mismo fichero que esa
-        ruta: desde entonces son suyos) o ya no tengan nombre. Si no caben en el conjunto, no cambia nada y lanza
-        (OSError ENOSPC): nunca se suelta uno para hacer sitio a otro."""
+        se están escribiendo aparte (hold_file), que siguen hasta que su dueño los suelte. Si no caben en el conjunto, no
+        cambia nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer sitio a otro."""
         with self._guard_lock():
-            asked = self._norm(files)
-            held = self._held()
-            self._apply(asked | set(held))
-            for key in asked & set(held):
-                if self._in_place(held[key]):
-                    self._unhold(held, key)
+            self._apply(self._norm(files) | set(self._held()))
 
     def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
         """Uno más; lo retenido por otros sigue retenido."""
         with self._guard_lock():
             self._apply(self.files | self._norm([(kdev, ino, gen)]))
 
-    def hold_file(self, kdev: int, ino: int, gen: int = 0, owner: str = "", fd: int | None = None,
-                  path=None) -> None:
-        """0.1.2 (gatesign): un fichero que se está escribiendo aparte (aún no en su ruta, `path`): se guarda ya y ningún
-        set_files de quien aún no lo ve en ella lo quita, hasta que lo vea, se quede sin nombre o lo suelte su dueño
-        (release_file). La retención guarda su propio descriptor del fichero (`fd`, duplicado), que se cierra al
-        soltarla. Las retenciones son de su dueño: las de otro no se tocan."""
+    def hold_file(self, kdev: int, ino: int, gen: int = 0, owner: str = "", ident=None) -> None:
+        """0.1.2 (gatesign): un fichero que se está escribiendo aparte (aún no en su ruta): se guarda ya y ningún
+        set_files lo quita hasta que su dueño lo suelte (keyfiles: settle_file si llegó a su ruta, release_file si no).
+        `ident`: su (dispositivo, inodo) del stat (holds). Las retenciones son de su dueño: las de otro no se tocan."""
         with self._guard_lock():
             key = next(iter(self._norm([(kdev, ino, gen)])))
-            held = self._held()
             self._apply(self.files | {key})
-            mine = os.dup(fd) if fd is not None else None
-            self._unhold(held, key)
-            held[key] = (owner, mine, None if path is None else os.fspath(path))
+            self._held()[key] = (owner, tuple(ident) if ident is not None else None)
+
+    def settle_file(self, kdev: int, ino: int, owner: str = "") -> None:
+        """Lo retenido llegó a su ruta: deja de estar retenido y el conjunto lo sigue guardando (quien lo ve en su ruta
+        lo pide desde ahora). Uno retenido por otro dueño se queda como está."""
+        with self._guard_lock():
+            held = self._held()
+            for f in [f for f in held if (f[0], f[1]) == (int(kdev), int(ino))]:
+                if held[f][0] == owner:
+                    held.pop(f, None)
 
     def release_file(self, kdev: int, ino: int, owner: str = "") -> None:
-        """Fuera del conjunto: uno sustituido o uno que no llegó a su sitio. Uno retenido por otro dueño se queda."""
+        """Fuera del conjunto: uno sustituido o uno que no llegó a su sitio (con su descriptor ya cerrado: keyfiles).
+        Uno retenido por otro dueño se queda."""
         with self._guard_lock():
             held = self._held()
             mine = {f for f in self.files if (f[0], f[1]) == (int(kdev), int(ino))}
             if any(held.get(f, (owner,))[0] != owner for f in mine):
                 return
-            self._apply(self.files - mine)
             for f in mine:
-                self._unhold(held, f)
+                held.pop(f, None)
+            self._apply(self.files - mine)
 
     def holds(self, dev: int, ino: int) -> bool:
-        """¿Retiene este proceso ese fichero (dispositivo e inodo de su stat)? Lo dice su descriptor."""
+        """¿Retiene este proceso ese fichero (dispositivo e inodo de su stat)?"""
         with self._guard_lock():
-            for _owner, fd, _path in list(self._held().values()):
-                if fd is None:
-                    continue
-                try:
-                    st = os.fstat(fd)
-                except OSError:
-                    continue
-                if (st.st_dev, st.st_ino) == (int(dev), int(ino)):
-                    return True
-        return False
-
-    def drop_holds(self) -> None:
-        """Las retenciones de este proceso, cerradas (al cerrar el conjunto: lo que guardan sigue en el mapa)."""
-        with self._guard_lock():
-            held = self.__dict__.get("held") or {}
-            for key in list(held):
-                self._unhold(held, key)
+            return any(v[1] == (int(dev), int(ino)) for v in self._held().values())
 
     def lists(self, kdev: int, ino: int) -> bool:
         return any((d, i) == (int(kdev), int(ino)) for d, i, _g in self.files)
@@ -3044,7 +2993,6 @@ class SecretGuard:
 
     def close(self) -> None:
         """Suelta los descriptores de este proceso. Lo fijado sigue (y con ello la protección)."""
-        self.drop_holds()
         for fd in list(self.fds.values()) + ([self.dir_fd] if getattr(self, "dir_fd", None) is not None else []):
             try:
                 os.close(fd)
