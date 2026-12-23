@@ -204,6 +204,101 @@ def from_perf_fds(proc: str = PROC) -> set[tuple[int, int, int]]:
     return out
 
 
+_entries: dict = {}   # (dispositivo, inodo) → frozenset de desplazamientos
+ENTRIES_MAX = 64
+SHT_SYMTAB, SHT_DYNSYM, SHT_NOTE = 2, 11, 7
+STT_FUNC, NT_STAPSDT = 2, 3
+
+
+def _elf_sections(data: bytes):
+    """[(nombre, tipo, dirección, desplazamiento, tamaño, link, entsize)] de un ELF64 little endian; [] si no lo es."""
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return []
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    if not shoff or shentsize < 64 or shoff + shnum * shentsize > len(data) or shstrndx >= shnum:
+        return []
+    raw = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+    names_off, names_size = raw[shstrndx][4], raw[shstrndx][5]
+    out = []
+    for sh_name, sh_type, _flags, addr, off, size, link, _info, _align, entsize in raw:
+        end = data.find(b"\0", names_off + sh_name, names_off + names_size)
+        name = data[names_off + sh_name:end].decode("ascii", "replace") if end >= 0 else ""
+        out.append((name, sh_type, addr, off, size, link, entsize))
+    return out
+
+
+def _vaddr_to_off(data: bytes) -> list:
+    """[(vaddr, filesz, offset)] de los segmentos PT_LOAD: para pasar una dirección a desplazamiento en el fichero."""
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    out = []
+    for i in range(phnum):
+        p = phoff + i * phentsize
+        if p + 56 > len(data):
+            break
+        p_type, _flags, p_off, p_vaddr, _paddr, p_filesz = struct.unpack_from("<IIQQQQ", data, p)
+        if p_type == 1:   # PT_LOAD
+            out.append((p_vaddr, p_filesz, p_off))
+    return out
+
+
+def elf_entry_points(data: bytes) -> frozenset:
+    """rev-cierre-det10 (A2): los desplazamientos en el fichero donde puede ir un uprobe de verdad: el inicio de cada
+    función (STT_FUNC de .symtab y .dynsym) y cada sitio USDT (.note.stapsdt, corregido por .stapsdt.base)."""
+    secs = _elf_sections(data)
+    if not secs:
+        return frozenset()
+    loads = _vaddr_to_off(data)
+
+    def off_of(v):
+        for vaddr, filesz, off in loads:
+            if vaddr <= v < vaddr + filesz:
+                return v - vaddr + off
+        return None
+    vaddrs: set[int] = set()
+    for name, sh_type, _addr, off, size, _link, entsize in secs:
+        if sh_type in (SHT_SYMTAB, SHT_DYNSYM) and entsize >= 24:
+            for p in range(off, min(off + size, len(data)) - 23, entsize):
+                _n, info, _other, shndx, value, _size = struct.unpack_from("<IBBHQQ", data, p)
+                if info & 0xF == STT_FUNC and shndx and value:
+                    vaddrs.add(value)
+    base = next((addr for name, _t, addr, *_r in secs if name == ".stapsdt.base"), None)
+    for name, sh_type, _addr, off, size, _link, _e in secs:
+        if name != ".note.stapsdt" or sh_type != SHT_NOTE:
+            continue
+        p, end = off, min(off + size, len(data))
+        while p + 12 <= end:
+            namesz, descsz, ntype = struct.unpack_from("<III", data, p)
+            desc = p + 12 + ((namesz + 3) & ~3)
+            if ntype == NT_STAPSDT and desc + 24 <= end:
+                pc, linkbase, _sem = struct.unpack_from("<QQQ", data, desc)
+                vaddrs.add(pc + (base - linkbase) if base is not None and linkbase else pc)
+            p = desc + ((descsz + 3) & ~3)
+    return frozenset(o for o in (off_of(v) for v in vaddrs) if o is not None)
+
+
+def entry_points(path: str, key: tuple[int, int]) -> frozenset:
+    """Los de elf_entry_points del fichero `path` (lo que de verdad está cargado: /proc/<pid>/map_files/…), por su
+    (dispositivo, inodo)."""
+    hit = _entries.get(key)
+    if hit is not None:
+        return hit
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1 << 28)
+    except OSError:
+        return frozenset()
+    try:
+        got = elf_entry_points(data)
+    except (struct.error, ValueError, IndexError):
+        got = frozenset()
+    while len(_entries) >= ENTRIES_MAX:
+        _entries.pop(next(iter(_entries)))
+    _entries[key] = got
+    return got
+
+
 def sites(now: float | None = None, fresh: bool = False) -> frozenset:
     """{(dispositivo, inodo, desplazamiento)} de los uprobes registrados, rehecho como mucho cada TTL_S."""
     now = time.monotonic() if now is None else now

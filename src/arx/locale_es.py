@@ -10949,6 +10949,14 @@ ES = {
         'ya salió',
     'the map of touched smbd processes was full and {n} marks were lost: nothing counts until smbd restarts':
         'el mapa de procesos smbd tocados se llenó y se perdieron {n} marcas: no cuenta nada hasta que se reinicie smbd',
+    "the map of processes opened to read or change their memory is full of root processes of {path}: {n} of their marks did not fit; Samba's count does not change":
+        'el mapa de procesos abiertos para leer o cambiar su memoria está lleno de procesos de root de {path}: {n} de sus marcas no cupieron; la cuenta de Samba no cambia',
+    "the map of processes opened to read or change their memory is full: {n} marks did not fit, nor did their cgroups; Samba's count does not change":
+        'el mapa de procesos abiertos para leer o cambiar su memoria está lleno: no cupieron {n} marcas, ni sus cgroups; la cuenta de Samba no cambia',
+    'something opened the memory of many root processes (ptrace or /proc/<pid>/mem), and they are not smbd; look at what runs there':
+        'algo abrió la memoria de muchos procesos de root (ptrace o /proc/<pid>/mem), y no son smbd; mira qué corre ahí',
+    'the record of touched smbd processes from before Arx restarted is missing or does not match: nothing counts until smbd restarts':
+        'el registro de procesos smbd tocados de antes de reiniciarse Arx falta o no casa: no cuenta nada hasta que se reinicie smbd',
     '{n} more child smbd processes were opened to read or change their memory in the last hour (besides {cap} already said): {pids}':
         'otros {n} smbd hijos se abrieron para leer o cambiar su memoria en la última hora (además de los {cap} ya avisados): {pids}',
     'so many in an hour is not someone looking at one process: restart smbd':

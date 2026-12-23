@@ -428,7 +428,8 @@ class EighthReview(MainAdmission):
         self.assertEqual([smbprobe._bucket(x) for x in (2.6, 47.0, 314.0)], [3, 50, 300])
 
 
-OFF_T = {**OFF, "group_leader": 0x5d0, "start": 0x6b8, "ptrace_hook": 4242}
+OFF_T = {**OFF, "group_leader": 0x5d0, "start": 0x6b8, "ptrace_hook": 4242, "real_cred": 0x780, "cred_uid": 4,
+         "cgroups": 0x900, "dfl_cgrp": 0x60, "kn": 0x100, "kn_id": 0x50, "pid": 0x594, "task_free_hook": 4343}
 
 
 class PtraceHook(unittest.TestCase):
@@ -494,7 +495,7 @@ class TouchedIsOut(MainAdmission):
                                                                  6000: {"by": "4243", "comm": "strace", "mode": "2",
                                                                         "start": "2", "by_start": "8",
                                                                         "by_exe": ""}}), \
-                mock.patch.object(smbprobe, "overflow", lambda: 0), \
+                mock.patch.object(smbprobe, "overflow", dict), \
                 mock.patch.object(smbprobe, "_fill_ident", lambda: set()):
             smbprobe._fill_mains(100)
         self.assertEqual(maps, {})
@@ -545,14 +546,19 @@ class NinthReview(unittest.TestCase):
 
     def test_3_a_lost_mark_keeps_the_mains_of_then_out_until_they_restart(self):
         starts = {100: "5"}
-        smbprobe._live.update(mains=None, main_keys=set(), trusted=None, untrusted={}, over_seen=0, overflowed=set())
+        seen = {"n": 0}                                                         # over_seen del cgroup de smbd
+        smbprobe._live.update(mains=9, main_keys=set(), trusted=None, untrusted={}, overflowed=set())
         with mock.patch.object(smbprobe, "mains", lambda pid: {100}), \
                 mock.patch.object(smbprobe, "main_trust", lambda pid: []), \
                 mock.patch.object(smbprobe, "_note_trust", lambda bad, ms=None: None), \
                 mock.patch.object(smbprobe, "_fill_ident", lambda: set()), \
                 mock.patch.object(smbprobe, "touched", dict), \
+                mock.patch.object(smbprobe, "_cgid", lambda pid: 55), \
+                mock.patch.object(smbprobe, "_ack_overflow", lambda cg, n: seen.update(n=n)), \
+                mock.patch("arx.modules.bpflsm.map_update", lambda fd, k, v: None), \
+                mock.patch("arx.modules.bpflsm.map_delete", lambda fd, k: True), \
                 mock.patch.object(smbprobe, "_start", lambda pid: starts.get(pid)):
-            with mock.patch.object(smbprobe, "overflow", lambda: 1):
+            with mock.patch.object(smbprobe, "overflow", lambda: {55: (1, seen["n"])}):
                 smbprobe._fill_mains(100)
                 self.assertEqual(smbprobe._live["trusted"], set())
                 self.assertEqual([c for c, _a in smbprobe._live["untrusted"][100]], ["overflow"])
