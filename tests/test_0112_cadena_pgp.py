@@ -51,7 +51,7 @@ class CommittedKey(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         for rel in ("packaging/install.sh", "packaging/arx-archive-keyring.asc", "README.md", "docs/manual.md",
-                    "docs/manual.es.md", "src/arx/__init__.py"):
+                    "docs/manual.es.md", "src/arx/__init__.py", "src/arx/archivekeys.py", "packaging/retired-keys.txt"):
             os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
         with open(os.path.join(d, "README.md"), "a") as f:
@@ -72,7 +72,7 @@ class CommittedKey(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         for rel in ("packaging/install.sh", "packaging/arx-archive-keyring.asc", "README.md", "docs/manual.md",
-                    "docs/manual.es.md", "src/arx/__init__.py"):
+                    "docs/manual.es.md", "src/arx/__init__.py", "src/arx/archivekeys.py", "packaging/retired-keys.txt"):
             os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
         init = os.path.join(d, "src", "arx", "__init__.py")

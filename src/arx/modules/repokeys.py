@@ -61,7 +61,8 @@ def wanted(path: str = RPM_KEY) -> dict:
 
 
 def imported(run=runcmd.run) -> list[tuple[str, object]]:
-    """[(nombre del paquete gpg-pubkey, llave)] de la base de rpm: la descripción guarda la llave armada importada."""
+    """[(nombre del paquete gpg-pubkey, llave)] de la base de rpm: la descripción guarda la llave armada importada. Cada
+    llave lleva en `material` sus bytes (binarios): pkgseal guarda una copia de la que fija (rev-pkgtofu2, N2)."""
     pg = _pgp()
     try:
         r = run(["rpm", "-q", "gpg-pubkey", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}\n%{DESCRIPTION}\n" + _END + "\n"],
@@ -74,9 +75,11 @@ def imported(run=runcmd.run) -> list[tuple[str, object]]:
         if "BEGIN PGP PUBLIC KEY BLOCK" not in body:
             continue
         try:
-            keys = pg.parse(pg.dearmor(body))
+            raw = pg.dearmor(body)
+            keys = pg.parse(raw)
         except (pg.PGPError, ValueError, IndexError):
             continue
+        keys[0].material = raw
         out.append((head.strip(), keys[0]))
     return out
 

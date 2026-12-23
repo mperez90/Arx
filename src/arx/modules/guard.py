@@ -1231,9 +1231,10 @@ def _places_findings() -> list[dict]:
     covered = list(got["covered"]) + [p for p in _quietly(selfprotect.host_covered, []) if p not in got["covered"]]
     for path in covered:
         out.append({"kind": "self_tamper", "sev": "crit",
-                    "detail": tr("there is something mounted over {paths} (another filesystem, or another directory "
-                                 "of the same one), where Arx keeps its state: it was not expected, and Arx neither "
-                                 "takes it nor reads or writes in it; it goes on with its own directory", paths=path),
+                    "detail": tr("there is something mounted over {paths} (another filesystem, another directory of "
+                                 "the same one, or something mounted inside it), where Arx keeps its state: it was not "
+                                 "expected, and Arx neither takes it nor reads or writes in it; it goes on with its own "
+                                 "directory", paths=path),
                     "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look at who "
                               "mounted it and what is in it"),
                     "fp_key": f"self_tamper|place_covered|{path}|{int(time.time()) // 3600}"})
@@ -3144,6 +3145,16 @@ def _shutdown_check_soon() -> None:
                      name="arx-shutdown-check", daemon=True).start()
 
 
+def _still_pending(pending: bool, wait, service: bool) -> bool:
+    """¿Sigue el apagado con el que arrancó el guardián? Si se canceló, en el servicio se mira también si el apagado
+    por el que se paró Arx ocurrió (_shutdown_check_soon)."""
+    if pending and _quietly(wait.over, False):
+        if service:
+            _shutdown_check_soon()
+        return False
+    return pending
+
+
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
@@ -3380,10 +3391,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     reported = _Recent(REPORTED_MAX)
     away_told = None
     while True:
-        if pending and _quietly(pending_wait.over, False):
-            pending = False             # el apagado se canceló
-            if service:
-                _shutdown_check_soon()  # y el que paró a Arx, tampoco ocurrió
+        pending = _still_pending(pending, pending_wait, service)
         # con un apagado en curso, journalctl no abre el diario de /var/log (que se va a desmontar); sin él, en reposo
         # se sigue leyendo, con su cursor en /run (sensors._cursor_dir)
         sensors.hold_journal(pending)

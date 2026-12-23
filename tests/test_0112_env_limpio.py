@@ -5,7 +5,7 @@ del mismo proceso heredaba un directorio que la anterior ya había borrado (así
 al correr su fichero solo, y bpf_alcance). Esta prueba recorre tests/ por AST y falla si aparece una escritura así
 (os.environ["ARX_X"] = …, os.environ.update({"ARX_X": …}), os.environ.setdefault("ARX_X", …)) que nadie devuelve.
 
-Se da por devuelta si:
+Quitar una (os.environ.pop, del) también cuenta como cambio. Se da por devuelta si:
   · va dentro de un `with mock.patch.dict(os.environ…)`;
   · en su función hay un addCleanup/addClassCleanup con el .stop de un patch.dict(os.environ…) de esa función, algo
     que nombra os.environ (os.environ.pop, .update, una lambda) o una función anidada que lo toca;
@@ -26,6 +26,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # Lo que aún no cumple y otra rama arregla (dejar aquí el motivo; quitarlo cuando llegue)
 EXCEPTIONS: dict[str, str] = {}
+# El entorno por defecto de las pruebas de este proceso: lo pone a propósito al importarse (ver su docstring)
+PROCESS_DEFAULT_FILE = "test_0000_entorno.py"
 
 
 def _is_environ(node) -> bool:
@@ -79,9 +81,18 @@ def _writes(tree):
                     keys += _arx(_keys(t.slice)) or _loop_keys(t.slice, parents)
             if keys:
                 yield node, keys
+        elif isinstance(node, ast.Delete):
+            keys = []
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and _is_environ(t.value):
+                    keys += _arx(_keys(t.slice)) or _loop_keys(t.slice, parents)
+            if keys:
+                yield node, keys
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and _is_environ(node.func.value) \
-                and node.func.attr in ("update", "setdefault"):
+                and node.func.attr in ("update", "setdefault", "pop"):
             keys = _arx(_keys(node.args[0]) if node.args else []) + _arx([kw.arg for kw in node.keywords])
+            if node.func.attr == "pop" and not keys and node.args:
+                keys = _loop_keys(node.args[0], parents)
             if keys:
                 yield node, keys
 
@@ -108,6 +119,9 @@ def _parents(tree) -> dict:
 
 
 ALL = "*"
+# Las que test_0000_entorno.py (o scripts/run_tests.py) ponen para todo el proceso: devolverlas es dejarlas como
+# estaban, no quitarlas
+PROCESS_DEFAULT = ("ARX_STATE_DIR", "ARX_CONFIG_DIR")
 
 
 def _cleanup_keys(a, patchers, restorers) -> set:
@@ -150,7 +164,10 @@ def _restored_keys(fn) -> set:
         out |= _cleanup_keys(first, patchers, restorers)
         if isinstance(first, ast.Attribute) and _is_environ(first.value) and first.attr in ("pop", "__setitem__") \
                 and len(n.args) > 1:
-            out |= set(_arx(_keys(n.args[1])))
+            keys = set(_arx(_keys(n.args[1])))
+            if first.attr == "pop":
+                keys -= set(PROCESS_DEFAULT)    # tienen valor por defecto (test_0000_entorno): pop lo borraría
+            out |= keys
     return out
 
 
@@ -253,6 +270,8 @@ def unrestored(src: str) -> list:
             continue
         if fn is not None and _is_cleanup_fn(fn, parents):
             continue                    # es la propia restauración (una función que se registra con addCleanup)
+        if fn is not None and fn.name in ("tearDown", "tearDownClass", "tearDownModule"):
+            continue                    # también: lo que se hace al recoger
         if cls is not None and _class_tears_down(cls, keys):
             continue
         out.append((node.lineno, keys, (cls.name + "." if cls else "") + (fn.name if fn else "<class>")))
@@ -260,7 +279,7 @@ def unrestored(src: str) -> list:
 
 
 def _bad(src: str) -> list:
-    return [(line, keys) for line, keys, _where in unrestored(src)]
+    return sorted((line, keys) for line, keys, _where in unrestored(src))
 
 
 class TheDetector(unittest.TestCase):
@@ -282,6 +301,18 @@ class TheDetector(unittest.TestCase):
                "        os.environ['ARX_WITNESS_DIR'] = '/w'\n"
                "        self.addCleanup(os.environ.pop, 'ARX_WITNESS_DIR', None)\n")
         self.assertEqual(_bad(src), [(4, ["ARX_STATE_DIR"])])
+
+    def test_popping_a_variable_with_a_process_default_does_not_give_it_back(self):
+        """ARX_STATE_DIR y ARX_CONFIG_DIR tienen valor por defecto de proceso (test_0000_entorno): quitarlas al acabar
+        lo borra, y la prueba siguiente que no se aísla caía en ~/.arx."""
+        src = ("import os\nclass T:\n    def setUp(self):\n        os.environ['ARX_STATE_DIR'] = '/x'\n"
+               "        self.addCleanup(os.environ.pop, 'ARX_STATE_DIR', None)\n")
+        self.assertEqual(_bad(src), [(4, ["ARX_STATE_DIR"])])
+
+    def test_removing_one_is_a_change_too(self):
+        src = ("import os\nclass T:\n    def test_x(self):\n        os.environ.pop('ARX_STATE_DIR', None)\n"
+               "    def test_y(self):\n        del os.environ['ARX_CONFIG_DIR']\n")
+        self.assertEqual(_bad(src), [(4, ["ARX_STATE_DIR"]), (6, ["ARX_CONFIG_DIR"])])
 
     def test_a_tuple_assignment_is_marked(self):
         src = ("import os\nclass T:\n    def setUp(self):\n"
@@ -308,9 +339,9 @@ class TheDetector(unittest.TestCase):
             "import os\nfrom unittest import mock\nclass T:\n    def setUp(self):\n"
             "        env = mock.patch.dict(os.environ)\n        env.start()\n        self.addCleanup(env.stop)\n"
             "        os.environ['ARX_STATE_DIR'] = '/x'\n",
-            # un addCleanup que nombra os.environ
-            "import os\nclass T:\n    def setUp(self):\n        os.environ['ARX_STATE_DIR'] = '/x'\n"
-            "        self.addCleanup(os.environ.pop, 'ARX_STATE_DIR', None)\n",
+            # un addCleanup que quita una variable sin valor por defecto de proceso
+            "import os\nclass T:\n    def setUp(self):\n        os.environ['ARX_WITNESS_DIR'] = '/x'\n"
+            "        self.addCleanup(os.environ.pop, 'ARX_WITNESS_DIR', None)\n",
             # una función anidada que lo devuelve
             "import os\ndef reset(test):\n    old = os.environ.get('ARX_STATE_DIR')\n"
             "    os.environ['ARX_STATE_DIR'] = '/x'\n    def restore():\n        os.environ['ARX_STATE_DIR'] = old\n"
@@ -337,7 +368,7 @@ class TheSuite(unittest.TestCase):
     def test_no_test_leaves_arx_variables_changed(self):
         bad = []
         for path in sorted(HERE.glob("*.py")):
-            if path.name in EXCEPTIONS:
+            if path.name in EXCEPTIONS or path.name == PROCESS_DEFAULT_FILE:
                 continue
             for line, keys, where in unrestored(path.read_text(encoding="utf-8")):
                 bad.append(f"{path.name}:{line} {','.join(keys)} ({where})")

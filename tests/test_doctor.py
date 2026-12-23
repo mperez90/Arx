@@ -582,6 +582,9 @@ class ModelTests(Host):
         self.assertIn("works without one", c["detail"])
 
     def test_a_provider_without_a_key_is_a_warning(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.config.save_secrets({})
         os.environ.pop("ARX_OPENAI_API_KEY", None)
         c = self.check("model")
