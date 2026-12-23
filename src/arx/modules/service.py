@@ -1340,19 +1340,21 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
 def _stop_anchor_now(soft) -> dict | None:
     """La parada por apagado que el gate ancló en el núcleo en este arranque (con esta cuenta de soft-reboots) y que
     nadie ha dicho aún: {id, aux, at, digest, line, all} (`line`: su línea sigue en el registro con esa huella; `all`:
-    todas las de ese tipo, por si discrepan). Solo de los conjuntos de Arx (selfprotect.anchor_sets): el del gate y
-    aquellos donde este proceso está registrado; un «ya vista» de otro directorio no apaga nada. None sin ninguna (o
-    sin poder leerlas)."""
+    todas las de ese tipo, por si discrepan). A1 de rev-ancla: solo las anclas de los conjuntos de Arx
+    (selfprotect._arx_sets: sus programas por tag, gancho y mapas); un «ya vista», solo del conjunto que tiene ahora su
+    gate o de uno donde el guardián está registrado (selfprotect.own_sets). None sin ninguna (o sin poder leerlas)."""
     from arx.modules import bpflsm, selfprotect
     try:
         anchors = bpflsm.anchor_entries()
-        trusted = selfprotect.anchor_sets()
+        arx = {os.path.realpath(p) for p in selfprotect._arx_sets(bpflsm.secret_sets())} if anchors else set()
+        own = selfprotect.own_sets() if anchors else set()
     except Exception:  # noqa: BLE001 - sin bpffs ni conjunto: sin ancla
         return None
-    if not anchors or not trusted:
+    if not anchors or not arx:
         return None
-    anchors = [a for a in anchors if os.path.realpath(str(a.get("set") or "")) in trusted]
-    seen = {(a["id"], a["aux"]) for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SEEN}
+    anchors = [a for a in anchors if os.path.realpath(str(a.get("set") or "")) in arx]
+    seen = {(a["id"], a["aux"]) for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SEEN
+            and os.path.realpath(str(a.get("set") or "")) in own}
     mine = [a for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SHUTDOWN and (a["id"], a["aux"]) not in seen
             and (soft is None or a["aux"] == (int(soft) & 0xFFFFFFFF))]
     if not mine:

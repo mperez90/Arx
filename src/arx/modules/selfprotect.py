@@ -1607,10 +1607,9 @@ def last_stop_seq() -> int | None:
     return seq if isinstance(seq, int) and not isinstance(seq, bool) else None
 
 
-def anchor_sets(state: dict | None = None) -> set[str] | None:
-    """Los conjuntos de los que se creen las anclas: el que tiene ahora el gate (secrets_state) y aquellos donde este
-    proceso está registrado y que se comportan como un conjunto de Arx (set_not_arx). Un directorio con el prefijo que
-    no es ninguno de esos no cuenta. None si no se puede saber (sin respuesta del gate y sin ninguno registrado)."""
+def own_sets(state: dict | None = None) -> set[str]:
+    """A1 de rev-ancla: los conjuntos propios de este guardián: el que tiene ahora su gate (secrets_state da la ruta) y
+    aquellos donde el guardián está registrado. Solo de ellos cuenta un «ya vista»."""
     from arx.modules import bpflsm
     st = state if isinstance(state, dict) else ask_gate({"op": "secrets_state"}, timeout=3.0)
     out: set[str] = set()
@@ -1621,13 +1620,9 @@ def anchor_sets(state: dict | None = None) -> set[str] | None:
     except OSError:
         sets = []
     for path in sets:
-        if os.path.realpath(path) in out:
-            continue
         with contextlib.suppress(Exception):
-            if _guard_registered(path) and set_not_arx(path, registered=True) is None:
+            if os.path.realpath(path) not in out and _guard_registered(path):
                 out.add(os.path.realpath(path))
-    if not out and not isinstance(st, dict):
-        return None
     return out
 
 
@@ -7192,9 +7187,12 @@ class Keeper:
     def _stop_anchor(self, req: dict, pid=None) -> dict:
         """La parada del guardián por un apagado, anclada en el conjunto fijado (dura hasta reiniciar; root no la
         rebobina): el número de su línea sellada en el registro de incidentes y sha256(cabeza ‖ boot_id), con la cuenta
-        de soft-reboots. Solo del ExecStopPost de esa parada (el ControlPID de arx.service) y solo si la línea está en el
-        registro con esa cabeza y es una parada por apagado."""
-        if not _stop_post_of_guard(pid):
+        de soft-reboots. Solo del ExecStopPost de esa parada (A2 de rev-ancla: verified_stop_post, el mismo criterio que el
+        firmante del gate: las órdenes de la unidad sin nada ajeno, en su fase de parada, el programa de Arx con «service
+        stopped») y solo si la línea está en el registro con esa cabeza y es una parada por apagado."""
+        peer = getattr(getattr(self, "_tl", None), "peer", None) or (None, None)
+        pidfd = peer[1] if peer[0] == pid else None
+        if not verified_stop_post(pid, pidfd, (getattr(self, "auth", None) or {}).get("unit_limits")):
             return {"ok": False, "why": "peer"}
         sec = self.sec
         if sec is None:

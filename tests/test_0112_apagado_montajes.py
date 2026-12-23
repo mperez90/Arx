@@ -764,14 +764,14 @@ class TheStopAnchor(t._Clean):
         put = []
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append((a, kw)) or True)
-        with mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: pid == 42), \
+        with mock.patch.object(selfprotect, "verified_stop_post", lambda pid, pidfd=None, accepted=None: pid == 42), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
                 mock.patch.object(sdbus, "manager_property", lambda name, path=None: 3):
             self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 99)["why"], "peer")
             self.assertEqual(k._stop_anchor({"seq": 7, "head": "otra"}, 42)["why"], "line")
             self.assertEqual(k._stop_anchor({"seq": 6, "head": old}, 42)["why"], "line")     # no es la última
             self.assertTrue(k._stop_anchor({"seq": 7, "head": head}, 42)["ok"])
-        with mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: True), \
+        with mock.patch.object(selfprotect, "verified_stop_post", lambda pid, pidfd=None, accepted=None: True), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b2"):
             self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 42)["why"], "line")     # de otro arranque
         (args, kw), = put
@@ -779,11 +779,31 @@ class TheStopAnchor(t._Clean):
         self.assertEqual(args[4], selfprotect.stop_digest(head, "b1"))
         self.assertTrue(kw.get("only"))
 
+    def test_it_asks_what_the_gates_signer_asks(self):
+        """A2 de rev-ancla: el mismo criterio que el firmante del gate (verified_stop_post), con el pidfd de la conexión
+        y los topes aceptados (su drop-in no cuenta como ajeno)."""
+        import threading
+        head = self.line(7, boot="b1")
+        asked = []
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: True)
+        k.auth = {"unit_limits": {"arx.service": {"MemoryMax": "768M"}}}
+        k._tl = threading.local()
+        k._tl.peer = (42, 77)
+        with mock.patch.object(selfprotect, "verified_stop_post",
+                               lambda pid, pidfd=None, accepted=None: asked.append((pid, pidfd, accepted)) or True), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None: 0):
+            self.assertTrue(k._stop_anchor({"seq": 7, "head": head}, 42)["ok"])
+            k._stop_anchor({"seq": 7, "head": head}, 43)
+        self.assertEqual(asked, [(42, 77, {"arx.service": {"MemoryMax": "768M"}}),
+                                 (43, None, {"arx.service": {"MemoryMax": "768M"}})])
+
     def test_only_a_stop_for_a_shutdown(self):
         head = self.line(7, boot="b1", stop="manual")
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: self.fail("no se ancla"))
-        with mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: True), \
+        with mock.patch.object(selfprotect, "verified_stop_post", lambda pid, pidfd=None, accepted=None: True), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
             self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 42)["why"], "line")
 
@@ -837,7 +857,7 @@ class TheStopAnchor(t._Clean):
                 "at": time.time() if at is None else at, "digest": selfprotect.stop_digest(head, boot) if head else None,
                 "set": where or self.SET}
 
-    def check(self, anchors, mark=True, registered=()):
+    def check(self, anchors, mark=True, registered=(), arx=None):
         from arx.modules import bpflsm, response
         self.asked, self.recorded = [], []
         os.makedirs(os.path.join(self.d, "run"), exist_ok=True)
@@ -850,7 +870,8 @@ class TheStopAnchor(t._Clean):
         with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(anchors)), \
                 mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET, self.OTHER]), \
                 mock.patch.object(selfprotect, "_guard_registered", lambda path: path in registered), \
-                mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: None), \
+                mock.patch.object(selfprotect, "_arx_sets",
+                                  lambda sets: [p for p in sets if p in (arx or (self.SET, self.OTHER))]), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
                 mock.patch.object(selfprotect, "ask_gate", ask), \
                 mock.patch.object(sdbus, "manager_property", lambda name, path=None:
@@ -888,18 +909,25 @@ class TheStopAnchor(t._Clean):
         self.assertEqual(self.check([self.anchor(7, "x", aux=5)], mark=False), 0)
         self.assertEqual(self.recorded, [])
 
-    def test_a_seen_from_another_directory_does_not_count(self):
+    def test_a_seen_only_counts_from_its_own_set(self):
         from arx.modules import bpflsm
         head = "cabeza de la parada"
-        fake_seen = self.anchor(7, head, kind=bpflsm.ANCHOR_STOP_SEEN, where=self.OTHER)
-        self.assertEqual(self.check([self.anchor(7, head), fake_seen], mark=False), 1)
-        fake = self.anchor(8, None, at=time.time() + 60, where=self.OTHER)       # ni una de tipo 1 de fuera
-        self.recorded.clear()
-        self.assertEqual(self.check([fake], mark=False), 0)
+        # de otro conjunto de Arx donde el guardián no está registrado y que su gate no tiene: no apaga nada
+        other_seen = self.anchor(7, head, kind=bpflsm.ANCHOR_STOP_SEEN, where=self.OTHER)
+        self.assertEqual(self.check([self.anchor(7, head), other_seen], mark=False), 1)
+        # del que tiene su gate, o de uno donde el guardián está registrado, sí
+        own_seen = self.anchor(7, head, kind=bpflsm.ANCHOR_STOP_SEEN)
+        self.assertEqual(self.check([self.anchor(7, head), own_seen], mark=False), 0)
+        self.assertEqual(self.check([self.anchor(7, head), other_seen], mark=False, registered=(self.OTHER,)), 0)
+
+    def test_only_the_anchors_of_a_set_of_arx(self):
+        fake = self.anchor(8, None, at=time.time() + 60, where=self.OTHER)
+        self.assertEqual(self.check([fake], mark=False, arx=(self.SET,)), 0)      # un directorio que no es de Arx
         self.assertEqual(self.recorded, [])
 
-    def test_one_where_the_guard_is_registered_counts(self):
-        self.assertEqual(self.check([self.anchor(8, "x", where=self.OTHER)], mark=False, registered=(self.OTHER,)), 1)
+    def test_one_from_another_set_of_arx_counts(self):
+        self.assertEqual(self.check([self.anchor(8, "x", where=self.OTHER)], mark=False), 1)
+        self.assertEqual([e["kind"] for e in self.recorded][:1], ["self_stopped"])
 
     def test_several_that_disagree_are_all_said(self):
         head = self.line(7, boot="b1")
