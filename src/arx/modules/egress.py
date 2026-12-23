@@ -161,17 +161,31 @@ def used_before(subject: dict | None, dst: str, port: int, when: float | None) -
 
 
 # ── un aviso por servicio y pasada ───────────────────────────────────────────
-def grouped(found: list[dict]) -> list[dict]:
-    """Los avisos medios de un mismo servicio en esta pasada, en uno: sus destinos, uno por línea del detalle, y un solo
-    `arx accept` para todos. Lo alto (una dirección que nadie resolvió, una mala reputación) va siempre por su cuenta."""
-    import hashlib
+def young(who: str, now: float) -> bool:
+    """¿Es un actor que Arx vio por primera vez hace menos de SETTLE_DAYS días? (una imagen de contenedor nueva)"""
+    from arx.modules import egressbook
+    first = [v["first"] for v in egressbook.part("uses").values() if v.get("who") == who]
+    return not first or now - min(first) < SETTLE_DAYS * 86400
 
+
+def _together(kind: str, who: str, n: int, dests: str) -> str:
     from arx.i18n import tr
+    if kind == "egress_lasting":
+        return tr("{who} has been talking to {n} destinations at every hour of the last day: {dests}", who=who, n=n,
+                  dests=dests)
+    return tr("{who} makes regular connections to {n} destinations: {dests}", who=who, n=n, dests=dests)
+
+
+def grouped(found: list[dict], everyone: bool = False) -> list[dict]:
+    """Los avisos medios de un mismo servicio en esta pasada, en uno: sus destinos juntos y un solo `arx accept` para todos
+    (con `everyone`, los de cualquier actor). Lo alto (una dirección que nadie resolvió, una mala reputación) va siempre por
+    su cuenta."""
+    import hashlib
     out: list[dict] = []
     by: dict[str, list[dict]] = {}
     for f in found:
         who = str((f.get("target") or {}).get("principal") or "")
-        if f.get("sev") == "med" and who.startswith("unit:") and f.get("item"):
+        if f.get("sev") == "med" and f.get("item") and (who.startswith("unit:") or (everyone and who)):
             by.setdefault(f"{f['kind']}|{who}", []).append(f)
         else:
             out.append(f)
@@ -183,9 +197,8 @@ def grouped(found: list[dict]) -> list[dict]:
         first = fs[0]
         dests = [str(f["target"].get("shown") or f["target"].get("ip") or "?") for f in fs]
         out.append({**first, "item": SEP.join(items),
-                    "detail": tr("{who} makes regular connections to {n} destinations: {dests}",
-                                 who=first["target"].get("label") or first["target"]["principal"][5:], n=len(fs),
-                                 dests=", ".join(dests[:8]) + ("…" if len(dests) > 8 else "")),
+                    "detail": _together(first["kind"], first["target"].get("label") or first["target"]["principal"],
+                                        len(fs), ", ".join(dests[:8]) + ("…" if len(dests) > 8 else "")),
                     "target": {**{k: v for k, v in first["target"].items() if k in ("principal", "user", "uid", "label")},
                                "destinations": dests[:32], "count": len(fs)},
                     "fp_key": f"{key}|{hashlib.sha256(SEP.join(items).encode()).hexdigest()[:16]}"})

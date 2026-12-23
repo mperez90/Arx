@@ -1,0 +1,277 @@
+"""Arx · volume — cuánto manda cada actor a cada destino en un día (0.1.2).
+
+`exfil` mira ventanas de 5 minutos por servicio, con un suelo de 200 MB: lo que sale despacio no pasa por ahí. Aquí se suma
+el día entero, por actor (una cuenta, una sesión, un cron, un servicio) y destino (su dominio; lo que va a direcciones sin
+nombre, junto):
+
+  · el kernel cuenta los bytes de las conexiones que abre este host hacia Internet (sentido original: las respuestas de una
+    web a sus visitantes no son esto) en un set por (cuenta . cgroup . dirección), con los límites por cuenta de `sensorcap`;
+  · cada minuto se lee por netlink y cada 10 se suma en el cuaderno (`egressbook`), por horas;
+  · raro es que las últimas 24 horas pasen de FACTOR veces el día más alto de ese actor con ese destino, y de DAY_MIN. Lo
+    que hacía mientras se aprendía fija ese día más alto; después sube despacio, o cuando un nivel nuevo dura una semana.
+    También se mira la suma de todos los destinos del actor.
+
+Una copia nocturna, una réplica o el envío de registros tienen su día más alto aprendido y no suenan; la primera copia a un
+sitio nuevo suena una vez, y al aceptarla se acepta ese tamaño. Es medio, sin acción ni peso en la historia de la cuenta:
+`egressbook.measure` guarda cuándo habría sonado con otros factores y suelos.
+"""
+from __future__ import annotations
+
+import struct
+import threading
+import time
+
+SETS = ("vol4", "vol6")
+SET_TIMEOUT = "30m"
+SET_KEY = "egress_volume"
+GB = 1 << 30
+DAY_MIN = GB
+FACTOR = 5
+GROWTH = 1.25                 # lo aprendido sube hasta esto de una vez al día
+SETTLED_S = 7 * 86400         # un nivel más alto que dura tanto sin pasar del umbral es lo normal
+GRID = tuple((f, g) for f in (3, 5, 10) for g in (0.5, 1, 5))
+JUDGE_EVERY_S = 600
+WAIT_S = 6 * 3600             # lo que se espera a que termine de crecer lo que se va a decir
+TELL_EVERY_S = 24 * 3600
+UNNAMED, ALL = "ip", "*"
+TAG = "arx-volume-1"
+_lock = threading.Lock()
+_state: dict = {"last": {}, "acc": {}, "judged": 0.0, "told": {}, "reads": 0,
+                "waiting": {}}
+
+
+# ── las reglas ───────────────────────────────────────────────────────────────
+def rules_text(present: str, cgroup_key: bool = True) -> str:
+    """Los sets, la cadena y las reglas que faltan (idempotente). Por paquete de salida en sentido original hacia Internet:
+    lo ya anotado suma; lo que no, pasa por los límites de su cuenta. `beacon_ng4/6` (lo que no es Internet) son de
+    `beacon`."""
+    from arx.modules import sensorcap
+    from arx.modules.netcover import rule_handles
+    if "set beacon_ng4 " not in present:
+        return ""
+    tag = f'comment "{TAG}{"c" if cgroup_key else "n"}"'
+    old = [(c, h, t) for c, h, t in rule_handles(present, lambda t: "jump volume" in t or f'comment "{TAG[:-1]}' in t)
+           if c == "output"]
+    if len(old) == 2 and all(tag in t for _c, _h, t in old) and sensorcap.present(present, "volume"):
+        return ""
+    cg = " . socket cgroupv2 level 2" if cgroup_key else ""
+    lines = [f"delete rule inet arx {c} handle {h}" for c, h, _t in old]
+    final, known, jumps = [], [], []
+    for fam, sset, ng in (("ip", SETS[0], "beacon_ng4"), ("ip6", SETS[1], "beacon_ng6")):
+        nf, key = f"meta nfproto {'ipv4' if fam == 'ip' else 'ipv6'}", f"meta skuid{cg} . {fam} daddr"
+        if f"set {sset} " not in present:
+            lines.append(f"add set inet arx {sset} {{ typeof {key}; flags dynamic, timeout; timeout {SET_TIMEOUT}; "
+                         f"size {sensorcap.CAPS['volume'].size}; }}")
+        final.append(f"{nf} update @{sset} {{ {key} counter }}")
+        known.append(f"add rule inet arx volume {nf} {key} @{sset} update @{sset} {{ {key} counter }} return")
+        jumps.append(f"add rule inet arx output ct direction original {nf} meta oifname != lo {fam} daddr != @{ng} "
+                     f"jump volume {tag}")
+    lines += sensorcap.chain("volume", final, cgroup_key)
+    lines += ["add chain inet arx volume", "flush chain inet arx volume", *known, "add rule inet arx volume jump cap_volume"]
+    return "\n".join(lines + jumps) + "\n"
+
+
+# ── lo que se lee cada minuto ────────────────────────────────────────────────
+def decode(set_name: str, key: bytes) -> tuple | None:
+    """(uid, id del cgroup o None, dirección) de un elemento."""
+    from arx.modules import beacon, nftnl
+    a = 16 if set_name.endswith("6") else 4
+    f = nftnl._fields(key, (4, 8, a))
+    if f:
+        return struct.unpack("=I", f[0])[0], struct.unpack("=Q", f[1])[0], beacon._addr(f[2])
+    f = nftnl._fields(key, (4, a))
+    return (struct.unpack("=I", f[0])[0], None, beacon._addr(f[1])) if f else None
+
+
+def ingest(elements: list[tuple[tuple, int]]) -> None:
+    """Suma lo que cuenta el kernel desde la lectura anterior: [(clave, bytes)]."""
+    with _lock:
+        last, now = _state["last"], {}
+        for key, nbytes in elements:
+            if key is None:
+                continue
+            now[key] = nbytes
+            if not _state["reads"]:
+                continue   # la primera lectura de este proceso fija la referencia: lo contado es de antes
+            prev = last.get(key, 0)
+            delta = nbytes - prev if nbytes >= prev else nbytes   # caducó y volvió a nacer
+            if delta:
+                _state["acc"][key] = _state["acc"].get(key, 0) + delta
+        _state["last"] = now
+        _state["reads"] += 1
+
+
+def read_kernel() -> bool:
+    from arx.modules import beacon, egress, nftnl, sensorcap
+    found, got = [], False
+    for name in SETS:
+        elems = nftnl.set_elements(name)
+        if not isinstance(elems, list):
+            continue
+        got = True
+        keys = [(decode(name, e["key"]), (e.get("counter") or (0, 0))[0]) for e in elems]
+        sensorcap.note_size("volume", len(elems), sensorcap.CAPS["volume"].size,
+                            lambda keys=keys: beacon._heaviest([(("out", egress.owner_uid(k[0])), n) for k, n in keys if k]))
+        found += keys
+    if got:
+        ingest(found)
+    return got
+
+
+# ── el día de cada par ───────────────────────────────────────────────────────
+def accepted_max(known) -> dict[str, int]:
+    """{«quién|destino»: bytes} de lo aceptado: cada `arx accept` da por bueno un día de ese tamaño."""
+    out: dict[str, int] = {}
+    for item in known or ():
+        pair, _, size = str(item).rpartition("|")
+        if pair and size.endswith("G") and size[:-1].isdigit():
+            out[pair] = max(out.get(pair, 0), int(size[:-1]) * GB)
+    return out
+
+
+def item_of(pair: str, total: int) -> str:
+    return f"{pair}|{max(1, -(-total // GB))}G"
+
+
+def day(e: dict, now: float) -> int:
+    """Los bytes de las últimas 24 horas de un par, y fuera lo más viejo."""
+    this = int(now // 3600)
+    h = e.setdefault("h", {})
+    for k in [k for k in h if not k.isdigit() or not 0 <= this - int(k) < 24]:
+        h.pop(k)
+    return int(sum(h.values()))
+
+
+def settle(e: dict, total: int, learning: bool, now: float) -> None:
+    """Ajusta el día más alto de un par: mientras se aprende, tal cual; después, un poco al día, o lo que dure una semana."""
+    top = int(e.get("max") or 0)
+    if total <= top:
+        e.pop("level", None)
+        return
+    if learning:
+        e["max"], e["grown"] = total, round(now)
+        e.pop("level", None)
+        return
+    if total <= GROWTH * top:
+        if now - float(e.get("grown") or 0) >= 86400:
+            e["max"], e["grown"] = total, round(now)
+        return
+    since = float(e.setdefault("level", round(now)))
+    if now - since >= SETTLED_S and total < max(DAY_MIN, FACTOR * top):
+        e["max"], e["grown"] = total, round(now)
+        e.pop("level", None)
+
+
+def ripe(e: dict, total: int, over: bool, now: float) -> bool:
+    """¿Se dice ya? Cuando deja de crecer (menos de un 2 % desde la vez anterior) o a las WAIT_S de pasar del umbral: así el
+    aviso, y lo que se acepta con él, llevan el tamaño de la copia y no el de sus primeros minutos."""
+    before, e["seen"] = int(e.get("seen") or 0), total
+    if not over:
+        e.pop("over", None)
+        return False
+    since = float(e.setdefault("over", round(now)))
+    return now - since >= WAIT_S or (now > since and total - before < 0.02 * total)
+
+
+def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
+    """Lo acumulado desde el último juicio, al cuaderno por (quién, destino) y por (quién, todo). {par: quién es}."""
+    from arx.modules import beacon, egress, egressbook
+    with _lock:
+        acc, _state["acc"] = _state["acc"], {}
+    who_of: dict[tuple, tuple] = {}
+    hour, who_is, top = str(int(now // 3600)), {}, {}
+    with egressbook._lock:
+        table = egressbook.part("days")
+        for (uid, cg, dst), n in acc.items():
+            if (uid, cg) not in who_of:
+                path = cgroup_path(cg) if cg is not None and cgroup_path else None
+                who_of[(uid, cg)] = (*beacon.principal(("out", egress.owner_uid(uid), cg), cgroup_path), path)
+            who, label, user, path = who_of[(uid, cg)]
+            if egress.own(path):
+                continue
+            name = beacon._dest_name(dst)
+            dest = name if name != dst else UNNAMED
+            for pair in (f"{who}|{dest}", f"{who}|{ALL}"):
+                e = table.setdefault(pair, {"first": round(now), "h": {}})
+                e["h"][hour] = int(e["h"].get(hour, 0)) + n
+                e["last"] = round(now)
+                who_is[pair] = {"who": who, "label": label, "user": user, "uid": uid, "path": path, "dest": pair.rpartition("|")[2]}
+                if n > top.get(pair, (0, ""))[0]:
+                    top[pair] = (n, dst)
+        for pair, (_n, dst) in top.items():
+            table[pair]["ip"] = dst
+        for pair in [p for p, e in table.items() if p not in who_is and now - float(e.get("last") or 0) > egressbook.USE_KEEP_S]:
+            table.pop(pair)
+        # sin sitio, sale antes lo que nunca mandó bastante para mover su umbral
+        egressbook._trim(table, egressbook.DAYS_MAX,
+                         lambda e: (int(e.get("max") or 0) * FACTOR >= DAY_MIN, float(e.get("last") or 0)))
+    return who_is
+
+
+def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force: bool = False) -> list[dict]:
+    """Los hallazgos de volumen, cada JUDGE_EVERY_S. `eyes`: si se aprende (beacon._Eyes)."""
+    from arx.i18n import tr
+    from arx.modules import egressbook
+    now = time.time() if now is None else now
+    if not force and 0 <= now - _state["judged"] < JUDGE_EVERY_S:
+        return []
+    _state["judged"] = now
+    who_is = {**_state["waiting"], **_fold(now, cgroup_path, eyes)}
+    _state["waiting"] = {}
+    ok, told, out, said = accepted_max(known), _state["told"], [], set()
+    for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
+        told.pop(k, None)
+    table = egressbook.part("days")
+    with egressbook._lock:
+        # primero los destinos y luego la suma de cada actor: si ya se dijo un destino suyo, la suma no añade nada
+        for pair in sorted(who_is, key=lambda p: (p.endswith(f"|{ALL}"), p)):
+            e, w = table.get(pair), who_is[pair]
+            if e is None:
+                continue
+            total = day(e, now)
+            learned = max(int(e.get("max") or 0), ok.get(pair, 0))
+            learning = eyes.learns(w["path"]) if w["who"].startswith("unit:") else bool(eyes and eyes.learning)
+            marks = [f"{f}x{g}G" for f, g in GRID if total >= max(g * GB, f * learned)]
+            whole = w["dest"] == ALL
+            # la suma de un actor recién visto no tiene con qué compararse: de él hablan sus destinos
+            judged = not whole or now - float(e.get("first") or now) >= SETTLED_S
+            over = judged and total >= max(DAY_MIN, FACTOR * learned)
+            verdict = "learned" if learning else "told" if over else "short"
+            if judged:
+                egressbook.measure("volume", pair, marks, now, day=total, max=learned, verdict=verdict)
+            settle(e, total, learning, now)
+            ready = ripe(e, total, over and not learning, now)
+            if learning or not over:
+                continue
+            if not ready:
+                _state["waiting"][pair] = w
+                said.add(w["who"])   # su suma tampoco se dice aún
+                continue
+            if whole and w["who"] in said:
+                continue
+            said.add(w["who"])
+            item = item_of(pair, total)
+            if pair in told:
+                continue
+            told[pair] = now
+            gb, top = round(total / GB, 1), round(learned / GB, 2)
+            where = {ALL: tr("all its destinations"), UNNAMED: tr("addresses with no name ({ip})", ip=e.get("ip") or "?")
+                     }.get(w["dest"], w["dest"])
+            out.append({
+                "sev": "med", "kind": "egress_volume", "set": SET_KEY, "item": item,
+                "detail": tr("{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB", who=w["label"], gb=gb,
+                             dst=where, top=top) if learned else
+                tr("{who} sent {gb} GB to {dst} in the last 24 h, where it had never sent that much", who=w["label"], gb=gb,
+                   dst=where),
+                "why": tr("a copy of the data leaving slowly looks like this, and so does the first run of a new backup. If it is "
+                          "yours: arx accept (it takes a day of that size as normal)"),
+                "target": {"principal": w["who"], "label": w["label"], "user": w["user"], "uid": w["uid"],
+                           "destination": w["dest"], "bytes": total, "learned": learned,
+                           **({"ip": e["ip"]} if e.get("ip") and not whole else {})},
+                "fp_key": f"egress_volume|{item}"})
+    egressbook.save(now)
+    return out
+
+
+def status() -> dict:
+    return {"reads": _state["reads"], "keys": len(_state["last"])}

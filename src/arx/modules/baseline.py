@@ -888,7 +888,7 @@ def learn_container_exec(items) -> None:
 # 0.1.2 · cobertura-red: los conjuntos que se aprenden (o se aceptan) de la cobertura de red, contenedores y web
 COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_clients", "ssh_out", "ssh_lateral",
                 "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
-                "ssh_tunnels", "sensor_busy")
+                "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume")
 
 
 def accept(key: str, item: str) -> bool:

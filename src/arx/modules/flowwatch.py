@@ -684,6 +684,35 @@ def _opened(f: dict) -> float:
     return min(seen) if seen else f["first"]
 
 
+def _offer_lasting(long: list, own: set, eyes, cgroup_path, image_of, owner, now: float, beating: set) -> None:
+    """A `lasting`, las conexiones largas: en qué horas mandaron datos y cuánto llevan abiertas, tengan ritmo o no."""
+    from arx.modules import beacon, egress, lasting
+    cands = []
+    for key, f in long:
+        open_h = (now - _opened(f)) / 3600
+        by_hour: dict[int, int] = {}
+        for m in f["m"]:
+            by_hour[m // 60] = by_hour.get(m // 60, 0) + 1
+        if f["dst"] in own or (open_h < lasting.WINDOWS[0] and len(by_hour) < lasting.WINDOWS[0] // 2):
+            continue
+        who, label, user, _pid = (owner or (lambda fl: _who(fl, cgroup_path, image_of)))(f)
+        path = f.get("path") or _flow_path(f, _pid)
+        if eyes.skip(who, path, _opened(f)):
+            continue
+        unit, boxed = who.startswith("unit:"), who.startswith(("image:", "container:", "pod:"))
+        literal = not f.get("netns") and beacon._resolved(f["dst"]) is False and _dns_saw_opening(f.get("c"), now)
+        if literal and unit:
+            literal = eyes.bare(path, f["dst"], _opened(f))
+        k = ("out", f["uid"], None, f["dst"], f["port"])
+        cands.append({
+            "who": who, "label": label, "user": None if boxed else user, "uid": f["uid"], "dest": beacon._dest_name(f["dst"]),
+            "ip": f["dst"], "port": f["port"], "hours": by_hour, "open_h": open_h, "literal": literal and not boxed,
+            "beaconing": key in beating, "shared": False, "inode": f.get("inode"),
+            "learns": eyes.learns(path) if unit else eyes.learning or (boxed and egress.young(who, now)),
+            "knew": eyes.knew(path, f["dst"], f["port"]) if unit else eyes.used(k, f["dst"], f["port"])})
+    lasting.offer(cands)
+
+
 def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: float | None = None,
             force: bool = False, owner=None, eyes=None) -> tuple[list[dict], list[str]]:
     """(hallazgos, lo que se aprende) de los flujos largos con latido. `owner(flow) -> (who, label, user, pid)` para
@@ -699,8 +728,9 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
     for k in [k for k, t in told.items() if now - t > beacon.TELL_EVERY_S]:
         told.pop(k, None)
     with _lock:
-        cand = [(k, dict(f, m=array("I", f["m"]), b=array("f", f["b"]))) for k, f in _flows.items()
-                if now - f["first"] >= LONG_MIN * 60 and len(f["m"]) >= beacon.MIN_BEATS]
+        long = [(k, dict(f, m=array("I", f["m"]), b=array("f", f["b"]), c=dict(f.get("c") or {})))
+                for k, f in _flows.items() if now - f["first"] >= LONG_MIN * 60]
+    cand = [(k, f) for k, f in long if len(f["m"]) >= beacon.MIN_BEATS]
     own = beacon._own_destinations()
     eyes = eyes or beacon._Eyes(learning, None, now)
     out, learn = foreign_mark_findings(now) + _overflow_findings(now), []
@@ -716,6 +746,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         if eyes.skip(who, path, _opened(f)) or beacon._item(who, f["dst"], f["port"]) in known:
             continue
         beating.append((key, f, r, who, label, user, pid, path))
+    _offer_lasting(long, own, eyes, cgroup_path, image_of, owner, now, {b[0] for b in beating})
     # el programa que tiene la conexión, de una pasada por /proc y solo de lo que se va a decir: un cliente SSH no cuenta
     pids = _owner_pids({x[1].get("inode") for x in beating if x[6] is None}) if owner is None else {}
     for key, f, r, who, label, user, pid, path in beating:

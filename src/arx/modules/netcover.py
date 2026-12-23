@@ -25,7 +25,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import dnswatch
+from arx.modules import dnswatch, vitals
 from arx.textio import textlines
 
 GROUP = 9
@@ -308,6 +308,11 @@ def _listen(sock: socket.socket) -> None:
                     beacon.read_kernel()
                 except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
                     pass
+            try:
+                from arx.modules import volume
+                volume.read_kernel()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.volume", _err)
             # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC). Aunque las reglas de
             # latidos no carguen: su muestreo (por sock_diag) dice también cuándo apareció cada conexión
             try:
@@ -440,6 +445,9 @@ def install() -> dict:
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): QUIC, aparte (si no carga, lo demás sigue)
     got["quic"] = _nft_text(flowwatch.rules_text(_present() or "", cgroup_key=cg)) or \
         (cg and _nft_text(flowwatch.rules_text(_present() or "", cgroup_key=False)))
+    from arx.modules import volume   # 0.1.2 · egreso: cuánto manda cada actor a cada destino (usa los sets de beacon)
+    got["volume"] = _nft_text(volume.rules_text(_present() or "", cgroup_key=cg)) or \
+        (cg and _nft_text(volume.rules_text(_present() or "", cgroup_key=False)))
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
     got["sshwire"] = _nft_text(sshwire_rules_text(_present() or "")) or \
         _nft_text(sshwire_rules_text(_present() or "", ih=False))
@@ -824,6 +832,13 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     out += more
     found = found + more
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
+    # 0.1.2 · egreso: un destino con el que se habla a todas horas, sin ritmo (lo que acaban de ofrecer los dos de antes)
+    from arx.modules import lasting
+    if lasting._state["cands"]:
+        more, learn = _quiet(lambda: lasting.judge(sets.get(lasting.SET_KEY) or (), sets.get(beacon.SET_KEY) or (),
+                                                   eyes.since, now), ([], []))
+        out += more
+        _quiet(lambda: _learn(lasting.SET_KEY, learn), None)
     # revisión, punto 8: una orden que llega y una shell al momento, aunque el ritmo sea normal
     more, learn = _quiet(lambda: flowwatch.command_findings(learning, sets.get(flowwatch.CMD_SET) or (), now),
                          ([], []))
@@ -838,6 +853,9 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     found, learn = _quiet(lambda: dnstunnel.doh(learning, sets.get("doh_clients") or (), now=now), ([], []))
     out += found
     _quiet(lambda: _learn("doh_clients", learn), None)
+    # 0.1.2 · egreso: el día entero de cada actor con cada destino
+    from arx.modules import volume
+    out += _quiet(lambda: volume.judge(sets.get(volume.SET_KEY) or (), cgroup_path, eyes, now), [])
     # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta
     from arx.modules import sensorcap
     found, learn = _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now),

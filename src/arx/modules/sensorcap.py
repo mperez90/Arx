@@ -52,6 +52,7 @@ CAPS = {
     "beaconf4": Cap(Rate(3, 800), Rate(3, 800), Rate(12, 1500), 16384, 1200),
     "beaconf6": Cap(Rate(3, 800), Rate(3, 800), Rate(12, 1500), 16384, 1200),
     "quic": Cap(Rate(1, 200), Rate(1, 300), Rate(3, 400), 4096, 1200),
+    "volume": Cap(Rate(2, 800), Rate(3, 1200), Rate(8, 1500), 16384, 1800),
 }
 
 

@@ -77,6 +77,7 @@ BYTES_MAX = 64
 WATCH_MAX = 32                # claves vigiladas de cerca (tamaño por conexión)
 WINDOW_MIN = 360              # 6 h en cubos de 1 min (Elastic)
 KEEP_MIN = 24 * 60
+HOURS_KEEP = 25               # horas de actividad por clave, para la persistencia sin ritmo (lasting)
 MIN_BEATS = 12                # repeticiones mínimas (anexo 06; Elastic: 2 × min_number_periods)
 RV_MAX = 0.3
 COHERENCE_MIN = 0.9
@@ -193,6 +194,10 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
             if s["m"] and s["m"][-1] == minute:
                 s["c"][-1] = min(65535, s["c"][-1] + delta)
             else:
+                by_hour = s.setdefault("h", {})   # minutos con conexiones de cada hora: el día entero, aunque sean miles
+                by_hour[minute // 60] = by_hour.get(minute // 60, 0) + 1
+                for h in [h for h in by_hour if minute // 60 - h > HOURS_KEEP]:
+                    del by_hour[h]
                 s["m"].append(minute)
                 s["c"].append(min(65535, delta))
             _trim(s, minute)
@@ -347,6 +352,22 @@ def bounded(minutes: list[int]) -> tuple[float, float, int] | None:
     return cv, _pct(deltas, 0.95) / med, len(deltas)
 
 
+# 0.1.2 · egreso: con periodos de 2 a 4 minutos, la tolerancia de un cubo (±1 min) junta 1, 2 y 3 periodos y cualquier serie
+# de intervalos cortos parece coherente: llegadas al azar cada 2 min de media (las llamadas de una web a su pasarela de pago)
+# pasaban el 100 % de las veces. La dispersión sí las separa: medido con 200-300 series por caso, el azar da un CV ≥ 0,60 en
+# 6 h, y un latido de 2 a 4 min, ≤ 0,59 aunque tenga un jitter del 50 % y pierda uno de cada diez.
+SHORT_PERIOD_MIN = 4
+
+
+def scattered(minutes: list[int]) -> bool:
+    """¿Intervalos cortos sin un periodo de verdad? (su coeficiente de variación, por encima del de un latido con jitter)"""
+    deltas = [b - a for a, b in zip(minutes, minutes[1:])]
+    if not deltas or _pct(sorted(deltas), 0.5) > SHORT_PERIOD_MIN:
+        return False
+    mean = sum(deltas) / len(deltas)
+    return math.sqrt(sum((d - mean) ** 2 for d in deltas) / len(deltas)) > BOUNDED_CV_MAX * mean
+
+
 def persistent(minutes: list[int], now_min: int) -> tuple[float, float] | None:
     """(parte de las horas con latido, horas de tramo) de las últimas 24 h; None con menos de PERSIST_SPAN_H horas."""
     recent = [m for m in minutes if now_min - m < KEEP_MIN]
@@ -378,14 +399,15 @@ def tests(s: dict, now_min: int) -> dict:
     rv_ok = rv is not None and rv < RV_MAX
     disp_ok = disp is not None and disp[0] <= MADM_MAX and abs(disp[1]) <= SKEW_MAX   # S11: jitter del 50 %
     bnd_ok = bnd is not None and bnd[0] <= BOUNDED_CV_MAX and bnd[1] <= BOUNDED_TAIL_MAX   # L2-1: jitter del 90 %
-    per_ok = (per is not None and per[0] >= COHERENCE_MIN) or disp_ok or bnd_ok
+    coherent = per is not None and per[0] >= COHERENCE_MIN and not scattered(minutes)
+    per_ok = coherent or disp_ok or bnd_ok
     persist_ok = pers is not None and pers[0] >= PERSIST_COVERAGE
     timing = rv_ok or per_ok
     # L2-1: sin medida de tamaño (un latido que aún no se vigila de cerca, una conexión persistente sin bytes), la
     # persistencia ocupa su lugar en «dos de tres»
     third = (cv < BYTES_CV_MAX) if cv is not None else persist_ok
     passed = int(rv_ok) + int(per_ok) + int(third)
-    if per and per[0] >= COHERENCE_MIN:
+    if per and coherent:
         period = per[1]
     elif disp_ok and disp:
         period = disp[2]
@@ -507,6 +529,14 @@ class _Eyes:
     def knew(self, path: str | None, dst: str, port) -> bool:
         from arx.modules import egress
         return isinstance(port, int) and egress.used_before(self.subject(path), dst, port, self.since)
+
+    def used(self, key: tuple, dst: str, port) -> bool:
+        """¿Hablaba ya esa cuenta con ese destino antes de empezar a mirar? (la memoria de `netnew`)"""
+        from arx.modules import egress, netnew
+        if key[0] != "out" or not isinstance(port, int) or self.since is None:
+            return False
+        first = netnew.first_seen(egress.owner_uid(key[1]), dst, port, self.now)
+        return first is not None and first < self.since
 
     def bare(self, path: str | None, dst: str, first: float, exe: str | None = None) -> bool:
         """¿Una dirección que nadie resolvió, dicho de un servicio?"""
@@ -714,7 +744,39 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         elif f:
             out.append(f)
     from arx.modules import egress
+    _offer_lasting(now, results, names, paths, skipped, own, shared, bare, eyes, cgroup_path, image_of)
     return egress.grouped(_many(out, egress)), sorted(set(learn)), (watch + watch_units[:WATCH_MAX // 2])[:WATCH_MAX]
+
+
+def _offer_lasting(now, results, names, paths, skipped, own, shared, bare, eyes, cgroup_path, image_of) -> None:
+    """A `lasting`, en qué horas habló cada quién con cada destino, de todas las series (también las de pocos latidos, que
+    juntas pueden ser un destino que rota), sin lo que vigila un perfil ni lo propio de Arx."""
+    from arx.modules import egress, lasting
+    with _lock:
+        series = {k: dict(s.get("h") or {}) for k, s in _series.items()}
+    cands = []
+    for key, by_hour in series.items():
+        dst, port = key[-2], key[-1]
+        if not by_hour or dst in own or key in skipped:
+            continue
+        if key not in names:   # con uno o dos latidos no entró en el análisis de ritmo
+            names[key] = principal(key, cgroup_path, image_of)
+            paths[key] = cgroup_path(key[2]) if key[0] == "out" and key[2] is not None and cgroup_path else None
+            if eyes.skip(names[key][0], paths[key]):
+                continue
+        who, label, user = names[key]
+        if who.startswith("pod:qos:"):
+            continue
+        rhythm = results.get(key) or {}
+        unit = who.startswith("unit:")
+        cands.append({
+            "who": who, "label": label, "user": None if _boxed(key, who) else user, "uid": key[1] if key[0] == "out" else None,
+            "dest": _dest_name(dst), "ip": dst, "port": port, "hours": by_hour, "open_h": 0.0,
+            "beaconing": rhythm.get("passed", 0) >= 2, "shared": key in results and shared(key),
+            "literal": bare(key) if unit and key in results else (_resolved(dst) is False and not _boxed(key, who) and not unit),
+            "learns": eyes.learns(paths[key]) if unit else eyes.learning or (_boxed(key, who) and egress.young(who, now)),
+            "knew": eyes.knew(paths[key], dst, port) if unit else eyes.used(key, dst, port)})
+    lasting.offer(cands)
 
 
 def _many(found: list[dict], egress) -> list[dict]:

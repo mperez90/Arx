@@ -270,6 +270,11 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "sensor_flooded": (0, N_("log and alert"), True,
                        N_("each account has its own room in what Arx notes: the others keep theirs; look at what opens so "
                           "many connections")),
+    # y lo que se mide antes de darle peso: medio, sin acción y fuera de la historia de la cuenta
+    "egress_lasting": (0, N_("log and alert"), True,
+                       N_("a channel open day and night can be a new integration: look at the destination")),
+    "egress_volume": (0, N_("log and alert"), True,
+                      N_("a day with far more data than ever can be a new backup: look at where it goes")),
     "ssh_lateral": (0, N_("log and alert; the account's story decides the containment"), True,
                     N_("an SSH jump is one step: with an unknown login or a dropped program, the account is contained")),
     "container_risky": (0, N_("log and alert"), True,

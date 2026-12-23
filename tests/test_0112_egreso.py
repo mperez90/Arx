@@ -36,9 +36,9 @@ def subject(unit: str, status: str = "observing", days: float = 20, **kw) -> dic
     return {"unit": unit, "status": status, "first_seen": iso(NOW - days * DAY), "dest": {}, "package": "pkg", **kw}
 
 
-def eyes(learning=False, since=None, subjects=None, guards=None, start=None):
+def eyes(learning=False, since=None, subjects=None, guards=None, start=None, now=NOW):
     """Cómo se miran los servicios: `start`, cuándo arrancó el proceso más antiguo de su cgroup (None: no se sabe)."""
-    return beacon._Eyes(learning, since, NOW, guards=guards or (lambda path, opened=None: False), subjects=subjects or {},
+    return beacon._Eyes(learning, since, now, guards=guards or (lambda path, opened=None: False), subjects=subjects or {},
                         start=lambda path, exe=None: start)
 
 
@@ -331,6 +331,36 @@ class Services(unittest.TestCase):
         self.assertIsNone(beacon.report_entry(f))
         f["target"]["principal"] = "user-unit:bob/x.service"
         self.assertIsNotNone(beacon.report_entry(f))
+
+
+class ShortIntervals(unittest.TestCase):
+    """Intervalos de 2 a 4 minutos: un latido, o llamadas al azar que solo lo parecen por ir en cubos de un minuto."""
+
+    def passed(self, minutes, hours):
+        r = beacon.tests({"m": array("I", minutes[-400:]), "c": array("H", [1] * min(400, len(minutes))), "b": array("f")},
+                         hours * 60)
+        return r["passed"] >= 2
+
+    def test_random_calls_are_not_a_beat(self):
+        """Las llamadas de una web a su pasarela de pago, una cada 1,5 a 3 minutos de media según los clientes."""
+        for mean in (1.5, 2, 2.5, 3):
+            seen = 0
+            for seed in range(60):
+                rng, out, t = random.Random(seed), set(), 0.0
+                while (t := t + rng.expovariate(1 / mean)) < 8 * 60:
+                    out.add(int(t))
+                seen += self.passed(sorted(out), 8)
+            self.assertLessEqual(seen, 1, mean)
+
+    def test_a_beat_with_jitter_and_losses_still_is(self):
+        for period in (2, 3):
+            for jitter, loss in ((0, 0), (0.2, 0.1), (0.5, 0.05)):
+                seen = 0
+                for seed in range(40):
+                    rng = random.Random(seed)
+                    m = [x for x in jittered(period, jitter, 8, rng) if rng.random() >= loss]
+                    seen += self.passed(m, 8)
+                self.assertGreaterEqual(seen, 38, (period, jitter, loss))
 
 
 class Names(unittest.TestCase):

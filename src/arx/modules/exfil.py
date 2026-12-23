@@ -12,6 +12,8 @@ llamada a nft para todos) y lo suma en ventanas de 5 minutos.
   · Respuesta: si el servicio atiende la red (lo comprometido suele ser eso), su salida se limita en el kernel a
     1 MB/s durante una hora (sigue funcionando, despacio) y se avisa; se deshace con `arx undo`. Si no la atiende
     (una copia de seguridad, un temporizador), solo el aviso.
+  · Y el día entero (0.1.2): lo enviado en las últimas 24 horas, respuestas incluidas, frente al día más alto del
+    servicio. Es otro aviso (`egress_volume`), medio y sin límite de salida; `volume` hace lo mismo por actor y destino.
 """
 from __future__ import annotations
 
@@ -37,6 +39,8 @@ LIMIT = "1 mbytes/second"
 LIMIT_TTL_MIN = 60
 DECAY = 0.995                 # lo aprendido baja muy despacio si no se repite
 MAX_SERVICES = 200
+DAY_MIN = 1 << 30             # el día entero: por debajo, nada
+DAY_MIN_EXPOSED = 5 << 30     # en un servicio que atiende la red, sus respuestas también cuentan y varían más
 _PATH_RE = re.compile(r"^[A-Za-z0-9@_.:\\/-]{1,200}\.service$")
 
 
@@ -148,9 +152,48 @@ def _threshold(svc: dict, hour: int) -> float:
     return max(ABS_MIN, FACTOR * learned)
 
 
+def _day(path: str, s: dict, window: int, learning: bool, now: float, exposed: bool, known) -> dict | None:
+    """El día entero de un servicio: suma la ventana y, si las últimas 24 h pasan de FACTOR veces su día más alto (y del
+    suelo), el hallazgo. Un servicio que aún no tiene una semana de días apuntados se compara también con lo aprendido por
+    horas, que es más: 12 ventanas como la mayor de cada hora."""
+    from arx.modules import egressbook, volume
+    e = s.setdefault("day", {"first": round(now), "h": {}})
+    k = str(int(now // 3600))
+    e["h"][k] = int(e["h"].get(k, 0)) + window
+    total = volume.day(e, now)
+    unit = path.rsplit("/", 1)[-1]
+    pair = f"unit:{unit}|{ALL_TRAFFIC}"
+    learned = int(e.get("max") or 0)
+    if now - float(e.get("first") or now) < volume.SETTLED_S:
+        learned = max(learned, int(12 * sum((s.get("hours") or {}).values())))
+    floor = DAY_MIN_EXPOSED if exposed else DAY_MIN
+    if total >= max(volume.GRID[0][1] * volume.GB, volume.GRID[0][0] * learned):   # lo aceptado, solo si puede cambiar algo
+        learned = max(learned, volume.accepted_max(known() if callable(known) else known).get(pair, 0))
+    over = not learning and total >= max(floor, FACTOR * learned)
+    egressbook.measure("day", pair, [f"{f}x{g}G" for f, g in volume.GRID if total >= max(g * volume.GB, f * learned)], now,
+                       day=total, max=learned, exposed=exposed, verdict="learned" if learning else "told" if over else "short")
+    volume.settle(e, total, learning, now)
+    if not volume.ripe(e, total, over, now) or now - float(e.get("told") or 0) < volume.TELL_EVERY_S:
+        return None
+    e["told"] = round(now)
+    item = volume.item_of(pair, total)
+    return {"kind": "egress_volume", "sev": "med", "set": volume.SET_KEY, "item": item,
+            "detail": tr("{unit} sent {gb} GB in the last 24 h, answers included; its highest day was {top} GB", unit=unit,
+                         gb=round(total / volume.GB, 1), top=round(learned / volume.GB, 2)),
+            "why": tr("a copy of the data leaving slowly looks like this, and so does the first run of a new backup. If it is "
+                      "yours: arx accept (it takes a day of that size as normal)"),
+            "target": {"principal": f"unit:{unit}", "unit": unit, "cgroup": path, "bytes": total, "learned": learned,
+                       "exposed": exposed},
+            "fp_key": f"egress_volume|{item}"}
+
+
+ALL_TRAFFIC = "all"
+
+
 def step(services: dict[str, dict], counters: dict[str, int], st: dict, now: float, hour: int,
-         exposed: set[str]) -> list[dict]:
-    """Una lectura: suma a la ventana de cada servicio y, al cerrarla, aprende o juzga. Devuelve hallazgos."""
+         exposed: set[str], known=()) -> list[dict]:
+    """Una lectura: suma a la ventana de cada servicio y, al cerrarla, aprende o juzga. Devuelve hallazgos. `known`: los
+    días que ya se aceptaron (volume.SET_KEY), o cómo saberlos."""
     findings = []
     prev = st.setdefault("prev", {})
     svcs = st.setdefault("svc", {})
@@ -170,6 +213,9 @@ def step(services: dict[str, dict], counters: dict[str, int], st: dict, now: flo
         window, s["acc"], s["start"] = s["acc"], 0, now
         h = str(hour)
         learned = float(s["hours"].get(h, 0))
+        whole = _day(path, s, window, subject.get("status") == "observing", now, path.rsplit("/", 1)[-1] in exposed, known)
+        if whole:
+            findings.append(whole)
         if subject.get("status") == "observing":
             s["hours"][h] = max(learned, window)
             s["streak"] = 0
@@ -237,7 +283,9 @@ def sweep(now: float | None = None) -> list[dict]:
             exposed = set(noexec.exposed_units())
     except Exception:  # noqa: BLE001
         exposed = set()
-    findings = step(subjects, counters, st, now, datetime.now().hour, exposed)
+    from arx.modules import baseline, volume
+    findings = step(subjects, counters, st, now, datetime.now().hour, exposed,
+                    lambda: ((baseline.load() or {}).get("sets") or {}).get(volume.SET_KEY) or ())
     st["read_at"] = now
     config.write_json(_state_path(), st, soft=True)
     return findings
