@@ -451,7 +451,9 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
         for line in (f"MemoryMax={gate.GATE_MEMORY_MAX_TEXT}", f"TasksMax={gate.GATE_TASKS_MAX}",
                      f"OOMScoreAdjust={gate.GATE_OOM_SCORE}", f"RestartPreventExitStatus={gate.GATE_TAKEN_EXIT}",
                      f"SuccessExitStatus={gate.GATE_TAKEN_EXIT}",
-                     "ReadWritePaths=-/sys/fs/cgroup/system.slice/arx-gate.service"):
+                     "ReadWritePaths=-/sys/fs/cgroup/system.slice/arx-gate.service",
+                     "ReadWritePaths=-/sys/fs/cgroup/system.slice/memory.high -/sys/fs/cgroup/system.slice/memory.max",
+                     "ReadWritePaths=-/sys/fs/cgroup/system.slice/pids.max"):
             self.assertIn(line, g)
         self.assertIn("CAP_SYS_RESOURCE", [x for x in g if x.startswith("CapabilityBoundingSet=")][0])
         self.assertEqual(gate.GATE_MEMORY_MAX, vitals._size(gate.GATE_MEMORY_MAX_TEXT))
@@ -503,6 +505,7 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
         from arx.modules import gate
         k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[])
         with mock.patch.object(gate, "keep_own_limits", lambda *a, **k: ["pids.max=1"]), \
+                mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: ([], [])), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx-gate.service"):
             self.assertEqual(gate._keep_limits(k), ["pids.max=1"])
             self.assertEqual([e["action"] for e in k.events], ["self_limits_restored"])
@@ -928,11 +931,19 @@ class TheLimitsAnAccountAccepts(_Env):
         got = []
         k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[],
                             auth={"unit_limits": {"arx-gate.service": {"MemoryMax": "1G"}}})
+        floors = []
         with mock.patch.object(gate, "keep_own_limits", lambda limits=None, *a, **kw: got.append(limits) or []), \
+                mock.patch.object(selfprotect, "keep_slices", lambda floor, **kw: floors.append(floor) or
+                                  ([], ["system.slice/memory.high=8388608"])), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx-gate.service"):
             gate._keep_limits(k)
         self.assertEqual(got[0]["memory.max"], 1 << 30)
         self.assertEqual(got[0]["pids.max"], gate.GATE_TASKS_MAX)
+        # y los del slice de encima, con lo que necesita Arx (también con lo aceptado), dicho en crítico
+        self.assertEqual(floors[0], selfprotect.arx_floor({"arx-gate.service": {"MemoryMax": "1G"}}))
+        self.assertEqual([e["action"] for e in k.events], ["self_slice_limits_restored"])
+        f = selfprotect.findings(k.events)
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
 
     def test_the_command_says_what_is_wrong_before_asking(self):
         from types import SimpleNamespace as NS

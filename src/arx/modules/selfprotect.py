@@ -8143,6 +8143,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("starving the gate of memory or tasks makes it look hung so that systemd stops it: "
                                   "look at who changed its unit (systemctl set-property, a drop-in)"),
                         "fp_key": f"self_tamper|gate_limits|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_slice_limits_restored":   # el gate repuso los topes del slice de encima
+            what = ", ".join(str(x) for x in (e.get("what") or []))[:200]
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the limits of the slice above Arx's units were below what Arx needs ({what}): put "
+                                     "back", what=what),
+                        "why": tr("a lower limit on the slice above (systemctl set-property system.slice) slows Arx "
+                                  "down as much as one on its own unit: look at who changed it"),
+                        "fp_key": f"self_tamper|slice_limits|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_unit_limits":   # arx protect limits: una cuenta cambió los topes de una unidad de Arx
             lim = e.get("limits") if isinstance(e.get("limits"), dict) else {}
             out.append({"sev": "med", "kind": "self_unlocked",

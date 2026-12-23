@@ -2377,12 +2377,31 @@ def _keep_limits(keeper) -> list[str]:
             getattr(keeper, "unlocked_until", 0.0) > time.time() or \
             selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
         return []
-    restored = keep_own_limits(selfprotect.declared_limits(
-        GATE_LIMITS, (getattr(keeper, "auth", None) or {}).get("unit_limits", {}).get("arx-gate.service")))
-    if restored:
+    accepted = (getattr(keeper, "auth", None) or {}).get("unit_limits") or {}
+    restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")))
+    above = selfprotect.keep_slices(_floor(accepted), control_roots=())[1]
+    if restored or above:
         with keeper.lock:
-            keeper.events.append({"at": time.time(), "action": "self_limits_restored", "what": restored[:8]})
-    return restored
+            if restored:
+                keeper.events.append({"at": time.time(), "action": "self_limits_restored", "what": restored[:8]})
+            if above:
+                keeper.events.append({"at": time.time(), "action": "self_slice_limits_restored", "what": above[:8]})
+    return restored + above
+
+
+_floors: dict = {"at": float("-inf"), "key": None, "floor": {}}
+FLOOR_EVERY_S = 60.0
+
+
+def _floor(accepted: dict) -> dict:
+    """Lo que necesitan las unidades de Arx en los cgroups de encima (selfprotect.arx_floor), calculado como mucho cada
+    FLOOR_EVERY_S o cuando cambian los topes aceptados."""
+    from arx.modules import selfprotect
+    key = json.dumps(accepted, sort_keys=True, default=str)
+    now = time.monotonic()
+    if _floors["key"] != key or not 0 <= now - _floors["at"] < FLOOR_EVERY_S:
+        _floors.update(at=now, key=key, floor=selfprotect.arx_floor(accepted))
+    return _floors["floor"]
 
 
 LIMITS_EVERY_S = 0.5   # cada cuánto mira el gate sus topes y su OOM (un hilo propio: su bucle puede ir frenado)
@@ -3427,9 +3446,11 @@ OOMScoreAdjust={GATE_OOM_SCORE}
 MemoryMin=32M
 MemoryMax={GATE_MEMORY_MAX_TEXT}
 TasksMax={GATE_TASKS_MAX}
-# The limits of its own cgroup, kept: lowered from outside (set-property, a drop-in), it puts back these values each
-# round and says so.
+# The limits of its own cgroup, and those of the slice above that limit Arx too, kept: lowered from outside
+# (set-property, a drop-in), it puts back what Arx needs each round and says so.
 ReadWritePaths=-/sys/fs/cgroup/system.slice/arx-gate.service
+ReadWritePaths=-/sys/fs/cgroup/system.slice/memory.high -/sys/fs/cgroup/system.slice/memory.max
+ReadWritePaths=-/sys/fs/cgroup/system.slice/pids.max
 # It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
 # that a restart or an update of the gate leaves no gap, and the guard of the accounts' code secrets, which stays in the
 # kernel when the gate stops. What ProtectKernelTunables=true does, written out: with it, /sys stays read-only even under
