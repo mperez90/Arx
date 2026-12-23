@@ -791,7 +791,7 @@ class ModGuard:
         return {i for cls, i in self.ids if cls == OBJ_PROG}
 
     def attempts(self) -> list[dict]:
-        out = []
+        out = [] if self.bpf_loads else self.requests()     # con las cargas de BPF, van con ellas (loads)
         for k, v in b.map_items(self.log_fd, 4, LOG_VALUE, limit=MAX_LOG).items():
             b.map_delete(self.log_fd, k)          # leído: fuera (un mapa lleno perdería las siguientes)
             tgid = struct.unpack("<I", k)[0]
@@ -809,7 +809,9 @@ class ModGuard:
             if new > 0:
                 self.seen_denied[tgid] = n
                 out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
-        return out + (self.loads() if self.bpf_loads else self.requests())
+        if self.bpf_loads:
+            out += self.loads()
+        return out
 
     def close(self) -> None:
         for fd in reversed(self.fds + [x for x in getattr(self, "links", []) if x not in self.fds]):
