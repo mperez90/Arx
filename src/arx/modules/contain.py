@@ -48,6 +48,9 @@ SUDO_TS_DIRS = ("/run/sudo/ts", "/var/run/sudo/ts", "/var/lib/sudo/ts", "/var/db
 LINGER_DIR = "/var/lib/systemd/linger"
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\$?$")
 _POWER_EXTRA = ("sudo", "wheel", "admin")
+# what never touches whether the account can get in and administer: the only kinds that may go by default when it is
+# the last administrator or whoever asks (anything else, also a kind added later, is not by default then)
+ACCESS_SAFE = frozenset({"window", "unit", "timer", "ctr", "task", "sudo_cache", "linger"})
 DANGER = {"last_admin": N_("it is the last account that can administer the server: you could lock yourself out"),
           "self": N_("it is your own account: you would lose this session and your way in"),
           "own_session": N_("your current session runs in it: it would freeze under you")}
@@ -116,22 +119,51 @@ def _run_out(argv: list[str]) -> tuple[bool, str]:
     return r.returncode == 0, (r.stdout or "")[:4096]
 
 
+BINDINGS = "arx-bindings.json"
+
+
+def _bindings_path():
+    return config.state_dir() / BINDINGS
+
+
+def bindings() -> dict:
+    d = config.read_json(_bindings_path(), {})
+    return d if isinstance(d, dict) else {}
+
+
+def bind(account: str | None, proc: str = "/proc") -> None:
+    """An Arx account authorized from a session of this server: that session's account (its login identity) is
+    bound to it. Only ever used to protect: an account bound to whoever asks is never contained by default."""
+    if not account or not isinstance(account, str) or account in ("root", "word"):
+        return
+    me = requester(proc)
+    if me.get("loginuid") is None:
+        return
+    try:
+        d = bindings()
+        mine = d.setdefault(account, {})
+        mine[str(me["loginuid"])] = {"user": me.get("user"), "at": int(_now())}
+        config.write_json(_bindings_path(), d)
+    except OSError:
+        pass
+
+
 def chat_requester(account: str | None) -> dict:
-    """Who asks from a chat: the Arx account bound to it, as the server knows it (its account of the same name and the
-    login identities its change windows were opened from)."""
-    me = {"user": None, "loginuid": None, "ip": None, "loginuids": []}
+    """Who asks from a chat: the Arx account bound to it, as the server knows it: the system accounts bound to that
+    Arx account (from where it authorized on this server) and the login identities its change windows were opened
+    from. Never by its name. `bound`: whether Arx knows any (if not, the chat asks)."""
+    me = {"user": None, "loginuid": None, "ip": None, "loginuids": [], "bound": False}
     if not account:
         return me
-    try:
-        me["user"] = pwd.getpwnam(account).pw_name
-    except KeyError:
-        pass
+    uids = {int(u) for u in (bindings().get(account) or {}) if str(u).isdigit()}
     try:
         from arx.modules import actionlog
-        me["loginuids"] = sorted({w["loginuid"] for w in actionlog._gate_windows()
-                                  if w.get("account") == account and type(w.get("loginuid")) is int})
+        uids |= {w["loginuid"] for w in actionlog._gate_windows()
+                 if w.get("account") == account and type(w.get("loginuid")) is int}
     except Exception:  # noqa: BLE001
         pass
+    me["loginuids"] = sorted(uids)
+    me["bound"] = bool(uids)
     return me
 
 
@@ -279,10 +311,56 @@ def _groups_of_acct(name: str, gid: int) -> list[str]:
     return out
 
 
-def _gets_in(user: str, sshd: dict | None) -> bool:
-    """Can this account still get in today, as sshd is really set (sshd -T: AllowUsers, DenyUsers, PermitRootLogin,
-    passwords): by a key it has, or by its password where a password alone is enough. Without sshd here, its password
-    on the console."""
+def _sshd_for(user: str, addr: str | None) -> dict | None:
+    """What sshd would apply to this account coming from `addr` (sshd -T -C user=…,host=…,addr=…: its Match blocks
+    too); without it, the global settings."""
+    from arx.modules import users
+    exe = runcmd.tool("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
+    base = users.sshd_settings()
+    if not exe or base is None or not NAME_RE.fullmatch(user):
+        return base
+    a = addr if addr and re.fullmatch(r"[0-9a-fA-F:.]{2,45}", addr) else "127.0.0.1"
+    ok, out = _run_out([exe, "-T", "-C", f"user={user},host=localhost,addr={a}"])
+    if not ok or not out.strip():
+        return base
+    pairs = [(ln.strip().partition(" ")[0].lower(), ln.strip().partition(" ")[2].strip())
+             for ln in out.split("\n") if ln.strip()]
+    d = users._sshd_parse(pairs)
+    for k, v in pairs:     # what _sshd_parse does not keep and decides whether a key gets in
+        if k in ("pubkeyauthentication", "permitrootlogin", "passwordauthentication",
+                 "kbdinteractiveauthentication", "authenticationmethods"):
+            d[k] = v
+    merged = {**base, **{k: (v.lower() if isinstance(v, str) and k not in ("authorizedkeysfile",
+                                                                         "authorizedkeyscommand") else v)
+                         for k, v in d.items()}}
+    return merged
+
+
+def _key_lets_in(k: dict) -> bool:
+    """A key that gives a shell: no forced command, not «restrict», not tied to an origin (from=) Arx cannot vouch for."""
+    opts = set(k.get("options") or [])
+    return not k.get("forced") and "restrict" not in opts and not k.get("from")
+
+
+def _sudo_works(user: str, pw_ok: bool) -> bool:
+    """Can it administer once in: root itself, or sudo that gives root without a password, or with one it has."""
+    if user == "root":
+        return True
+    from arx.modules import users
+    try:
+        out = users.sudo_list(user)
+    except Exception:  # noqa: BLE001
+        return False
+    grants = users.sudo_grants(out) if out else []
+    roots = [g for g in grants if g.get("root")]
+    return any(g.get("nopasswd") for g in roots) or (bool(roots) and pw_ok)
+
+
+def _gets_in(user: str, sshd: dict | None | str = "auto", addr: str | None = None) -> bool:
+    """Can this account still get in today AND administer, as sshd is really set for it (sshd -T -C: its Match blocks,
+    AllowUsers, DenyUsers, PermitRootLogin, PubkeyAuthentication, passwords): by a key that gives a shell, or by its
+    password where a password alone is enough; and once in, root itself or a sudo that works (without a password, or
+    with one it has). Without sshd here, its password on the console."""
     from arx.modules import users
     from arx.modules.response import accounts_lock
     fields = accounts_lock._shadow_entry(user)
@@ -295,29 +373,43 @@ def _gets_in(user: str, sshd: dict | None) -> bool:
         p = pwd.getpwnam(user)
     except KeyError:
         return False
+    if sshd == "auto":
+        sshd = _sshd_for(user, addr)
     if sshd is None:
-        return pw_ok
+        return pw_ok and _sudo_works(user, pw_ok)
     if not users.ssh_lets_in(user, _groups_of_acct(user, p.pw_gid), sshd):
         return False
-    acc = {"name": user, "uid": p.pw_uid, "gid": p.pw_gid, "home": p.pw_dir, "shell": p.pw_shell}
-    try:
-        if users.authorized_keys(acc, sshd):
-            return True
-    except Exception:  # noqa: BLE001 - its keys could not be read: they do not count
-        pass
-    return pw_ok and users.ssh_password_alone(user, sshd)
+    root_keys_ok = not (user == "root" and sshd.get("permitrootlogin") in ("no", "forced-commands-only"))
+    by_key = False
+    if sshd.get("pubkeyauthentication", "yes") != "no" and root_keys_ok:
+        acc = {"name": user, "uid": p.pw_uid, "gid": p.pw_gid, "home": p.pw_dir, "shell": p.pw_shell}
+        try:
+            by_key = any(_key_lets_in(k) for k in users.authorized_keys(acc, sshd))
+        except Exception:  # noqa: BLE001 - its keys could not be read: they do not count
+            by_key = False
+    by_pw = pw_ok and users.ssh_password_alone(user, sshd)
+    return (by_key or by_pw) and _sudo_works(user, pw_ok)
 
 
 def _last_admin(name: str) -> bool:
     """Would containing `name` leave nobody who administers and can still get in? Unknown counts as yes."""
-    from arx.modules import users
     from arx.modules.response import accounts_lock
     try:
         admins = set(accounts_lock._admin_accounts())
-        sshd = users.sshd_settings()
     except Exception:  # noqa: BLE001
         return True
-    return name in admins and not any(_gets_in(a, sshd) for a in sorted(admins - {name}))
+    return name in admins and not any(_gets_in(a, "auto", _last_origin(a)) for a in sorted(admins - {name}))
+
+
+def _last_origin(user: str) -> str | None:
+    """Where that account logged in from last (for sshd's Match blocks by address)."""
+    from arx.modules import users
+    try:
+        es = (users.merge_logins(users.journal_logins(ORIGIN_DAYS), users.wtmp_logins()) or {}).get(user) or []
+    except Exception:  # noqa: BLE001
+        return None
+    es = sorted(es, key=lambda e: -float(e.get("t") or 0))
+    return str(es[0].get("origin") or "") or None if es else None
 
 
 PROCS_MAX = 50000
@@ -494,8 +586,11 @@ def _launched(name: str, notes: list) -> list[dict]:
             if kind == "unit" and not (unit.endswith((".service", ".scope")) and _live(unit)):
                 continue
             prev = out.get(f"{kind}:{unit}")
-            if prev is None or (prev["certainty"] != actionlog.STRONG and sure == actionlog.STRONG):
-                out[f"{kind}:{unit}"] = {"kind": kind, "unit": unit, "certainty": sure}
+            made = what in ("service_run", "service_create")
+            if prev is None or (prev["certainty"] != actionlog.STRONG and sure == actionlog.STRONG) or \
+                    (made and not prev.get("made")):
+                out[f"{kind}:{unit}"] = {"kind": kind, "unit": unit, "certainty": sure,
+                                         "made": made or bool((prev or {}).get("made"))}
         elif what == "task_create" and str(o.get("path") or "").startswith("/etc/cron.d/"):
             out[f"task:{o['path']}"] = {"kind": "task", "path": o["path"], "certainty": sure}
         elif str(o.get("path") or "") in SHARED_TASKS:
@@ -521,8 +616,37 @@ def _launched(name: str, notes: list) -> list[dict]:
             it.update(default=False, text=it["text"] + " · " + tr("weak: only if you name it"))
         if x["kind"] in ("unit", "timer") and _packaged_unit(x["unit"]):
             it.update(default=False, text=it["text"] + " · " + tr("a unit of a package: only if you name it"))
+        elif x["kind"] in ("unit", "timer") and not x.get("made"):
+            # it only enabled it: the unit may be the company's; who created it is said, and it is not by default
+            by, when = _creator_of(x["unit"], name)
+            it.update(default=False, text=tr("{unit}: it enabled it; created by {who} on {when}: only if you name it",
+                                             unit=printable(x["unit"]), who=printable(by), when=when))
         items.append(it)
     return items
+
+
+def _creator_of(unit: str, name: str) -> tuple[str, str]:
+    """Who created a unit, as the action log says (or the owner and date of its file, or «before Arx»)."""
+    from arx.modules import actionlog
+    try:
+        made = [a for a in actionlog.read(None, what=("service_create", "service_run"))
+                if _unit_name((a.get("object") or {}).get("unit")) == unit]
+    except Exception:  # noqa: BLE001
+        made = []
+    if made:
+        a = made[0]
+        return str((a.get("who") or {}).get("user") or "?"), str((a.get("when") or {}).get("at") or "?")[:10]
+    for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"):
+        try:
+            st = os.lstat(f"{d}/{unit}")
+        except OSError:
+            continue
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            owner = str(st.st_uid)
+        return owner, time.strftime("%Y-%m-%d", time.gmtime(st.st_mtime))
+    return tr("someone before Arx"), "?"
 
 
 def _transient_units_near(t: float, slack: float = 30.0) -> list[str]:
@@ -696,6 +820,8 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
         it.update(available=False, why_not=why_service, default=False)
     elif myself:
         it.update(danger="own_session", default=False)
+    elif last_admin:   # with lock, keys and groups: never by default for the last administrator
+        it.update(danger="last_admin", default=False)
     items.append(it)
     it = _item("lock", "lock", tr("lock its password and expire the account (no entry by password or by SSH key)"))
     if serves:
@@ -775,6 +901,11 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
         if myself:
             it["danger"] = "own_session"
         items.append(it)
+    if last_admin or myself:
+        # the last word: whatever could close its way in is not by default (also a kind added later)
+        for i in items:
+            if i["default"] and i["kind"] not in ACCESS_SAFE:
+                i.update(default=False, danger=i["danger"] or ("last_admin" if last_admin else "self"))
     if last_admin:
         out["notes"].append(tr(DANGER["last_admin"]))
     if myself:
@@ -812,11 +943,31 @@ def _finding(name: str, item: dict, stamp: str, by: str) -> dict:
             "target": {"user": name}}
 
 
-def _register(finding: dict, revert: dict) -> str:
-    """In the block registry (what `arx undo` lists and undoes), by the fingerprint of this item."""
+def _register(finding: dict, revert: dict, intent: str | None = None) -> str:
+    """In the block registry (what `arx undo` lists and undoes), by the fingerprint of this item; it takes the place
+    of its intention, if there was one."""
     from arx.modules.response import blocking, policy
-    blocking.register_block(finding, revert, ttl_min=None)
+    blocking.register_block(finding, revert, ttl_min=None, **({"replaces": intent} if intent else {}))
     return policy.fingerprint(finding)
+
+
+def _intended(finding: dict, revert: dict, do) -> tuple[bool, str | None]:
+    """The intention on the disk BEFORE the step (how to undo it, if Arx dies in the middle; reconcile_intents looks at
+    it after a restart), then the step, then the registry in its place. (done, fingerprint). Without room on the disk
+    for the intention, the step is not done."""
+    from arx.modules.response import intents, policy
+    intent = policy._intend_block(finding, revert)
+    if intent is None:
+        return False, None
+    try:
+        ok = bool(do())
+    except Exception:
+        intents._drop_intent(intent)
+        raise
+    if not ok:
+        intents._drop_intent(intent)
+        return False, None
+    return True, _register(finding, revert, intent)
 
 
 def _run(argv: list[str]) -> tuple[bool, str]:
@@ -839,20 +990,30 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
         res.update(ok=bool(r.get("ok")), done=tr("the change window is closed") if r.get("closed") else
                    tr("its change window was already closed (another one, if open, is not its own)"))
     elif k == "freeze":
-        rv = {"tool": "user_freeze", "uid": uid, "slice": f"user.slice/user-{uid}.slice"}
+        # the sessions that exist now, never the slice (a login born later must not be born frozen)
+        rv = {"tool": "user_freeze", "uid": uid, "scopes": actuators.REGISTRY["user_freeze"].scopes_of(uid)}
+        if not rv["scopes"] and not item.get("outside"):
+            res.update(ok=True, done=tr("it has no session now: nothing to freeze"))
+            return res
         already = actuators.REGISTRY["user_freeze"].applied({}, rv)[0] is True
-        ok = already or actuators.REGISTRY["user_freeze"].apply(rv)
         fps = []
-        if ok and not already:      # frozen before (by someone else): thawing it is not ours to do
-            fps.append(_register(f, rv))
+        if already:                 # frozen before (by someone else): thawing it is not ours to do
+            ok = True
+        else:
+            ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["user_freeze"].apply(rv))
+            if fp:
+                fps.append(fp)
         for exe, procs in (item.get("outside") or {}).items():
             pids = [int(p) for p, _b in procs if not _stopped_now(int(p))]   # what was already stopped stays so
             births = {str(p): b for p, b in procs if isinstance(b, int)}
-            stopped = [p for p in pids if _stop(p, births.get(str(p)))]
-            if stopped:
+            if not pids:
+                continue
+            f2 = dict(f, fp_key=f"{f['fp_key']}|{exe}")
+            done2, fp2 = _intended(f2, {"tool": "sigstop", "pids": pids, "exe": exe, "births": births},
+                                   lambda pids=pids: [p for p in pids if _stop(p, births.get(str(p)))])
+            if fp2:
                 ok = True
-                f2 = dict(f, fp_key=f"{f['fp_key']}|{exe}")
-                fps.append(_register(f2, {"tool": "sigstop", "pids": stopped, "exe": exe, "births": births}))
+                fps.append(fp2)
         res.update(ok=ok, undo=fps, done=tr("frozen: nothing it runs moves until it is thawed (arx undo)"))
     elif k == "lock":
         # checked again now: between the plan and this, another administrator may have been contained
@@ -870,8 +1031,8 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
                    tr("could not move {path}", path=item["path"]))
     elif k == "group":
         rv = {"tool": "gpasswd", "user": name, "uid": uid, "group": item["group"]}
-        ok = actuators.REGISTRY["gpasswd"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("out of {group}", group=item["group"]))
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["gpasswd"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("out of {group}", group=item["group"]))
     elif k == "sudoers":
         kept = quarantine.quarantine_file(item["path"], restorable=True, persistence=True)
         ok = bool(kept)
@@ -904,20 +1065,20 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
         if _frozen_now(item["cgroup"]):     # paused before: unpausing it is not ours to do
             res.update(ok=True, done=tr("it was already paused"))
             return res
-        ok = freezer._freeze_container(item["cgroup"], True)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("paused"))
+        ok, fp = _intended(f, rv, lambda: freezer._freeze_container(item["cgroup"], True))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("paused"))
     elif k == "unit":
         rv = {"tool": "unit_freeze", "unit": item["unit"]}
         if actuators.REGISTRY["unit_freeze"].applied({}, rv)[0] is True:
             res.update(ok=True, done=tr("it was already frozen"))
             return res
-        ok = actuators.REGISTRY["unit_freeze"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("frozen") if ok else
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["unit_freeze"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("frozen") if ok else
                    tr("could not freeze {unit}", unit=item["unit"]))
     elif k == "timer":
         rv = {"tool": "unit_stop", "unit": item["unit"]}
-        ok = actuators.REGISTRY["unit_stop"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("stopped") if ok else
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["unit_stop"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("stopped") if ok else
                    tr("could not stop {unit}", unit=item["unit"]))
     elif k == "task":
         kept = quarantine.quarantine_file(item["path"], restorable=True, persistence=True)
@@ -927,8 +1088,8 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
                    tr("could not move {path}", path=item["path"]))
     elif k == "linger":
         rv = {"tool": "linger", "user": name, "uid": uid}
-        ok = actuators.REGISTRY["linger"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("linger off"))
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["linger"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("linger off"))
     elif k == "kill":
         closed, alive = accounts_lock._close_sessions(uid)
         res.update(ok=not alive, done=tr("{n} process(es) ended, {m} still alive", n=len(closed), m=len(alive)))
@@ -968,7 +1129,8 @@ def apply(pl: dict, items: list[dict], by: str, cfg: dict | None = None, now: fl
     d[name] = rec
     done = []
     for item in items:
-        entry = {"id": item["id"], "text": item["text"], "ok": None, "undo": None, "done": "…", "stamp": stamp}
+        entry = {"id": item["id"], "text": item["text"], "ok": None, "undo": None, "done": "…", "stamp": stamp,
+                 "expect": _expected(name, item, stamp, by)}
         rec["items"].append(entry)
         _save(d)                         # the intention, before the step
         try:
@@ -1008,6 +1170,71 @@ def _refresh_gate() -> None:
         vitals.swallowed("contain._refresh_gate", _err)
 
 
+def _expected(name: str, item: dict, stamp: str, by: str) -> dict:
+    """What a step leaves behind if it gets done, to find it after a cut: the fingerprints it registers, and for the
+    rest, what to look at (the path, the address)."""
+    from arx.modules.response import policy
+    f = _finding(name, item, stamp, by)
+    fps = [policy.fingerprint(f)]
+    for exe in (item.get("outside") or {}):
+        fps.append(policy.fingerprint(dict(f, fp_key=f"{f['fp_key']}|{exe}")))
+    return {"fps": fps, **({"path": item["path"]} if item.get("path") else {}),
+            **({"ip": item["ip"]} if item.get("ip") else {})}
+
+
+def _settle_cut(name: str, it: dict, by: str) -> tuple[bool | None, str]:
+    """A step whose result never got written (the order died after its intention): what the real state says. (True:
+    undone or nothing had been done; None: it cannot be told, it stays in the record, said)."""
+    from arx.modules.response import accounts_lock, blocking, intents, quarantine
+    try:
+        intents.reconcile_intents()      # an intention of a step that was done becomes its block, or goes
+    except Exception as _err:  # noqa: BLE001
+        from arx.modules import vitals
+        vitals.swallowed("contain._settle_cut", _err)
+    exp = it.get("expect") or {}
+    blocks = {b.get("fp"): b for b in blocking._load_blocks()}
+    hits = [fp for fp in exp.get("fps") or [] if fp in blocks]
+    if hits:
+        msgs = [blocking.unblock(fp, by=by, exact=True) for fp in hits]
+        return all(ok for ok, _m in msgs), "; ".join(m for _ok, m in msgs)
+    kind = it["id"].split(":", 1)[0]
+    if kind == "lock":
+        st = accounts_lock._shadow_state(name)
+        if st is None:
+            return None, tr("its lock could not be checked: look at it (arx undo)")
+        if st[0]:
+            msg = accounts_lock.unlock_account(name) or ""
+            return not blocking.revert_failed(msg), msg
+        return True, tr("it had not been locked")
+    if kind == "origin" and exp.get("ip"):
+        ok, msg = blocking.unblock(exp["ip"], by=by)
+        return True, msg if ok else tr("its address had not been blocked")
+    if kind in ("keys", "sudoers", "task") and exp.get("path"):
+        if os.path.lexists(exp["path"]):
+            return True, tr("{path} is in its place", path=exp["path"])
+        q = _quarantined(exp["path"])
+        if q:
+            msg = quarantine.restore_quarantined(q) or ""
+            return msg.startswith(tr("restored")), msg
+        return None, tr("{path} is not in its place and Arx does not find it in the vault: look at arx undo",
+                        path=exp["path"])
+    if kind in ("sudo_cache", "kill", "window"):
+        return True, tr("nothing to undo")
+    return True, tr("it had not been done")
+
+
+def _quarantined(path: str) -> str | None:
+    """The newest copy of `path` in the vault (its quarantine id), or None."""
+    from arx.modules.response import quarantine
+    try:
+        entries = quarantine.list_quarantine()
+    except Exception:  # noqa: BLE001
+        return None
+    mine = [e for e in entries or [] if e.get("origin") == path and not e.get("hash_only")]
+    mine.sort(key=lambda e: str(e.get("at") or ""))
+    return str(mine[-1].get("id")) if mine and mine[-1].get("id") else None
+
+
 def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
     """Put back what is still in force of the containments of `name`. A sudoers file comes back only if sudo still
     parses with it; what could not be undone stays in the record (another --undo tries it again)."""
@@ -1019,6 +1246,12 @@ def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
         return out
     left = []
     for it in reversed(rec.get("items") or []):
+        if it.get("ok") is None:     # an intention without its result: the real state decides
+            ok, msg = _settle_cut(name, it, by)
+            out.append((it["id"], bool(ok), msg))
+            if not ok:
+                left.append(it)
+            continue
         undos = [u for u in it.get("undo") or [] if u]
         failed = []
         for u in undos:
@@ -1136,6 +1369,7 @@ def cli(name: str, do_apply: bool = False, items: str | None = None, yes: bool =
     who = authorize("decide", f"users contain {name} " + ",".join(i["id"] for i in todo)) if authorize else "root"
     if not who:
         return 1
+    bind(who if isinstance(who, str) else None)
     rep = apply(pl, todo, who if isinstance(who, str) else "root", cfg)
     for d in rep["done"]:
         print(("  ✓ " if d["ok"] else "  ⚠ ") + f"{d['id']}: {printable(str(d.get('done') or ''))}")
@@ -1175,19 +1409,27 @@ def _chat_lines(items: list[dict], marks: bool = True) -> list[str]:
     return out
 
 
-def telegram(name: str, code: str | None, by: str, cfg: dict | None = None) -> str:
+def telegram(name: str, code: str | None, by: str, cfg: dict | None = None, not_mine: bool = False) -> str:
     """`/contain <account>`: the plan; with the code (checked by the caller), the default items applied. Who asks is
-    the Arx account bound to the chat, as the server knows it: its own account is said and never by default."""
-    pl = plan(name, cfg, me=chat_requester(by))
+    the Arx account bound to the chat, as the server knows it: its own accounts are said and never by default; if Arx
+    knows none, it asks (`notmine` says that one is not)."""
+    account = by.partition(":")[2] if by.startswith("telegram:") else (None if by == "telegram" else by)
+    me = chat_requester(account)
+    pl = plan(name, cfg, me=me)
     if pl.get("refusal"):
         return preview_text(pl)
+    ask = "" if me["bound"] or not_mine else "\n" + tr(
+        "Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not "
+        "yours, add  notmine  at the end:  /contain {name} <code> notmine", name=name)
     if code is None:
         head = tr("▸ Arx: containing {name} would do this (nothing has been changed):", name=printable(name))
         return "\n".join([head] + _chat_lines(pl["items"]) + ["", tr(
             "[x] is applied with  /contain {name} <code>  (the code of your authenticator). The details, choosing items "
-            "and what could lock you out, only on the server:  arx users contain {name}", name=name)])
+            "and what could lock you out, only on the server:  arx users contain {name}", name=name)]) + ask
     if (cfg or {}).get("observe_only"):
         return tr("Arx is in its test mode (observe_only): it applies nothing.")
+    if ask:
+        return tr("Nothing was changed.") + ask
     todo, _problems = chosen(pl, None)
     rep = apply(pl, todo, by, cfg)
     ok = [x for x in rep["done"] if x["ok"]]

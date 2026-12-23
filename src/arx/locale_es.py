@@ -11571,8 +11571,6 @@ ES = {
         "{user} de vuelta en el grupo {group}",
     "linger back on for {user}":
         "linger otra vez encendido para {user}",
-    "Usage: /contain <account> [<6-digit code>]":
-        "Uso: /contener <cuenta> [<código de 6 dígitos>]",
     "a flood of small actions is how someone tries to bury an intrusion: look at what that account did (arx users actions)":
         "una inundación de acciones pequeñas es como alguien intenta enterrar una intrusión: mira qué hizo esa cuenta (arx users actions)",
     "size cap of the account action log (MiB): past it, the low-value lines go first, then what reached its retention":
@@ -11883,4 +11881,28 @@ ES = {
         "alguien que administra este servidor",
     "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
         "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
+    "it has no session now: nothing to freeze":
+        "no tiene ninguna sesión ahora: nada que congelar",
+    "its lock could not be checked: look at it (arx undo)":
+        "no se pudo comprobar su bloqueo: míralo (arx undo)",
+    "it had not been locked":
+        "no se había bloqueado",
+    "its address had not been blocked":
+        "su dirección no se había bloqueado",
+    "{path} is in its place":
+        "{path} está en su sitio",
+    "{path} is not in its place and Arx does not find it in the vault: look at arx undo":
+        "{path} no está en su sitio y Arx no lo encuentra en la bóveda: mira arx undo",
+    "nothing to undo":
+        "nada que deshacer",
+    "it had not been done":
+        "no se había hecho",
+    "{unit}: it enabled it; created by {who} on {when}: only if you name it":
+        "{unit}: la activó; la creó {who} el {when}: solo si la nombras",
+    "someone before Arx":
+        "alguien antes de Arx",
+    "Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not yours, add  notmine  at the end:  /contain {name} <code> notmine":
+        "Arx no sabe qué cuentas de este servidor son tuyas (ninguna ligada a tu cuenta de Arx). Si {name} no es tuya, añade  ajena  al final:  /contener {name} <código> ajena",
+    "Usage: /contain <account> [<6-digit code> [notmine]]":
+        "Uso: /contener <cuenta> [<código de 6 dígitos> [ajena]]",
 }

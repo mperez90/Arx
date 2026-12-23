@@ -146,7 +146,7 @@ class Plan(Isolated):
         self.assertEqual(by["group:sudo"]["danger"], "last_admin")
         self.assertEqual(by["keys:/home/alice/.ssh/authorized_keys"]["danger"], "last_admin")
         self.assertEqual(by["sudoers:/etc/sudoers.d/90-alice"]["danger"], "last_admin")
-        self.assertIsNone(by["group:docker"]["danger"])
+        self.assertEqual(by["freeze"]["danger"], "last_admin")
         self.assertNotIn("lock", self.ids(pl, True))
         self.assertTrue(any("última cuenta" in n for n in pl["notes"]))
 
@@ -172,7 +172,8 @@ class Plan(Isolated):
         text = contain.preview_text(self.plan())
         self.assertIn("no se ha cambiado nada", text)
         self.assertIn("[ ] lock", text)
-        self.assertIn("[x] group:docker", text)
+        self.assertIn("[x] linger", text)
+        self.assertIn("[ ] group:docker", text)          # the last administrator: only what never touches its door
         self.assertIn("--accept-lockout", text)
         self.assertIn("no se puede deshacer", text)
         self.assertEqual(self.recorded, [])
@@ -217,8 +218,10 @@ class Applying(Isolated):
                               side_effect=lambda p, **k: self.calls.append(("quarantine", p)) or kept),
             mock.patch.object(quarantine, "restore_quarantined",
                               side_effect=lambda q: self.calls.append(("restore", q)) or "restaurado"),
+            mock.patch.object(actuators.REGISTRY["user_freeze"], "scopes_of",
+                              return_value=["user.slice/user-1001.slice/session-3.scope"]),
             mock.patch.object(actuators.REGISTRY["user_freeze"], "apply",
-                              side_effect=lambda rv: self.calls.append(("freeze", rv["slice"])) or True),
+                              side_effect=lambda rv: self.calls.append(("freeze", rv["uid"])) or True),
             mock.patch.object(actuators.REGISTRY["gpasswd"], "apply",
                               side_effect=lambda rv: self.calls.append(("gpasswd", rv["group"])) or True),
             mock.patch.object(actuators.REGISTRY["linger"], "apply",
@@ -292,26 +295,38 @@ class Applying(Isolated):
 
 # ── the new tools ────────────────────────────────────────────────────────────
 class Tools(Isolated):
-    def test_the_user_slice_freezes_and_thaws(self):
+    def test_only_the_sessions_of_now_freeze_never_the_slice(self):
         from arx.modules.response import freezer
         fs = os.path.join(self.d, "cg")
-        os.makedirs(os.path.join(fs, "user.slice", "user-1001.slice"))
-        Path(fs, "user.slice", "user-1001.slice", "cgroup.freeze").write_text("0")
-        for other in (("user.slice", "user-0.slice"), ("system.slice",)):    # they exist: nothing but the slice
+        sl = os.path.join(fs, "user.slice", "user-1001.slice")
+        for d in ("session-3.scope", "user@1001.service", "session-9.scope"):
+            os.makedirs(os.path.join(sl, d))
+            Path(sl, d, "cgroup.freeze").write_text("0")
+        Path(sl, "cgroup.freeze").write_text("0")
+        for other in (("user.slice", "user-0.slice"), ("system.slice",)):
             os.makedirs(os.path.join(fs, *other), exist_ok=True)
             Path(fs, *other, "cgroup.freeze").write_text("0")
         a = actuators.REGISTRY["user_freeze"]
-        rv = {"tool": "user_freeze", "uid": 1001, "slice": "user.slice/user-1001.slice"}
         with mock.patch.object(freezer, "CGROUP_FS", fs):
+            scopes = a.scopes_of(1001)
+            self.assertEqual(scopes, ["user.slice/user-1001.slice/session-3.scope",
+                                      "user.slice/user-1001.slice/session-9.scope",
+                                      "user.slice/user-1001.slice/user@1001.service"])
+            rv = {"tool": "user_freeze", "uid": 1001, "scopes": scopes}
             self.assertTrue(a.apply(rv))
             self.assertEqual(a.applied({}, rv)[0], True)
+            self.assertEqual(Path(sl, "cgroup.freeze").read_text(), "0")        # the slice: a new login is not frozen
             self.assertIn("1001", a.revert(rv))
-            self.assertEqual(Path(fs, "user.slice", "user-1001.slice", "cgroup.freeze").read_text(), "0")
-            for bad in ({**rv, "uid": 0, "slice": "user.slice/user-0.slice"}, {**rv, "slice": "system.slice"},
-                        {**rv, "slice": "user.slice/user-1001.slice/../../system.slice"}):
-                self.assertFalse(a.apply(bad))     # never the system's processes
+            self.assertEqual(Path(sl, "session-3.scope", "cgroup.freeze").read_text(), "0")
+            for bad in ({**rv, "uid": 0}, {**rv, "scopes": ["system.slice"]},
+                        {**rv, "scopes": ["user.slice/user-1001.slice"]},
+                        {**rv, "scopes": ["user.slice/user-1002.slice/session-1.scope"]},
+                        {**rv, "scopes": ["user.slice/user-1001.slice/user@1002.service"]},
+                        {**rv, "scopes": ["user.slice/user-1001.slice/../../system.slice"]}, {**rv, "scopes": []}):
+                self.assertFalse(a.apply(bad), bad)     # never the system's processes, nor another account's
             self.assertEqual(Path(fs, "system.slice", "cgroup.freeze").read_text(), "0")
             self.assertEqual(Path(fs, "user.slice", "user-0.slice", "cgroup.freeze").read_text(), "0")
+            self.assertEqual(Path(sl, "cgroup.freeze").read_text(), "0")
 
     def test_gpasswd_only_for_that_same_account(self):
         a = actuators.REGISTRY["gpasswd"]
@@ -422,6 +437,14 @@ class Command(Isolated):
 
 
 class Telegram(Isolated):
+    def setUp(self):
+        super().setUp()
+        contain.config.write_json(contain._bindings_path(), {"ana": {"1000": {"user": "admin"}}})   # ana is admin
+        from arx.modules import telegram
+        p = mock.patch.object(telegram, "_by", return_value="telegram:ana")
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_the_plan_then_with_the_code(self):
         from arx.modules import response, telegram
         with mock.patch.object(response, "record"):
@@ -452,7 +475,7 @@ class Telegram(Isolated):
             ids = [i["id"] for i in ap.call_args.args[1]]
             self.assertNotIn("lock", ids)
             self.assertNotIn("kill", ids)
-            self.assertIn("freeze", ids)
+            self.assertNotIn("freeze", ids)                 # I1: frozen, a new login of it would hang
             ap.reset_mock()
             text = contain.telegram("alice", "123456", "ana", {"observe_only": True})
             ap.assert_not_called()
@@ -631,7 +654,7 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         from arx.modules import actionlog
         born = os.stat(os.path.join(self.cg, "system.slice", "run-u55.service")).st_ctime
         rows = self.acts(("service_run", "strong", {"unit": "job1"}, T0),
-                         ("service_enable", "weak", {"unit": "web.service"}, T0),
+                         ("service_enable", "strong", {"unit": "web.service"}, T0),
                          ("service_enable", "strong", {"unit": "backup.timer"}, T0),
                          ("service_create", "strong", {"unit": "gone.service"}, T0),     # not running: nothing
                          ("service_run", "strong", {"unit": None}, born),
@@ -644,24 +667,41 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         self.assertEqual(set(items), {"unit:job1.service", "unit:web.service", "timer:backup.timer",
                                       "unit:run-u55.service", "task:/etc/cron.d/x"})
         self.assertTrue(items["unit:job1.service"]["default"])
-        self.assertFalse(items["unit:web.service"]["default"])            # weak, and a package's unit
+        self.assertFalse(items["unit:web.service"]["default"])            # a package's unit, even if strong
         self.assertFalse(items["unit:run-u55.service"]["default"])        # systemd-run without --unit: by when
-        self.assertTrue(items["timer:backup.timer"]["default"])
+        self.assertFalse(items["timer:backup.timer"]["default"])           # it only enabled it (I4)
         self.assertTrue(items["task:/etc/cron.d/x"]["default"])
         self.assertEqual(len(notes), 1)
         self.assertIn("crontabs/root", notes[0])
+
+    def test_what_it_only_enabled_is_named_with_who_created_it(self):
+        from arx.modules import actionlog
+        rows = self.acts(("service_enable", "strong", {"unit": "job1"}, T0))
+        made = [{"what": "service_create", "who": {"user": "ana"}, "object": {"unit": "job1.service"},
+                 "when": {"at": "2026-06-01T10:00:00Z"}}]
+        with mock.patch.object(actionlog, "read", side_effect=lambda acct=None, since=None, what=():
+                               rows if acct else made), \
+                mock.patch.object(contain, "_packaged_unit", return_value=False):
+            items = {i["id"]: i for i in contain._launched("mallory", [])}
+        it = items["unit:job1.service"]
+        self.assertFalse(it["default"])
+        self.assertIn("ana", it["text"])
+        self.assertIn("2026-06-01", it["text"])
 
     def test_the_unit_tools_never_touch_arx_systemd_or_sshd(self):
         from arx.modules.response import freezer
         a = actuators.REGISTRY["unit_freeze"]
         Path(self.cg, "system.slice", "job1.service", "cgroup.freeze").write_text("0")
-        for bad in ("arx.service", "systemd-journald.service", "ssh.service", "../user.slice", "job1.service/../x"):
-            os.makedirs(os.path.join(self.cg, "system.slice", bad.replace("/", "_")), exist_ok=True)
+        for bad in ("arx.service", "systemd-journald.service", "ssh.service"):
+            os.makedirs(os.path.join(self.cg, "system.slice", bad), exist_ok=True)
+            Path(self.cg, "system.slice", bad, "cgroup.freeze").write_text("0")    # they exist: never touched
         with mock.patch.object(freezer, "CGROUP_FS", self.cg):
             self.assertTrue(a.apply({"unit": "job1.service"}))
             self.assertEqual(Path(self.cg, "system.slice", "job1.service", "cgroup.freeze").read_text(), "1")
             for bad in ("arx.service", "systemd-journald.service", "ssh.service", "../user.slice"):
                 self.assertFalse(a.apply({"unit": bad}), bad)
+            for bad in ("arx.service", "systemd-journald.service", "ssh.service"):
+                self.assertEqual(Path(self.cg, "system.slice", bad, "cgroup.freeze").read_text(), "0")
             self.assertIn("job1", a.revert({"unit": "job1.service"}))
         t = actuators.REGISTRY["unit_stop"]
         with mock.patch("arx.runcmd.tool", return_value="/usr/bin/systemctl"), \
@@ -669,6 +709,56 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
             self.assertTrue(t.apply({"unit": "backup.timer"}))
             self.assertFalse(t.apply({"unit": "web.service"}))          # only timers
         self.assertEqual(run.call_args.args[0], ["systemctl", "stop", "backup.timer"])
+
+
+class TheLastAdministratorKeepsItsDoor(Isolated):
+    """I1: walk EVERY item that goes by default when the account is the last administrator (or whoever asks), from
+    every channel, and prove that afterwards a way in that administers is still there. A kind added later that is not
+    declared harmless for access cannot go by default, so this also covers what comes later."""
+
+    def setUp(self):
+        super().setUp()
+        self.last_admin = True
+        self.launched = [contain._item("unit", "unit:x.service", "x", unit="x.service"),
+                         contain._item("timer", "timer:y.timer", "y", unit="y.timer"),
+                         contain._item("task", "task:/etc/cron.d/z", "z", path="/etc/cron.d/z"),
+                         contain._item("brandnew", "brandnew:1", "a kind that does not exist yet")]
+
+    def doors_after(self, items):
+        """What the door of the account needs, after applying `items` with every tool recorded."""
+        touched = set()
+        for p in (mock.patch.object(accounts_lock, "_lock_account", side_effect=lambda *a, **k:
+                                    touched.add("lock") or (True, "")),
+                  mock.patch.object(quarantine, "quarantine_file", side_effect=lambda p, **k:
+                                    touched.add("keys" if "authorized_keys" in p else
+                                                "sudoers" if "sudoers" in p else "file") or None),
+                  mock.patch.object(accounts_lock, "_block_origin", side_effect=lambda *a, **k:
+                                    touched.add("origin") or ""),
+                  mock.patch.object(accounts_lock, "_close_sessions", side_effect=lambda uid:
+                                    touched.add("kill") or ([], [])),
+                  mock.patch.object(contain, "_refresh_gate"),
+                  mock.patch.object(contain, "_run", return_value=(True, ""))):
+            p.start()
+            self.addCleanup(p.stop)
+        for tool in ("user_freeze", "gpasswd", "linger", "unit_freeze", "unit_stop"):
+            p = mock.patch.object(actuators.REGISTRY[tool], "apply", side_effect=lambda rv, t=tool:
+                                  touched.add(t) or True)
+            p.start()
+            self.addCleanup(p.stop)
+        contain.apply(self.pl, items, "m", {}, now=T0)
+        return touched
+
+    def test_every_default_item_from_the_server_and_from_the_chat(self):
+        for me in ({"user": "admin", "loginuid": 1000, "ip": None}, {"user": None, "loginuid": None, "ip": None}):
+            self.pl = contain.plan("alice", {}, me=me, now=T0)
+            todo, _ = contain.chosen(self.pl, None)
+            self.assertTrue({i["kind"] for i in todo} <= contain.ACCESS_SAFE, [i["id"] for i in todo])
+            self.assertNotIn("brandnew", [i["kind"] for i in todo])
+            touched = self.doors_after(todo)
+            # what the way in of the last administrator rests on is untouched: password, keys, groups, sudo rules,
+            # its sessions, where it logs in from, its processes
+            self.assertFalse(touched & {"lock", "keys", "gpasswd", "sudoers", "user_freeze", "origin", "kill"},
+                             touched)
 
 
 class SudoAsSudoSaysIt(unittest.TestCase):
@@ -703,13 +793,47 @@ class SudoAsSudoSaysIt(unittest.TestCase):
 class LastWayIn(unittest.TestCase):
     """C3: the last administrator, as sshd is really set, checked again when it is applied."""
 
-    def gets_in(self, user, sshd, shadow, keys=()):
+    def gets_in(self, user, sshd, shadow, keys=(), sudo_ok=True):
         from arx.modules import users
         with mock.patch.object(accounts_lock, "_shadow_entry", return_value=shadow), \
                 mock.patch("pwd.getpwnam", side_effect=fake_pw), \
                 mock.patch.object(users, "read_groups", return_value={}), \
-                mock.patch.object(users, "authorized_keys", return_value=list(keys)):
+                mock.patch.object(users, "authorized_keys", return_value=list(keys)), \
+                mock.patch.object(contain, "_sudo_works", return_value=sudo_ok):
             return contain._gets_in(user, sshd)
+
+    def test_keys_that_give_no_shell_or_that_sshd_does_not_take_are_no_door(self):
+        shadow = ["admin", "!", "", "", "", "", "", "", ""]
+        on = {"passwordauthentication": "no"}
+        for k in ({"fingerprint": "f", "forced": True}, {"fingerprint": "f", "options": ["restrict"]},
+                  {"fingerprint": "f", "from": "10.9.9.9"}):
+            self.assertFalse(self.gets_in("admin", on, shadow, keys=[k]), k)
+        self.assertTrue(self.gets_in("admin", on, shadow, keys=[{"fingerprint": "f"}]))
+        self.assertFalse(self.gets_in("admin", {"pubkeyauthentication": "no"}, shadow, keys=[{"fingerprint": "f"}]))
+        self.assertFalse(self.gets_in("root", {"permitrootlogin": "forced-commands-only"},
+                                      ["root", "!", "", "", "", "", "", "", ""], keys=[{"fingerprint": "f"}]))
+
+    def test_in_but_unable_to_administer_is_no_door(self):
+        shadow = ["admin", "!", "", "", "", "", "", "", ""]
+        self.assertFalse(self.gets_in("admin", {}, shadow, keys=[{"fingerprint": "f"}], sudo_ok=False))
+        from arx.modules import users
+        with mock.patch.object(users, "sudo_list", return_value="x"), \
+                mock.patch.object(users, "sudo_grants", return_value=[{"root": True, "nopasswd": False}]):
+            self.assertFalse(contain._sudo_works("admin", pw_ok=False))     # it asks for a password it does not have
+            self.assertTrue(contain._sudo_works("admin", pw_ok=True))
+        with mock.patch.object(users, "sudo_list", return_value="x"), \
+                mock.patch.object(users, "sudo_grants", return_value=[{"root": True, "nopasswd": True}]):
+            self.assertTrue(contain._sudo_works("admin", pw_ok=False))
+
+    def test_the_match_blocks_of_that_account(self):
+        from arx.modules import users
+        with mock.patch("arx.runcmd.tool", return_value="/usr/sbin/sshd"), \
+                mock.patch.object(users, "sshd_settings", return_value={"passwordauthentication": "yes"}), \
+                mock.patch.object(contain, "_run_out", return_value=(True, "passwordauthentication no\n"
+                                                                            "pubkeyauthentication no\n")) as run:
+            d = contain._sshd_for("admin", "198.51.100.4")
+        self.assertEqual(run.call_args.args[0][-2:], ["-C", "user=admin,host=localhost,addr=198.51.100.4"])
+        self.assertEqual((d["passwordauthentication"], d["pubkeyauthentication"]), ("no", "no"))
 
     def test_root_with_keys_but_no_ssh_login_is_no_way_in(self):
         shadow = ["root", "!", "", "", "", "", "", "", ""]
@@ -743,6 +867,13 @@ class SecondRound(Isolated):
         pl = self.plan(me={"user": "admin", "loginuid": 1000, "ip": "198.51.100.1"})
         self.assertNotIn("origin:198.51.100.1", self.ids(pl))
 
+    def test_an_address_other_accounts_used_is_not_by_default(self):
+        self.shared = {"203.0.113.9": ["admin"]}
+        pl = self.plan()
+        it = {i["id"]: i for i in pl["items"]}["origin:203.0.113.9"]
+        self.assertFalse(it["default"])
+        self.assertIn("admin", it["text"])
+
     def test_the_last_admin_is_checked_again_when_it_is_locked(self):
         pl = self.plan()
         self.last_admin = True        # between the plan and the apply, the other administrator was contained
@@ -750,6 +881,29 @@ class SecondRound(Isolated):
             rep = contain.apply(pl, [i for i in pl["items"] if i["kind"] == "lock"], "m", {}, now=T0)
         lk.assert_not_called()
         self.assertFalse(rep["done"][0]["ok"])
+
+    def test_without_a_binding_the_chat_asks_and_changes_nothing(self):
+        from arx.modules import response
+        with mock.patch.object(response, "record"), mock.patch.object(contain, "apply") as ap:
+            text = contain.telegram("alice", "123456", "nadie", {})
+            ap.assert_not_called()
+            self.assertIn("ajena", text)
+            contain.telegram("alice", "123456", "nadie", {}, not_mine=True)
+            ap.assert_called_once()
+
+    def test_the_binding_is_by_the_session_never_by_the_name(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "self"))
+        Path(d, "self", "loginuid").write_text("1001")
+        with mock.patch("pwd.getpwuid", return_value=fake_pw("alice")), \
+                mock.patch.object(contain, "_session_ip", return_value=None):
+            contain.bind("mauricio", proc=d)
+        me = contain.chat_requester("mauricio")
+        self.assertEqual((me["loginuids"], me["bound"]), ([1001], True))
+        self.assertEqual(contain.chat_requester("alice")["loginuids"], [])     # same name as an account: nothing
+        pl = contain.plan("alice", {}, me=me, now=T0)
+        self.assertEqual({i["id"]: i for i in pl["items"]}["lock"]["danger"], "self")
 
     def test_in_the_chat_your_own_account_is_marked(self):
         from arx.modules import actionlog
@@ -831,10 +985,58 @@ class SecondRoundApplying(Applying):
                 mock.patch.object(contain, "_stopped_now", side_effect=lambda pid: pid == 4242), \
                 mock.patch.object(contain, "_stop", side_effect=lambda pid, b: self.calls.append(("stop", pid)) or True):
             rep = contain.apply(pl, [fz], "m", {}, now=T0)
-        self.assertNotIn(("freeze", "user.slice/user-1001.slice"), self.calls)   # frozen before: not ours
+        self.assertNotIn(("freeze", 1001), self.calls)   # frozen before: not ours
         self.assertEqual([c for c in self.calls if c[0] == "stop"], [("stop", 4243)])
         self.assertNotIn("user_freeze", [b["revert"]["tool"] for b in blocking._load_blocks()])
         self.assertTrue(rep["done"][0]["ok"])
+
+
+class AfterACut(SecondRoundApplying):
+    """I3: a step whose result never got written: the real state decides, and the record stays until it is settled."""
+
+    def test_the_intention_of_each_tool_is_on_the_disk_before_it_acts(self):
+        from arx.modules.response import intents
+        pl = self.plan()
+        seen = []
+
+        def apply_and_die(rv):
+            seen.append(len(intents._load_intents()))
+            raise SystemExit
+        with mock.patch.object(actuators.REGISTRY["gpasswd"], "apply", side_effect=apply_and_die):
+            with self.assertRaises(SystemExit):
+                contain.apply(pl, [i for i in pl["items"] if i["id"] == "group:sudo"], "m", {}, now=T0)
+        self.assertEqual(seen, [1])                     # its intention was already there
+
+    def test_undo_settles_by_the_real_state(self):
+        pl = self.plan()
+        stamp = "20270115T080000Z"
+        items = {i["id"]: i for i in pl["items"]}
+        rec = {"uid": 1001, "stamp": stamp, "items": [
+            {"id": "lock", "ok": None, "undo": None, "stamp": stamp,
+             "expect": contain._expected("alice", items["lock"], stamp, "m")},
+            {"id": "group:sudo", "ok": None, "undo": None, "stamp": stamp,
+             "expect": contain._expected("alice", items["group:sudo"], stamp, "m")},
+            {"id": "keys:/home/alice/.ssh/authorized_keys", "ok": None, "undo": None, "stamp": stamp,
+             "expect": contain._expected("alice", items["keys:/home/alice/.ssh/authorized_keys"], stamp, "m")}]}
+        contain._save({"alice": rec})
+        # the group step was done before the cut: its block is in the registry
+        f = contain._finding("alice", items["group:sudo"], stamp, "m")
+        contain._register(f, {"tool": "gpasswd", "user": "alice", "uid": 1001, "group": "sudo"})
+        with mock.patch.object(accounts_lock, "_shadow_state", return_value=(True, "1")), \
+                mock.patch.object(accounts_lock, "unlock_account", side_effect=lambda u: self.calls.append(("unlock", u))
+                                  or "usermod -U"), \
+                mock.patch.object(blocking, "unblock", side_effect=lambda q, **k: self.calls.append(("unblock", q))
+                                  or (True, "ok")), \
+                mock.patch.object(quarantine, "list_quarantine", return_value=[]), \
+                mock.patch("os.path.lexists", return_value=False):
+            out = dict((i, ok) for i, ok, _m in contain.undo_all("alice", "m"))
+        self.assertTrue(out["lock"])
+        self.assertIn(("unlock", "alice"), self.calls)
+        self.assertTrue(out["group:sudo"])
+        from arx.modules.response import policy
+        self.assertIn(("unblock", policy.fingerprint(f)), self.calls)
+        self.assertFalse(out["keys:/home/alice/.ssh/authorized_keys"])        # cannot be told: it stays, said
+        self.assertEqual([x["id"] for x in contain.load()["alice"]["items"]], ["keys:/home/alice/.ssh/authorized_keys"])
 
 
 class OwnProcessesAndRequester(unittest.TestCase):
