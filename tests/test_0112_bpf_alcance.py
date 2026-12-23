@@ -238,8 +238,14 @@ def sweep() -> tuple[list, list]:
     koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff()})
     for hook in kbrake.HOOKS:
         run(f"kbrake {hook}", lambda h=hook: kbrake.program(h, koff, 3, 4, 5, 6))
-    for hook in ("read", "load"):
-        run(f"modguard {hook}", lambda h=hook: modguard.load_program(h, koff, 3, 4))
+    # los registros de la llamada (kexec_load y kexec_file_load), por arquitectura, o sin poder leerlos; con y sin loginuid
+    regs = [None] + [{"nr": 64, "nr_size": size, "load_nr": load, "load_flags": 80, "load_segs": 96, "file_nr": file,
+                      "file_flags": 88} for size, load, file in ((8, 246, 320), (4, 104, 294))]
+    for lu, kexec in ((lu, k) for lu in (8, None) for k in regs):
+        moff = {"arg": AnyOff(), "loginuid": lu, "kexec": kexec}
+        for hook in ("read", "load"):
+            run(f"modguard {hook} loginuid={lu} kexec={kexec}", lambda h=hook, o=moff: modguard.load_program(h, o, 3, 4))
+        run(f"modguard request loginuid={lu}", lambda o=moff: modguard.request_program(o, 3, 4))
     run("modguard bpf", lambda: modguard.bpf_program(koff, 3, 4, 5))
     run("modguard bpf con cargas", lambda: modguard.bpf_program(koff, 3, 4, 5, 6, AnyFds(), 7, 8))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
