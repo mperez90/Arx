@@ -7,7 +7,9 @@ intentos cada 15 minutos, para siempre, son ~40 % al año de acertar un código 
 
 Aquí el estado es de cada (cuenta, canal): un canal no bloquea a otro. Dentro de un canal:
 
-  · los FREE primeros fallos seguidos no esperan (un dedo torpe);
+  · los FREE primeros fallos seguidos no esperan (un dedo torpe). Los que ya se gastaron por otro camino de la misma
+    cuenta cuentan aquí (free_spent): son FREE por cuenta, no por contador. La espera sigue siendo de cada canal: solo
+    empieza con un fallo suyo, y lo que pase en otro la adelanta (BASE_S), nunca la alarga;
   · cada fallo más dobla la espera: 30 s, 1, 2, 4, 8 min… hasta CAP_S. Nunca un bloqueo fijo: pasada la espera se
     prueba otra vez, y un acierto acaba la racha;
   · no más de WINDOW_MAX fallos en WINDOW_DAYS días, se acierte entre medias o no (NIST SP 800-63B §5.2.2: como mucho
@@ -85,8 +87,24 @@ def blocked(entry: dict | None, now: float, hard: bool = True) -> tuple[str, int
     return None
 
 
-def fail(entry: dict, now: float) -> int:
-    """Apunta un fallo en `entry` (lo modifica). Devuelve la espera que empieza, en segundos."""
+def free_spent(others, now: float) -> int:
+    """Cuántos de los FREE se gastaron ya en `others` (los demás contadores de la cuenta que los comparten): los fallos de
+    sus rachas de hoy y de ayer. Más atrás no cuentan: una racha que nadie acabó no los quita para siempre."""
+    first, n = _day(now - DAY_S), 0
+    for e in others:
+        if not isinstance(e, dict):
+            continue
+        try:
+            streak = max(0, int(e.get("streak") or 0))
+        except (TypeError, ValueError):
+            continue
+        n += min(streak, sum(v for d, v in _window(e, now).items() if d >= first))
+    return min(FREE, n)
+
+
+def fail(entry: dict, now: float, spent: int = 0) -> int:
+    """Apunta un fallo en `entry` (lo modifica). Devuelve la espera que empieza, en segundos. `spent`: los intentos libres
+    que ya se gastaron por otro camino de la misma cuenta (free_spent)."""
     try:
         streak = max(0, int(entry.get("streak") or 0)) + 1
     except (TypeError, ValueError):
@@ -94,7 +112,7 @@ def fail(entry: dict, now: float) -> int:
     days = _window(entry, now)
     today = _day(now)
     days[today] = days.get(today, 0) + 1
-    wait = wait_after(streak)
+    wait = wait_after(streak) or (BASE_S if streak + spent > FREE else 0)
     entry.update(streak=streak, until=now + wait if wait else 0, days=days)
     return wait
 

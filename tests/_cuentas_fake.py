@@ -236,9 +236,13 @@ class _Gate(unittest.TestCase):
         config.write_json(path, d)
 
     def serving(self, did, pid=CLI):
-        """Mientras dura, `pid` es la orden que atiende a ese equipo (arx remote serve --device)."""
+        """Mientras dura, `pid` es la orden que atiende a ese equipo (arx remote serve --device), en su sesión de SSH."""
         argv = ["/usr/bin/env", "python3", "/usr/lib/arx/arx.pyz", "remote", "serve", "--device", did]
-        return mock.patch.object(selfprotect, "_arx_argv", lambda p: argv if p == pid else None)
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.multiple(selfprotect, _arx_argv=lambda p: argv if p == pid else None,
+                                                  _in_remote_session=lambda p: p == pid))
+        patches.enter_context(mock.patch.object(selfprotect.Keeper, "_peer_is", lambda k, p: p == pid))
+        return patches
 
     def by_hand(self, fn):
         """Un cambio de accounts.json hecho a mano, sin pasar por ninguna cuenta."""

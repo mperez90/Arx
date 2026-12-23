@@ -476,7 +476,7 @@ def _mem_spend(name: str, counter: int) -> None:
     box[key] = max(int(box.get(key, -1)), int(counter))
 
 
-def _mem_fail(name: str, channel: str, now: float, saved: bool) -> None:
+def _mem_fail(name: str, channel: str, now: float, saved: bool, a: dict) -> None:
     """Un fallo que el disco no aceptó se recuerda aquí; si el disco lo aceptó, manda el disco (y lo de aquí sobra:
     así `arx account reopen` reabre de verdad también en el proceso del guardián)."""
     box, key = _MEM["fails"], (_ident(name), channel)
@@ -485,7 +485,11 @@ def _mem_fail(name: str, channel: str, now: float, saved: bool) -> None:
         return
     if key not in box and len(box) >= MEM_MAX:
         box.pop(next(iter(box)))
-    throttle.fail(box.setdefault(key, {}), now)
+    e = box.setdefault(key, {})
+    # los intentos libres de la cuenta, con los que ya están apuntados en el disco
+    others = {**{c: x for c, x in (a.get("throttle") or {}).items() if c != channel},
+              **{f"mem|{c}": x for (who, c), x in box.items() if who == key[0] and c not in CHANNELS}}
+    throttle.fail(e, now, _free_spent(others, channel, e, now))
 
 
 def _mem_blocked(name: str, channel: str, now: float) -> tuple[str, int] | None:
@@ -530,16 +534,27 @@ def _entry(a: dict, channel: str) -> dict:
     return e
 
 
-def _note_failure(name: str, channel: str, e: dict, now: float) -> list[tuple]:
+def _free_spent(box: dict, channel: str, mine: dict, now: float) -> int:
+    """Los intentos libres de una cuenta (`box`: sus contadores) que ya se gastaron por otro camino. Los comparten la
+    terminal, los equipos de `arx remote` y los canales que no se reconocen: una misma orden del servidor puede pasar por
+    los tres. Telegram y la consola, que atiende el guardián, llevan los suyos aparte."""
+    if channel in CHANNELS:
+        return 0
+    return throttle.free_spent([e for c, e in box.items() if e is not mine and c not in CHANNELS], now)
+
+
+def _note_failure(name: str, channel: str, a: dict, now: float) -> list[tuple]:
     """Apunta un fallo. Devuelve lo que hay que registrar y avisar (fuera del cerrojo)."""
-    wait = throttle.fail(e, now)
+    e = _entry(a, channel)
+    waited = bool(e.get("until"))
+    wait = throttle.fail(e, now, _free_spent(a["throttle"], channel, e, now))
     out = []
     if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
         out.append(("account_channel_closed", "crit",
                     tr("account {name}: {n} failed attempts through {channel} in {d} days; that channel is closed for "
                        "it until someone reopens it on the server", name=name, n=throttle.WINDOW_MAX, channel=channel,
                        d=throttle.WINDOW_DAYS), True))
-    elif wait and e.get("streak") in (throttle.FREE + 1, throttle.FREE + 6):   # la primera espera y la máxima
+    elif wait and (not waited or e["streak"] == throttle.FREE + 6):   # la primera espera y la máxima
         out.append(("account_locked_out", "high",
                     tr("account {name}: {n} failed attempts in a row through {channel}; next try in {t}", name=name,
                        n=e.get("streak"), channel=channel, t=_wait_text(wait)), False))
@@ -603,7 +618,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
             return USED_TEXT()
         failed = counter is None
         if failed:
-            notes = _note_failure(name, channel, e, now)
+            notes = _note_failure(name, channel, a, now)
         else:
             a["totp_counter"] = counter
             _mem_spend(name, counter)                 # gastado en este proceso, se pueda apuntar en disco o no
@@ -613,7 +628,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
                 a["status"] = "active"
         saved = _persist(d)
         if failed:
-            _mem_fail(name, channel, now, saved)
+            _mem_fail(name, channel, now, saved, a)
     if failed:
         _tell(name, channel, notes)
         return tr("wrong or already used code")
@@ -1966,8 +1981,8 @@ def _auth_failed(name: str, channel: str, now: float, count: bool = True) -> Non
             d = load()
             a = d["accounts"].get(name)
             if a:
-                notes = _note_failure(name, channel, _entry(a, channel), now)
-                _mem_fail(name, channel, now, _persist(d))
+                notes = _note_failure(name, channel, a, now)
+                _mem_fail(name, channel, now, _persist(d), a)
     _record("account_auth_failed", "high", tr("account {name}: failed authentication through {channel}", name=name,
                                               channel=channel), account=name, channel=channel)
     _tell(name, channel, notes)
@@ -2008,10 +2023,10 @@ def _signature_ok(name: str, sig, challenge: dict | None, perm: str | None, now:
             if a.get("status") == "pending":
                 a["status"] = "active"
         else:
-            notes = _note_failure(name, channel, _entry(a, channel), now)
+            notes = _note_failure(name, channel, a, now)
         saved = _persist(d)
         if not ok:
-            _mem_fail(name, channel, now, saved)
+            _mem_fail(name, channel, now, saved, a)
     _tell(name, channel, notes)
     return ok and saved          # un desafío cuyo uso no quedó apuntado no vale: falla cerrado
 
@@ -2421,8 +2436,8 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         with lock:
             if a is None:
                 return "denied", {"wait": 0}
-            _box, e = entry(a)
-            wait = throttle.fail(e, now)
+            box, e = entry(a)
+            wait = throttle.fail(e, now, _free_spent(box, channel, e, now))
             if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
                 return "denied", {"wait": wait, "closed_now": True}
             return "denied", {"wait": wait}

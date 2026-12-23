@@ -1172,11 +1172,47 @@ def _said_channel(req: dict) -> str:
 
 
 def _serves_device(pid, did: str) -> bool:
-    """¿Ese proceso es la orden que atiende a ese equipo de `arx remote`? (el programa de Arx con «remote serve --device
-    <id>», como lo lanza la orden forzada de su llave en authorized_keys)."""
+    """¿Ese proceso es la orden que atiende a ese equipo de `arx remote`? El programa de Arx con «remote serve --device
+    <id>», como lo lanza la orden forzada de su llave en authorized_keys, y dentro de una sesión de la cuenta de `arx
+    remote` en el sshd del sistema."""
     argv = (_arx_argv(pid) if isinstance(pid, int) and pid > 0 else None) or []
     want = ["remote", "serve", "--device", did]
-    return any(argv[i:i + len(want)] == want for i in range(len(argv)))
+    return any(argv[i:i + len(want)] == want for i in range(len(argv))) and _in_remote_session(pid)
+
+
+SESSION_DEPTH = 12   # la orden, sudo (y su monitor, con use_pty), la shell de la cuenta y el sshd de la sesión, con margen
+
+
+def _in_remote_session(pid) -> bool:
+    """¿Cuelga ese proceso de una sesión SSH de la cuenta de `arx remote`? Sube por sus padres hasta el primer sshd: tiene
+    que correr con esa cuenta y ser, él o los sshd de los que cuelga sin nada en medio, el del sistema (procid.protected:
+    el fichero que corre es el de su ruta, que solo escribe root, y el de su paquete, intacto; sin paquete, el de su
+    unidad). El nombre solo dice qué procesos mirar."""
+    from arx.modules import procid, remote
+    import pwd
+    try:
+        uid = pwd.getpwnam(remote.ACCOUNT).pw_uid
+    except KeyError:
+        return False
+    session = False
+    for _ in range(SESSION_DEPTH):
+        st = _stat(pid)
+        pid = st[0] if st else 0
+        if pid <= 1:
+            return False
+        exe = procid.running_exe(pid) or ""
+        if os.path.basename(exe.removesuffix(" (deleted)")) not in procid.SSHD_FAMILY:
+            if session:
+                return False
+            continue
+        if not session:
+            who = procid._status(pid)
+            if who is None or who["uid"][:2] != [uid, uid]:
+                return False
+            session = True
+        if procid.protected(None, pid) in procid.SSHD_FAMILY:
+            return True
+    return False
 
 
 def _looks_like_arx(pid: int, unit: str) -> bool:
@@ -5321,7 +5357,7 @@ class Keeper:
         if getattr(self, "_tl", None) is None:
             self._tl = threading.local()
         pidfd = _peer_pidfd(c, pid)
-        self._tl.peer = (pid, pidfd)
+        self._tl.peer = (pid, pidfd, c)
         try:
             self._handle_request(c, pid)
         finally:
@@ -5335,6 +5371,20 @@ class Keeper:
     def _peer_pidfd_of(self, pid):
         peer = getattr(getattr(self, "_tl", None), "peer", None)
         return peer[1] if peer and peer[0] == pid else None
+
+    def _peer_is(self, pid) -> bool:
+        """¿La conexión que se atiende es de ese proceso, y sigue siendo él? El único sitio donde se decide para los papeles
+        que un proceso tiene por lo que es (la orden que atiende a un equipo: _channel). Se pregunta DESPUÉS de mirar en
+        /proc quién es: con el pidfd de la conexión vivo, lo leído con ese número era suyo."""
+        import signal as _signal
+        peer = getattr(getattr(self, "_tl", None), "peer", None)
+        if not peer or peer[0] != pid or peer[1] is None:
+            return False
+        try:
+            _signal.pidfd_send_signal(peer[1], 0)
+        except (OSError, AttributeError):
+            return False
+        return True
 
     def _handle_request(self, c: socket.socket, pid) -> None:
         # gatefix (revisión): sin copiar lo leído en cada trozo (bytearray) y con un plazo para TODA la petición, no
@@ -5748,9 +5798,10 @@ class Keeper:
     def _channel(self, req: dict, pid) -> str:
         """Por qué canal viene un intento. Lo decide el gate por el proceso que pregunta, no por lo que diga: Telegram y la
         consola, solo del guardián comprobado; un equipo de `arx remote`, si está dado de alta para esa cuenta en la lista
-        que el gate da por buena y lo pide el guardián o la orden que atiende a ese equipo (`arx remote serve --device`,
-        que lanza sshd, no el guardián). La terminal del servidor es la de cualquier otro. Lo que no cuadra va al contador
-        de los no reconocidos, aparte de los demás: llenarlo no cierra ningún otro."""
+        que el gate da por buena y lo pide el guardián o la orden que atiende a ese equipo (`arx remote serve --device`, en
+        una sesión de la cuenta de `arx remote` del sshd del sistema: _serves_device). La terminal del servidor es la de
+        cualquier otro. Lo que no cuadra va al contador de los no reconocidos, aparte de los demás: llenarlo no cierra
+        ningún otro."""
         from arx import accounts
         said = accounts.channel_of(req.get("channel"))
         if said in (accounts.LOCAL, accounts.UNKNOWN):
@@ -5759,7 +5810,8 @@ class Keeper:
             return said if is_service_now(pid) else accounts.UNKNOWN
         if said not in self._remote_channels(str(req.get("account") or "")[:32]):
             return accounts.UNKNOWN
-        return said if _serves_device(pid, said.split(":", 1)[1]) or is_service_now(pid) else accounts.UNKNOWN
+        own = _serves_device(pid, said.split(":", 1)[1]) and self._peer_is(pid)
+        return said if own or is_service_now(pid) else accounts.UNKNOWN
 
     def _tidy_fails(self) -> bool:
         """Los fallos anotados en canales que no son de los de su cuenta, al contador de los no reconocidos. Sin saber aún

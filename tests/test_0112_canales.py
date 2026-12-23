@@ -12,11 +12,11 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from _cuentas_fake import CLI, GUARD, KEY, _Accounts, _Gate  # noqa: E402
+from _cuentas_fake import CLI, GUARD, KEY, T0, _Accounts, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402
 
 from arx import accounts, config, throttle, tpmseal  # noqa: E402
-from arx.modules import canaryops, netguard, remote, selfprotect  # noqa: E402
+from arx.modules import canaryops, netguard, procid, remote, selfprotect  # noqa: E402
 
 DEV, OTHER = "0a1b2c3d", "11223344"
 RELAY = 3333
@@ -91,7 +91,7 @@ class TheGateDecidesTheChannel(_Gate):
 
     def test_the_command_is_recognised_whole(self):
         def argv(*a):
-            return mock.patch.object(selfprotect, "_arx_argv", lambda pid: list(a))
+            return mock.patch.multiple(selfprotect, _arx_argv=lambda pid: list(a), _in_remote_session=lambda pid: True)
         with argv("python3", "/usr/lib/arx/arx.pyz", "remote", "serve", "--device", DEV):
             self.assertTrue(selfprotect._serves_device(CLI, DEV))
             self.assertFalse(selfprotect._serves_device(CLI, OTHER))
@@ -101,6 +101,39 @@ class TheGateDecidesTheChannel(_Gate):
                 self.assertFalse(selfprotect._serves_device(CLI, DEV), other)
         with mock.patch.object(selfprotect, "_arx_argv", lambda pid: None):
             self.assertFalse(selfprotect._serves_device(CLI, DEV))
+        with argv("python3", "/usr/lib/arx/arx.pyz", "remote", "serve", "--device", DEV), \
+                mock.patch.object(selfprotect, "_in_remote_session", lambda pid: False):
+            self.assertFalse(selfprotect._serves_device(CLI, DEV))
+
+    def test_the_connection_has_to_be_of_that_process(self):
+        """Quién es se mira en /proc por su número; que la conexión sea suya, con el pidfd de la conexión, después."""
+        said, order = "remote:" + DEV, []
+        with self.serving(DEV):
+            serves = selfprotect._serves_device
+            with mock.patch.object(selfprotect, "_serves_device", lambda *a: order.append("who") or serves(*a)), \
+                    mock.patch.object(selfprotect.Keeper, "_peer_is", lambda k, p: order.append("peer")):
+                self.assertEqual(self.channel(said), accounts.UNKNOWN)
+        self.assertEqual(order, ["who", "peer"])
+
+        def sent(fd, sig):
+            if fd != 9:
+                raise ProcessLookupError(fd)
+        with mock.patch("signal.pidfd_send_signal", sent, create=True):
+            for peer, want in ((None, False), ((CLI, 9, None), True), ((CLI, 8, None), False), ((CLI, None, None), False),
+                               ((GUARD, 9, None), False)):
+                self.k._tl = mock.Mock(peer=peer)
+                self.assertIs(self.k._peer_is(CLI), want, peer)
+        with mock.patch("signal.pidfd_send_signal", mock.Mock(side_effect=AttributeError), create=True):
+            self.k._tl = mock.Mock(peer=(CLI, 9, None))
+            self.assertFalse(self.k._peer_is(CLI))
+
+    def test_the_socket_of_the_connection_is_at_hand_while_it_is_answered(self):
+        seen = []
+        with mock.patch.object(selfprotect.Keeper, "_handle_request", lambda k, c, pid: seen.append((k._tl.peer, c, pid))):
+            self.ask({"op": "status"})
+        peer, c, pid = seen[0]
+        self.assertEqual((peer[0], pid), (CLI, CLI))
+        self.assertIs(peer[2], c)
 
     def test_the_channels_it_does_not_know_share_one_count_with_the_limit(self):
         whys = [self.by_code("mperez", "operate", f"remote:{i:08x}", "000000")["why"] for i in range(40)]
@@ -172,6 +205,63 @@ class TheGateDecidesTheChannel(_Gate):
         ok, why = accounts.reopen("mperez", accounts.UNKNOWN)
         self.assertTrue(ok, why)
         self.assertNotIn(accounts.UNKNOWN, self.fails())
+
+
+@_fakeproc.isolated
+class TheSessionOfADevice(unittest.TestCase):
+    """De quién cuelga la orden de un equipo: una sesión de la cuenta de `arx remote` en el sshd del sistema."""
+    SSHD, SESSION, UID = "/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", 990
+
+    def seen(self, procs, good, pid=CLI, uid=UID):
+        """`procs`: {pid: (padre, ejecutable, cuenta)}; `good`: los que son el sshd del sistema."""
+        def protected(exe, p, **kw):
+            self.assertEqual((exe, kw), (None, {}), "el proceso, con la prueba de su paquete")
+            return os.path.basename(procs[p][1].removesuffix(" (deleted)")) if p in good else None
+
+        def account(name):
+            if uid is None:
+                raise KeyError(name)
+            return mock.Mock(pw_uid=uid)
+        with mock.patch.object(selfprotect, "_stat", lambda p: (procs[p][0], 0) if p in procs else None), \
+                mock.patch.multiple(procid, running_exe=lambda p: procs[p][1] if p in procs else None,
+                                    protected=protected,
+                                    _status=lambda p: {"uid": [procs[p][2]] * 4} if p in procs else None), \
+                mock.patch("pwd.getpwnam", account):
+            return selfprotect._in_remote_session(pid)
+
+    def chain(self, session=SESSION, who=UID, listener=SSHD):
+        return {CLI: (50, "/usr/bin/python3.13", 0), 50: (49, "/usr/bin/sudo", 0), 49: (48, "/usr/bin/sudo", 0),
+                48: (47, "/usr/bin/dash", self.UID), 47: (46, session, who), 46: (45, session, 0),
+                45: (1, listener, 0)}
+
+    def test_a_session_of_the_account(self):
+        self.assertTrue(self.seen(self.chain(), {47, 46, 45}))
+        self.assertTrue(self.seen(self.chain(self.SSHD), {47, 46, 45}), "OpenSSH de antes de 9.8")
+        gone = self.chain(self.SESSION + " (deleted)")
+        self.assertTrue(self.seen(gone, {47}), "actualizado con la sesión abierta: lo decide procid")
+        orphan = {**self.chain(), 46: (1, self.SESSION, 0)}
+        self.assertTrue(self.seen(orphan, {47, 46}), "el que escucha se reinició")
+
+    def test_one_that_is_not_of_a_package_through_the_one_that_listens(self):
+        own = self.chain("/usr/local/libexec/sshd-session", listener="/usr/local/sbin/sshd")
+        self.assertTrue(self.seen(own, {45}))
+        self.assertFalse(self.seen(own, set()))
+        self.assertFalse(self.seen({**own, 46: (44, "/usr/bin/bash", 0), 44: (45, self.SESSION, 0)}, {44, 45}),
+                         "con algo en medio no es de ese sshd")
+
+    def test_a_session_of_another_account(self):
+        self.assertFalse(self.seen(self.chain(who=0), {47, 46, 45}))
+        self.assertFalse(self.seen(self.chain(who=1000), {47, 46, 45}))
+        under = {**self.chain(), 48: (40, "/usr/bin/su", 0), 40: (39, self.SESSION, 0), 39: (45, self.SESSION, 0)}
+        self.assertFalse(self.seen(under, {39, 40, 45}))
+
+    def test_without_ssh(self):
+        self.assertFalse(self.seen({CLI: (50, "/usr/bin/python3.13", 0), 50: (1, "/usr/bin/bash", 0)}, set()))
+        self.assertFalse(self.seen({}, set()))
+        self.assertFalse(self.seen(self.chain(), set()), "se llama sshd y no lo es")
+        self.assertFalse(self.seen(self.chain(), {47, 46, 45}, uid=None), "sin la cuenta de arx remote")
+        loop = {CLI: (50, "/usr/bin/bash", 0), 50: (CLI, "/usr/bin/bash", 0)}
+        self.assertFalse(self.seen(loop, set()))
 
 
 @_fakeproc.isolated
@@ -256,6 +346,137 @@ class TheCountsOfBefore(_Gate):
         e = {"streak": 1, "until": 0, "days": {day: 1}}
         k._merge_auth({"fails": {"mperez": {"remote:" + DEV: e, "otro": e}}})
         self.assertEqual(set(k.auth["fails"]["mperez"]), {"remote:" + DEV, accounts.UNKNOWN})
+
+
+@_fakeproc.isolated
+class TheFreeTriesAreOfTheAccount(_Gate):
+    """Los intentos que no esperan son de la cuenta: los comparten la terminal, sus equipos y los canales que no se
+    reconocen. La espera es de cada canal y empieza con un fallo suyo."""
+    def setUp(self):
+        super().setUp()
+        self.enrol(DEV, "mperez")
+        self.assertTrue(accounts.bind_channel("telegram", "luis")[0])
+        self.start()
+
+    def bad(self, channel, name="mperez", code="000000"):
+        return self.ask({"op": "authorize", "account": name, "perm": "decide", "key": KEY, "code": code,
+                         "channel": channel})
+
+    def test_three_between_all_of_them(self):
+        with self.serving(DEV):
+            waits = [self.bad(c)["wait"] for c in ("local", "x", "remote:" + DEV)]
+            self.assertEqual(waits, [0, 0, 0])
+            self.assertEqual([self.bad(c)["wait"] for c in ("x", "local", "remote:" + DEV)], [throttle.BASE_S] * 3)
+            self.assertEqual({self.bad(c)["why"] for c in ("x", "local", "remote:" + DEV)}, {"locked"})
+
+    def test_after_them_the_first_failure_of_a_channel_waits(self):
+        for _ in range(throttle.FREE):
+            self.assertEqual(self.bad("x")["wait"], 0)
+        self.assertEqual(self.bad("local")["wait"], throttle.BASE_S)
+        self.assertEqual(self.bad("x")["wait"], throttle.BASE_S)
+
+    def test_the_other_ones_never_make_a_wait_longer(self):
+        """Lo de otro canal adelanta la primera espera; de la escalera, cada uno la suya."""
+        own = []
+        for i in range(8):
+            for _ in range(3):
+                self.bad("x")
+            own.append(self.bad("local")["wait"])
+            self.now += throttle.CAP_S + 1
+        self.assertEqual(own, [max(throttle.BASE_S, throttle.wait_after(n)) for n in range(1, 9)])
+
+    def test_the_owner_is_never_kept_out_by_another_channel(self):
+        """Por muchos fallos que haya en otro, en el suyo prueba en el acto, y al acertar vuelve a empezar."""
+        for _ in range(12):
+            self.bad("x")
+            self.now += throttle.CAP_S + 1
+        self.bad("x")
+        self.assertEqual(self.bad("x")["why"], "locked")
+        self.assertEqual(self.login("mperez", KEY), "mperez")
+        self.assertEqual(self.bad("local")["wait"], throttle.BASE_S)        # un fallo suyo espera lo de una primera vez
+        self.now += throttle.BASE_S + 1
+        self.assertEqual(self.login("mperez", KEY), "mperez")
+        with self.serving(DEV):
+            self.assertEqual(self.bad("remote:" + DEV)["wait"], throttle.BASE_S)
+
+    def test_another_account_has_its_own(self):
+        for _ in range(throttle.FREE + 1):
+            self.bad("x")
+        self.assertEqual(self.bad("local", "ana")["wait"], 0)
+
+    def test_telegram_has_its_own_in_both_directions(self):
+        def telegram():
+            with self.as_guardian():
+                return self.ask({"op": "code", "account": "luis", "code": "000000", "perm": "decide",
+                                 "channel": "telegram"})["wait"]
+        self.assertEqual([telegram() for _ in range(throttle.FREE)], [0] * throttle.FREE)
+        self.assertEqual([self.bad("local", "luis")["wait"] for _ in range(throttle.FREE)], [0] * throttle.FREE)
+        self.assertEqual(telegram(), throttle.BASE_S)
+
+    def test_they_come_back_in_two_days(self):
+        for _ in range(throttle.FREE):
+            self.bad("x")
+        self.now += 2 * throttle.DAY_S
+        self.assertEqual(self.bad("local")["wait"], 0)
+
+    def test_what_counts_as_spent(self):
+        now = 1_800_000_000.0
+        day, before, old = (throttle._day(now - n * throttle.DAY_S) for n in (0, 1, 2))
+        spent = throttle.free_spent
+        self.assertEqual(spent([], now), 0)
+        self.assertEqual(spent([{"streak": 1, "days": {day: 1}}, {"streak": 1, "days": {before: 1}}], now), 2)
+        self.assertEqual(spent([{"streak": 9, "days": {day: 9}}], now), throttle.FREE)
+        self.assertEqual(spent([{"streak": 0, "days": {day: 9}}], now), 0, "su racha acabó en un acierto")
+        self.assertEqual(spent([{"streak": 9, "days": {old: 9}}], now), 0)
+        self.assertEqual(spent([{"streak": 9, "days": {old: 8, day: 1}}], now), 1)
+        self.assertEqual(spent([None, "x", {"streak": "?", "days": {day: 1}}, {"streak": 1, "days": None}], now), 0)
+
+
+class WithoutTheGate(_Accounts):
+    """Lo mismo con las cuentas en el disco (un servidor sin la autoprotección)."""
+    def setUp(self):
+        super().setUp()
+        self.superadmin()
+
+    def bad(self, channel, now=T0):
+        before = len(self.records)
+        accounts.authenticate("mperez", "otra", "000000", now, channel)
+        return [r for r in self.records[before:] if r != "account_auth_failed"]
+
+    def waits(self, channel, now=T0):
+        e = accounts.load()["accounts"]["mperez"]["throttle"].get(channel) or {}
+        return max(0, int((e.get("until") or 0) - now))
+
+    def test_three_between_all_of_them(self):
+        said = [self.bad(c) for c in ("local", "remote:" + DEV, "remote:" + DEV)]
+        self.assertEqual((said, self.waits("remote:" + DEV)), ([[], [], []], 0))
+        self.assertEqual(self.bad("local"), ["account_locked_out"], "la primera espera se avisa, sea cual sea el fallo")
+        self.assertEqual(self.waits("local"), throttle.BASE_S)
+        self.assertEqual(self.bad("telegram"), [])
+        self.assertEqual(self.waits("telegram"), 0)
+
+    def test_the_longest_wait_is_said_once(self):
+        now, said = T0, []
+        for _ in range(12):
+            said += self.bad("local", now)
+            now += throttle.CAP_S + 1
+        self.assertEqual(said, ["account_locked_out"] * 2)
+
+    def test_with_the_disk_full_too(self):
+        with mock.patch.object(accounts, "_persist", lambda d: False):
+            for c in ("local", "remote:" + DEV, "local"):
+                self.bad(c)
+            self.assertIsNone(accounts._mem_blocked("mperez", "local", T0))
+            self.bad("remote:" + DEV)
+            self.assertEqual(accounts._mem_blocked("mperez", "remote:" + DEV, T0), ("wait", throttle.BASE_S + 1))
+        self.assertIsNone(accounts._mem_blocked("mperez", "local", T0))
+
+    def test_what_the_disk_holds_counts_with_it_full(self):
+        for _ in range(throttle.FREE):
+            self.bad("local")
+        with mock.patch.object(accounts, "_persist", lambda d: False):
+            self.bad("remote:" + DEV)
+        self.assertEqual(accounts._mem_blocked("mperez", "remote:" + DEV, T0), ("wait", throttle.BASE_S + 1))
 
 
 class TheCounts(_Accounts):
