@@ -26,7 +26,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import actionlog, revert  # noqa: E402
-from arx.modules.response import accounts_lock, actuators, blocking, quarantine  # noqa: E402
+from arx.modules.response import actuators, blocking, quarantine  # noqa: E402
 
 T0 = 1_800_000_000.0
 
