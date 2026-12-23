@@ -143,6 +143,7 @@ if [ "$PHASE" = after-boot ]; then
         check "sin TPM: una primera vez" waitfor 30 gate_state empty
         GONE=gone
     fi
+    arx protect on >/dev/null 2>&1
     if waitfor 60 pinned; then
         # con el conjunto fijado de este arranque y sin traspaso, la instalación siguiente no es una primera vez
         echo "▸ quitado sin permiso (el gate parado a mano y el paquete a la fuerza) y vuelto a instalar: «$GONE»"
@@ -295,6 +296,7 @@ check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = 
 echo "▸ quitar Arx con permiso (purga) y volver a instalarlo"
 # con el conjunto fijado (el LSM bpf), el traspaso decide: una primera vez. Sin él (un gate que aún espera el suyo tras
 # la actualización), lo que quede de este arranque en bpffs y, con TPM, el contador
+arx protect on >/dev/null 2>&1       # el conjunto fijado es de la autoprotección
 PINNED=0; waitfor 60 pinned && PINNED=1
 echo "    el conjunto del gate: $(gate_q "print(r.get('secrets'))" 2>/dev/null) · bpffs: $(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ')"
 R=$(acct "$CURKEY" authorize-upgrade --remove)
