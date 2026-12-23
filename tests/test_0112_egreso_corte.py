@@ -322,6 +322,21 @@ class Notices(unittest.TestCase):
         with mock.patch.object(tablewatch, "author", side_effect=AssertionError("no toca lo de Arx")):
             self.assertEqual(tablewatch._drain(sock), (False, [], False))
 
+    def test_the_notices_of_emptying_a_big_table_fit(self):
+        from arx.modules import dnsearly
+        for denied, want in (((), [33]), ((33,), [33, socket.SO_RCVBUF])):
+            sock, sets = mock.Mock(), []
+
+            def setsockopt(level, opt, value, denied=denied, sets=sets):
+                sets.append((level, opt, value))
+                if level == socket.SOL_SOCKET and opt in denied:
+                    raise PermissionError
+            sock.setsockopt = setsockopt
+            with mock.patch.multiple(dnsearly.socket, create=True, socket=lambda *a: sock, AF_NETLINK=16, SOCK_NONBLOCK=2048):
+                self.assertIs(tablewatch._subscribe(), sock)
+            self.assertEqual(sets, [(socket.SOL_SOCKET, o, dnsearly.CHANGES_RCVBUF) for o in want] + [(270, 1, 7)])   # y luego, el grupo
+        self.assertGreaterEqual(dnsearly.CHANGES_RCVBUF, 8 << 20)
+
     def test_each_change_has_the_one_who_made_it_even_if_that_comes_later(self):
         gone, other = message(DELTABLE, *names("arx")), message(DELRULE, *names("otra", "cut"))
         self.addCleanup(tablewatch._lately.clear)
