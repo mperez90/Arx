@@ -1127,7 +1127,7 @@ def _read_regular(path: str) -> tuple[bytes, os.stat_result] | None:
         os.close(fd)
 
 
-def _write_over(path: str, data: bytes, like: os.stat_result | None) -> bool:
+def _write_over(path: str, data: bytes, like: os.stat_result | None, expect_sha: str | None = None) -> bool:
     """Write `data` at `path` in one step (a file next to it, fsync, rename over), with the owner and mode of what was
     there; never through a link (the folder is opened without following one at its end, the file is new)."""
     d, base = os.path.dirname(path) or "/", os.path.basename(path)
@@ -1146,6 +1146,14 @@ def _write_over(path: str, data: bytes, like: os.stat_result | None) -> bool:
                 return False
         except FileNotFoundError:
             pass
+        cur_fd = None
+        if expect_sha is not None:
+            # what is there now, held by its descriptor: checked right before the rename, by that same descriptor
+            try:
+                cur_fd = os.open(base, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                                 dir_fd=dfd)
+            except OSError:
+                return False
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dfd)
         try:
             os.write(fd, data)
@@ -1155,6 +1163,25 @@ def _write_over(path: str, data: bytes, like: os.stat_result | None) -> bool:
             os.fsync(fd)
         finally:
             os.close(fd)
+        if cur_fd is not None:
+            try:
+                import stat as _st
+                h = hashlib.sha256()
+                os.lseek(cur_fd, 0, os.SEEK_SET)
+                while True:
+                    b = os.read(cur_fd, 1 << 20)
+                    if not b:
+                        break
+                    h.update(b)
+                held = os.fstat(cur_fd)
+                there = os.stat(base, dir_fd=dfd, follow_symlinks=False)
+                same = h.hexdigest() == expect_sha and (held.st_dev, held.st_ino) == (there.st_dev, there.st_ino) \
+                    and _st.S_ISREG(there.st_mode)
+            finally:
+                os.close(cur_fd)
+            if not same:      # someone wrote it in between: nothing is overwritten
+                os.unlink(tmp, dir_fd=dfd)
+                return False
         os.replace(tmp, base, src_dir_fd=dfd, dst_dir_fd=dfd)
         os.fsync(dfd)
         return True
@@ -1186,7 +1213,11 @@ class _FileRestore(Actuator):
             if rv["now_blob"] is None:
                 return False         # what is there could not be kept: it is not overwritten
             rv["now_sha256"] = hashlib.sha256(cur[0]).hexdigest()
-        return _write_over(path, data, cur[1] if cur else None)
+            if rv.get("expect_now") and rv["now_sha256"] != rv["expect_now"]:
+                return False         # it is not what the plan saw
+        rv["left_sha256"] = hashlib.sha256(data).hexdigest()
+        return _write_over(path, data, cur[1] if cur else None,
+                           expect_sha=rv.get("now_sha256") if cur is not None else None)
 
     def revert(self, rv):
         from arx.modules import actionlog
@@ -1195,7 +1226,12 @@ class _FileRestore(Actuator):
         cur = _read_regular(path)
         if data is None or cur is None:
             return None
-        return tr("{path} is again as it was after", path=path) if _write_over(path, data, cur[1]) else None
+        if rv.get("left_sha256") and hashlib.sha256(cur[0]).hexdigest() != rv["left_sha256"]:
+            # someone changed it after the revert: it is said, and not overwritten
+            return tr("{path} changed after the revert: Arx does not overwrite it (its version of after is in the "
+                      "vault: {sha})", path=path, sha=str(rv.get("now_blob"))[:12])
+        return tr("{path} is again as it was after", path=path) if _write_over(
+            path, data, cur[1], expect_sha=rv.get("left_sha256")) else None
 
     def applied(self, b, rv, view=None):
         cur = _read_regular(str(rv.get("path") or ""))
@@ -1300,12 +1336,18 @@ class _PkgRevert(Actuator):
         return self._run(revert._pkg_argv(rv, simulate=False))
 
     def revert(self, rv):
+        """The whole transaction back: every package it changed, at the version it had (removed if it was not)."""
         from arx.modules import revert
-        before = rv.get("before")
-        back = {"op": "install_version", "package": rv.get("package"), "version": before} if before else \
-            {"op": "remove", "package": rv.get("package")}
-        return tr("package {pkg} as it was", pkg=rv.get("package")) if self._run(revert._pkg_argv(back, False)) \
-            else None
+        whole = dict(rv.get("set") or {})
+        whole.setdefault(str(rv.get("package")), rv.get("before"))
+        ok = True
+        for pkg, ver in sorted(whole.items()):
+            back = {"op": "install_version", "package": pkg, "version": ver} if ver else \
+                {"op": "remove", "package": pkg}
+            if revert._pkg_version(pkg) == ver:
+                continue
+            ok = self._run(revert._pkg_argv(back, False)) and ok
+        return tr("package {pkg} and what it took, as they were", pkg=rv.get("package")) if ok else None
 
     def applied(self, b, rv, view=None):
         return None, rv

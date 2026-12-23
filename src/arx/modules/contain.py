@@ -401,6 +401,17 @@ def _last_admin(name: str) -> bool:
     return name in admins and not any(_gets_in(a, "auto", _last_origin(a)) for a in sorted(admins - {name}))
 
 
+def admin_doors(exclude: set | None = None) -> list[str]:
+    """The accounts that administer and can get in right now (the same test as the last administrator: sshd as it
+    really is for each, a key that gives a shell or a password that is enough, and sudo that works)."""
+    from arx.modules.response import accounts_lock
+    try:
+        admins = set(accounts_lock._admin_accounts()) - set(exclude or ())
+    except Exception:  # noqa: BLE001
+        return []
+    return [a for a in sorted(admins) if _gets_in(a, "auto", _last_origin(a))]
+
+
 def _last_origin(user: str) -> str | None:
     """Where that account logged in from last (for sshd's Match blocks by address)."""
     from arx.modules import users

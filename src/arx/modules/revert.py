@@ -220,8 +220,96 @@ def _undo_text(a: dict) -> str | None:
     }.get(op, lambda: None)()
 
 
+PROTECTED_NAMES = frozenset({"openssh-server", "openssh", "sudo", "systemd", "arx"})
+ACCESS_UNITS = re.compile(r"^(?:ssh|sshd|openssh|systemd-networkd|systemd-resolved|NetworkManager|networking|"
+                          r"network|wpa_supplicant|wireguard|wg-quick@|openvpn|tailscaled|arx)[^/]*\.(?:service|socket)$")
+
+
+def _home(name: str) -> str | None:
+    try:
+        return pwd.getpwnam(name).pw_dir.rstrip("/")
+    except KeyError:
+        return None
+
+
+def _scope(it: dict, name: str) -> tuple[str, str | None]:
+    """(own | others | system, who else it affects): only what touches the access and the persistence of the account
+    investigated itself is its own; another account's key, group, password or lock is someone else's; a package, a
+    unit, sudoers or a file of the system is the system's."""
+    from arx.modules import sessexec
+    u, o = it["undo"], it["object"]
+    op = u.get("op")
+    path = str(o.get("path") or u.get("path") or "")
+    home = _home(name)
+    mine = bool(home) and (path == home or path.startswith(home + "/"))
+    acct = str(u.get("account") or o.get("account") or "")
+    if op in ("remove_key", "add_key"):
+        if mine:
+            return "own", None
+        owner = _path_owner(path)
+        return "others", owner
+    if op in ("lock_account", "group_add", "group_remove", "set_account", "restore_account"):
+        return ("own", None) if acct == name else ("others", acct or None)
+    if op in ("quarantine", "restore"):
+        if mine or path.startswith(sessexec.DROP_ZONES) or path == f"/var/spool/cron/crontabs/{name}" or \
+                path == f"/var/spool/cron/{name}":
+            return "own", None
+        return "system", None
+    if op in ("disable", "enable", "unmask", "disable_quarantine"):
+        return ("own", None) if mine else ("system", None)
+    if op == "stop_and_block":
+        euid = (it["last"].get("who") or {}).get("euid")
+        try:
+            own_uid = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            own_uid = None
+        return ("own", None) if euid is not None and euid == own_uid else ("system", None)
+    if op == "stop_container":
+        return "own", None
+    return "system", None      # packages and the rest
+
+
+def _path_owner(path: str) -> str | None:
+    try:
+        return pwd.getpwuid(os.lstat(path).st_uid).pw_name
+    except (OSError, KeyError):
+        for e in pwd.getpwall():
+            if e.pw_dir and path.startswith(e.pw_dir.rstrip("/") + "/"):
+                return e.pw_name
+    return None
+
+
+def _state_token(it: dict) -> str | None:
+    """What the object is now, to know right before the step whether it changed since the plan."""
+    u, o = it["undo"], it["object"]
+    path = str(o.get("path") or u.get("path") or "")
+    op = u.get("op")
+    if op in ("quarantine", "restore", "disable_quarantine"):
+        return f"sha:{_sha_now(path)}" if _exists(path) else "absent"
+    if op in ("remove_key", "add_key"):
+        return "keys:" + ",".join(sorted(_keys_now(path)))
+    if op in ("remove", "reinstall", "install_version"):
+        return f"ver:{_pkg_version(str(u.get('package')))}"
+    if op in ("disable", "enable", "unmask"):
+        return f"unit:{_unit_enabled(str(u.get('unit')))}"
+    if op in ("group_add", "group_remove"):
+        from arx.modules import users
+        members = (users.read_groups().get(str(u.get("group"))) or (None, []))[1]
+        return f"in:{str(u.get('account')) in members}"
+    if op in ("lock_account", "set_account", "restore_account"):
+        try:
+            p = pwd.getpwnam(str(u.get("account")))
+            return f"acct:{p.pw_uid}:{p.pw_gid}:{p.pw_dir}:{p.pw_shell}"
+        except KeyError:
+            return "acct:none"
+    return None
+
+
 def plan(name: str, since: float | None = None, cfg: dict | None = None, now: float | None = None) -> dict:
-    """What reverting what `name` did would do, item by item. Changes nothing."""
+    """What reverting what `name` did would do, item by item. Changes nothing. Marked: only what touches the access
+    and the persistence of that account itself, with a strong proof, still as it left it. Someone else's (a key,
+    a group, a password, a lock) or the system's (a package, a unit, sudoers) is shown with its consequence and is
+    chosen by its id with --accept-others or --accept-system."""
     from arx.modules import actionlog
     now = _now() if now is None else now
     out = {"user": name, "items": [], "notes": [], "refusal": None}
@@ -239,7 +327,6 @@ def plan(name: str, since: float | None = None, cfg: dict | None = None, now: fl
             acts.append(a)
     every = actionlog.read(None, since=since)
     done = {x["id"] for x in (load().get(name) or {}).get("items") or [] if x.get("ok")}
-    # by object: the first action of the account on it decides how it is put back; the others are its history
     groups: dict = {}
     for a in acts:
         groups.setdefault(_object_key(a), []).append(a)
@@ -252,12 +339,13 @@ def plan(name: str, since: float | None = None, cfg: dict | None = None, now: fl
         if not text:
             continue
         t_last = float((last.get("when") or {}).get("t") or 0)
-        later = [b for b in every if float((b.get("when") or {}).get("t") or 0) > t_last and b is not last
+        later = [b for b in every if float((b.get("when") or {}).get("t") or 0) > t_last
                  and (b.get("who") or {}).get("user") != name]
         it = {"id": ident, "what": first.get("what"), "action": actionlog.describe(last), "undo": dict(first["undo"]),
               "object": dict(first.get("object") or {}), "certainty": last.get("certainty"),
               "why": list(last.get("why") or []), "text": text, "default": True, "available": True,
-              "why_not": None, "warnings": [], "history": len(hist), "last": dict(last)}
+              "why_not": None, "warnings": [], "history": len(hist), "last": dict(last), "top": False}
+        it["scope"], it["affects"] = _scope(it, name)
         if last.get("certainty") != actionlog.STRONG:
             it["default"] = False
             it["warnings"].append(tr("weak: {why}", why=actionlog.reasons(last)))
@@ -265,21 +353,40 @@ def plan(name: str, since: float | None = None, cfg: dict | None = None, now: fl
         left = still_as_left(last)
         if by is not None or left is False:
             it["default"] = False
-            it["warnings"].append(tr("changed since by {who}: reverting it would undo that too", who=printable(by or tr("someone without a record"))))
+            it["warnings"].append(tr("changed since by {who}: reverting it would undo that too",
+                                     who=printable(by or tr("someone without a record"))))
+        if it["scope"] == "others":
+            it["default"] = False
+            it["needs"] = "others"
+            it["warnings"].insert(0, tr("it affects another account, {who}: choose it with --accept-others",
+                                        who=printable(str(it["affects"] or "?"))))
+            if it["undo"].get("op") == "remove_key":   # a key on another's file: also a way back in
+                it["top"] = True
+                it["warnings"].insert(0, tr("a key it added to another account is also a way to come back"))
+        elif it["scope"] == "system":
+            it["default"] = False
+            it["needs"] = "system"
+            it["warnings"].insert(0, tr("it changes the system: choose it with --accept-system"))
         _more_cares(it, name)
+        it["seen"] = _state_token(it)
         out["items"].append(it)
+    out["items"].sort(key=lambda i: (not i["top"],))
     try:
         from arx.modules import contain
         if name not in contain.load():
-            out["notes"].append(tr("the account is not contained: what is undone it can do again (arx users contain {name})", name=printable(name)))
+            out["notes"].append(tr("the account is not contained: what is undone it can do again (arx users contain "
+                                   "{name})", name=printable(name)))
     except Exception:  # noqa: BLE001
         pass
     return out
 
 
+ADMIN_OPS = frozenset({"lock_account", "group_remove", "remove_key", "set_account", "restore", "disable_quarantine",
+                       "disable"})
+
+
 def _more_cares(it: dict, name: str) -> None:
-    """What the person has to know before choosing it: a package's file, Arx's own, what a package change takes with
-    it, a copy that is not there, the last administrator."""
+    """What the person has to know before choosing it."""
     from arx.modules import actionlog
     u, o = it["undo"], it["object"]
     op = u.get("op")
@@ -296,32 +403,130 @@ def _more_cares(it: dict, name: str) -> None:
     if op == "add_key" and not actionlog.blob(u.get("blob")):
         it.update(available=False, why_not=tr(WARN["no_copy"]), default=False)
     if op in ("remove", "reinstall", "install_version"):
-        drags, needed = _simulate(u)
-        if needed:
-            it.update(available=False, why_not=tr("other packages need it: {pkgs}", pkgs=", ".join(needed[:8])), default=False)
-        elif drags:
+        pkg = str(u.get("package") or "")
+        why = _pkg_never(u)
+        if why:
+            it.update(available=False, why_not=why, default=False)
+        else:
+            sim = _simulate(u)
+            if sim is None:
+                it.update(available=False, why_not=tr("the version {version} is no longer in the repositories",
+                                                      version=printable(str(u.get("version")))), default=False)
+            else:
+                drags, needed = sim["drags"], sim["needed"]
+                it["transaction"] = sim["set"]
+                if needed:
+                    it["warnings"].append(tr("other packages need it: {pkgs}", pkgs=", ".join(needed[:8])))
+                if drags:
+                    it["warnings"].append(tr("the package manager would also take: {pkgs}", pkgs=", ".join(drags[:8])))
+                it["disk"] = sim.get("disk", 0)
+        it["default"] = False if not pkg else it["default"]
+    if op in ("disable", "enable", "unmask", "disable_quarantine"):
+        unit = str(u.get("unit") or "")
+        if ACCESS_UNITS.match(unit):
+            it["warnings"].append(tr("{unit} is how people get into this server: choose it with --accept-system",
+                                     unit=printable(unit)))
             it["default"] = False
-            it["warnings"].append(tr("the package manager would also take: {pkgs}", pkgs=", ".join(drags[:8])))
-        if drags is None:
-            it.update(available=False, why_not=tr("the version {version} is no longer in the repositories", version=printable(str(u.get("version")))),
-                      default=False)
-    if op in ("group_remove", "lock_account") and _would_leave_no_admin(u, name):
+        deps = _reverse_deps(unit)
+        if deps:
+            it["warnings"].append(tr("these need it: {units}", units=", ".join(deps[:8])))
+            it["default"] = False
+    if op in ADMIN_OPS and _would_leave_no_admin(u, name, path):
         it["default"] = False
-        it["warnings"].append(tr(WARN["last_admin"]))
+        it["danger"] = "last_admin"
+        it["warnings"].append(tr("it could leave nobody who administers and can get in: only with --accept-lockout"))
 
 
-def _would_leave_no_admin(u: dict, name: str) -> bool:
+def _would_leave_no_admin(u: dict, name: str, path: str = "") -> bool:
+    """Could this step close the last way in that administers? The same function as contain (I1-I2)."""
     try:
         from arx.modules import contain
-        acct = str(u.get("account") or "")
-        if u.get("op") == "group_remove" and str(u.get("group")) not in ("sudo", "wheel", "admin"):
+        op = u.get("op")
+        if op == "restore" and not path.startswith(("/etc/sudoers", "/etc/ssh/", "/etc/pam.d/")):
             return False
+        if op in ("disable", "disable_quarantine") and not ACCESS_UNITS.match(str(u.get("unit") or "")):
+            return False
+        if op == "group_remove" and str(u.get("group")) not in ("sudo", "wheel", "admin"):
+            return False
+        acct = str(u.get("account") or "") or (_path_owner(path) or "")
+        if op in ("restore", "disable", "disable_quarantine"):
+            return len(contain.admin_doors()) <= 1
         return contain._last_admin(acct)
     except Exception:  # noqa: BLE001
         return True
 
 
-# ── packages: only with the manager, simulated first ─────────────────────────
+def _reverse_deps(unit: str) -> list[str]:
+    if not unit or not runcmd.tool("systemctl"):
+        return []
+    ok, out = _run(["systemctl", "list-dependencies", "--reverse", "--plain", "--no-legend", unit], timeout=20)
+    if not ok:
+        return []
+    deps = [ln.strip().lstrip("●○ ").split()[0] for ln in out.split("\n")[1:] if ln.strip()]
+    return [d for d in deps if d and d != unit and not d.endswith(".target")][:20]
+
+
+def _pkg_never(u: dict) -> str | None:
+    """Why this package change is never proposed, as the package manager says: an essential, required or important
+    package, a protected one, openssh-server, sudo, systemd or Arx; and never going back from a version that came from
+    a security repository."""
+    pkg = str(u.get("package") or "")
+    if pkg in PROTECTED_NAMES or pkg.startswith("arx"):
+        return tr("{pkg} is what lets people in or keeps this server running: Arx never removes or downgrades it",
+                  pkg=printable(pkg))
+    kind = _pkg_kind()
+    if kind == "deb":
+        ok, out = _run(["dpkg-query", "-W", "-f", "${Essential} ${Priority} ${Protected}", pkg], timeout=15)
+        f = out.split() if ok else []
+        if "yes" in f[:1] or (len(f) > 1 and f[1] in ("required", "important")) or (len(f) > 2 and f[2] == "yes"):
+            return tr("{pkg} is essential, required or protected for the package manager: never removed or "
+                      "downgraded", pkg=printable(pkg))
+        if u.get("op") == "install_version" and _from_security_deb(pkg):
+            return tr("the version of {pkg} it installed came from a security repository: going back is never "
+                      "proposed", pkg=printable(pkg))
+    elif kind == "rpm":
+        if pkg in _dnf_protected():
+            return tr("{pkg} is essential, required or protected for the package manager: never removed or "
+                      "downgraded", pkg=printable(pkg))
+        if u.get("op") == "install_version" and _from_security_rpm(pkg):
+            return tr("the version of {pkg} it installed came from a security repository: going back is never "
+                      "proposed", pkg=printable(pkg))
+    return None
+
+
+def _from_security_deb(pkg: str) -> bool:
+    ok, out = _run(["apt-cache", "policy", pkg], timeout=30)
+    if not ok:
+        return False
+    lines = out.split("\n")
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith("***"):
+            for nxt in lines[i + 1:i + 8]:
+                if nxt.strip()[:1].isdigit() and len(nxt) - len(nxt.lstrip()) > 6:
+                    if "-security" in nxt or "/security" in nxt:
+                        return True
+                elif nxt.strip() and not nxt.strip()[:1].isdigit():
+                    break
+    return False
+
+
+def _from_security_rpm(pkg: str) -> bool:
+    ok, out = _run(["dnf", "-q", "updateinfo", "list", "--installed", "--security"], timeout=60)
+    return ok and any(ln.split()[-1].startswith(pkg + "-") for ln in out.split("\n") if ln.split())
+
+
+def _dnf_protected() -> set:
+    import glob
+    out = set()
+    for p in glob.glob("/etc/dnf/protected.d/*.conf"):
+        try:
+            with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                out |= {ln.strip() for ln in f.read(65536).split("\n") if ln.strip() and not ln.startswith("#")}
+        except OSError:
+            continue
+    return out | {"dnf", "rpm", "systemd", "sudo", "openssh-server", "kernel-core"}
+
+
 def _pkg_kind() -> str | None:
     if runcmd.tool("apt-get") and runcmd.tool("dpkg"):
         return "deb"
@@ -348,31 +553,56 @@ def _pkg_argv(u: dict, simulate: bool) -> list[str] | None:
     return None
 
 
-_SIM_LINE = re.compile(r"^(Remv|Inst|Purg)\s+(\S+)")
+_SIM_LINE = re.compile(r"^(Remv|Inst|Purg)\s+(\S+)(?:\s+\[([^\]]+)\])?(?:\s+\(([^\s)]+))?")
+_SIM_DISK = re.compile(r"After this operation, ([\d.,]+) ([kMG]B) of additional disk space")
 
 
-def _simulate(u: dict) -> tuple[list[str] | None, list[str]]:
-    """(other packages the change would take with it, or None if it cannot be done; packages that need it)."""
+def _simulate(u: dict) -> dict | None:
+    """What the change would really do, as the package manager says: {drags: other packages it changes, needed:
+    installed packages that need it, set: {package: version before (None if not installed)}, disk: bytes it needs}.
+    None if it cannot be done (the version is gone)."""
     argv = _pkg_argv(u, simulate=True)
     if argv is None:
-        return None, []
-    ok, out = _run(argv, timeout=120)
+        return None
     pkg = str(u.get("package"))
-    if _pkg_kind() == "deb":
+    kind = _pkg_kind()
+    ok, out = _run(argv, timeout=120)
+    needed: list[str] = []
+    if kind == "deb":
         if not ok:
-            return None, []
-        touched = [m.group(2) for m in (_SIM_LINE.match(ln) for ln in out.split("\n")) if m]
-        others = [p for p in touched if p.split(":", 1)[0] != pkg]
-        if u.get("op") == "remove":
-            return others, []
-        return others, []
-    # dnf --assumeno ends with an error by design: what it would do is in its listing
-    others = sorted({w for w in re.findall(r"^\s+(\S+)\s+\S+\s+\S+\s+\S+", out, re.M) if w != pkg})
-    return others, []
+            return None
+        touched = [(m.group(2).split(":", 1)[0], m.group(3)) for m in (_SIM_LINE.match(ln) for ln in out.split("\n"))
+                   if m]
+        ok2, rd = _run(["apt-cache", "rdepends", "--installed", "--no-suggests", "--no-recommends", pkg], timeout=30)
+        if ok2:
+            needed = sorted({ln.strip().lstrip("|").strip() for ln in rd.split("\n")[2:] if ln.strip()} - {pkg})
+        disk = 0
+        m = _SIM_DISK.search(out)
+        if m:
+            n = float(m.group(1).replace(",", ""))
+            disk = int(n * {"kB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}[m.group(2)])
+    else:
+        touched = [(w, None) for w in sorted({w for w in re.findall(r"^\s+(\S+)\s+\S+\s+\S+\s+\S+", out, re.M)})]
+        ok2, rd = _run(["dnf", "-q", "repoquery", "--installed", "--whatrequires", pkg, "--qf", "%{name}"], timeout=60)
+        if ok2:
+            needed = sorted({ln.strip() for ln in rd.split("\n") if ln.strip()} - {pkg})
+        disk = 0
+    installed = {}
+    try:
+        from arx.modules import pkgdb
+        installed = dict(pkgdb.installed_versions())
+    except Exception:  # noqa: BLE001
+        pass
+    names = {n for n, _v in touched} | {pkg}
+    return {"drags": sorted(n for n in names if n != pkg), "needed": needed,
+            "set": {n: installed.get(n) for n in sorted(names)}, "disk": disk}
 
 
 # ── doing it ─────────────────────────────────────────────────────────────────
-def chosen(pl: dict, wanted: list[str] | None) -> tuple[list[dict], list[str]]:
+def chosen(pl: dict, wanted: list[str] | None, accept_others: bool = False, accept_system: bool = False,
+           accept_lockout: bool = False) -> tuple[list[dict], list[str]]:
+    """The items to apply: the marked ones, or those named by their id. Someone else's needs --accept-others, the
+    system's --accept-system, and what could close the last way in that administers --accept-lockout (as contain)."""
     problems = []
     avail = [i for i in pl["items"] if i["available"]]
     if not wanted:
@@ -383,74 +613,129 @@ def chosen(pl: dict, wanted: list[str] | None) -> tuple[list[dict], list[str]]:
         if not hits:
             problems.append(tr("{w} is not in the plan (see it with  arx users revert {name})", w=printable(w),
                                name=printable(pl["user"])))
-        out += [h for h in hits if h not in out]
+        for h in hits:
+            if h.get("needs") == "others" and not accept_others:
+                problems.append(tr("{id} affects another account: to do it, add  --accept-others", id=h["id"]))
+            elif h.get("needs") == "system" and not accept_system:
+                problems.append(tr("{id} changes the system: to do it, add  --accept-system", id=h["id"]))
+            elif h.get("danger") == "last_admin" and not accept_lockout:
+                problems.append(tr("{id} could leave nobody who administers and can get in: to do it, add  "
+                                   "--accept-lockout", id=h["id"]))
+            elif h not in out:
+                out.append({**h, "accepted": True} if h.get("danger") else h)
     return out, problems
 
 
-def _snapshot(path: str) -> str | None:
-    """A forensic copy of what is there now, kept in the vault whatever comes next."""
+FREE_MIN = 32 << 20          # bytes free in the state folder before any step (the record, the copies)
+PKG_MARGIN = 200 << 20       # and on / for a package step, past what the package manager says it needs
+
+
+def _free(path: str) -> int:
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return 0
+
+
+def _snapshot(path: str) -> tuple[bool, str | None]:
+    """A forensic copy of what is there now, kept in the vault whatever comes next: (it could be kept, its id).
+    Nothing there: (True, None)."""
     from arx.modules.response import quarantine
     if not path or not os.path.lexists(path):
-        return None
+        return True, None
     try:
         kept = quarantine.quarantine_file(path, restorable=True, remove=False)
     except Exception:  # noqa: BLE001
-        return None
-    return os.path.basename(str(kept)) if kept else None
+        return False, None
+    return (True, os.path.basename(str(kept))) if kept else (False, None)
 
 
-def _register(name: str, item: dict, stamp: str, by: str, revert: dict) -> str:
+def _finding(name: str, item: dict, stamp: str, by: str) -> dict:
+    return {"kind": "account_reverted", "sev": "high", "fp_key": f"revert|{name}|{stamp}|{item['id']}",
+            "detail": tr("revert of {name} ({by}): {what}", name=name, by=by, what=item["text"]),
+            "target": {"user": name}}
+
+
+def _register(name: str, item: dict, stamp: str, by: str, revert: dict, intent: str | None = None) -> str:
     from arx.modules.response import blocking, policy
-    f = {"kind": "account_reverted", "sev": "high", "fp_key": f"revert|{name}|{stamp}|{item['id']}",
-         "detail": tr("revert of {name} ({by}): {what}", name=name, by=by, what=item["text"]),
-         "target": {"user": name}}
-    blocking.register_block(f, revert, ttl_min=None)
+    f = _finding(name, item, stamp, by)
+    blocking.register_block(f, revert, ttl_min=None, **({"replaces": intent} if intent else {}))
     return policy.fingerprint(f)
 
 
+def _ahead(name: str, item: dict, stamp: str, by: str, revert: dict, do) -> tuple[bool, list[str]]:
+    """Writing ahead: the intention with what undoes it on the disk (fsync) BEFORE the step; if that cannot be
+    written, the step is not done. Then the step, then its block in the registry in place of the intention."""
+    from arx.modules.response import intents, policy
+    intent = policy._intend_block(_finding(name, item, stamp, by), revert)
+    if intent is None:
+        return False, []
+    try:
+        ok = bool(do())
+    except Exception:
+        intents._drop_intent(intent)
+        raise
+    if not ok:
+        intents._drop_intent(intent)
+        return False, []
+    return True, [_register(name, item, stamp, by, revert, intent)]
+
+
 def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
-    from arx.modules import actionlog
+    from arx.modules import actionlog, contain
     from arx.modules.response import accounts_lock, actuators, quarantine
     u, o = item["undo"], item["object"]
     op = u.get("op")
     res = {"id": item["id"], "text": item["text"], "ok": False, "undo": [], "done": ""}
-    # checked again right before: if it changed between the plan and now, it is not done
-    left = still_as_left(item["last"])
-    if left is False and item.get("default"):
-        res["done"] = tr("it changed since the plan: not done")
+    # R5: checked again right before, whether it was marked or chosen by hand: if it changed since the plan, not done
+    if _state_token(item) != item.get("seen"):
+        res["done"] = tr("it changed since the plan: not done (look at it again with  arx users revert {name})",
+                         name=name)
+        return res
+    if _free(str(config.state_dir())) < FREE_MIN:
+        res["done"] = tr("not enough room on the disk for the record of this step: not done")
         return res
     path = str(o.get("path") or u.get("path") or "")
     if op in ("quarantine", "restore", "disable_quarantine", "remove_key", "add_key"):
-        snap = _snapshot(path)
+        ok_copy, snap = _snapshot(path)
+        if not ok_copy:   # R3: without its forensic copy, the step is not done
+            res["done"] = tr("the copy of how it is now could not be kept: not done")
+            return res
         if snap:
             res["snapshot"] = snap
+    risky = op in ADMIN_OPS and _would_leave_no_admin(u, name, path)
+    if risky and not item.get("accepted"):
+        res["done"] = tr("it could leave nobody who administers and can get in: not done (name it with "
+                         "--accept-lockout)")
+        return res
+    doors = contain.admin_doors() if risky else None
     if op == "quarantine":
         kept = quarantine.quarantine_file(path, restorable=True, persistence=True)
         ok = bool(kept)
         res.update(ok=ok, undo=[f"quarantine:{os.path.basename(str(kept))}"] if ok else [],
                    done=tr("{path} is in the vault", path=path) if ok else tr("could not move {path}", path=path))
     elif op == "restore":
-        rv = {"tool": "file_restore", "path": path, "blob": u.get("blob"), "sha256": u.get("sha256")}
-        ok = actuators.REGISTRY["file_restore"].apply(rv)
-        res.update(ok=ok, undo=[_register(name, item, stamp, by, {**rv, "now": res.get("snapshot")})] if ok else [],
-                   done=tr("{path} is as it was before", path=path) if ok else tr("could not put {path} back",
-                                                                                     path=path))
+        expect = item.get("seen", "")[4:] if str(item.get("seen") or "").startswith("sha:") else None
+        rv = {"tool": "file_restore", "path": path, "blob": u.get("blob"), "sha256": u.get("sha256"),
+              "expect_now": expect}
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["file_restore"].apply(rv))
+        res.update(ok=ok, undo=undo, done=tr("{path} is as it was before", path=path) if ok else
+                   tr("could not put {path} back", path=path))
         if ok and path.startswith(("/etc/sudoers", "/usr/local/etc/sudoers")) and runcmd.tool("visudo") \
                 and not _run(["visudo", "-c"])[0]:
-            actuators.REGISTRY["file_restore"].revert({**rv, "now": res.get("snapshot")})
+            actuators.REGISTRY["file_restore"].revert(rv)
             res.update(ok=False, undo=[], done=tr("sudo would not work with it: left as it was"))
     elif op in ("remove_key", "add_key"):
         rv = {"tool": "key_line", "path": path, "fingerprint": u.get("fingerprint"),
               "line": _key_line(u) if op == "add_key" else None, "add": op == "add_key"}
-        ok = actuators.REGISTRY["key_line"].apply(rv)
-        res.update(ok=ok, undo=[_register(name, item, stamp, by, rv)] if ok else [],
-                   done=tr("done") if ok else tr("not done"))
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["key_line"].apply(rv))
+        res.update(ok=ok, undo=undo, done=tr("done") if ok else tr("not done"))
     elif op in ("disable", "enable", "unmask", "disable_quarantine"):
         unit = str(u.get("unit") or "")
         verb = {"disable": "disable", "enable": "enable", "unmask": "unmask", "disable_quarantine": "disable"}[op]
         rv = {"tool": "unit_state", "unit": unit, "verb": verb, "now": op == "disable_quarantine"}
-        ok = actuators.REGISTRY["unit_state"].apply(rv)
-        undo = [_register(name, item, stamp, by, rv)] if ok else []
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["unit_state"].apply(rv))
         if ok and op == "disable_quarantine" and path:
             kept = quarantine.quarantine_file(path, restorable=True, persistence=True)
             if kept:
@@ -458,21 +743,19 @@ def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
             _run(["systemctl", "daemon-reload"], timeout=30)
         res.update(ok=ok, undo=undo, done=tr("done") if ok else tr("not done"))
     elif op in ("remove", "reinstall", "install_version"):
-        before = _pkg_version(str(u.get("package")))
+        need = int(item.get("disk") or 0) + PKG_MARGIN
+        if _free("/") < need or _free("/var") < need:
+            res["done"] = tr("not enough room on the disk for the package manager: not done")
+            return res
+        # R4: the whole transaction, with its versions, so undo puts every package back as it was
         rv = {"tool": "pkg_revert", "op": op, "package": u.get("package"), "version": u.get("version"),
-              "before": before}
-        ok = actuators.REGISTRY["pkg_revert"].apply(rv)
-        res.update(ok=ok, undo=[_register(name, item, stamp, by, rv)] if ok else [],
-                   done=tr("done with the package manager") if ok else tr("the package manager did not do it"))
+              "before": _pkg_version(str(u.get("package"))), "set": item.get("transaction") or {}}
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["pkg_revert"].apply(rv))
+        res.update(ok=ok, undo=undo, done=tr("done with the package manager") if ok else
+                   tr("the package manager did not do it"))
     elif op == "lock_account":
         acct = str(u.get("account") or "")
-        if _would_leave_no_admin(u, name) and item.get("default") is not False and not item.get("accepted"):
-            res["done"] = tr(WARN["last_admin"])
-            return res
-        locked, msg = accounts_lock._lock_account(acct, {"kind": "account_reverted", "sev": "high",
-                                                         "target": {"user": acct},
-                                                         "fp_key": f"revert|{name}|{stamp}|{item['id']}"},
-                                                  allow_last_admin=True)
+        locked, msg = accounts_lock._lock_account(acct, _finding(name, item, stamp, by), allow_last_admin=True)
         res.update(ok=locked, done=msg, undo=[f"user:{acct}"] if locked else [])
     elif op in ("group_add", "group_remove"):
         acct = str(u.get("account") or "")
@@ -481,22 +764,18 @@ def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
         except KeyError:
             res["done"] = tr("account '{user}' no longer exists", user=acct)
             return res
-        rv = {"tool": "gpasswd", "user": acct, "uid": uid, "group": u.get("group"), "add": op == "group_add"}
-        tool = actuators.REGISTRY["gpasswd"]
-        ok = tool.revert(rv) is not None if op == "group_add" else tool.apply(rv)
-        res.update(ok=bool(ok), undo=[_register(name, item, stamp, by, {**rv, "tool": "gpasswd_back"})] if ok else [],
-                   done=tr("done") if ok else tr("not done"))
+        rv = {"tool": "gpasswd_back", "user": acct, "uid": uid, "group": u.get("group"), "add": op == "group_add"}
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["gpasswd_back"].apply(rv))
+        res.update(ok=ok, undo=undo, done=tr("done") if ok else tr("not done"))
     elif op in ("set_account", "restore_account"):
         rv = {"tool": "account_entry", "account": u.get("account"), "entry": u.get("entry"),
               "create": op == "restore_account", "now": _entry_now(str(u.get("account")))}
-        ok = actuators.REGISTRY["account_entry"].apply(rv)
-        res.update(ok=ok, undo=[_register(name, item, stamp, by, rv)] if ok else [],
-                   done=tr("done") if ok else tr("not done"))
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["account_entry"].apply(rv))
+        res.update(ok=ok, undo=undo, done=tr("done") if ok else tr("not done"))
     elif op == "stop_and_block":
         rv = {"tool": "port_stop", "port": u.get("port"), "proto": u.get("proto"), "pid": u.get("pid"),
               "start": u.get("start")}
-        ok = actuators.REGISTRY["port_stop"].apply(rv)
-        undo = [_register(name, item, stamp, by, rv)] if ok else []
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["port_stop"].apply(rv))
         blocked = _block_port(name, item, stamp, u)
         if blocked:
             undo.append(blocked)
@@ -505,11 +784,13 @@ def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
                    ("; " + tr("the port is blocked in the kernel (with expiry)") if blocked else ""))
     elif op == "stop_container":
         rv = {"tool": "ctr_state", "id": u.get("id")}
-        ok = actuators.REGISTRY["ctr_state"].apply(rv)
-        res.update(ok=ok, undo=[_register(name, item, stamp, by, rv)] if ok else [],
-                   done=tr("stopped, its image kept") if ok else tr("not done"))
-    if res["ok"]:
-        actionlog.note_arx(path) if path else None
+        ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["ctr_state"].apply(rv))
+        res.update(ok=ok, undo=undo, done=tr("stopped, its image kept") if ok else tr("not done"))
+    if res["ok"] and doors is not None and not contain.admin_doors():
+        # who administers afterwards: nobody with a way in (and accepted only by name): said loudly
+        res["done"] += " · ⚠ " + tr("nobody who administers can get in now (accepted with --accept-lockout)")
+    if res["ok"] and path:
+        actionlog.note_arx(path, sha=_sha_now(path) if _exists(path) else None)
     return res
 
 
@@ -588,6 +869,24 @@ def apply(pl: dict, items: list[dict], by: str, now: float | None = None) -> dic
     return {"user": name, "done": done, "stamp": stamp}
 
 
+def _settle_cut(name: str, it: dict, by: str) -> tuple[bool | None, str]:
+    """A step whose result was never written: its intention became its block (reconcile_intents, which looks at the
+    real state) or went; if a block is there, it is undone; if not, it had not been done. What cannot be told stays."""
+    from arx.modules.response import blocking, intents, policy
+    try:
+        intents.reconcile_intents()
+    except Exception as _err:  # noqa: BLE001
+        from arx.modules import vitals
+        vitals.swallowed("revert._settle_cut", _err)
+    fp = policy.fingerprint({"fp_key": f"revert|{name}|{it.get('stamp')}|{it['id']}"})
+    if any(b.get("fp") == fp for b in blocking._load_blocks()):
+        return blocking.unblock(fp, by=by, exact=True)
+    if any((x.get("finding") or {}).get("fp_key") == f"revert|{name}|{it.get('stamp')}|{it['id']}"
+           for x in intents._load_intents()):
+        return None, tr("its intention is still pending: look at arx undo")
+    return True, tr("it had not been done")
+
+
 def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
     """Put back what was reverted and is still in force; what could not be put back stays for another --undo."""
     from arx.modules.response import accounts_lock, blocking, quarantine
@@ -598,6 +897,12 @@ def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
         return out
     left = []
     for it in reversed(rec.get("items") or []):
+        if it.get("ok") is None:        # R4: a step started and never closed: the real state decides
+            ok, msg = _settle_cut(name, it, by)
+            out.append((it["id"], bool(ok), msg))
+            if not ok:
+                left.append(it)
+            continue
         failed = []
         for u in it.get("undo") or []:
             if u.startswith("user:"):
@@ -655,7 +960,8 @@ def _is_root() -> bool:
 
 
 def cli(name: str, do_apply: bool = False, items: str | None = None, yes: bool = False, undo: bool = False,
-        since: str | None = None, as_json: bool = False, authorize=None, ask=None, cfg: dict | None = None) -> int:
+        since: str | None = None, as_json: bool = False, authorize=None, ask=None, cfg: dict | None = None,
+        accept_others: bool = False, accept_system: bool = False, accept_lockout: bool = False) -> int:
     if not _is_root():
         print(tr("arx users revert needs root (it moves, restores and changes what the account left)"))
         return 2
@@ -690,7 +996,8 @@ def cli(name: str, do_apply: bool = False, items: str | None = None, yes: bool =
         print(tr("⚠ Arx is in its test mode (observe_only): it applies nothing. Turn it off with  arx config set "
                  "observe_only false"))
         return 1
-    todo, problems = chosen(pl, [x.strip() for x in (items or "").split(",") if x.strip()] or None)
+    todo, problems = chosen(pl, [x.strip() for x in (items or "").split(",") if x.strip()] or None,
+                            accept_others, accept_system, accept_lockout)
     for p in problems:
         print("  ⚠ " + p)
     if problems or not todo:

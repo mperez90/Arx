@@ -859,7 +859,9 @@ def cmd_users(args: argparse.Namespace) -> int:
         from arx.modules import revert
         return revert.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes, undo=args.undo,
                           since=args.since, as_json=getattr(args, "json", False),
-                          authorize=lambda perm, action: _account_ok(perm, action))
+                          authorize=lambda perm, action: _account_ok(perm, action),
+                          accept_others=args.accept_others, accept_system=args.accept_system,
+                          accept_lockout=args.accept_lockout)
     if ua in ("actions", "retention", "expired"):   # 0.1.3 (F2): what each account did, and its retention
         from arx.modules import actionlog
         if ua == "actions" and args.verify:
@@ -1249,6 +1251,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ur2.add_argument("--since", default=None, metavar="YYYY-MM-DD", help=tr("only what it did from that day"))
     p_ur2.add_argument("--yes", action="store_true", help=tr("do not ask for the confirmation (the Arx account, yes)"))
     p_ur2.add_argument("--undo", action="store_true", help=tr("put back what was reverted and is still in force"))
+    p_ur2.add_argument("--accept-others", action="store_true",
+                       help=tr("also what affects another account (its key, group, password or lock), if named"))
+    p_ur2.add_argument("--accept-system", action="store_true",
+                       help=tr("also what changes the system (a package, a unit, sudoers, a system file), if named"))
+    p_ur2.add_argument("--accept-lockout", action="store_true",
+                       help=tr("also what could leave nobody who administers and can get in, if named"))
     p_ur2.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
     # 0.1.3 (F2): the per-account action log
     p_ua = usub.add_parser("actions", help=tr("what an account did on this server, with how sure Arx is (strong or "

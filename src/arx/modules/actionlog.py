@@ -1722,16 +1722,19 @@ ARX_OWN_S = 3600.0
 _arx_did: dict = {}
 
 
-def note_arx(path: str, now: float | None = None) -> None:
-    """Arx itself is about to move or change `path` (its response): the log says so instead of guessing."""
+def note_arx(path: str, now: float | None = None, sha: str | None = "?") -> None:
+    """Arx itself moved or changed `path` (its response): the log says so instead of guessing, for that write only:
+    what it left there (its SHA-256, or None if it took the file away). A later change by someone else, whatever its
+    time, is not Arx's."""
     now = time.time() if now is None else now
-    _arx_did[str(path)] = now
-    for p in [p for p, t in _arx_did.items() if now - t > ARX_OWN_S]:
+    _arx_did[str(path)] = {"t": now, "sha": sha}
+    for p in [p for p, v in _arx_did.items() if now - float((v or {}).get("t") or 0) > ARX_OWN_S]:
         _arx_did.pop(p, None)
 
 
-def _arx_wrote(path: str, since: float, w: dict | None = None) -> bool:
-    if float(_arx_did.get(path, 0)) >= since:
+def _arx_wrote(path: str, since: float, w: dict | None = None, after: dict | None = None) -> bool:
+    rec = _arx_did.get(path) or {}
+    if float(rec.get("t") or 0) >= since and (rec.get("sha") == "?" or rec.get("sha") == (after or {}).get("sha")):
         return True
     if w is None:
         return False
@@ -1752,7 +1755,7 @@ def _file_who(st: dict, path: str, before: dict | None, after: dict | None, grou
     ws = sensors.writers_of(path, since) if after is None else sensors.authors_of(path, since)
     ws = [w for w in ws if w.get("boot") in (None, "?", boot_id()) or float(w.get("at") or 0) >= since]
     t_w = float(ws[-1].get("at") or now) if ws else now
-    if _arx_wrote(path, since, ws[-1] if ws else None):
+    if _arx_wrote(path, since, ws[-1] if ws else None, after):
         return dict(ARX_WHO), STRONG, ["arx_itself"], t_w
     unit = _unit_of_path(path)
     tool = None
