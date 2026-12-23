@@ -50,6 +50,7 @@ from arx import config
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 WINDOW_S = 600
 READ_MAX = 4 * 1024 * 1024
@@ -689,6 +690,7 @@ def _internal(ip: str, own: set[str]) -> bool:
     return a.version == 6 and any(a in n for n in smbwatch.own_nets(own))
 
 
+@serialized("authsvc", soft=True)
 def scan(now: float | None = None, sources: dict | None = None, learning: bool | None = None,
          known: set | None = None) -> list[dict]:
     """Fuerza bruta y accesos con éxito desde orígenes nuevos. `learning`: la base aún madura (se aprende sin avisar);

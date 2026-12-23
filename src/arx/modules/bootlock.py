@@ -32,6 +32,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 PID = "boot:lockdown-integrity"
 PARAM = "lockdown=integrity"
@@ -269,6 +270,7 @@ def _grubby_off() -> bool:
         not _grubby_default_has()
 
 
+@serialized("hardening")
 def _save(entry: dict) -> None:
     st = config.read_json(_state_path(), {}) or {}
     st["lockdown"] = entry

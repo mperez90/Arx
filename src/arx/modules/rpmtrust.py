@@ -20,6 +20,7 @@ import struct
 from arx.i18n import tr
 from arx.modules import rpmdb
 from arx.textio import textlines
+from arx.statelock import serialized
 
 REPO_DIRS = ("/etc/yum.repos.d",)
 DNF_CONF = ("/etc/dnf/dnf.conf", "/etc/yum.conf")
@@ -458,6 +459,7 @@ def _logged_seal(version: str) -> str | None:
     return got
 
 
+@serialized("rpmtrust")
 def self_seal(h) -> str | None:
     """«same» (la cabecera instalada de Arx es la que se selló la primera vez que se vio esa versión), «sealed» (se
     sella ahora) o «changed» (otra cabecera para la misma versión, o una copia del sello que no es la anotada); None si

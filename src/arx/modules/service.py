@@ -23,6 +23,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, provenance
 from arx.textio import textlines, textread
+from arx.statelock import serialized
 
 UNIT_PATH = "/etc/systemd/system/arx.service"
 EARLY_UNIT_PATH = "/etc/systemd/system/arx-firewall.service"
@@ -401,6 +402,7 @@ def _auto_texts() -> tuple[str, str]:
     return svc, tmr
 
 
+@serialized("self_seal")
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
     from arx.modules import integrity
@@ -676,6 +678,7 @@ def _install_dnsearly(exec_start: str) -> bool:
         return False
 
 
+@serialized("self_seal")
 def refresh_maintenance() -> int:
     """Una actualización instala el slice sin rearrancar ni resellar units que no escribió."""
     if not (_systemd_available() and _is_root()):
@@ -888,6 +891,7 @@ def _sha(path: str) -> str | None:
         return None
 
 
+@serialized("self_seal")
 def _seal_units() -> None:
     """La huella de las units que Arx acaba de escribir: otra cosa en su lugar es manipulación.
 
