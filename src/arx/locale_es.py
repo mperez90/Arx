@@ -13233,4 +13233,6 @@ ES = {
         "escrito por una unidad que systemd-run lanzó para esa sesión",
     "ran with systemd-run (unit {unit}, as {user}): {command}":
         "ejecutó con systemd-run (unidad {unit}, como {user}): {command}",
+    "its change window was already closed (another one, if open, is not its own)":
+        "su ventana de cambios ya estaba cerrada (otra, si hay, no es suya)",
 }

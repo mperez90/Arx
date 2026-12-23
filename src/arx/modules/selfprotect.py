@@ -7323,6 +7323,9 @@ class Keeper:
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
+        elif op == "lock" and "loginuid" in req:
+            # 0.1.3 (F3): containing an account closes the window that one of its sessions opened, and no other
+            reply = self._lock_window_of(req.get("loginuid"), req.get("ses"), pid)
         elif op == "lock":
             reply = self._unlock_until(0.0, pid, "lock")
         elif op == "forget_dns_watch":
@@ -9720,6 +9723,20 @@ class Keeper:
             self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
                                 "until": self.mod_unlocked_until})
         return {"ok": True, "until": self.mod_unlocked_until}
+
+    def _lock_window_of(self, loginuid, ses, pid) -> dict:
+        """The change window open now, closed only if a session of that login identity opened it (that session, when
+        `ses` is given): {"ok", "closed"}. Closing only hardens, so anyone may ask."""
+        if type(loginuid) is not int or not (ses is None or type(ses) is int):
+            return {"ok": False, "error": "loginuid"}
+        now = time.time()
+        if float(getattr(self, "unlocked_until", 0) or 0) <= now:
+            return {"ok": True, "closed": False}
+        theirs = any(w.get("loginuid") == loginuid and (ses is None or w.get("ses") == ses)
+                     and float(w.get("until") or 0) > now for w in getattr(self, "windows", None) or [])
+        if not theirs:
+            return {"ok": True, "closed": False}
+        return {**self._unlock_until(0.0, pid, "lock"), "closed": True}
 
     def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
         self.unlocked_until = until

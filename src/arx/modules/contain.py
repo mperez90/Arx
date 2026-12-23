@@ -285,7 +285,8 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
     items = out["items"]
     for w in _windows_of(p.pw_uid):
         items.append(_item("window", "window", tr("close the change window of the Arx account {a}, opened from its "
-                                                  "session {s}", a=printable(str(w.get("account"))), s=w.get("ses"))))
+                                                  "session {s}", a=printable(str(w.get("account"))), s=w.get("ses")),
+                           ses=w.get("ses") if type(w.get("ses")) is int else None))
     it = _item("freeze", "freeze", tr("freeze its sessions and its user services as they are (what runs in them, also "
                                        "as root through sudo)"))
     outside = {} if serves else _outside_pids(p.pw_uid)
@@ -409,8 +410,10 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
     res = {"id": item["id"], "text": item["text"], "ok": False, "undo": None}
     if k == "window":
         from arx.modules import selfprotect
-        r = selfprotect.ask_gate({"op": "lock"}) or {}
-        res.update(ok=bool(r.get("ok")), done=tr("the change window is closed"))
+        # only the window one of its sessions opened: another account's window, opened since, stays open
+        r = selfprotect.ask_gate({"op": "lock", "loginuid": uid, "ses": item.get("ses")}) or {}
+        res.update(ok=bool(r.get("ok")), done=tr("the change window is closed") if r.get("closed") else
+                   tr("its change window was already closed (another one, if open, is not its own)"))
     elif k == "freeze":
         rv = {"tool": "user_freeze", "uid": uid, "slice": f"user.slice/user-{uid}.slice"}
         ok = actuators.REGISTRY["user_freeze"].apply(rv)

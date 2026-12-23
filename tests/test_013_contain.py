@@ -449,6 +449,46 @@ class Telegram(Isolated):
             self.assertIn("observe_only", text)
 
 
+class TheWindowOfThatAccountOnly(unittest.TestCase):
+    """Containing an account closes the change window one of its sessions opened, never another account's."""
+
+    def keeper(self, windows, until):
+        import types
+
+        from arx.modules import selfprotect
+        k = types.SimpleNamespace(unlocked_until=until, last_window=0.0, sg=None, word=None, events=[],
+                                  lock=mock.MagicMock(), windows=windows, on_window=None)
+        k._unlock_until = lambda u, pid, what, account=None: selfprotect.Keeper._unlock_until(k, u, pid, what, account)
+        return k, selfprotect
+
+    def test_only_its_own(self):
+        now = time.time()
+        ana = {"account": "ana", "loginuid": 1001, "ses": 7, "since": now - 10, "until": now + 300}
+        k, sp = self.keeper([ana], now + 300)
+        from arx.modules import opwrites
+        with mock.patch.object(sp.config, "load_config", lambda: {}), mock.patch.object(opwrites, "boot_now",
+                                                                                         lambda: 50.0):
+            self.assertEqual(sp.Keeper._lock_window_of(k, 1002, None, 4242), {"ok": True, "closed": False})
+            self.assertEqual(sp.Keeper._lock_window_of(k, 1001, 8, 4242)["closed"], False)   # another session
+            self.assertGreater(k.unlocked_until, now)
+            self.assertTrue(sp.Keeper._lock_window_of(k, 1001, 7, 4242)["closed"])
+        self.assertEqual(k.unlocked_until, 0.0)
+        self.assertFalse(sp.Keeper._lock_window_of(k, "1001", 7, 4242)["ok"])
+        k2, _ = self.keeper([{**ana, "until": now - 1}], now + 300)      # its window ended, another one is open
+        self.assertFalse(sp.Keeper._lock_window_of(k2, 1001, None, 4242)["closed"])
+
+    def test_contain_asks_for_that_session_s_window(self):
+        from arx.modules import selfprotect
+        asked = []
+        with mock.patch.object(selfprotect, "ask_gate", side_effect=lambda r: asked.append(r) or {"ok": True,
+                                                                                                  "closed": True}), \
+                mock.patch("arx.modules.response._base.record"):
+            r = contain._apply_one("alice", 1001, {"id": "window", "kind": "window", "text": "x", "ses": 7}, "s",
+                                   "ana", {})
+        self.assertEqual(asked, [{"op": "lock", "loginuid": 1001, "ses": 7}])
+        self.assertTrue(r["ok"])
+
+
 class KeyFiles(unittest.TestCase):
     """What is read in the account's own folder: only a regular file, held before it is opened, never a link."""
 
