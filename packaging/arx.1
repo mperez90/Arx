@@ -74,6 +74,18 @@ is how long it keeps it (90 days by default; Arx reminds every 8 days).
 .B expired
 .RB [ delete | export | mail ]
 is what to do with what reached it: delete it, export it to a file or mail it (Arx asks for the address).
+.B contain
+.I account
+.RB [ \-\-apply ]
+.RB [ \-\-items
+.IR id,... ]
+.RB [ \-\-accept\-lockout ]
+.RB [ \-\-undo ]
+shows what containing the account would do (freeze its sessions, lock it, its SSH keys to the vault, out of the groups
+with power and its sudo rules, block where it logged in from, pause its containers) and, with
+.BR \-\-apply ,
+does it; what could lock you out only when named; everything goes to
+.BR "arx undo" .
 .TP
 .BR "recon " [ "\-\-json \fIpath\fP" ] " " [ \-\-no\-save ]
 Read-only map of the host: hardware, packages, services, ports, users, SUID, cron, network.

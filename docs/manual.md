@@ -910,6 +910,41 @@ hash only, never as a copy.
 Each choice asks for your account and stays in the chain and in the incident log: which days, their lines, their
 SHA-256, how and who.
 
+### 5.1.5 `arx users contain`: contain an account
+
+```bash
+sudo arx users contain deploy                    # the plan: what it would do, item by item; nothing changes
+sudo arx users contain deploy --apply            # do the items marked [x] (your Arx account, its key and its code)
+sudo arx users contain deploy --apply --items lock,keys,freeze   # only these
+sudo arx users contain deploy --undo             # put back everything still in force
+```
+
+Containing stops an account at once and keeps the evidence, and everything it does can be undone. The plan lists each
+item with what it touches:
+
+- the change window of an Arx account opened from one of its sessions is closed;
+- its sessions and its user services are frozen as they are (also what runs in them as root through sudo), so they can
+  be analysed; what it started outside them is stopped;
+- its password is locked and the account expired (no entry by password or by SSH key);
+- its SSH keys go to the vault, never deleted;
+- it leaves each group with power (sudo, wheel, docker…), and a sudoers drop-in whose rules are all its own goes to the
+  vault (`visudo -c` must still pass); a file whose rules also name others is said, not edited;
+- its cached sudo credentials are forgotten;
+- the addresses it logged in from lately are blocked (reversible, with expiry), never yours or a network you trust;
+- the containers its sessions started are paused, keeping the image;
+- its user services stop starting on their own at boot;
+- ending its processes is listed apart and never done by default: first the analysis.
+
+What could lock you out is never in the plan by default, and the plan says it in plain words: the last account that can
+administer the server, your own account, or the session you run it from. You can still choose it by name, with
+`--accept-lockout`. Root and the accounts that services run as are not contained (the plan says which service to look at
+instead), and neither are system accounts that cannot log in. In Arx's test mode (`observe_only`) nothing is applied.
+
+Every item goes to `arx undo` on its own, and `--undo` puts back all that is still in force. Each step stays in the
+incident log with who ordered it. From Telegram, `/contain deploy` shows the plan and `/contain deploy <code>` applies
+the default items, with the code of the Arx account bound to the chat; choosing items, and what could lock you out, is
+only done on the server.
+
 ### 5.2 `arx recon`: map the server
 
 ```bash
@@ -4393,7 +4428,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | what an intrusion left blocked with no time limit: keep, make permanent, share with the network, lift (an account: section 7.12) |
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <file>] [--no-ai]` | what Arx finds on this server, in plain words, and what is clean (section 5.1.2) |
-| `arx users` | `[--all] [--json]`, `explain <account> [--no-ai] [--json]`, `actions [<account>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <address>] [-o <file>]` | who can log in or act, their danger level and their signals (section 5.1.3); what each account did and its retention (section 5.1.4) |
+| `arx users` | `[--all] [--json]`, `explain <account> [--no-ai] [--json]`, `actions [<account>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <address>] [-o <file>]`, `contain <account> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]` | who can log in or act, their danger level and their signals (section 5.1.3); what each account did and its retention (section 5.1.4); containing an account (section 5.1.5) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
 | `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
