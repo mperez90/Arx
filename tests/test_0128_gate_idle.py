@@ -166,7 +166,7 @@ class ControlFiles(unittest.TestCase):
     def test_the_same_cgroups_are_not_walked_again(self):
         first = selfprotect.arx_cgfiles(self.root, now=1000.0)
         self.assertTrue(first)
-        with mock.patch.object(selfprotect.os, "walk", side_effect=AssertionError("os.walk")):
+        with mock.patch.object(selfprotect, "_arx_cgfiles", side_effect=AssertionError("walk")):   # cgvista
             for t in range(1, 10):
                 self.assertEqual(selfprotect.arx_cgfiles(self.root, now=1000.0 + 2 * t), first)
 
@@ -183,8 +183,8 @@ class ControlFiles(unittest.TestCase):
     def test_and_at_most_a_minute(self):
         selfprotect.arx_cgfiles(self.root, now=1000.0)
         walks = []
-        real = os.walk
-        with mock.patch.object(selfprotect.os, "walk", lambda *a, **k: walks.append(1) or real(*a, **k)):
+        real = selfprotect._arx_cgfiles
+        with mock.patch.object(selfprotect, "_arx_cgfiles", lambda *a, **k: walks.append(1) or real(*a, **k)):
             selfprotect.arx_cgfiles(self.root, now=1000.0 + selfprotect.CGFILES_EVERY_S + 1)
         self.assertTrue(walks)
 
