@@ -2388,7 +2388,6 @@ class Keeper:
             self._totp_key_retry = False
         if auth_aside:
             self._auth_recheck, self._auth_handover, self.auth_seal = None, False, "key_lost"
-            self._origins_checked(False)
         self.totp_wait = False
         self.totp_wait_why = None
         self._totp_sig = None
