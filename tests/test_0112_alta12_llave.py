@@ -115,5 +115,62 @@ class ADowngradeSaysWhoStaysOut(unittest.TestCase):
         self.assertIsNone(up.downgrade_notice("0.1.2"))
 
 
+class TheSeedIsKeptAtACostOldVersionsRead(unittest.TestCase):
+    """La semilla (128 bits de azar) se guarda con N=2^15: las versiones de antes de la 0.1.2 la leen (64 MiB de
+    memoria). Las claves, que elige una persona, siguen con SCRYPT_N."""
+
+    def setUp(self):
+        _isolate(self)
+        from arx import accounts
+        self.a = accounts
+
+    def test_the_seed_at_2_15_and_the_key_at_scrypt_n(self):
+        import hashlib
+        seed = self.a.new_seed("es")
+        h = self.a._seed_hash(self.a.seed_entropy(" ".join(seed)))
+        self.assertEqual(h["n"], 2 ** 15)
+        self.assertEqual(self.a.hash_pw("una frase larga de verdad")["n"], self.a.SCRYPT_N)
+        self.assertGreater(self.a.SCRYPT_N, self.a.SEED_SCRYPT_N)
+        # como la lee una versión de antes: scrypt con 64 MiB como mucho
+        ent = self.a.seed_entropy(" ".join(seed))
+        got = hashlib.scrypt(ent.hex().encode(), salt=bytes.fromhex(h["salt"]), n=h["n"], r=8, p=1, dklen=32,
+                             maxmem=64 * 1024 * 1024)
+        self.assertEqual(got.hex(), h["hash"])
+
+    def test_the_low_cost_is_only_for_a_seed(self):
+        """Ni un texto ni algo que no sean los 16 bytes de una semilla pasan por el coste bajo; y en el código, la
+        constante solo la usa _seed_hash."""
+        import ast
+        for bad in ("una clave que alguien eligió", b"corto", "a" * 32):
+            with self.assertRaises(ValueError):
+                self.a._seed_hash(bad)
+        src = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
+        users = []
+        for root, _dirs, files in os.walk(src):
+            for f in files:
+                if f.endswith(".py"):
+                    with open(os.path.join(root, f), encoding="utf-8") as fh:
+                        tree = ast.parse(fh.read())
+                    for fn in ast.walk(tree):
+                        if isinstance(fn, ast.FunctionDef) and any(isinstance(x, (ast.Name, ast.Attribute)) and
+                                                                    getattr(x, "id", getattr(x, "attr", "")) ==
+                                                                    "SEED_SCRYPT_N" for x in ast.walk(fn)):
+                            users.append(f"{f}:{fn.name}")
+        self.assertEqual(users, ["accounts.py:_seed_hash"])
+
+
+class OnlyExactKeysAreFree(unittest.TestCase):
+    def test_no_prefix_makes_a_key_free(self):
+        from arx.modules import selfprotect
+        free = lambda k, old="a", new="b", present=True: selfprotect._free_change(k, old, new, present, {})  # noqa: E731
+        for k in ("lang", "telemetry.consent", "telemetry.decided_at", "telemetry.install_id"):
+            self.assertTrue(free(k), k)
+        for k in ("license_tier", "license", "licensed", "telemetry.endpoint", "telemetryx", "auth_wordx",
+                  "ai.level.otro", "notify.webhook_url"):
+            self.assertFalse(free(k), k)
+        self.assertTrue(free("ai.level.high", 3, 1))
+        self.assertTrue(free("auth_word.hash", "x", None, present=False))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -362,8 +362,17 @@ def seed_entropy(text: str) -> bytes | None:
     return None
 
 
+# alta12: la semilla de recuperación se guarda con N=2^15, no con el SCRYPT_N de las claves. Son 128 bits de azar (12
+# palabras BIP-39): nadie los adivina a ningún coste de scrypt, así que bajarlo no debilita nada; y así las versiones
+# anteriores a la 0.1.2, que no leen más de 2^15 (64 MiB), aceptan esas 12 palabras tras bajar de versión. Solo para lo
+# que sale de new_seed: nunca para algo que elige una persona (una clave), que sigue con SCRYPT_N.
+SEED_SCRYPT_N = 2 ** 15
+
+
 def _seed_hash(ent: bytes) -> dict:
-    return hash_pw(ent.hex())
+    if not isinstance(ent, bytes) or len(ent) != 16:
+        raise ValueError("a recovery seed is 16 bytes of entropy")
+    return hash_pw(ent.hex(), n=SEED_SCRYPT_N)
 
 
 # ── TOTP por cuenta ──────────────────────────────────────────────────────────

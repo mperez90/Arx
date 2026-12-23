@@ -908,14 +908,25 @@ def _way_for(keys) -> str:
                      cmds="  ·  ".join(ways))) if ways else ""
 
 
+# alta12: lo que cambia sin cuenta, por su nombre exacto y con su motivo. Nada por prefijo: una clave nueva que empiece
+# igual que una de estas no nace libre; lo que no está aquí (ni en las reglas de abajo) pide cuenta
+FREE_KEYS = {
+    "lang": "el idioma de los textos: no cambia qué se vigila ni quién manda",
+    "telemetry.consent": "el consentimiento de la telemetría lo decide root (arx telemetry)",
+    "telemetry.decided_at": "lo escribe esa misma orden: cuándo se decidió",
+    "telemetry.install_id": "lo escribe esa misma orden: el identificador anónimo, solo con el consentimiento",
+}
+AI_LEVEL_KEYS = ("ai.level.crit", "ai.level.high", "ai.level.med", "ai.level.low")
+
+
 def _free_change(key: str, old, new, present: bool, schema: dict) -> bool:
-    """¿Ese cambio de configuración no necesita cuenta? Lo que solo endurece y la contabilidad de Arx. Lo que no se
-    conoce, no: ante la duda se avisa."""
-    if key == "lang" or key.startswith(("telemetry", "license")):
+    """¿Ese cambio de configuración no necesita cuenta? Lo que solo endurece y la contabilidad de Arx (FREE_KEYS), cada
+    cosa por su nombre. Lo que no se conoce, no: ante la duda se avisa."""
+    if key in FREE_KEYS:
         return True
     if key == "accounts_since":
         return present
-    if key.startswith("auth_word"):
+    if key == "auth_word" or key.startswith("auth_word."):
         return not present                      # la palabra desaparece al crear el superadmin; cambiarla, no
     if key == "protect.enabled":
         return new is True
@@ -925,7 +936,7 @@ def _free_change(key: str, old, new, present: bool, schema: dict) -> bool:
         return new == "on"
     if key in ("ai.shadow", "ransomware.canaries", "vulns.enabled", "accounts.require_key"):
         return new is True
-    if key.startswith("ai.level."):
+    if key in AI_LEVEL_KEYS:
         try:
             return present and int(new) <= int(old)
         except (TypeError, ValueError):
