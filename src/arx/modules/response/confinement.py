@@ -777,43 +777,85 @@ def _extend_containment(blk: dict) -> int:
         return 0   # 03-H12: los procesos nuevos de un programa del sistema no se suspenden «por ser ese programa»
     births: dict = {}
     pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._spared(p)]
-    new = []
     if tool == "sigstop":
-        for pid in pids:
-            if pid in (revert.get("pids") or []):
-                continue
-            if _base._signal(pid, signal.SIGSTOP, **actuators._identity_of(exe, births, pid)):
-                new.append(pid)
-        revert["pids"] = list(revert.get("pids") or []) + new
-        if actuators._births_json(births, new):  # su SIGCONT, por nacimiento
-            revert["births"] = {**(revert.get("births") or {}), **actuators._births_json(births, new)}
-        if new and blk.get("hold"):   # 03-H10: lo retenido, retenido de verdad también para los nuevos (su celda)
-            part = {**revert, "pids": new, "frozen": [], "origins": {}}
-            if freezer._freeze_held(part):
-                revert["frozen"] = list(dict.fromkeys([*(revert.get("frozen") or []), *part["frozen"]]))
-                revert["origins"] = {**(revert.get("origins") or {}), **part["origins"]}
-                revert["births"] = {**(revert.get("births") or {}), **(part.get("births") or {})}
-                revert["pids"] = list(dict.fromkeys([*(revert.get("pids") or []), *part["pids"]]))
+        cands = [p for p in pids if p not in (revert.get("pids") or [])]
+        plan = {"tool": "sigstop", "exe": exe, "pids": cands, "pid_only": True,
+                **({"births": actuators._births_json(births, cands)} if actuators._births_json(births, cands) else {})}
     else:
-        for pid in pids:
-            if _already_confined(pid, revert) or pid in (revert.get("stopped") or []):
-                continue
-            done = _confine_pid(pid)
-            if done:
-                revert["units" if "unit" in done else "scopes"].append(done)
-                new.append(pid)
-                continue
-            # no se pudo confinar: suspendido hasta que decidas, nunca libre y con red
-            if not _base._signal(pid, signal.SIGSTOP, **actuators._identity_of(exe, births, pid)):
-                continue
-            revert["stopped"] = list(revert.get("stopped") or []) + [pid]
-            new.append(pid)
-    if new:
-        with config.locked():   # 03-H7
-            blocking._save_blocks([{**b, "revert": revert} if b.get("fp") == blk.get("fp") else b
-                          for b in blocking._load_blocks()])
-        _base.record({"kind": "containment_extended", "detail": blk.get("detail"), "result": new})
+        cands = [p for p in pids if not _already_confined(p, revert) and p not in (revert.get("stopped") or [])]
+        plan = {**_confine_plan(cands), "exe": exe, "stopped": cands}
+    if not cands:
+        return 0
+    # Lo que se va a hacer, anotado antes (03-H8), como en la contención primera: si Arx cae entre parar a los nuevos y
+    # apuntarlos en su bloqueo, reconcile_intents los encuentra (parados y sin registro no se queda nadie)
+    note = {"kind": "containment_extended", "sev": blk.get("sev") or "high", "detail": blk.get("detail"),
+            "fp_key": f"{blk.get('fp')}|extended"}
+    with intents._write_ahead(note, plan, None) as w:
+        if not w.ok:
+            return 0
+        part = _extend_now(blk, tool, exe, cands, births)
+        if not part:
+            return 0
+        new = list(dict.fromkeys([*(part.get("pids") or []), *(part.get("stopped") or []),
+                                  *(s.get("pid") for s in part.get("scopes") or [] if isinstance(s, dict))]))
+        # Al bloqueo tal como está AHORA (el cerrojo estuvo suelto mientras se actuaba): lo nuevo se suma a lo suyo, sin
+        # pisar lo que otro cambió entre medias. Si ya no está (una persona lo levantó), lo recién hecho se deshace: su
+        # decisión manda, y nada queda parado o sin red sin un bloqueo que lo suelte
+        if not _merge_into(blk.get("fp"), tool, exe, part):
+            undone = actuators._apply_revert(part)
+            _base.record({"kind": "containment_extension_undone", "sev": "med", "detail": blk.get("detail"),
+                          "result": tr("the block was lifted while new processes of {exe} were being contained: "
+                                       "undone ({done})", exe=exe, done=undone)})
+            return 0
+    _base.record({"kind": "containment_extended", "detail": blk.get("detail"), "result": new})
     return len(new)
+
+
+def _extend_now(blk: dict, tool: str, exe: str, cands: list[int], births: dict) -> dict | None:
+    """Contiene a los nuevos y devuelve SOLO lo que hizo, en la forma de su reversión (o None si nada)."""
+    if tool == "sigstop":
+        new = [p for p in cands if _base._signal(p, signal.SIGSTOP, **actuators._identity_of(exe, births, p))]
+        if not new:
+            return None
+        part = {"tool": "sigstop", "exe": exe, "pids": new,
+                **({"births": actuators._births_json(births, new)} if actuators._births_json(births, new) else {})}
+        if blk.get("hold"):   # 03-H10: lo retenido, retenido de verdad también para los nuevos (su celda)
+            cell = {**part, "frozen": [], "origins": {}}
+            if freezer._freeze_held(cell):
+                part = cell
+        return part
+    part = {"tool": "confine", "exe": exe, "units": [], "scopes": [], "stopped": []}
+    for pid in cands:
+        done = _confine_pid(pid)
+        if done:
+            part["units" if "unit" in done else "scopes"].append(done)
+        elif _base._signal(pid, signal.SIGSTOP, **actuators._identity_of(exe, births, pid)):
+            part["stopped"].append(pid)   # no se pudo confinar: suspendido hasta que decidas, nunca libre y con red
+    return part if part["units"] or part["scopes"] or part["stopped"] else None
+
+
+def _merge_into(fp, tool: str, exe: str, part: dict) -> bool:
+    """Suma `part` a la reversión del bloqueo `fp` tal como está en el registro ahora. False si ya no está."""
+    with config.locked():   # 03-H7: leer y escribir dentro
+        blocks = blocking._load_blocks()
+        for b in blocks:
+            rv = b.get("revert") if isinstance(b, dict) else None
+            if b.get("fp") != fp or b.get("intent") or not isinstance(rv, dict) or rv.get("tool") != tool \
+                    or rv.get("exe") != exe:
+                continue
+            for key in ("pids", "stopped", "frozen"):
+                if part.get(key):
+                    rv[key] = list(dict.fromkeys([*(rv.get(key) or []), *part[key]]))
+            for key in ("units", "scopes"):
+                if part.get(key):
+                    have = {str(e.get("path")) for e in rv.get(key) or [] if isinstance(e, dict)}
+                    rv[key] = [*(rv.get(key) or []), *(e for e in part[key] if str(e.get("path")) not in have)]
+            for key in ("births", "origins"):
+                if part.get(key):
+                    rv[key] = {**(rv.get(key) or {}), **part[key]}
+            blocking._save_blocks(blocks)
+            return True
+    return False
 
 
 def _restore_confinements(report: dict | None = None) -> int:

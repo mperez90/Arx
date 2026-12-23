@@ -21,7 +21,7 @@ from pathlib import Path
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import maintenance, pkgdb, provenance
+from arx.modules import maintenance, pkgdb, provenance, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 
@@ -574,6 +574,20 @@ def start_if_pending() -> str:
         except OSError:
             pass
     return "started" if ok else "failed"
+
+
+def restart_order() -> str:
+    """La orden que reinicia el servicio aquí y ahora: con la autoprotección en el núcleo, systemctl solo no lo para, y
+    primero se abre su ventana (con tu cuenta). Una sola línea, para copiarla tal cual."""
+    order = "sudo systemctl restart arx"
+    try:
+        from arx.modules import selfprotect
+        st = selfprotect.status(config.load_config())
+        if st["kernel"] and not st["unlocked_until"]:
+            return f"sudo arx protect unlock && {order}"
+    except Exception as _err:  # noqa: BLE001 - un consejo nunca rompe la orden que lo da
+        vitals.swallowed("service.restart_order", _err)
+    return order
 
 
 def guarding() -> bool:
