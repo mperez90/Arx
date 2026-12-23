@@ -2817,21 +2817,51 @@ class SecretGuard:
             map_update(self.fds["who"], who_key(*e), struct.pack("<I", 1))
         self.who = want
 
-    def set_files(self, files) -> None:
-        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0). Si no caben
-        en el conjunto, no cambia nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer sitio a otro."""
+    def _norm(self, files) -> set:
         gen = getattr(self, "schema", SET_SCHEMA) >= GEN_SCHEMA   # G1: los programas viejos solo buscan sin generación
-        want = {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files) if f[1]}
-        if len(want) > getattr(self, "files_cap", MAX_SEC_FILES):
-            raise OSError(errno.ENOSPC, f"the pinned set keeps at most {self.files_cap} files")
-        for d, i, g in want - self.files:          # G2: primero lo nuevo, después se quita lo viejo
-            map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
-        for d, i, g in self.files - want:
-            map_delete(self.fds["files"], file_key(d, i, g))
-        self.files = want
+        return {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files) if f[1]}
+
+    def _guard_lock(self):
+        lock = self.__dict__.get("_files_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_files_lock", threading.RLock())
+        return lock
+
+    def set_files(self, files) -> None:
+        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0), más los que
+        se están escribiendo (hold_file) hasta que aparezcan en lo que se pide. Si no caben en el conjunto, no cambia
+        nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer sitio a otro."""
+        with self._guard_lock():
+            asked = self._norm(files)
+            held = self.__dict__.setdefault("held", set())
+            want = asked | held
+            if len(want) > getattr(self, "files_cap", MAX_SEC_FILES):
+                raise OSError(errno.ENOSPC, f"the pinned set keeps at most {self.files_cap} files")
+            for d, i, g in want - self.files:          # G2: primero lo nuevo, después se quita lo viejo
+                map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
+            for d, i, g in self.files - want:
+                map_delete(self.fds["files"], file_key(d, i, g))
+            self.files = want
+            held -= asked          # quien pide ya lo ve en su sitio: desde ahora es suyo
 
     def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
-        self.set_files(self.files | {(int(kdev), int(ino), int(gen))})
+        with self._guard_lock():
+            self.set_files(self.files | {(int(kdev), int(ino), int(gen))})
+
+    def hold_file(self, kdev: int, ino: int, gen: int = 0) -> None:
+        """0.1.2 (gatesign): un fichero que se está escribiendo aparte (aún no en su ruta): se guarda ya y ningún
+        set_files de quien aún no lo ve lo quita, hasta que aparezca en lo que se pide o se suelte (release_file)."""
+        with self._guard_lock():
+            key = next(iter(self._norm([(kdev, ino, gen)])))
+            self.set_files(self.files | {key})
+            self.__dict__.setdefault("held", set()).add(key)
+
+    def release_file(self, kdev: int, ino: int) -> None:
+        """Fuera del conjunto (y de los que se escriben): uno sustituido o uno que no llegó a su sitio."""
+        with self._guard_lock():
+            held = self.__dict__.setdefault("held", set())
+            held -= {f for f in held if (f[0], f[1]) == (int(kdev), int(ino))}
+            self.set_files({f for f in self.files if (f[0], f[1]) != (int(kdev), int(ino))})
 
     def lists(self, kdev: int, ino: int) -> bool:
         return any((d, i) == (int(kdev), int(ino)) for d, i, _g in self.files)

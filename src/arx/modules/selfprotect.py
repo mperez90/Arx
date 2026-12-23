@@ -6072,6 +6072,8 @@ class Keeper:
                                          and self.sec.lists(*self.totp_inode)),
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
+                     # gatesign: el conjunto de este arranque sin sitio para una llave que firma (hasta reiniciar)
+                     "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      "secrets_set": self.sec.path if self.sec is not None else None,
                      "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})

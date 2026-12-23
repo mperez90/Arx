@@ -11,6 +11,7 @@ os.environ["ARX_LANG"] = "es"
 
 import json  # noqa: E402
 import shutil  # noqa: E402
+import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -1029,7 +1030,8 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
 
     def test_a_full_set_never_drops_another_file(self):
         from arx.modules import bpflsm
-        sec = self._set([(1, 1000 + n, 0) for n in range(bpflsm.MAX_SEC_FILES)])
+        room = bpflsm.MAX_SEC_FILES - gatesign.Signer.TOTP_ROOM     # lo demás, libre para reescribir los secretos
+        sec = self._set([(1, 1000 + n, 0) for n in range(room)])
         full = set(sec.files)
         r, w = os.pipe()
         self.addCleanup(os.close, r)
@@ -1042,12 +1044,12 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         self.addCleanup(os.close, kfd)
         self.k.signer.guard_new(r, kfd)
         self.assertNotIn(self._ident(self.key), sec.files)
-        self.assertEqual(len(sec.files), bpflsm.MAX_SEC_FILES)
-        small = self._set([(1, 2000 + n, 0) for n in range(4)])             # un conjunto de antes, más pequeño
+        self.assertEqual(len(sec.files), room)
+        small = self._set([(1, 2000 + n, 0) for n in range(3)])             # un conjunto de antes, más pequeño
         small.files_cap = 4
         with self.assertRaises(OSError):
             self.k.signer.guard_new(r)
-        self.assertEqual(len(small.files), 4)
+        self.assertEqual(len(small.files), 3)
 
     def test_a_key_that_cannot_be_put_back_is_said_once_and_tried_again(self):
         self.k.signer.seed(gatesign.WITNESS)
@@ -1098,6 +1100,130 @@ class TheSetHasRoomForTheKeys(unittest.TestCase):
             self.assertEqual(bpflsm.SecretGuard(None, {"files": 5}, {}, False).files_cap, 8)
         with mock.patch.object(bpflsm, "map_info", lambda fd: {"max": 16}):
             self.assertEqual(bpflsm.SecretGuard(None, {"files": 5}, {}, False).files_cap, 16)
+
+
+class AFullSetFromBeforeTheUpgrade(_Signed):
+    """A set of 8 adopted in an upgrade without a reboot, full as Arx fills it (the secrets file, tpm-auth.key and the
+    five signing keys): the secrets file is always rewritten, a key replaced or put back always finds its room, nothing
+    is dropped to make room, and what did not fit is said until the next reboot. The map is checked as the kernel
+    does: a key more than it holds is refused."""
+    TOTP = (1, 990001, 0)
+
+    def setUp(self):
+        super().setUp()
+        self.pid = GUARD
+        self.state = Path(os.environ["ARX_STATE_DIR"])
+        logchain.append(self.state / "incidents.jsonl", {"kind": "incident", "sev": "low"})
+        for name in (gatesign.WITNESS, gatesign.NODE, gatesign.X25519):
+            self.k.signer.seed(name)
+        tpmseal.auth_path().write_bytes(b"x" * 32)
+        self.map, self.deleted = {}, []
+
+        def update(fd, key, value):
+            if key not in self.map and len(self.map) >= 8:
+                raise bpflsm.BpfError(7, "E2BIG")
+            self.map[key] = value
+
+        def delete(fd, key):
+            self.deleted.append(key)
+            self.map.pop(key, None)
+        for p in (mock.patch.object(bpflsm, "map_update", update), mock.patch.object(bpflsm, "map_delete", delete),
+                  mock.patch.object(bpflsm, "file_generation", lambda fd: 0),
+                  mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, dev: dev)):
+            p.start()
+            self.addCleanup(p.stop)
+        g = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        g.path, g.fds, g.ids, g.created, g.files, g.files_cap, g.schema = None, {"files": 77}, {}, False, set(), 8, \
+            bpflsm.SET_SCHEMA
+        self.k.sec = self.g = g
+        self.totp = self.TOTP
+        self.sync()
+        self.assertEqual(len(g.files), 7)
+
+    def sync(self):
+        """What the gate does in each turn: the secrets file and what _extra_guard lists (the keys where they are)."""
+        self.g.set_files({self.totp} | self.k._extra_guard())
+
+    def rewrite_totp(self):
+        """As Keeper._write_totp: the new one in before the one before leaves."""
+        new = (1, self.totp[1] + 1, 0)
+        self.g.add_file(*new)
+        self.totp = new
+        self.sync()
+
+    def test_the_secrets_file_is_rewritten_with_the_set_full(self):
+        self.rewrite_totp()
+        self.assertIn(self.totp, self.g.files)
+        self.assertEqual(len(self.g.files), 7)
+
+    def test_a_key_replaced_finds_its_room_and_the_secrets_file_still_does(self):
+        old = os.stat(self.state / "logchain.key").st_ino
+        ep = logchain._read_key_file()[0]
+        self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])
+        new = os.stat(self.state / "logchain.key").st_ino
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+        self.assertNotIn(old, {i for _d, i, _g in self.g.files})
+        self.rewrite_totp()
+        self.assertIn(self.totp, self.g.files)
+        self.assertIsNone(self.k.signer.full)
+
+    def test_what_is_being_written_apart_is_not_dropped_by_the_turn_of_the_gate(self):
+        real = os.rename
+
+        def rename(a, b, **kw):
+            self.sync()                              # el repaso del gate, aún sin la llave nueva en su sitio
+            return real(a, b, **kw)
+        ep = logchain._read_key_file()[0]
+        with mock.patch.object(logchain.os, "rename", rename):
+            self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])
+        new = os.stat(self.state / "logchain.key").st_ino
+        self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])
+        self.sync()
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+        self.assertEqual(self.g.held, set())                 # el gate ya la ve en su sitio: es suya
+
+    def test_a_key_put_back_waits_for_the_stale_entry_and_the_secrets_file_never_lacks_room(self):
+        (self.state / "witness.key").unlink()
+        self.k.signer.tick()                                 # su entrada de antes sigue en el conjunto
+        self.rewrite_totp()                                  # el fichero de los secretos tiene sitio igual
+        self.assertIn(self.totp, self.g.files)
+        self.k.signer.tick()                                 # el repaso ya soltó la de antes: se repone
+        self.assertTrue((self.state / "witness.key").exists())
+        self.assertIn(os.stat(self.state / "witness.key").st_ino, {i for _d, i, _g in self.g.files})
+        self.assertIsNone(self.k.signer.full)
+
+    def test_a_key_file_that_does_not_reach_its_place_leaves_the_set(self):
+        ep = logchain._read_key_file()[0]
+        with mock.patch.object(logchain.os, "rename", mock.Mock(side_effect=OSError(5, "EIO"))), \
+                self.assertRaises(OSError):
+            logchain.gate_op("lc_rekey", {"ep": ep})
+        self.assertIn(os.stat(self.state / "logchain.key").st_ino, {i for _d, i, _g in self.g.files})  # la de antes
+        self.assertEqual(len(self.g.files), 7)
+        self.sync()
+        self.assertEqual(self.g.held, set())
+        self.assertEqual(len(self.g.files), 7)
+
+    def test_a_new_key_that_could_not_be_written_leaves_the_set(self):
+        (self.state / "node.key").unlink()
+        self.sync()
+        n = len(self.g.files)
+        self.k.signer.cache.pop(gatesign.NODE, None)
+        with mock.patch.object(gatesign.os, "write", mock.Mock(side_effect=OSError(28, "ENOSPC"))), \
+                self.assertRaises(OSError):
+            gatesign._create_hex(self.state / "node.key", self.k.signer.guard_new, unguard=self.k.signer.released)
+        self.assertEqual((len(self.g.files), self.g.held), (n, set()))
+
+    def test_what_did_not_fit_is_said_until_the_next_reboot(self):
+        from arx.modules import doctor
+        self.g.add_file(1, 990777, 0)                        # algo más en el conjunto: ya no hay sitio libre
+        (self.state / "node.key").unlink()
+        self.k.signer.tick()
+        self.assertEqual(self.k.signer.full["cap"], 8)
+        st = {"secrets": "kernel", "keys_full": self.k.signer.full}
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st):
+            c = doctor.check_gate_secrets({})
+        self.assertEqual(c["status"], doctor.WARN)
+        self.assertIn("próximo reinicio", c["detail"])
 
 
 class WhatTheGuardianWroteUnsealed(_Signed):

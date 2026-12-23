@@ -274,7 +274,7 @@ def _read_hex(path) -> bytes:
     return key
 
 
-def _create_hex(path, guard=None, raw: bytes | None = None) -> bytes:
+def _create_hex(path, guard=None, raw: bytes | None = None, unguard=None) -> bytes:
     """A new key (0600), unless another one appeared meanwhile (then that one). `guard(fd)`: the empty file goes to
     the pinned set before the key is written into it (as the secrets file: Keeper._write_totp). `raw`: the key (a key
     put back from memory)."""
@@ -289,23 +289,32 @@ def _create_hex(path, guard=None, raw: bytes | None = None) -> bytes:
             continue
     if fd is None:
         raise FileExistsError(errno.EEXIST, "no new name for the key file", str(path))
+    guarded = False
     try:
         if guard is not None:
             guard(fd)
+            guarded = True
         os.write(fd, (raw.hex() + "\n").encode("ascii"))
         os.fsync(fd)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            if guarded and unguard is not None:
+                unguard(fd)            # no llegó a su sitio: fuera del conjunto
+            raise
+    except FileExistsError:
+        os.close(fd)
+        os.unlink(tmp)
+        return _read_hex(path)
     except BaseException:
+        if guarded and unguard is not None:
+            with contextlib.suppress(Exception):
+                unguard(fd)
         os.close(fd)
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    else:
-        os.close(fd)
-    try:
-        os.link(tmp, path)
-    except FileExistsError:
-        os.unlink(tmp)
-        return _read_hex(path)
+    os.close(fd)
     os.unlink(tmp)
     return raw
 
@@ -351,6 +360,7 @@ class Signer:
         self.pause: dict | None = None                     # la pausa que firmó en un latido de la CLI (G2)
         self.log_copy: dict[str, bytes] = {}               # lo último escrito de logchain.key y logchain.sign (G3)
         self._failed: set[str] = set()                     # las que no se pudieron reponer (dicho una vez)
+        self.full: dict | None = None                      # el conjunto sin sitio para una llave (hasta reiniciar)
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
@@ -375,11 +385,16 @@ class Signer:
         st = os.fstat(fd)
         return bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino, bpflsm.file_generation(fd)
 
+    # TOTP_ROOM: lo que las llaves dejan siempre libre en el conjunto: el fichero de los secretos de las cuentas se
+    # reescribe poniendo el nuevo antes de soltar el de antes (Keeper._write_totp), y eso no puede quedarse sin sitio
+    TOTP_ROOM = 1
+
     def guard_new(self, fd: int, old: int | None = None) -> None:
-        """The pinned set lists this (still empty) file before anything is written into it; `old`, the file it replaces
-        (released after it). With no room for both, the one being replaced leaves first; with no room at all, nothing
-        is written (OSError): the set never drops another file to make room. Without a set there is nothing to wait
-        for."""
+        """The pinned set keeps this (still empty) file before anything is written into it, and no update of the set
+        drops it while it is written apart (hold_file); `old`, the file it replaces (released after it). The keys leave
+        TOTP_ROOM free: with no room for both, the one being replaced leaves first; with no room at all, nothing is
+        written (OSError, said in the gate's status until the next reboot): the set never drops another file to make
+        room. Without a set there is nothing to wait for."""
         sec = self._sec()
         if sec is None:
             return
@@ -387,12 +402,26 @@ class Signer:
         new = self._ident(fd)
         cap = getattr(sec, "files_cap", None)
         cap = cap if isinstance(cap, int) else bpflsm.MAX_SEC_FILES   # el tope de ESE conjunto (uno de antes, menor)
-        if old is not None and len(sec.files) >= cap:
+        room = cap - self.TOTP_ROOM
+        if old is not None and len(sec.files) >= room:
             d, i, _g = self._ident(old)
-            sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
-        if len(sec.files) >= cap:
+            self._release(sec, d, i)
+        if len(sec.files) >= room:
+            self.full = {"at": time.time(), "cap": cap}
             raise OSError(errno.ENOSPC, "the pinned set has no room for another key file")
-        sec.add_file(*new)
+        if isinstance(sec, bpflsm.SecretGuard):
+            sec.hold_file(*new)
+        else:
+            sec.add_file(*new)
+        self.full = None
+
+    @staticmethod
+    def _release(sec, d: int, i: int) -> None:
+        from arx.modules import bpflsm
+        if isinstance(sec, bpflsm.SecretGuard):
+            sec.release_file(d, i)
+        else:
+            sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
 
     def listed(self, fd: int) -> bool:
         """Is this one of the files the pinned set keeps? (only those are written in place)"""
@@ -403,13 +432,14 @@ class Signer:
         return bool(sec.lists(d, i))
 
     def released(self, fd: int) -> None:
-        """A key file just replaced (already overwritten): out of the pinned set."""
+        """A key file just replaced (already overwritten), or one that did not reach its place: out of the pinned
+        set."""
         sec = self._sec()
         if sec is None:
             return
         d, i, _g = self._ident(fd)
         if sec.lists(d, i):
-            sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
+            self._release(sec, d, i)
 
     def _log_written(self, name: str, data: bytes) -> None:
         self.log_copy[name] = bytes(data)
@@ -424,7 +454,7 @@ class Signer:
             path = config.state_dir() / FILES[name]
             if not os.path.lexists(path):
                 try:
-                    _create_hex(path, self.guard_new, raw=key)
+                    _create_hex(path, self.guard_new, raw=key, unguard=self.released)
                 except OSError as err:
                     self._unrestored(FILES[name], err)   # N3: dicho; se intenta otra vez en la vuelta siguiente
                     continue
@@ -475,7 +505,7 @@ class Signer:
             except FileNotFoundError:
                 if self.waiting_for_set():
                     raise Waiting(name) from None   # una llave nueva iría fuera del conjunto que la guarda
-                key = _create_hex(path, self.guard_new)
+                key = _create_hex(path, self.guard_new, unguard=self.released)
                 created = True
             except PermissionError:
                 self.waiting = name

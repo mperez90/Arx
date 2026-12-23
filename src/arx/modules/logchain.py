@@ -400,6 +400,7 @@ def _key_file_new(path: Path, data: bytes) -> None:
     if fd is None:
         raise FileExistsError(errno.EEXIST, "no new name for the key file", str(path))
     old = None
+    guarded = False
     try:
         try:
             old = os.open(path, os.O_RDWR | NOFOLLOW | CLOEXEC)
@@ -413,11 +414,19 @@ def _key_file_new(path: Path, data: bytes) -> None:
                 old = None
         if _KEY_HOOKS["new"] is not None:
             _KEY_HOOKS["new"](fd, old)
+            guarded = True
         _nocow(fd)
         os.pwrite(fd, data, 0)
         os.fsync(fd)
         os.rename(tmp, path)
     except BaseException:
+        if guarded and _KEY_HOOKS["released"] is not None:
+            try:          # no llegó a su sitio: fuera del conjunto, y el de antes (que sigue ahí) dentro otra vez
+                _KEY_HOOKS["released"](fd)
+                if old is not None:
+                    _KEY_HOOKS["new"](old)
+            except Exception:  # noqa: BLE001 - el repaso del gate lo vuelve a poner (sigue en su ruta)
+                pass
         os.close(fd)
         try:
             os.unlink(tmp)

@@ -11062,4 +11062,10 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
+    "it stays out of it until the next reboot":
+        "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "
+        "las que firma Arx no cupo: se queda fuera hasta el próximo reinicio",
+    "reboot when you can: the set made after it has room for all of them":
+        "reinicia cuando puedas: el conjunto que se crea entonces tiene sitio para todas",
 }
