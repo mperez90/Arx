@@ -754,27 +754,50 @@ class _Usermod(Actuator):
 
 
 class _UserFreeze(Actuator):
-    """0.1.3 (F3): the sessions and user services of an account, frozen whole (cgroup.freeze of its user slice): what
-    runs there, also as root through sudo, stays as it is; another process cannot undo it with a SIGCONT."""
+    """0.1.3 (F3): the sessions and the user manager of an account that exist NOW, frozen whole (cgroup.freeze of each
+    session-N.scope and of user@<uid>.service): what runs there, also as root through sudo, stays as it is; another
+    process cannot undo it with a SIGCONT. Never the slice: a session born later in a frozen slice would be born frozen,
+    and a new login of that account (the administrator's) would hang."""
     tool = "user_freeze"
+    _SCOPE = re.compile(r"^user\.slice/user-(\d+)\.slice/(?:session-[A-Za-z0-9_.-]{1,64}\.scope|user@(\d+)\.service)$")
+
+    @classmethod
+    def _paths(cls, rv) -> list[str] | None:
+        uid, scopes = rv.get("uid"), rv.get("scopes")
+        if not (isinstance(uid, int) and uid >= 1000) or not isinstance(scopes, list) or not scopes:
+            return None
+        out = []
+        for sc in scopes:
+            m = cls._SCOPE.fullmatch(str(sc)) if isinstance(sc, str) else None
+            if not m or int(m.group(1)) != uid or (m.group(2) and int(m.group(2)) != uid) or ".." in sc:
+                return None
+            out.append(f"{freezer.CGROUP_FS}/{sc}/cgroup.freeze")
+        return out
 
     @staticmethod
-    def _path(rv) -> str | None:
-        uid = rv.get("uid")
-        if not (isinstance(uid, int) and uid >= 1000) or rv.get("slice") != f"user.slice/user-{uid}.slice":
-            return None
-        return f"{freezer.CGROUP_FS}/{rv['slice']}/cgroup.freeze"
+    def scopes_of(uid: int) -> list[str]:
+        """The sessions and the user manager of that uid that exist now."""
+        base = f"user.slice/user-{int(uid)}.slice"
+        try:
+            names = sorted(os.listdir(f"{freezer.CGROUP_FS}/{base}"))
+        except OSError:
+            return []
+        return [f"{base}/{n}" for n in names if re.fullmatch(r"session-[A-Za-z0-9_.-]{1,64}\.scope", n)
+                or n == f"user@{int(uid)}.service"]
 
     def _write(self, rv, on: bool) -> bool:
-        p = self._path(rv)
-        if p is None:
+        paths = self._paths(rv)
+        if not paths:
             return False
-        try:
-            with open(p, "w", newline="\n") as f:
-                f.write("1" if on else "0")
-            return True
-        except OSError:
-            return False
+        done = 0
+        for p in paths:
+            try:
+                with open(p, "w", newline="\n") as f:
+                    f.write("1" if on else "0")
+                done += 1
+            except OSError:
+                continue     # a session that ended meanwhile
+        return done > 0
 
     def apply(self, rv) -> bool:
         return self._write(rv, True)
@@ -783,12 +806,15 @@ class _UserFreeze(Actuator):
         return tr("sessions of uid {uid} thawed", uid=rv.get("uid")) if self._write(rv, False) else None
 
     def applied(self, b, rv, view=None):
-        p = self._path(rv)
-        if p is None:
+        paths = self._paths(rv)
+        if not paths:
             return None, rv
         try:
-            with open(p, encoding="ascii", newline="\n") as f:
-                return f.read(4).strip() == "1", rv
+            vals = []
+            for p in paths:
+                with open(p, encoding="ascii", newline="\n") as f:
+                    vals.append(f.read(4).strip() == "1")
+            return all(vals), rv
         except OSError:
             return False, rv
 

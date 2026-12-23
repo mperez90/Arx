@@ -11666,4 +11666,6 @@ ES = {
         "{unit} descongelada",
     "{unit} started again":
         "{unit} arrancado otra vez",
+    "it has no session now: nothing to freeze":
+        "no tiene ninguna sesión ahora: nada que congelar",
 }

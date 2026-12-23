@@ -48,6 +48,9 @@ SUDO_TS_DIRS = ("/run/sudo/ts", "/var/run/sudo/ts", "/var/lib/sudo/ts", "/var/db
 LINGER_DIR = "/var/lib/systemd/linger"
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\$?$")
 _POWER_EXTRA = ("sudo", "wheel", "admin")
+# what never touches whether the account can get in and administer: the only kinds that may go by default when it is
+# the last administrator or whoever asks (anything else, also a kind added later, is not by default then)
+ACCESS_SAFE = frozenset({"window", "unit", "timer", "ctr", "task", "sudo_cache", "linger"})
 DANGER = {"last_admin": N_("it is the last account that can administer the server: you could lock yourself out"),
           "self": N_("it is your own account: you would lose this session and your way in"),
           "own_session": N_("your current session runs in it: it would freeze under you")}
@@ -696,6 +699,8 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
         it.update(available=False, why_not=why_service, default=False)
     elif myself:
         it.update(danger="own_session", default=False)
+    elif last_admin:   # with lock, keys and groups: never by default for the last administrator
+        it.update(danger="last_admin", default=False)
     items.append(it)
     it = _item("lock", "lock", tr("lock its password and expire the account (no entry by password or by SSH key)"))
     if serves:
@@ -775,6 +780,11 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
         if myself:
             it["danger"] = "own_session"
         items.append(it)
+    if last_admin or myself:
+        # the last word: whatever could close its way in is not by default (also a kind added later)
+        for i in items:
+            if i["default"] and i["kind"] not in ACCESS_SAFE:
+                i.update(default=False, danger=i["danger"] or ("last_admin" if last_admin else "self"))
     if last_admin:
         out["notes"].append(tr(DANGER["last_admin"]))
     if myself:
@@ -839,7 +849,11 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
         res.update(ok=bool(r.get("ok")), done=tr("the change window is closed") if r.get("closed") else
                    tr("its change window was already closed (another one, if open, is not its own)"))
     elif k == "freeze":
-        rv = {"tool": "user_freeze", "uid": uid, "slice": f"user.slice/user-{uid}.slice"}
+        # the sessions that exist now, never the slice (a login born later must not be born frozen)
+        rv = {"tool": "user_freeze", "uid": uid, "scopes": actuators.REGISTRY["user_freeze"].scopes_of(uid)}
+        if not rv["scopes"] and not item.get("outside"):
+            res.update(ok=True, done=tr("it has no session now: nothing to freeze"))
+            return res
         already = actuators.REGISTRY["user_freeze"].applied({}, rv)[0] is True
         ok = already or actuators.REGISTRY["user_freeze"].apply(rv)
         fps = []
