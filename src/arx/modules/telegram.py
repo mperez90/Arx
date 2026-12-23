@@ -93,10 +93,11 @@ def _sender(chat: dict, frm: dict | None, cfg: dict) -> tuple[bool, str, str]:
     autorizado: con cuentas, quien tiene su propia cuenta ligada («arx account channel telegram <cuenta> --person
     <id>»); sin cuentas, quien está en channels.telegram_people."""
     from arx import accounts
-    fid = str((frm or {}).get("id") or "")
+    private = str(chat.get("type") or "private") == "private"
+    fid = str((frm or {}).get("id") or (chat.get("id") if private else "") or "")   # en un privado, el chat es la persona
     fid = fid if fid.isdigit() else ""
     person = f"telegram:{fid}" if fid else ""
-    if str(chat.get("type") or "private") == "private":
+    if private:
         return True, (person if person and accounts.exist() and accounts.channel_account(person) else "telegram"), fid
     if not fid:
         return False, "", ""
