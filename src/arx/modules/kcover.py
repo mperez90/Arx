@@ -486,8 +486,9 @@ def _login_program(exe: str, comm: str, uid, pid: int) -> bool:
     """M1 (revisión): ¿es un programa de inicio de sesión de verdad? pam_loginuid corre siempre como root: el registro
     LOGIN tiene que traer uid=0 (un webshell de www-data con el nombre de sshd, LD_PRELOAD en un binario del sistema o
     un python con prctl, no). Y además: en un directorio del sistema; en /opt o /usr/local, un fichero de root que nadie
-    más puede cambiar (ni su directorio); Webmin y Usermin (un script de perl, por su nombre), dentro de su unidad."""
-    from arx.modules import procid
+    más puede cambiar (ni su directorio); Webmin y Usermin (un script de perl, por su nombre), dentro de su unidad. Con el
+    proceso vivo, lo que corre es el de esa ruta (en un contenedor, el suyo)."""
+    from arx.modules import containers, exeid, procid
     if str(uid) != "0" or not exe:
         return False
     base = os.path.basename(exe)
@@ -496,9 +497,10 @@ def _login_program(exe: str, comm: str, uid, pid: int) -> bool:
         return any(f"/{u}.service" in cg for u in ("webmin", "usermin"))
     if base not in PAM_PROGRAMS:
         return False
-    if exe.startswith(procid.SYSTEM_DIRS):
-        return True
-    return exe.startswith(_LOCAL_DIRS) and procid.trusted_file(exe) is not None
+    if not (exe.startswith(procid.SYSTEM_DIRS)
+            or (exe.startswith(_LOCAL_DIRS) and procid.trusted_file(exe) is not None)):
+        return False
+    return not exeid.another(pid, exe) or bool(containers.of_process(pid))
 
 
 def login_records(events=None) -> list[dict]:

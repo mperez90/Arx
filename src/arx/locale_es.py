@@ -10030,6 +10030,8 @@ ES = {
     "script that is run that way: the kernel then says which one it is":
         "  · Para poder aceptarlo, lánzalo por su ruta (su primera línea con `#!` y el intérprete, y chmod +x), o desde un "
         "guion que se lance así: entonces el núcleo dice cuál es",
+    "what it runs is not the file this server has at {path}":
+        "lo que corre no es el fichero que este servidor tiene en {path}",
     "It says it was {path}, and next to it there are more Python modules than Arx compares: put it in a directory of its own and you will be able to accept it": "Dice que fue {path}, y a su lado hay más módulos de Python de los que Arx compara: ponlo en un directorio para él solo y podrás aceptarlo",
     "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
     "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":

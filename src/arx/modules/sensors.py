@@ -3543,7 +3543,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
       proceso, que en un contenedor es la suya), es una actualización pendiente de reinicio: no se avisa.
     Se agrupa por programa: varios procesos del mismo implante son un aviso."""
     groups: dict[tuple, list[int]] = {}
-    from arx.modules import proctable
+    from arx.modules import proctable, safepath
     live = proc_root == "/proc"   # 0.1.2 (04-M5): la pasada única del barrido
     try:
         entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
@@ -3564,7 +3564,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
             if "runc_cloned" in path or _RUNTIME_RE.match(_proc_exe_name(_proc_ppid(pid) or 0) or ""):
                 continue
             kind = "memfd"
-        elif link.endswith(" (deleted)") and not os.path.exists(f"{proc_root}/{name}/root{path}"):
+        elif link.endswith(" (deleted)") and safepath.stat_as(f"{proc_root}/{name}/root", path) is None:
             if path in known:
                 continue  # aprendido (o aceptado): un borrado que ya era así al aprender
             kind = "deleted"

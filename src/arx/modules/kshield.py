@@ -2252,13 +2252,14 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
     que se reejecuta desde una copia sellada, con un nombre o una ruta que Arx no conocía) → su SHA-256 para `hashes`,
     para la próxima vez. Solo si el ejecutable es de root, nadie más puede reescribirlo y está en disco (no es una vía
     sin fichero: lo que se ejecuta ya existe como fichero)."""
-    from arx.modules import procid
+    from arx.modules import exeid, procid
     try:
         exe = os.path.realpath(f"{proc}/{pid}/exe")
         fds = [f"{proc}/{pid}/fd/{n}" for n in os.listdir(f"{proc}/{pid}/fd") if n.isdigit()][:256]
     except OSError:
         return None
-    if exe.endswith(" (deleted)") or procid.trusted_file(exe) is None:
+    if exe.endswith(" (deleted)") or procid.trusted_file(exe) is None \
+            or exeid.of(pid, exe, proc) not in (exeid.SAME, exeid.COPY):
         return None
     try:
         st = os.stat(exe)
@@ -2355,7 +2356,7 @@ def _trusted_chain(path: str) -> bool:
 
 def running_engines(proc: str = "/proc") -> set[str]:
     """Los nombres de los motores en marcha cuyo programa es de root y nadie más puede reescribirlo."""
-    from arx.modules import procid
+    from arx.modules import exeid, procid
     want = {c for comms in ENGINE_DATA.values() for c in comms}
     out: set[str] = set()
     try:
@@ -2371,7 +2372,7 @@ def running_engines(proc: str = "/proc") -> set[str]:
             exe = os.path.realpath(f"{proc}/{pid}/exe")
         except OSError:
             continue
-        if procid.trusted_file(exe) is not None:
+        if procid.trusted_file(exe) is not None and not exeid.another(int(pid), exe, proc):
             out.add(comm)
     return out
 

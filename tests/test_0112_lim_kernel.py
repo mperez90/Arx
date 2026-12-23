@@ -1155,9 +1155,15 @@ class ThirdVerification(unittest.TestCase):
         os.symlink("/usr/local/bin/rke2", os.path.join(root, "70", "exe"))
         rt = "/var/lib/rancher/rke2/data/v1/bin/runc"
         from arx.modules import procid
+        from arx.modules import exeid
+        other = []
         with mock.patch.object(procid, "trusted_file", return_value=True), \
+                mock.patch.object(exeid, "another", lambda pid, path, proc: (pid, path, proc) in other), \
                 mock.patch.object(kshield, "_trusted_chain", side_effect=lambda p: p == rt):
             self.assertEqual(kshield.engine_owned([rt, "/opt/bin/runc"], proc=root), frozenset({rt}))
+            other.append((70, os.path.realpath("/usr/local/bin/rke2"), root))                   # corre otra cosa
+            self.assertEqual(kshield.engine_owned([rt], proc=root), frozenset())
+            other.clear()
             self.assertEqual(kshield.engine_owned(["/var/lib/rancher/k3s/data/x/bin/runc"], proc=root), frozenset())
         with mock.patch.object(procid, "trusted_file", return_value=None):
             self.assertEqual(kshield.engine_owned([rt], proc=root), frozenset())   # su motor no es de fiar
