@@ -892,6 +892,43 @@ un token se guarda solo por su hash, nunca como copia.
 Cada decisión pide tu cuenta y queda en la cadena y en el registro de incidentes: qué días, sus líneas, su SHA-256, cómo
 y quién.
 
+### 5.1.5 `arx users contain`: contener una cuenta
+
+```bash
+sudo arx users contain deploy                    # el plan: qué haría, elemento a elemento; no cambia nada
+sudo arx users contain deploy --apply            # hace lo marcado con [x] (tu cuenta de Arx, su clave y su código)
+sudo arx users contain deploy --apply --items lock,keys,freeze   # solo esto
+sudo arx users contain deploy --undo             # vuelve a poner todo lo que siga en vigor
+```
+
+Contener para una cuenta al momento y guarda la evidencia, y todo lo que hace se puede deshacer. El plan enseña cada
+elemento con lo que toca:
+
+- se cierra la ventana de cambios de una cuenta de Arx abierta desde una de sus sesiones;
+- sus sesiones y sus servicios de usuario se congelan tal como están (también lo que corre en ellas como root con sudo),
+  para poder analizarlos; lo que lanzó fuera de ellas se para;
+- su contraseña se bloquea y la cuenta caduca (no entra ni con contraseña ni con llave SSH);
+- sus llaves SSH van a la bóveda, nunca se borran;
+- sale de cada grupo con poder (sudo, wheel, docker…), y un fichero de sudoers.d cuyas reglas son todas suyas va a la
+  bóveda (`visudo -c` tiene que seguir pasando); un fichero con reglas que también nombran a otros se dice, no se edita;
+- se olvidan sus credenciales de sudo en caché;
+- se bloquean las direcciones desde las que entró hace poco (reversible, con caducidad), nunca la tuya ni una red de
+  confianza;
+- se pausan los contenedores que arrancaron sus sesiones, conservando la imagen;
+- sus servicios de usuario dejan de arrancar solos al iniciar;
+- terminar sus procesos va aparte y nunca se hace por defecto: primero el análisis.
+
+Lo que podría dejarte fuera nunca entra en el plan por defecto, y el plan lo dice con palabras claras: la última cuenta
+que puede administrar el servidor, tu propia cuenta o la sesión desde la que lo pides. Aun así puedes elegirlo por su
+nombre, con `--accept-lockout`. Root y las cuentas con las que corren servicios no se contienen (el plan dice qué
+servicio mirar en su lugar), ni las cuentas de sistema que no pueden iniciar sesión. En el modo de prueba de Arx
+(`observe_only`) no se aplica nada.
+
+Cada elemento entra por separado en `arx undo`, y `--undo` vuelve a poner todo lo que siga en vigor. Cada paso queda en
+el registro de incidentes con quién lo ordenó. Desde Telegram, `/contener deploy` enseña el plan y `/contener deploy
+<código>` aplica lo marcado por defecto, con el código de la cuenta de Arx asociada al chat; elegir elementos, y lo que
+podría dejarte fuera, solo se hace en el servidor.
+
 ### 5.2 `arx recon`: el mapa del servidor
 
 ```bash
@@ -4230,7 +4267,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | lo que una intrusión dejó bloqueado sin plazo: mantener, permanente, compartir con la red, levantar (cuenta) |
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <fichero>] [--no-ai]` | lo que Arx encuentra en este servidor, en llano, y lo que está limpio (sección 5.1.2) |
-| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4) |
+| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]`, `contain <cuenta> [--apply] [--items id,…] [--accept-lockout] [--yes] [--undo] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4); contener una cuenta (sección 5.1.5) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
 | `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `--json` | toda la configuración por consola (sección 7.11) |
