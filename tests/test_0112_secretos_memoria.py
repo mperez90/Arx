@@ -160,7 +160,8 @@ class NoSecretOnACommandLine(unittest.TestCase):
                 mock.patch.object(maintenance, "_is_heavy", lambda argv: True), \
                 mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch("arx.config.disk_resting", lambda: False), \
-                mock.patch.object(maintenance.subprocess, "Popen", _P):
+                mock.patch.object(maintenance, "_slot", lambda argv: __import__("threading").Lock()), \
+                mock.patch.object(maintenance.subprocess, "Popen", _P):   # (la ranura de verdad no se queda tomada)
             try:
                 maintenance.Popen(["/usr/bin/apt-get", "update"], env=env)
             except Exception:  # noqa: BLE001 - lo que pase después de lanzar no es de esta prueba
