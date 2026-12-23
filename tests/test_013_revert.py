@@ -144,6 +144,12 @@ class Plan(Isolated):
         self.assertFalse(pl["items"][0]["default"])
         self.assertTrue(any("contenida" in n for n in pl["notes"]))
 
+    def test_a_changed_password_is_locked_since_the_one_before_is_not_kept(self):
+        self.log = [act(1, "password_change", {"account": "ana"}, None)]
+        it = self.plan()["items"][0]
+        self.assertEqual((it["undo"]["op"], it["undo"]["account"]), ("lock_account", "ana"))
+        self.assertIn("nueva", it["text"])
+
     def test_what_was_reverted_is_not_listed_again(self):
         self.log = [act(7, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"})]
         revert._save({"mallory": {"items": [{"id": "a7", "ok": True}]}})

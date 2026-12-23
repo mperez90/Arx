@@ -13465,4 +13465,6 @@ ES = {
         "puerto {port}/{proto} abierto por {name}, bloqueado al revertir",
     "stop what listens on port {port} (its program to the vault first) and block the port":
         "parar lo que escucha en el puerto {port} (antes, su programa a la bóveda) y bloquear el puerto",
+    "lock the account {name}: its password was changed and the one before cannot be put back (give it a new one)":
+        "bloquear la cuenta {name}: le cambiaron la contraseña y la de antes no se puede poner (dale una nueva)",
 }
