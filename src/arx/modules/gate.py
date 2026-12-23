@@ -2317,6 +2317,68 @@ def wake_watch_start(wake) -> bool:
 
 
 RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)
+GATE_TAKEN_EXIT = 76   # otro gate vivo tiene el socket y contesta: este se va sin quitárselo (RestartPreventExitStatus)
+# lo que la unidad del gate declara de sus topes y de su puntuación para el OOM: lo que el gate repone en cada vuelta
+GATE_MEMORY_MAX_TEXT, GATE_MEMORY_MAX = "512M", 512 << 20
+GATE_TASKS_MAX = 64
+GATE_OOM_SCORE = -1000
+GATE_LIMITS = {"memory.max": GATE_MEMORY_MAX, "memory.high": None, "memory.swap.max": None, "pids.max": GATE_TASKS_MAX}
+
+
+def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgroup_root: str = "/sys/fs/cgroup",
+                    proc: str = "/proc/self") -> list[str]:
+    """Los topes del cgroup de este proceso y su puntuación para el OOM, como los declara su unidad (los del gate, si no
+    se dicen otros; None: sin tope): lo que esté por debajo (un set-property, un drop-in) se vuelve a escribir. Lo que
+    repuso: ["memory.high=8388608", "oom_score_adj=500"…]."""
+    limits = GATE_LIMITS if limits is None else limits
+    out = []
+    try:
+        with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
+            rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
+    except OSError:
+        rel = None
+    if rel:
+        for name, want in limits.items():
+            path = os.path.join(cgroup_root, rel.lstrip("/"), name)
+            try:
+                with open(path, encoding="ascii", errors="replace", newline="\n") as f:
+                    cur = f.read().strip()
+            except OSError:
+                continue
+            have = float("inf") if cur == "max" else (int(cur) if cur.isdigit() else None)
+            if have is None or have >= (float("inf") if want is None else want):
+                continue
+            try:
+                with open(path, "w", encoding="ascii") as f:
+                    f.write("max" if want is None else str(want))
+                out.append(f"{name}={cur}")
+            except OSError:
+                continue
+    try:
+        with open(f"{proc}/oom_score_adj", encoding="ascii", errors="replace", newline="\n") as f:
+            cur = f.read().strip()
+        if cur != str(oom):
+            with open(f"{proc}/oom_score_adj", "w", encoding="ascii") as f:
+                f.write(str(oom))
+            out.append(f"oom_score_adj={cur}")
+    except OSError:
+        pass
+    return out
+
+
+def _keep_limits(keeper) -> list[str]:
+    """Con la autoprotección puesta y sin ventana abierta: los topes y el OOM que declara su unidad (keep_own_limits), y
+    lo repuesto, a sus avisos."""
+    from arx.modules import selfprotect
+    if not selfprotect.settings(getattr(keeper, "cfg", None))["enabled"] or \
+            getattr(keeper, "unlocked_until", 0.0) > time.time() or \
+            selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+        return []
+    restored = keep_own_limits()
+    if restored:
+        with keeper.lock:
+            keeper.events.append({"at": time.time(), "action": "self_limits_restored", "what": restored[:8]})
+    return restored
 
 
 def _stop_on_signals(g: Gate) -> None:
@@ -2450,6 +2512,13 @@ def _drop_stale_gate_pins(keeper) -> None:
         sec.prune_ids()
 
 
+def _gate_taken(pid: int) -> int:
+    """Otro gate de Arx sigue vivo y contesta en su socket: este se va sin quitárselo, y lo dice."""
+    print(tr("⚠ gate: another Arx gate (pid {pid}) is running and answering on its socket: this one leaves without "
+             "taking its place", pid=pid), flush=True)
+    return GATE_TAKEN_EXIT
+
+
 def _verifier_only(cfg: dict | None) -> int:
     """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
     autoprotección (si el núcleo la admite), con su vigía de systemd."""
@@ -2458,7 +2527,9 @@ def _verifier_only(cfg: dict | None) -> int:
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
-    keeper.serve()
+    if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
+        keeper.abandon()
+        return _gate_taken(keeper.taken_by)
     keeper.start_follow()
     keeper.sync()
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
@@ -2469,6 +2540,7 @@ def _verifier_only(cfg: dict | None) -> int:
         while True:
             time.sleep(2.0)
             keeper.sync()
+            _keep_limits(keeper)
             _drop_stale_gate_pins(keeper)
             got = keeper.poll()
             if got:
@@ -2716,6 +2788,9 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("The gate needs Linux (fanotify)."))
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
+    other = selfprotect.other_gate()
+    if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo
+        return _gate_taken(other)
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,
     # nada se escribe en ellos por ningún camino): config.enforce_rest
@@ -2782,7 +2857,11 @@ def run_service(cfg: dict | None = None) -> int:
         g.authorship.keeper = keeper
         keeper.on_window = g.authorship.sync
         keeper.authored = g.authorship.lookup
-        keeper.serve()
+        if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
+            other, g.keeper = keeper.taken_by, None
+            keeper.abandon()
+            keeper = None          # lo suyo no se cierra al salir: el estado y el conjunto son del otro gate
+            return _gate_taken(other)
         keeper.start_follow()
         keeper.sync()
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
@@ -2848,6 +2927,10 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
+                with sec("gate.2s.limits"):
+                    # lo primero: los topes y el OOM de su unidad, también si alguien los bajó (con la memoria por
+                    # encima de un memory.high rebajado, el núcleo frena cada paso que viene después)
+                    _keep_limits(keeper)
                 if _leave_if_final(g):
                     break
                 if getattr(keeper, "restart_needed", False):
@@ -3259,6 +3342,8 @@ ExecStart={exec_start} gate run
 UnsetEnvironment={_unset_env()}
 Restart=on-failure
 RestartSec=2
+# Another gate already holds the socket and answers on it (a start after a refused stop): it leaves without taking over.
+RestartPreventExitStatus={GATE_TAKEN_EXIT}
 # It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
 # hung start never holds a login for more than half a minute.
 TimeoutStartSec=30
@@ -3273,10 +3358,13 @@ CPUWeight=10000
 Nice=-10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=0
-OOMScoreAdjust=-1000
+OOMScoreAdjust={GATE_OOM_SCORE}
 MemoryMin=32M
-MemoryMax=512M
-TasksMax=64
+MemoryMax={GATE_MEMORY_MAX_TEXT}
+TasksMax={GATE_TASKS_MAX}
+# The limits of its own cgroup, kept: lowered from outside (set-property, a drop-in), it puts back these values each
+# round and says so.
+ReadWritePaths=-/sys/fs/cgroup/system.slice/arx-gate.service
 # It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
 # that a restart or an update of the gate leaves no gap, and the guard of the accounts' code secrets, which stays in the
 # kernel when the gate stops. What ProtectKernelTunables=true does, written out: with it, /sys stays read-only even under
@@ -3314,7 +3402,7 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE CAP_SYS_RESOURCE
 # Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
 LimitCORE=0
 
