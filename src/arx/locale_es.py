@@ -11108,4 +11108,78 @@ ES = {
         "lo crítico pide una llave de seguridad (accounts.require_key)",
     "Arx's gate did not take the change ({why}): nothing was changed":
         "el gate de Arx no tomó el cambio ({why}): no se cambió nada",
+    "the accounts file":
+        "el fichero de las cuentas",
+    "the accounts mark in the configuration":
+        "la marca de cuentas de la configuración",
+    "the gate's mark that it governs with accounts":
+        "la marca del gate de que gobierna con cuentas",
+    "the gate's photo of the accounts":
+        "la foto de las cuentas del gate",
+    "the configuration the gate held as good":
+        "la configuración que el gate tenía por buena",
+    "account events in the sealed log":
+        "eventos de cuentas en el registro sellado",
+    "a sealed log that cannot be read":
+        "un registro sellado que no se puede leer",
+    "the TPM counter of an earlier Arx":
+        "el contador del TPM de un Arx anterior",
+    "the TPM, which does not answer now (try again in a minute)":
+        "el TPM, que no contesta ahora (vuelve a probar en un minuto)",
+    "sets pinned in bpffs by an earlier Arx":
+        "conjuntos fijados en bpffs por un Arx anterior",
+    "the sealed log says there was an earlier installation of Arx":
+        "el registro sellado dice que hubo una instalación anterior de Arx",
+    "this server already had Arx accounts ({traces}): no first account is created anew. Recover the superadmin with its 12 words:  sudo arx setup  (it asks for them). If you are reinstalling and nobody has them:  sudo arx setup --start-over  (critical, told on every channel; what was before has no continuity)":
+        "este servidor ya tuvo cuentas de Arx ({traces}): no se crea otra primera cuenta. Recupera el superadmin con sus 12 palabras:  sudo arx setup  (las pide). Si estás reinstalando y nadie las tiene:  sudo arx setup --start-over  (crítico, avisado por todos los canales; lo de antes queda sin continuidad)",
+    "Arx's gate still governs this server with its accounts: --start-over does not replace them. Recover the superadmin with its 12 words:  sudo arx setup":
+        "el gate de Arx sigue gobernando este servidor con sus cuentas: --start-over no las sustituye. Recupera el superadmin con sus 12 palabras:  sudo arx setup",
+    "the gate's state still holds the photo of the accounts and the gate does not answer: start it (sudo systemctl start arx-gate) and recover the superadmin with its 12 words:  sudo arx setup":
+        "el estado del gate todavía guarda la foto de las cuentas y el gate no contesta: arráncalo (sudo systemctl start arx-gate) y recupera el superadmin con sus 12 palabras:  sudo arx setup",
+    "the accounts file was rebuilt from the gate's photo and {name} recovered its account with its 12 words":
+        "el fichero de las cuentas se rehízo desde la foto del gate y {name} recuperó su cuenta con sus 12 palabras",
+    "🚨 Arx: the accounts file of this server was rebuilt from what the gate holds, and {name} recovered the superadmin with its 12 words. If it wasn't you, act now.":
+        "🚨 Arx: el fichero de las cuentas de este servidor se rehízo desde lo que guarda el gate, y {name} recuperó el superadmin con sus 12 palabras. Si no fuiste tú, actúa ya.",
+    "nobody on this server can check the 12 words now (no gate with the photo of the accounts): if you are reinstalling,  sudo arx setup --start-over":
+        "nadie en este servidor puede comprobar ahora las 12 palabras (no hay un gate con la foto de las cuentas): si estás reinstalando,  sudo arx setup --start-over",
+    "Arx's gate did not hand over its photo of the accounts ({why})":
+        "el gate de Arx no dio su foto de las cuentas ({why})",
+    "Arx accounts started over on this server: {name} is the new superadmin (by {by}); what was before ({traces}) has no continuity from here":
+        "las cuentas de Arx empezaron de nuevo en este servidor: {name} es el superadmin nuevo (por {by}); lo de antes ({traces}) queda sin continuidad desde aquí",
+    "🚨 Arx: the accounts of this server were started over and {name} is the new superadmin. What was before has no continuity. If it wasn't you, someone with root is taking over Arx on this server.":
+        "🚨 Arx: las cuentas de este servidor empezaron de nuevo y {name} es el superadmin nuevo. Lo de antes queda sin continuidad. Si no fuiste tú, alguien con root se está quedando con Arx en este servidor.",
+    "this server had Arx accounts and nobody has the superadmin's 12 words: start over (critical, told on every channel)":
+        "este servidor tuvo cuentas de Arx y nadie tiene las 12 palabras del superadmin: empezar de nuevo (crítico, avisado por todos los canales)",
+    "⚠ Starting over: what this server had before ({traces}) will have no continuity. It is recorded as critical and told on every channel.":
+        "⚠ Empezar de nuevo: lo que tenía antes este servidor ({traces}) quedará sin continuidad. Se apunta como crítico y se avisa por todos los canales.",
+    "free space where Arx keeps its state (df -h /var/lib/arx) and then:  sudo systemctl restart arx-gate":
+        "libera espacio donde Arx guarda su estado (df -h /var/lib/arx) y después:  sudo systemctl restart arx-gate",
+    "a systemd drop-in leaves /var/lib/arx read-only for arx-gate: look at  systemctl cat arx-gate , remove it, and then:  sudo systemctl daemon-reload && sudo systemctl restart arx-gate":
+        "un drop-in de systemd deja /var/lib/arx de solo lectura para arx-gate: míralo con  systemctl cat arx-gate , quítalo y después:  sudo systemctl daemon-reload && sudo systemctl restart arx-gate",
+    "\n⚠ This server already had Arx accounts ({traces}): no first account is created anew.":
+        "\n⚠ Este servidor ya tuvo cuentas de Arx ({traces}): no se crea otra primera cuenta.",
+    "   The superadmin recovers it with its 12 recovery words; Arx's gate checks them.":
+        "   El superadmin la recupera con sus 12 palabras de recuperación; las comprueba el gate de Arx.",
+    "   Its 12 recovery words: ":
+        "   Sus 12 palabras de recuperación: ",
+    "   ✓ {name} recovered. To change the settings, run  sudo arx setup  again (it asks for the account).":
+        "   ✓ {name} recuperado. Para cambiar la configuración, vuelve a ejecutar  sudo arx setup  (pide la cuenta).",
+    "   Nobody here can check the superadmin's 12 words now (no gate holds the photo of the accounts). If you are reinstalling and nobody has them:  sudo arx setup --start-over  (critical, told on every channel; what was before has no continuity)":
+        "   Aquí nadie puede comprobar ahora las 12 palabras del superadmin (ningún gate guarda la foto de las cuentas). Si estás reinstalando y nadie las tiene:  sudo arx setup --start-over  (crítico, avisado por todos los canales; lo de antes queda sin continuidad)",
+    "Arx's gate cannot write its state in /var/lib/arx ({why}): no account was created.":
+        "el gate de Arx no puede escribir su estado en /var/lib/arx ({why}): no se creó ninguna cuenta.",
+    "look at  journalctl -u arx-gate  and then:  sudo systemctl restart arx-gate":
+        "mira  journalctl -u arx-gate  y después:  sudo systemctl restart arx-gate",
+    "   Superadmin account name":
+        "   Nombre de la cuenta del superadmin",
+    "Each of those accounts gets back in with its 12 words: {cmds}":
+        "cada una de esas cuentas vuelve a entrar con sus 12 palabras: {cmds}",
+    "Each account, with:  sudo arx account recover <account>":
+        "cada cuenta, con:  sudo arx account recover <cuenta>",
+    "In Arx {to} only the account that signs this gets its code back.":
+        "En Arx {to} solo la cuenta que firma esto recupera su código.",
+    "The others with no code there ({names}) get back in with their 12 words:  sudo arx account recover <name>":
+        "Las demás, sin código allí ({names}), vuelven a entrar con sus 12 palabras:  sudo arx account recover <nombre>",
+    "{names} cannot get in there at all: their 12 words were saved with a cost Arx {to} cannot read. If one of them signs, only that one gets in":
+        "{names} no pueden entrar allí de ningún modo: sus 12 palabras se guardaron con un coste que Arx {to} no lee. Si firma una de ellas, solo entra esa",
 }

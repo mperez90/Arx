@@ -488,6 +488,26 @@ def _missing_verdict() -> str:
     En este mismo arranque, el conjunto fijado decide antes que el contador: con el traspaso que dejó el gate anterior
     al quitarse Arx con permiso (y el contador donde lo dejó), una primera vez; con algún conjunto de este arranque y
     ningún traspaso que case, desapareció con el gate parado."""
+    verdict = _missing_verdict_raw()
+    if verdict in ("forged", "gone") and not _governed_by_accounts():
+        # alta12: «lo más estricto» es para una instalación que ya se gobernó. Sin cuentas ni marcas (un primer arranque
+        # que no pudo escribir su estado, un conjunto de un gate anterior de este mismo arranque), lo que contestó root
+        return "empty"
+    return verdict
+
+
+def _governed_by_accounts() -> bool:
+    """¿Hay alguna huella de que aquí hubo cuentas? (accounts.governed_traces, solo las de cuentas; sin poder mirarlo,
+    se da por que sí)"""
+    from arx import accounts
+    try:
+        return bool(accounts.governed_traces(scope="accounts"))
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._governed_by_accounts", _err)
+        return True
+
+
+def _missing_verdict_raw() -> str:
     from arx import tpmseal
     verdict = tpmseal.state_missing(GATE_SEAL)
     if verdict == "forged":
@@ -853,6 +873,27 @@ KEY_COMMANDS = (("gate.mode", "sudo arx gate on|observe|prevent|off"), ("gate.al
                 ("gate.immutable", "sudo arx gate immutable …"), ("gate.backend", "sudo arx gate backend …"),
                 ("protect.", "sudo arx protect on|off"), ("modules.", "sudo arx protect modules …"),
                 ("accounts.require_key", "sudo arx config set accounts.require_key …"))
+
+
+def _recover_each(names) -> str:
+    """alta12: cada cuenta que no casa con lo que guarda el gate (cambiada, p. ej., con una versión anterior), con la
+    orden que la recupera."""
+    good = [str(n) for n in (names or []) if DIFFER_NAME.fullmatch(str(n))]
+    if not good:
+        return ""
+    return " " + tr("Each of those accounts gets back in with its 12 words: {cmds}",
+                    cmds="  ·  ".join(f"sudo arx account recover {n}" for n in good))
+
+
+def _recover_all() -> str:
+    """alta12 («previous»): cada cuenta de accounts.json, con la orden que la recupera."""
+    from arx import accounts
+    try:
+        names = sorted(accounts.load()["accounts"])
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._recover_all", _err)
+        names = []
+    return _recover_each(names) if names else " " + tr("Each account, with:  sudo arx account recover <account>")
 
 
 def _way_for(keys) -> str:
@@ -2451,12 +2492,11 @@ TOTP_IN_GATE_SINCE = "0.1.2"
 
 
 def totp_back_for(to: str | None) -> bool:
-    """¿El Arx `to` necesita los secretos TOTP en secrets.json? La versión que ya corre (instalarla otra vez), no: los
-    guarda el gate."""
-    from arx import __version__
+    """¿El Arx `to` necesita los secretos TOTP en secrets.json? Solo por la versión de destino: las anteriores a
+    TOTP_IN_GATE_SINCE los leen de ahí (el nombre de la versión que corre ahora no cuenta: una rama puede seguir
+    llamándose como la última publicada)."""
     from arx.modules import upgrade_permit as up
-    return bool(to) and up.valid_version(str(to)) and up.version_key(str(to)) < up.version_key(TOTP_IN_GATE_SINCE) \
-        and not up.same_version(str(to), __version__)
+    return bool(to) and up.valid_version(str(to)) and up.version_key(str(to)) < up.version_key(TOTP_IN_GATE_SINCE)
 
 
 def _totp_sig(held: dict | None) -> str:
@@ -5902,6 +5942,9 @@ class Keeper:
             reply = self._base(req, pid)
         elif op == "photo" and has_accounts:   # arx protect revert: lo que el gate reconoce, para volver a ello
             reply = self._photo(req, pid)
+        elif op == "probe_save":   # alta12: arx setup, antes de crear la primera cuenta: ¿puede el gate guardar su estado?
+            saved = self._persist_auth(now=True)
+            reply = {"ok": bool(saved), "why": None if saved else (getattr(self, "auth_unsaved", None) or {}).get("why")}
         elif op == "attest":
             reply = self._attest(str(req.get("file") or ""), req.get("seen"))
         elif op == "permit" and has_accounts:
@@ -7398,7 +7441,12 @@ class Keeper:
         reponer (las cuentas sin sus secretos: de esos, solo qué cuentas tienen en secrets.json uno que el gate no tiene),
         para que la orden reescriba el disco desde ahí."""
         g = self._grant(req.get("grant"), pid)
-        if not g or not g["full"] or g["perm"] != "configure" or not g["op"].startswith(USES["photo"]):
+        # alta12: también el pase de las 12 palabras del superadmin para rehacer accounts.json, y solo si el disco ya no
+        # tiene ninguna cuenta (account reclaim)
+        reclaim = bool(g) and g["perm"] == "self" and g.get("factor") == "seed" and g["op"].startswith("account-reclaim") \
+            and ((self.accts.get("accounts") or {}).get(g["account"]) or {}).get("role") == "superadmin" \
+            and not self._disk_has_accounts()
+        if not g or not (reclaim or (g["full"] and g["perm"] == "configure" and g["op"].startswith(USES["photo"]))):
             return {"ok": False, "why": "grant"}
         try:
             disk_sec = (read_capped(config.secrets_path()) or {}).get("accounts_totp") or {}
@@ -7409,6 +7457,15 @@ class Keeper:
         return {"ok": True, "accounts": self.accts.get("accounts") or {}, "doc": self.accts.get("doc") or {},
                 "secrets_differ": differ,
                 "files": {k: self.files.get(k) for k in ("config", "mode", "pause", "remote")}}
+
+    def _disk_has_accounts(self) -> bool:
+        """¿Tiene accounts.json alguna cuenta? (sin poder leerlo, se da por que sí: no se rehace nada)"""
+        try:
+            disk, _mark = self._read_accounts()
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._disk_has_accounts", _err)
+            return True
+        return bool((disk or {}).get("accounts"))
 
     def _changed_under_lock(self, key: str, differ=None) -> None:
         """K1: los bytes que la orden leyó ya no son los del disco, y la orden tiene el cerrojo de ese fichero: ningún
@@ -10688,7 +10745,8 @@ def findings(events: list[dict]) -> list[dict]:
                                    "for") if e.get("at_start") else
                                 tr("Arx's files change only through Arx. If it was you, make it yours:  sudo arx "
                                    "protect adopt  · if it was not:  sudo arx protect revert"))
-                        + _way_for(e.get("what") or []),
+                        + _way_for(e.get("what") or []) + (_recover_each(e.get("what")) if e.get("file") == "accounts"
+                                                          else ""),
                         "fp_key": f"self_tamper|state|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_reseal_unused":   # Y3: el permiso se consultó, pero no se instaló otra versión
             out.append({"sev": "med", "kind": "self_tamper",
@@ -10703,7 +10761,8 @@ def findings(events: list[dict]) -> list[dict]:
                                      "uses TPM counters; it cannot be checked how it went: self-protection takes from "
                                      "the disk only what does not loosen it"),
                         "why": tr("if another program uses this TPM, or you removed Arx yourself and installed it "
-                                  "again, this is expected: make the configuration yours with  sudo arx protect adopt"),
+                                  "again, this is expected: make the configuration yours with  sudo arx protect adopt")
+                        + _recover_all(),
                         "fp_key": f"self_tamper|previous|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_state_previous":   # sin estado; el TPM dice que hubo aquí una instalación de Arx antes
             out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
@@ -10711,7 +10770,8 @@ def findings(events: list[dict]) -> list[dict]:
                                      "whether it was removed with a permit: self-protection takes from the disk only "
                                      "what does not loosen it"),
                         "why": tr("if you removed it yourself and rebooted before installing it again, this is "
-                                  "expected: make the configuration yours with  sudo arx protect adopt"),
+                                  "expected: make the configuration yours with  sudo arx protect adopt")
+                        + _recover_all(),
                         "fp_key": f"self_tamper|previous|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_state_gone":   # W5: gate-auth.json desapareció con el gate parado
             out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",

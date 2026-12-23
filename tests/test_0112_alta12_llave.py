@@ -87,5 +87,33 @@ class TheKeyIsProposedNeverSet(unittest.TestCase):
         self.assertIsNot((self.c.load_config().get("accounts") or {}).get("require_key"), True)
 
 
+class ADowngradeSaysWhoStaysOut(unittest.TestCase):
+    """Bajar a una versión que lee los códigos de secrets.json: solo vuelve el de quien firma. Antes de firmar se dice
+    quién no entrará con su código y si sus 12 palabras le sirven allí (las versiones de antes leen scrypt hasta 2^15)."""
+
+    def setUp(self):
+        _isolate(self)
+        from arx import accounts
+        self.a = accounts
+        d = {"accounts": {"ana": {"role": "superadmin", "status": "active", "seed": {"algo": "scrypt", "n": 2 ** 17}},
+                          "luis": {"role": "subadmin", "status": "active", "seed": {"algo": "scrypt", "n": 2 ** 15}},
+                          "baja": {"role": "subadmin", "status": "disabled", "seed": {"algo": "scrypt", "n": 2 ** 15}}}}
+        accounts._save(d, vouch=False)
+
+    def test_names_and_way_out(self):
+        from arx.modules import upgrade_permit as up
+        words, none = up.downgrade_lockouts("0.1.1.1")
+        self.assertEqual((words, none), (["luis"], ["ana"]))
+        text = up.downgrade_notice("0.1.1.1")
+        self.assertIn("luis", text)
+        self.assertIn("sudo arx account recover", text)
+        self.assertIn("ana", text)
+        self.assertNotIn("baja", text)
+
+    def test_nothing_to_say_for_a_version_that_keeps_them_in_the_gate(self):
+        from arx.modules import upgrade_permit as up
+        self.assertIsNone(up.downgrade_notice("0.1.2"))
+
+
 if __name__ == "__main__":
     unittest.main()

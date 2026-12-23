@@ -32,6 +32,9 @@ def register(sub) -> None:
     i = s.add_parser("init", help=tr("create the superadmin (a new install, or moving on from the authorization word)"))
     i.add_argument("name")
     i.add_argument("--display", default="")
+    i.add_argument("--start-over", dest="start_over", action="store_true",
+                   help=tr("this server had Arx accounts and nobody has the superadmin's 12 words: start over "
+                           "(critical, told on every channel)"))
     v = s.add_parser("invite", help=tr("invite someone as admin or subadmin: they choose their own key"))
     v.add_argument("name")
     v.add_argument("--role", required=True, choices=["admin", "subadmin"])
@@ -268,9 +271,15 @@ def run(args: argparse.Namespace) -> int:
         if accounts.load()["accounts"]:
             print(tr("There are already accounts: the superadmin is {o}.", o=accounts.owner()))
             return 1
-        if accounts.lost():   # rc14 (B3): se puede, como root, pero con aviso crítico por todos los canales
-            print(tr("⚠ The Arx accounts file is missing or empty. Creating a new superadmin is recorded as critical "
-                     "and every channel is told."))
+        cfg0 = config.load_config() or {}
+        start_over = bool(getattr(args, "start_over", False))
+        if not cfg0.get("auth_word") and (traces := accounts.governed_traces(cfg0)):
+            # alta12: ya hubo cuentas (o un Arx anterior): las 12 palabras, o empezar de nuevo a la vista
+            if not start_over:
+                print("⚠ " + accounts.no_free_first_text(traces))
+                return 1
+            print(tr("⚠ Starting over: what this server had before ({traces}) will have no continuity. It is recorded "
+                     "as critical and told on every channel.", traces=accounts.traces_text(traces)))
         word = None
         if config.load_config().get("auth_word"):   # migrar: quien sabe la palabra crea el superadmin
             creds = accounts.authorize_creds("configure", "account init")
@@ -285,7 +294,7 @@ def run(args: argparse.Namespace) -> int:
         if not key:
             return 1
         ok, why, secret, seed = accounts.init_superadmin(args.name, args.display or args.name, key, by="cli",
-                                                         require_key_if_new=True)
+                                                         require_key_if_new=True, start_over=start_over)
         if not ok:
             print("⚠ " + why)
             return 1

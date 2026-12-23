@@ -237,6 +237,31 @@ def g():
         self.assertNotIn("made", got)    # crear el contenedor no cambia nada
         self.assertNotIn("alias", got)
 
+    def test_every_key_a_real_setup_writes_is_classified(self):
+        """La guardiana parte de lo que escribe un `arx setup` de verdad (desatendido, en un directorio aparte), y del
+        config.json que escribió el de 0.1.1.1 (tests/data): ninguna clave sin su clase."""
+        import json
+        from unittest import mock
+        from _core_fixture import _isolate
+        from arx import config
+        from arx.modules import config_cli, setup
+        _isolate(self)
+        path = os.path.join(tempfile.mkdtemp(), "respuestas.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"lang": "es", "admin_name": "ana", "admin_key": "una frase larga para la prueba",
+                       "openai_key": "sk-" + "x" * 40, "webhook_url": "https://hook.example/x"}, f)
+        os.chmod(path, 0o600)
+        with mock.patch("sys.stdin"), mock.patch("builtins.print"):
+            self.assertEqual(setup.run(answers=path), 0)
+        schema = config_cli._schema()
+        with open(os.path.join(os.path.dirname(__file__), "data", "config-0.1.1.1-setup.json"), encoding="utf-8") as f:
+            old = json.load(f)
+        for name, cfg in (("setup", config.load_config()), ("setup 0.1.1.1", old)):
+            keys = selfprotect._flat(cfg)
+            self.assertGreater(len(keys), 10, name)
+            loose = sorted(k for k in keys if not _classified(k, schema))
+            self.assertEqual(loose, [], f"{name}: clasifícalas en selfprotect.CONFIG_KEYS")
+
     def test_the_classes_are_known(self):
         self.assertLessEqual(set(selfprotect.CONFIG_KEYS.values()), {"rule", "account"})
 

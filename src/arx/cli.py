@@ -34,7 +34,7 @@ from arx.textio import textlines, textread
 def cmd_setup(args: argparse.Namespace) -> int:
     from arx.modules import setup
     return setup.run(show_only=args.show, answers=getattr(args, "answers", None),
-                     key_stdin=getattr(args, "key_stdin", False))
+                     key_stdin=getattr(args, "key_stdin", False), start_over=getattr(args, "start_over", False))
 
 
 def cmd_recon(args: argparse.Namespace) -> int:
@@ -257,6 +257,8 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
             return 0 if ok else 1
         print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
         return 0
+    if args.to and (notice := up.downgrade_notice(args.to)):   # alta12: quién se queda fuera, antes de firmar
+        print(notice)
     # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara
     creds = accounts.authorize_creds("configure", "authorize-upgrade --remove" if args.remove
                                      else f"authorize-upgrade --to {args.to}")
@@ -1091,6 +1093,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--key-stdin", dest="key_stdin", action="store_true",
                          help=tr("with --answers: read the superadmin's key (\"admin_key\") from standard input"))
     p_setup.add_argument("--word-stdin", dest="key_stdin", action="store_true", help=argparse.SUPPRESS)
+    p_setup.add_argument("--start-over", dest="start_over", action="store_true",
+                         help=tr("this server had Arx accounts and nobody has the superadmin's 12 words: start over "
+                                 "(critical, told on every channel)"))
     p_recon = sub.add_parser("recon", help=tr("deep initial reconnaissance of the system"))
     p_recon.add_argument("--json", dest="json_path", metavar=tr("PATH"),
                          help=tr("path of the JSON inventory (default: Arx state dir)"))
