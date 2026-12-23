@@ -33,7 +33,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import fanfd
+from arx.modules import fanfd, statsig
 from arx.textio import textlines
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
@@ -1534,7 +1534,7 @@ class Watch:
     def _package_says_changed(self, path: str) -> bool:
         """Verificación final (N3): un binario de un paquete fuera de /etc (en /etc casi todo son conffiles que el
         administrador edita) que ya no es el que instaló su paquete (md5sums / rpm -V), aunque su estructura lo
-        disimule. Acotado: como mucho 8 comprobaciones cada 10 s, y en caché por ruta y fecha."""
+        disimule. Acotado: como mucho 8 comprobaciones cada 10 s, y en caché por la firma del fichero (statsig)."""
         if path.startswith("/etc/"):
             return False
         try:
@@ -1542,7 +1542,7 @@ class Watch:
         except OSError:
             return False
         cache = self.__dict__.setdefault("_pkg_cache", {})
-        key = (path, st.st_mtime_ns, st.st_size)
+        key = (path, statsig.settling(st))
         if key in cache:
             return cache[key]
         now = time.monotonic()

@@ -87,7 +87,8 @@ class W2AfterGoingBackOrRemovingWithAPermit(_Program):
     def _permit_used(self, what="downgrade"):
         self.k.permits[what] = {"what": what, "to": "0.1.1.1" if what == "downgrade" else None, "by": "mperez",
                                 "until": __import__("time").time() + 600, "used_at": None, "gate": True}
-        self.assertTrue(self.ask({"op": "permit_check", "what": what, "to": "0.1.1.1"})["permit"])
+        with self.from_package():
+            self.assertTrue(self.ask({"op": "permit_check", "what": what, "to": "0.1.1.1"})["permit"])
 
     def test_the_next_start_takes_the_disk_and_seals_it_again(self):
         for tpm in (False, True):
@@ -534,7 +535,8 @@ class Y3APermitUsedWithoutAnotherVersion(_Program):
         self.sealed_once()
         self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez",
                                        "until": time.time() + 600, "used_at": None, "gate": True}
-        self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})   # la consulta; nadie baja
+        with self.from_package():
+            self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})   # la consulta; nadie baja
         self.assertIn("reseal", json.loads((config.state_dir() / accounts.GATE_STATE).read_text()))
         p = config.config_path()
         d = json.loads(p.read_text())
@@ -556,7 +558,8 @@ class Y3APermitUsedWithoutAnotherVersion(_Program):
         self.sealed_once()
         self.k.permits["remove"] = {"what": "remove", "to": None, "by": "mperez", "until": time.time() + 600,
                                     "used_at": None, "gate": True}
-        self.ask({"op": "permit_check", "what": "remove"})
+        with self.from_package():
+            self.ask({"op": "permit_check", "what": "remove"})
         with mock.patch.object(selfprotect, "_program_id", lambda: None):
             self.assertFalse(selfprotect._reseal_valid({"what": "remove", "program": None}))
 

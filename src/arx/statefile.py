@@ -297,6 +297,7 @@ _ENTRIES = (
     StateFile("witness_pause.json", "witness"),
     StateFile("witness_state.json", "witness", run_overlay=True),
     StateFile("{}.tpmkey", "tpmseal", shape="bin"),
+    StateFile("{}.tpmkey.new", "tpmseal", shape="bin"),   # U5: la llave recién creada, hasta que su estado está escrito
     StateFile("accounts.json", "accounts", where="config", backup=True, auto_restore=False),
     StateFile("enroll-{}.txt", "setup", shape="text", where="config"),
     StateFile("config.json", "config", where="config", backup=True),

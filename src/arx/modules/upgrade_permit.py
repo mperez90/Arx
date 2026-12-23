@@ -317,6 +317,12 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now, ask) if ask is not None else permitted(what, to, now)
+    # el uso lo anota y lo avisa el gate, con quién preguntó. «counted»: esta pregunta es ese uso (la del paquete), y se
+    # avisa además desde aquí, porque quitar Arx para al guardián enseguida y lo del gate podría no llegar a salir. La de
+    # quien mira a mano no lo es: el permiso está, y no hay uso que decir
+    if p and p.get("counted") is False:
+        return True, ""
+
     if p is not None:
         if p and not p.get("used_at"):   # con cuentas: el uso, apuntado y avisado UNA vez (un permiso falsificado no
             used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else  # pasa
@@ -543,7 +549,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
         exe = os.readlink(f"{proc}/{pid}/exe")
     except OSError:
         return False
-    if not os.path.basename(exe).startswith("python"):
+    if not os.path.basename(exe).startswith(("python", "platform-python")):
         return False
     script = next((a for a in argv[1:4] if a.startswith("/")), None)
     if not script:
@@ -553,6 +559,30 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     except OSError:
         return False
     return (s2.st_dev, s2.st_ino) in idents
+
+
+ASK_DEPTH = 16   # la orden, su `timeout`, la shell del script del paquete, dpkg o rpm… con margen
+
+
+def asking_manager(pid, proc: str = "/proc") -> tuple[str, int] | None:
+    """(ruta, pid) del gestor de paquetes de verdad (_real_manager) que lanzó a ese proceso, subiendo por sus padres: los
+    scripts del paquete y el gancho de dpkg preguntan desde un hijo suyo. None si no lo lanzó ninguno."""
+    from arx.modules import selfprotect
+    idents = None
+    for _ in range(ASK_DEPTH):
+        if not isinstance(pid, int) or pid <= 1:
+            return None
+        got = selfprotect._exe_argv(pid)
+        if got is not None:
+            idents = _manager_idents() if idents is None else idents
+            if _real_manager(proc, str(pid), got[1], idents):
+                exe = got[0]
+                if os.path.basename(exe).startswith(("python", "platform-python")):
+                    exe = next((a for a in got[1][1:4] if a.startswith("/")), exe)
+                return exe[:120], pid
+        st = selfprotect._stat(pid)
+        pid = st[0] if st else None
+    return None
 
 
 def _package_version(path: str, run=None) -> str | None:

@@ -257,12 +257,13 @@ class AdoptingChanges(_Gate):
     def test_a_channel_code_alone_does_not_change_a_key(self):
         """Un código de 6 dígitos (lo único que pide un canal) no basta para cambiar la clave de la cuenta."""
         self.link_telegram()
-        self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
-        with config.locked("accounts"):
-            d = accounts.load()
-            d["accounts"]["luis"]["pw"] = accounts.hash_pw("la clave que pone el ladrón")
-            accounts._save(d)
-        r = accounts.announce("accounts", ["luis"])
+        with self.as_guardian():
+            self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
+            with config.locked("accounts"):
+                d = accounts.load()
+                d["accounts"]["luis"]["pw"] = accounts.hash_pw("la clave que pone el ladrón")
+                accounts._save(d)
+            r = accounts.announce("accounts", ["luis"])
         self.assertEqual(r["refused"], ["luis"])
 
     def test_handing_over_the_role(self):
@@ -345,13 +346,15 @@ class AdoptingChanges(_Gate):
     def test_reopening_a_closed_channel(self):
         from arx import throttle
         self.link_telegram()
-        for _ in range(throttle.FREE + 2):
-            self.now += 31                                # cada fallo, pasada la espera del anterior: cuentan todos
-            accounts.channel_check("telegram", "decide", "000000")
-        self.assertIn("espera", accounts.channel_check("telegram", "decide", self.code("luis"))[0])
+        with self.as_guardian():
+            for _ in range(throttle.FREE + 2):
+                self.now += 31                            # cada fallo, pasada la espera del anterior: cuentan todos
+                accounts.channel_check("telegram", "decide", "000000")
+            self.assertIn("espera", accounts.channel_check("telegram", "decide", self.code("luis"))[0])
         self.manage("mperez", KEY)
         self.assertTrue(accounts.reopen("luis", "telegram")[0])
-        self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
+        with self.as_guardian():
+            self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
 
 
 class FilesWrittenByHand(_Gate):
@@ -578,8 +581,9 @@ class RemovingArx(_Gate):
         self.assertTrue(up.issue("downgrade", "0.0.9", creds)[0])
         self.assertIsNone(up.permitted("remove"))
         self.assertIsNone(up.permitted("downgrade", "0.0.8"))
-        self.assertTrue(up.check("downgrade", "0.0.9")[0])
-        self.assertTrue(up.check("downgrade", "0.0.9")[0])
+        with mock.patch.object(up, "asking_manager", lambda pid: ("/usr/bin/dpkg", 99)):   # lo pregunta el paquete
+            self.assertTrue(up.check("downgrade", "0.0.9")[0])
+            self.assertTrue(up.check("downgrade", "0.0.9")[0])
         self.assertEqual(self.records.count("upgrade_permit_used"), 1)
 
     def policy(self, targets):

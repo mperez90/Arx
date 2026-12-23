@@ -221,6 +221,25 @@ class _Gate(unittest.TestCase):
     def as_guardian(self):
         return mock.patch.object(self, "pid", GUARD)
 
+    def from_package(self):
+        """Mientras dura, quien pregunta al gate lo hace desde un script del paquete (un hijo de dpkg)."""
+        from arx.modules import upgrade_permit
+        return mock.patch.object(upgrade_permit, "asking_manager", lambda pid: ("/usr/bin/dpkg", 900))
+
+    # ── los equipos de arx remote ──
+    def enrol(self, did, account, **extra):
+        """Un equipo en remote.json (el gate lo ve al arrancar: antes de start())."""
+        path = config.config_dir() / "remote.json"
+        d = config.read_json(path, {}) or {}
+        d.setdefault("devices", {})[did] = {"name": "equipo", "type": "ssh-ed25519", "blob": did, "fp": did,
+                                            "account": account, "trusted": False, "breakglass": False, **extra}
+        config.write_json(path, d)
+
+    def serving(self, did, pid=CLI):
+        """Mientras dura, `pid` es la orden que atiende a ese equipo (arx remote serve --device)."""
+        argv = ["/usr/bin/env", "python3", "/usr/lib/arx/arx.pyz", "remote", "serve", "--device", did]
+        return mock.patch.object(selfprotect, "_arx_argv", lambda p: argv if p == pid else None)
+
     def by_hand(self, fn):
         """Un cambio de accounts.json hecho a mano, sin pasar por ninguna cuenta."""
         with mock.patch.dict(accounts._GATE, {"seen": False, "grant": None}), config.locked("accounts"):
