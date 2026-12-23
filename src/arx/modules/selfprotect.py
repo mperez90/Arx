@@ -12627,9 +12627,10 @@ def accepted_pyz_digest() -> tuple[str, str] | str:
 
 def _same_start(g: dict, pid) -> bool:
     """¿Es `pid` el mismo proceso que recibió el pase `g` (el arranque que se anotó con él)? Un número de proceso se
-    reutiliza: solo el pid no basta. Sin arranque anotado, o sin poder leer el de ahora, no."""
-    start = g.get("start")
-    return start is not None and (_stat(pid) or (None, None))[1] == start
+    reutiliza: solo el pid no basta. El arranque de ahora tiene que ser el anotado: un proceso vivo que pregunta por el
+    socket tiene siempre el suyo en /proc, así que un pase anotado sin arranque no vale para ninguno (solo donde no hay
+    tabla de procesos que leer, como en las pruebas fuera de Linux, los dos son desconocidos)."""
+    return (_stat(pid) or (None, None))[1] == g.get("start")
 
 
 def _start_relay(relay: dict) -> str | None:

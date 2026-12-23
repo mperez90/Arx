@@ -252,7 +252,7 @@ class APassIsOfTheProcessThatGotIt(unittest.TestCase):
         with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)):
             self.assertIsNotNone(self.keeper(77)._grant("t0k", 4242))
             self.assertIsNone(self.keeper(76)._grant("t0k", 4242))     # el mismo número, otro proceso
-            self.assertIsNone(self.keeper(None)._grant("t0k", 4242))   # sin arranque anotado
+            self.assertIsNone(self.keeper(None)._grant("t0k", 4242))   # anotado sin arranque: no es ninguno vivo
         with mock.patch.object(selfprotect, "_stat", lambda pid: None):
             self.assertIsNone(self.keeper(77)._grant("t0k", 4242))     # ya no está
 

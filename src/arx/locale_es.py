@@ -1713,10 +1713,10 @@ ES = {
         "   Clave de licencia (Enter para activar más tarde)",
     "   ✓ License activated on this server · tier {et}":
         "   ✓ Licencia activada en este servidor · tier {et}",
-    "   ⚠ Could not activate now ({reason}). Saved; retry:  arx license activate <KEY>":
-        "   ⚠ No pude activar ahora ({reason}). Guardada; reintenta:  arx license activate <LLAVE>",
-    "   ⚠ No connection to activate ({e}). Saved; retry:  arx license activate <KEY>":
-        "   ⚠ Sin conexión para activar ({e}). Guardada; reintenta:  arx license activate <LLAVE>",
+    "   ⚠ Could not activate now ({reason}). Saved; retry:  arx license activate  (it asks for the key)":
+        "   ⚠ No pude activar ahora ({reason}). Guardada; reintenta:  arx license activate  (te pide la llave)",
+    "   ⚠ No connection to activate ({e}). Saved; retry:  arx license activate  (it asks for the key)":
+        "   ⚠ Sin conexión para activar ({e}). Guardada; reintenta:  arx license activate  (te pide la llave)",
     "\n6) Alerts  (Enter = skip)":
         "\n6) Alertas  (Enter = omitir)",
     "   Telegram: in the app, talk to @BotFather, send it /newbot and follow its steps. It will give you a token.\n   Create a bot just for Arx: it is yours, and nobody but you goes through it.":

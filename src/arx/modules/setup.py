@@ -364,12 +364,12 @@ def _run() -> int:
                     print(tr("   ✓ License activated on this server · tier {et}", et=et))
                 else:
                     store["license_key"] = key
-                    print(tr("   ⚠ Could not activate now ({reason}). Saved; retry:  arx license "
-                             "activate <KEY>", reason=res.get('reason')))
+                    print(tr("   ⚠ Could not activate now ({reason}). Saved; retry:  arx license activate  (it "
+                             "asks for the key)", reason=res.get('reason')))
             except Exception as e:  # sin conexión, etc.
                 store["license_key"] = key
-                print(tr("   ⚠ No connection to activate ({e}). Saved; retry:  arx license "
-                         "activate <KEY>", e=e))
+                print(tr("   ⚠ No connection to activate ({e}). Saved; retry:  arx license activate  (it asks for "
+                         "the key)", e=e))
 
     print(tr("\n6) Alerts  (Enter = skip)"))
     notify_cfg = dict(cfg.get("notify") or {})
