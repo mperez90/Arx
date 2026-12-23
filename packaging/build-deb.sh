@@ -24,6 +24,7 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=
 # ARX_KEYRING_ASC: solo para los labs (lab/chain-lab.sh: paquetes con la llave del lab, revisión O-H12)
 KEYRING_ASC="${ARX_KEYRING_ASC:-$ROOT/packaging/arx-archive-keyring.asc}"
 VERSION="${1:-$(python3 -c "import sys; sys.path.insert(0, '$ROOT/src'); import arx; print(arx.__version__)" 2>/dev/null || echo 0.0.1)}"
+PYVER="$VERSION"
 # 0.0.9rc1 (Python) → 0.0.9~rc1 (Debian): una candidata se ordena antes que su versión final
 VERSION="$(printf '%s' "$VERSION" | sed -E 's/(a|b|rc)([0-9]+)$/~\1\2/')"
 MAINTAINER="${ARX_MAINTAINER:-Advanced Systems Laboratories <mperez90@users.noreply.github.com>}"
@@ -64,7 +65,12 @@ chmod 0755 "$PKG/usr/bin/arx"
 
 # rc14: el gancho de dpkg que no deja instalar un Arx ANTERIOR sin permiso (ni siquiera uno que no sabe de permisos).
 # La configuración no es un conffile: se va con el paquete, y si el script falta, la línea no estorba.
-install -m 0755 "$ROOT/packaging/dpkg-guard" "$PKG/usr/lib/arx/dpkg-guard"
+# Lleva escrito si este paquete trae llaves de mantenedor (MAINTAINER_KEYS), sin depender después de otro fichero.
+KEYS=0
+grep -qE '^[[:space:]]*(sk-|ssh-|ecdsa-)' "$ROOT/packaging/maintainers.allowed" && KEYS=1
+sed "s/^MAINTAINER_KEYS=.*/MAINTAINER_KEYS=$KEYS/" "$ROOT/packaging/dpkg-guard" > "$PKG/usr/lib/arx/dpkg-guard"
+grep -qx "MAINTAINER_KEYS=$KEYS" "$PKG/usr/lib/arx/dpkg-guard" || { echo "dpkg-guard: MAINTAINER_KEYS" >&2; exit 1; }
+chmod 0755 "$PKG/usr/lib/arx/dpkg-guard"
 mkdir -p "$PKG/etc/dpkg/dpkg.cfg.d"
 printf '%s\n' "# Arx: no instalar un Arx anterior sin el permiso de una cuenta (arx authorize-upgrade)" \
   "pre-invoke=test ! -x /usr/lib/arx/dpkg-guard || /usr/lib/arx/dpkg-guard" \
@@ -72,6 +78,13 @@ printf '%s\n' "# Arx: no instalar un Arx anterior sin el permiso de una cuenta (
   "post-invoke=test ! -x /usr/bin/arx || ! { test -e /dev/tpmrm0 || test -e /dev/tpm0; } || timeout -k 5 130 /usr/bin/arx protect tpm-sync || true" \
   > "$PKG/etc/dpkg/dpkg.cfg.d/arx"
 chmod 0644 "$PKG/etc/dpkg/dpkg.cfg.d/arx"
+# needrestart, tras actualizar bibliotecas, reiniciaría los servicios de Arx; con la autoprotección esa parada se niega.
+# Arx los vuelve a arrancar él mismo con su actualización (preinst y postinst): needrestart no los toca
+mkdir -p "$PKG/etc/needrestart/conf.d"
+printf '%s\n' "# Arx: its services restart with Arx's own updates; needrestart leaves them alone (with Arx's" \
+  "# self-protection on, a restart from here would be refused)." \
+  '$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\.service$)} = 0;' > "$PKG/etc/needrestart/conf.d/50-arx.conf"
+chmod 0644 "$PKG/etc/needrestart/conf.d/50-arx.conf"
 
 # lo que ocupa en KiB, sin depender del sistema de ficheros de quien construye (du cuenta bloques: 05-A7)
 INSTALLED_KB="$(python3 -c 'import os,sys; print(sum((os.lstat(os.path.join(d, f)).st_size + 1023) // 1024 for d, _, fs in os.walk(sys.argv[1]) for f in fs) + 1)' "$PKG")"
@@ -93,6 +106,9 @@ EOF
 cat > "$PKG/DEBIAN/preinst" <<'EOF'
 #!/bin/sh
 set -e
+# 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
+# versión, ahora. La quita el postinst
+mkdir -p /run/arx 2>/dev/null && printf '%s\n' "@ARX_PY_VERSION@" > /run/arx/package-transaction 2>/dev/null || true
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
 # 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado».
@@ -125,15 +141,7 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
   # fsnotify_destroy_group, y detrás sudo y systemctl) si alguien esperaba su respuesta a una apertura. Desde esas
   # versiones lo para packaging/gate-rescue.py (aquí en base64: el paquete nuevo aún no está en el disco), que contesta
   # por él o, si no puede, mata solo a quien lo retiene y lo anota.
-  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
-  if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
-     && $TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
-@ARX_GATE_RESCUE@
-ARXRESCUE
-  then :
-  else
-    systemctl stop arx-gate.service 2>/dev/null || true
-  fi
+  guard_left=0
   state=$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "$state" in
     inactive|failed)
@@ -166,12 +174,35 @@ ARXRESCUE
       fi
       # stop es síncrono: si ExecStopPost no la consumió (auto-restart), no puede tragarse una parada posterior.
       rm -f /run/arx/planned-stop
+      guard_left=1
       ;;
   esac
+  # El gate, después del guardián: el guardián que se va por esta transacción (la versión firmada, o el permiso de una
+  # cuenta) se lo dice al gate, que se va por la misma. Con la autoprotección puesta y sin eso (el guardián no corría),
+  # solo con la ventana (arx protect unlock, que quita el drop-in): sin ella no se sustituye Arx bajo un gate en marcha.
+  GD=/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+  if [ -f "$GD" ]; then
+    if [ "$guard_left" != 1 ] && [ "$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
+      echo "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock" >&2
+      exit 1
+    fi
+    rm -f "$GD"
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
+  if [ -n "$2" ] && dpkg --compare-versions "$2" lt 0.1.2 2>/dev/null && command -v python3 >/dev/null 2>&1 \
+     && $TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
+@ARX_GATE_RESCUE@
+ARXRESCUE
+  then :
+  else
+    systemctl stop arx-gate.service 2>/dev/null || true
+  fi
 fi
 exit 0
 EOF
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/preinst" && rm -f "$PKG/DEBIAN/preinst.bak"
+sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst" \
+  && rm -f "$PKG/DEBIAN/preinst.bak"
 # gatefix: el auxiliar que para un arx-gate anterior a 0.1.2, en base64 (líneas de 76: ni $ ni comillas ni %)
 python3 - "$PKG/DEBIAN/preinst" "$ROOT/packaging/gate-rescue.py" <<'PY'
 import base64, sys
@@ -201,6 +232,11 @@ MARK=/run/arx/package-upgrade-active
 # permiso). Nada se sustituyó, y refresh-maintenance reiniciaba arx-gate: un reinicio sin explicación (aviso alto) y
 # unos segundos en los que el gate no contesta, justo cuando el dueño va a pedir el permiso (lab de systemd, 0.1.2).
 case "$1" in abort-remove|abort-deconfigure) exit 0 ;; esac
+# 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
+# de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
+if [ -d /etc/arx ]; then
+  /usr/bin/arx migrate-state || true
+fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
@@ -214,6 +250,7 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     rm -f "$MARK"
   fi
 fi
+rm -f /run/arx/package-transaction
 cat <<'MSG'
 
 Arx installed. To put it on guard:
@@ -268,7 +305,10 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \
         /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \
         /etc/audit/rules.d/50-arx.rules
-      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d 2>/dev/null || true
+      rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+      rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \
+        /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
+      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
       rm -f /var/lib/arx/dns_early.json
       systemctl daemon-reload 2>/dev/null || true
     fi
@@ -285,6 +325,7 @@ set -e
 # B71: si el unpack falla después de que preinst parara a Arx, dpkg llama a este postrm con abort-upgrade. Lo
 # desempaquetado nunca reemplazó los ficheros viejos (medido: en este punto el zipapp en disco es el anterior),
 # así que se vuelve a arrancar el Arx que corría. Al venir de ≤0.0.8, su postinst abort-upgrade no lo haría.
+case "$1" in abort-upgrade|abort-install) rm -f /run/arx/package-transaction ;; esac
 if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d /run/systemd/system ]; then
   if systemctl start arx.service; then
     rm -f /run/arx/package-upgrade-active

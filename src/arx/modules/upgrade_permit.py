@@ -108,7 +108,8 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
         return False, tr("unknown permit {w}", w=what)
     if what == "downgrade" and not (to and valid_version(to)):
         return False, tr("say the exact version:  --to 0.1.0rc13")
-    if what == "downgrade" and not is_downgrade(to):
+    if what == "downgrade" and not is_downgrade(to) and not same_version(to, __version__):
+        # la misma versión que la instalada (reinstalarla aparta a Arx como una bajada) también pide este permiso
         from arx import relsig
         if not relsig.enforced():   # L3-5: con llave de mantenedor, una versión mayor SIN su firma también pide permiso
             return False, tr("{to} is not older than this Arx ({v}): upgrading needs no permit", to=to, v=__version__)
@@ -151,7 +152,8 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
                 extra += tr(" The secrets of the accounts' codes ({n}) are back in /etc/arx/secrets.json for that "
                             "version.", n=n)
     detail = (tr("{by} allowed removing Arx for 15 min", by=name) if what == "remove" else
-              tr("{by} allowed going back to Arx {to} for 15 min", by=name, to=to))
+              tr("{by} allowed installing Arx {to} again for 15 min", by=name, to=to) if same_version(to, __version__)
+              else tr("{by} allowed going back to Arx {to} for 15 min", by=name, to=to))
     _record("upgrade_permit", "high", detail, by=name, what=what, to=to)
     _notify("⚠ Arx: " + detail + ". " + tr("If it wasn't you, someone has that account's key and code."))
     if not for_gate.get("grant") and what == "remove" and selfprotect.settings(cfg)["enabled"]:
@@ -257,7 +259,7 @@ def check(what: str, to: str | None = None, now: float | None = None,
                 return False, tr("arx: the package version cannot be read ({to}): refused", to=str(to)[:60])
             if not to or not valid_version(to):
                 return True, ""
-            if not is_downgrade(to):
+            if not is_downgrade(to) and not same_version(to, __version__):
                 # L3-5: una versión mayor ya no pasa por serlo: tiene que ser una que firmó el mantenedor. Si no, es
                 # como bajar de versión (una cuenta la permite, para esa versión exacta); sin cuentas, pasa con aviso
                 ok, why = genuine(path, to)
@@ -315,10 +317,18 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now, ask) if ask is not None else permitted(what, to, now)
+    # el uso lo anota y lo avisa el gate, con quién preguntó. «counted»: esta pregunta es ese uso (la del paquete), y se
+    # avisa además desde aquí, porque quitar Arx para al guardián enseguida y lo del gate podría no llegar a salir. La de
+    # quien mira a mano no lo es: el permiso está, y no hay uso que decir
+    if p and p.get("counted") is False:
+        return True, ""
+
     if p is not None:
         if p and not p.get("used_at"):   # con cuentas: el uso, apuntado y avisado UNA vez (un permiso falsificado no
             used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else  # pasa
-                    tr("Arx is going back to {to} with the permit of {by}", to=to, by=p.get("by")))  # en silencio)
+                    tr("Arx {to} is being installed again with the permit of {by}", to=to, by=p.get("by"))
+                    if to and same_version(to, __version__) else   # en silencio)
+                    tr("Arx is going back to {to} with the permit of {by}", to=to, by=p.get("by")))
             _record("upgrade_permit_used", "high", used, what=what, to=to, by=p.get("by"))
             _say("⚠ Arx: " + used + ".", background)
             try:   # el prerm, el preinst, el gancho de dpkg y el guardián lo comprueban: un aviso, no cuatro
@@ -329,7 +339,9 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
         return True, ""
     detail = (tr("someone tried to remove Arx without a permit") if what == "remove" else
               tr("someone tried to install an Arx {to} that the maintainer did not sign, without a permit", to=to)
-              if unsigned else tr("someone tried to take Arx back to {to} without a permit", to=to))
+              if unsigned else tr("someone tried to install Arx {to} again without a permit", to=to)
+              if to and same_version(to, __version__) else tr("someone tried to take Arx back to {to} without a permit",
+                                                              to=to))
     _record("upgrade_refused", "high", detail, what=what, to=to)
     _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
@@ -537,7 +549,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
         exe = os.readlink(f"{proc}/{pid}/exe")
     except OSError:
         return False
-    if not os.path.basename(exe).startswith("python"):
+    if not os.path.basename(exe).startswith(("python", "platform-python")):
         return False
     script = next((a for a in argv[1:4] if a.startswith("/")), None)
     if not script:
@@ -547,6 +559,30 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     except OSError:
         return False
     return (s2.st_dev, s2.st_ino) in idents
+
+
+ASK_DEPTH = 16   # la orden, su `timeout`, la shell del script del paquete, dpkg o rpm… con margen
+
+
+def asking_manager(pid, proc: str = "/proc") -> tuple[str, int] | None:
+    """(ruta, pid) del gestor de paquetes de verdad (_real_manager) que lanzó a ese proceso, subiendo por sus padres: los
+    scripts del paquete y el gancho de dpkg preguntan desde un hijo suyo. None si no lo lanzó ninguno."""
+    from arx.modules import selfprotect
+    idents = None
+    for _ in range(ASK_DEPTH):
+        if not isinstance(pid, int) or pid <= 1:
+            return None
+        got = selfprotect._exe_argv(pid)
+        if got is not None:
+            idents = _manager_idents() if idents is None else idents
+            if _real_manager(proc, str(pid), got[1], idents):
+                exe = got[0]
+                if os.path.basename(exe).startswith(("python", "platform-python")):
+                    exe = next((a for a in got[1][1:4] if a.startswith("/")), exe)
+                return exe[:120], pid
+        st = selfprotect._stat(pid)
+        pid = st[0] if st else None
+    return None
 
 
 def _package_version(path: str, run=None) -> str | None:

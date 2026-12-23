@@ -413,7 +413,7 @@ class Corruption(Base):
         p.write_bytes(b'{"accounts": {"ana"')                                     # se daña
         self.assertEqual(accounts.load()["accounts"], {})
         self.assertTrue(accounts.lost())                                          # falla cerrado: nada se autoriza
-        self.assertFalse(p.exists())
+        self.assertEqual(p.read_bytes(), b'{"accounts": {"ana"')                  # U1: se queda donde está
         self.vitals.check_state()
         got = self.vitals.take_findings()
         self.assertEqual([(f["kind"], f["sev"]) for f in got], [("state_corrupt", "crit")])

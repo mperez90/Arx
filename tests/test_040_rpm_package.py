@@ -48,7 +48,8 @@ class RpmSpecTests(unittest.TestCase):
         pre = section(self.spec, "\n%pre\n", "\n%post\n")
         self.assertIn('{ [ "\\$1" -ge 2 ] || [ -f /etc/systemd/system/arx.service ]; }', pre)  # también tras uno a mano
         self.assertIn('cannot read the state of arx.service', pre)
-        self.assertLess(pre.index("systemctl stop arx-gate.service"), pre.index("systemctl stop arx.service"))
+        # el gate después del guardián: el guardián que se va por esta transacción se lo dice al gate
+        self.assertLess(pre.index("systemctl stop arx.service"), pre.index("systemctl stop arx-gate.service"))
         self.assertIn(': > /run/arx/planned-stop', pre)  # el testigo lo lee como parada planificada
         self.assertIn("exit 1", pre)                       # nunca se reemplaza bajo un guardián que no paró
 

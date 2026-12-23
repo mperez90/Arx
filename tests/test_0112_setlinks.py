@@ -19,7 +19,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import bpflsm, bpflsm_hist, selfprotect  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
 FULL_OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
@@ -67,6 +67,10 @@ class ByteVM:
                 r[dst] = (r[dst] + imm) & self.M64
             elif op == 0x77:
                 r[dst] >>= imm
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & self.M64
+            elif op == 0x4F:
+                r[dst] |= r[src]
             elif op == 0x37:
                 r[dst] //= imm
             elif op in (0x79, 0x61):
@@ -167,7 +171,7 @@ class TheSetRenameProgram(unittest.TestCase):
     def test_it_counts_as_an_attempt(self):
         got = self.rename(self.OUTSIDER, self.ROOT, self.MINE, self.SETDIR, self.L_OPEN, mark=None)
         self.assertEqual(got, "deny")
-        self.assertIn(struct.pack("<I", self.OUTSIDER), self.vm.tables.get("tries", {}))
+        self.assertIn(bpflsm.try_key(self.OUTSIDER, bpflsm.PIN_MARK), self.vm.tables.get("tries", {}))
 
     def test_moving_something_into_the_set_directory_is_denied(self):
         self.assertEqual(self.rename(self.OUTSIDER, self.ROOT, self.MINE, self.SETDIR, None), "deny")
@@ -192,7 +196,7 @@ class TheSetRenameProgram(unittest.TestCase):
         self.assertLessEqual(len(rename[3]), 15, "BPF_OBJ_NAME_LEN")
         off = {**HOOK_IDS, **FULL_OFF}
         m = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
-        self.assertIn(bpflsm.sec_pin_program(off, m), [b(off, m) for b in bpflsm.old_builds("l_rename")])
+        self.assertIn(bpflsm_hist._v_pin_1054d671(off, m), [b(off, m) for b in bpflsm.old_builds("l_rename")])
         self.assertNotIn(rename[2](off, m), [b(off, m) for b in bpflsm.old_builds("l_rename")])
         self.assertNotIn(".", bpflsm.MEND_SUFFIX, "bpffs niega los nombres con punto")
 
@@ -457,7 +461,7 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
         for link in tags:
             self.assertEqual(sorted(v[0] for v in tags[link].values()),
                              ["ok"] + ["old"] * len(bpflsm.old_builds(link)), link)
-        old_fd = [fd for fd, ins in loaded.items() if ins == bpflsm.sec_pin_program(off, g.fds)]
+        old_fd = [fd for fd, ins in loaded.items() if ins == bpflsm_hist._v_pin_1054d671(off, g.fds)]
         self.assertTrue(old_fd and bytes([old_fd[-1] % 256]) * 8 in tags["l_rename"])
         self.assertEqual(tags["l_rename"][bytes([old_fd[-1] % 256]) * 8][1], (21, 22, old_fd[-1]),
                          "con los mapas que usa, en su orden")
