@@ -22,6 +22,7 @@ nunca un origen de inicio de sesión conocido, dos conexiones establecidas en co
 """
 from __future__ import annotations
 
+import collections
 import os
 import re
 import threading
@@ -47,6 +48,8 @@ FAN_EVENT_INFO_TYPE_PIDFD = 4
 TRUSTED_SEEN_S = 120             # un escritor de confianza se recuerda como mucho esto desde que se le vio vivo
 REUSE_RATE = 200_000             # pids por segundo que puede crear una cuenta, como mucho: lo que tarda en dar la vuelta
 SUSTAINED_S = 1800               # escribir en el registro ajeno tanto tiempo: el aviso sube a crítico (N1)
+EXEC_KEEP_S = 10.0               # cuánto se recuerda un exec (y su salida) para atribuir lo que escribió
+EXEC_MAX = 4096
 WRITE_ACCMODE = os.O_WRONLY | os.O_RDWR
 SETTLE_S = 0.3          # lo escrito justo antes de leer: su aviso ya está en la cola tras esto
 FOREIGN_KEEP_S = 3600
@@ -60,6 +63,10 @@ _reads: dict[str, list[float]] = {}     # registro → [lectura anterior, últim
 _foreign: dict[str, list[float]] = {}   # registro → cuándo escribió alguien que no es de confianza
 _pending: list[dict] = []               # los avisos que aún no ha recogido el barrido
 _trusted_pids: dict[int, dict] = {}     # pid de confianza → {"start": arranque, "alive": cuándo se le vio vivo}
+# pid → [(«exec», {"start", "ruid", "euid", "exe", "at"}) | («exit», cuándo)] de los últimos EXEC_KEEP_S (lo apunta
+# el hilo del conector de procesos: un `nginx -s reload` o un `apache2 -k graceful` abre los registros y sale en ms)
+_execs: "collections.OrderedDict[int, list]" = collections.OrderedDict()   # el más reciente, al final
+_execs_lost = [0.0]
 
 
 # ── el grupo y sus marcas ────────────────────────────────────────────────────
@@ -133,14 +140,27 @@ def _read(path: str, limit: int = 1 << 16) -> str:
         return ""
 
 
-def _uid(pid: int, proc: str) -> int | None:
+def _uids(pid: int, proc: str) -> tuple[int, int] | None:
+    """(real, efectivo) de /proc/<pid>/status."""
     for line in textlines(_read(f"{proc}/{pid}/status", 4096)):
         if line.startswith("Uid:"):
             try:
-                return int(line.split()[2])   # el efectivo
+                part = line.split()
+                return int(part[1]), int(part[2])
             except (IndexError, ValueError):
                 return None
     return None
+
+
+def _uid(pid: int, proc: str) -> int | None:
+    u = _uids(pid, proc)
+    return u[1] if u else None   # el efectivo
+
+
+def _root(pid: int, proc: str) -> bool:
+    """¿Es root de verdad (real y efectivo)? Un programa setuid que lanza otra cuenta tiene el efectivo 0 y el real de
+    quien lo lanzó: lo que escriba (por un descriptor heredado) es de esa cuenta."""
+    return _uids(pid, proc) == (0, 0)
 
 
 def _cgroup(pid: int, proc: str) -> str | None:
@@ -279,10 +299,10 @@ def writer(pid: int, proc: str = "/proc", listeners=None, exe_stat=None) -> tupl
     if uid is None or exe is None:
         return "unknown", info   # ya no existe: no se sabe quién fue (no se fía el tramo)
     verdict = "foreign"
-    if uid == 0:
+    if uid == 0 and _root(pid, proc):
         verdict = "trusted"
     elif _server_binary(pid, proc, exe_stat) and ppid and _server_binary(ppid, proc, exe_stat) and \
-            _uid(ppid, proc) == 0 and _cgroup(ppid, proc) == info["cgroup"] and \
+            _root(ppid, proc) and _cgroup(ppid, proc) == info["cgroup"] and \
             _same_file(pid, ppid, proc, exe_stat):   # ronda 3: el worker, con el MISMO fichero que su maestro
         verdict = "trusted"
     elif _server_binary(pid, proc, exe_stat) and _unit_family(pid, ppid, info["cgroup"], proc, exe_stat):
@@ -341,6 +361,79 @@ def refresh_trusted(now: float | None = None, proc: str = "/proc") -> None:
             _trusted_pids.pop(pid, None)
 
 
+def observe_exec(pid: int, now: float | None = None, proc: str = "/proc") -> None:
+    """Un exec, visto por el conector de procesos (lo llama execwatch, antes de su trabajo lento): quién es, leído al
+    momento. Solo mientras hay registros vigilados."""
+    if _state.get("fd", -1) < 0:
+        return
+    now = time.time() if now is None else now
+    _ppid, start = _ppid_start(pid, proc)
+    uids = _uids(pid, proc)
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:
+        exe = None
+    rec = {"start": start, "ruid": uids[0] if uids else None, "euid": uids[1] if uids else None, "exe": exe,
+           "at": now}
+    with _lock:
+        lst = _execs.setdefault(pid, [])
+        lst.append(("exec", rec))
+        del lst[:-8]
+        _execs.move_to_end(pid)
+        _prune_execs(now)
+
+
+def observe_exit(pid: int, now: float | None = None) -> None:
+    """La salida de un proceso (no de un hilo suelto), vista por el conector de procesos."""
+    if _state.get("fd", -1) < 0:
+        return
+    now = time.time() if now is None else now
+    with _lock:
+        lst = _execs.setdefault(pid, [])
+        lst.append(("exit", now))
+        del lst[:-8]
+        _execs.move_to_end(pid)
+        _prune_execs(now)
+
+
+def execs_lost(now: float | None = None) -> None:
+    """El conector tiró avisos: lo apuntado hasta ahora puede estar incompleto (un exec o una salida que no se vio)."""
+    now = time.time() if now is None else now
+    with _lock:
+        _execs.clear()
+        _execs_lost[0] = now
+
+
+def _prune_execs(now: float) -> None:
+    """Lo de hace más de EXEC_KEEP_S sale por delante (el orden es el de su último aviso): cada aviso cuesta poco
+    aunque haya miles de exec por segundo."""
+    while _execs:
+        pid, evs = next(iter(_execs.items()))
+        if len(_execs) <= EXEC_MAX and evs and now - _when(evs[-1]) <= EXEC_KEEP_S:
+            break
+        del _execs[pid]
+
+
+def _when(ev: tuple) -> float:
+    return ev[1]["at"] if ev[0] == "exec" else ev[1]
+
+
+def exec_of(pid: int, now: float | None = None) -> dict | None:
+    """Quién era un proceso que ya salió, por su exec reciente: solo si en los últimos EXEC_KEEP_S ese número tuvo UN
+    exec y, después, como mucho su salida (dos exec, o una salida antes, es que el número fue de otro proceso), y el
+    conector no tiró avisos desde EXEC_KEEP_S antes de ese exec (la salida de otro proceso con ese número pudo ser de
+    lo tirado)."""
+    now = time.time() if now is None else now
+    with _lock:
+        evs = [e for e in _execs.get(pid, []) if now - _when(e) <= EXEC_KEEP_S]
+    if [k for k, _v in evs] not in (["exec"], ["exec", "exit"]):
+        return None
+    rec = evs[0][1]
+    if _execs_lost[0] and _execs_lost[0] >= rec["at"] - EXEC_KEEP_S:
+        return None
+    return dict(rec)
+
+
 def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc", listeners=None,
                exe_stat=None, opened: bool = False, exited: bool = False) -> str:
     """Un aviso de escritura (o de apertura, `opened`) en un registro. Devuelve el veredicto. `exited`: el núcleo dijo
@@ -352,6 +445,14 @@ def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc
         verdict, info = "unknown", {"pid": pid}
     else:
         verdict, info = writer(pid, proc, listeners, exe_stat)
+    if verdict == "unknown":
+        # ya salió: quién era, por su exec reciente. Root de verdad (real y efectivo) escribe donde quiera; de otra
+        # cuenta, se sigue sin poder decir quién (un hijo de un servidor no hace exec)
+        rec = exec_of(pid, now)
+        if rec and rec["ruid"] == 0 and rec["euid"] == 0:
+            return "trusted"
+        if rec:
+            info.update(exe=rec.get("exe"), uid=rec.get("euid"))
     if opened and verdict != "trusted":
         w = _opened_for_write(pid, path, proc) if not exited else None
         if w is False:

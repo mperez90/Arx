@@ -94,6 +94,114 @@ class TrustIsNotANumber(unittest.TestCase):
         self.assertTrue(f[1]["fp_key"].endswith("|sustained"))
 
 
+class WhoOpenedAndLeft(unittest.TestCase):
+    """W1 (lab de recargas): `nginx -s reload` y `apache2 -k graceful` son procesos de root que abren los registros y
+    salen en milisegundos. Quién eran lo dice su exec, apuntado al momento por el conector de procesos."""
+
+    def setUp(self):
+        _reset()
+        weblog._trusted_pids.clear()
+        weblog._execs.clear()
+        weblog._execs_lost[0] = 0.0
+        self.addCleanup(weblog._execs.clear)
+        self.addCleanup(lambda: weblog._state.update(mode="off", marked={}, inproc=(0.0, False, []), since={},
+                                                     last={}, told_sustained={}, fd=-1))
+        weblog._state.update(since={}, last={}, told_sustained={}, fd=7)
+        self.proc = FakeProc(self)
+        self.t0 = time.time()
+
+    def exec_(self, pid, uid, exe="/usr/sbin/nginx", t=None, ruid=None):
+        shutil.rmtree(os.path.join(self.proc.root, str(pid)), True)   # el mismo número, otro proceso
+        self.proc.add(pid, uid, exe, "/system.slice/nginx.service")
+        if ruid is not None:
+            with open(os.path.join(self.proc.root, str(pid), "status"), "w") as f:
+                f.write(f"Name:\tx\nUid:\t{ruid}\t{uid}\t{uid}\t{uid}\n")
+        weblog.observe_exec(pid, self.t0 if t is None else t, self.proc.root)
+
+    def leave(self, pid, t=None):
+        shutil.rmtree(os.path.join(self.proc.root, str(pid)), True)
+        weblog.observe_exit(pid, self.t0 + 0.05 if t is None else t)
+
+    def note(self, pid, t=None, **kw):
+        return weblog.note_event(pid, LOG, self.t0 + 0.5 if t is None else t, self.proc.root, set(), ROOT_STAT, **kw)
+
+    def test_w1_a_root_reload_that_opens_the_log_and_exits_is_trusted_and_says_nothing(self):
+        self.exec_(500, 0)
+        self.leave(500)
+        self.assertEqual(self.note(500, exited=True), "trusted")
+        self.assertEqual(self.note(500, opened=True, exited=True), "trusted")
+        self.assertFalse(weblog._foreign.get(LOG))                    # el tramo sigue acusando (el ataque cuenta)
+        self.assertEqual(weblog._pending, [])
+
+    def test_w1_another_account_that_writes_and_exits_is_still_unknown_with_what_it_ran(self):
+        self.exec_(501, 33, "/usr/bin/bash")
+        self.leave(501)
+        self.assertEqual(self.note(501, exited=True), "unknown")
+        self.assertTrue(weblog._foreign.get(LOG))
+        self.assertEqual(weblog._pending[0].get("exe"), "/usr/bin/bash")
+
+    def test_w1_a_setuid_program_launched_by_another_account_is_not_root(self):
+        self.exec_(502, 0, "/usr/bin/sudo", ruid=33)                  # efectivo 0, real 33
+        self.leave(502)
+        self.assertEqual(self.note(502, exited=True), "unknown")
+        self.proc.add(503, 0, "/usr/bin/sudo", "/user.slice/session-3.scope")
+        with open(os.path.join(self.proc.root, "503", "status"), "w") as f:
+            f.write("Name:\tx\nUid:\t33\t0\t0\t0\n")
+        self.assertEqual(self.note(503), "foreign")                    # y vivo, tampoco
+
+    def test_w1_a_number_used_twice_or_with_lost_events_or_old_says_nothing_of_who_it_was(self):
+        self.exec_(504, 33, "/usr/bin/bash", t=self.t0 - 1)          # el número fue de otro antes…
+        self.exec_(504, 0, t=self.t0)                                  # …y ahora de root
+        self.leave(504)
+        self.assertEqual(self.note(504, exited=True), "unknown")
+        self.exec_(509, 0, t=self.t0 - 1)                              # y al revés: root, y después otro
+        self.exec_(509, 33, "/usr/bin/bash", t=self.t0)
+        self.leave(509)
+        self.assertEqual(self.note(509, exited=True), "unknown")
+        weblog.observe_exit(505, self.t0 - 2)                         # una salida de antes con ese número
+        self.exec_(505, 0)
+        self.leave(505)
+        self.assertEqual(self.note(505, exited=True), "unknown")
+        self.exec_(507, 0, t=self.t0 - 60)                             # de hace un minuto
+        self.leave(507)
+        self.assertEqual(self.note(507, exited=True), "unknown")
+        weblog.execs_lost(self.t0 - 5)                                 # el conector tiró avisos hace 5 s
+        self.exec_(506, 0, t=self.t0)                                  # (una salida de otro con ese número, perdida)
+        self.leave(506)
+        self.assertEqual(self.note(506, exited=True), "unknown")
+        self.assertEqual(self.note(506, t=self.t0 + 6, exited=True), "unknown")   # aún dentro de EXEC_KEEP_S
+
+    def test_w1_the_record_is_bounded_and_what_is_old_leaves_first(self):
+        weblog.observe_exit(600, self.t0)
+        weblog.observe_exit(601, self.t0 + 1)
+        weblog.observe_exit(600, self.t0 + weblog.EXEC_KEEP_S + 0.5)    # 600, otra vez: pasa al final
+        self.assertEqual(list(weblog._execs), [601, 600])
+        weblog.observe_exit(602, self.t0 + weblog.EXEC_KEEP_S + 2)      # 601 ya es viejo
+        self.assertEqual(list(weblog._execs), [600, 602])
+        for i in range(12):
+            weblog.observe_exit(603, self.t0 + weblog.EXEC_KEEP_S + 3)
+        self.assertEqual(len(weblog._execs[603]), 8)                     # cada número, sus últimos avisos
+        with mock.patch.object(weblog, "EXEC_MAX", 2):
+            weblog.observe_exit(604, self.t0 + weblog.EXEC_KEEP_S + 3)
+        self.assertEqual(list(weblog._execs), [603, 604])
+
+    def test_w1_without_watched_logs_nothing_is_kept_and_the_connector_feeds_it(self):
+        weblog._state["fd"] = -1
+        self.exec_(508, 0)
+        self.assertEqual(weblog._execs, {})
+        weblog._state["fd"] = 7
+        from arx.modules import execwatch
+        seen = []
+        with mock.patch.object(weblog, "observe_exec", lambda pid: seen.append(("exec", pid))), \
+                mock.patch.object(weblog, "observe_exit", lambda pid: seen.append(("exit", pid))), \
+                mock.patch.object(execwatch.procring, "observe_exec", lambda pid: None), \
+                mock.patch.object(execwatch.procring, "observe_exit", lambda pid: None), \
+                mock.patch.object(execwatch.kexec, "observe_exec", lambda pid: None):
+            execwatch._observe(execwatch.PROC_EVENT_EXEC, 9)
+            execwatch._observe(execwatch.PROC_EVENT_EXIT, 9)
+        self.assertEqual(seen, [("exec", 9), ("exit", 9)])
+
+
 class DnsWindow(unittest.TestCase):
     def setUp(self):
         saved = {k: (v.copy() if hasattr(v, "copy") else v) for k, v in dnstunnel._state.items()}
