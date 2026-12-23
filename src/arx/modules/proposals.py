@@ -16,7 +16,7 @@ import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
 
-from arx import runcmd
+from arx import i18n, runcmd
 from arx.i18n import N_, tr
 from arx.modules import procsig, response
 from arx.redact import printable
@@ -139,7 +139,7 @@ _NEVER_NORMALIZE = ("login_users", "login_known", "uid0_account", "suid_new", "i
 # otras máquinas, túneles, balizas, DNS por túnel…): «aceptar como normal: www-data» haciendo barridos no se propone
 _BEHAVIOR_SETS = ("outbound_sweepers", "ssh_out", "ssh_lateral", "ssh_tunnels", "beacons", "dns_tunnel", "doh_clients",
                   "imds_access", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
-                  "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers")
+                  "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers", "gate_habit")
 _MALWARE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/", "/run/lock/", "/var/crash/",
                    "/dev/mqueue/", "/var/lib/php/sessions/")
 _USER_UNIT_RE = re.compile(r"^user(?:-runtime-dir)?@(\d+)\.service$")
@@ -550,4 +550,4 @@ def run(action: str = "list", pid: str | None = None) -> int:
     else:
         msg = response.accept(str(pid), by=who) or tr("no proposal with id {pid}", pid=printable(pid))
     print(msg)
-    return 0 if msg.startswith((tr("done"), tr("undone"), "✓")) else 1
+    return 0 if i18n.starts(msg, "done") or i18n.starts(msg, "undone") or msg.startswith("✓") else 1

@@ -25,7 +25,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # Lo que aún no cumple y otra rama arregla (dejar aquí el motivo; quitarlo cuando llegue)
-EXCEPTIONS: dict = {}
+EXCEPTIONS: dict[str, str] = {}
 # El entorno por defecto de las pruebas de este proceso: lo pone a propósito al importarse (ver su docstring)
 PROCESS_DEFAULT_FILE = "test_0000_entorno.py"
 

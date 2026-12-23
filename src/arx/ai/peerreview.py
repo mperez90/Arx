@@ -91,7 +91,7 @@ def judge(cfg: dict | None, role: str, facts: dict, eng=None) -> dict:
                                        redact.fenced(SYSTEM.format(role=role, role_text=_ROLE_TEXT[role]), fence),
                                        SCHEMA, name="peer_review", max_tokens=MAX_TOKENS)
     except engine.ProviderError as e:
-        return {"verdict": "none", "reasons": [], "why": str(e)[:200]}
+        return {"verdict": "none", "reasons": [], "why": redact.cut(e, 200)}
     if not isinstance(obj, dict) or obj.get("verdict") not in VERDICTS:
         return {"verdict": "none", "reasons": [], "why": tr("the model answered outside the schema")}
     reasons = [r for r in (obj.get("reasons") or []) if r in REASONS][:4] if isinstance(obj.get("reasons"), list) else []

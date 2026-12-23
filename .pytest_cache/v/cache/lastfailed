@@ -1,0 +1,9 @@
+{
+  "tests/test_0112_apagado_final.py::TheGuardStartedDuringAShutdown::test_it_knows_from_the_manager": true,
+  "tests/test_0112_apagado_tardio.py::ACancelAfterShutdownTarget::test_without_reading_the_jobs_nothing_is_decided": true,
+  "tests/test_0112_apagado_tardio.py::ADirectoryDeletedOrReplacedInPlace::test_a_gate_that_cannot_write_in_it_starts_again_and_says_so": true,
+  "tests/test_0112_apagado_tardio.py::ADirectoryDeletedOrReplacedInPlace::test_another_directory_than_the_systems_is_a_lost_view_too": true,
+  "tests/test_0112_apagado_tardio.py::AnotherFilesystemOverIt::test_a_guard_that_starts_with_it_is_not_left_waiting": true,
+  "tests/test_0112_apagado_tardio.py::AnotherFilesystemOverIt::test_the_gate_says_so_and_does_not_rest": true,
+  "tests/test_0112_apagado_tardio.py::AnotherFilesystemOverIt::test_the_guard_says_so_in_crit_takes_it_and_goes_on": true
+}

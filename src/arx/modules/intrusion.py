@@ -1539,31 +1539,48 @@ def retro_hunt(cfg: dict | None = None, enforce: bool = True, days: int = RETRO_
     historia, y sus hermanas (mismo origen), se contienen ahora: la cuenta, sus restos, su C2 y su origen.
     Una vez por versión (salvo `force`). Devuelve los informes de contención."""
     from arx import __version__
-    st = config.read_json(_retro_path(), {}) or {}
-    # repetir si cambió la versión, o si la vez anterior solo observaba y ahora protege
-    if not force and st.get("version") == __version__ and (st.get("enforce") or not enforce):
-        return []
-    with _lock:
+    # decidir bajo el cerrojo del estado (el mismo que el barrido y `arx unlock`); contener fuera (es lento, y
+    # `arx unlock` no espera minutos); y volver a leer bajo el cerrojo para escribir solo lo de cada cuenta contenida
+    with _lock, config.locked("intrusion"):
+        st = config.read_json(_retro_path(), {}) or {}
+        # repetir si cambió la versión, o si la vez anterior solo observaba y ahora protege
+        if not force and st.get("version") == __version__ and (st.get("enforce") or not enforce):
+            return []
         d = load()
         hits = history_intrusions(events, days, d)
-        reports = []
-        now = _now()
-        for user, actor in hits.items():
-            rep = contain(user, actor, cfg, enforce)
-            rep["retro"] = True
-            if actor.get("sibling_of"):
-                rep["sibling_of"] = actor["sibling_of"]
-            reports.append(rep)
-            if enforce:
+        seen = {u: dict((d["actors"].get(u) or {}).get("cleared") or {}) for u in hits}
+    reports = []
+    now = _now()
+    for user, actor in list(hits.items()):
+        with _lock, config.locked("intrusion"):   # justo antes: lo que una persona desbloqueó no se bloquea ni un momento
+            if _cleared_since(load()["actors"].get(user) or {}, seen.get(user) or {}, actor):
+                hits.pop(user)
+                continue
+        rep = contain(user, actor, cfg, enforce)
+        rep["retro"] = True
+        if actor.get("sibling_of"):
+            rep["sibling_of"] = actor["sibling_of"]
+        reports.append(rep)
+    with _lock, config.locked("intrusion"):
+        if enforce and hits:
+            d = load()
+            for user, actor in hits.items():
                 a = d["actors"].setdefault(user, {"signals": [], "ips": []})
+                if _cleared_since(a, seen.get(user) or {}, actor):
+                    continue             # una persona la desbloqueó mientras tanto: lo suyo manda
                 a["contained_at"] = now.isoformat()
                 a["history"] = ((a.get("history") or []) + actor["signals"])[-MAX_SIGNALS:]
                 a["ips"] = list(dict.fromkeys((a.get("ips") or []) + actor["ips"]))
-        config.write_json(_path(), d)
-    config.write_json(_retro_path(), {"version": __version__, "at": _now().isoformat(), "days": days,
-                                      "enforce": bool(enforce), "contained": sorted(hits) if enforce else []})
+            config.write_json(_path(), d)
+        config.write_json(_retro_path(), {"version": __version__, "at": _now().isoformat(), "days": days,
+                                          "enforce": bool(enforce), "contained": sorted(hits) if enforce else []})
     announce(reports, cfg)
     return reports
+
+
+def _cleared_since(a: dict, before: dict, actor: dict) -> bool:
+    """¿Una persona juzgó esa cuenta después de decidir contenerla? (`arx unlock` apunta en «cleared» lo que tenía)"""
+    return any(before.get(k) != v for k, v in (a.get("cleared") or {}).items())
 
 
 def _locked_accounts() -> set:

@@ -13,6 +13,14 @@ Las cachés del barrido (B78) no releen lo que no cambió: comparan una firma de
    vuelve a leer. Cuesta una relectura de lo que cambió hace un instante; nada en reposo.
 
 Un reloj que salta hacia atrás deja ficheros «del futuro»: se releen (más CPU) hasta que el reloj los alcanza.
+
+Hay dos formas de aplicar la segunda regla:
+
+  · `sig`: mientras el fichero es reciente no se acierta nunca. Para lo que es barato de releer.
+  · `settling`: se guarda lo decidido al ver el cambio y se decide UNA vez más cuando el fichero ya está asentado. Para
+    lo que cuesta (`sudo -l`, el gestor de paquetes, criptografía) o cuya respuesta hace falta también en esos 2 s
+    (quién administra): lo guardado vale desde el primer momento y se confirma como mucho RACY_NS después. Un cambio
+    cuesta dos lecturas; en reposo, ninguna; con el reloj saltado hacia atrás, ninguna de más.
 """
 from __future__ import annotations
 
@@ -52,6 +60,20 @@ def sig(st: os.stat_result, now_ns: int | None = None):
     if not settled(st, now_ns):
         return _Racy()
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def settling(st: os.stat_result, now_ns: int | None = None) -> tuple:
+    """(dev, ino, tamaño, mtime, ctime, ¿asentado?): acierta también con lo recién cambiado, y deja de acertar una vez,
+    cuando se asienta (entonces se decide de nuevo). Se toma ANTES de leer lo que se decide con ella."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, settled(st, now_ns))
+
+
+def settling_at(path) -> tuple | None:
+    """`settling` de una ruta (siguiendo enlaces); None si no se puede mirar."""
+    try:
+        return settling(os.stat(path))
+    except OSError:
+        return None
 
 
 def racy(value) -> bool:
