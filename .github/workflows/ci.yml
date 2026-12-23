@@ -61,6 +61,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Private tests out of the workspace, if any
+        id: prepare
         run: python scripts/ci_private_tests.py prepare
       - name: Lint (errores reales, no estilo; ruff fijado por versión y hash, 05-A8 y S-H12)
         run: |
@@ -73,9 +74,10 @@ jobs:
               "$RUNNER_TEMP/lint/bin/ruff" check "$ARX_PRIVATE_TESTS/tests" --select F,E9
           fi
       - name: Unit tests
-        # un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py);
+        # corre aunque el lint haya fallado (uno no tapa lo que diría el otro); un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py);
         # con ARX_PRIVATE_LOG (lo pone prepare), la pública a la vista y lo privado aparte, sellado; y si se salta
         # alguna prueba pública que no está en la lista, con su porqué
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         env:
           ARX_TESTS_SKIPS: .github/skips/test.txt
         run: python scripts/run_tests.py -v
@@ -110,14 +112,17 @@ jobs:
           path: arx-pruebas
           persist-credentials: false
       - name: Private tests out of the workspace, if any
+        id: prepare
         run: python3 scripts/ci_private_tests.py prepare
       - name: Worker tests (node --test)
         run: docker run --rm -v "$PWD":/src:ro -w /src "$(scripts/ci-image node)" node --test 'tools/network-worker/test/*.test.mjs'
       - name: Private Worker tests (sealed)
-        if: env.ARX_PRIVATE_TESTS != ''
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && env.ARX_PRIVATE_TESTS != '' }}
         run: |
           shopt -s nullglob
-          cd "$ARX_PRIVATE_TESTS" && files=(tools/network-worker/test/*.test.mjs) && cd "$GITHUB_WORKSPACE"
+          cd "$ARX_PRIVATE_TESTS"
+          files=(tools/network-worker/test/*.test.mjs)
+          cd "$GITHUB_WORKSPACE"
           [ ${#files[@]} -gt 0 ] || { echo "pruebas privadas del Worker: ninguna"; exit 0; }
           python3 scripts/ci_private_tests.py tree "$RUNNER_TEMP/arx-tree"
           python3 scripts/ci_private_tests.py sealed --label "pruebas privadas del Worker" -- \
@@ -277,10 +282,13 @@ jobs:
           path: arx-pruebas
           persist-credentials: false
       - name: Private tests out of the workspace, if any
+        id: prepare
         run: python3 scripts/ci_private_tests.py prepare
       # los labs del repositorio privado de pruebas: su lab/ci.sh los lanza en orden, desde una copia del checkout con
       # lo privado encima (fuera del espacio de trabajo) y con la salida sellada; sin lo privado, el lab/ci.sh de aquí
-      # si lo hay (hasta que se parta el repositorio)
+      # si lo hay (hasta que se parta el repositorio). Cada paso de lab corre aunque haya fallado otro antes (uno que
+      # falla no tapa lo que dirían los siguientes) y el trabajo acaba en rojo si falla cualquiera; sin preparar lo
+      # privado, ninguno.
       - name: Private labs (lab/ci.sh)
         run: |
           if [ -n "${ARX_PRIVATE_TESTS:-}" ]; then
@@ -291,13 +299,23 @@ jobs:
           elif [ -f lab/ci.sh ]; then bash lab/ci.sh
           else echo "::warning::lab/ci.sh no está (privado y sin descargar)"; fi
       - name: Lab systemd (servicio, ufw, reinicio, chat)
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: bash lab/systemd-lab.sh
-      - name: Labs 0.1.2 (un resolutor que no contesta; lo que solo se ve dentro de la unidad de Arx; Samba en x86)
+      - name: Labs 0.1.2, lo que necesitan
+        id: lab012
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
+      - name: Lab 0.1.2, un resolutor que no contesta
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
+        run: sudo python3 lab/lim-varios/dns_lab.py "$PWD"
+      - name: Lab 0.1.2, lo que solo se ve dentro de la unidad de Arx
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
+        run: sudo python3 lab/lim-varios/unit_lab.py "$PWD"
+      - name: Lab 0.1.2, Samba en x86
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
-          sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
-          sudo python3 lab/lim-varios/dns_lab.py "$PWD"
-          sudo python3 lab/lim-varios/unit_lab.py "$PWD"
-          sudo apt-get update -qq && sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
           sudo python3 lab/lim-varios/smbprobe_lab.py "$PWD"
       - name: Seal the private log
         id: seal
@@ -339,6 +357,7 @@ jobs:
       # commit (SOURCE_DATE_EPOCH), construidos en el constructor fijado por digest (O-H10): el job reproducible los
       # reconstruye desde cero en el mismo y tienen que salir idénticos.
       - name: Build arx.pyz, .deb and .rpm in the pinned builder (reproducible)
+        id: build
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
@@ -347,6 +366,7 @@ jobs:
           ls -l dist
 
       - name: Smoke test — CLI runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python dist/arx.pyz --version
           python dist/arx.pyz status
@@ -354,6 +374,7 @@ jobs:
           python dist/arx.pyz service status
 
       - name: Install & verify the .rpm on Rocky 9 (python3.11) and Fedora, without systemd
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           for img in rocky9 fedora; do
             docker run --rm -v "$PWD":/src "$(scripts/ci-image $img)" bash -c '
@@ -362,6 +383,7 @@ jobs:
           done
 
       - name: Install & verify on the runner (has systemd)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           sudo dpkg -i dist/arx_all.deb || sudo apt-get install -f -y
           arx --version
@@ -369,6 +391,7 @@ jobs:
 
       # el índice de apt, el del snapshot fijado con los digests (scripts/ci-apt)
       - name: Verify on Ubuntu 22.04 (python 3.10) and 24.04, without systemd
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           export APT_PIN="$(scripts/ci-apt prelude)"
           for img in ubuntu2204 ubuntu2404; do
@@ -380,7 +403,10 @@ jobs:
           done
 
       - name: Checksums
-        run: cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz > SHA256SUMS && cat SHA256SUMS
+        run: |
+          cd dist
+          sha256sum arx_all.deb arx.noarch.rpm arx.pyz > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
