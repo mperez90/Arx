@@ -79,22 +79,28 @@ class WhatRuns(Base):
             6: ("/usr/bin/python3.13", "python3 copia.py", "system.slice/copia.service", 1005),
             7: ("/usr/sbin/cron", "cron -f", "system.slice/cron.service", 0),
         }, ports=[(3000, 5), (22, 7)])
-        self.assertEqual(got["groups"], {FPM, "system.slice/api.service", NODE})
-        self.assertEqual(got["servers"], {FPM})            # por su programa; los otros, porque sirven
+        self.assertEqual(got["servers"], {FPM})            # los otros sirven, pero no scripts de una raíz web
         self.assertEqual(got["uids"], {1001, 1002, 1003, 1004})
+
+    def test_tomcat_serves_scripts_and_its_program_is_java(self):
+        cmd = "/usr/bin/java -Dcatalina.base=/var/lib/tomcat10 org.apache.catalina.startup.Bootstrap start"
+        got = self.host({1: ("/usr/lib/jvm/java-21/bin/java", cmd, "system.slice/tomcat10.service", 998),
+                         2: ("/usr/lib/jvm/java-21/bin/java", "java -jar jenkins.war", "system.slice/jenkins.service", 997)},
+                        ports=[(8080, 2)])
+        self.assertEqual((got["servers"], got["uids"]), ({"system.slice/tomcat10.service"}, {997, 998}))
 
     def test_a_development_server_in_a_session_is_of_who_works_there(self):
         got = self.host({1: ("/usr/bin/php8.4", "php -S 0.0.0.0:8000", SESSION, 1001)}, ports=[(8000, 1)])
-        self.assertEqual((got["groups"], got["uids"]), (frozenset(), frozenset()))
+        self.assertEqual((got["servers"], got["uids"]), (frozenset(), frozenset()))
 
     def test_a_service_of_a_user_manager_and_a_container(self):
         cg = "user.slice/user-1001.slice/user@1001.service/app.slice/web.service"
         got = self.host({1: ("/usr/bin/caddy", "caddy run", cg, 1001),
                          2: ("/usr/sbin/php-fpm", "php-fpm", f"system.slice/docker-{CID}.scope", 82)})
-        self.assertEqual((got["groups"], got["boxes"], got["uids"]), ({cg}, {CID}, {1001}))
+        self.assertEqual((got["servers"], got["boxes"], got["uids"]), ({cg}, {CID}, {1001}))
 
     def test_a_failed_read_keeps_what_was_known(self):
-        self.live(groups={FPM}, uids={1001})
+        self.live(servers={FPM}, uids={1001})
         self.patch(webworkers, "scan", mock.Mock(side_effect=OSError))
         self.assertEqual(webworkers.refresh(force=True)["uids"], {1001})
         self.assertEqual(webworkers.site_uids(), {1001})
@@ -173,14 +179,15 @@ class WhoWrites(Base):
             return real(path, *a, **k)
         with real(self.d + "/cg", "w") as f:
             f.write(f"0::/{cg}\n" if cg else "1:name=systemd:/x\n")
-        self.live(groups={FPM, NODE}, servers={FPM}, boxes=boxes, uids={ME})
+        self.live(servers={FPM}, boxes=boxes, uids={ME})
         with mock.patch.object(webworkers, "open", fake, create=True), \
                 mock.patch.object(webworkers, "_ancestors", lambda pid, depth=8: list(chain)):
             return webworkers.writer(4242)
 
     def test_by_its_unit_its_session_or_neither(self):
         self.assertEqual(self.writer(FPM), "web")
-        self.assertEqual(self.writer(NODE + "/worker"), "web")
+        self.assertEqual(self.writer(FPM + "/worker"), "web")
+        self.assertEqual(self.writer(NODE), "other")           # una aplicación que despliega
         self.assertEqual(self.writer(SESSION), "session")
         self.assertEqual(self.writer("system.slice/ssh.service", ("sftp-server", "sshd-session")), "session")
         self.assertEqual(self.writer("system.slice/vsftpd.service", ("vsftpd",)), "session")
@@ -192,6 +199,7 @@ class WhoWrites(Base):
     def test_without_cgroup_v2_by_its_parents(self):
         self.assertEqual(self.writer("", ("sh", "php-fpm8.4")), "web")
         self.assertEqual(self.writer("", ("sftp-server", "sshd")), "session")
+        self.assertEqual(self.writer("lve1001", ("sh", "lsphp")), "web")
 
     def test_a_process_that_is_gone_is_not_guessed(self):
         self.assertIsNone(webworkers.writer(2 ** 22 + 1))
@@ -208,7 +216,7 @@ class ASiteWithItsOwnAccount(Base):
 
     def setUp(self):
         super().setUp()
-        self.live(groups={FPM}, servers={FPM}, uids={ME})
+        self.live(servers={FPM}, uids={ME})
         self.assertEqual(self.scan(), [])     # siembra
 
     def scan(self):

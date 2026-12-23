@@ -269,7 +269,7 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
         except OSError:
             return None
     script = webroots.SCRIPT_EXT.search(path) is not None
-    if not script and not webworkers.site_uids():
+    if not script and not (webworkers.site_uids() - set(web_uids)):
         return None
     root = next((r for r in roots if path.startswith(r.rstrip("/") + "/")), None)
     if root is None:
@@ -280,7 +280,7 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
-    who = webworkers.writer(pid)
+    who = webworkers.writer(pid) if script else webworkers.writer_soon(pid)
     webworkers.note(st, who)   # también lo que aún no se llama script: un cambio de nombre lo convierte en uno
     if not script:
         return None

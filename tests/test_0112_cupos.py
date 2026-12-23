@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config  # noqa: E402
-from arx.modules import admins, containers, intrusion, privwatch, procsig  # noqa: E402
+from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable  # noqa: E402
 from arx.modules import response as r  # noqa: E402
 from arx.modules.response import actors  # noqa: E402
 import _fakeproc  # noqa: E402
@@ -89,7 +89,7 @@ class Base(unittest.TestCase):
                 (r, "_can_freeze", lambda: False),
                 (r, "_can_confine", lambda: False),
                 (r, "_in_container", lambda pid: "docker-" in str(h.field(pid, 3))),
-                (r, "_outside_slice", lambda uid: []),
+                (proctable, "pids", lambda: list(h.procs)),
                 (r, "_operator_inside", lambda uid: False),
                 (r, "CGROUP_FS", self.fs),
                 (r, "protected_daemon", lambda exe, pid=None: None),
@@ -105,15 +105,21 @@ class Base(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def slice(self, uid):
-        d = f"{self.fs}/user.slice/user-{uid}.slice"
-        os.makedirs(d, exist_ok=True)
-        with open(d + "/cgroup.freeze", "w") as f:
-            f.write("0\n")
-        return f"user.slice/user-{uid}.slice/session-4.scope"
+    def slice(self, uid, unit="session-4.scope"):
+        top = f"user.slice/user-{uid}.slice"
+        for d in (top, f"{top}/{unit}", f"{top}/user@{uid}.service", f"{top}/user-runtime-dir@{uid}.service"):
+            os.makedirs(f"{self.fs}/{d}", exist_ok=True)
+            with open(f"{self.fs}/{d}/cgroup.freeze", "w") as f:
+                f.write("0\n")
+        return f"{top}/{unit}"
 
-    def frozen(self, uid):
-        with open(f"{self.fs}/user.slice/user-{uid}.slice/cgroup.freeze") as f:
+    def frozen(self, uid, unit="session-4.scope"):
+        """¿Congelada la sesión? Donde systemd crea procesos (la porción y sus servicios), nunca."""
+        top = f"{self.fs}/user.slice/user-{uid}.slice"
+        for d in ("", f"/user@{uid}.service", f"/user-runtime-dir@{uid}.service"):
+            with open(f"{top}{d}/cgroup.freeze") as f:
+                self.assertEqual(f.read().strip(), "0", d)
+        with open(f"{top}/{unit}/cgroup.freeze") as f:
             return f.read().strip() == "1"
 
     def program(self, pid, exe, kind="executables", sev="high", harm=("runs from a temporary directory",), **target):
@@ -301,10 +307,10 @@ class TheWholeActor(Base):
         with mock.patch.object(os, "setxattr", lambda p, k, v: marks.__setitem__(p, v), create=True), \
                 mock.patch.object(os, "getxattr", lambda p, k: marks.get(p, b""), create=True), \
                 mock.patch.object(os, "removexattr", lambda p, k: marks.pop(p, None), create=True):
-            r._freeze_slice("user.slice/user-1001.slice", 1001, True)
-            with open(f"{self.fs}/user.slice/user-1002.slice/cgroup.freeze", "w") as f:
+            r._freeze_scope("user.slice/user-1001.slice/session-4.scope", 1001, True)
+            with open(f"{self.fs}/user.slice/user-1002.slice/session-4.scope/cgroup.freeze", "w") as f:
                 f.write("1")                                    # la congeló otro (systemctl freeze)
-            self.assertEqual([o["unit"] for o in r.sweep_frozen_accounts()], ["user-1001.slice"])
+            self.assertEqual([o["unit"] for o in r.sweep_frozen_accounts()], ["session-4.scope"])
             self.assertEqual((self.frozen(1001), self.frozen(1002)), (False, True))
             self.attack(1001, 1001, "user.slice/user-1001.slice/session-4.scope")
             self.assertEqual(r.sweep_frozen_accounts(), [])     # con registro, sigue
@@ -376,13 +382,49 @@ class TheWholeActor(Base):
         self.assertEqual(frozen, [])
         self.assertIn((900, signal.SIGSTOP), self.signals)
 
-    def test_only_the_slice_of_that_account_can_be_frozen(self):
-        self.slice(1001)
-        self.assertTrue(r._freeze_slice("user.slice/user-1001.slice", 1001, True) or os.getuid() != 0)
-        for path, uid in (("user.slice/user-1001.slice", 1002), ("user.slice", 1001), ("system.slice/ssh.service", 1001),
-                          ("user.slice/user-1001.slice/user@1001.service", 1001), ("../user.slice/user-1001.slice", 1001),
-                          ("x.slice/user.slice/user-1001.slice", 1001)):
-            self.assertFalse(r._freeze_slice(path, uid, True), path)
+    def test_only_a_session_of_that_account_can_be_frozen(self):
+        """systemd (PID 1) crea procesos en la porción y en sus servicios y espera a que arranquen: ahí, nunca."""
+        ok = self.slice(1001)
+        self.assertTrue(r._freeze_scope(ok, 1001, True))
+        top = "user.slice/user-1001.slice"
+        for path, uid in ((ok, 1002), (top, 1001), (f"{top}/user@1001.service", 1001), ("../" + ok, 1001),
+                          (f"{top}/user-runtime-dir@1001.service", 1001), ("system.slice/ssh.service", 1001),
+                          (f"{top}/user@1001.service/session-1.scope", 1001), ("x.slice/" + ok, 1001),
+                          (f"{top}/user@1001.service/app.slice", 1001)):
+            self.assertFalse(r._freeze_scope(path, uid, True), path)
+
+    def test_the_rest_of_the_account_goes_to_a_cell_and_comes_back_on_time(self):
+        cg = self.slice(1001)
+        top = "user.slice/user-1001.slice/user@1001.service/"
+        mine = [self.host.add(60, 1001, 1001, top + "init.scope", "/usr/lib/systemd/systemd"),
+                self.host.add(61, 1001, 1001, top + "app.slice/x.service", "/home/bob/x"),
+                self.host.add(62, 1001, 1001, "system.slice/cron.service", "/usr/bin/dash")]
+        other = [self.host.add(70, 1002, 1001, cg, "/bin/su"), self.host.add(71, 1002, 1002, self.slice(1002), "/bin/sh"),
+                 self.host.add(72, 0, 1001, "system.slice/cron.service", "/usr/sbin/cron")]
+        self.attack(1001, 1001, cg)
+        stopped = {p for p, s in self.signals if s == signal.SIGSTOP}
+        self.assertTrue(set(mine) <= stopped)
+        self.assertFalse(set(other) & stopped)
+        with mock.patch.object(r, "_still_held", lambda b: True):
+            r.expire_blocks(NOW + timedelta(minutes=61))
+        back = {p for p, s in self.signals if s == signal.SIGCONT}
+        self.assertTrue(set(mine) <= back)
+        self.assertNotIn(900, back)                         # lo señalado, retenido hasta que decidas
+
+    def test_what_it_opens_later_joins_and_the_end_does_not_move(self):
+        cg = self.slice(1001)
+        self.attack(1001, 1001, cg)
+        ends = {b["expires_at"] for b in r._load_blocks() if b.get("actor") and not b.get("hold")}
+        later = self.slice(1001, "session-9.scope")
+        job = self.host.add(950, 1001, 1001, "system.slice/cron.service", "/usr/bin/dash")
+        self.assertEqual(r.extend_frozen_accounts(NOW + timedelta(minutes=5)), 1)
+        self.assertTrue(self.frozen(1001, "session-9.scope"))
+        self.assertIn((job, signal.SIGSTOP), self.signals)
+        self.assertEqual({b["expires_at"] for b in r._load_blocks() if b["revert"]["tool"] == "acct_freeze"}, ends)
+        self.assertEqual(r.extend_frozen_accounts(NOW + timedelta(minutes=6)), 0)
+        r.expire_blocks(NOW + timedelta(minutes=61))
+        self.assertFalse(self.frozen(1001, "session-9.scope") or self.frozen(1001))
+        self.assertTrue(later)
 
 
 class Intrusions(Base):

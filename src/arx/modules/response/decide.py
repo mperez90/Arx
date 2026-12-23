@@ -273,7 +273,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
                             "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {status}"
         elif tier == 1 and entry.get("blocked_before") and enforce and policy._hold_worthy(finding, {"tool": "sigstop"}) \
-                and not blocking.breaker_tripped(now, finding.get("sev"), finding):
+                and (blocking.brake_state(now, finding.get("sev"), finding) or {}).get("quota") != "total":
             # Volvió tras caducar su bloqueo y sigue con señales claras de daño (en pruebas, el bot siguió
             # así). Con la retención no hay bucle de bloquear y soltar: se suspende otra vez y queda retenido hasta que
             # decidas; la decisión de terminarlo queda pendiente. También lo que se escapó con una versión anterior.

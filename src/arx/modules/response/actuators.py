@@ -695,20 +695,25 @@ class _CtrFreeze(Actuator):
 
 
 class _AcctFreeze(Actuator):
-    """La porción de cgroups de una cuenta, congelada (response.actors): sus sesiones y lo que lancen."""
+    """Las sesiones abiertas de una cuenta, congeladas (response.actors)."""
     tool = "acct_freeze"
 
+    def _scopes(self, rv) -> list[str]:
+        return [p for p in rv.get("scopes") or [] if isinstance(p, str) and os.path.isdir(f"{freezer.CGROUP_FS}/{p}")]
+
     def revert(self, rv):
-        path, uid = str(rv.get("cgroup") or ""), rv.get("uid")
+        uid, name = rv.get("uid"), str(rv.get("user") or rv.get("uid"))
         if not isinstance(uid, int) or isinstance(uid, bool):
             return None
-        if not os.path.isdir(f"{freezer.CGROUP_FS}/{path}"):
-            return tr("the sessions of account {name} had already ended", name=str(rv.get("user") or uid))
-        return tr("account {name} released: its sessions run again", name=str(rv.get("user") or uid)) \
-            if freezer._freeze_slice(path, uid, False) else None
+        live = self._scopes(rv)
+        if not live:
+            return tr("the sessions of account {name} had already ended", name=name)
+        done = [freezer._freeze_scope(p, uid, False) for p in live]
+        return tr("account {name} released: its sessions run again", name=name) if all(done) else None
 
     def applied(self, b, rv, view=None):
-        return freezer._cgroup_frozen(str(rv.get("cgroup") or "")), rv
+        held = [p for p in self._scopes(rv) if freezer._cgroup_frozen(p)]
+        return bool(held), {**rv, "scopes": held} if held else rv
 
 
 class _PkgRollback(Actuator):

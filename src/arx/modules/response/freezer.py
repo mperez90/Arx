@@ -588,17 +588,27 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
 
 CGROUP_FS = "/sys/fs/cgroup"
 _FROZEN_MARK = "trusted.arx_frozen"
-_ACCT_SLICE_RE = re.compile(r"(?:[A-Za-z0-9@_.:\\-]{1,200}/){0,8}user\.slice/user-(\d{1,10})\.slice")
+_SESSION_SCOPE_RE = re.compile(r"(?:[A-Za-z0-9@_.:\\-]{1,200}/){0,8}user\.slice/user-(\d{1,10})\.slice/session-\w{1,32}\.scope")
 
 
-def _freeze_slice(path: str, uid: int, on: bool) -> bool:
-    """Congela o suelta la porción de cgroups de UNA cuenta (`user.slice/user-N.slice`): sus sesiones, su `systemd
-    --user` y lo que lancen. Solo la de ese uid, colgando de la raíz de este sistema y con su `cgroup.freeze` de root (lo
-    que un usuario se fabrique dentro de su parte delegada no vale)."""
+def _session_scopes(slice_path: str) -> list[str]:
+    """Los scopes de las sesiones abiertas de una cuenta, por la ruta de su porción."""
+    try:
+        names = sorted(os.listdir(f"{CGROUP_FS}/{slice_path}"))
+    except OSError:
+        return []
+    return [p for n in names if _SESSION_SCOPE_RE.fullmatch(p := f"{slice_path}/{n}")]
+
+
+def _freeze_scope(path: str, uid: int, on: bool) -> bool:
+    """Congela o suelta el scope de UNA sesión de esa cuenta. Solo un `session-*.scope`, con su `cgroup.freeze` de root:
+    systemd crea procesos dentro de la porción `user-N.slice` y de los servicios que cuelgan de ella
+    (`user-runtime-dir@N`, `user@N`) y espera a que arranquen, así que nada de eso se congela nunca; en el scope de una
+    sesión no crea ninguno."""
     from arx.modules import provenance
-    m = _ACCT_SLICE_RE.fullmatch(str(path or ""))
+    m = _SESSION_SCOPE_RE.fullmatch(str(path or ""))
     root = provenance.system_root()
-    if not m or int(m.group(1)) != uid or path != f"{root + '/' if root else ''}user.slice/user-{uid}.slice":
+    if not m or int(m.group(1)) != uid or not path.startswith(f"{root + '/' if root else ''}user.slice/user-{uid}.slice/"):
         return False
     target = f"{CGROUP_FS}/{path}/cgroup.freeze"
     try:
@@ -608,7 +618,7 @@ def _freeze_slice(path: str, uid: int, on: bool) -> bool:
             f.write("1" if on else "0")
     except OSError:
         return False
-    try:   # quién la congeló, en el propio cgroup: sin registro que la nombre, el guardián la suelta al arrancar
+    try:   # quién lo congeló, en el propio cgroup: sin registro que lo nombre, el guardián lo suelta al arrancar
         if on:
             os.setxattr(f"{CGROUP_FS}/{path}", _FROZEN_MARK, b"1")
         else:

@@ -15,7 +15,8 @@ Quién es el actor lo dice el núcleo, por este orden:
 Un proceso que se hizo root sin razón sigue siendo de su cuenta (privwatch).
 
 La contención del actor nunca corta nada que ese actor no pudiera cortar por su cuenta:
-  · una cuenta de usuario con señales inequívocas: su porción de cgroups congelada, y lo suyo de fuera (cron), una hora;
+  · una cuenta de usuario con señales inequívocas: sus sesiones, su gestor de usuario y sus tareas de cron, congelados una
+    hora; lo que abra después entra en el barrido siguiente;
   · un contenedor de Docker, Podman o nerdctl, si quien actúa es root dentro o la cuenta de su primer proceso: congelado;
   · un servicio, una cuenta de servicio, quien administra, root: sus procesos señalados, uno a uno, nunca el servicio ni
     sus sesiones.
@@ -35,7 +36,7 @@ from arx.modules import procsig, vitals
 from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, freezer, intents, policy, tier1
 
 ACTOR_UNKNOWN = "?"
-ACTOR_UID_MIN = 1000      # por debajo, cuentas del sistema: nunca se congela su porción entera
+ACTOR_UID_MIN = 1000      # por debajo, cuentas del sistema: nunca se congelan enteras
 ACTOR_PIDS_MAX = 64       # procesos de un hallazgo que se miran para saber de quién es
 _LOGINUID_UNSET = 0xFFFFFFFF
 _USER_SLICE_RE = re.compile(r"^user\.slice/user-(\d+)\.slice(?=/|$)")
@@ -350,13 +351,14 @@ def _same_alive(pid, birth) -> bool:
     return now is not None and (birth is None or now == birth)
 
 
-def _actor_fold(work: dict, finding: dict, a: dict, now=None) -> None:
+def _actor_fold(work: dict, finding: dict, a: dict, now=None, rest: bool = False) -> None:
     """Junta en la contención del actor lo que el respondedor acaba de registrar: una sola entrada con sus procesos
-    parados y otra con los que siguen sin red. Lo que no es de sus procesos (el corte de un canal) queda como estaba."""
+    parados y otra con los que siguen sin red. Lo que no es de sus procesos (el corte de un canal) queda como estaba.
+    `rest`: lo demás de una cuenta congelada entera, aparte: se suelta a su hora aunque lo señalado siga retenido."""
     wfp, own = policy.fingerprint(work), policy.fingerprint(finding)
     with config.locked():
         blocks = blocking._load_blocks()
-        rest = [b for b in blocks if b.get("fp") != wfp or b.get("intent")]
+        keep = [b for b in blocks if b.get("fp") != wfp or b.get("intent")]
         for b in [b for b in blocks if b.get("fp") == wfp and not b.get("intent")]:
             rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
             tool = rv.get("tool")
@@ -365,27 +367,28 @@ def _actor_fold(work: dict, finding: dict, a: dict, now=None) -> None:
             if tool not in ("sigstop", "confine") or (tool == "sigstop" and not all(
                     str(p) in (rv.get("births") or {}) for p in rv.get("pids") or [])):
                 b.update(fp=own, detail=finding.get("detail"))
-                rest.append(b)
+                keep.append(b)
                 continue
             net = tool == "confine"
-            base = next((x for x in rest if x.get("actor") == a["key"] and x.get("fp") == _actor_fp(a, net)
-                         and (x.get("revert") or {}).get("tool") == tool), None)
+            base = next((x for x in keep if x.get("actor") == a["key"] and x.get("fp") == _actor_fp(a, net)
+                         and (x.get("revert") or {}).get("tool") == tool and bool(x.get("rest")) == rest), None)
             n = len(rv.get("pids") or []) or len(set(rv.get("stopped") or []) | {s.get("pid") for s in rv.get("scopes") or []})
             if base is None:
-                b.update(fp=_actor_fp(a, net), actor=a["key"], n=n, fp_key=f"actor{'_net' if net else ''}|{a['key']}")
+                b.update(fp=_actor_fp(a, net), actor=a["key"], n=n, fp_key=f"actor{'_net' if net else ''}|{a['key']}",
+                         **({"rest": True} if rest else {}))
                 base = b
-                rest.append(b)
+                keep.append(b)
             else:
                 base["revert"] = _join_confine(base["revert"], rv) if net else _join_stopped(base["revert"], rv)
                 base["n"] = int(base.get("n") or 0) + n
                 if b.get("hold"):
                     base["hold"] = True
-                if base.get("expires_at") and b.get("expires_at"):
+                if base.get("expires_at") and b.get("expires_at") and not rest:
                     for k in ("expires_at", "exp_o"):
                         if b.get(k) is not None:
                             base[k] = b[k]
             base["detail"] = tr("{who}: {n} process(es) contained together", who=actor_text(a), n=base["n"])
-        blocking._save_blocks(rest)
+        blocking._save_blocks(keep)
 
 
 def _join_stopped(old: dict, new: dict) -> dict:
@@ -538,41 +541,51 @@ def _freeze_actor(a: dict, finding: dict, cfg: dict | None, now=None) -> str | N
 
 
 def _freeze_account(f: dict, a: dict, now=None) -> bool:
-    """La porción de cgroups de la cuenta (sus sesiones y lo que lancen, congelado; no lo deshace una señal suya) y lo
-    que tenga fuera de ella con su sesión de entrada (una tarea de cron)."""
-    uid, path = a["uid"], _slice_path(a["uid"])
-    done = False
-    if os.path.isdir(f"{freezer.CGROUP_FS}/{path}"):
-        with intents._write_ahead(f, {"tool": "acct_freeze", "user": a["name"], "uid": uid, "cgroup": path}) as w:
-            if w.ok and freezer._freeze_slice(path, uid, True):
-                w.commit()
-                done = True
-    outside = _outside_slice(uid)
-    if outside:
-        births = {str(p): b for p, b in outside}
-        rv = {"tool": "sigstop", "exe": procsig.exe_of(outside[0][0]) or "/", "pids": [p for p, _b in outside],
-              "births": births, "pid_only": True}
-        work = {**f, "kind": "processes", "fp_key": f"actor|{a['key']}|outside"}
-        with intents._write_ahead(work, rv) as w:
-            stopped = [p for p, b in outside if w.ok and _base._signal(p, signal.SIGSTOP, birth=b)]
-            if stopped:
-                rv = {**rv, "pids": stopped, "births": {str(p): births[str(p)] for p in stopped}}
-                freezer._freeze_held(rv)
-                w.commit(rv)
-                done = True
-        _actor_fold(work, f, a, now)
-    return done
+    """Las sesiones abiertas de la cuenta (su scope congelado: no lo deshace una señal suya) y todo lo demás que corre con
+    su sesión de entrada: su gestor de usuario, una tarea de cron (a una celda congelada de Arx)."""
+    uid = a["uid"]
+    scopes, done = freezer._session_scopes(_slice_path(uid)), []
+    if scopes:
+        with intents._write_ahead(f, {"tool": "acct_freeze", "user": a["name"], "uid": uid, "scopes": scopes}) as w:
+            done = [p for p in scopes if w.ok and freezer._freeze_scope(p, uid, True)]
+            if done:
+                w.commit({**w.revert, "scopes": done})
+    return _hold_rest(f, a, now) or bool(done)
 
 
-def _outside_slice(uid: int) -> list[tuple[int, int]]:
-    """Lo que corre con la sesión de entrada de esa cuenta, y con su uid, fuera de su porción y de un contenedor."""
+def _hold_rest(f: dict, a: dict, now=None) -> bool:
+    """Lo de la cuenta que no está en una sesión congelada, a la contención del actor. True si había algo."""
+    known = {(p, (b["revert"].get("births") or {}).get(str(p))) for b in blocking._load_blocks()
+             if b.get("actor") == a["key"] and b.get("rest") for p in b["revert"].get("pids") or []}
+    # lo que ya se paró sigue parado (sin congelador, por su estado); si alguien lo reanudó, otra vez
+    rest = [x for x in _rest_of(a["uid"]) if x not in known or actuators._proc_state(x[0]) in ("R", "S", "D")]
+    if not rest:
+        return False
+    births = {str(p): b for p, b in rest}
+    rv = {"tool": "sigstop", "exe": procsig.exe_of(rest[0][0]) or "/", "pids": [p for p, _b in rest], "births": births,
+          "pid_only": True}
+    work = {**f, "kind": "processes", "fp_key": f"actor|{a['key']}|rest"}
+    with intents._write_ahead(work, rv) as w:
+        stopped = [p for p, b in rest if w.ok and _base._signal(p, signal.SIGSTOP, birth=b)]
+        if not stopped:
+            return False
+        rv = {**rv, "pids": stopped, "births": {str(p): births[str(p)] for p in stopped}}
+        freezer._freeze_held(rv)
+        w.commit(rv)
+    _actor_fold(work, f, a, now, rest=True)
+    return True
+
+
+def _rest_of(uid: int) -> list[tuple[int, int]]:
+    """Los procesos con la sesión de entrada de esa cuenta y su uid que no están ya en una sesión congelada ni en una celda
+    de Arx (su `systemd --user` y lo que lance, sus tareas de cron)."""
     from arx.modules import proctable
     out = []
     for pid in proctable.pids():
-        if _loginuid(pid) != uid or _status_uid(pid) != uid or _USER_SLICE_RE.match(cg := _cg_rel(confinement._cgroup_of(pid))):
+        if _loginuid(pid) != uid or _status_uid(pid) != uid:
             continue
-        birth = procsig.birth_of(pid)
-        if birth is None or f"{confinement._CONFINE_SLICE}/" in f"/{cg}/" or confinement._in_container(pid) \
+        cg, birth = confinement._cgroup_of(pid) or "", procsig.birth_of(pid)
+        if birth is None or f"{confinement._CONFINE_SLICE}/" in f"/{cg}/" or freezer._cgroup_frozen(cg) \
                 or actuators._is_own_process(pid) or policy.protected_daemon(None, pid):
             continue
         out.append((pid, birth))
@@ -581,8 +594,35 @@ def _outside_slice(uid: int) -> list[tuple[int, int]]:
     return out
 
 
+def extend_frozen_accounts(now=None) -> int:
+    """En cada vuelta del guardián: lo que una cuenta congelada haya abierto después (otra sesión, otra tarea) entra en la
+    misma contención. Devuelve cuántas cuentas crecieron."""
+    if not _base._is_linux_root():
+        return 0
+    n = 0
+    for b in [b for b in blocking._load_blocks() if not b.get("intent") and b.get("actor")
+              and (b.get("revert") or {}).get("tool") == "acct_freeze"]:
+        rv, uid = b["revert"], b["revert"].get("uid")
+        exp = _base._parse_dt(b.get("expires_at"))
+        if not isinstance(uid, int) or (exp and exp <= (now or _base._now())) or _operator_inside(uid):
+            continue
+        new = [p for p in freezer._session_scopes(_slice_path(uid))
+               if p not in (rv.get("scopes") or []) and freezer._freeze_scope(p, uid, True)]
+        if new:
+            with config.locked():
+                blocks = blocking._load_blocks()
+                for x in blocks:
+                    if x.get("fp") == b.get("fp") and (x.get("revert") or {}).get("tool") == "acct_freeze":
+                        x["revert"]["scopes"] = list(dict.fromkeys([*(x["revert"].get("scopes") or []), *new]))
+                blocking._save_blocks(blocks)
+        a = {**_actor_account(uid=uid, name=str(rv.get("user")), login=True), "proven": True}
+        grew = _hold_rest(_freeze_finding(a), a, now)
+        n += bool(new or grew)
+    return n
+
+
 def thaw_account(user: str) -> str | None:
-    """Suelta la porción congelada de una cuenta (al desbloquearla): sus procesos señalados siguen retenidos."""
+    """Suelta las sesiones congeladas de una cuenta (al desbloquearla): sus procesos señalados siguen retenidos."""
     with config.locked():
         blocks = blocking._load_blocks()
         mine = [b for b in blocks if not b.get("intent") and (b.get("revert") or {}).get("tool") == "acct_freeze"
@@ -594,7 +634,7 @@ def thaw_account(user: str) -> str | None:
 
 
 def sweep_frozen_accounts() -> list[dict]:
-    """Las porciones que congeló Arx (su marca en el cgroup) y que ningún bloqueo ni intención nombra: se sueltan."""
+    """Las sesiones que congeló Arx (su marca en el cgroup) y que ningún bloqueo ni intención nombra: se sueltan."""
     out = []
     base = _slice_path(0).rsplit("/", 1)[0]
     try:
@@ -603,15 +643,15 @@ def sweep_frozen_accounts() -> list[dict]:
         return out
     for name in names:
         m = _USER_SLICE_RE.match(f"user.slice/{name}")
-        path = f"{base}/{name}"
-        if not m or not freezer._frozen_by_arx(path):
-            continue
-        with config.locked():
-            named = {str((b.get("revert") or {}).get("cgroup")) for b in blocking._load_blocks() + intents._load_intents()
-                     if isinstance(b, dict) and isinstance(b.get("revert"), dict)
-                     and b["revert"].get("tool") == "acct_freeze"}
-            if path not in named and freezer._freeze_slice(path, int(m.group(1)), False):
-                out.append({"what": "account", "unit": name})
+        for path in freezer._session_scopes(f"{base}/{name}") if m else ():
+            if not freezer._frozen_by_arx(path):
+                continue
+            with config.locked():
+                named = {p for b in blocking._load_blocks() + intents._load_intents()
+                         if isinstance(b, dict) and isinstance(b.get("revert"), dict)
+                         for p in b["revert"].get("scopes") or [] if isinstance(p, str)}
+                if path not in named and freezer._freeze_scope(path, int(m.group(1)), False):
+                    out.append({"what": "account", "unit": path.rsplit("/", 1)[-1]})
     return out
 
 
