@@ -298,7 +298,7 @@ def sealed_config() -> dict | None:
 
 
 SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
-NO_REFERENCE = ("forged", "gone", "previous")   # W5: sin referencia: del disco, solo lo que no afloja
+NO_REFERENCE = ("forged", "gone", "previous", "reinstalled")   # W5: sin referencia: del disco, solo lo que no afloja
 STRICT_AT_START = NO_REFERENCE + ("unavailable",)   # al arrancar, del disco solo lo que no afloja
 STATE_SEALED_KIND = "gate_state_sealed"      # W5: en el registro encadenado, el primer sellado del estado del gate
 
@@ -2639,9 +2639,12 @@ class Keeper:
         self.totp_wait, self.totp_wait_why = True, "replaced"
         self._totp_sig, self.totp_saved = None, {}
         try:
-            self.accts = accounts.snapshot(held={}, prefer_held=True)
+            # los secretos, sin los de ese fichero; las cuentas, las que el gate ya tiene (comparadas con lo sellado)
+            snap = accounts.snapshot(held={}, prefer_held=True)
+            mine = self.accts.get("accounts") or {}
+            self.accts = {**self.accts, "secrets": {n: v for n, v in (snap.get("secrets") or {}).items() if n in mine}}
         except Exception:  # noqa: BLE001
-            self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
+            self.accts = {**self.accts, "secrets": {}}
         ev = {"at": time.time(), "action": "self_secrets_replaced", "file": TOTP_FILE}
         if hasattr(self, "events"):
             with self.lock:
@@ -2692,7 +2695,11 @@ class Keeper:
             return
         from arx import accounts
         try:
-            self.accts = accounts.snapshot(held=pending, prefer_held=True)
+            # los secretos de ese fichero para las cuentas que el gate ya tiene (comparadas con lo sellado): ninguna
+            # cuenta entra por aquí
+            snap = accounts.snapshot(held=pending, prefer_held=True)
+            mine = self.accts.get("accounts") or {}
+            self.accts = {**self.accts, "secrets": {n: v for n, v in (snap.get("secrets") or {}).items() if n in mine}}
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._totp_settle", _err)
         self._totp_sig, self.totp_saved = _totp_sig(pending), dict(pending)
@@ -5137,7 +5144,7 @@ class Keeper:
                           "what": [verdict], "by": None})
         self._mark_recheck = unsaved.get("state") if verdict == "unavailable" and unsaved and mark is None and \
             (not eps or self._kernel_says(unsaved, eps)) else None
-        unverifiable = verdict in ("forged", "gone", "previous", "rolled_back", "key_lost", "unavailable")
+        unverifiable = verdict in ("forged", "gone", "previous", "reinstalled", "rolled_back", "key_lost", "unavailable")
         # U1/U4: lo que el gate dejó sellado de la vez anterior. Que gobernaba con cuentas se cree aunque el estado no se
         # pueda comprobar (decirlo solo endurece); lo demás, solo de un estado bueno
         self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict, "missing": missing}
@@ -5177,7 +5184,7 @@ class Keeper:
         if isinstance(rl, dict):
             ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
             self.auth["sk_relearn"] = {str(k): v for k, v in rl.items() if k in ids}
-        if verdict in ("forged", "gone", "previous", "rolled_back", "key_lost"):
+        if verdict in ("forged", "gone", "previous", "reinstalled", "rolled_back", "key_lost"):
             # tmpleak5: sin los contadores de las llaves (R6 no los toma de un estado que no se puede comprobar), la
             # primera firma de una copia fijaría el suelo sin pedir nada: cada llave pide también el código esa vez
             self._relearn_keys()
