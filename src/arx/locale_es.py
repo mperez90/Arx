@@ -11682,4 +11682,8 @@ ES = {
         "nada que deshacer",
     "it had not been done":
         "no se había hecho",
+    "{unit}: it enabled it; created by {who} on {when}: only if you name it":
+        "{unit}: la activó; la creó {who} el {when}: solo si la nombras",
+    "someone before Arx":
+        "alguien antes de Arx",
 }
