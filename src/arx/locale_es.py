@@ -13489,4 +13489,6 @@ ES = {
         "Arx no sabe qué cuentas de este servidor son tuyas (ninguna ligada a tu cuenta de Arx). Si {name} no es tuya, añade  ajena  al final:  /contener {name} <código> ajena",
     "Usage: /contain <account> [<6-digit code> [notmine]]":
         "Uso: /contener <cuenta> [<código de 6 dígitos> [ajena]]",
+    "the last program that session ran before it went to root: never left out":
+        "el último programa que ejecutó esa sesión antes de pasar a root: nunca se deja fuera",
 }
