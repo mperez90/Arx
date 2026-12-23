@@ -233,7 +233,7 @@ and
 .B undo
 change one of them, checking the service and undoing it if it fails. off, apply and undo ask for an account.
 .TP
-.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | trust | reseal | modules ]"
+.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | trust | reseal | tpm\-sync | modules ]"
 Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or a window opened with an account, and
 where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for an account.
 A change to the accounts, the configuration, the mode or the pause with no account behind it is a critical alert, and

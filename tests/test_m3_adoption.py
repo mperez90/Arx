@@ -23,7 +23,13 @@ from arx.modules import baseline, guard  # noqa: E402
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 
 
-def _state_dir():
+def _state_dir(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -48,7 +54,7 @@ class MaturationDecision(unittest.TestCase):
     """La decisión ok/pending/no con la unidad y el binario inyectados (deterministas)."""
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def _d(self, finding, base=None, unit_ok=lambda u: "ok", strict=lambda p: "ok",
            starting_unit=lambda e: "pkg.service", now=NOW):
@@ -107,7 +113,7 @@ class StrictVerificationClosesHZ3(unittest.TestCase):
     """_pkg_file_strict: installed_only + intacto + confianza terminada; .deb local = no; pendiente = pending."""
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def test_local_deb_named_as_repo_is_not_ok(self):
         with mock.patch("arx.modules.provenance.package_of", return_value="nginx"), \
@@ -138,7 +144,7 @@ class StrictVerificationClosesHZ3(unittest.TestCase):
 class UnitOkRejectsTransientAndNonPackage(unittest.TestCase):
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def test_transient_unit_name_is_no(self):
         self.assertEqual(guard._unit_ok("run-r123.service"), "no")
@@ -159,7 +165,7 @@ class UnitExecAndTemplateChecks(unittest.TestCase):
     """HZ#M3-6 (Exec* de paquete) y HZ#M3-7 (nunca plantillas @)."""
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def test_a_template_instance_is_never_ok(self):
         self.assertEqual(guard._unit_ok("openvpn@client.service"), "no")
@@ -194,7 +200,7 @@ class InterpreterScriptsAndEnvFiles(unittest.TestCase):
     """HZ#M3-8 (el script de un intérprete) y HZ#M3-9 (EnvironmentFiles) también se verifican."""
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def test_an_interpreter_running_a_nonpackage_script_is_no(self):
         # ExecStart=/usr/bin/python3 /opt/evil.py: python3 es de paquete, pero el script no
@@ -232,7 +238,7 @@ class StartingUnitRequiresTheUnitsOwnBinary(unittest.TestCase):
     """HZ#M3-5: el exe debe ser el binario de ExecStart/MainPID de la unidad, no un descendiente."""
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def _with_proc(self, exe, unit, mainpid_exe, exec_bins):
         return [
@@ -265,7 +271,7 @@ class MonotonicWindow(unittest.TestCase):
     """HZ#M3-4: retrasar el reloj no reabre ni alarga la ventana."""
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def test_rewinding_the_clock_does_not_reopen_the_window(self):
         base = _sealed_base(days_ago=1)
@@ -281,7 +287,7 @@ class MonotonicWindow(unittest.TestCase):
 class MaturationPeriod(unittest.TestCase):
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def test_sealed_immature_stays_until_mature_within_7_days(self):
         self.assertTrue(baseline.in_maturation(_sealed_base(days_ago=2, immature=True, mature_log=False), now=NOW))
@@ -294,7 +300,7 @@ class MaturationPeriod(unittest.TestCase):
 class SweepStep(unittest.TestCase):
 
     def setUp(self):
-        _state_dir()
+        _state_dir(self)
 
     def test_ok_adopted_pending_retained_no_kept(self):
         base = _sealed_base()

@@ -25,7 +25,7 @@ from arx import runcmd  # noqa: E402
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 BOOT = NOW.timestamp() - 100000.0
-IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
+IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
@@ -36,7 +36,13 @@ IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "ma
        "samba"]                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -51,7 +57,7 @@ class Host(unittest.TestCase):
     SLICE = "systemctl show arx-maintenance.slice -p LoadState -p FragmentPath -p MemoryMax"
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import config, i18n
         from arx.modules import (baseline, canaries, dnsearly, doctor, fusefence, guard, hardening, mac, response,
                                  selinux, sensors, service)
@@ -683,7 +689,7 @@ class AlertsTests(Host):
 
 class NotifyRecordsItsResultsTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import notify
         self.n = notify
 
@@ -1168,7 +1174,7 @@ class DpkgLockTests(unittest.TestCase):
     """`_dpkg_busy` con un cerrojo real: dpkg y apt lo toman con fcntl, no con flock."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import doctor
         self.doc = doctor
         tmp = tempfile.mkdtemp()

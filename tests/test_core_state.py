@@ -15,7 +15,7 @@ from _core_fixture import PRO, _isolate, setUpModule, tearDownModule  # noqa: E4
 
 class LicenseTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import license as lic
         self.lic = lic
         lic.activate("K", "h", "o", "v", post=lambda u, p: {"id": "a1"})
@@ -75,7 +75,7 @@ class LicenseTests(unittest.TestCase):
 
 class RedactTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import config, redact
         self.config = config
         self.redact = redact
@@ -89,7 +89,7 @@ class RedactTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import config
         self.config = config
 
@@ -102,7 +102,10 @@ class ConfigTests(unittest.TestCase):
 
 class EngineTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
+        _isolate(self)
         from arx.engine import Engine, ProviderError
         self.Engine, self.ProviderError = Engine, ProviderError
         os.environ["ARX_OPENAI_API_KEY"] = "x"
@@ -129,7 +132,7 @@ class FleetTests(unittest.TestCase):
     BUS = "81882e82-5547-479a-a969-4ae6a514faed"
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import license as lic
         from arx.modules import fleet
         self.lic, self.fleet = lic, fleet
@@ -162,7 +165,7 @@ class FleetTests(unittest.TestCase):
 
 class StateIOTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import config
         self.config = config
 
@@ -198,7 +201,7 @@ class MetricsTests(unittest.TestCase):
     """La métrica pública: falsos positivos altos por host y día, sacada de lo ya registrado."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import metrics, response
         self.m, self.r = metrics, response
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -282,7 +285,7 @@ class RedactionTests(unittest.TestCase):
     LIC, ACT = "ARX-LIC-ABCDEF-123456", "act-9f8e7d6c5b"
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import config, license
         config.save_secrets({"anthropic": self.KEY, "telegram_token": self.TOKEN})
         license.save({"key": self.LIC, "activation_id": self.ACT})
@@ -320,7 +323,7 @@ class ForensicsTests(unittest.TestCase):
     """F16 (Core) — informe forense sellado (cadena de hash + HMAC), tamper-evident."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import forensics, response
         self.f = forensics
         self.r = response
@@ -436,7 +439,7 @@ class OldReportTests(unittest.TestCase):
     """Un informe sellado por una versión anterior es evidencia: no puede dejar de verificarse."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import forensics
         self.f = forensics
 

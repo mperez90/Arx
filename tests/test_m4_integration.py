@@ -26,7 +26,13 @@ from arx import i18n  # noqa: E402
 ORIGIN = "203.0.113.7"
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -123,7 +129,7 @@ class SealedIdentities(unittest.TestCase):
     """Las claves y CA que el `authorized_keys` SELLADO de una cuenta autoriza, y que siguen autorizando."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import integrity
         self.i = integrity
         self.home = os.path.join(self.d, "home", "ana")
@@ -219,7 +225,7 @@ class _Base:
     stub_session = True  # sin logind real: la búsqueda de la sesión se prueba aparte
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import guard, integrity, response, sensors
         self.g, self.i, self.r, self.s = guard, integrity, response, sensors
         self.home = os.path.join(self.d, "home", "ana")
@@ -559,7 +565,7 @@ class SessionOfALogin(_Base, unittest.TestCase):
 class AuthLogFindingsCarryTheirAccess(unittest.TestCase):
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(self.d, "auth.log")

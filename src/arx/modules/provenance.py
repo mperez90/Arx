@@ -347,6 +347,88 @@ def _trusted_yes_urls() -> list[str]:
     return urls
 
 
+# 0.1.2 (gatepin): arx-gate no lanza procesos (pkgdb.NO_PROCESSES). Lo que diría `apt-cache policy` de los paquetes que
+# le importan (los dueños de los ejecutables que pasan por el TPM, tpmusers) lo pregunta el guardián y se lo manda por el
+# socket (kcover_state). Habla de la versión instalada: en el gate vale mientras la lista de dpkg de ese paquete sea la
+# misma que cuando llegó (dpkg la reescribe al instalar otra versión: _pkg_mark); sin ella, TOLD_TTL_S
+TOLD_TTL_S = 3600.0
+TOLD_MAX = 64
+_told: dict = {"at": None, "pkgs": {}, "marks": {}}
+
+
+def _pkg_mark(pkg: str) -> list | None:
+    """Lo instalado de ese paquete, sin procesos: el fichero de su lista de dpkg ([nombre, inodo, mtime en ns, tamaño]),
+    mirado por fsworker. None si no está o no se puede mirar."""
+    from arx.modules import fsworker
+    found = fsworker.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(pkg) + ":*.list"), limit=8) or []
+    names = [pkg] + sorted(os.path.basename(p)[:-len(".list")] for p in found)
+    for name in names:
+        st = fsworker.stat(os.path.join(pkgdb.INFO_DIR, name + ".list"))
+        if isinstance(st, dict) and st.get("ino") is not None:
+            return [name, st["ino"], st.get("mtime_ns"), st.get("size")]
+    return None
+
+
+def tell_origins(pkgs: dict, marks: dict | None = None) -> None:
+    """En el gate: lo que dijo el guardián, {paquete: ¿la versión instalada la sirve un repositorio firmado?}. `marks`:
+    las de cuando se dijo (lo guardado en el estado del gate); sin ellas, las de ahora. Se suma a lo dicho antes (lo de
+    un paquete que no viene esta vez sigue valiendo mientras su lista de dpkg sea la misma): un guardián que a mitad de
+    una transacción no pudo preguntar por uno no borra lo que se sabía de él."""
+    got = {str(k): bool(v) for k, v in list((pkgs or {}).items())[:TOLD_MAX]
+           if isinstance(k, str) and isinstance(v, bool)}
+    new_marks = {k: (list(marks[k]) if isinstance(marks, dict) and isinstance(marks.get(k), list)
+                     else _pkg_mark(k)) for k in got}
+    keep = [k for k in _told["pkgs"] if k not in got][:max(0, TOLD_MAX - len(got))]
+    _told["pkgs"] = {**{k: _told["pkgs"][k] for k in keep}, **got}
+    _told["marks"] = {**{k: _told["marks"].get(k) for k in keep}, **new_marks}
+    _told["at"] = time.monotonic()
+
+
+def told_record() -> dict:
+    """Lo dicho, para guardarlo en el estado del gate."""
+    return {"pkgs": dict(_told["pkgs"]), "marks": {k: v for k, v in _told["marks"].items() if v is not None}}
+
+
+def restore_told(rec) -> None:
+    """Lo guardado por el gate anterior: solo los paquetes cuya lista de dpkg sigue siendo la misma."""
+    if not isinstance(rec, dict) or not isinstance(rec.get("pkgs"), dict) or not isinstance(rec.get("marks"), dict):
+        return
+    keep = {k: v for k, v in rec["pkgs"].items()
+            if isinstance(rec["marks"].get(k), list) and _pkg_mark(k) == list(rec["marks"][k])}
+    if keep:
+        tell_origins(keep, rec["marks"])
+
+
+def _told_origin(pkg: str) -> tuple[bool, str] | None:
+    at = _told["at"]
+    if at is None or pkg not in _told["pkgs"]:
+        return None
+    mark = _told["marks"].get(pkg)
+    if mark is not None:
+        if _pkg_mark(pkg) != mark:
+            return None              # otra versión instalada desde que lo dijo: hasta que lo vuelva a decir, no se sabe
+    elif not 0 <= time.monotonic() - at <= TOLD_TTL_S:
+        return None
+    if _told["pkgs"][pkg]:
+        return True, tr("served by a signed repository (as Arx's guardian found)")
+    return False, tr("the installed version is not served by a signed repository")
+
+
+def origin_unknown(pkg: str) -> bool:
+    """En el gate: ¿todavía no se sabe si la versión instalada la sirve un repositorio firmado? (ni el sello de pkgseal
+    ni el guardián lo han dicho para la versión de ahora)"""
+    if not pkgdb.NO_PROCESSES or pkgdb.backend() == "rpm":
+        return False
+    try:
+        from arx.modules import pkgseal
+        sealed = pkgseal.origin(pkg)
+    except Exception:  # noqa: BLE001
+        sealed = None
+    if sealed in ("signed", "launchpad", "mismatch", "local"):
+        return False
+    return _told_origin(pkg.partition(":")[0]) is None
+
+
 def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     """¿El paquete instalado vino de un repositorio firmado? (sí/no, de dónde).
 
@@ -380,9 +462,12 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     if sealed == "local" and installed_only:
         return False, tr("the installed version is not served by a signed repository")
     if pkgdb.NO_PROCESSES:
-        # H18 (campo rc3): el gate no lanza procesos (ni `apt-cache policy`): lo que no verificó aún el sello de los
-        # paquetes (lo hace el guardián, en segundo plano) no cuenta todavía como firmado; se vuelve a preguntar después
-        return False, tr("not verified against the signature yet (the guard does it in the background)")
+        # H18 (campo rc3): el gate no lanza procesos (ni `apt-cache policy`). Lo que dijo el guardián (tell_origins)
+        # vale; si no ha dicho nada y el sello de los paquetes (lo hace el guardián, en segundo plano) aún no lo
+        # verificó, no cuenta todavía como firmado. No se guarda en caché: la vez siguiente puede saberse
+        told = _told_origin(pkg.partition(":")[0]) if installed_only else None
+        return told if told is not None else \
+            (False, tr("not verified against the signature yet (the guard does it in the background)"))
     # «local» sin installed_only: que el índice ya no liste la versión instalada (salió una más nueva) no la hace suelta
     # (B43); lo decide la tabla de apt como siempre (lo vio el laboratorio de CI con un openssh-server sin actualizar)
 
