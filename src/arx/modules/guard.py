@@ -102,7 +102,7 @@ LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
     "canary", "log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
-    "uid0_account", "ptrace_attach", "gate_denied", "gate_avalanche", "sigma", "log_injection", "block_decisions",
+    "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
     "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
     # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
@@ -1316,7 +1316,7 @@ _ADMIN_FILES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
 # corre en su propio hilo (el barrido solo le avisa) y `sudo -l` es el último recurso: antes, los grupos (getgrouplist)
 # y lo que nombra /etc/sudoers*; y como mucho GATE_SUDO_PER_HOUR por hora. Sin respuesta, «sí administra» (el gate
 # nunca deniega a quien quizá administra).
-GATE_SUDO_PER_HOUR = 30
+GATE_SUDO_PER_HOUR = 60   # un cambio en passwd, group o sudoers pregunta dos veces: al verlo y ya asentado (statsig)
 _SUDOERS = ("/etc/sudoers", "/etc/sudoers.d")
 _sudoers_cache: dict = {"sig": None, "names": frozenset()}
 _sudo_runs: list[float] = []
@@ -1345,8 +1345,7 @@ def _sudoers_names() -> frozenset:
     sig = []
     for f in files:
         try:
-            st = os.stat(f)
-            sig.append((f, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            sig.append((f, statsig.settling(os.stat(f))))
         except OSError:
             continue
     sig = tuple(sig)
@@ -1495,20 +1494,15 @@ def _gate_admins_compute(now: float | None = None) -> bool:
     from arx.modules import gate
     now = time.monotonic() if now is None else now
     st = _gate_admins_state
-    sig = []
-    for p in _ADMIN_FILES:
-        try:
-            sig.append(os.stat(p).st_mtime_ns)
-        except OSError:
-            sig.append(None)
-    if tuple(sig) != st["sig"] or now - st["at"] >= GATE_ADMINS_EVERY_S:
+    sig = tuple(statsig.settling_at(p) for p in _ADMIN_FILES)
+    if sig != st["sig"] or now - st["at"] >= GATE_ADMINS_EVERY_S:
         base = set()
         for name in response._admin_accounts():
             try:
                 base.add(pwd.getpwnam(name).pw_uid)
             except KeyError:
                 continue
-        st.update(base=base, at=now, sig=tuple(sig), seen={})
+        st.update(base=base, at=now, sig=sig, seen={})
     active = set()
     try:
         for entry in os.listdir("/sys/fs/cgroup/user.slice"):

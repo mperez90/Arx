@@ -3242,7 +3242,16 @@ container whose image you marked as immutable, **anything the image did not brin
 anywhere it watches. An account without administration is one that is not root, not in `sudo`, `wheel` or `admin`
 and gets nothing from sudoers: an employee's account, an application's shell account, the account a bot guessed the
 password of. The guard works that out (groups and sudoers, LDAP or SSSD accounts included as soon as they log in)
-and the gate only reads the result. **Administrators' sessions (root, sudo,
+and the gate only reads the result. A service is one wherever it runs: in `system.slice`, in the slice of its template
+or in one of its own (`Slice=web.slice`), and so it is for who opens the sensitive files, below. Those in a slice of
+their own have a learning week since 0.1.2, if the gate was already preventing: 7 days of the server running, whatever
+its clock says, in which what they run from a writable place runs. What only root could have put there (the file and
+every directory above it belong to root and nobody else can write to them) is learned and keeps running. Anything else,
+such as a program in `/tmp` or in a directory the service writes to, is a high finding and waits for you: accept it
+with `sudo arx accept <id>`, or with the `arx gate allow` line that `sudo arx gate` prints next to the date. When the
+week ends, what nobody accepted is denied. A malicious hash is always denied. In `--unit`, a name is the unit of this
+server; a unit of a system that runs inside it (LXC, nspawn) is written with the path of its cgroup, for example
+`--unit lxc.payload.web/system.slice/app.service`. **Administrators' sessions (root, sudo,
 wheel) are never in the way.** A denial is a high finding ("blocked before it ran"), with the service or the account
 that tried; in observe mode, a low one ("the gate would have blocked"). For an account it is also a step of its
 story (section 10.1): right after a login from a new place, with a key just added, it confirms an intrusion and the
@@ -3519,7 +3528,8 @@ sudo arx protect off             # turn it off (account)
 With self-protection on, the limits of Arx's units (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) are the ones
 they declare, or the ones an account accepted with `arx protect limits`: systemd only applies other values with the
 window of an account, a drop-in Arx did not put is removed, and a limit on the slice above (system.slice) lower than
-what Arx needs is put back. Each of these is a critical alert.
+what Arx needs is put back. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
+has a floor below which they are not accepted (what it needs to do its work, and never below what it uses now).
 
 An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
 

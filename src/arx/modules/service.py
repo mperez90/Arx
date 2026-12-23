@@ -333,9 +333,6 @@ TasksMax=64
 """
 
 
-GATE_CGROUP_PROCS = "/sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs"
-
-
 def revive_unit_text() -> str:
     """Solo si quedó en fallo (el guardián o el gate): una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
     escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
@@ -343,7 +340,6 @@ def revive_unit_text() -> str:
     falla (warning o más) sigue saliendo, y el arranque de arx.service lo escribe su propia unidad. `SyslogLevel=warning`:
     lo que escriba systemctl si reanimar falla llega como aviso y no lo calla ese tope (B6 de la revisión)."""
     systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
-    sh = runcmd.tool("sh") or "/bin/sh"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
 # Only order (see arx.service): when its timer starts it, it pulls in nothing else.
@@ -356,12 +352,12 @@ Before=shutdown.target
 Type=oneshot
 LogLevelMax=notice
 SyslogLevel=warning
-# The guard and the gate (the gate may not be installed: its lines may fail without stopping the rest). The gate only
-# if no process is left in its cgroup: one that refused its stop keeps running there, and another would leave at once.
+# The guard and the gate (the gate may not be installed: its lines may fail without stopping the rest). A second gate
+# leaves by itself, as a success, if one that refused its stop still holds the socket.
 ExecCondition={systemctl} is-failed -q arx.service arx-gate.service
 ExecStart=-{systemctl} reset-failed arx-gate.service
 ExecStart={systemctl} reset-failed arx.service
-ExecStart=-{sh} -c 'grep -q . {GATE_CGROUP_PROCS} 2>/dev/null || exec {systemctl} start arx-gate.service'
+ExecStart=-{systemctl} start arx-gate.service
 ExecStart={systemctl} start arx.service
 """
 
@@ -1425,8 +1421,10 @@ def _own_dropin(path: str) -> bool:
     if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
         # los topes que aceptó una cuenta (arx protect limits), con el contenido que guarda el gate
         unit = os.path.basename(os.path.dirname(path))[:-2]
-        st = selfprotect.ask_gate({"op": "status"}) or {}
-        return selfprotect.own_limits_dropin(unit, selfprotect.clean_unit_limits(st.get("unit_limits")), path)
+        accepted = selfprotect.accepted_limits(selfprotect.ask_gate({"op": "status"}))
+        if accepted is None:   # F1-b: sin respuesta del gate ni nada recordado: se juzga cuando conteste
+            return selfprotect.plausible_limits(unit, path) is not None
+        return selfprotect.own_limits_dropin(unit, accepted, path)
     if path not in own:
         return False
     try:

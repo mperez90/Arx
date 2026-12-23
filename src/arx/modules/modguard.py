@@ -607,11 +607,7 @@ class ModGuard:
         return out
 
     def close(self) -> None:
-        for fd in reversed(self.fds + [x for x in getattr(self, "links", []) if x not in self.fds]):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        b.close_fds(self.fds, links=getattr(self, "links", []))
         self.fds, self.links = [], []
 
 

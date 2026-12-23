@@ -54,6 +54,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("the gate denied the exec; the service that tried deserves a look (arx explain)")),
     "gate_would_deny": (0, N_("log (the gate is observing)"), True,
                         N_("in prevent mode this would have been denied; if it is legitimate: arx gate allow")),
+    "gate_pending": (0, N_("it ran, and it waits for you: alert"), True,
+                     N_("a service in its first week ran something that not only root could put there; it is blocked after that "
+                        "week unless you accept it")),
     "gate_avalanche": (0, N_("log and alert"), True,
                        N_("too many denials in a minute: the gate went back to observing so it breaks nothing")),
     "integrity": (2, N_("revert the critical file to a known good copy"), True,

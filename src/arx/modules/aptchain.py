@@ -39,6 +39,7 @@ import urllib.request
 import zlib
 
 from arx import config, openpgp
+from arx.modules import statsig
 from arx.textio import textlines
 
 LISTS = "/var/lib/apt/lists"
@@ -196,12 +197,12 @@ def keyring_fprs(path: str) -> list[str]:
 
 
 def keyring_certs(path: str, want: set | None = None) -> list[openpgp.Cert]:
-    """Las llaves de un llavero, con caché por (ruta, inodo, tamaño, mtime) (revisión M4: leerlo en cada pasada era
+    """Las llaves de un llavero, con caché por la firma del fichero (statsig.settling) (revisión M4: leerlo en cada pasada era
     criptografía de más; uno inflado, media hora de CPU). `want`: solo esas huellas."""
     try:
         with open(path, "rb") as fh:
             st = os.fstat(fh.fileno())
-            key = (path, st.st_ino, st.st_size, st.st_mtime_ns, tuple(sorted(want)) if want is not None else None)
+            key = (path, statsig.settling(st), tuple(sorted(want)) if want is not None else None)
             hit = _keyring_cache.get(key)
             if hit is not None:
                 return list(hit)

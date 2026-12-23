@@ -3285,7 +3285,16 @@ contenedor cuya imagen marcaste como inmutable, **lo que no traía la imagen**; 
 cualquier sitio vigilado. Una cuenta sin administración es la que no es root, no está en `sudo`, `wheel` ni `admin` y
 no recibe nada de sudoers: la de un empleado, la cuenta con shell de una aplicación, la cuenta cuya contraseña adivinó
 un bot. Lo calcula el guardián (grupos y sudoers, también las cuentas de LDAP o SSSD en cuanto entran) y el gate solo
-lee el resultado. **Las sesiones de administración (root, sudo,
+lee el resultado. Un servicio lo es esté en `system.slice`, en el slice de su plantilla o en uno propio
+(`Slice=web.slice`), y también cuenta para quién abre los ficheros sensibles, más abajo. Los de un slice propio tienen
+su semana de aprendizaje desde 0.1.2, si el gate ya impedía: 7 días del servidor encendido, diga lo que diga su reloj,
+en los que corre lo que ejecuten desde un sitio escribible. Lo que solo root pudo dejar ahí (el fichero y todos los
+directorios de encima son de root y nadie más puede escribir en ellos) se aprende y sigue corriendo. Lo demás, como un
+programa de `/tmp` o de un directorio donde escribe el servicio, es un hallazgo alto y espera por ti: acéptalo con
+`sudo arx accept <id>`, o con la línea `arx gate allow` que `sudo arx gate` enseña junto a la fecha. Al acabar la
+semana, lo que nadie aceptó se deniega. Un hash malicioso se deniega siempre. En `--unit`, un nombre es la unidad de
+este servidor; la de un sistema que corre dentro (LXC, nspawn) se escribe con la ruta de su cgroup, por ejemplo
+`--unit lxc.payload.web/system.slice/app.service`. **Las sesiones de administración (root, sudo,
 wheel) nunca estorban.** Una denegación es un hallazgo alto («bloqueado antes de correr»), con el servicio o la cuenta
 que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»). En una cuenta es además un paso de su
 historia (sección 10.1): justo después de entrar desde un sitio nuevo, con una llave recién puesta, confirma una
@@ -3572,7 +3581,9 @@ sudo arx protect off             # apagarla (cuenta)
 Con la autoprotección encendida, los topes de las unidades de Arx (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) son
 los que declaran, o los que aceptó una cuenta con `arx protect limits`: systemd solo aplica otros con la ventana de una
 cuenta, un drop-in que Arx no puso se quita, y un tope del slice de encima (system.slice) más bajo de lo que necesita
-Arx se repone. Cada una de esas cosas es un aviso crítico.
+Arx se repone. Cada una de esas cosas es un aviso crítico. Aceptar otros topes necesita cuentas de Arx, y cada unidad
+tiene un suelo por debajo del cual no se aceptan (lo que necesita para hacer su trabajo, y nunca menos de lo que ocupa
+ahora).
 
 Un intruso con root para primero al guardián. Con la autoprotección encendida, tiene tres paredes delante:
 

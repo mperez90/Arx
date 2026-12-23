@@ -4013,6 +4013,27 @@ ES = {
         '  directorios    {n} marcados uno a uno',
     '  not marked     {f}':
         '  sin marcar     {f}',
+    "  learning       until {date}, the services outside system.slice: {n} learned, {p} waiting for you":
+        "  aprendiendo    hasta el {date}, los servicios de fuera de system.slice: {n} aprendidas, {p} esperan por ti",
+    "  waiting        they run until {date}; to keep them:":
+        "  en espera      corren hasta el {date}; para que sigan:",
+    "it ran, and it waits for you: alert": "corrió, y espera por ti: aviso",
+    "a service in its first week ran something that not only root could put there; it is blocked after that week unless you "
+    "accept it":
+        "un servicio en su primera semana ejecutó algo que no solo root pudo dejar ahí; pasada esa semana se bloquea si no lo "
+        "aceptas",
+    "{who} runs more than {n} different programs from places where not only root can write; from {day} on they are blocked "
+    "unless you allow them (the last one: {path})":
+        "{who} ejecuta más de {n} programas distintos desde sitios donde no solo escribe root; desde el {day} se bloquean si no "
+        "los permites (el último: {path})",
+    "if they are yours, allow them with a pattern: arx gate allow '/path/*/name' --unit {unit}":
+        "si son tuyos, permítelos con un patrón: arx gate allow '/ruta/*/nombre' --unit {unit}",
+    "{who} ran {path}, from a place where not only root can write; from {day} on it is blocked unless you accept it":
+        "{who} ejecutó {path}, desde un sitio donde no solo escribe root; desde el {day} se bloquea si no lo aceptas",
+    "in its first week Arx lets it run and learns what only root could put there; this waits for you. If it is yours: arx "
+    "accept, or arx gate allow {path} --unit {unit}":
+        "en su primera semana Arx lo deja correr y aprende lo que solo root pudo dejar ahí; esto espera por ti. Si es tuyo: arx "
+        "accept, o arx gate allow {path} --unit {unit}",
     '  would deny     {n} habit(s) in the last {d} days (arx gate log; arx gate allow …)':
         '  denegaría      {n} costumbre(s) en los últimos {d} días (arx gate log; arx gate allow …)',
     'The gate is already on ({mode}).':
@@ -11053,4 +11074,53 @@ ES = {
         "telegram: la dirección de la API del bot es http://: el token del bot y cada aviso viajan sin cifrar",
     "give notify.telegram_api an https:// address in the Arx configuration, or remove it to use api.telegram.org":
         "pon una dirección https:// en notify.telegram_api de la configuración de Arx, o quítala para usar api.telegram.org",
+    # rev-integra (S1)
+    "secrets.json brings code secrets for {accounts} that are not the ones Arx's gate sealed: the gate does not take "
+    "them, and those accounts' codes do not work":
+        "secrets.json trae secretos de códigos para {accounts} que no son los que selló el gate de Arx: el gate no los "
+        "toma, y los códigos de esas cuentas no valen",
+    "someone put them there while Arx was not running: whoever writes them would decide those accounts' codes.":
+        "alguien los puso con Arx parado: quien los escribe decidiría los códigos de esas cuentas.",
+    "Arx's gate does not take the code secrets that secrets.json brings for {accounts}: its own sealed state does not "
+    "check out, so nothing tells they are the accounts' own":
+        "el gate de Arx no toma los secretos de códigos que trae secrets.json para {accounts}: su propio estado sellado "
+        "no se puede comprobar, así que nada dice que sean los de esas cuentas",
+    "with its state and those secrets both put there while Arx was not running, whoever did it would decide the "
+    "accounts' codes.":
+        "con su estado y esos secretos puestos con Arx parado, quien lo hizo decidiría los códigos de las cuentas.",
+    "the secrets file of the Arx accounts' codes is gone, and Arx's gate had sealed it: the codes of {accounts} do not "
+    "work, and the gate does not take others for them from secrets.json":
+        "el fichero de los secretos de los códigos de las cuentas de Arx ya no está, y el gate de Arx lo había sellado: "
+        "los códigos de {accounts} no valen, y el gate no toma otros para ellas de secrets.json",
+    "someone deleted it while Arx was not running.":
+        "alguien lo borró con Arx parado.",
+    "the accounts' code secrets are guarded in the kernel; the previous gate, already out of its set as it left, "
+    "tried to open them {n} time(s) and the kernel refused it":
+        "los secretos de los códigos de las cuentas están guardados en el núcleo; el gate anterior, ya fuera de su "
+        "conjunto al irse, intentó abrirlos {n} vez/veces y el núcleo se lo negó",
+    "if it repeats, look at  journalctl -u arx-gate  around the last restart":
+        "si se repite, mira  journalctl -u arx-gate  en torno al último reinicio",
+    # rev-integra (N4)
+    "Arx's gate cannot open yet the key of the secrets of the accounts' codes: the TPM did not answer when it asked "
+    "(busy or still starting); it asks again every few seconds":
+        "el gate de Arx aún no puede abrir la llave de los secretos de los códigos de las cuentas: el TPM no contestó "
+        "cuando la pidió (ocupado o arrancando); vuelve a pedirla cada pocos segundos",
+    "while this lasts nobody can use an Arx account's code. If it goes on, look at who holds the TPM:  arx doctor":
+        "mientras dure, nadie puede usar el código de una cuenta de Arx. Si sigue, mira quién tiene el TPM:  arx doctor",
+    "  code secrets   their key waits for the TPM, which did not answer (busy or still starting): the gate asks again "
+    "every few seconds (meanwhile no account code can be checked)":
+        "  secretos TOTP   su llave espera al TPM, que no contestó (ocupado o arrancando): el gate la vuelve a pedir cada "
+        "pocos segundos (mientras, no se puede comprobar el código de ninguna cuenta)",
+    "Those limits are not valid for {unit} ({why}): memory at least {mem}M, tasks at least {tasks}, and never below "
+    "what it uses now.":
+        "Esos topes no valen para {unit} ({why}): la memoria, al menos {mem}M, las tareas, al menos {tasks}, y nunca por "
+        "debajo de lo que ocupa ahora.",
+    "the gate did not take the limits kept for {units}: they are below what those units need; they keep the ones "
+    "their unit declares":
+        "el gate no tomó los topes guardados para {units}: están por debajo de lo que necesitan esas unidades; se quedan "
+        "con los que declara su unidad",
+    "only arx protect limits writes them, and it never accepts them that low: look at who wrote the gate's state":
+        "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
+    " (done without an answer from the gate)":
+        " (hecho sin respuesta del gate)",
 }
