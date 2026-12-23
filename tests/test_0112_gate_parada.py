@@ -869,6 +869,22 @@ class TheSlicesAbove(_Env):
         held.close()
         self.assertEqual(held.keep(floor), [])
 
+    def test_it_writes_first_and_does_the_expensive_part_after(self):
+        import threading
+        from arx.modules import gate
+        order = []
+        held = gate.HeldSliceLimits("/nonexistent")
+        held.in_unit, held.floor = True, {"memory.high": 1 << 30}
+        held.keep = lambda floor, skip: order.append(("keep", floor)) or ["system.slice/memory.high=8388608"]
+        held.refresh = lambda accepted: order.append(("refresh", accepted))
+        k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[],
+                            auth={})
+        with mock.patch.object(gate, "keep_own_limits", lambda *a, **kw: order.append(("own",)) or []), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.fail("no abre nada en la vuelta")):
+            gate._keep_limits(k, held)
+        self.assertEqual([x[0] for x in order], ["keep", "refresh", "own"])
+        self.assertEqual([e["action"] for e in k.events], ["self_slice_limits_restored"])
+
     def test_what_kubelet_writes_is_left(self):
         root, sl, unit = self.cg()
         with open(os.path.join(sl, "memory.max"), "w") as f:

@@ -2375,10 +2375,17 @@ class HeldSliceLimits:
     le cuesta al gate un frenazo del núcleo)."""
 
     NAMES = ("memory.high", "memory.max", "pids.max")
+    REFRESH_S = 60.0
 
     def __init__(self, root: str | None = None):
         from arx.modules import selfprotect
         self.fds: dict = {}
+        # lo que pide abrir ficheros o recorrer /proc (lo que necesita Arx, si kubelet escribe los topes, si este
+        # proceso está en su unidad) se calcula aparte, después de reponer: nunca antes de escribir
+        self.floor: dict = {}
+        self.skip: set = set()
+        self.in_unit: bool | None = None
+        self.at = float("-inf")
         for d in selfprotect._slices_above(root or selfprotect.CGROUP):
             for name in self.NAMES:
                 try:
@@ -2405,6 +2412,19 @@ class HeldSliceLimits:
             out.append(f"{slice_}/{name}={cur.decode()}")
         return out
 
+    def refresh(self, accepted: dict, now: float | None = None) -> None:
+        """Lo caro, como mucho cada REFRESH_S (o cuando cambian los topes aceptados)."""
+        from arx.modules import selfprotect
+        now = time.monotonic() if now is None else now
+        key = json.dumps(accepted, sort_keys=True, default=str)
+        if self.in_unit is None:
+            self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
+        if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
+            return
+        self._key, self.at = key, now
+        self.floor = selfprotect.arx_floor(accepted)
+        self.skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+
     def close(self) -> None:
         for fd in self.fds.values():
             with contextlib.suppress(OSError):
@@ -2417,14 +2437,18 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
     ya abiertos, `held`) y los topes y el OOM que declara su unidad (keep_own_limits), y lo repuesto, a sus avisos."""
     from arx.modules import selfprotect
     if not selfprotect.settings(getattr(keeper, "cfg", None))["enabled"] or \
-            getattr(keeper, "unlocked_until", 0.0) > time.time() or \
-            selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+            getattr(keeper, "unlocked_until", 0.0) > time.time():
         return []
     accepted = (getattr(keeper, "auth", None) or {}).get("unit_limits") or {}
     if held is not None:
-        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
-        above = held.keep(_floor(accepted), skip)
+        # lo primero, sin abrir nada: con lo calculado en la vuelta anterior
+        above = held.keep(held.floor, held.skip) if held.in_unit else []
+        held.refresh(accepted)
+        if not held.in_unit:
+            return []
     else:
+        if selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+            return []
         above = selfprotect.keep_slices(_floor(accepted), control_roots=())[1]
     restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")))
     if restored or above:
@@ -2459,6 +2483,8 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
     def loop():
         held = HeldSliceLimits()
+        with contextlib.suppress(Exception):
+            held.refresh((getattr(keeper, "auth", None) or {}).get("unit_limits") or {})
         try:
             while not stop.wait(LIMITS_EVERY_S):
                 try:
