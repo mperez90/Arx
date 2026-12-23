@@ -295,7 +295,9 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
                         files[e.path] = [st.st_uid, st.st_ino]
                         continue
                 files[e.path] = [st.st_uid, st.st_ino]
-                if seeded and st.st_uid in uids:   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h
+                if seeded:   # 0.1.3 (F2): a new script in a web root, whoever wrote it, for the action log
+                    _note_new(e.path, st)
+                if seeded and st.st_uid in uids:   # 0.1.3 (F2) arriba · 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h
                     _fresh(e.path, signature(e.path, root))   # sin firma de webshell no se actúa (S5)
                 if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
                     if (f := _finding(e.path, root)) is not None:
@@ -308,6 +310,21 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
         dirty = dirty or bool(changed) or len(dirs) != len(prev.get("dirs") or {})
     if dirty:
         config.write_json(_state_path(), new_state, soft=True)
+    return out
+
+
+NEW_MAX = 256
+_new: list[dict] = []
+
+
+def _note_new(path: str, st: os.stat_result) -> None:
+    _new.append({"path": path, "uid": st.st_uid, "ino": st.st_ino, "dev": st.st_dev, "t": st.st_mtime})
+    del _new[:-NEW_MAX]
+
+
+def take_new() -> list[dict]:
+    """0.1.3 (F2): the scripts that appeared in a web root since the last call (the action log takes them)."""
+    out, _new[:] = list(_new), []
     return out
 
 

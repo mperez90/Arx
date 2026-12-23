@@ -776,6 +776,22 @@ class PortsAndContainers(Isolated):
         self.assertEqual((got[0]["loginuid"], got[0]["ses"], got[0]["proto"]), (1000, 3, "tcp"))
         self.assertEqual(portwatch.take_actions(), [])
 
+    def test_a_new_script_in_a_web_root(self):
+        from arx.modules import webroots
+        root = os.path.join(self.d, "www")
+        os.makedirs(root)
+        webroots.take_new()                         # what other tests left
+        webroots.scan([root], uids={33})            # the first look only seeds
+        p = os.path.join(root, "x.php")
+        Path(p).write_text("<?php echo 1;")
+        os.utime(root, ns=(time.time_ns() + 10 ** 9, time.time_ns() + 10 ** 9))
+        webroots.scan([root], uids={33})
+        out = []
+        actionlog._from_webroots({}, time.time(), out)
+        self.assertEqual((out[0]["what"], out[0]["object"]["path"], out[0]["certainty"]), ("file_create", p, "weak"))
+        self.assertEqual(out[0]["object"]["sha256_after"], hashlib.sha256(b"<?php echo 1;").hexdigest())
+        self.assertEqual(webroots.take_new(), [])
+
     def test_a_new_container_after_a_docker_run_of_that_name(self):
         root = os.path.join(self.d, "r")
         cid = "a" * 64
@@ -838,7 +854,7 @@ class Attribution(Isolated):
         empty = lambda st, now, out: None  # noqa: E731
         with mock.patch.multiple(actionlog, _from_execs=src, _from_audit=empty, _from_dpkg=empty,
                                  _from_files=empty, _from_accounts=empty, _from_ports=empty,
-                                 _from_containers=empty), \
+                                 _from_containers=empty, _from_webroots=empty), \
                 mock.patch.object(actionlog, "_gate_windows", return_value=[]):
             got = actionlog.collect({}, now=T0)
             self.assertEqual(got, [])
@@ -854,7 +870,8 @@ class Attribution(Isolated):
             out.append(self.act(t=now))
         empty = lambda st, now, out: None  # noqa: E731
         with mock.patch.multiple(actionlog, _from_execs=bad, _from_audit=src, _from_dpkg=empty, _from_files=empty,
-                                 _from_accounts=empty, _from_ports=empty, _from_containers=empty), \
+                                 _from_accounts=empty, _from_ports=empty, _from_containers=empty,
+                                 _from_webroots=empty), \
                 mock.patch.object(actionlog, "_gate_windows", return_value=[]):
             actionlog.collect({}, now=T0)
         self.assertEqual(len(actionlog.read("alice")), 1)
@@ -863,7 +880,7 @@ class Attribution(Isolated):
         empty = lambda st, now, out: None  # noqa: E731
         with mock.patch.multiple(actionlog, _from_execs=empty, _from_audit=empty, _from_dpkg=empty,
                                  _from_files=empty, _from_accounts=empty, _from_ports=empty,
-                                 _from_containers=empty):
+                                 _from_containers=empty, _from_webroots=empty):
             actionlog.collect({}, now=T0)
             sig = actionlog._file_sig(actionlog._state_path())
             with mock.patch.object(config, "write_json", wraps=config.write_json) as wj:
@@ -877,7 +894,8 @@ class Attribution(Isolated):
         empty = lambda st, now, out: None  # noqa: E731
         import errno
         with mock.patch.multiple(actionlog, _from_execs=src, _from_audit=empty, _from_dpkg=empty, _from_files=empty,
-                                 _from_accounts=empty, _from_ports=empty, _from_containers=empty), \
+                                 _from_accounts=empty, _from_ports=empty, _from_containers=empty,
+                                 _from_webroots=empty), \
                 mock.patch.object(actionlog, "_gate_windows", return_value=[]):
             actionlog.collect({}, now=T0)
             with mock.patch.object(logchain, "_write_all", side_effect=OSError(errno.ENOSPC, "full")):
@@ -920,7 +938,7 @@ class Attribution(Isolated):
         empty = lambda st, now, out: None  # noqa: E731
         with mock.patch.multiple(actionlog, _from_execs=many, _from_audit=empty, _from_dpkg=empty,
                                  _from_files=empty, _from_accounts=empty, _from_ports=empty,
-                                 _from_containers=empty), mock.patch.object(actionlog, "PER_SWEEP_MAX", 10), \
+                                 _from_containers=empty, _from_webroots=empty), mock.patch.object(actionlog, "PER_SWEEP_MAX", 10), \
                 mock.patch.object(actionlog, "_gate_windows", return_value=[]):
             actionlog.collect({}, now=T0)
         lines = self.lines()
