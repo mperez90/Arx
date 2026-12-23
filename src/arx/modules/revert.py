@@ -95,7 +95,7 @@ def _exists(path: str) -> bool:
 def _pkg_version(package: str) -> str | None:
     from arx.modules import pkgdb
     try:
-        return pkgdb.installed_version(package)
+        return pkgdb.installed_versions().get(package)
     except Exception:  # noqa: BLE001
         return None
 
