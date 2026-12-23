@@ -104,14 +104,14 @@ def author(pid: int, name: str, proc: str = "/proc") -> dict:
     except OSError:   # ya terminó
         pass
     cg = next((ln[3:].strip("/") for ln in textlines(read("cgroup")) if ln.startswith("0::")), "")
-    if not cg:   # ya terminó: el de su exec, si era de un servicio
-        cg = (execfanwatch.recent(pid) or {}).get("unit") or ""
+    if not cg:   # ya terminó: donde hizo su exec
+        cg = execfanwatch.recent(pid) or ""
     if cg:
         out["cgroup"] = cg
         m = re.search(r"([^/]+\.(?:service|scope))(?:/|$)", cg)
         if m:
             out["unit"] = m.group(1)
-    uid = read("loginuid").strip()
+    uid = read("loginuid").strip() or (re.match(r"user\.slice/user-(\d+)\.slice/", cg) or ("", ""))[1]
     if uid.isdigit() and int(uid) != 0xFFFFFFFF:
         from arx.modules import egress
         out["user"] = egress.account(int(uid))
@@ -378,11 +378,15 @@ def findings(ran_by=None) -> list[dict]:
     else:
         detail = tr("{who} removed Arx's nftables table: the guard puts it back", who=by)
     calm = unit and len(events) <= RELOADS   # recargarlo es normal; sin parar, no
+    # la huella dice quién y cómo quedó: un servicio que no para, un proceso suelto del que solo se sabe el nombre y un corte que
+    # aún falta son avisos distintos
+    key = unit or ",".join(sorted({w.get("user") or w["name"] for e in events for w in e["who"]}))
+    key += (", busy" if unit and not calm else "") + (", pending" if left else "")
     out = [{"sev": "info" if calm and not left else "high", "kind": "table_emptied", "detail": detail,
             "why": tr("reloading the host firewall empties every table, also Arx's: nothing to do") if calm else
             tr("touching Arx's rules needs root and leaves the watched services without their cut; if it was not you or your "
                "firewall tool, look at that session"),
             "target": {"by": who[:4], "times": len(events), "services": services[:32], "left": left[:32],
                        **({"unit": unit} if calm else {})},
-            "fp_key": f"table_emptied|{calm or ','.join(sorted({w.get('user') or w['name'] for e in events for w in e['who']}))}"}]
+            "fp_key": f"table_emptied|{key}"}]
     return out + profile.opened_outside(services)

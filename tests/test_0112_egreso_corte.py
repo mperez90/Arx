@@ -477,6 +477,13 @@ class Repairs(unittest.TestCase):
         self.assertEqual(self.told([unit], times=2)["sev"], "info")                            # `restart`: para y arranca
         f = self.told([unit], times=tablewatch.RELOADS + 1)                                    # sin parar, ya no es una recarga
         self.assertEqual((f["sev"], "unit" in f["target"]), ("high", False))
+        # y no es el mismo aviso que el de un proceso suelto que se llama igual
+        other = self.told([{"pid": 9, "name": "nft"}], ran_by=lambda pids: None)
+        self.assertEqual({f["fp_key"], other["fp_key"]}, {"table_emptied|nftables.service, busy", "table_emptied|nft"})
+        self.assertEqual(self.told([unit])["fp_key"], "table_emptied|nftables.service")
+        self.back, self.loose = False, [WEB]
+        f = self.told([unit])
+        self.assertEqual((f["sev"], f["fp_key"]), ("high", "table_emptied|nftables.service, pending"))
 
     def test_anyone_else_is_a_high_alert_with_a_name(self):
         f = self.told([{"pid": 9, "name": "nft", "user": "ana", "unit": "session-3.scope", "parent": "bash", "cgroup": "user.slice/x"}])
@@ -555,6 +562,38 @@ class Repairs(unittest.TestCase):
             self.assertEqual(tablewatch.author(77, "nft", "/no-esta"), {"pid": 77, "name": "nft", "cgroup": "system.slice/nftables.service",
                                                                         "unit": "nftables.service"})
             self.assertEqual(tablewatch.author(78, "nft", "/no-esta"), {"pid": 78, "name": "nft"})     # el pid ya puede ser de otro
+
+    def test_who_already_ended_in_a_session_has_its_session_and_account(self):
+        from arx.modules import egress
+        proc = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, proc, True)
+        cg = "user.slice/user-1000.slice/session-3.scope"
+        with mock.patch.object(execfanwatch, "_read", lambda path: f"0::/{cg}\n"), \
+                mock.patch.dict(execfanwatch._outside, clear=True), mock.patch.dict(execfanwatch._rejected, clear=True), \
+                mock.patch.object(egress, "account", lambda uid: {1000: "ana"}[uid]):
+            self.assertIsNone(execfanwatch._snapshot(-1, 77, ""))
+            self.assertEqual(tablewatch.author(77, "nft", proc), {"pid": 77, "name": "nft", "cgroup": cg, "unit": "session-3.scope", "user": "ana"})
+            self.assertTrue(execfanwatch.rejected(77))                                            # y netlink lo pregunta como antes
+            self.assertEqual(execfanwatch.recent(77), cg)
+            execfanwatch._outside[77] = (time.monotonic() - 9, cg)
+            self.assertIsNone(execfanwatch.recent(77))
+            # el mismo pid, dos veces: vale el último exec
+            now = time.monotonic()
+            execfanwatch._outside[77] = (now, cg)
+            with mock.patch.dict(execfanwatch._identities, {77: (now - 1, {"unit": "system.slice/x.service"})}):
+                self.assertEqual(execfanwatch.recent(77), cg)
+                execfanwatch._outside[77] = (now - 1.5, cg)
+                self.assertEqual(execfanwatch.recent(77), "system.slice/x.service")
+
+    def test_what_is_kept_of_the_execs_outside_a_service_has_a_limit(self):
+        with mock.patch.object(execfanwatch, "_read", lambda path: "0::/user.slice/x\n"), mock.patch.object(execfanwatch, "REJECTED_MAX", 3), \
+                mock.patch.dict(execfanwatch._outside, {1: (time.monotonic() - 9, "viejo")}, clear=True), \
+                mock.patch.dict(execfanwatch._rejected, clear=True):
+            execfanwatch._snapshot(-1, 2, "")
+            self.assertEqual(list(execfanwatch._outside), [2])                                    # lo caducado se olvida
+            for pid in (3, 4, 2, 5):
+                execfanwatch._snapshot(-1, pid, "")
+            self.assertEqual(list(execfanwatch._outside), [4, 2, 5])
 
     def test_the_thread_repairs_on_the_notice_and_wakes_the_guard(self):
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
