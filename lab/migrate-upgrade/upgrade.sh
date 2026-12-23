@@ -143,8 +143,8 @@ if [ "$PHASE" = after-boot ]; then
         check "sin TPM: una primera vez" waitfor 30 gate_state empty
         GONE=gone
     fi
-    arx protect on >/dev/null 2>&1
-    if waitfor 60 pinned; then
+    # con TPM, «previous» ya la pone (lo más estricto); sin él, la pone la cuenta
+    if waitfor 30 pinned || { arx protect on >/dev/null 2>&1; waitfor 60 pinned; }; then
         # con el conjunto fijado de este arranque y sin traspaso, la instalación siguiente no es una primera vez
         echo "▸ quitado sin permiso (el gate parado a mano y el paquete a la fuerza) y vuelto a instalar: «$GONE»"
         remove_arx
