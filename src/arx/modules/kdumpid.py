@@ -71,6 +71,7 @@ _RESPONSE = struct.Struct("=iI")
 F_SETSIG = 10
 SIGURG = 23                 # de una lease que alguien rompe: una señal que por defecto no hace nada
 HOLD_S = 20.0               # lo que espera, como mucho, el kexec que se comprueba
+WHO_S = 2.0                 # y quien abre un initramfs, a que se apunte quién es
 ALLOW_S = 10.0              # lo que dura su identidad en el núcleo
 REFUSED_S = 120.0
 KNOWN_MAX, CONF_MAX, CHAIN_MAX, WRITERS_MAX = 32, 400, 24, 256
@@ -102,11 +103,9 @@ def _stat(pid: int) -> tuple[int, int] | None:
 
 
 def _exe_id(pid: int) -> tuple[int, int] | None:
-    try:
-        st = os.stat(f"/proc/{int(pid)}/exe")
-    except OSError:
-        return None
-    return st.st_dev, st.st_ino
+    from arx.modules import fusefence
+    st = fusefence.stat_proc_exe(pid)
+    return (st.st_dev, st.st_ino) if st is not None else None
 
 
 def script_of(exe: str, argv: list[str], cwd: str) -> str | None:
@@ -383,6 +382,8 @@ class Watch:
         self.wake = threading.Event()
         self.held: dict[tuple[int, int], dict] = {}       # (pid, comienzo) → el trabajo con sus descriptores retenidos
         self.settled: dict[tuple[int, int], float] = {}   # el que ya tiene respuesta: lo que abra después, al momento
+        self.asking: collections.deque = collections.deque()    # quien abre un initramfs, hasta que se apunta quién es
+        self.who_wake = threading.Event()
         self.refused: dict[int, tuple[str, str, float]] = {}
         self.loaded: dict[int, dict] = {}
         self.writers: collections.OrderedDict = collections.OrderedDict()     # quién abrió un initramfs, con su cadena
@@ -406,7 +407,8 @@ class Watch:
             self.why = os.strerror(ctypes.get_errno())
             return False
         self.fd, self.libc = fd, libc
-        for t, name in ((self._read_loop, "arx-kdump-read"), (self._work_loop, "arx-kdump")):
+        for t, name in ((self._read_loop, "arx-kdump-read"), (self._who_loop, "arx-kdump-who"),
+                        (self._work_loop, "arx-kdump")):
             th = threading.Thread(target=t, name=name, daemon=True)
             self.threads.append(th)
             th.start()
@@ -429,6 +431,7 @@ class Watch:
     def stop(self) -> None:
         self.stop_ev.set()
         self.wake.set()
+        self.who_wake.set()
         if self.fd >= 0:
             fanfd.retire(self.fd)     # el núcleo contesta por él lo pendiente; el número lo libera su lector
 
@@ -503,11 +506,14 @@ class Watch:
     def _opened(self, efd: int, pid: int) -> bool:
         """True si la respuesta se queda para quien comprueba: lo abre el kexec del paquete y aún no tiene respuesta."""
         if _exe_id(pid) not in self.exes:
-            if self._is_initrd(efd):     # puede ser para escribirlo: quién es, ahora que aún está
-                self.writers[pid] = chain(pid)
-                while len(self.writers) > WRITERS_MAX:
-                    self.writers.popitem(last=False)
-            return False
+            if not self._is_initrd(efd):
+                return False
+            with self.lock:              # puede ser para escribirlo: quién es, ahora que aún está
+                if len(self.asking) >= WRITERS_MAX:
+                    return False
+                self.asking.append({"pid": pid, "fd": efd, "at": time.monotonic()})
+            self.who_wake.set()
+            return True
         st = _stat(pid)
         if st is None:
             return False
@@ -522,6 +528,37 @@ class Watch:
                 self.wake.set()
             job["fds"].append(efd)
         return True
+
+    def _who_loop(self) -> None:
+        """Quién abre un initramfs, con su cadena: leer la orden y el entorno de otro proceso puede tardar lo que él
+        quiera, así que no lo hace el lector. Pasado WHO_S, sigue sin apuntar."""
+        while not self.stop_ev.is_set():
+            self.who_wake.wait(5.0)
+            self.who_wake.clear()
+            while not self.stop_ev.is_set():
+                with self.lock:
+                    job = self.asking[0] if self.asking else None
+                if job is None:
+                    break
+                try:
+                    links = chain(job["pid"])
+                except Exception as e:  # noqa: BLE001
+                    links = []
+                    vitals.swallowed("kdumpid.Watch._who_loop", e)
+                with self.lock:
+                    mine = job in self.asking
+                    if mine:
+                        self.asking.remove(job)
+                        self.writers.pop(job["pid"], None)
+                        self.writers[job["pid"]] = links
+                        while len(self.writers) > WRITERS_MAX:
+                            self.writers.popitem(last=False)
+                if mine:
+                    self._allow(job["fd"])
+        with self.lock:
+            left, self.asking = list(self.asking), collections.deque()
+        for job in left:
+            self._allow(job["fd"])
 
     def _queue(self, job: dict) -> None:
         with self.lock:
@@ -539,6 +576,12 @@ class Watch:
     def _overdue(self, now: float) -> None:
         with self.lock:
             late = [k for k, j in self.held.items() if now - j["at"] > HOLD_S]
+            asked = [j for j in self.asking if now - j["at"] > WHO_S]
+            for j in asked:
+                self.asking.remove(j)
+                self.writers.pop(j["pid"], None)      # sin apuntar: lo de otro proceso con ese pid no vale
+        for j in asked:
+            self._allow(j["fd"])
         for key in late:
             self._refuse(key[0], "late", "")
             self._settle(key)

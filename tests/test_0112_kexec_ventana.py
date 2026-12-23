@@ -672,6 +672,9 @@ class Requests(unittest.TestCase):
                 self.assertEqual(m.running_exe(77, st.st_ino, 5, d), real)
                 for pid, ino, dev in ((77, st.st_ino + 1, 5), (77, st.st_ino, 6), (78, st.st_ino, 5), (77, 0, 5)):
                     self.assertIsNone(m.running_exe(pid, ino, dev, d))
+                with mock.patch("arx.modules.fusefence.fd_risky", lambda fd, pid=None: True), \
+                        mock.patch.object(m.os, "fstat", mock.Mock(side_effect=AssertionError)):
+                    self.assertIsNone(m.running_exe(77, st.st_ino, 5, d))       # el FUSE de alguien: no se le pregunta
 
     def guard(self, rows):
         g = m.ModGuard.__new__(m.ModGuard)

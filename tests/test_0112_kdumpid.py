@@ -527,6 +527,40 @@ class Reader(Case):
         self.w._event(kd.FAN_OPEN_PERM, 7, 30)                           # ya tiene respuesta: lo demás, al momento
         self.assertEqual(self.answered, [5, 6, 7])
 
+    def who(self):
+        """Una vuelta del hilo que apunta quién abre un initramfs."""
+        self.w.who_wake.set()
+        real = self.w._allow
+        self.patch(self.w, "_allow", lambda efd: (real(efd), self.w.stop_ev.set()))
+        self.w._who_loop()
+        self.w.stop_ev.clear()
+        self.patch(self.w, "_allow", real)
+
+    def test_who_opens_an_initramfs_does_not_wait_for_ever(self):
+        self.name = "initrd.img-6.new"
+        self.w.writers[40] = [{"pid": 40, "of": "otro de antes"}]
+        self.w._event(kd.FAN_OPEN_PERM, 5, 40)
+        at = self.w.asking[0]["at"]
+        self.w._overdue(at + kd.WHO_S)
+        self.assertEqual(self.answered, [])
+        self.w._overdue(at + kd.WHO_S + 0.1)
+        self.assertEqual((self.answered, len(self.w.asking), self.w.writers.get(40)), ([5], 0, None))
+
+    def test_what_it_did_not_get_to_goes_on_when_it_stops(self):
+        self.name = "initrd.img-6.new"
+        self.w._event(kd.FAN_OPEN_PERM, 5, 40)
+        self.w._event(kd.FAN_OPEN_PERM, 6, 41)
+        self.w.stop_ev.set()
+        self.w._who_loop()
+        self.assertEqual(self.answered, [5, 6])
+
+    def test_an_order_that_cannot_be_read(self):
+        self.name = "initrd.img-6.new"
+        self.patch(kd, "chain", mock.Mock(side_effect=ValueError))
+        self.w._event(kd.FAN_OPEN_PERM, 5, 40)
+        self.who()
+        self.assertEqual((self.answered, self.w.writers[40]), ([5], []))
+
     def test_the_one_that_was_already_running(self):
         """El kexec que abrió sus ficheros antes de las marcas se comprueba igual; el gate no está listo hasta entonces."""
         seen = []
@@ -571,6 +605,9 @@ class Reader(Case):
     def test_who_wrote_an_initramfs(self):
         self.name = "initrd.img-6.new"
         self.w._event(kd.FAN_OPEN_PERM, 5, 40)
+        self.assertEqual(self.answered, [])
+        self.who()
+        self.assertEqual(self.answered, [5])
         fds = []
         for _ in range(3):
             fds.append(os.open(self.d, os.O_RDONLY))

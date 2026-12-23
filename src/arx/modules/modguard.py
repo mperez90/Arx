@@ -1097,6 +1097,7 @@ def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
 def running_exe(pid: int, ino: int, kdev: int, proc: str = "/proc") -> str | None:
     """El ejecutable de ese pid, si es el fichero que apuntó el núcleo (inodo y dispositivo). None si el pid ya es de
     otro, ejecuta otra cosa o acabó: entonces no se nombra a nadie."""
+    from arx.modules import fusefence
     if not ino:
         return None
     try:
@@ -1104,6 +1105,8 @@ def running_exe(pid: int, ino: int, kdev: int, proc: str = "/proc") -> str | Non
     except OSError:
         return None
     try:
+        if fusefence.fd_risky(fd, pid):      # un FUSE de alguien: preguntarle por su fichero es esperarlo
+            return None
         st = os.fstat(fd)
         if st.st_ino != ino or b.kernel_dev_of(fd, st.st_dev) != kdev:
             return None
