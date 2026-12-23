@@ -6084,7 +6084,8 @@ class Keeper:
             return {"ok": False, "why": self._rest_why(), "wait": 0}
         why, info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
                                                                     "channel": channel,
-                                                                    "mode": "code" if code_only else None},
+                                                                    "mode": "code" if code_only else None,
+                                                                    "no_pending": self._pending_over(name)},
                                             lock=self.state_lock, require_key=self._require_key())
         if why == "pending":
             # sin el secreto de esa cuenta todavía (tomándolo, o esperando su conjunto): no es un fallo de nadie
@@ -6113,6 +6114,22 @@ class Keeper:
             rehash = None
         return {"ok": True, "grant": token, "until": until, "factor": info.get("factor"),
                 **({"rehash": rehash} if rehash else {})}
+
+    def _pending_over(self, name: str) -> bool:
+        """¿Lleva el gate más de PENDING_MAX_S (reloj de arranque) sin el secreto del código de esa cuenta? Entonces
+        algo le impide tomarlo: se dice en crítico (una vez por cuenta) y el código vuelve a comprobarse y contarse."""
+        if name not in (self.accts.get("accounts") or {}) or (self.accts.get("secrets") or {}).get(name):
+            (getattr(self, "_pending_since", None) or {}).pop(name, None)
+            return False
+        since = self.__dict__.setdefault("_pending_since", {}).setdefault(name, _boot_clock())
+        if _boot_clock() - since <= PENDING_MAX_S:
+            return False
+        told = self.__dict__.setdefault("_pending_told", set())
+        if name not in told:
+            told.add(name)
+            self._event("self_secret_untaken", account=name, waited=int(_boot_clock() - since),
+                        why=str(getattr(self, "totp_wait_why", None) or ""))
+        return True
 
     def _require_key(self) -> bool:
         """accounts.require_key, de la configuración que el gate tiene por buena (no de la del disco)."""
@@ -10099,6 +10116,7 @@ TPM_KEEP_MAX_S = 600.0    # lo de antes de una actualización que PID 1 sigue us
                           # llega en segundos, en el postinst de systemd)
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
+PENDING_MAX_S = 120.0      # el gate sin el secreto del código de una cuenta: «aún no lo tengo» como mucho esto
 GATE_LEFT_S = 120.0        # lo que el gate anterior intente ya sin registro al irse, suyo durante esto…
 GATE_LEFT_QUIET = 8        # …y hasta tantas veces por gate; por encima, el aviso de siempre
 AUTH_RECHECK_S = 10.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 10 s (con el TPM
@@ -10772,6 +10790,15 @@ def findings(events: list[dict]) -> list[dict]:
                                   "decide the accounts' codes.") + _revoked_text(e.get("revoked")) + " "
                                + _secrets_way_out(),
                         "fp_key": f"self_tamper|secrets_replaced|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_secret_untaken":   # el gate sigue sin el secreto del código de una cuenta pasado su tope
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate still does not have the code secret of {name} after {s} s ({why}): "
+                                     "its codes do not work", name=e.get("account") or "?", s=e.get("waited") or "?",
+                                     why=e.get("why") or "?"),
+                        "why": tr("something keeps the gate from taking the secrets of the accounts' codes: look at  "
+                                  "sudo arx protect status  and  journalctl -u arx-gate"),
+                        "fp_key": f"self_tamper|secret_untaken|{e.get('account')}|"
+                                  f"{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_secrets_unverified":   # U1 (decisión de rev-gatepin15): el estado sellado no se puede creer
             seal = str(e.get("seal") or "?")
             what = {"forged": tr("rewritten by someone else"), "rolled_back": tr("an older copy put back"),

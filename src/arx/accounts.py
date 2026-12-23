@@ -2488,9 +2488,11 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             return (None, {"factor": "seed", "pw": False, "action": action}) if ok else fail(a)
         return "account", {}
     key = str(req.get("key") or "")
-    if ch is None and not secret:
+    if ch is None and not secret and not req.get("no_pending"):
         # quien comprueba no tiene aún el secreto del código de esta cuenta (el gate lo está tomando): no se puede
-        # comprobar nada y no se cuenta como un fallo; antes de mirar la clave, para no decir si era buena
+        # comprobar nada y no se cuenta como un fallo; antes de mirar la clave, para no decir si era buena. Una cuenta
+        # que no existe contesta como siempre («account», arriba). Con tope: pasado, quien comprueba lo dice
+        # (`no_pending`) y vuelve a ser un fallo
         return "pending", {}
     if not code_only and not verify_pw(key, stored):
         return fail(a)

@@ -41,6 +41,30 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
                                  "code": code_at(self.secrets["mperez"], self.now)}, 4242)
         self.assertEqual(bad["why"], "pending")
 
+    def test_an_account_that_does_not_exist_answers_as_always(self):
+        self.start()
+        r = self.k._authorize({"account": "nadie", "perm": "decide", "key": KEY, "code": "123456"}, 4242)
+        self.assertEqual(r["why"], "account")
+
+    def test_only_for_a_while_and_then_it_is_said_in_critical(self):
+        """«Aún no lo tengo», como mucho PENDING_MAX_S (reloj de arranque): pasado, algo impide tomarlo, se dice en
+        crítico una vez y el código vuelve a comprobarse y contarse."""
+        self._without_its_secret()
+        clock = [1000.0]
+        with mock.patch.object(selfprotect, "_boot_clock", lambda: clock[0]):
+            ask = lambda: self.k._authorize({"account": "mperez", "perm": "decide", "key": KEY,  # noqa: E731
+                                             "code": code_at(self.secrets["mperez"], self.now)}, 4242)
+            self.assertEqual(ask()["why"], "pending")
+            clock[0] += selfprotect.PENDING_MAX_S - 1
+            self.assertEqual(ask()["why"], "pending")
+            clock[0] += 2
+            self.assertEqual(ask()["why"], "denied")
+            self.assertEqual(ask()["why"], "denied")
+        said = [e for e in self.k.events if e["action"] == "self_secret_untaken"]
+        self.assertEqual(len(said), 1)
+        self.assertEqual(selfprotect.findings(said)[0]["sev"], "crit")
+        self.assertTrue(any(self._fails().values()))
+
     def test_the_command_says_what_is_missing(self):
         text = accounts._gate_why("mperez", accounts.LOCAL, {"ok": False, "why": "pending"})
         self.assertIn("aún no tiene el código de mperez", text)

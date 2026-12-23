@@ -10353,6 +10353,12 @@ ES = {
     "run  sudo arx protect status  in a moment":
         "⚠ La autoprotección está puesta, pero el gate de Arx aún está tomando las cuentas y los secretos de sus códigos "
         "({state}): ejecuta  sudo arx protect status  en un momento",
+    "Arx's gate still does not have the code secret of {name} after {s} s ({why}): its codes do not work":
+        "el gate de Arx sigue sin el secreto del código de {name} tras {s} s ({why}): sus códigos no valen",
+    "something keeps the gate from taking the secrets of the accounts' codes: look at  sudo arx protect status  and  "
+    "journalctl -u arx-gate":
+        "algo impide al gate tomar los secretos de los códigos de las cuentas: mira  sudo arx protect status  y  "
+        "journalctl -u arx-gate",
     "Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing was counted "
     "against the account; try again in a few seconds. If it lasts:  sudo arx protect status":
         "el gate de Arx aún no tiene el código de {name} (todavía está tomando los secretos de las cuentas): no se contó "
