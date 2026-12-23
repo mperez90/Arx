@@ -426,6 +426,7 @@ class Apart:
         self.pending = self._rows(d.get("pending"))
         self._each = collections.Counter(u for u, _ in self.habits | self.pending)
         self._said: dict = {}
+        self._ask: dict = {}           # lo que falta por saber de quién es (settle): ya tiene su sitio, y no se guarda
 
     @staticmethod
     def _rows(rows) -> set[tuple[str, str]]:
@@ -450,10 +451,11 @@ class Apart:
         return w.get("kind") == "service" and w.get("rule") != "hash" and self.learning() and \
             unitpath.apart(w.get("cgroup"))
 
-    def note(self, path: str, w: dict, efd: int = -1) -> dict | None:
-        """Apunta lo que acaba de correr. Devuelve lo que hay que dejar en el registro, o None si ya está dicho."""
+    def note(self, path: str, w: dict, ident: tuple | None = None, row: dict | None = None) -> dict | None:
+        """Apunta lo que acaba de correr (`ident`: su dispositivo e inodo). Devuelve lo que hay que dejar en el registro, o None
+        si ya está dicho o si antes hay que preguntar de quién es: eso lo hace `settle`, sin que ningún exec lo espere."""
         key = (str(service_of(w)), shape(path))
-        if key in self.habits:
+        if key in self.habits or key in self._ask:
             return None
         if key not in self.pending:
             unit = key[0]
@@ -461,11 +463,22 @@ class Apart:
                     not self._each[unit] and len(self._each) >= APART_UNITS:
                 return self._once((unit, None), {"action": "pending", "full": True})
             self._each[unit] += 1
-            if only_root_put(path, efd):
-                self.habits.add(key)
-                return {"action": "learned"}
-            self.pending.add(key)
+            self._ask[key] = (path, ident, row or {})
+            return None
         return self._once(key, {"action": "pending"})
+
+    def asking(self) -> bool:
+        return bool(self._ask)
+
+    def settle(self) -> dict | None:
+        """Lo primero que falta por saber: aprendido o en espera. Devuelve lo que hay que dejar en el registro, o None."""
+        key = next(iter(self._ask))
+        path, ident, row = self._ask[key]
+        learned = only_root_put(path, ident)
+        (self.habits if learned else self.pending).add(key)
+        del self._ask[key]   # después de estar en su conjunto: `note` no lo pregunta dos veces
+        news = {"action": "learned"} if learned else self._once(key, {"action": "pending"})
+        return {**row, **news} if news else None
 
     def _once(self, key: tuple, event: dict) -> dict | None:
         now, last = time.monotonic(), self._said.get(key)
@@ -494,20 +507,18 @@ class Apart:
                 "pending": [list(h) for h in sorted(self.pending)]}
 
 
-def only_root_put(path: str, efd: int = -1) -> bool:
+def only_root_put(path: str, ident: tuple | None = None) -> bool:
     """¿Solo root pudo dejar ese fichero ahí? El fichero y cada directorio hasta la raíz son suyos y nadie más escribe en ellos.
-    Lo que no se puede mirar, o no es lo que se está ejecutando (`efd`), no se da por bueno. Por el trabajador con plazo."""
+    Lo que no se puede mirar, o no es lo que se ejecutó (`ident`), no se da por bueno. Por el trabajador con plazo."""
     from arx.modules import fsworker
     try:
         said = fsworker.call({"op": "chain", "path": path}, deadline_s=NOTE_BUDGET_S)
         got = ((said or ({},))[0] or {}).get("chain") or []
         st = got[0][1] if got else None
-        if efd >= 0 and st:
-            real = os.fstat(efd)
-            if (real.st_dev, real.st_ino) != (st["dev"], st["ino"]):
-                return False   # una ruta de otro espacio de montajes
+        if ident and st and tuple(ident) != (st["dev"], st["ino"]):
+            return False   # una ruta de otro espacio de montajes, u otro fichero ya
         return bool(got) and all(x[1] and x[1]["uid"] == 0 and not x[1]["mode"] & 0o022 for x in got)
-    except (OSError, LookupError, TypeError) as err:
+    except Exception as err:  # noqa: BLE001 - lo que no se sabe no se aprende, y lo siguiente se pregunta igual
         vitals.swallowed("gate.only_root_put", err)
         return False
 
@@ -895,6 +906,8 @@ class Gate:
         self.counts = collections.Counter()
         self.stop = _Stop()
         self.written = threading.Event()
+        self.unsettled = threading.Event()        # hay algo apuntado que falta por saber de quién es
+        self.settler: threading.Thread | None = None
         self.dirwatch_fd = -1
         self.bait_fd = -1                         # rc8: las carpetas de los cebos leídos (notificación)
         self.readers: dict[int, dict] = {}        # pid → {start, dirs, at}: quien leyó un cebo
@@ -1830,11 +1843,11 @@ class Gate:
     def handle(self, efd: int, pid: int) -> None:
         start = time.monotonic()
         self.pending_since = start
-        deny, why, w, path = False, "", {}, ""
+        deny, why, w, path, st = False, "", {}, "", None
         try:
             path = _fd_path(efd)
-            dev = os.fstat(efd).st_dev
-            zone = self.zones.get(dev) or {"kind": "dir", "name": "?"}
+            st = os.fstat(efd)
+            zone = self.zones.get(st.st_dev) or {"kind": "dir", "name": "?"}
             if zone.get("kind") == "dir":
                 zone = {**zone, "name": next((t for t in self.tops if path.startswith(t.rstrip("/") + "/")), "?")}
             deny, why, w = decide(path, pid, zone, self.policy, efd, self.kernel_cgroups(), self.kernel_devs())
@@ -1849,12 +1862,15 @@ class Gate:
         self._respond(efd, not block)
         self.pending_since = 0.0
         self.counts["decided"] += 1
-        if lets:   # ya corre: con la respuesta dada se mira si se aprende o espera a que lo acepten
+        if lets:   # ya corre: se apunta, y aparte se mira si se aprende o espera a que lo acepten
             self.counts["would_deny"] += 1
-            news = self.apart.note(path, w, efd)
+            row = {"at": time.time(), "path": path, "pid": pid, "who": w, "why": why, "mode": self.mode}
+            news = self.apart.note(path, w, (st.st_dev, st.st_ino), row)
             if news:
-                self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why, "mode": self.mode, **news})
+                self.queue.append({**row, **news})
                 self.written.set()
+            elif self.apart.asking():
+                self._settle_soon()
         elif deny:
             self.counts["denied" if block else "would_deny"] += 1
             self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
@@ -1866,6 +1882,32 @@ class Gate:
                 self._session_exec(path, pid, w, start)
         elif w.get("kind") == "session" and path:
             self._session_exec(path, pid, w, start)
+
+    def _settle_soon(self) -> None:
+        """De quién es lo que se acaba de apuntar, en su propio hilo: el trabajador puede tardar NOTE_BUDGET_S, y el siguiente
+        exec no lo espera."""
+        self.unsettled.set()
+        if self.settler is None or not self.settler.is_alive():
+            try:
+                t = threading.Thread(target=self._settle_loop, name="arx-gate-apart", daemon=True)
+                t.start()
+            except RuntimeError as err:   # sin sitio para un hilo: con el próximo exec que se apunte
+                vitals.swallowed("gate.Gate._settle_soon", err)
+                return
+            self.settler = t
+
+    def _settle_loop(self) -> None:
+        while not self.release_begun.is_set():
+            if self.unsettled.wait(5.0):
+                self.unsettled.clear()
+                self.settle()
+
+    def settle(self) -> None:
+        while self.apart.asking():
+            row = self.apart.settle()
+            if row:
+                self.queue.append(row)
+                self.written.set()
 
     def _session_exec(self, path: str, pid: int, w: dict, now: float) -> None:
         """P0-2: lo que una sesión ejecuta desde un sitio escribible (el dropper del bot del señuelo en /var/tmp) no se

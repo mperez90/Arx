@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -173,6 +174,7 @@ class Learning(Base):
         g.tops = ["/tmp", "/srv/app"]
         self.answers = []
         g._respond = lambda efd, allow: self.answers.append(allow)
+        g._settle_soon = g.settle
         return g
 
     def run_from(self, g, path, pid=1):
@@ -230,6 +232,47 @@ class Learning(Base):
         self.assertTrue(gate.only_root_put(self.TOOL))
         self.assertLessEqual(self.asked[-1][1], 0.5)
 
+    def test_no_run_waits_for_whose_the_one_before_is(self):
+        g, may, asked = self.gate(), threading.Event(), threading.Event()
+        del g._settle_soon
+        self.addCleanup(g.release_begun.set)
+        self.addCleanup(may.set)
+        real = gate.only_root_put
+
+        def slow(*a):
+            asked.set()
+            may.wait(20)
+            return real(*a)
+        with mock.patch.object(gate, "only_root_put", slow):
+            self.assertEqual(self.run_from(g, self.TOOL), (True, None))
+            self.assertTrue(asked.wait(20))
+            first = g.settler
+            self.assertEqual(self.run_from(g, self.TOOL), (True, None))                        # ya está preguntado
+            self.assertEqual(self.run_from(g, self.DROP), (True, None))
+            self.assertEqual((len(self.answers), g.apart.habits, g.apart.pending), (3, set(), set()))
+            self.assertEqual(g.apart.dump()["pending"], [])                                     # se guarda cuando se sabe
+            self.assertEqual(g.apart._each[WEB], 2)
+            g.written.clear()
+            may.set()
+            for _ in range(400):
+                if len(g.queue) == 2:
+                    break
+                time.sleep(0.05)
+        self.assertEqual([(e["action"], e["path"], e["who"]["unit"]) for e in g.queue],
+                         [("learned", self.TOOL, "app.service"), ("pending", self.DROP, "app.service")])
+        self.assertTrue(g.written.is_set())
+        self.assertEqual((g.apart.habits, g.apart.pending, g.settler is first), ({(WEB, self.TOOL)}, {(WEB, self.DROP)}, True))
+
+    def test_without_room_for_a_thread_it_is_asked_with_the_next(self):
+        g = self.gate()
+        del g._settle_soon
+        with mock.patch.object(gate.threading, "Thread", side_effect=RuntimeError("can't start new thread")):
+            self.assertEqual(self.run_from(g, self.TOOL), (True, None))
+        self.assertTrue(g.apart.asking())
+        g._settle_soon = g.settle
+        self.run_from(g, self.DROP)
+        self.assertEqual((g.apart.habits, g.apart.pending), ({(WEB, self.TOOL)}, {(WEB, self.DROP)}))
+
     def test_who_could_have_put_a_file_there(self):
         said = {}
         with mock.patch.object(fsworker, "call", lambda req, deadline_s=0: said["is"]), self.same:
@@ -237,13 +280,13 @@ class Learning(Base):
                                (owned("/srv/a/b", top=0o1777), False), (owned("/srv/a/b", mode=0o757), False),
                                ([*owned("/srv/a/b"), ["/x", None, "gone"]], False), (owned("/srv/a/b", ino=8), False), ([], False)):
                 said["is"] = ({"chain": rows}, b"")
-                self.assertEqual(gate.only_root_put("/srv/a/b", 5), want, rows)
+                self.assertEqual(gate.only_root_put("/srv/a/b", (1, 7)), want, rows)
             for none in (None, (None, b"")):
                 said["is"] = none
-                self.assertFalse(gate.only_root_put("/srv/a/b", 5))
+                self.assertFalse(gate.only_root_put("/srv/a/b", (1, 7)))
             said["is"] = ({"chain": [["/srv/a/b"]]}, b"")
             before = vitals.silenced_status(50)["total"]
-            self.assertFalse(gate.only_root_put("/srv/a/b", 5))
+            self.assertFalse(gate.only_root_put("/srv/a/b", (1, 7)))
             self.assertEqual(vitals.silenced_status(50)["total"], before + 1)
 
     def test_the_week_is_observed_time_whatever_the_clock_says(self):
@@ -414,6 +457,18 @@ class Learning(Base):
             self.assertFalse((config.load_config() or {}).get("gate"))
             self.assertTrue(response.accept("abc", by="ana").startswith("✓"))
         self.assertEqual(config.load_config()["gate"]["allow"], [{"unit": "app.service", "path": self.DROP}])
+
+    def test_what_is_accepted_is_for_that_unit_and_no_other(self):
+        host, tool = "system.slice/app.service", "/tmp/x/run"
+        self.assertTrue(gate.accept_habit(f"{INNER}|{tool}"))
+        self.assertEqual(config.load_config()["gate"]["allow"], [{"unit": INNER, "path": tool}])
+        self.assertTrue(gate.accept_habit(f"{host}|{tool}"))
+        self.assertEqual(config.load_config()["gate"]["allow"][1:], [{"unit": "app.service", "path": tool}])
+
+    def test_what_waits_is_said_while_arx_learns_and_is_never_proposed_as_normal(self):
+        from arx.modules import guard, proposals
+        self.assertIn("gate_pending", guard.LEARNING_KINDS)
+        self.assertIn("gate_habit", proposals._BEHAVIOR_SETS)
 
     def test_the_same_name_inside_and_outside_are_two(self):
         host = "system.slice/nginx.service"
