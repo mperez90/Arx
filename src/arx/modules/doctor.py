@@ -1035,6 +1035,14 @@ def check_tpm(c: dict) -> dict:
                               if st.get("strict") else
                               tr("Arx warns when they open it (with protect.tpm_strict it would deny them): {names}",
                                  names=", ".join(left)[:200]))
+    try:
+        nogen = tpmusers.no_generation()
+    except Exception:  # noqa: BLE001
+        nogen = []
+    if nogen:   # rev-gatepin14 (N2): sin la generación del inodo, lo que no se distingue de un inodo reutilizado no pasa
+        extra += " · " + tr("on its filesystem Arx cannot tell these from a reused inode, so the kernel never lets "
+                            "them open the TPM{strict}: {paths}", paths=", ".join(nogen)[:200],
+                            strict="" if st.get("strict") else tr(" (with protect.tpm_strict)"))
     if st.get("srk"):   # cuarta revisión de L3 (M2): la llave primaria, confiada al primer uso; su huella, a la vista
         extra += " · " + tr("TPM storage key {fpr} (trusted on first use)", fpr=st["srk"])
     if not st["nv"]:

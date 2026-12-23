@@ -2458,7 +2458,7 @@ class RevGatepin8(unittest.TestCase):
         src = inspect.getsource(selfprotect.Keeper._write_totp)
         self.assertIn("bpflsm.file_generation(fd)", src)
         self.assertIn("self.sec.add_file(*ino, gen)", src)
-        self.assertIn("self.sec.set_files({(*ino, gen)})", src)
+        self.assertIn("self.sec.set_files({(*ino, gen)} | self._extra_guard())", src)
 
     # ── m9: la segunda búsqueda en files ──
     def test_the_program_looks_twice_in_files(self):
@@ -2533,7 +2533,7 @@ class RevGatepin8(unittest.TestCase):
         self.assertIn(gk, k.m.get(31, {}))
 
     # ── G3 y m17: el veredicto de huérfano ──
-    def gate_with(self, verdict):
+    def gate_with(self, verdict, ident=None):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock = __import__("threading").Lock()
         k.events, k.sec, k._handover, k.totp_inode = [], None, None, None
@@ -2541,13 +2541,18 @@ class RevGatepin8(unittest.TestCase):
         k.creating = lambda: contextlib.nullcontext()
         k._load_held = lambda: None
         k._record_set = lambda: None
+        k._totp_guard_key = lambda: (*k.totp_inode, 77)
+        k._extra_guard = lambda: set()          # sin tpm-auth.key en este disco de mentira
         made = []
+        self.listed = []
+        guard = mock.Mock(path=SET2)
+        guard.set_files = lambda files: self.listed.append(set(files))
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
-                mock.patch.object(selfprotect, "_totp_ident", lambda: None), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or mock.Mock(path=SET2)):
+                mock.patch.object(selfprotect, "_totp_ident", lambda: ident), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or guard):
             k._establish_secrets()
         return k, made
 
@@ -2556,9 +2561,13 @@ class RevGatepin8(unittest.TestCase):
         self.assertEqual(len(made), 1)
         self.assertEqual(k.events[0]["action"], "self_set_orphan")
 
-    def test_a_planted_file_waits_and_is_said(self):
-        k, made = self.gate_with("unlisted")
-        self.assertEqual((made, k.sec_state), ([], "waiting"))
+    def test_a_file_the_left_set_does_not_list_is_guarded_and_said(self):
+        """Lab de gatepin (rc3 → la rama, tras quitar Arx sin salida en orden y reinstalarlo sin reiniciar): un fichero de
+        secretos que el conjunto que quedó no lista, sin nadie vivo. Esperar lo dejaba sin guardar con el gate parado (y
+        el gate ya lo había leído al arrancar): se guarda en un conjunto nuevo y se dice en crítico (G3)."""
+        k, made = self.gate_with("unlisted", ident=(5, 42))
+        self.assertEqual((len(made), k.sec_state), (1, "kernel"))
+        self.assertEqual(self.listed, [{(5, 42, 77)}], "el fichero de ahora, en el conjunto nuevo")
         self.assertEqual(k.events[0]["action"], "self_secrets_unlisted")
         got = selfprotect.findings([dict(k.events[0], at=1.0)])
         self.assertEqual(got[0]["sev"], "crit")

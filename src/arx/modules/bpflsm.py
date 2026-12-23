@@ -774,6 +774,20 @@ def self_offsets(btf: BTF) -> dict | None:
     # pasar lo que PID 1 lanza para usar el TPM (systemd-executor, systemd-cryptsetup, tpm2-abrmd…)
     out["mm"] = btf.member("task_struct", "mm")
     out["exe_file"] = btf.member("mm_struct", "exe_file")
+    # rev-gatepin13 (N2): la generación del inodo en la clave de `exes` (un inodo liberado y reutilizado por otro
+    # fichero no es el que pasó: ni abre el TPM ni se le niega escribir)
+    out["i_generation"] = btf.member("inode", "i_generation")
+    # N2 de raíz (con protect.tpm_strict): lo que se escribe por un descriptor de antes o por una proyección compartida
+    out["perm"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_permission")
+    out["mmap"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_mmap_file")
+    out["mprot"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_mprotect")
+    out["vm_flags"] = btf.member("vm_area_struct", "vm_flags")
+    out["vm_file"] = btf.member("vm_area_struct", "vm_file")
+    # rev-gatepin14 (N1): truncar por la ruta (truncate, O_TRUNC) o por un descriptor (ftruncate)
+    out["ptrunc"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_path_truncate")
+    out["ftrunc"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_truncate")
+    out["path_dentry"] = btf.member("path", "dentry")
+    out["d_inode"] = btf.member("dentry", "d_inode")
     return out
 
 
@@ -1190,6 +1204,7 @@ def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
 # (protect.tpm_strict, que pone el administrador). Opcional: si el núcleo no lo admite, el TPM queda como estaba.
 DEV_MARK = 252             # 253 es SECRET_MARK (pista cuentas)
 DEV_STRICT = 1 << 8
+EXEW_MARK = 248            # 248 = abrir para escribir un ejecutable de la lista del TPM (rev-gatepin13, N2)
 
 
 def _exe_in(off: dict, task_reg: int, exes_fd: int, fail: str) -> list:
@@ -1208,12 +1223,19 @@ def _exe_in(off: dict, task_reg: int, exes_fd: int, fail: str) -> list:
         ("jeq_imm", 3, 0, fail),
         ldx_w(4, 3, off["s_dev"]),
         stx_w(10, 4, -96),
-        st_w(10, -92, 0),
+        *_exe_gen(off, 1),
         ld_map_fd(1, exes_fd),
         mov_reg(2, 10), add_imm(2, -104),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, fail),
     ]
+
+
+def _exe_gen(off: dict, inode_reg: int) -> list:
+    """La generación del inodo en [-92, -88) de la clave de `exes` (0 si este núcleo no la da por BTF)."""
+    if off.get("i_generation") is None:
+        return [st_w(10, -92, 0)]
+    return [ldx_w(4, inode_reg, off["i_generation"]), stx_w(10, 4, -92)]
 
 
 def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, devs_fd: int,
@@ -1274,6 +1296,149 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
                    target_is_task=False),
     ]
     return assemble(parts)
+
+
+MAY_WRITE = 0x2            # el `mask` de file_permission
+PROT_WRITE = 0x2
+MAP_SHARED_BIT = 0x1       # MAP_SHARED y MAP_SHARED_VALIDATE (MAP_PRIVATE no lo lleva)
+VM_SHARED = 0x8
+
+
+def _exe_listed(off: dict, inode_reg: int, exes_fd: int, no: str) -> list:
+    """¿El inodo de `inode_reg` (inodo, dispositivo del superbloque, generación) está en `exes`? Si no, salta a `no`.
+    Deja el número del inodo en r8 (el «destino» que se anota). Usa r1-r4 y la pila en [-104, -88)."""
+    return [
+        ("jeq_imm", inode_reg, 0, no),
+        ldx_dw(8, inode_reg, off["i_ino"]),
+        stx_dw(10, 8, -104),
+        ldx_dw(3, inode_reg, off["i_sb"]),
+        ("jeq_imm", 3, 0, no),
+        ldx_w(4, 3, off["s_dev"]),
+        stx_w(10, 4, -96),
+        *_exe_gen(off, inode_reg),
+        ld_map_fd(1, exes_fd),
+        mov_reg(2, 10), add_imm(2, -104),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, no),
+    ]
+
+
+def _exe_denied(protect_fd: int, state_fd: int, tries_fd: int) -> list:
+    """Lo común de negar escribir un ejecutable de la lista: sin rol, EXEW_MARK, y pasa lo de Arx y la ventana."""
+    return [
+        st_w(10, -8, 0),                       # sin rol: ni los hijos de Arx
+        mov_imm(7, EXEW_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, target_is_task=False),
+    ]
+
+
+def permwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz (con protect.tpm_strict): file_permission con MAY_WRITE (cada write, pwrite, writev, copy_file_range,
+    splice…) sobre un inodo de la lista del TPM: un descriptor abierto para escribir ANTES de que el inodo entrara en la
+    lista no le cambia el contenido después. Lo primero que mira es la máscara: sin MAY_WRITE (toda lectura) sale ya."""
+    return assemble([
+        ldx_dw(2, 1, 8),                       # mask
+        and_imm(2, MAY_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # file
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def mmapwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz: mmap_file compartido y para escribir (PROT_WRITE y MAP_SHARED) de un inodo de la lista del TPM: lo
+    que se escribe en esa memoria va al fichero sin pasar por file_permission."""
+    return assemble([
+        ldx_dw(2, 1, 16),                      # prot
+        and_imm(2, PROT_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 1, 24),                      # flags
+        and_imm(3, MAP_SHARED_BIT),
+        ("jeq_imm", 3, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # file (NULL: memoria anónima)
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def mprotwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz: file_mprotect a PROT_WRITE de una proyección compartida (VM_SHARED) de un inodo de la lista: la que
+    se proyectó para leer de un descriptor que también escribe."""
+    return assemble([
+        ldx_dw(2, 1, 16),                      # prot
+        and_imm(2, PROT_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # vma
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(3, 1, off["vm_flags"]),
+        and_imm(3, VM_SHARED),
+        ("jeq_imm", 3, 0, "allow"),
+        ldx_dw(1, 1, off["vm_file"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def _close_quiet(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def truncate_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int, by_path: bool) -> bytes:
+    """rev-gatepin14 (N1): path_truncate (truncate por la ruta, un open con O_TRUNC) o file_truncate (ftruncate, también
+    por un descriptor de antes) de un inodo de la lista del TPM: se queda vacío sin escribir nada dentro, y eso tampoco
+    cambia lo que pasó sin cambiar el inodo. EPERM, con la misma excepción de Arx y la ventana de tu palabra."""
+    head = [
+        ldx_dw(1, 1, 0),                       # path | file
+        ("jeq_imm", 1, 0, "allow"),
+    ]
+    if by_path:
+        head += [
+            ldx_dw(1, 1, off["path_dentry"]),
+            ("jeq_imm", 1, 0, "allow"),
+            ldx_dw(2, 1, off["d_inode"]),
+        ]
+    else:
+        head += [ldx_dw(2, 1, off["f_inode"])]
+    return assemble([
+        *head,
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+TRUNCATE_PROGRAMS = (("ptrunc", True, b"arx_self_tpmt"), ("ftrunc", False, b"arx_self_tpmf"))
+
+
+STRICT_WRITE_PROGRAMS = (("perm", permwrite_program, b"arx_self_tpmp"), ("mmap", mmapwrite_program, b"arx_self_tpmm"),
+                         ("mprot", mprotwrite_program, b"arx_self_tpmr"))
+
+
+def exewrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """rev-gatepin13 (N2): file_open PARA ESCRIBIR un ejecutable de la lista del TPM (`exes`: su inodo y el dispositivo
+    de su superbloque), también por el enlace mágico de /proc (el systemd-executor de antes que PID 1 retiene tras una
+    actualización): nadie, tampoco PID 1. Lo que la lista permite se permite por inodo: escribir encima cambiaría lo que
+    pasó sin cambiar el inodo. dpkg y rpm no escriben encima: crean el nuevo y lo renombran sobre la ruta. Lo negado se
+    anota en `tries` (EXEW_MARK, destino = el inodo); pasa con la ventana de tu palabra."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_w(2, 1, off["f_mode"]),
+        and_imm(2, FMODE_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
 
 
 def sec_pin_program(off: dict, m: dict) -> bytes:
@@ -1535,6 +1700,7 @@ class SelfGuard:
                     self.tpm_guarded = True
                 except BpfError:
                     self.tpm_guarded = False
+            self._load_exe_writes()
             self.mkdir_guarded = False
             if self.off.get("mkdir") is not None:
                 try:   # L3-6: si este núcleo no lo admite, sigue lo demás (y el repaso de 2 s del gate)
@@ -1557,6 +1723,34 @@ class SelfGuard:
         self.unlock_until_ns = 0
         self.pid1_ok = False
         self.gate_stale_ns = 0
+
+    def _load_exe_writes(self) -> None:
+        """N2 y N1 (rev-gatepin13/14): abrir para escribir y truncar un ejecutable de la lista del TPM, negado (programas
+        opcionales: lo que este núcleo no admite se queda sin cargar y lo dice el estado del gate)."""
+        self.exes_write_guarded = False
+        self.exes_truncate_guarded = []
+        if self.tpm_guarded and self.exes_fd is not None and self.off.get("s_dev") is not None:
+            try:   # N2: opcional (sin él, lo que cambie en el sitio sale de la lista en la vuelta siguiente)
+                fd, _log = prog_load(exewrite_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                      self.exes_fd), self.off["open"], b"arx_self_tpmw")
+                self.fds.append(fd)
+                self.fds.append(attach(fd))
+                self.exes_write_guarded = True
+            except BpfError:
+                self.exes_write_guarded = False
+            for hook, by_path, tname in TRUNCATE_PROGRAMS:   # N1: opcional, según el núcleo
+                needs = ("path_dentry", "d_inode") if by_path else ()
+                if self.off.get(hook) is None or any(self.off.get(k) is None for k in needs):
+                    continue
+                try:
+                    fd, _log = prog_load(truncate_program(self.off, self.protect_fd, self.state_fd,
+                                                          self.tries_fd, self.exes_fd, by_path),
+                                         self.off[hook], tname)
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.exes_truncate_guarded.append(hook)
+                except BpfError:
+                    continue
 
     def protect(self, procs: dict[int, int]) -> None:
         """Exactamente esos procesos (tgid → rol)."""
@@ -1598,6 +1792,7 @@ class SelfGuard:
             return out
         import os as _os
         self.tpm_strict = bool(strict)
+        self.strict_writes(self.tpm_strict)
         for p in paths:
             try:
                 st = _os.stat(p)
@@ -1609,17 +1804,59 @@ class SelfGuard:
             out.append(p)
         return out
 
-    def allow_tpm_exes(self, exes: dict[tuple[int, int], str]) -> None:
-        """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo) → nombre) pasan si los lanzó PID 1."""
+    def strict_writes(self, on: bool) -> list[str]:
+        """N2 de raíz, solo con protect.tpm_strict: file_permission, mmap_file y file_mprotect niegan escribir en un
+        ejecutable de la lista del TPM por un descriptor o una proyección de antes. Se cargan al ponerlo y se sueltan al
+        quitarlo (una búsqueda en un mapa por escritura, solo mientras esté puesto). Devuelve los ganchos cargados."""
+        loaded = self.__dict__.setdefault("strict_fds", {})
+        off = getattr(self, "off", None) or {}
+        if not on or getattr(self, "exes_fd", None) is None:
+            for hook in list(loaded):
+                for fd in loaded.pop(hook):
+                    _close_quiet(fd)
+            return []
+        for hook, build, name in STRICT_WRITE_PROGRAMS:
+            needs = {"perm": (), "mmap": (), "mprot": ("vm_flags", "vm_file")}[hook]
+            if hook in loaded or off.get(hook) is None or any(off.get(k) is None for k in needs):
+                continue
+            try:
+                fd, _log = prog_load(build(off, self.protect_fd, self.state_fd, self.tries_fd, self.exes_fd),
+                                     off[hook], name)
+            except BpfError:
+                continue
+            try:
+                loaded[hook] = [fd, attach(fd)]
+            except (BpfError, OSError):
+                _close_quiet(fd)
+        return sorted(loaded)
+
+    def strict_stats(self) -> dict[str, list[int]]:
+        """{gancho: [ns, veces]} de los programas de strict_writes (bpf_prog_info: run_time_ns y run_cnt). El núcleo solo
+        los cuenta con kernel.bpf_stats_enabled=1 (si no, 0): es cómo se mide lo que cuesta cada escritura."""
+        out = {}
+        for hook, fds in (getattr(self, "strict_fds", None) or {}).items():
+            try:
+                info = obj_info(fds[0], 232)
+                out[hook] = [struct.unpack_from("<Q", info, 192)[0], struct.unpack_from("<Q", info, 200)[0]]
+            except (OSError, struct.error):
+                continue
+        return out
+
+    def allow_tpm_exes(self, exes: dict[tuple, str]) -> None:
+        """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo[, generación]) → nombre) pasan si los lanzó
+        PID 1. rev-gatepin13 (N2): con la generación del inodo si el núcleo la da (si no, 0 en la clave)."""
         if self.exes_fd is None:
             return
-        want = dict(list(exes.items())[:MAX_TPM_EXES])
+        gen = (getattr(self, "off", None) or {}).get("i_generation") is not None
+        want = {(int(k[0]), int(k[1]), int(k[2]) if gen and len(k) > 2 else 0): name
+                for k, name in list(exes.items())[:MAX_TPM_EXES]}
         for k in [k for k in self.tpm_exes if k not in want]:
-            map_delete(self.exes_fd, struct.pack("<QII", k[0], k[1], 0))
+            map_delete(self.exes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF))
             self.tpm_exes.pop(k, None)
         for k, name in want.items():
             if k not in self.tpm_exes:
-                map_update(self.exes_fd, struct.pack("<QII", k[0], k[1], 0), struct.pack("<I", 1))
+                map_update(self.exes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF),
+                           struct.pack("<I", 1))
             self.tpm_exes[k] = name
 
     def _state(self) -> None:
@@ -1658,6 +1895,7 @@ class SelfGuard:
         return out
 
     def close(self) -> None:
+        self.strict_writes(False)
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
@@ -1768,11 +2006,18 @@ FS_IOC_GETVERSION = 0x80087601    # _IOR('v', 1, long): inode->i_generation en e
 
 def file_generation(fd: int) -> int:
     """La generación del inodo de un descriptor abierto (FS_IOC_GETVERSION); 0 si el sistema de ficheros no la da."""
+    got = file_generation_or_none(fd)
+    return 0 if got is None else got
+
+
+def file_generation_or_none(fd: int) -> int | None:
+    """La generación del inodo de un descriptor abierto (FS_IOC_GETVERSION), o None si el sistema de ficheros no la da
+    por ese ioctl (tmpfs, overlayfs: el núcleo puede tener una que desde aquí no se lee)."""
     import fcntl
     try:
         got = fcntl.ioctl(fd, FS_IOC_GETVERSION, b"\0" * 8)
     except OSError:
-        return 0
+        return None
     return struct.unpack_from("<I", got)[0]
 
 

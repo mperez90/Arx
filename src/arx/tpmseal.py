@@ -501,8 +501,10 @@ def pcr_policy(bank: int, pcrs: list[int], values: list[bytes], auth_value: bool
 
 
 # Cuarta revisión de L3 (M1): el objeto sellado también pide un valor de autorización (PolicyAuthValue), que vive en
-# un fichero que el LSM de Arx solo deja leer al guardián y al gate (bpflsm: arxfile_program): otro programa que hable
-# con el TPM (systemd-executor, tpm2-abrmd) no abre lo de Arx sin ese valor. Es 0600 de root, como el resto del estado.
+# un fichero que solo lee el gate: lo lista el conjunto fijado (bpflsm: SecretGuard, también con el gate parado) y,
+# mientras el gate corre, arxfile_program. Otro programa que hable con el TPM (systemd-executor, tpm2-abrmd) no abre lo
+# de Arx sin ese valor; lo que el guardián sella (el llavero de los cebos) se lo sella y abre el gate. Es 0600 de root,
+# como el resto del estado.
 AUTH_FILE = "tpm-auth.key"
 
 

@@ -9417,14 +9417,28 @@ ES = {
     "server restarts, and it denies nothing to new files":
         "pasa tras quitar Arx cuando una parte no pudo irse en orden; el núcleo conserva ese conjunto hasta reiniciar el "
         "servidor, y no niega nada a ficheros nuevos",
-    "Arx's gate found a secrets file that the set left by the previous gate does not guard, with nobody alive holding "
-    "that set ({sets}): it does not read it and waits":
-        "el gate de Arx encontró un fichero de secretos que el conjunto del gate anterior no guarda, sin nadie vivo que "
-        "sujete ese conjunto ({sets}): no lo lee y espera",
-    "the secrets file was replaced while Arx was not watching. Restart the server, or each account makes its code "
-    "again with its 12 words:  sudo arx account recover <name>":
-        "el fichero de secretos se cambió mientras Arx no vigilaba. Reinicia el servidor, o cada cuenta rehace su código "
-        "con sus 12 palabras:  sudo arx account recover <nombre>",
+    "Arx's gate found a secrets file that the set left by a previous gate does not guard, with nobody alive holding "
+    "that set ({sets}): it guards it in a set of its own, so nobody else reads it; it takes it as the accounts' "
+    "secrets only if it is the one its sealed state remembers, or if there is no state (a new installation)":
+        "el gate de Arx encontró un fichero de secretos que el conjunto de un gate anterior no guarda, sin nadie vivo que "
+        "sujete ese conjunto ({sets}): lo guarda en un conjunto suyo, para que nadie más lo lea; lo toma como los "
+        "secretos de las cuentas solo si es el que recuerda su estado sellado, o si no hay estado (una instalación "
+        "nueva)",
+    "it happens when Arx was removed without leaving in order and installed again without restarting the server. If "
+    "the gate also says that the secrets file is not the one it sealed, someone replaced it: restart the server and "
+    "each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "pasa cuando Arx se quitó sin salir en orden y se volvió a instalar sin reiniciar el servidor. Si el gate dice "
+        "también que el fichero de secretos no es el que selló, alguien lo cambió: reinicia el servidor y cada cuenta "
+        "rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
+    "the secrets file of the Arx accounts' codes is not the one Arx's gate sealed (its sealed state remembers "
+    "others): the gate does not take it and waits":
+        "el fichero de los secretos de los códigos de las cuentas de Arx no es el que selló el gate (su estado sellado "
+        "recuerda otros): el gate no lo toma y espera",
+    "someone replaced it while Arx was not running: whoever writes that file would decide the accounts' codes. "
+    "Restart the server, and each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "alguien lo cambió mientras Arx no estaba en marcha: quien escribe ese fichero decidiría los códigos de las "
+        "cuentas. Reinicia el servidor, y cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover "
+        "<nombre>",
     "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
     "protection; the secrets stay guarded)":
         "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "
@@ -10572,12 +10586,23 @@ ES = {
     "kernel no longer lets it open the TPM":
         "el {name} de antes que PID 1 sigue usando tras una actualización ya no es lo que pasó (cambió su contenido); el "
         "núcleo ya no le deja abrir el TPM",
-    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed); the kernel no "
-    "longer lets that one open the TPM":
-        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó); el núcleo ya no "
-        "le deja abrir el TPM a ese",
+    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed, or something left "
+    "PID 1 a descriptor of the previous one); the kernel no longer lets that one open the TPM":
+        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó, o algo le dejó a "
+        "PID 1 un descriptor del de antes); el núcleo ya no le deja abrir el TPM a ese",
     "a TPM user is what its signed package installed, unchanged; if you updated systemd, «systemctl daemon-reexec» "
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    "write over a program that may use the TPM":
+        "escribir encima de un programa que puede usar el TPM",
+    "a TPM user is what its signed package installed, unchanged: the package manager replaces it, nobody writes over it":
+        "un usuario del TPM es lo que instaló su paquete firmado, sin tocar: el gestor de paquetes lo sustituye, nadie "
+        "escribe encima",
+    "on its filesystem Arx cannot tell these from a reused inode, so the kernel never lets them open the TPM{strict}: "
+    "{paths}":
+        "en su sistema de ficheros Arx no los distingue de un inodo reutilizado, así que el núcleo nunca les deja abrir el "
+        "TPM{strict}: {paths}",
+    " (with protect.tpm_strict)":
+        " (con protect.tpm_strict)",
 }
