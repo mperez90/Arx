@@ -72,6 +72,11 @@ class TheDispatch(unittest.TestCase):
         d.dispatch()
         d.dispatch()
         self.assertEqual(lost, [3])                                    # una vez por cambio
+        d.on_lost(lost.append, key=1)
+        d.on_lost(lost.append, key=1)                                  # el mismo otra vez: no queda dos veces
+        r.lost_n = 4
+        d.dispatch()
+        self.assertEqual(lost, [3, 4, 4])                              # el primero (sin clave) y el de la clave 1
 
     def test_a_handler_that_fails_does_not_stop_it(self):
         r = fake_ring(128)

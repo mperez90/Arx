@@ -108,7 +108,7 @@ class Dispatcher:
     def __init__(self, ring: Ring):
         self.ring = ring
         self.handlers: dict[int, object] = {}
-        self.lost_handlers: list = []
+        self.lost_handlers: dict = {}
         self.seen_lost = 0
         self.thread: threading.Thread | None = None
         self.stop_ev = threading.Event()
@@ -117,8 +117,10 @@ class Dispatcher:
     def on(self, kind: int, handler) -> None:
         self.handlers[int(kind)] = handler
 
-    def on_lost(self, handler) -> None:
-        self.lost_handlers.append(handler)
+    def on_lost(self, handler, key=None) -> None:
+        """Quien repasa todo si se perdieron registros. Con la misma `key` (p. ej. el tipo de quien lo pide), sustituye
+        al anterior: quien se vuelve a registrar no queda dos veces."""
+        self.lost_handlers[key if key is not None else id(handler)] = handler
 
     def dispatch(self) -> None:
         for raw in self.ring.drain():
@@ -130,7 +132,7 @@ class Dispatcher:
         lost = self.ring.lost()
         if lost != self.seen_lost:
             self.seen_lost = lost
-            for handler in self.lost_handlers:
+            for handler in list(self.lost_handlers.values()):
                 self._call(handler, lost)
 
     @staticmethod
