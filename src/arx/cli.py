@@ -403,6 +403,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         n_acc = len(_acc.load()["accounts"])
         if n_acc:   # rc14: quién gobierna Arx aquí
             print(tr("  accounts       {n} · superadmin {o}  (arx account)", n=n_acc, o=_acc.owner() or "?"))
+            if (adv := _acc.require_key_advice()):   # alta12 (5): se propone, nunca se pone solo
+                print("                 ⚠ " + adv)
         else:
             print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
     base = baseline.load()

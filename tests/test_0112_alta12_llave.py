@@ -1,0 +1,91 @@
+"""0.1.2 · alta12 (5): en un servidor actualizado (con cuentas y sin accounts.require_key), arx doctor, arx status y el
+resumen tras actualizar proponen la llave, con la orden exacta. Nunca se pone solo.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import sys  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from _core_fixture import _isolate, setUpModule, tearDownModule  # noqa: E402,F401
+
+
+class TheKeyIsProposedNeverSet(unittest.TestCase):
+    def setUp(self):
+        _isolate(self)
+        from arx import accounts, config
+        self.a, self.c = accounts, config
+        ok, why, _secret, _seed = accounts.init_superadmin("ana", "Ana", "frase larga del dueño, la de siempre")
+        self.assertTrue(ok, why)
+        cfg = config.load_config()
+        cfg.get("accounts", {}).pop("require_key", None)   # como un servidor de antes de la 0.1.2
+        config.save_config(cfg)
+
+    def with_key(self):
+        d = self.a.load()
+        d["accounts"]["ana"]["keys"] = [{"id": "k1", "blob": "ssh-ed25519 AAAA", "name": "portátil"}]
+        self.a._save(d, vouch=False)
+
+    def test_the_advice_names_who_has_no_key_and_both_commands(self):
+        adv = self.a.require_key_advice()
+        self.assertIn("ana", adv)
+        self.assertIn("sudo arx account key add", adv)
+        self.assertIn("sudo arx config set accounts.require_key true", adv)
+        self.with_key()
+        adv = self.a.require_key_advice()
+        self.assertNotIn("key add", adv)
+        self.assertIn("sudo arx config set accounts.require_key true", adv)
+
+    def test_nothing_to_propose_without_accounts_or_with_it_on(self):
+        cfg = self.c.load_config()
+        cfg.setdefault("accounts", {})["require_key"] = True
+        self.c.save_config(cfg)
+        self.assertIsNone(self.a.require_key_advice())
+        with mock.patch.object(self.a, "exist", lambda: False):
+            self.assertIsNone(self.a.require_key_advice())
+
+    def test_doctor_warns_with_the_command(self):
+        from arx.modules import doctor
+        got = doctor.check_accounts({"cfg": self.c.load_config()})
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertEqual(got["fix"], "sudo arx account key add")
+        self.with_key()
+        got = doctor.check_accounts({"cfg": self.c.load_config()})
+        self.assertEqual(got["fix"], "sudo arx config set accounts.require_key true")
+
+    def test_the_summary_after_updating_proposes_it(self):
+        from arx import state_migrate
+        out = io.StringIO()
+        with mock.patch.object(state_migrate, "in_package_transaction", lambda: True), \
+                mock.patch.object(state_migrate, "run", lambda out=None: 0), contextlib.redirect_stdout(out):
+            self.assertEqual(state_migrate.command(), 0)
+        self.assertIn("accounts.require_key", out.getvalue())
+        self.assertIn("sudo arx account key add", out.getvalue())
+
+    def test_status_shows_it(self):
+        from arx import cli
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.suppress(Exception):
+            cli.main(["status"])
+        self.assertIn("accounts.require_key", out.getvalue())
+
+    def test_none_of_them_turns_it_on(self):
+        from arx import state_migrate
+        from arx.modules import doctor
+        doctor.check_accounts({"cfg": self.c.load_config()})
+        with mock.patch.object(state_migrate, "in_package_transaction", lambda: True), \
+                mock.patch.object(state_migrate, "run", lambda out=None: 0), contextlib.redirect_stdout(io.StringIO()):
+            state_migrate.command()
+        self.assertIsNot((self.c.load_config().get("accounts") or {}).get("require_key"), True)
+
+
+if __name__ == "__main__":
+    unittest.main()
