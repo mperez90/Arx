@@ -302,10 +302,41 @@ class ProtectOnWaitsForTheGuardToBeRegistered(unittest.TestCase):
                 mock.patch.object(selfprotect.runcmd, "run",
                                   lambda argv, **kw: order.append(" ".join(argv[1:]))), \
                 mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: order.append("wait")), \
+                mock.patch.object(selfprotect, "_wait_gate_set", lambda *a, **k: order.append("set")), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
                 mock.patch("sys.stdout"):
             selfprotect.run(mock.Mock(protect_cmd="on"))
-        self.assertEqual(order, ["try-restart arx.service", "wait", "try-restart arx-gate.service"])
+        self.assertEqual(order, ["set", "try-restart arx.service", "wait", "try-restart arx-gate.service"])
+
+    def _set(self, replies, gate=4100, timeout=5.0, lsm=True):
+        from arx.modules import bpflsm
+        asked = []
+
+        def ask(req, timeout=None):
+            asked.append(req["op"])
+            return replies(len(asked))
+        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: gate if unit == "arx-gate.service" else 5000), \
+                mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(bpflsm, "available", lambda: (lsm, "")):
+            got = selfprotect._wait_gate_set(timeout=timeout, sleep=lambda s: None)
+        return got, len(asked)
+
+    def test_from_off_it_first_waits_for_the_gate_to_pin_its_set(self):
+        """Lab de rpm: sin esperar al conjunto, el gate se reiniciaba con el suyo recién hecho y el guardián nuevo sin
+        registrar en él."""
+        starting = {"loaded": True, "secrets": "off", "secrets_pinned": False}
+        got = self._set(lambda n: {"loaded": True, "secrets": "kernel", "secrets_pinned": True} if n >= 4 else starting)
+        self.assertEqual(got, (True, 4))
+
+    def test_nothing_to_wait_for_without_gate_without_lsm_or_without_a_pin(self):
+        self.assertEqual(self._set(lambda n: {}, gate=None), (True, 0))
+        self.assertEqual(self._set(lambda n: {}, lsm=False), (True, 0))
+        self.assertEqual(self._set(lambda n: {"loaded": True, "secrets": "unpinned (OSError: x)"}), (True, 1))
+
+    def test_it_gives_up_waiting_for_the_set_at_its_limit(self):
+        got, n = self._set(lambda n: {"loaded": False, "secrets": "off"}, timeout=0.0)
+        self.assertFalse(got)
+        self.assertEqual(n, 1)
 
     def _wait(self, registered, gate=4100, guard=5000, timeout=5.0):
         polls = []

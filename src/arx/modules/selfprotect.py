@@ -10824,6 +10824,10 @@ def run(args) -> int:
         if not was_on:
             # el guardián y el gate deciden su SIGTERM con la protección de su arranque: se reinician ANTES de que el
             # drop-in lo impida (ya puesta, se quedan: pararlos es lo que la protección niega)
+            # el gate en marcha pone su conjunto al ver la protección puesta: con él ya fijado, que el guardián nuevo
+            # quede registrado se puede comprobar (sin conjunto, _wait_guard_registered no tenía nada que esperar y el
+            # gate se reiniciaba con el suyo recién hecho y el guardián nuevo sin registrar: visto en el lab de rpm)
+            _wait_gate_set()
             runcmd.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
             # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
             # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
@@ -11521,6 +11525,28 @@ def _guard_in_sets(pid: int, start: int) -> bool | None:
             with contextlib.suppress(OSError):
                 os.close(fd)
     return False
+
+
+def _wait_gate_set(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> bool:
+    """`arx protect on` desde apagada: hasta que el gate en marcha tiene su conjunto fijado (lo pone al ver la
+    protección puesta), con tope. True si lo tiene o si no lo va a tener (sin gate en marcha, un núcleo sin LSM bpf, o
+    la protección del núcleo ya cargada con el conjunto sin fijar)."""
+    from arx.modules import bpflsm
+    with contextlib.suppress(Exception):
+        if not bpflsm.available()[0]:
+            return True
+    deadline = time.monotonic() + timeout
+    while True:
+        if not _systemd_main("arx-gate.service"):
+            return True
+        r = ask_gate({"op": "status"}, timeout=2.0) or {}
+        if r.get("secrets_pinned"):
+            return True
+        if r.get("loaded") and str(r.get("secrets") or "") not in ("", "off", "waiting"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        sleep(0.5)
 
 
 def _wait_guard_registered(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> bool:
