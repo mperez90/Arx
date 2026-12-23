@@ -405,6 +405,26 @@ class TheWholeActor(Base):
         self.assertIn((901, signal.SIGSTOP), self.signals)
         self.assertTrue(self.frozen(1001))
 
+    def test_something_new_next_to_what_you_released_freezes_it_again(self):
+        a = {"type": "account", "key": "user:bob", "name": "bob", "uid": 1001, "proven": True, "pids": []}
+        self.attack(1001, 1001, self.slice(1001))
+        self.assertTrue(r.undo(r._actor_fp({"key": "user:bob"}), NOW)[0])
+        old = self.program(900, "/tmp/m", "cryptominer")
+        self.assertIn("ya soltaste", r._freeze_actor(a, [old], {}, NOW + timedelta(minutes=1)))
+        self.assertFalse(self.frozen(1001))
+        self.host.add(905, 1001, 1001, "user.slice/user-1001.slice/session-4.scope", "/tmp/otro")
+        r._freeze_actor(a, [old, self.program(905, "/tmp/otro", "reverse_shell")], {}, NOW + timedelta(minutes=1))
+        self.assertTrue(self.frozen(1001))
+
+    def test_every_process_of_one_cause_is_released_with_it(self):
+        cg = self.slice(1001)
+        self.attack(1001, 1001, cg)
+        self.host.add(906, 1001, 1001, cg, "/tmp/m")
+        self.handle(self.program(906, "/tmp/m", "cryptominer"))                   # el mismo programa, otro proceso
+        self.assertTrue(r.undo(r._actor_fp({"key": "user:bob"}), NOW)[0])
+        for pid in (900, 906):
+            self.assertIn("soltaste esto", self.handle(self.program(pid, "/tmp/m", "cryptominer"))["status"], pid)
+
     def test_a_new_process_of_the_same_program_is_not_what_you_released(self):
         cg = self.slice(1001)
         self.attack(1001, 1001, cg)
@@ -413,6 +433,18 @@ class TheWholeActor(Base):
         o = self.handle(self.program(902, "/tmp/m", "cryptominer"), NOW + timedelta(minutes=1))
         self.assertIn((902, signal.SIGSTOP), self.signals)
         self.assertTrue(self.frozen(1001), o["status"])
+
+    def test_the_same_thing_without_clear_signs_is_only_watched_in_any_process(self):
+        cg = "system.slice/php8.4-fpm.service"
+        self.noisy(33, None, cg, r.CLASS_LIMIT["proc"] + 4)
+        (b,) = [b for b in r._load_blocks() if b.get("actor")]
+        last = max(self.host.procs)
+        same = self.host.field(last, 4)
+        self.assertTrue(r.undo(b["fp"], NOW)[0])
+        self.host.add(950, 33, None, cg, same)
+        o = self.handle(self.program(950, same), NOW + timedelta(minutes=2))
+        self.assertIn("soltaste esto", o["status"])
+        self.assertNotIn((950, signal.SIGSTOP), self.signals)
 
     def test_what_is_worse_than_what_you_released_is_contained(self):
         self.attack(1001, 1001, self.slice(1001))
@@ -499,6 +531,14 @@ class TheWholeActor(Base):
         self.assertEqual((go["pids"], go["births"], go["origins"]), ([1], {"1": 11}, {"1": "o/1"}))
         self.assertEqual((go["frozen"], go["shared"]), (["c1"], ["c1"]))        # el 3 es ya otro proceso
         self.assertIsNone(actors._part_of(rv, {"procs": [[2, 12]]}, [{"procs": [[2, 12]]}]))
+
+    def test_a_shared_cell_is_not_thawed_when_one_leaves(self):
+        thawed = []
+        with mock.patch.object(actors.freezer, "_ours_frozen_path", lambda c: True), \
+                mock.patch.object(actors.freezer, "_freeze_cgroup", lambda c, on: thawed.append((c, on))), \
+                mock.patch.object(actors.freezer, "_drop_cell", lambda c: None):
+            actors.freezer._release_cells({"frozen": ["c1", "c2"], "shared": ["c1"]})
+        self.assertEqual(thawed, [("c2", False)])
 
     def test_the_part_of_one_in_what_has_no_network(self):
         rv = {"tool": "confine", "scopes": [{"path": "a", "pid": 1}, {"path": "b", "pid": 2}], "units": [], "stopped": [1, 2],

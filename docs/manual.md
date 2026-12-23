@@ -974,8 +974,8 @@ process stopped) is listed once and undone whole. The specific commands below st
 
 The containment of an account, a service or a container ([10.3](#103-guardrails)) is listed with everything it holds,
 each thing with its own id. `sudo arx undo <its id>` releases it whole; `sudo arx undo <id of one thing>` releases only
-that. Releasing it whole is not a verdict on each thing in it: for one day Arx only watches those same things, with
-those same processes, and anything new from the same account is contained again.
+that. Releasing it whole is not a verdict on each thing in it: for one day Arx only watches those same things (with
+clear signs of an attack, only in those same processes), and anything new from the same account is contained again.
 
 #### `arx blocks`: what an intrusion left blocked with no time limit
 

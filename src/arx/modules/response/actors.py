@@ -620,8 +620,7 @@ def _operator_inside(uid: int) -> bool:
         if privwatch.admin_session(pid):
             return True
         if lu is not None and lu != uid:
-            other = _actor_account(uid=lu)["name"]
-            if lu == 0 or admins.account_is_admin(other, lu) is not False:
+            if admins.account_is_admin(_actor_account(uid=lu)["name"], lu) is not False:   # root, siempre
                 return True
     return False
 

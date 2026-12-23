@@ -297,6 +297,8 @@ class WhoWrites(Base):
         self.assertEqual(self.writer(unit, ("vsftpd",)), "session")
         self.assertEqual(self.writer("system.slice/xinetd.service", ("vsftpd",)), "session")
         self.assertEqual(self.writer("system.slice/otra.service", ("vsftpd",)), "other")
+        with mock.patch.object(procid, "running_exe", lambda pid: "/usr/bin/dash"):
+            self.assertEqual(self.writer(unit, ("vsftpd",)), "other")  # en su unidad, pero no es él
         same[0] = False
         self.assertEqual(self.writer(unit, ("vsftpd",)), "other")      # corre otro fichero
         same[0] = True
@@ -305,8 +307,8 @@ class WhoWrites(Base):
         self.assertEqual((webworkers.writer_of(os.stat(path)), asked), ("session", []))    # el gestor de paquetes no se espera
         real = os.stat
         with mock.patch.object(webworkers.os, "stat", lambda p, *a, **k: st if p == exe else real(p, *a, **k)):
-            webworkers._prove()
-            webworkers._prove()
+            for _ in range(2):
+                webworkers.refresh()                                   # el barrido
         self.assertEqual(asked, [exe])                                  # y una vez por fichero
         self.assertEqual(webworkers.writer_of(os.stat(path)), "other")  # lo apuntado se corrige
         self.assertEqual(self.writer(unit, ("vsftpd",)), "other")
@@ -587,6 +589,7 @@ class ASiteWithItsOwnAccount(Base):
         self.event(path, "other")
         (f,) = self.told()
         self.assertEqual((f["target"]["writer"], f["target"].get("modified")), ("other", None))
+        self.assertIn("tarea programada", f["why"])
         self.write("otro.php", PLAIN)
         self.event(self.root + "/otro.php", "other")
         self.assertEqual(self.told(), [])
@@ -895,8 +898,37 @@ class AWholeLap(Base):
         order = []
         real = webwalk.Walk._visit
         self.patch(webwalk.Walk, "_visit", lambda w, d, b: order.append(d) or real(w, d, b))
+        self.scan()
+        self.assertIn(self.root + "/z", order)                                # en el mismo barrido
+        self.assertNotIn(self.root + "/grande/n059", order)
         self.lap()
         self.assertLess(order.index(self.root + "/z/n004"), order.index(self.root + "/grande/n059"))
+
+    def test_only_what_changed_is_listed_unless_notices_were_lost(self):
+        self.patch(webroots, "DIRS_MAX", 200)
+        self.patch(webroots, "SWEEP_LOOKS", 10000)
+        self.scan(), self.scan()
+        listed = []
+        real = webwalk.Walk._list
+        self.patch(webwalk.Walk, "_list", lambda w, d: listed.append(d) or real(w, d))
+        self.scan()
+        self.assertEqual(listed, [])
+        new = self.write("grande/n030/y.php")
+        self.assertEqual([f["target"]["path"] for f in self.scan()], [new])
+        self.assertEqual(listed, [self.root + "/grande/n030"])
+        listed.clear()
+        webworkers.missed()
+        self.scan()
+        self.assertEqual(len(listed), 1 + 4 + 70 + 2)
+
+    def test_what_was_not_reached_is_seen_even_if_where_it_was_is_lost(self):
+        self.patch(webroots, "DIRS_MAX", 200)
+        self.scan()
+        for _ in range(8):                                                    # cada barrido, sin saber por dónde iba el anterior
+            webroots._laps.update(path=None, laps={})
+            os.path.exists(webroots._laps_path()) and os.unlink(webroots._laps_path())
+            self.scan()
+        self.assertEqual(set(webroots.state()[self.root]["files"]), self.want)
 
     def test_what_appears_and_goes_away_during_the_lap(self):
         self.lap()
@@ -979,6 +1011,20 @@ class AWholeLap(Base):
 
 
 class ManySites(Base):
+    def test_with_more_sites_than_fit_each_has_its_turn(self):
+        roots = [f"{self.d}/s{i}" for i in range(6)]
+        for r in roots:
+            os.makedirs(r + "/a")
+        self.patch(webroots, "SWEEP_LOOKS", 12)      # una o dos raíces por barrido
+        self.patch(webroots, "SHARE_MIN", 12)
+        looks, real = [], webroots._Sweep.advance
+        self.patch(webroots._Sweep, "advance", lambda s, site, share: looks.append(site.root) or real(s, site, share))
+        webroots.scan(roots, {ME})
+        self.assertLess(len(looks), 4)               # el tope es del barrido, tenga las raíces que tenga
+        for _ in range(8):
+            webroots.scan(roots, {ME})
+        self.assertEqual([r for r in roots if not webroots.state()[r]["seeded"]], [])
+
     def test_by_turns_and_none_is_left_out(self):
         roots = []
         for i in range(6):

@@ -609,11 +609,15 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
         all_sites.append(_Site(root, prev, dict(lap), min(DIRS_MAX, n + DIRS_ALL - total) - n,
                                max(1000, FILES_LOOSE // len(web_roots))))
     sweep.waited({s.root: s for s in all_sites})
-    left, todo = SWEEP_LOOKS, list(all_sites)
+    left, todo, i = SWEEP_LOOKS, list(all_sites), 0
     while todo and left > 0:
         for i, site in enumerate(todo):
+            if left <= 0:
+                break
             left -= sweep.advance(site, max(SHARE_MIN, left // (len(todo) - i)))
-        todo = [s for s in todo if not s.done]
+        else:
+            i = 0
+        todo = [s for s in todo[i:] + todo[:i] if not s.done]   # a quien no le llegó, el primero la vez siguiente
     _turn[0] = todo[0].root if todo else ""
     if set(was) != set(web_roots) or any(s.dirty or s.walk.changed for s in all_sites):
         now = {s.root: {"dirs": s.dirs, "files": s.files, "seeded": s.seeded} for s in all_sites}

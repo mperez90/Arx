@@ -982,8 +982,8 @@ sale una sola vez y se deshace entero. Los comandos específicos de abajo siguen
 
 La contención de una cuenta, un servicio o un contenedor ([10.3](#103-salvaguardas)) sale con todo lo que reúne, cada
 cosa con su propio id. `sudo arx undo <su id>` la suelta entera; `sudo arx undo <id de una cosa>` suelta solo esa.
-Soltarla entera no es un veredicto sobre cada cosa: durante un día Arx solo vigila esas mismas cosas, con esos mismos
-procesos, y lo nuevo que haga la misma cuenta se contiene otra vez.
+Soltarla entera no es un veredicto sobre cada cosa: durante un día Arx solo vigila esas mismas cosas (con señales claras
+de ataque, solo en esos mismos procesos), y lo nuevo que haga la misma cuenta se contiene otra vez.
 
 #### `arx blocks`: lo que una intrusión dejó bloqueado sin plazo
 

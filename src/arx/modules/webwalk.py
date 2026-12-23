@@ -108,8 +108,7 @@ class Walk:
             return sorted(self._known_kids(d)), None
         subs, entries = got
         budget[0] -= len(entries)
-        # None mientras sea reciente, o si alguno de los suyos no cabe: la vuelta siguiente lo vuelve a listar
-        self._keep(d, None if self.room <= 0 and any(x not in self.dirs for x in subs) else cur)
+        self._keep(d, cur)   # None mientras sea reciente: la vuelta siguiente lo vuelve a listar
         for x in self._known_kids(d) - set(subs):
             self._drop(x)
         return subs, entries
