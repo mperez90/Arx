@@ -15,7 +15,7 @@ from arx.modules import cgnames, execfanwatch, ransomware, vitals  # noqa: E402
 
 # lo que no puede fallar de una manera que acabe con un hilo (o no lo hace con lo que se le da)
 CALM = frozenset("sleep monotonic time wait is_set clear set len min max round int float bool str type isinstance getpid get append "
-                 "pop popleft discard add update random any sum list dict sorted items values tuple swallowed".split())
+                 "pop popleft discard add update random any sum list dict sorted items values tuple swallowed mark failed fileno".split())
 SENSORS = {"modules/execwatch.py": "execwatch", "modules/dnswatch.py": "dnswatch", "modules/portwatch.py": "portwatch",
            "modules/netnew.py": "netnew", "modules/tablewatch.py": "tablewatch"}   # `vitals.check_sensors` los relanza
 # otro los vuelve a abrir: (fichero, función del hilo) → el texto que lo hace, y dónde está
@@ -27,11 +27,8 @@ AGAIN = {("modules/filewatch.py", "_listen"): ("modules/guard.py", "_quietly(fil
          ("modules/intel.py", "_work"): ("modules/intel.py", "_worker[0].is_alive()"),
          ("modules/profile.py", "_investigate_work"): ("modules/profile.py", "_investigate_worker[0].is_alive()"),
          ("modules/trust.py", "_work"): ("modules/trust.py", "_worker[0].is_alive()"),
+         ("modules/gate.py", "_run"): ("modules/gate.py", "let_go, writer.check, _look_threads)"),
          ("modules/guard.py", "loop"): ("modules/guard.py", "_memory_restart(cfg, act)")}   # la última vuelta: reinicia el guardián
-# los del gate, uno a uno: ninguno más
-BY_THE_GATE = frozenset({("modules/gate.py", "loop"), ("modules/gate.py", "watchdog"), ("modules/selfprotect.py", "guardian_tpm_seal"),
-                         ("modules/selfprotect.py", "_kc_loop"), ("modules/selfprotect.py", "_accept"),
-                         ("modules/selfprotect.py", "_loop"), ("modules/kbrake.py", "_links_loop")})
 
 
 def broad(node: ast.Try) -> bool:
@@ -73,27 +70,34 @@ def loose(loop: ast.While) -> list[str]:
     return out
 
 
-def threads(tree) -> list[str]:
-    """Los nombres de las funciones que corren en un hilo a pelo: las de `vitals.keep` no están."""
-    out = []
-    for c in ast.walk(tree):
-        if isinstance(c, ast.Call) and getattr(c.func, "attr", getattr(c.func, "id", "")) == "Thread":
-            t = next((k.value for k in c.keywords if k.arg == "target"), None)
-            out.append(getattr(t, "id", getattr(t, "attr", None)))
-    return [n for n in out if n and n != "keep"]
+def threads(tree) -> list[ast.FunctionDef]:
+    """Las funciones que corren en un hilo a pelo: las de `vitals.keep` no están. Un nombre es el de la función más cercana que lo
+    lleva; un atributo, cualquiera que se llame así."""
+    out, everywhere = [], [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+
+    def walk(node, scopes):
+        for c in ast.iter_child_nodes(node):
+            if isinstance(c, ast.Call) and getattr(c.func, "attr", getattr(c.func, "id", "")) == "Thread":
+                t = next((k.value for k in c.keywords if k.arg == "target"), None)
+                if isinstance(t, ast.Name):
+                    near = ([f for f in ast.walk(s) if isinstance(f, ast.FunctionDef) and f.name == t.id] for s in reversed(scopes))
+                    out.extend(next((got for got in near if got), []))
+                elif isinstance(t, ast.Attribute) and t.attr != "keep":
+                    out.extend(f for f in everywhere if f.name == t.attr)
+            walk(c, [*scopes, c] if isinstance(c, ast.FunctionDef) else scopes)
+    walk(tree, [tree])
+    return out
 
 
 def bare_loops(text: str) -> dict[str, list[str]]:
     """{función de un hilo: lo que sus bucles llaman sin un `try` DENTRO de la vuelta}: con uno por fuera, el primer fallo es el
     último."""
-    tree, out = ast.parse(text), {}
-    wanted = set(threads(tree))
-    for fn in ast.walk(tree):
-        if isinstance(fn, ast.FunctionDef) and fn.name in wanted:
-            for n, up in inside(fn):
-                if isinstance(n, ast.While) and not any(isinstance(u, ast.While) for u in up):
-                    if bad := loose(n):
-                        out.setdefault(fn.name, []).extend(bad)
+    out = {}
+    for fn in dict.fromkeys(threads(ast.parse(text))):
+        for n, up in inside(fn):
+            if isinstance(n, ast.While) and not any(isinstance(u, ast.While) for u in up):
+                if bad := loose(n):
+                    out.setdefault(fn.name, []).extend(bad)
     return out
 
 
@@ -105,15 +109,13 @@ class EveryLoop(unittest.TestCase):
             rel = path.relative_to(SRC).as_posix()
             for fn, calls in bare_loops(path.read_text(encoding="utf-8")).items():
                 seen.add((rel, fn))
-                if (rel, fn) in BY_THE_GATE:
-                    continue
                 if rel in SENSORS:
                     self.assertRegex(guard, rf"register_sensor\([^\n]*{SENSORS[rel]}\.health", rel)
                     continue
                 self.assertIn((rel, fn), AGAIN, f"{rel} {fn}: {calls[:6]} fuera de un try: que lo lleve `vitals.keep`")
                 where, text = AGAIN[rel, fn]
                 self.assertIn(text, (SRC / where).read_text(encoding="utf-8"), (rel, fn))
-        self.assertEqual((set(AGAIN) | BY_THE_GATE) - seen, set(), "ya no hace falta que estén en la lista")
+        self.assertEqual(set(AGAIN) - seen, set(), "ya no hace falta que estén en la lista")
 
     def test_the_check_sees_what_it_has_to_see(self):
         base = "import threading\ndef f():\n    while True:\n{}\nthreading.Thread(target=f).start()\n"
@@ -123,6 +125,9 @@ class EveryLoop(unittest.TestCase):
                            ("        time.sleep(1)", [])):
             self.assertEqual(bare_loops(base.format(body)).get("f", []), want, body)
         self.assertEqual(bare_loops("def f():\n    while True:\n        work()\nThread(target=vitals.keep, args=(f,))\n"), {})
+        two = "def a():\n    def f():\n        while True:\n            {}\n    Thread(target={})\n"                          # la suya, no la de otra
+        self.assertEqual(bare_loops(two.format("work()", "keep, args=(f,)") + two.format("pass", "f").replace("def a", "def b")), {})
+        self.assertEqual(bare_loops(two.format("pass", "f") + two.format("work()", "f").replace("def a", "def b")), {"f": ["work:9"]})
         self.assertEqual(bare_loops("def f():\n    try:\n        while True:\n            work()\n    except Exception:\n        pass\nThread(target=f)\n"),
                          {"f": ["work:4"]})
 

@@ -60,7 +60,7 @@ import time
 
 from arx import config, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import fanfd, procid, statsig, unitpath, vitals
+from arx.modules import fanfd, procid, statsig, turns, unitpath, vitals
 from arx.textio import kernel_set, textlines, textread
 from arx.statelock import serialized
 
@@ -108,6 +108,7 @@ STALL_THROTTLED_S = 6.0
 STOP_BUDGET_S = 2.0            # gatefix: pedido parar, lo que tiene el bucle para empezar a soltar los grupos…
 RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, el vigía suelta el de permiso y sale
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
+BAIT_AGAIN_S = 1.0             # los avisos de los cebos que no se pudieron leer, otra vez en esto (lo demás no espera)
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
@@ -916,6 +917,9 @@ def _stop_deadline(g) -> float:
 
 class Gate:
     """El bucle del gate. Todo lo que no sea contestar al kernel va fuera de su camino (anotar, recargar, marcar)."""
+
+    bait_error: OSError | None = None   # por qué no se pudieron leer los avisos de los cebos la última vez…
+    bait_again = 0.0                    # …y desde cuándo se vuelve a intentar
 
     def __init__(self, cfg: dict | None = None, mode: str | None = None):
         self.libc = _libc()
@@ -1984,7 +1988,8 @@ class Gate:
         return True
 
     def loop_once(self) -> None:
-        fds = [self.fd] + [f for f in (self.dirwatch_fd, self.bait_fd, self.wake_fd) if f >= 0]
+        bait = -1 if self.bait_error is not None and time.monotonic() < self.bait_again else self.bait_fd
+        fds = [self.fd] + [f for f in (self.dirwatch_fd, bait, self.wake_fd) if f >= 0]
         r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
         if self.wake_fd >= 0 and self.wake_fd in r:
             try:
@@ -2050,8 +2055,12 @@ class Gate:
         if self.bait_fd >= 0 and self.bait_fd in r:
             try:
                 data, _emptied = fanfd.read(self.bait_fd)
-            except OSError:
+                self.bait_error = None
+            except OSError as err:
                 data = b""
+                if err.errno not in (errno.EAGAIN, errno.EINTR):   # se cuenta, y no se le pregunta otra vez enseguida
+                    vitals.swallowed("gate.Gate.loop_once", err, always=True)
+                    self.bait_error, self.bait_again = err, time.monotonic() + BAIT_AGAIN_S
             for mask, efd, pid in parse(data):
                 if efd < 0:
                     continue
@@ -2563,8 +2572,10 @@ def wake_watch_start(wake) -> bool:
         except OSError:
             return 0
 
+    off = size_now()
+
     def loop():
-        off = size_now()
+        nonlocal off                         # lo ya leído, también si este hilo vuelve a empezar (vitals.keep)
         poller = select.poll()
         poller.register(fd, select.POLLIN)
         while _wake_state["mode"] == "on":
@@ -2573,7 +2584,9 @@ def wake_watch_start(wake) -> bool:
             hit = False
             try:
                 data = os.read(fd, 64 * 1024)
-            except OSError:
+            except OSError as err:
+                if err.errno not in (errno.EAGAIN, errno.EINTR):
+                    raise                    # siempre fallaría: se cuenta, y vuelve a empezar cada vez más despacio
                 data = b""
             pos = 0
             while pos + 16 <= len(data):
@@ -2602,7 +2615,7 @@ def wake_watch_start(wake) -> bool:
         os.close(fd)
 
     _wake_state["mode"] = "on"
-    threading.Thread(target=loop, name="arx-gatewake", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(loop,), name="arx-gatewake", daemon=True).start()
     return True
 
 
@@ -3003,7 +3016,8 @@ def _verifier_only(cfg: dict | None) -> int:
             got = keeper.poll()
             if got:
                 _append_events(_kernel_paths(got))
-            if keeper.accept_ok():        # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+            _look_threads()
+            if _beats(keeper):
                 _sd_notify("WATCHDOG=1")
                 keeper.alive()
     except KeyboardInterrupt:
@@ -3012,6 +3026,85 @@ def _verifier_only(cfg: dict | None) -> int:
         limits_stop.set()
         keeper.close()
     return 0
+
+
+GIVE_UP_EVERY_S = 3600.0   # un gate que se arrancó otra vez por un hilo suyo no lo repite antes de esto: seguiría igual
+GIVE_UP_AGAIN_S = 60.0     # sin poder apuntarlo (o ya hecho hace poco), se vuelve a mirar en esto
+_giving_up: dict = {"done": False, "next": 0.0}
+
+
+def _look_threads() -> None:
+    """El vigía, en cada vuelta: los hilos esenciales que pasan de su tope (turns) quedan en el estado, para el guardián; y si uno
+    sin el que el gate no hace lo suyo tampoco vuelve en otro tanto, el gate deja de latir (`_beats`) y systemd lo arranca otra
+    vez. Como mucho una vez cada GIVE_UP_EVERY_S, apuntado antes en su estado: si arrancar de nuevo no lo arregla, un gate que
+    sigue con lo demás vale más que uno que se reinicia sin parar."""
+    turns.look()
+    name, now = turns.hopeless(), time.monotonic()
+    if name is None or _giving_up["done"] or now < _giving_up["next"]:
+        return
+    _giving_up["next"] = now + GIVE_UP_AGAIN_S
+    try:
+        last = (config.read_json(_state_path(), {}) or {}).get("gave_up")
+        if isinstance(last, dict):
+            ago = obstime.elapsed(last.get("o"))
+            if ago is None or ago < GIVE_UP_EVERY_S:
+                ago = time.time() - float(last.get("at") or 0) if ago is None else ago
+                if 0 <= ago < GIVE_UP_EVERY_S:
+                    return
+        row = {"name": name, "at": time.time(), "o": obstime.mark()}
+        if not _update_state(lambda st: st.__setitem__("gave_up", row)):
+            return
+    except (OSError, TypeError, ValueError) as err:
+        vitals.swallowed("gate._look_threads", err, always=True)
+        return
+    _giving_up["done"] = True
+    print(tr("⚠ gate: the thread \"{name}\" does nothing useful and did not come back: starting the gate again", name=name),
+          flush=True)
+
+
+def _beats(keeper) -> bool:
+    """¿Late el gate para systemd? Vivo pero sordo no (verificación O-N1), ni con un hilo esencial que ya no vuelve."""
+    return keeper.accept_ok() and not _giving_up["done"]
+
+
+def _watchdog(g, writer) -> None:
+    """Vigía: una respuesta que tarda más de STALL_S suelta el grupo, para que el sistema no espere; el escritor, vivo (si
+    murió, lo arranca otra vez y lo dice); y los demás hilos, por su última vuelta útil (_look_threads). Lo que falle de una cosa
+    se cuenta y no se lleva a las demás. Y al parar (gatefix): si el bucle no llega a soltar los grupos en STOP_BUDGET_S, o
+    soltarlos tarda más de RELEASE_BUDGET_S, el grupo de permiso se suelta aquí y se sale; y lo que viene después (esperar al
+    escritor, lo último que se escribe), tampoco pasa de STOP_TOTAL_S (_watch_stop)."""
+    mark = throttled_at = None
+
+    def braked():
+        nonlocal mark, throttled_at
+        now_mark = throttle_mark()
+        if now_mark is not None and mark is not None and now_mark != mark:
+            throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
+        mark = now_mark if now_mark is not None else mark
+
+    def let_go():
+        since, now = g.pending_since, time.monotonic()
+        if since and _stuck(now - since, None if throttled_at is None else now - throttled_at):
+            try:
+                print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
+            finally:                     # también sin dónde decirlo
+                fanfd.retire(g.fd)
+                os._exit(3)
+
+    # R7a: una señal con el bucle ocupado también para, desde aquí
+    jobs = (lambda: _take_stop_signal(g), braked, let_go, writer.check, _look_threads)
+    while not g.stop.wait(1.0):
+        good = True
+        for job in jobs:
+            try:
+                job()
+            except Exception as err:  # noqa: BLE001
+                vitals.swallowed("gate._watchdog", err, always=True)
+                turns.failed("watchdog", err)
+                good = False
+        if good:
+            turns.mark("watchdog")
+    _watch_stop(g)
 
 
 class _Trouble:
@@ -3087,6 +3180,7 @@ class _Writer:
                          e=f"{type(e).__name__}: {e}"), flush=True)
                 return False
             self.thread, self.started, self.stuck = t, time.monotonic(), None
+            turns.essential("writer", t)
             return True
 
     def check(self, now: float | None = None) -> bool:
@@ -3167,9 +3261,11 @@ class _Writer:
             while not g.stop.is_set():
                 g.written.wait(60)   # lo que se decide la despierta al instante; en reposo, una vez por minuto
                 g.written.clear()
-                self.round()
+                if self.round():
+                    turns.mark("writer")
         except BaseException as e:   # noqa: BLE001 - lo dice el vigía, que lo vuelve a arrancar
             self.error = e
+            turns.failed("writer", e)
             vitals.swallowed("gate._Writer._run", e)   # y `arx status` lo cuenta (el estado del gate lleva lo apartado)
 
     def round(self, final: bool = False) -> bool:
@@ -3332,37 +3428,12 @@ def run_service(cfg: dict | None = None) -> int:
         g.brake_sync()
         g._bpf_pin()
 
-        def watchdog():
-            """Vigía: una respuesta que tarda más de STALL_S suelta el grupo, para que el sistema no espere; el
-            escritor, vivo (si murió, lo arranca otra vez y lo dice). Y al parar (gatefix): si el bucle no llega a
-            soltar los grupos en STOP_BUDGET_S, o soltarlos tarda más de RELEASE_BUDGET_S, el grupo de permiso se suelta
-            aquí y se sale; y lo que viene después (esperar al escritor, lo último que se escribe), tampoco pasa de
-            STOP_TOTAL_S (_watch_stop)."""
-            from arx.modules import fanfd
-            mark, throttled_at = throttle_mark(), None
-            while not g.stop.wait(1.0):
-                if _take_stop_signal(g):   # R7a: una señal con el bucle ocupado también para, desde aquí
-                    break
-                now_mark = throttle_mark()
-                if now_mark is not None and mark is not None and now_mark != mark:
-                    throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
-                mark = now_mark if now_mark is not None else mark
-                since = g.pending_since
-                now = time.monotonic()
-                if since and _stuck(now - since, None if throttled_at is None else now - throttled_at):
-                    print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
-                    fanfd.retire(g.fd)
-                    os._exit(3)
-                try:
-                    writer.check()
-                except Exception as _err:  # noqa: BLE001 - el vigía nunca muere por mirar al escritor
-                    vitals.swallowed("gate.run_service.watchdog", _err)
-            _watch_stop(g)
-
         # Q3: el escritor antes que el vigía (que solo lo vuelve a arrancar). T4: si no arranca (sin hilos), se dice y lo
         # reintenta el vigía; el gate sigue contestando
         writer.start()
-        threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
+        looker = threading.Thread(target=_watchdog, args=(g, writer), name="arx-gate-watchdog", daemon=True)
+        looker.start()
+        turns.essential("watchdog", looker)
         _stop_on_signals(g)
         _stop_policy(g, keeper)
         # gatefix: las marcas de PERMISO, lo último antes del bucle. Hasta aquí nadie espera al gate (arrancar el
@@ -3414,6 +3485,10 @@ def run_service(cfg: dict | None = None) -> int:
         while not _take_stop_signal(g):
             with sec("gate.loop_once"):
                 g.loop_once()
+            if g.bait_error is None:
+                turns.mark("fanotify")
+            else:
+                turns.failed("fanotify", g.bait_error)
             if not ready["sent"]:
                 ready_tick()
             with sec("gate.bpf_poll"):
@@ -3455,7 +3530,7 @@ def run_service(cfg: dict | None = None) -> int:
             if time.monotonic() - last_ping >= WATCHDOG_PING_S:
                 last_ping = time.monotonic()
                 with sec("gate.2s.watchdog_ping"):
-                    if keeper.accept_ok():     # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                    if _beats(keeper):
                         _sd_notify("WATCHDOG=1")   # congelado, systemd lo reinicia
                         keeper.alive()             # y el núcleo lo deja (un gate colgado, systemd puede con él)
             if time.monotonic() - last_mark > REMARK_EVERY_S:
