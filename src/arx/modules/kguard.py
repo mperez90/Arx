@@ -1397,6 +1397,10 @@ class KernelCover:
         vb = getattr(self, "valuable", None)
         return vb.attempts() if vb is not None else []
 
+    def valuable_stops(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.stops() if vb is not None else []
+
     def valuable_dir_attempts(self) -> list[dict]:
         vb = getattr(self, "valuable", None)
         return vb.dir_attempts() if vb is not None else []

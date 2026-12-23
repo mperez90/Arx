@@ -9502,6 +9502,15 @@ ES = {
         "hay una ventana abierta desde otra sesión de {person}; solo vale para esa. ",
     "the window of {person} is closed. ":
         "la ventana de {person} está cerrada. ",
+    "Arx stopped process {comm} (pid {pid}) of account {user}: it was writing files of {tree} through a shared mapping past the budget ({budget} in {window} s; stopped {n} times). What it wrote until then is written":
+        "Arx detuvo el proceso {comm} (pid {pid}) de la cuenta {user}: escribía ficheros de {tree} por una proyección "
+        "compartida pasado el presupuesto ({budget} en {window} s; detenido {n} veces). Lo que escribió hasta entonces "
+        "está escrito",
+    "a write through mapped memory cannot be refused, so the process that writes is stopped (SIGSTOP, reversible). If it is yours: open a window with your Arx account (sudo arx protect unlock) from its session and resume it with  kill -CONT {pid} ; with the window open it is not stopped. Resumed without a window, its next page stops it again":
+        "una escritura por memoria proyectada no se puede negar: se detiene al proceso que escribe (SIGSTOP, "
+        "reversible). Si es tuyo: abre una ventana con tu cuenta de Arx (sudo arx protect unlock) desde su sesión y "
+        "reanúdalo con  kill -CONT {pid} ; con la ventana abierta no se detiene. Si se reanuda sin ventana, su página "
+        "siguiente lo vuelve a detener",
     "the path of the valuable tree {tree} no longer leads to its folder (renamed, replaced or something mounted on top): Arx keeps protecting that folder and what is at the path now":
         "la ruta del árbol valioso {tree} ya no lleva a su carpeta (renombrada, sustituida o con algo montado encima): "
         "Arx sigue protegiendo esa carpeta y lo que hay ahora en la ruta",

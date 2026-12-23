@@ -889,6 +889,10 @@ VT_OK = -176                      # la clave de vout: [-176, -152) (24 bytes)
 VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
 VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | árbol, loginuid, 0)
 VT_WHO = -232                     # cuenta: lo leído de las credenciales de quien escribe
+VT_SK, VT_SV = -240, -272         # la clave de vstop (tgid, árbol) y un valor nuevo: [-272, -240)
+VT_STOP_MAX = 1024                # los procesos detenidos que se recuerdan (por proceso y árbol)
+SIGSTOP = 19
+HELPER_PID_TGID, HELPER_COMM, HELPER_SEND_SIGNAL = 14, 16, 109
 VT_DIR_ALERTS_MAX = 6             # avisos distintos de carpetas negadas por cuenta, árbol y hora (más, se agrupan)
 DIR_REFUSED, DIR_MOVED = 0, 8     # los dos contadores de vdir
 S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
@@ -1138,6 +1142,27 @@ def _vt_unrecent(off: dict, fds: dict) -> list:
     return out + [("ja", "dirin_done")]
 
 
+def _vt_stop(off: dict, fds: dict) -> list:
+    """Pasado el presupuesto, una escritura por una proyección compartida no se puede negar (fentry): se detiene al
+    proceso que escribe (SIGSTOP al actual, a nadie más; reversible), salvo si su sesión tiene una ventana. vstop
+    [{tgid, árbol}] = {cuenta << 32 | árbol, veces, comm}. Reanudado sin ventana, la página siguiente lo vuelve a
+    parar. Acaba en «allow»: no cuenta como negado."""
+    if fds.get("vstop") is None:
+        return [("ja", "allow")]
+    return [*_vt_window(off, fds, "allow", "stop"),
+            "stop",
+            b.call(HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, VT_SK), b.ldx_w(1, 10, -40),
+            b.stx_w(10, 1, VT_SK + 4),
+            b.ld_map_fd(1, fds["vstop"]), b.mov_reg(2, 10), b.add_imm(2, VT_SK), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "snew"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 8), ("ja", "ssig"),
+            "snew", b.ldx_dw(1, 10, -40), b.stx_dw(10, 1, VT_SV), b.st_dw(10, VT_SV + 8, 1),
+            b.st_dw(10, VT_SV + 16, 0), b.st_dw(10, VT_SV + 24, 0),
+            b.mov_reg(1, 10), b.add_imm(1, VT_SV + 16), b.mov_imm(2, 16), b.call(HELPER_COMM),
+            b.ld_map_fd(1, fds["vstop"]), b.mov_reg(2, 10), b.add_imm(2, VT_SK), b.mov_reg(3, 10),
+            b.add_imm(3, VT_SV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            "ssig", b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), ("ja", "allow")]
+
+
 def _vt_window_ready(off: dict, fds: dict) -> bool:
     return off.get("loginuid") is not None and off.get("task_sessionid") is not None and fds.get("vwin") is not None
 
@@ -1354,11 +1379,12 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 2, ok),
             *_vt_dir_note(off, fds, DIR_MOVED, "dmv"), ("ja", ok),
             "brake",
-            b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
-            ("jeq_imm", 0, 0, "bfirst"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
-            "bfirst", b.st_dw(10, -64, 1),
-            b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -64),
-            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            *(_vt_stop(off, fds) if kind == "mkwrite" else [   # (una escritura por memoria: se detiene, no se niega)
+                b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "bfirst"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
+                "bfirst", b.st_dw(10, -64, 1),
+                b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10),
+                b.add_imm(3, -64), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]),
             "deny", b.mov_imm(0, 0 if kind == "mkwrite" else -b.EPERM), b.exit_()]
     if write or truncating:   # contado en esta ventana: la próxima escritura o truncado de ese fichero no cuenta
         out += ["wrote", b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
@@ -1420,6 +1446,24 @@ def valuable_tree_moved_finding(e: dict) -> dict:
             "fp_key": f"valuable_tree_moved|{tree}|{e.get('key')}"}
 
 
+def valuable_stopped_finding(e: dict) -> dict:
+    """Alto: un proceso detenido (SIGSTOP) por escribir ficheros de un árbol valioso por una proyección compartida
+    pasado el presupuesto. Lo que escribió hasta detenerse está escrito: no se dice negado."""
+    tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
+    pid, comm = e.get("pid"), str(e.get("comm") or "?")
+    return {"sev": "high", "kind": "valuable_stopped", "set": "valuable_stopped", "item": f"{user}|{tree}|{pid}",
+            "detail": tr("Arx stopped process {comm} (pid {pid}) of account {user}: it was writing files of {tree} "
+                         "through a shared mapping past the budget ({budget} in {window} s; stopped {n} times). What "
+                         "it wrote until then is written", comm=comm, pid=pid, user=user, tree=tree,
+                         budget=e.get("budget"), window=e.get("window_s"), n=e.get("n")),
+            "why": tr("a write through mapped memory cannot be refused, so the process that writes is stopped "
+                      "(SIGSTOP, reversible). If it is yours: open a window with your Arx account (sudo arx protect "
+                      "unlock) from its session and resume it with  kill -CONT {pid} ; with the window open it is not "
+                      "stopped. Resumed without a window, its next page stops it again", pid=pid),
+            "target": {"uid": e.get("uid"), "tree": tree, "pid": pid, "comm": comm, "snapshot": e.get("snapshot")},
+            "fp_key": f"valuable_stopped|{e.get('uid')}|{tree}|{pid}"}
+
+
 def valuable_finding(e: dict) -> dict:
     """El hallazgo (alto) de un freno de árbol valioso."""
     tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
@@ -1458,9 +1502,11 @@ class ValuableBrake:
             self.vcquota = self._map(8, 16, 4096, b"arx_vt_cquota", 9)
             self.vsb = self._map(4, 4, VT_TREES_MAX, b"arx_vt_sb")
             self.vanc = self._map(16, 4, VT_ANC_MAX, b"arx_vt_anc")
+            self.vstop = self._map(8, 32, VT_STOP_MAX, b"arx_vt_stop", 9)            # LRU
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
-                   "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "vanc": self.vanc, "arxcg": arxcg_fd,
+                   "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "vanc": self.vanc, "vstop": self.vstop,
+                   "arxcg": arxcg_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
@@ -1627,6 +1673,28 @@ class ValuableBrake:
             key = struct.unpack("<Q", k)[0]
             out.append({"uid": key >> 32, "tree": names.get(key & 0xFFFFFFFF, "?"), "n": new,
                         "budget": getattr(self, "budget", None), "window_s": getattr(self, "window_s", None)})
+        return out
+
+    def stops(self) -> list[dict]:
+        """[{uid, tree, pid, comm, n (veces nuevas), budget, window_s}]: los procesos detenidos por escribir por una
+        proyección compartida pasado el presupuesto (vstop). Una entrada que vuelve con menos, de nuevo."""
+        names = {i: t for t, i in self.trees.items()}
+        seen = self.__dict__.setdefault("stop_seen", {})
+        items = b.map_items(self.vstop, 8, 32, limit=VT_STOP_MAX) if getattr(self, "vstop", None) is not None else {}
+        out = []
+        for k, v in items.items():
+            who, n = struct.unpack_from("<QQ", v)
+            old = seen.get(k, 0)
+            new = n - old if n >= old else n
+            if new <= 0:
+                continue
+            seen[k] = n
+            pid = struct.unpack_from("<I", k)[0]
+            out.append({"uid": who >> 32, "tree": names.get(who & 0xFFFFFFFF, "?"), "pid": pid,
+                        "comm": v[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"), "n": new,
+                        "budget": getattr(self, "budget", None), "window_s": getattr(self, "window_s", None)})
+        for k in [k for k in seen if k not in items]:
+            seen.pop(k, None)
         return out
 
     def close(self) -> None:

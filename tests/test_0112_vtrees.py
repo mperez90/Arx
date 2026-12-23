@@ -34,9 +34,9 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
        "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
-       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 4}
+       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 4, 17: 32}
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
@@ -54,6 +54,7 @@ class VM:
         self.heap = 0x100000
         self.now = 1000 * SEC
         self.uid = UID
+        self.tgid, self.comm, self.signals = 4321, b"kworker-ish", []
         for i in range(4):                                   # vstate es un array: sus 4 entradas existen
             self.maps[4][struct.pack("<I", i)] = self.alloc(8)
 
@@ -157,6 +158,14 @@ class VM:
             return 77
         if n == kshield.HELPER_CURRENT_TASK:
             return TASK
+        if n == kshield.HELPER_PID_TGID:
+            return (self.tgid << 32) | (self.tgid + 1)
+        if n == kshield.HELPER_COMM:
+            self.write(r[1], (self.comm + b"\0" * 16)[:r[2]])
+            return 0
+        if n == kshield.HELPER_SEND_SIGNAL:
+            self.signals.append((self.tgid, r[1]))           # a quien llama, y a nadie más
+            return 0
         if n == kshield.HELPER_PROBE_READ_KERNEL:
             self.write(r[1], self.read(r[3], r[2]))
             return 0
@@ -590,17 +599,99 @@ class Mappings(unittest.TestCase):
         fs.mprotect(fs.dentry(fs.outside), prot=0x3)               # de fuera
         self.assertEqual(fs.spent(), 1)
 
-    def test_the_first_write_to_a_clean_page_counts_once_per_window_and_never_refuses(self):
+    def test_the_first_write_to_a_clean_page_counts_once_per_window(self):
         fs = Fs(budget=2)
-        files = [fs.dentry(fs.tree) for _ in range(3)]
-        self.assertEqual([fs.mkwrite(f) for f in files], [0, 0, 0])   # un fentry no niega…
-        self.assertEqual(fs.spent(), 3)
-        self.assertTrue(fs.vm.maps[6])                                # …pasado el presupuesto, se apunta
+        files = [fs.dentry(fs.tree) for _ in range(2)]
+        self.assertEqual([fs.mkwrite(f) for f in files], [0, 0])
+        self.assertEqual(fs.spent(), 2)
         fs.mkwrite(files[0])
-        self.assertEqual(fs.spent(), 3)                               # una vez por ventana
+        self.assertEqual(fs.spent(), 2)                               # una vez por ventana
         fs.mkwrite(fs.dentry(fs.tree), shared=False)
         fs.mkwrite(fs.create(fs.tree))
-        self.assertEqual(fs.spent(), 3)
+        self.assertEqual(fs.spent(), 2)
+        self.assertEqual(fs.vm.signals, [])
+
+    def test_past_the_budget_the_writer_is_stopped_and_not_reported_as_refused(self):
+        fs = Fs(budget=2)
+        files = [fs.dentry(fs.tree) for _ in range(3)]
+        self.assertEqual([fs.mkwrite(f) for f in files], [0, 0, 0])
+        self.assertEqual(fs.vm.signals, [(4321, kshield.SIGSTOP)])   # SIGSTOP, no SIGKILL: se reanuda con SIGCONT
+        self.assertEqual(fs.vm.maps[6], {})                           # nada «negado»: se escribió
+        (k, v), = [(k, fs.vm.value(17, k)) for k in fs.vm.maps[17]]
+        self.assertEqual(struct.unpack("<II", k), (4321, 1))
+        who, n = struct.unpack_from("<QQ", v)
+        self.assertEqual((who, n, v[16:27]), ((UID << 32) | 1, 1, b"kworker-ish"))
+        fs.mkwrite(files[2])                                          # reanudado sin ventana: otra vez
+        self.assertEqual(len(fs.vm.signals), 2)
+        self.assertEqual(struct.unpack_from("<Q", fs.vm.value(17, k), 8)[0], 2)
+
+    def test_with_a_window_the_writer_is_not_stopped(self):
+        fs = Fs(budget=1)
+        fs.window(300)
+        self.assertEqual([fs.mkwrite(fs.dentry(fs.tree)) for _ in range(3)], [0, 0, 0])
+        self.assertEqual(fs.vm.signals, [])
+        self.assertEqual(fs.vm.maps[17], {})
+
+    def test_only_the_writer_is_stopped_on_its_own_account(self):
+        fs = Fs(budget=1)
+        fs.as_user(1001)
+        fs.mkwrite(fs.dentry(fs.tree))
+        fs.mkwrite(fs.dentry(fs.tree))                                # el de 1001 se pasa
+        fs.as_user(1002)
+        fs.vm.tgid = 999
+        fs.mkwrite(fs.dentry(fs.tree))                                # otro: su presupuesto, sin parar a nadie
+        self.assertEqual(fs.vm.signals, [(4321, kshield.SIGSTOP)])
+        self.assertEqual({struct.unpack_from("<Q", fs.vm.value(17, k))[0] >> 32 for k in fs.vm.maps[17]}, {1001})
+
+
+class StoppedReport(unittest.TestCase):
+    """Lo detenido llega como aviso alto propio: quién, cómo reanudarlo, y que lo escrito está escrito."""
+
+    def test_stops_are_reported_once_each_with_the_process(self):
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vstop, vb.trees, vb.budget, vb.window_s = 17, {"/srv/d": 1}, 200, 60
+        val = lambda n: struct.pack("<QQ", (1001 << 32) | 1, n) + b"pg\0".ljust(16, b"\0")   # noqa: E731
+        k = struct.pack("<II", 4321, 1)
+        items = {k: val(1)}
+        orig = bpflsm.map_items
+        bpflsm.map_items = lambda fd, ks, vs, limit=0: dict(items) if fd == 17 else {}
+        self.addCleanup(setattr, bpflsm, "map_items", orig)
+        self.assertEqual(vb.stops(), [{"uid": 1001, "tree": "/srv/d", "pid": 4321, "comm": "pg", "n": 1,
+                                       "budget": 200, "window_s": 60}])
+        self.assertEqual(vb.stops(), [])
+        items[k] = val(3)
+        self.assertEqual([a["n"] for a in vb.stops()], [2])
+        items[k] = val(1)                                     # salió del LRU y volvió: de nuevo
+        self.assertEqual([a["n"] for a in vb.stops()], [1])
+        items.clear()
+        self.assertEqual((vb.stops(), vb.stop_seen), ([], {}))
+
+    def test_the_alert_is_high_says_how_to_resume_and_never_refused(self):
+        f = kshield.valuable_stopped_finding({"uid": 1001, "user": "ana", "tree": "/srv/d", "pid": 4321,
+                                              "comm": "pg", "n": 2, "budget": 200, "window_s": 60})
+        self.assertEqual((f["sev"], f["kind"]), ("high", "valuable_stopped"))
+        self.assertIn("kill -CONT 4321", f["why"])
+        self.assertIn("sudo arx protect unlock", f["why"])
+        self.assertIn("pg", f["detail"])
+        self.assertNotIn("negad", f["detail"] + f["why"])
+        self.assertIn("4321", f["fp_key"])
+
+    def test_the_keeper_and_the_gate_carry_it(self):
+        import threading
+        import types
+
+        from arx.modules import gate, selfprotect
+        kc = types.SimpleNamespace(set_valuable_windows=lambda w: None, valuable_attempts=lambda: [],
+                                   valuable_dir_attempts=lambda: [],
+                                   valuable_stops=lambda: [{"uid": 0, "tree": "/srv/d", "pid": 7, "comm": "x",
+                                                            "n": 1, "budget": 200, "window_s": 60}])
+        k = types.SimpleNamespace(kc=kc, lock=threading.Lock(), events=[], windows=[])
+        k._valuable_windows = types.MethodType(selfprotect.Keeper._valuable_windows, k)
+        k._valuable_dir_event = types.MethodType(selfprotect.Keeper._valuable_dir_event, k)
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual([(e["action"], e["pid"], e["user"]) for e in k.events], [("valuable_stopped", 7, "root")])
+        f = gate.findings([dict(k.events[0], at=1.0)])
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("valuable_stopped", "high")])
 
 
 class Loose(unittest.TestCase):

@@ -3529,6 +3529,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
             groups[(f["fp_key"],)] = f
             continue
+        if action == "valuable_stopped":   # detenido por escribir por memoria pasado el presupuesto
+            from arx.modules import kcover, kshield
+            f = kshield.valuable_stopped_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
+            groups[(f["fp_key"],)] = f
+            continue
         if action == "valuable_tree_moved":   # la ruta de un árbol valioso ya no lleva a su carpeta
             from arx.modules import kshield
             f = kshield.valuable_tree_moved_finding(e)
