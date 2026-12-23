@@ -412,8 +412,20 @@ def _segment(seg: str) -> str:
         elif cmd == "az" and t in ("-p", "--password") and any(x[2] == "login" for x in toks[:k]):
             nxt(k)
         elif cmd in _PASSWD_TOOLS and t in ("-p", "--password") and k + 1 < len(toks):
-            if not _SHELL_VAR.fullmatch(toks[k + 1][2].strip("\"'")):
-                out[k + 1] = _redact_value(toks[k + 1][2])
+            v = toks[k + 1][2]
+            if v.lstrip("\"'").startswith(("$(", "`")):
+                # a command that makes the hash (useradd -p "$(openssl passwd -1 KEY)"): all of it, to its end
+                j = next((i for i in range(k + 1, len(toks)) if ")" in toks[i][2] or (i > k + 1 and "`" in toks[i][2])),
+                         len(toks) - 1)
+                quote = v[:len(v) - len(v.lstrip("\"'"))]
+                opener = "$(" if v.lstrip("\"'").startswith("$(") else "`"
+                close = toks[j][2]
+                tail = close[close.rfind(")") if opener == "$(" and ")" in close else close.rfind("`"):]
+                out[k + 1] = quote + opener + redacted() + (tail if j > k + 1 else ")" if opener == "$(" else "`")
+                for i in range(k + 2, j + 1):
+                    out[i] = ""
+            elif not _SHELL_VAR.fullmatch(v.strip("\"'")):
+                out[k + 1] = _redact_value(v)
         elif cmd in _PASSWD_TOOLS and t.startswith("--password="):
             if t[len("--password="):] and not _SHELL_VAR.fullmatch(t[len("--password="):].strip("\"'")):
                 out[k] = "--password=" + _redact_value(t[len("--password="):])

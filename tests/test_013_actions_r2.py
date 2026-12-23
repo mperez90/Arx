@@ -527,6 +527,8 @@ class Secrets(Isolated):
                           ('usermod -p"$6$a$b" bob', "$a$b"),
                           ("groupmod -p '$1$x$y' g", "$x$y"),
                           ("sudo useradd -o -u 0 -g 0 -p '$6$q$w' backdoor", "$q$w"),
+                          ('useradd -p "$(openssl passwd -1 Xy7pQ2mnRt8)" bob', "Xy7pQ2mnRt8"),
+                          ("useradd -p `openssl passwd -6 Xy7pQ2mnRt8` bob", "Xy7pQ2mnRt8"),
                           ("vault login s.ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOP"),
                           ("vault login -method=userpass username=bob password=hunter22", "hunter22")):
             self.assertNotIn(gone, scrub(cmd), cmd)
