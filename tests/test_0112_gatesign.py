@@ -125,6 +125,13 @@ class TheGateSignsHeartbeats(_Signed):
         self.assertTrue(r["ok"])
         self.assertIs(r["add"]["vouched"], True)                  # lo avala el permiso de esa orden
 
+    def test_a_stop_from_the_cli_is_only_the_removal_of_a_witness(self):
+        self.pid = CLI
+        self.grant("configure", "witness remove")
+        for why in ("upgrade", "shutdown", None):
+            r = self.sign(self.beat(pid=CLI, source="cli", state="stopped", why=why), pid=CLI)
+            self.assertFalse(r["ok"], why)
+
     def test_only_the_gate_says_who_signed_and_what_it_vouches_for(self):
         for extra in ({"vouched": True}, {"signer": "gate"}, {"removed": {"what": "remove"}}):
             self.assertEqual(self.k.signer.beat_problem({**self.beat(), **extra}, gatesign.SERVICE, GUARD), "beat",
@@ -881,6 +888,23 @@ class TheGateVouchesForTheReason(_Signed):
             self.k.cfg = {"protect": {"enabled": False}}
             self.assertIs(self.stop("upgrade")["add"]["vouched"], False)
 
+    def test_a_pause_that_already_ended_is_not_vouched_for(self):
+        pause = {"since": time.time() - 900, "until": time.time() - 1, "reason": "x"}
+        self.k.signer._remember_pause({"since": pause["since"], "until": pause["until"]})
+        self.assertIs(self.stop("pause", pause=pause)["add"]["vouched"], False)
+
+    def test_a_restart_job_of_another_unit_is_not_arxs(self):
+        self.k.cfg = {**(self.k.cfg or {}), "protect": {"enabled": False}}
+        with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: [("nginx.service", "restart")]):
+            self.assertIs(self.stop("restart")["add"]["vouched"], False)
+
+    def test_a_memory_restart_the_gate_confirmed_is_vouched_for(self):
+        self.k.mem_restart = {"nonce": "n1", "invocation": "inv", "at": time.monotonic()}
+        with mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: True), \
+                mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": False):
+            self.assertTrue(self.k._memory_restart_check({"nonce": "n1", "invocation": "inv"}, pid=STOP)["confirmed"])
+            self.assertIs(self.stop("memory")["add"]["vouched"], True)
+
     def test_a_pause_another_command_carried_is_not_vouched_for(self):
         pause = {"since": time.time() - 5, "until": time.time() + 600, "reason": "x"}
         self.pid = CLI
@@ -959,6 +983,128 @@ class ANewKeyGoesToTheSetFirst(_Signed):
                          ["witness.key", "logchain.key"])
         found = selfprotect.findings([e for e in self.k.events if e["action"] == "self_key_restored"])
         self.assertEqual({f["sev"] for f in found}, {"crit"})
+
+
+class TheLogKeyTheGateWrote(_Signed):
+    """What the gate takes as the log key it made is the file it wrote, not whatever is at the path afterwards; no key
+    is replaced while its state waits to be checked, nor while it waits for its set."""
+
+    def setUp(self):
+        super().setUp()
+        self.pid = GUARD
+        self.state = Path(os.environ["ARX_STATE_DIR"])
+        logchain.append(self.state / "incidents.jsonl", {"kind": "incident", "sev": "low"})
+        self.key = self.state / "logchain.key"
+
+    def rekey(self):
+        return self.ask({"op": "lc_rekey", "data": {"ep": logchain._read_key_file()[0]}})
+
+    def test_a_file_put_at_its_path_after_the_gate_wrote_is_not_taken_as_its_key(self):
+        theirs = self.state / "theirs"
+        theirs.write_bytes(self.key.read_bytes())
+        real = logchain.os.rename
+
+        def rename(a, b, **kw):
+            real(a, b, **kw)
+            if str(b) == str(self.key):
+                os.replace(theirs, self.key)                # el suyo, en ese hueco
+        with mock.patch.object(logchain.os, "rename", rename):
+            r = self.rekey()
+        self.assertEqual((r.get("ok"), r.get("why")), (False, "replaced"))
+        self.assertIn("self_key_replaced", [e["action"] for e in self.k.events])
+        rec = (self.k.auth.get("keys") or {}).get("lc")
+        st = os.stat(self.key)
+        self.assertNotEqual(rec, [st.st_dev, st.st_ino])
+        self.assertTrue(self.k.signer.lc_rekey_wanted())
+
+    def test_the_key_it_wrote_is_taken(self):
+        self.assertTrue(self.rekey()["ok"])
+        st = os.stat(self.key)
+        self.assertEqual(self.k.auth["keys"]["lc"], [st.st_dev, st.st_ino])
+        self.assertFalse(self.k.signer.lc_rekey_wanted())
+
+    def test_no_key_is_replaced_while_the_state_waits_to_be_checked(self):
+        self.k.auth.setdefault("keys", {})["lc"] = [0, 0]   # no consta como suya
+        self.assertTrue(self.k.signer.lc_rekey_wanted())
+        self.k._auth_recheck = {"pending": True}
+        self.addCleanup(setattr, self.k, "_auth_recheck", None)
+        self.assertFalse(self.k.signer.lc_rekey_wanted())
+
+    def test_no_key_is_replaced_while_the_gate_waits_for_its_set(self):
+        with mock.patch.object(gatesign.Signer, "waiting_for_set", lambda s: True):
+            r = self.rekey()
+        self.assertEqual((r.get("ok"), r.get("why")), (False, "waiting"))
+
+    def test_a_new_chain_writes_new_files_for_both_keys(self):
+        fds = [os.open(self.key, os.O_RDONLY), os.open(self.state / "logchain.sign", os.O_RDONLY)]
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        before = [os.pread(fd, 128, 0) for fd in fds]
+        self.assertTrue(logchain.gate_op("lc_genesis", {})["ok"])
+        for fd, path, old in zip(fds, (self.key, self.state / "logchain.sign"), before):
+            self.assertEqual(set(os.pread(fd, 128, 0)), {0})          # el de antes, a ceros: lo nuevo, en otro
+            self.assertNotEqual(path.read_bytes(), old)
+
+    def test_a_chain_started_here_writes_new_files_too(self):
+        gatesign._HELD[0] = False
+        fd = os.open(self.key, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        before = os.pread(fd, 128, 0)
+        logchain._fresh_keys()
+        self.assertNotEqual(self.key.read_bytes(), before)
+        self.assertNotEqual(os.pread(fd, 128, 0), self.key.read_bytes())   # lo nuevo no llega al de antes
+
+
+class WhatOnlyTheGuardianMoves(_Signed):
+    """With the keys in the gate, only the guardian moves them; another process of Arx only writes, unsealed when it
+    cannot seal, and what it writes unsealed is not the guardian's to check."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = Path(os.environ["ARX_STATE_DIR"])
+        self.path = self.state / "incidents.jsonl"
+        self.addCleanup(logchain._own_unsealed.clear)
+        logchain._own_unsealed.clear()
+
+    def test_outside_the_guardian_the_keys_do_not_move(self):
+        self.assertTrue(logchain._may_move_keys())
+        asked = []
+        real = gatesign.ask
+        with mock.patch.object(config, "_degrade", [False]), \
+                mock.patch.object(gatesign, "ask", lambda op, *a, **k: asked.append(op) or real(op, *a, **k)):
+            self.assertFalse(logchain._may_move_keys())
+            with self.assertRaises(gatesign.Unavailable) as cm:
+                logchain.append(self.path, {"kind": "incident", "sev": "low"})   # una cadena la empieza el guardián
+        self.assertEqual(cm.exception.why, "genesis")
+        self.assertNotIn("lc_genesis", asked)
+
+    def test_outside_the_guardian_what_it_writes_unsealed_is_not_its_own(self):
+        self.pid = GUARD
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        with mock.patch.object(config, "_degrade", [False]):
+            logchain.append_unsealed(self.path, {"kind": "incident", "sev": "high"}, "cli")
+        self.assertEqual(logchain._own_unsealed, [])
+
+    def test_the_order_of_what_it_wrote_counts(self):
+        self.assertTrue(logchain._is_subsequence([b"a", b"b"], [b"a", b"x", b"b"]))
+        self.assertFalse(logchain._is_subsequence([b"a", b"b"], [b"b", b"a"]))
+
+    def test_outside_the_guardian_the_epoch_does_not_move_even_when_it_is_due(self):
+        self.pid = GUARD
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        asked = []
+        real = gatesign.ask
+
+        def ask(op, *a, **k):
+            asked.append(op)
+            return real(op, *a, **k)
+        st = logchain._load_state()
+        st["ep_at"] = 0
+        logchain._save_state(st)
+        with mock.patch.object(config, "_degrade", [False]), mock.patch.object(gatesign, "ask", ask), \
+                mock.patch.object(gatesign.Signer, "lc_rekey_wanted", lambda s: True):
+            logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        self.assertFalse({"lc_evolve", "lc_rekey", "lc_cert"} & set(asked), asked)
 
 
 class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
@@ -1180,7 +1326,7 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])
         self.sync()
         self.assertIn(new, {i for _d, i, _g in self.g.files})
-        self.assertEqual(self.g.held, set())                 # el gate ya la ve en su sitio: es suya
+        self.assertEqual(self.g.held, {})                    # el gate ya la ve en su sitio: es suya
 
     def test_a_key_put_back_waits_for_the_stale_entry_and_the_secrets_file_never_lacks_room(self):
         (self.state / "witness.key").unlink()
@@ -1200,7 +1346,7 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertIn(os.stat(self.state / "logchain.key").st_ino, {i for _d, i, _g in self.g.files})  # la de antes
         self.assertEqual(len(self.g.files), 7)
         self.sync()
-        self.assertEqual(self.g.held, set())
+        self.assertEqual(self.g.held, {})
         self.assertEqual(len(self.g.files), 7)
 
     def test_a_new_key_that_could_not_be_written_leaves_the_set(self):
@@ -1211,7 +1357,7 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         with mock.patch.object(gatesign.os, "write", mock.Mock(side_effect=OSError(28, "ENOSPC"))), \
                 self.assertRaises(OSError):
             gatesign._create_hex(self.state / "node.key", self.k.signer.guard_new, unguard=self.k.signer.released)
-        self.assertEqual((len(self.g.files), self.g.held), (n, set()))
+        self.assertEqual((len(self.g.files), self.g.held), (n, {}))
 
     def test_a_file_held_by_a_gate_that_died_leaves_the_set_and_the_disk(self):
         (self.state / "witness.key").unlink()                # una reposición a medias
@@ -1229,6 +1375,12 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.k.sec = self.g = g2
         self.k.signer.close()
         self.k.signer = gatesign.Signer(self.k)
+        self.k.signer.tick()
+        self.assertTrue(tmp.exists(), "reciente: puede ser de un gate que aún vive")
+        self.assertEqual(self.k.signer.orphans_gone, 0)
+        old = time.time() - gatesign.ORPHAN_AGE_S - 5
+        os.utime(tmp, (old, old))
+        self.k.signer.tick()
         self.assertFalse(tmp.exists())
         self.assertEqual(self.k.signer.orphans_gone, 1)
         self.sync()
@@ -1263,6 +1415,101 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(state.read_bytes(), before)
         self.assertEqual(os.stat(state).st_nlink, 1 if os.stat(key).st_ino != os.stat(state).st_ino else 2)
 
+    def _orphan(self, name="witness.key", data=b"llave a medias"):
+        tmp = self.state / f".{name}.{'cd' * 8}.tmp"
+        tmp.write_bytes(data)
+        old = time.time() - gatesign.ORPHAN_AGE_S - 5
+        os.utime(tmp, (old, old))
+        return tmp
+
+    def test_an_orphan_is_wiped_before_it_goes(self):
+        tmp = self._orphan()
+        fd = os.open(tmp, os.O_RDONLY)                       # quien lo tuviera abierto ya no lee la llave
+        self.addCleanup(os.close, fd)
+        self.assertEqual(gatesign._drop_orphans(), 1)
+        self.assertEqual(set(os.pread(fd, 64, 0)), {0})
+        self.assertFalse(tmp.exists())
+
+    def test_an_orphan_with_another_name_or_while_another_gate_is_registered_stays(self):
+        tmp = self._orphan()
+        os.link(tmp, self.state / "otro-nombre")             # otro nombre: no es solo un temporal de Arx
+        renamed = []
+        real = gatesign.os.rename
+        with mock.patch.object(gatesign.os, "rename", lambda a, b: renamed.append(b) or real(a, b)):
+            self.assertEqual(gatesign._drop_orphans(), 0)
+        self.assertEqual(renamed, [])                        # ni se reclama
+        self.assertEqual(tmp.read_bytes(), b"llave a medias")
+        os.unlink(self.state / "otro-nombre")
+        self.g.who = {(os.getppid(), bpflsm.ROLE_GATE, 5)}    # el gate de antes, registrado y vivo
+        self.k.signer.tick()
+        self.assertTrue(tmp.exists())
+        self.assertIsNone(self.k.signer.orphans_gone)
+        self.g.who = {(2 ** 22 + 7, bpflsm.ROLE_GATE, 5)}     # uno que ya no vive no cuenta
+        self.assertFalse(self.k.signer._other_gate())
+        self.g.who = set()
+        self.k.signer.tick()
+        self.assertFalse(tmp.exists())
+
+    def test_holds_belong_to_their_owner(self):
+        for name in ("witness.key", "node.key"):             # sitio para lo de esta prueba
+            (self.state / name).unlink()
+        self.sync()
+        self.g.hold_file(1, 990900, 0, owner=gatesign.HOLD_OWNER)
+        self.g.add_file(1, 990901, 0)                        # lo de otro no suelta lo retenido
+        self.g.release_file(1, 990900, owner="otro")         # ni otro dueño
+        self.sync()                                          # ni el repaso que aún no lo ve en su ruta
+        self.assertIn((1, 990900, 0), self.g.files)
+        self.assertEqual(self.g.held, {(1, 990900, 0): gatesign.HOLD_OWNER})
+        self.g.release_file(1, 990900, owner=gatesign.HOLD_OWNER)
+        self.assertNotIn((1, 990900, 0), self.g.files)
+
+    def test_the_replaced_key_is_kept_in_memory_even_if_the_old_file_cannot_be_wiped(self):
+        from arx.modules import vitals
+        vitals.reset()
+        self.addCleanup(vitals.reset)
+        old_ino = os.stat(self.state / "logchain.key").st_ino
+        watch = os.open(self.state / "logchain.key", os.O_RDONLY)
+        self.addCleanup(os.close, watch)
+        real = logchain.os.pwrite
+        failing = {"on": True}
+
+        def pwrite(fd, data, off):
+            if failing["on"] and os.fstat(fd).st_ino == old_ino and set(data) == {0}:
+                raise OSError(5, "EIO")
+            return real(fd, data, off)
+        ep = logchain._read_key_file()[0]
+        with mock.patch.object(logchain.os, "pwrite", pwrite):
+            self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])
+        new = (self.state / "logchain.key").read_bytes()
+        self.assertEqual(self.k.signer.log_copy["logchain.key"], new)   # lo que repondría es la llave nueva
+        self.assertIn("logchain._retire", vitals.silenced_status()["where"])
+        self.assertEqual(len(self.k.signer._retiring), 1)
+        self.assertNotEqual(set(os.pread(watch, 64, 0)), {0})
+        failing["on"] = False
+        self.k.signer.tick()                                 # se reintenta: a ceros y fuera
+        self.assertEqual(self.k.signer._retiring, [])
+        self.assertEqual(set(os.pread(watch, 64, 0)), {0})
+        self.assertNotIn(old_ino, {i for _d, i, _g in self.g.files})
+
+    def test_a_key_put_back_that_could_not_be_written_leaves_nothing_held(self):
+        (self.state / "witness.key").unlink()
+        self.sync()
+        n = len(self.g.files)
+        with mock.patch.object(gatesign.os, "write", mock.Mock(side_effect=OSError(28, "ENOSPC"))):
+            self.k.signer.tick()
+        self.assertEqual((len(self.g.files), self.g.held), (n, {}))
+
+    def test_a_full_set_in_the_turn_of_the_gate_is_counted(self):
+        from arx.modules import vitals
+        vitals.reset()
+        self.addCleanup(vitals.reset)
+        self.k.totp_inode = None
+        with mock.patch.object(self.k, "_sync_extra", mock.Mock(side_effect=OSError(28, "ENOSPC"))), \
+                mock.patch.object(self.k, "_live_guard", lambda: None), \
+                mock.patch.object(self.g, "set_who", lambda want: None, create=True):
+            self.k._sync_secrets()
+        self.assertIn("selfprotect.Keeper._sync_set", vitals.silenced_status()["where"])
+
     def test_what_did_not_fit_is_said_until_the_next_reboot(self):
         from arx.modules import doctor
         self.g.add_file(1, 990777, 0)                        # algo más en el conjunto: ya no hay sitio libre
@@ -1274,6 +1521,59 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
             c = doctor.check_gate_secrets({})
         self.assertEqual(c["status"], doctor.WARN)
         self.assertIn("próximo reinicio", c["detail"])
+
+
+class TheNeedrestartConfiguration(unittest.TestCase):
+    """needrestart leaves Arx's units alone in every installation: the packages bring its configuration, and
+    `arx service install` (and the guardian's sweep, if needrestart comes later) puts it where there is none."""
+
+    def setUp(self):
+        from arx.modules import service
+        self.service = service
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.dir = os.path.join(self.d, "needrestart")
+        self.conf = os.path.join(self.dir, "conf.d", "50-arx.conf")
+        for p in (mock.patch.object(service, "NEEDRESTART_DIR", self.dir),
+                  mock.patch.object(service, "NEEDRESTART_CONF", self.conf)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_only_where_needrestart_is_and_only_when_it_differs(self):
+        self.assertFalse(self.service.ensure_needrestart())
+        self.assertFalse(os.path.exists(self.conf))
+        os.makedirs(self.dir)
+        self.assertTrue(self.service.ensure_needrestart())
+        with open(self.conf, encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.service.NEEDRESTART_TEXT)
+        self.assertFalse(self.service.ensure_needrestart())
+        with open(self.conf, "w", encoding="utf-8") as f:
+            f.write("# otra cosa\n")
+        self.assertTrue(self.service.ensure_needrestart())
+
+    def test_the_sweep_puts_it_when_needrestart_comes_later(self):
+        from arx.modules import guard
+        os.makedirs(self.dir)
+        self.assertEqual(guard._needrestart_keep(), [])
+        self.assertTrue(os.path.exists(self.conf))
+        with open(guard.__file__, encoding="utf-8") as f:
+            self.assertIn("_quietly(_needrestart_keep, [])", f.read())
+
+    def test_both_packages_bring_the_same_text(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "packaging", "build-deb.sh"), encoding="utf-8") as f:
+            deb = f.read()
+        seg = deb[deb.index('mkdir -p "$PKG/etc/needrestart/conf.d"'):]
+        seg = seg[:seg.index('chmod 0644 "$PKG/etc/needrestart/conf.d/50-arx.conf"')]
+        import subprocess
+        out = subprocess.run(["sh", "-c", seg.replace("$PKG", self.d)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(os.path.join(self.d, "etc/needrestart/conf.d/50-arx.conf"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.service.NEEDRESTART_TEXT)
+        with open(os.path.join(root, "packaging", "build-rpm.sh"), encoding="utf-8") as f:
+            rpm = f.read()
+        self.assertIn("service.NEEDRESTART_TEXT", rpm)
+        self.assertIn("\n/etc/needrestart/conf.d/50-arx.conf\n", rpm)
 
 
 class WhatTheGuardianWroteUnsealed(_Signed):

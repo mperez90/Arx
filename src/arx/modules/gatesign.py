@@ -274,12 +274,19 @@ def _read_hex(path) -> bytes:
     return key
 
 
-def _drop_orphans() -> int:
-    """At the start of a gate: the temporary key files a gate before it left behind (it ended between creating one and
-    putting it in its place): overwritten with zeros and removed. Only names that are Arx's own temporaries for its
-    keys (.<key>.<random>.tmp or .new), regular files, in the state directory. How many."""
+HOLD_OWNER = "gatesign"   # sus retenciones en el conjunto (bpflsm.SecretGuard.hold_file): solo las suelta él
+ORPHAN_AGE_S = 300.0   # un temporal más reciente puede ser de un gate que aún vive (un relevo): no se toca
+
+
+def _drop_orphans(now: float | None = None) -> int:
+    """The temporary key files a gate before this one left behind (it ended between creating one and putting it in its
+    place): claimed first (renamed to a name of this gate), checked again (the same file, one name, a regular file) and
+    only then overwritten with zeros and removed. Only names that are Arx's own temporaries for its keys
+    (.<key>.<random>.tmp or .new), older than ORPHAN_AGE_S, in the state directory; the caller does not run it while
+    another gate is registered (Signer.tick). How many."""
     import re
     import stat as _stat
+    now = time.time() if now is None else now
     d = config.state_dir()
     pat = re.compile(r"^\.(" + "|".join(re.escape(n) for n in KEY_FILES) + r")\.(?:[0-9a-f]{16}|[0-9]+)\.(?:tmp|new)$")
     n = 0
@@ -291,17 +298,31 @@ def _drop_orphans() -> int:
         if not pat.match(name):
             continue
         try:
-            fd = os.open(d / name, os.O_RDWR | NOFOLLOW | CLOEXEC)
+            st = os.stat(d / name, follow_symlinks=False)
+        except OSError:
+            continue
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or now - st.st_mtime < ORPHAN_AGE_S:
+            continue
+        claim = d / f".arx-orphan.{secrets.token_hex(8)}"
+        try:
+            os.rename(d / name, claim)           # nadie más lo pone ya en su ruta con ese nombre
         except OSError:
             continue
         try:
-            st = os.fstat(fd)
-            if _stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
-                if st.st_size:
-                    os.pwrite(fd, bytes(st.st_size), 0)
-                    os.fsync(fd)
-                os.unlink(d / name)
-                n += 1
+            fd = os.open(claim, os.O_RDWR | NOFOLLOW | CLOEXEC)
+        except OSError:
+            continue
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino) or fst.st_nlink != 1 or \
+                    not _stat.S_ISREG(fst.st_mode):
+                os.rename(claim, d / name)       # otro fichero: se deja como estaba
+                continue
+            if fst.st_size:
+                os.pwrite(fd, bytes(fst.st_size), 0)
+                os.fsync(fd)
+            os.unlink(claim)
+            n += 1
         except OSError:
             pass
         finally:
@@ -396,18 +417,24 @@ class Signer:
         self.log_copy: dict[str, bytes] = {}               # lo último escrito de logchain.key y logchain.sign (G3)
         self._failed: set[str] = set()                     # las que no se pudieron reponer (dicho una vez)
         self.full: dict | None = None                      # el conjunto sin sitio para una llave (hasta reiniciar)
+        self.log_ident: dict[str, tuple[int, int]] = {}    # el fichero (dispositivo, inodo) que escribió (M1b)
+        self._retiring: list[int] = []                     # los sustituidos que falta poner a ceros o soltar (K1c)
+        self.orphans_gone: int | None = None               # los temporales de un gate de antes, ya quitados (O1)
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
-                                   released=self.released)
-        self.orphans_gone = _drop_orphans()
+                                   released=self.released, retire_later=self._retiring.append)
 
 
     def close(self) -> None:
         if _SIGNER[0] is self:
             _SIGNER[0] = None
             from arx.modules import logchain
-            logchain._KEY_HOOKS.update(new=None, written=None, listed=None, released=None)
+            logchain._KEY_HOOKS.update(new=None, written=None, listed=None, released=None, retire_later=None)
+        for fd in self._retiring:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self._retiring.clear()
         self.cache.clear()
         self.log_copy.clear()
 
@@ -447,7 +474,7 @@ class Signer:
             self.full = {"at": time.time(), "cap": cap}
             raise OSError(errno.ENOSPC, "the pinned set has no room for another key file")
         if isinstance(sec, bpflsm.SecretGuard):
-            sec.hold_file(*new)
+            sec.hold_file(*new, owner=HOLD_OWNER)
         else:
             sec.add_file(*new)
         self.full = None
@@ -456,7 +483,7 @@ class Signer:
     def _release(sec, d: int, i: int) -> None:
         from arx.modules import bpflsm
         if isinstance(sec, bpflsm.SecretGuard):
-            sec.release_file(d, i)
+            sec.release_file(d, i, owner=HOLD_OWNER)
         else:
             sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
 
@@ -504,12 +531,42 @@ class Signer:
         if sec.lists(d, i):
             self._release(sec, d, i)
 
-    def _log_written(self, name: str, data: bytes) -> None:
+    def _log_written(self, name: str, data: bytes, ident: tuple[int, int] | None = None) -> None:
         self.log_copy[name] = bytes(data)
+        if ident is not None:
+            self.log_ident[name] = (int(ident[0]), int(ident[1]))
+
+    def _other_gate(self) -> bool:
+        """Is another gate registered in the pinned set (the one before, in a handover)?"""
+        from arx.modules import bpflsm
+        sec = self._sec()
+        me = os.getpid()
+        for entry in list(getattr(sec, "who", None) or ()):
+            try:
+                tgid, role = int(entry[0]), int(entry[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if role != getattr(bpflsm, "ROLE_GATE", -1) or tgid == me:
+                continue
+            try:
+                os.kill(tgid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass             # vivo (de otro usuario: no se le puede mandar nada)
+            return True
+        return False
 
     def tick(self) -> None:
         """Every turn of the gate: a key file that disappeared while the gate runs is put back from memory (guarded,
-        as a new one), and it is said."""
+        as a new one), and it is said; what a replaced key file still needs (zeros, out of the set) is tried again; and
+        the temporaries a gate before left behind go (O1), once no other gate is registered."""
+        from arx.modules import logchain
+        pending, self._retiring[:] = list(self._retiring), []
+        for fd in pending:
+            logchain._retire(fd)
+        if not self._other_gate():   # O1: en cada vuelta (uno reciente se mira otra vez cuando ya no lo es)
+            self.orphans_gone = (self.orphans_gone or 0) + _drop_orphans()
         for name in (WITNESS, NODE, X25519):
             key = self.cache.get(name)
             if key is None:
@@ -732,8 +789,8 @@ class Signer:
         if op in ("lc_genesis", "lc_rekey", "lc_sign_start") and self.waiting_for_set():
             return {"ok": False, "why": "waiting"}   # llaves nuevas del registro, solo con el conjunto que las guarda
         out = logchain.gate_op(op, _content(req))
-        if op in ("lc_genesis", "lc_rekey") and out.get("ok"):
-            self._lc_own()
+        if op in ("lc_genesis", "lc_rekey") and out.get("ok") and not self._lc_own():
+            return {"ok": False, "why": "replaced"}   # M1b: lo que hay en su ruta no es lo que escribió el gate
         return out
 
     def _check(self, req: dict, pid) -> dict:
@@ -960,18 +1017,26 @@ class Signer:
             return None
         return [st.st_dev, st.st_ino]
 
-    def _lc_own(self) -> None:
-        """The log key that is now there was made by this gate (genesis or rekey): its sealed state keeps which file."""
+    def _lc_own(self) -> bool:
+        """The log key this gate just made (genesis or rekey): its sealed state keeps which file, the one the gate wrote
+        (M1b: its own identity, not whatever is at the path afterwards), and only if the path still is that file; if
+        not, it is said and not taken. True if kept."""
         k = self.keeper
-        ident = self._lc_ident()
-        if k is None or ident is None or not isinstance(getattr(k, "auth", None), dict):
-            return
+        wrote = self.log_ident.get(LOG_FILES[0])
+        now = self._lc_ident()
+        if k is None or not isinstance(getattr(k, "auth", None), dict):
+            return False
+        if wrote is None or now is None or tuple(now) != tuple(wrote):
+            with contextlib.suppress(Exception):
+                k._event("self_key_replaced", key=LOG_FILES[0], created=False)
+            return False
         rec = k.auth.get("keys") if isinstance(k.auth.get("keys"), dict) else {}
-        k.auth["keys"] = {**rec, "held": True, "lc": ident}
+        k.auth["keys"] = {**rec, "held": True, "lc": list(wrote)}
         try:
             k._persist_auth()
         except Exception:  # noqa: BLE001 - en memoria vale; se escribe con el cambio siguiente
             pass
+        return True
 
     def lc_rekey_wanted(self) -> bool:
         """Is the log key there one this gate (or an earlier gate) did not make? Then the guardian replaces it at the
@@ -980,6 +1045,8 @@ class Signer:
         ident = self._lc_ident()
         if k is None or ident is None or self.waiting_for_set():
             return False
+        if getattr(k, "_auth_recheck", None) is not None:
+            return False         # M1a: con el estado del gate aún por comprobar, no se sabe si es suya: se espera
         rec = k.auth.get("keys") if isinstance(getattr(k, "auth", None), dict) and \
             isinstance(k.auth.get("keys"), dict) else {}
         return rec.get("lc") != ident

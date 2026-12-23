@@ -352,7 +352,7 @@ def _read_key_file() -> tuple[int, bytes] | None:
 # con el que sustituye, si lo hay), lo último escrito se guarda en memoria («written»: lo repone si desaparece con el
 # gate en marcha), solo se escribe en su sitio en un fichero que el conjunto guarda («listed») y el de antes se suelta
 # del conjunto al sustituirlo («released»)
-_KEY_HOOKS: dict = {"new": None, "written": None, "listed": None, "released": None}
+_KEY_HOOKS: dict = {"new": None, "written": None, "listed": None, "released": None, "retire_later": None}
 
 
 def _ours(fd: int) -> bool:
@@ -383,7 +383,7 @@ def _key_file_open(path: Path) -> int | None:
     return fd
 
 
-def _key_file_new(path: Path, data: bytes) -> None:
+def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
     """La llave en un fichero NUEVO: creado aparte con un nombre que no se adivina (O_EXCL), vacío al conjunto fijado
     antes de escribirle nada y puesto en su ruta de una vez (rename). El de antes, si era suyo, se sobrescribe con ceros
     y se suelta del conjunto; uno ajeno se aparta sin tocarlo. Para sustituir una llave (otra cadena, lc_rekey), crear la
@@ -418,6 +418,8 @@ def _key_file_new(path: Path, data: bytes) -> None:
         _nocow(fd)
         os.pwrite(fd, data, 0)
         os.fsync(fd)
+        st = os.fstat(fd)
+        ident = (st.st_dev, st.st_ino)       # M1b: este, el que escribió el gate (no lo que haya después en la ruta)
         os.rename(tmp, path)
     except BaseException:
         if guarded and _KEY_HOOKS["released"] is not None:
@@ -436,23 +438,39 @@ def _key_file_new(path: Path, data: bytes) -> None:
             os.close(old)
         raise
     os.close(fd)
-    config._fsync_dir(d)
+    _key_file_written(path, data, ident)    # K1c: en cuanto está en su ruta, lo que el gate repondría es esto
+    try:
+        config._fsync_dir(d)
+    except OSError as err:
+        from arx.modules import vitals
+        vitals.counted("logchain._key_file_new", err)
     if old is not None:
-        try:
-            n = os.fstat(old).st_size
-            if n:
-                os.pwrite(old, bytes(n), 0)
-                os.fsync(old)
-            if _KEY_HOOKS["released"] is not None:
-                _KEY_HOOKS["released"](old)
-        finally:
-            os.close(old)
-    _key_file_written(path, data)
+        _retire(old)
+    return ident
 
 
-def _key_file_written(path: Path, data: bytes) -> None:
+def _retire(old: int) -> None:
+    """El fichero que una llave acaba de sustituir: a ceros y fuera del conjunto. Lo que falle no deshace la llave nueva
+    (ya en su sitio): se cuenta y el gate lo reintenta en su repaso, con el mismo descriptor; sin gate, se suelta."""
+    try:
+        n = os.fstat(old).st_size
+        if n:
+            os.pwrite(old, bytes(n), 0)
+            os.fsync(old)
+        if _KEY_HOOKS["released"] is not None:
+            _KEY_HOOKS["released"](old)
+    except Exception as err:  # noqa: BLE001
+        from arx.modules import vitals
+        vitals.counted("logchain._retire", err)
+        if _KEY_HOOKS["retire_later"] is not None:
+            _KEY_HOOKS["retire_later"](old)
+            return
+    os.close(old)
+
+
+def _key_file_written(path: Path, data: bytes, ident: tuple[int, int] | None = None) -> None:
     if _KEY_HOOKS["written"] is not None:
-        _KEY_HOOKS["written"](path.name, data)
+        _KEY_HOOKS["written"](path.name, data, ident)
 
 
 def _put_back(path: Path, data: bytes) -> None:
@@ -474,9 +492,10 @@ def _write_key(ep: int, key: bytes, fresh: bool = False) -> None:
         os.pwrite(fd, data, 0)
         os.ftruncate(fd, KEY_LEN)
         os.fsync(fd)
+        st = os.fstat(fd)
     finally:
         os.close(fd)
-    _key_file_written(_key_path(), data)
+    _key_file_written(_key_path(), data, (st.st_dev, st.st_ino))
 
 
 # ── el sello público (L3-2) ──────────────────────────────────────────────────
@@ -542,7 +561,8 @@ def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None, fresh: bool = Fa
     try:
         os.fchmod(fd, 0o600)
         os.pwrite(fd, buf, 0)
-        _key_file_written(_sign_path(), bytes(buf))
+        st = os.fstat(fd)
+        _key_file_written(_sign_path(), bytes(buf), (st.st_dev, st.st_ino))
         _wipe(buf)
         os.ftruncate(fd, SIGN_LEN)
         os.fsync(fd)

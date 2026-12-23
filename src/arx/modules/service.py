@@ -544,6 +544,32 @@ def guarding() -> bool:
     return r.stdout.strip() in ("active", "activating", "reloading")
 
 
+# needrestart, tras actualizar bibliotecas, reiniciaría los servicios de Arx; con la autoprotección esa parada se niega
+# (y llega al testigo como crítica). Arx los vuelve a arrancar él mismo con su actualización: needrestart no los toca. El
+# .deb y el .rpm lo traen; en cualquier otra instalación (.pyz, pip) lo pone `arx service install`, y el guardián en su
+# barrido si needrestart llega después
+NEEDRESTART_DIR = "/etc/needrestart"
+NEEDRESTART_CONF = "/etc/needrestart/conf.d/50-arx.conf"
+NEEDRESTART_TEXT = ("# Arx: its services restart with Arx's own updates; needrestart leaves them alone (with Arx's\n"
+                    "# self-protection on, a restart from here would be refused).\n"
+                    "$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\\.service$)} = 0;\n")
+
+
+def ensure_needrestart() -> bool:
+    """Con needrestart instalado, su configuración para las unidades de Arx en su sitio (la de los paquetes, tal cual).
+    True si la escribió ahora."""
+    if not os.path.isdir(NEEDRESTART_DIR):
+        return False
+    try:
+        if textread(Path(NEEDRESTART_CONF)) == NEEDRESTART_TEXT:
+            return False
+    except OSError:
+        pass
+    from arx.modules import safepath
+    os.makedirs(os.path.dirname(NEEDRESTART_CONF), mode=0o755, exist_ok=True)
+    return safepath.replace_file(NEEDRESTART_CONF, NEEDRESTART_TEXT.encode(), 0o644) == "ok"
+
+
 def install(exec_start: str | None = None, enforce: bool = False) -> int:
     # R3 (rev-sudopath4): el ExecStart lanza el mismo `python -I -m arx.cli` como root en cada arranque: si otro puede
     # escribir el intérprete o el paquete (pip), sería root; no se instala, como arx remote init
@@ -552,6 +578,10 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         print(tr("✗ others than root can write Arx's interpreter or package ({who}): the service is not installed "
                  "(leave them to root only: chown root, chmod go-w)", who="; ".join(writers[:3])))
         return 1
+    try:
+        ensure_needrestart()
+    except OSError as e:
+        print(tr("⚠ needrestart: its configuration for Arx's units could not be written ({e})", e=e))
     pending = not _prereqs_ok()
     if pending:
         print(tr("⚠ Prerequisites missing to run 24/7:"))

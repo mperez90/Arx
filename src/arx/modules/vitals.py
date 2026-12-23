@@ -238,6 +238,16 @@ def swallowed(where: str, error: BaseException) -> None:
     manejadores de señal y en el camino de cada evento del gate."""
     if isinstance(error, OSError):
         return
+    _note(where, error)
+
+
+def counted(where: str, error: BaseException) -> None:
+    """0.1.2 (gatesign): como swallowed, también con un error del sistema que no debe pasar en silencio aunque se siga
+    (el conjunto fijado sin sitio, ENOSPC; poner a ceros una llave sustituida que falló)."""
+    _note(where, error)
+
+
+def _note(where: str, error: BaseException) -> None:
     try:
         rec = _silenced.get(where)
         if rec is None:

@@ -2879,12 +2879,14 @@ class Keeper:
         old = getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA
         if (old or unheld) and time.monotonic() >= getattr(self, "_mend_next", 0.0) and self._registered():
             self._mend_set(unheld, upgrade=old)
-        if self.totp_inode is not None:
-            with contextlib.suppress(OSError):
+        try:   # gatesign: lo que no cabe en el conjunto (ENOSPC) no pasa en silencio; se intenta en la vuelta siguiente
+            if self.totp_inode is not None:
                 self._sync_generation()
-        else:
-            with contextlib.suppress(OSError):
+            else:
                 self._sync_extra()
+        except OSError as _err:
+            if _err.errno == errno.ENOSPC:
+                vitals.counted("selfprotect.Keeper._sync_set", _err)
         if self.totp_wait:
             self._load_held()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto

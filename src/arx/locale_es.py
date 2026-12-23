@@ -11107,4 +11107,6 @@ ES = {
         "las que firma Arx no cupo: se queda fuera hasta el próximo reinicio",
     "reboot when you can: the set made after it has room for all of them":
         "reinicia cuando puedas: el conjunto que se crea entonces tiene sitio para todas",
+    "⚠ needrestart: its configuration for Arx's units could not be written ({e})":
+        "⚠ needrestart: no se pudo escribir su configuración para las unidades de Arx ({e})",
 }
