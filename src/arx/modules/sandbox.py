@@ -292,12 +292,14 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         else:
             unchecked = tr("the vaccine rules could not be checked on this file")
             pending = True
+    yara_text = None
     if with_yara:   # W11: tus reglas YARA (solo en `arx scan`: el guardián no espera a un yara externo)
         from arx.modules import yara
         try:
             hits += yara.hits(data, total, path)
         except yara.YaraError:
             pass
+        yara_text = yara.last_text() if yara.files() else None
     partial = total > len(head) + len(tail)
     verdict = _verdict(hits)
     reasons = [h["why"] for h in hits]
@@ -317,6 +319,7 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         # Revisión L4 (A2): también cuando ya hay coincidencias; `rules_incomplete`: alguna no se pudo comprobar aquí
         **({"rules_pending": True} if unchecked and pending else {}),
         **({"rules_incomplete": True} if unchecked else {}),
+        **({"yara": yara_text} if yara_text else {}),   # rev-caza-012c (Y1): quién juzgó tus reglas YARA
     }
 
 
@@ -523,6 +526,8 @@ def render(rep: dict) -> None:
           + (tr("  (partial analysis)") if rep["truncated"] else ""))
     print(tr("  entropy    {entropy} bits/byte", entropy=rep['entropy']))
     print(tr("  verdict    {v}", v=_c(tr(rep['verdict']).upper(), rep['verdict'])))
+    if rep.get("yara"):
+        print(tr("  YARA       {v}", v=rep["yara"]))
     if rep["verdict"] == "unknown":
         print(f"  {'; '.join(rep['reasons'])}")
     elif rep["hits"]:

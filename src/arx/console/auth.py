@@ -60,6 +60,8 @@ PW_MIN, PW_MAX = 12, 128
 
 _lock = threading.Lock()
 _SCRYPT = threading.BoundedSemaphore(1)   # 0.1.2 (C3): el scrypt sin autenticar, de uno en uno y fuera del cerrojo
+SLOT_WAIT_S = 0.5   # rev-caza-012c (P1): lo que espera un intento por su turno; si no lo hay, «wait» (nadie se queda)
+_cost = [0.3]       # lo que tarda scrypt aquí (media móvil): lo que espera también un código que no vale
 _CODE = re.compile(r"[0-9]{6}")
 
 
@@ -285,21 +287,31 @@ class Auth:
             if not _CODE.fullmatch(code.strip()) or not 1 <= len(password) <= PW_MAX:
                 return self._fail(d, ip, now, True, local)
             counter = totp.counter_for(code.strip(), str(c.get("totp")), now)
-            if counter is None or counter <= max(int(d.get("last_counter", -1)), self._mem["counter"]):
-                return self._fail(d, ip, now, True, local)
+            code_ok = counter is not None and counter > max(int(d.get("last_counter", -1)), self._mem["counter"])
             stored = c.get("password")
-        if not _SCRYPT.acquire(timeout=15):
+        # rev-caza-012c (P1): un código malo esperaba nada y uno bueno, scrypt (~0,3 s): el tiempo decía si el código
+        # valía. Ahora los dos pasan por el mismo turno (de uno en uno, sin esperarlo más de SLOT_WAIT_S: si no lo hay,
+        # «wait», y ningún hilo se queda esperando lo que un atacante quiera) y tardan lo mismo: el código bueno, lo que
+        # tarde scrypt; el malo, lo que viene tardando scrypt aquí. Sin calcular scrypt para quien no tiene el código
+        if not _SCRYPT.acquire(timeout=SLOT_WAIT_S):
             return "wait"
         try:
-            ok_pw = accounts.verify_pw(password, stored)
-        except Exception:  # noqa: BLE001 - lo que no se pudo comprobar es un fallo
-            ok_pw = False
+            if code_ok:
+                t0 = time.monotonic()
+                try:
+                    ok_pw = accounts.verify_pw(password, stored)
+                except Exception:  # noqa: BLE001 - lo que no se pudo comprobar es un fallo
+                    ok_pw = False
+                _cost[0] = 0.8 * _cost[0] + 0.2 * min(5.0, time.monotonic() - t0)
+            else:
+                time.sleep(_cost[0])
+                ok_pw = False
         finally:
             _SCRYPT.release()
         with self._locked():
             d, now = self._load(), self.now()
             # el código solo se gasta si la clave también vale: un código bueno con una clave mala no deja fuera al dueño
-            if not ok_pw or counter <= max(int(d.get("last_counter", -1)), self._mem["counter"]):
+            if not code_ok or not ok_pw or counter <= max(int(d.get("last_counter", -1)), self._mem["counter"]):
                 return self._fail(d, ip, now, True, local)
             d["last_counter"] = counter
             self._mem["counter"] = counter      # gastado en este proceso, se pueda apuntar en disco o no

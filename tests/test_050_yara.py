@@ -145,21 +145,38 @@ class InScan(unittest.TestCase):
         self.assertEqual(yara.files(), [])
 
     def test_the_yara_program_is_preferred_when_installed(self):
+        """rev-caza-012c (Y1): el del sistema, con el entorno mínimo, sobre los bytes que leyó Arx (por descriptor, no
+        la ruta), sin privilegios."""
         yara.import_path(str(Path(self.tmp) / "r" / "web.yar"))
         self.yara_bin.stop()
         calls = []
 
         def run(argv, **k):
-            calls.append((argv, k.get("executable"), k.get("env")))
-            return mock.Mock(returncode=0, stdout=f"Webshell_Eval {self.shell}\n", stderr="")
+            calls.append((argv, k.get("executable"), k.get("env"), k.get("preexec_fn")))
+            return mock.Mock(returncode=0, stdout="n0:Webshell_Eval /proc/self/fd/9\n", stderr="")
+
+        given = []
+
+        def memfd(name, data):
+            given.append(data)
+            fd, _p = tempfile.mkstemp(dir=self.tmp)
+            os.write(fd, data)
+            return fd
         with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
+                mock.patch.object(yara.os, "memfd_create", create=True), \
+                mock.patch.object(yara.os, "setresuid", create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara, "_memfd", memfd), \
                 mock.patch.object(yara.subprocess, "run", run):
-            got = yara.hits(b"", 0, str(self.shell))
+            got = yara.hits(b"<?php eval($_POST[x]);", 22, str(self.shell))
         self.yara_bin.start()
         self.assertEqual([h["rule"] for h in got], ["yara:Webshell_Eval"])
-        argv, exe, env = calls[0]
-        self.assertEqual((argv[0], exe), ("yara", "/usr/bin/yara"))   # el del sistema, con el entorno mínimo
+        argv, exe, env, pre = calls[0]
+        self.assertEqual(argv[0], "/usr/bin/yara")                    # el del sistema, por su ruta
+        self.assertNotIn(str(self.shell), argv)                       # nunca la ruta del fichero
         self.assertEqual(env["PATH"], yara.runcmd.SYSTEM_PATH)
+        self.assertIs(pre, yara._unprivileged)
+        self.assertEqual(given[-1], b"<?php eval($_POST[x]);")         # lo que juzga es lo que leyó Arx
 
 
 if __name__ == "__main__":
