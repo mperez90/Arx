@@ -21,8 +21,9 @@ comunicación. Por eso:
     sudoers se lo dice el guardián.
 
 Qué se deniega (solo en modo «prevent»):
-  · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (system.slice) o un CONTENEDOR, salvo lo que
-    permitiste (`arx gate allow`) o lo aprendido en observación;
+  · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (del slice que sea) o un CONTENEDOR, salvo lo
+    que permitiste (`arx gate allow`) o lo aprendido en observación. Los servicios que no están en system.slice tienen
+    su propia semana de aprendizaje (`Apart`): un gate que ya impedía no les corta de golpe lo que hacían;
   · B2: lo mismo desde la sesión de una cuenta SIN ADMINISTRACIÓN (ni uid 0, ni sudo/wheel/admin, ni nada que le dé
     sudoers): la cuenta de un empleado, la de una aplicación con shell. Quién administra lo calcula el guardián (con
     NSS y sudoers, fuera de este camino) y lo deja en `gate_admins.json`;
@@ -59,7 +60,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import procid, statsig, vitals
+from arx.modules import procid, statsig, unitpath, vitals
 from arx.textio import textlines, textread
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
@@ -123,11 +124,10 @@ AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores:
 AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
 HASH_MAX_BYTES = 32 * 1024 * 1024
 OBSERVE_DAYS = 7
+APART_HABITS_MAX = 500         # costumbres aprendidas de los servicios de otros slices
 EVENTS_MAX_BYTES = 8 * 1024 * 1024
 ROOT_DIRS = ("/tmp", "/var/tmp")
 TMPFS_POINTS = ("/tmp", "/var/tmp", "/dev/shm", "/run/lock")
-_SERVICE_RE = re.compile(r"^((?:.+/)?system\.slice/(?:[A-Za-z0-9_.:\\-]{1,200}\.slice/)?"
-                         r"([A-Za-z0-9@_.:\\-]{1,200}\.service))(?:/.*)?$")
 _RANDOM_SEG = re.compile(r"^(?=.*\d)[A-Za-z0-9._-]{8,}$")
 
 
@@ -205,8 +205,8 @@ def file_identity(pid: int, root: str = "") -> dict | None:
         if not cg.startswith(root + "/"):
             return None
         cg = cg[len(root) + 1:]
-    m = _SERVICE_RE.match(cg)
-    if not m:
+    unit = unitpath.service(cg)
+    if not unit:
         return None
     try:
         fields = _read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()
@@ -219,7 +219,7 @@ def file_identity(pid: int, root: str = "") -> dict | None:
         parent_exe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
     except OSError:
         parent_exe = ""
-    return {"pid": pid, "start": start, "ppid": ppid, "exe": exe, "unit": m.group(1), "uid": uid,
+    return {"pid": pid, "start": start, "ppid": ppid, "exe": exe, "unit": unit[0], "uid": uid,
             "parent_exe": parent_exe}
 
 
@@ -307,9 +307,9 @@ def who(pid: int) -> dict:
     box = containers.identify(raw) if raw else None
     if box:
         return {"kind": "container", "container": box["id"][:12], "runtime": box.get("runtime"), "cgroup": cg}
-    m = _SERVICE_RE.match(cg)
-    if m:
-        return {"kind": "service", "unit": m.group(2), "cgroup": cg}
+    unit = unitpath.service(cg)
+    if unit:
+        return {"kind": "service", "unit": unit[1], "cgroup": cg}
     if "/user.slice/" in f"/{cg}/" or cg.startswith("user.slice"):
         return {"kind": "session", "cgroup": cg}
     return {"kind": "other", "cgroup": cg}
@@ -337,10 +337,13 @@ class Policy:
         self.allow = s["allow"]
         self.deny_sha256 = s["deny_sha256"]
         self.immutable = set(s["immutable"])
+        self.learned: set[tuple[str, str]] = set()   # (unidad, forma de la ruta) aprendidas (`Apart`)
         self.admins = read_admins() if admins is None else admins
         self._hashes: collections.OrderedDict = collections.OrderedDict()
 
     def allowed(self, path: str, unit: str | None, digest, uid: int | None = None) -> bool:
+        if self.learned and unit and (unit, shape(path)) in self.learned:
+            return True
         for a in self.allow:
             if a.get("unit") and a["unit"] != unit:
                 continue
@@ -384,6 +387,43 @@ class Policy:
             if len(self._hashes) > 4096:
                 self._hashes.popitem(last=False)
         return out
+
+
+class Apart:
+    """Los servicios que no están en system.slice (web.slice/app.service) y su semana de aprendizaje, que empieza la primera
+    vez que corre este gate. Si ya impedía, durante OBSERVE_DAYS lo que ejecutan desde una zona escribible corre, se anota
+    y se aprende (servicio y forma de la ruta); después, lo aprendido sigue y lo nuevo se niega. Un gate que solo observa
+    no aprende: sus costumbres las revisa quien pasa a impedir, como las demás. Un hash maligno no se aprende nunca."""
+
+    def __init__(self, st: dict | None = None):
+        d = st if isinstance(st, dict) else {}
+        now, since = time.time(), d.get("since")
+        self.since = float(since) if isinstance(since, (int, float)) and 0 < since <= now else now
+        rows = d.get("habits")
+        self.habits = {(str(h[0]), str(h[1])) for h in (rows if isinstance(rows, list) else [])
+                       if isinstance(h, list) and len(h) == 2}
+
+    def learning(self, now: float | None = None) -> bool:
+        return (time.time() if now is None else now) - self.since < OBSERVE_DAYS * 86400
+
+    def lets(self, path: str, w: dict) -> bool:
+        """¿Esta negación se queda en aprenderla?"""
+        if w.get("kind") != "service" or w.get("rule") == "hash" or not self.learning() or \
+                not unitpath.apart(w.get("cgroup")):
+            return False
+        if len(self.habits) < APART_HABITS_MAX:
+            self.habits.add((str(w.get("unit")), shape(path)))
+        return True
+
+    def held(self, running: list[tuple[str, str]]) -> set[str]:
+        """Los servicios de otros slices que el programa del núcleo aún no puede llevar: todos mientras se aprende; después,
+        los que aprendieron algo (el núcleo no sabe de rutas; los decide fanotify)."""
+        if self.learning():
+            return {unit for path, unit in running if unitpath.apart(path)}
+        return {unit for unit, _shape in self.habits}
+
+    def dump(self) -> dict:
+        return {"since": self.since, "habits": [list(h) for h in sorted(self.habits)]}
 
 
 def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
@@ -462,9 +502,9 @@ def user_cgroups(uids, root: str | None = None) -> dict[int, str]:
 
 
 def _unit_cgroup(cg: str | None) -> str | None:
-    """La ruta del cgroup de la unidad (system.slice/[y.slice/]x.service) dentro de la de un proceso."""
-    m = _SERVICE_RE.match(cg or "")
-    return m.group(1) if m else None
+    """La ruta del cgroup de la unidad ([y.slice/]x.service) dentro de la de un proceso."""
+    unit = unitpath.service(cg)
+    return unit[0] if unit else None
 
 
 def _cgroup_id(cg: str | None) -> int | None:
@@ -704,7 +744,8 @@ class Gate:
         self.libc = _libc()
         self.cfg = cfg
         self.mode = mode or effective_mode(cfg)
-        self.policy = Policy(cfg)
+        self.apart = Apart((config.read_json(_state_path(), {}) or {}).get("apart"))
+        self.load_policy()
         self.fd = -1
         self.zones: dict[int, dict] = {}          # st_dev → zona
         self.marked: set = set()                  # lo marcado: ("fs", devno) / ("ino", dev, ino)
@@ -754,6 +795,11 @@ class Gate:
         self.released = threading.Event()         # …y terminó…
         self.finished = threading.Event()         # …y lo último ya está escrito (el vigía deja de vigilar)
 
+    def load_policy(self) -> None:
+        """La política de la configuración de ahora, con lo aprendido por el gate."""
+        self.policy = Policy(self.cfg)
+        self.policy.learned = self.apart.habits
+
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
         return set(self.bpf.protected) if self.bpf is not None else set()
@@ -798,6 +844,7 @@ class Gate:
                 print(tr("⚠ gate: bpf-lsm could not load ({e}); fanotify decides", e=self.bpf_why), flush=True)
                 return
         own = {u for a in self.policy.allow if (u := a.get("unit"))}
+        own |= self.apart.held(unitpath.running(bpflsm.CGROUP_ROOT, bpflsm.UNIT_LEVELS))
         users = self._kernel_users()
         try:
             self.bpf.set_zones(kernel_zone_devs(self.zones))
@@ -1641,7 +1688,7 @@ class Gate:
                 deny, why = False, why + tr(" (decided too late: allowed)")
         except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
             deny, why = False, f"error: {type(e).__name__}"
-        block = deny and self.mode == "prevent"
+        block = deny and self.mode == "prevent" and not self.apart.lets(path, w)
         if block:
             self._avalanche(start, w, path)   # puede pasar a observar desde el SIGUIENTE; este se deniega igual
         self._respond(efd, not block)
@@ -1798,35 +1845,20 @@ _OWN_UNIT_RE = re.compile(r"^arx(?:-[a-z]+)?\.service$")   # los de Arx; «arxla
 
 
 def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[int, str]:
-    """{id del cgroup de la unidad: unidad} de los servicios en marcha (system.slice/x.service y, dentro de un slice,
-    system.slice/y.slice/x.service): el programa mira ese ancestro, así que lo de dentro de cada unidad (sus
-    subgrupos, delegados o no) va con ella. Nunca los de Arx ni los que tienen permisos propios (`skip`: esos los
-    decide fanotify, que sabe de rutas)."""
+    """{id del cgroup de la unidad: unidad} de los servicios en marcha, en system.slice o en otro slice, a la altura que mira
+    el programa (UNIT_LEVELS: x.slice/x.service y x.slice/y.slice/x.service): mira ese ancestro, así que lo de dentro de
+    cada unidad (sus subgrupos, delegados o no) va con ella. Uno más hondo lo decide fanotify. Nunca los de Arx ni los que
+    tienen permisos propios (`skip`: esos los decide fanotify, que sabe de rutas)."""
     from arx.modules import bpflsm
-    base = os.path.join(root or bpflsm.CGROUP_ROOT, "system.slice")
+    base = root or bpflsm.CGROUP_ROOT
     out: dict[int, str] = {}
-
-    def add(path: str, unit: str) -> None:
-        if not unit.endswith(".service") or _OWN_UNIT_RE.match(unit) or unit in (skip or set()):
-            return
+    for path, unit in unitpath.running(base, bpflsm.UNIT_LEVELS):
+        if _OWN_UNIT_RE.match(unit) or unit in (skip or set()):
+            continue
         try:
-            out[os.stat(path).st_ino] = unit
-        except OSError:
-            pass
-    try:
-        entries = os.listdir(base)
-    except OSError:
-        return out
-    for name in entries:
-        full = os.path.join(base, name)
-        if name.endswith(".slice"):
-            try:
-                for unit in os.listdir(full):
-                    add(os.path.join(full, unit), unit)
-            except OSError:
-                continue
-        else:
-            add(full, name)
+            out[os.stat(os.path.join(base, path)).st_ino] = unit
+        except OSError:   # terminó entre medias
+            continue
         if len(out) >= bpflsm.MAX_PROTECT:
             break
     return out
@@ -2237,6 +2269,8 @@ def _save_status(g: Gate) -> None:
                          "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                          "refused": sorted(_refused_where)[:20]},
         "silenced": vitals.silenced_status(5)})
+    if getattr(g, "apart", None) is not None:
+        st["apart"] = g.apart.dump()
     config.write_json(_state_path(), st)
     g._saved_sig = sig   # solo ya escrito: un estado que no cupo se reintenta (P4)
 
@@ -2882,7 +2916,7 @@ def run_service(cfg: dict | None = None) -> int:
                     continue
                 reload_trouble.back()
                 g.cfg = cfg_now
-                g.policy = Policy(g.cfg)
+                g.load_policy()
                 g.brake_sync()
                 keeper.sync(g.cfg)
                 if new_mode == "off" and g.mode != "off":

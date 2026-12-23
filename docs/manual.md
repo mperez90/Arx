@@ -3213,7 +3213,11 @@ container whose image you marked as immutable, **anything the image did not brin
 anywhere it watches. An account without administration is one that is not root, not in `sudo`, `wheel` or `admin`
 and gets nothing from sudoers: an employee's account, an application's shell account, the account a bot guessed the
 password of. The guard works that out (groups and sudoers, LDAP or SSSD accounts included as soon as they log in)
-and the gate only reads the result. **Administrators' sessions (root, sudo,
+and the gate only reads the result. A service is one wherever it runs: in `system.slice`, in the slice of its template
+or in one of its own (`Slice=web.slice`), and so it is for who opens the sensitive files, below. Those in a slice of
+their own have a learning week since 0.1.2: if the gate was already preventing, for 7 days what they run from a
+writable place runs, is recorded and is learned; `sudo arx gate` says until when and how many habits there are. A
+malicious hash is always denied. **Administrators' sessions (root, sudo,
 wheel) are never in the way.** A denial is a high finding ("blocked before it ran"), with the service or the account
 that tried; in observe mode, a low one ("the gate would have blocked"). For an account it is also a step of its
 story (section 10.1): right after a login from a new place, with a key just added, it confirms an intrusion and the

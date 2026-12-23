@@ -301,6 +301,11 @@ def run(args: argparse.Namespace) -> int:
                 print(tr("  pinned         no: {why}", why=printable(b["pin_why"])))
             if b.get("beat_why"):
                 print(tr("  heartbeat      not written: {why}", why=printable(b["beat_why"])))
+    learnt = gate.Apart(st.get("apart"))
+    if st["configured"] == "prevent" and st.get("apart") and learnt.learning():
+        print(tr("  learning       until {date}, what services outside system.slice run from writable places: {n} habit(s)",
+                 date=datetime.fromtimestamp(learnt.since + gate.OBSERVE_DAYS * 86400, timezone.utc).date().isoformat(),
+                 n=len(learnt.habits)))
     c = st.get("counts") or {}
     print(tr("  decided        {d} · denied {x} · would deny {w}", d=c.get("decided", 0), x=c.get("denied", 0),
              w=c.get("would_deny", 0)))
@@ -326,6 +331,8 @@ def _covered(habit: tuple, s: dict) -> bool:
     from arx.modules import gate
     unit, sh = habit
     uid = int(unit[4:]) if isinstance(unit, str) and unit.startswith("uid:") else None
+    if habit in gate.Apart((config.read_json(gate._state_path(), {}) or {}).get("apart")).habits:
+        return True   # la aprendió el gate (los servicios de otros slices)
     for a in s["allow"]:
         if a.get("unit") and a["unit"] != unit:
             continue

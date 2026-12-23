@@ -3258,7 +3258,11 @@ contenedor cuya imagen marcaste como inmutable, **lo que no traía la imagen**; 
 cualquier sitio vigilado. Una cuenta sin administración es la que no es root, no está en `sudo`, `wheel` ni `admin` y
 no recibe nada de sudoers: la de un empleado, la cuenta con shell de una aplicación, la cuenta cuya contraseña adivinó
 un bot. Lo calcula el guardián (grupos y sudoers, también las cuentas de LDAP o SSSD en cuanto entran) y el gate solo
-lee el resultado. **Las sesiones de administración (root, sudo,
+lee el resultado. Un servicio lo es esté en `system.slice`, en el slice de su plantilla o en uno propio
+(`Slice=web.slice`), y también cuenta para quién abre los ficheros sensibles, más abajo. Los de un slice propio tienen
+su semana de aprendizaje desde 0.1.2: si el gate ya impedía, durante 7 días lo que ejecuten desde un sitio escribible
+corre, se anota y se aprende; `sudo arx gate` dice hasta cuándo y cuántas costumbres van. Un hash malicioso se deniega
+siempre. **Las sesiones de administración (root, sudo,
 wheel) nunca estorban.** Una denegación es un hallazgo alto («bloqueado antes de correr»), con el servicio o la cuenta
 que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»). En una cuenta es además un paso de su
 historia (sección 10.1): justo después de entrar desde un sitio nuevo, con una llave recién puesta, confirma una

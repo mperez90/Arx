@@ -4001,6 +4001,8 @@ ES = {
         '  directorios    {n} marcados uno a uno',
     '  not marked     {f}':
         '  sin marcar     {f}',
+    '  learning       until {date}, what services outside system.slice run from writable places: {n} habit(s)':
+        '  aprendiendo    hasta el {date}, lo que ejecutan desde sitios escribibles los servicios de fuera de system.slice: {n} costumbre(s)',
     '  would deny     {n} habit(s) in the last {d} days (arx gate log; arx gate allow …)':
         '  denegaría      {n} costumbre(s) en los últimos {d} días (arx gate log; arx gate allow …)',
     'The gate is already on ({mode}).':
