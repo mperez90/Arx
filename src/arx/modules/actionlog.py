@@ -1563,15 +1563,27 @@ def _content(path: str) -> bytes | None:
     return data
 
 
+SECRET_SCAN_S = 2.0      # CPU per sweep to look for secrets in what is copied; past it, nothing more is copied
+_secret_left = [SECRET_SCAN_S]
+
+
 def has_secret(data: bytes) -> bool:
     """The file holds something the redaction takes out (a password, a token, a key): the vault never keeps it, only
-    its hash, so the secret does not stay in a copy once it is gone from the file."""
+    its hash, so the secret does not stay in a copy once it is gone from the file. A binary (a NUL in it: a PAM
+    module, a library) is not text the redaction reads; past SECRET_SCAN_S of a sweep, a text is not copied either."""
+    if b"\0" in data:
+        return False
+    if _secret_left[0] <= 0:
+        return True
     from arx.redact import scrub
     text = data.decode("utf-8", "replace")
+    t0 = time.process_time()
     try:
         return scrub(text) != text
     except Exception:  # noqa: BLE001 - if it cannot be read through, it is not copied
         return True
+    finally:
+        _secret_left[0] -= time.process_time() - t0
 
 
 def _key_fps(data: bytes | None) -> dict[str, str]:
@@ -2262,6 +2274,7 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
     acts: list[dict] = []
     _exec_seen_prune(now)
     _hash_left[0] = HASH_BUDGET
+    _secret_left[0] = SECRET_SCAN_S
     for fn in (_from_execs, _from_audit, _from_dpkg, _from_files, _from_accounts, _from_ports, _from_containers,
                _from_webroots):
         try:
