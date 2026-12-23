@@ -375,7 +375,7 @@ def local_accounts(path: str = PASSWD) -> list:
         st = os.stat(path)
     except OSError:
         return []
-    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    sig = statsig.settling(st)
     if _local_cache["sig"] == sig:
         return _local_cache["rows"]
     rows = []

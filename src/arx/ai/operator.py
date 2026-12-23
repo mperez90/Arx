@@ -22,11 +22,12 @@ import signal
 import threading
 import time
 
-from arx import config, kinds, redact
+from arx import config, i18n, kinds, redact
 from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprint, tools, usage
 from arx.ai import privacy as priv
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
+from arx.statelock import serialized
 
 STEPS = {"crit": 8, "high": 8, "med": 6, "low": 4, "info": 2}
 REUSE_S = 24 * 3600
@@ -267,6 +268,7 @@ def _cached(bfp: str, key: str, now: float):
     return None
 
 
+@serialized("ai_operator")
 def _remember(bfp: str, key: str, v: dict, now: float, incident: str | None = None) -> None:
     data = config.read_json(_cache_path(), {}) or {}
     data[bfp] = {"key": key, "t": now, "verdict": v, **({"id": incident} if incident else {})}
@@ -493,7 +495,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
                 facts = tools.run(obj["tool"], anon.restore(obj.get("args") or {}), ctx)
                 ids = [fid for n, val, tr_ in facts if (fid := d.add(n, val, tr_))]
                 shown = [d.by_id[i_] for i_ in ids]
-                messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
+                messages += [{"role": "assistant", "content": redact.cut(json.dumps(obj, ensure_ascii=False), 4000)},
                              {"role": "user", "content": redact.untrusted(
                                  "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False)), fence) + "\n"
                                  + (f"Steps left: {steps - i - 1}." if steps - i - 1 > 1 else
@@ -537,14 +539,14 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
 def _skipped(lead: dict, outcome: dict, bfp: str, kind: str, sev: str | None, related: str | None) -> dict:
     """El juicio de un incidente crítico que pasó del cupo de su (tipo, cuenta): no hay veredicto ni certeza (nunca los
     de otro incidente); se escala a la persona citando el último que sí se juzgó."""
-    ref = str(related or "?")[:10]
+    ref = redact.cut(related or "?", 10)
     why = tr("not sent to the model: {n} incidents of this kind from this account were judged in the last hour (the "
              "last one: {ref}); it is up to you, and Arx's usual response applies", n=CRIT_PER_KEY_HOUR, ref=ref)
     return {"id": outcome.get("fp"), "bfp": bfp, "kind": kind, "sev": sev, "verdict": "unknown",
             "model_confidence": 0, "certainty": 0, "certainty_parts": {}, "proposed": "escalate", "decided": "escalate",
             "tier": 0, "execute": False, "would_execute": False, "shadow": False, "why_not": why, "evident": False,
-            "impact": "", "summary": redact.printable(str(lead.get("detail") or ""))[:300],
-            "reason": "", "next_step": tr("look at it:  arx explain {id}", id=str(outcome.get("fp") or "?")[:10]),
+            "impact": "", "summary": redact.cut(lead.get("detail") or "", 300, show=True),
+            "reason": "", "next_step": tr("look at it:  arx explain {id}", id=redact.cut(outcome.get("fp") or "?", 10)),
             "evidence_used": [], "model": None, "steps": 0, "reused": False, "related": related, "skipped": True}
 
 
@@ -571,7 +573,7 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
     refused = refusal(a, finding, cfg)
     if refused:  # también con tu palabra: lo que no existe para este tipo o está protegido no se ejecuta nunca
         response.record({"kind": "ai_action", "sev": finding.get("sev"), "detail": finding.get("detail"),
-                         "action": a, "executed": False, "result": refused[:400], "fp": fp,
+                         "action": a, "executed": False, "result": redact.cut(refused, 400), "fp": fp,
                          "model": j.get("model")})
         return False, tr("not executed: {why}", why=refused)
     if a == "release":
@@ -586,7 +588,7 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
         autonomy.note_action(who=who_of({"lead": (finding, outcome)}))
     response.record({"kind": "ai_action", "sev": finding.get("sev"), "detail": finding.get("detail"),
                      "action": a, "executed": executed, "certainty": j.get("certainty"),
-                     "result": str(done)[:400], "fp": fp, "model": j.get("model")})
+                     "result": redact.cut(done, 400), "fp": fp, "model": j.get("model")})
     return executed, done
 
 
@@ -623,8 +625,7 @@ def _act(a: str, j: dict, finding: dict, fp: str, cfg: dict) -> tuple[bool, str]
         return _block_ip(t.get("ip") or str(t.get("user") or "").partition("@")[2], finding, cfg)
     if a == "quarantine" and finding.get("kind") == "webshell_file":
         done, _ = response._quarantine_webshell({**(finding.get("target") or {}), "bfp": j.get("bfp")})
-        moved = tr("script moved to quarantine: {q} (arx restore puts it back)", q="\0").split("\0")[0]
-        return done.startswith(moved), done
+        return i18n.starts(done, "script moved to quarantine: {q} (arx restore puts it back)"), done
     if a == "restore":
         done = response._execute_tier2(finding)
         return not response.revert_failed(done), done
@@ -671,7 +672,7 @@ def _ask_you(j: dict, finding: dict, cfg: dict | None = None) -> str:
                      "detail": finding.get("detail", ""), "target": finding.get("target"),
                      "fp_key": finding.get("fp_key"), "remediation": text, "at": response._iso(response._now()),
                      "ai_action": prop, "ai_verdict": j.get("verdict"), "ai_certainty": j.get("certainty"),
-                     "ai_reason": str(j.get("reason") or "")[:300], "ai_model": j.get("model"),
+                     "ai_reason": redact.cut(j.get("reason") or "", 300), "ai_model": j.get("model"),
                      "ai_incident": j.get("id"), "bfp": j.get("bfp")})
         response._save_pending(pend)
     j["ai_pending"], j["proposal"] = pid, text
@@ -738,7 +739,7 @@ def lines(j: dict, done: str, arx_status: str | None) -> str:
         did = arx_status or tr("nothing more than Arx's usual response")
     if j.get("reused"):   # tercera ronda: si la alerta usa un veredicto reutilizado, lo dice
         did += " · " + tr("verdict reused from the same behavior judged before ({ref})",
-                          ref=str(j.get("reused_from") or "?")[:10])
+                          ref=redact.cut(j.get("reused_from") or "?", 10))
     need = j.get("next_step") or tr("nothing")
     return tr("{what}\n→ {did}\n→ {need} · certainty {c}%", what=what, did=did, need=need, c=j.get("certainty"))
 

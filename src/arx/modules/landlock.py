@@ -39,6 +39,7 @@ import time
 
 from arx import runcmd
 from arx.textio import textlines
+from arx.statelock import serialized
 
 DROPIN = "90-arx-landlock.conf"
 LAUNCHER = "arx-landlock.py"
@@ -1026,6 +1027,7 @@ def _int(v) -> int:
         return 0
 
 
+@serialized("landlock")
 def apply(pid: str, python: str | None = None) -> str:
     import sys
 
@@ -1121,6 +1123,7 @@ def _memfd(on: bool) -> str:
     return tr("undone: {key} back to {v}", key="vm.memfd_noexec", v="0")
 
 
+@serialized("landlock")
 def _filter(unit: str, on: bool, auto: bool = False) -> str:
     """El drop-in del filtro de memfd_create (ronda 3, S6). Con systemd 247+, la llamada devuelve EPERM en vez de
     matar el proceso."""
@@ -1188,6 +1191,7 @@ def seccomp_evidence(pids, start: float, end: float, records=None) -> bool:
     return False
 
 
+@serialized("landlock")
 def filter_sweep(now_mono: float | None = None, records=None) -> list[dict]:
     """El primer arranque tras aplicar el filtro: si falla deprisa y el núcleo registró que el filtro mató a su proceso
     por memfd_create, se quita una vez (con aviso); sin esa evidencia, se avisa y decide el operador. Una

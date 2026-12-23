@@ -717,6 +717,17 @@ def rescue(pid, stop, use_getfd=True, exit_s=EXIT_S, stuck_s=STUCK_S, ambiguous_
     return res
 
 
+SET_GLOB = "/sys/fs/bpf/arx-sec-*"
+
+
+def has_arx_set():
+    """¿Hay un conjunto fijado de Arx? Solo los pone un gate de 0.1.2 o posterior: ese sale limpio con SIGTERM y lo
+    guarda el núcleo (leer su pila o su memoria, o pedirle un descriptor, desde aquí se negaría y se apuntaría como un
+    intento de trazar a Arx). Entonces no se toca: lo para quien llama, con systemctl."""
+    import glob
+    return bool(glob.glob(SET_GLOB))
+
+
 def main(argv=None):
     if not sys.platform.startswith("linux"):
         return 1
@@ -724,6 +735,8 @@ def main(argv=None):
     if not pid:
         _stop(no_block=False)            # sin proceso: lo que quede de la unidad (activating, auto-restart)
         return 0
+    if has_arx_set():
+        return 1
     res = rescue(pid, _stop)
     if res["exited"]:
         _stop(no_block=False)            # la unidad, ya sin proceso, queda parada del todo

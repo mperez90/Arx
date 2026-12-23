@@ -171,9 +171,10 @@ class TelegramWithoutAccounts(_Base):
 
         def post(url, payload, timeout=15):
             if url.endswith("/getUpdates"):
-                return {"result": [{"update_id": 7, "message": {"chat": {"id": 1}, "text": "/unlock ana 123456"}},
+                return {"result": [{"update_id": 7, "message": {"chat": {"id": 1, "type": "private"},
+                                                                "text": "/unlock ana 123456"}},
                                    {"update_id": 8, "callback_query": {"id": "q", "data": "a:x",
-                                                                       "message": {"chat": {"id": 1}}}}]}
+                                                                       "message": {"chat": {"id": 1, "type": "private"}}}}]}
             sent.append(payload)
             return {"ok": True}
         with disk_full():

@@ -219,7 +219,7 @@ class TheQuotaIsOfWhoSpendsIt(Base):
         mine = [b for b in blocks if b.get("actor")]
         self.assertEqual((len(blocks), len(mine), mine[0]["n"]), (n + 1, 1, 6))
         self.assertEqual(len(mine[0]["revert"]["pids"]), 6)
-        ok, msg = r.undo(mine[0]["fp"])
+        ok, msg = r.undo(mine[0]["fp"], NOW)
         self.assertTrue(ok, msg)
         self.assertEqual({p for p, s in self.signals if s == signal.SIGCONT}, set(mine[0]["revert"]["pids"]))
         self.assertIn(mine[0]["fp"], got[-1]["status"])
@@ -244,7 +244,7 @@ class TheQuotaIsOfWhoSpendsIt(Base):
         fs = [self.program(p, exe, harm=(f"señal {exe}",)) for p, exe in zip(pids, names)]
         for f in fs:
             self.assertIsNotNone(self.handle(dict(f)).get("revert"))
-        self.assertTrue(r.undo(b["fp"])[0])
+        self.assertTrue(r.undo(b["fp"], NOW)[0])
         n = len(self.signals)
         for f in fs:
             o = self.handle(dict(f), NOW + timedelta(minutes=2))
@@ -262,7 +262,7 @@ class TheQuotaIsOfWhoSpendsIt(Base):
         self.assertIn(own["fp"], self.handle(dict(f))["status"])
         self.assertFalse([b for b in r._load_blocks() if b.get("actor")])
         self.assertEqual(self.signals[n:], [])
-        self.assertTrue(r.undo(own["fp"])[0])
+        self.assertTrue(r.undo(own["fp"], NOW)[0])
         self.assertIn("revertiste", self.handle(dict(f), NOW + timedelta(minutes=2))["status"])
 
     def test_clear_signs_later_keep_it_past_its_time(self):
@@ -325,7 +325,7 @@ class TheWholeActor(Base):
         self.assertTrue(self.frozen(1001), o["status"])
         self.assertIn("todo congelado", o["status"])
         fp = next(b["fp"] for b in r._load_blocks() if b["revert"]["tool"] == "acct_freeze")
-        ok, msg = r.undo(fp)
+        ok, msg = r.undo(fp, NOW)
         self.assertTrue(ok, msg)
         self.assertFalse(self.frozen(1001))
         self.assertIn((900, signal.SIGCONT), self.signals)

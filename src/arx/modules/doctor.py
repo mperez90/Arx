@@ -590,6 +590,17 @@ def check_alerts(c: dict) -> dict:
             status = WARN
             parts.append(tr("{ch}: last delivery FAILED {age} ago ({why})", ch=ch, age=age, why=r.get("error", "?")))
             fixes.append(tr("check the {ch} settings and run  arx notify test", ch=ch))
+    from arx.modules import telegram
+    api = str((c["cfg"].get("notify") or {}).get("telegram_api") or "")
+    if "telegram" in channels and api[:7].lower() == "http://":
+        status = WARN
+        parts.append(tr("telegram: the bot API address is http://: the bot token and every alert travel unencrypted"))
+        fixes.append(tr("give notify.telegram_api an https:// address in the Arx configuration, or remove it to use "
+                        "api.telegram.org"))
+    if "telegram" in channels and telegram.nobody_commands(c["cfg"]):   # T1-b
+        status = WARN
+        parts.append(tr("telegram: the alerts go to a group and nobody can give orders from it"))
+        fixes.append(telegram.allow_command("<id>", c["cfg"]))
     if c["opts"].get("send_test"):
         results = notify.send(tr("Arx doctor: test message. If you can read this, alerts reach you. ✓"), c["cfg"])
         bad = {ch: r for ch, r in results.items() if r != "ok"}
@@ -1039,8 +1050,24 @@ def check_tpm(c: dict) -> dict:
                               if st.get("strict") else
                               tr("Arx warns when they open it (with protect.tpm_strict it would deny them): {names}",
                                  names=", ".join(left)[:200]))
+    try:
+        nogen = tpmusers.no_generation()
+    except Exception:  # noqa: BLE001
+        nogen = []
+    if nogen:   # rev-gatepin14 (N2): sin la generación del inodo, lo que no se distingue de un inodo reutilizado no pasa
+        extra += " · " + tr("on its filesystem Arx cannot tell these from a reused inode, so the kernel never lets "
+                            "them open the TPM{strict}: {paths}", paths=", ".join(nogen)[:200],
+                            strict="" if st.get("strict") else tr(" (with protect.tpm_strict)"))
     if st.get("srk"):   # cuarta revisión de L3 (M2): la llave primaria, confiada al primer uso; su huella, a la vista
         extra += " · " + tr("TPM storage key {fpr} (trusted on first use)", fpr=st["srk"])
+    if nogen and st.get("strict"):
+        # rev-gatepin15 (N2-a): con el estricto puesto, esos usuarios del TPM no abren nunca (ZFS, tmpfs, overlayfs):
+        # se dice como aviso, con la salida (quitar el estricto o llevarlos a un sistema de ficheros con generación)
+        return _check("tpm", WARN, tr("with protect.tpm_strict, these TPM users never open the TPM: their filesystem "
+                                     "does not give the inode generation (ZFS, tmpfs, overlayfs): {paths}",
+                                     paths=", ".join(nogen)[:200]) + extra,
+                      tr("turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it "
+                         "(ext4, xfs, btrfs)"))
     if not st["nv"]:
         return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): the gate state is sealed "
                                      "without it", why=st.get("nv_why") or "?") + extra)
@@ -1087,6 +1114,13 @@ def check_gate_secrets(c: dict) -> dict:
     if state in ("", "off"):
         return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
                                              "(self-protection off or no bpf LSM)"))
+    left = int(st.get("left_gate_tries") or 0)
+    if state == "kernel" and left:
+        # rev-integra2 (G1): el gate anterior, ya sin registro al irse, intentó abrirlos y el núcleo se lo negó
+        return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel; the previous gate, "
+                                               "already out of its set as it left, tried to open them {n} time(s) and "
+                                               "the kernel refused it", n=left),
+                      tr("if it repeats, look at  journalctl -u arx-gate  around the last restart"))
     if state == "kernel":
         return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
                                              "stopped (pinned set)") if st.get("secrets_pinned") else

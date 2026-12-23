@@ -49,6 +49,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from arx import redact
 from arx import config
 
 try:
@@ -203,7 +204,7 @@ def _record_in_file(prov: str, model: str, inp: int, out: int, role: str | None,
     if usd is not None:
         m["usd"] = round(float(m.get("usd") or 0) + usd, 6)
     if role:   # 02-H1: por papel, para ver qué se come el tope (`arx ai spend`)
-        r = d.setdefault("by_role", {}).setdefault(str(role)[:16], {"calls": 0, "tokens": 0})
+        r = d.setdefault("by_role", {}).setdefault(redact.cut(role, 16), {"calls": 0, "tokens": 0})
         r["calls"] += 1
         r["tokens"] += int(inp) + int(out)
     _count_actor(d, (res or {}).get("who"), int(inp) + int(out), usd)
@@ -480,7 +481,7 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
                     data.setdefault("inflight", []).append(
                         {"id": rid, "slot": slot, "where": where, "pid": os.getpid(), "at": round(time.time(), 3),
                          "day": _day(now),
-                         "role": str(role or "")[:16], "model": str(model or "")[:80], "tokens": max(0, int(est_tokens)),
+                         "role": redact.cut(role or "", 16), "model": redact.cut(model or "", 80), "tokens": max(0, int(est_tokens)),
                          **({"who": str(who)[:80]} if who else {}),
                          "usd": None if est_usd is None else round(max(0.0, float(est_usd)), 6)})
                     try:

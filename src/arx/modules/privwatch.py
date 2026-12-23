@@ -42,7 +42,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import webworkers
+from arx.modules import statsig, webworkers
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -721,8 +721,7 @@ _verified: dict = {}
 def _queue_verify(path: str) -> None:
     """Para probar contra su paquete en el barrido; lo ya probado (el mismo fichero, sin cambios) no se repite."""
     try:
-        st = os.stat(path)
-        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        sig = statsig.settling(os.stat(path))   # probado al cambiar, y otra vez ya asentado
     except OSError:
         return
     if _verified.get(path) == sig:

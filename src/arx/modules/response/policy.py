@@ -14,6 +14,7 @@ from arx.modules import admins, procid, recon, selfnet, vitals
 from arx.redact import printable
 from arx.modules.response import _base, accounts_lock, actuators, confinement, identity, intents, netmem
 from arx.textio import textlines
+from arx.statelock import serialized
 
 
 def protected_daemon(exe, pid=None) -> str | None:
@@ -450,6 +451,7 @@ def ssh_session_peers() -> set[str]:
     return out
 
 
+@serialized("ssh_peers", soft=True)
 def _never_block_ips() -> set[str]:
     """IPs que JAMÁS reciben un bloqueo automático (canónicas: una IPv4 mapeada sale como IPv4).
 
