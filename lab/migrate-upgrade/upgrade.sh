@@ -293,8 +293,10 @@ sleep 100
 check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_Y5"
 
 echo "▸ quitar Arx con permiso (purga) y volver a instalarlo"
-# con el conjunto fijado (el LSM bpf), el traspaso decide: una primera vez; sin él, con TPM, el contador: «previous»
+# con el conjunto fijado (el LSM bpf), el traspaso decide: una primera vez. Sin él (un gate que aún espera el suyo tras
+# la actualización), lo que quede de este arranque en bpffs y, con TPM, el contador
 PINNED=0; waitfor 60 pinned && PINNED=1
+echo "    el conjunto del gate: $(gate_q "print(r.get('secrets'))" 2>/dev/null) · bpffs: $(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ')"
 R=$(acct "$CURKEY" authorize-upgrade --remove)
 check "el permiso de quitar, con la cuenta" grep -q "allowed removing Arx" <<<"$R"
 if [ "$KIND" = deb ]; then
@@ -313,10 +315,14 @@ arx service install >/dev/null 2>&1
 CURKEY=$KEY
 check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
 check "el gate tiene las cuentas nuevas" waitfor 30 gate_q "r.get('accounts')"
-if [ "$SWTPM" = 1 ] && [ "$PINNED" = 0 ]; then
-    # con TPM: su contador dice que Arx ya estuvo aquí y nada en la máquina dice cómo se quitó
-    check "con TPM: su estado, «previous»" waitfor 30 gate_state previous
-    check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
+echo "    al volver, bpffs: $(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' ')"
+not_first() { gate_q "(r.get('auth') or {}).get('state') in ('previous', 'forged', 'gone')"; }
+first_said() { earlier_alert || gone_said; }
+if [ "$PINNED" = 0 ] && { [ "$SWTPM" = 1 ] || ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1; }; then
+    # sin traspaso (el gate no tenía su conjunto): con TPM, el contador; sin él, el conjunto que quede de este arranque.
+    # No es una primera vez, y se dice en crítico
+    check "sin traspaso: no es una primera vez («previous», «forged» o «gone»)" waitfor 30 not_first
+    check "aviso crítico de la instalación anterior o del estado desaparecido" waitfor 90 first_said
     check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
         gate_q "not str(r.get('why') or '').startswith('off')"
 else
