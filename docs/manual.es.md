@@ -1417,11 +1417,14 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
     escribirla a mano. La cuenta solo queda activa después de escribir un código válido.
   - Cada código vale una vez. Los códigos (y las claves) incorrectos cuentan **por canal**: la terminal, Telegram, la
     consola y cada equipo de `arx remote` llevan su propia cuenta, así que los fallos en uno no bloquean a los demás.
-    Tres intentos libres y después una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15). Un canal remoto que
-    llega a 100 fallos en 30 días se cierra para esa cuenta hasta `sudo arx account reopen <nombre> <canal>`; la
-    terminal no se cierra nunca. Arx avisa cuando empieza una espera y cuando se cierra un canal. El canal lo decide el
-    gate por el proceso que pregunta: Telegram y la consola, el guardián; `arx remote`, la orden de un equipo dado de
-    alta para esa cuenta. Lo que dice venir de otro sitio cuenta aparte, con el mismo tope, y no cierra ningún canal tuyo.
+    Tres intentos libres y después una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15). Los tres son de la
+    cuenta: los comparten la terminal y sus equipos de `arx remote` (Telegram y la consola tienen los suyos). Gastados en
+    un sitio, el primer fallo en otro ya espera 30 s; una espera solo empieza con un fallo de ese mismo canal. Un canal
+    remoto que llega a 100 fallos en 30 días se cierra para esa cuenta hasta `sudo arx account reopen <nombre> <canal>`;
+    la terminal no se cierra nunca. Las esperas y los 30 días se cuentan por el tiempo que el servidor lleva encendido, no
+    por su reloj. Arx avisa cuando empieza una espera y cuando se cierra un canal. El canal lo decide el gate por el proceso que pregunta: Telegram y la consola, el guardián; `arx remote`, la orden de un equipo dado de
+    alta para esa cuenta, dentro de su sesión en el sshd del sistema. Lo que dice venir de otro sitio cuenta aparte, con
+    el mismo tope, y no cierra ningún canal tuyo.
 - **Llaves (recomendado).** Para lo crítico, una **llave** es más fuerte que el código: una llave SSH o, mejor aún, una
   llave de hardware FIDO2, cuyo secreto nunca llega al servidor. `sudo arx account key add` pide la mitad pública (la
   línea de tu fichero `.pub`) y una firma que demuestra que la tienes. Desde entonces, lo crítico para esa cuenta (abrir
@@ -3845,8 +3848,9 @@ las claves de los modelos ni nada que no esté en la lista.
 
 **Registro y bloqueos.** Cada petición, permitida o rechazada, queda en el registro sellado con el equipo, desde dónde
 llegó, el nivel y el resultado (`arx remote log`). Lo que opera o es sensible se avisa además por tus canales de alerta.
-Los códigos y claves de seguridad incorrectos cuentan por cuenta y por equipo: tres intentos libres, luego una espera
-que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15), y tras 100 fallos en 30 días ese equipo se cierra para esa cuenta
+Los códigos y claves de seguridad incorrectos cuentan por cuenta y por equipo: tres intentos libres (los de la cuenta,
+compartidos con la terminal y sus demás equipos), luego una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15), y
+tras 100 fallos en 30 días ese equipo se cierra para esa cuenta
 hasta `sudo arx account reopen <nombre> remote:<id>`. Cada autenticación fallida para algo sensible se avisa al
 momento. En un servidor todavía sin cuentas, tres palabras de autorización incorrectas en una hora desactivan ese
 equipo hasta que lo reactives en el servidor (`arx remote enable <id>`).
