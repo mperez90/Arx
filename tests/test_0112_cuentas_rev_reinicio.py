@@ -27,9 +27,17 @@ class _Restart(_Gate):
         selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
         self.addCleanup(selfprotect._gate_seen.clear)
 
-    def restart_gate(self):
-        """systemctl restart arx-gate: foto nueva, la del disco de ahora."""
+    def restart_gate(self, without_its_state: bool = False):
+        """systemctl restart arx-gate: foto nueva, la del disco de ahora. `without_its_state`: con el estado del gate de
+        antes también borrado (sin él, el gate no tiene con qué comparar el disco al arrancar: lo que sigue es lo que
+        vigila el guardián)."""
         before = self.k.started if self.k else time.time()
+        if without_its_state:   # y su llave: como un primer arranque (lo que sigue es lo que vigila el guardián)
+            for name in (accounts.GATE_STATE, selfprotect.GATE_SEAL + ".tpmkey"):
+                try:
+                    os.unlink(config.state_dir() / name)
+                except FileNotFoundError:
+                    pass
         self.start()
         self.k.started = before + 5
         return self.ask({"op": "status"})
@@ -43,7 +51,7 @@ class S3_TheFingerprintCoversTheWholePhoto(_Restart):
         self.start()
         self.sweep()
         self.by_hand(change)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         return self.sweep()
 
     def test_a_forged_seed(self):
@@ -62,7 +70,7 @@ class S3_TheFingerprintCoversTheWholePhoto(_Restart):
         sec = config.load_secrets()
         sec["accounts_totp"]["mperez"] = totp.new_secret()
         config.save_secrets(sec)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         self.assertTrue(self.sweep())
 
 
@@ -86,7 +94,7 @@ class S3_StopPolicyFollowsTheGateTheGuardianSaw(_Restart):
         accounts._forget_gate()
         ok, why, self.secrets["root-boss"], _ = accounts.init_superadmin("root-boss", "x", "otra frase larga de verdad")
         self.assertTrue(ok, why)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         creds = self.login("root-boss", "otra frase larga de verdad", "maintain", "protect unlock", creds=True)
         self.assertTrue(self.ask({"op": "unlock", **creds.gate})["ok"])
         self.assertIsNone(self.decide(policy))
@@ -112,7 +120,7 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         self.sweep()
         selfprotect._gate_seen.update(started=None, accounts=None)       # el guardián se reinicia (actualización)
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         f = self.sweep()
         self.assertEqual(f[0]["sev"], "crit")
 
@@ -130,7 +138,7 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         g1 = selfprotect.gate_beat()
         self.assertEqual(set(g1), {"started", "accounts", "files", "auth"})
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         self.sweep()
         g2 = selfprotect.gate_beat()
         alerts = []
@@ -150,7 +158,7 @@ class _Tainted(_Restart):
         self.start()
         self.sweep()
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["luis"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         self.assertTrue(self.sweep())
         self.assertTrue(selfprotect._gate_seen["tainted"])
 
@@ -215,7 +223,7 @@ class _RootsGate(_Tainted):
             ok, why, secret, _seed = accounts.init_superadmin("intruso", "x", ROOTPW)
         self.assertTrue(ok, why)
         self.secrets["intruso"] = secret
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
 
     def unlocked(self):
         creds = self.login("intruso", ROOTPW, "maintain", "protect unlock", creds=True)
@@ -377,7 +385,7 @@ class N5_TheWitnessKeepsWhatItSaw(_Restart):
         self.sweep()
         g1 = selfprotect.gate_beat()
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["luis"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         selfprotect._gate_seen.update(started=None, accounts=None)       # reinstall: el guardián también se reinició
         g2 = selfprotect.gate_beat(ask=True)
         w, alerts = self.witness()
@@ -392,7 +400,7 @@ class N5_TheWitnessKeepsWhatItSaw(_Restart):
         cfg.setdefault("channels", {})["loosen"] = "code"
         with mock.patch.dict(accounts._GATE, {"seen": False}):
             config.save_config(cfg)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         g2 = selfprotect.gate_beat(ask=True)
         w, alerts = self.witness()
         w._gate_transition({"last": {"gate": g1}}, {"gate": g2})

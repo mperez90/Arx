@@ -43,6 +43,7 @@ from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatc
                          telegram, vaccines, vitals, webroots)
 from arx.modules import fusefence, hangguard
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
+from arx.statelock import serialized
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -102,7 +103,7 @@ LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
     "canary", "log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
-    "uid0_account", "ptrace_attach", "gate_denied", "gate_avalanche", "sigma", "log_injection", "block_decisions",
+    "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
     "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
     # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
@@ -1231,9 +1232,10 @@ def _places_findings() -> list[dict]:
     covered = list(got["covered"]) + [p for p in _quietly(selfprotect.host_covered, []) if p not in got["covered"]]
     for path in covered:
         out.append({"kind": "self_tamper", "sev": "crit",
-                    "detail": tr("there is something mounted over {paths} (another filesystem, or another directory "
-                                 "of the same one), where Arx keeps its state: it was not expected, and Arx neither "
-                                 "takes it nor reads or writes in it; it goes on with its own directory", paths=path),
+                    "detail": tr("there is something mounted over {paths} (another filesystem, another directory of "
+                                 "the same one, or something mounted inside it), where Arx keeps its state: it was not "
+                                 "expected, and Arx neither takes it nor reads or writes in it; it goes on with its own "
+                                 "directory", paths=path),
                     "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look at who "
                               "mounted it and what is in it"),
                     "fp_key": f"self_tamper|place_covered|{path}|{int(time.time()) // 3600}"})
@@ -1315,7 +1317,7 @@ _ADMIN_FILES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
 # corre en su propio hilo (el barrido solo le avisa) y `sudo -l` es el último recurso: antes, los grupos (getgrouplist)
 # y lo que nombra /etc/sudoers*; y como mucho GATE_SUDO_PER_HOUR por hora. Sin respuesta, «sí administra» (el gate
 # nunca deniega a quien quizá administra).
-GATE_SUDO_PER_HOUR = 30
+GATE_SUDO_PER_HOUR = 60   # un cambio en passwd, group o sudoers pregunta dos veces: al verlo y ya asentado (statsig)
 _SUDOERS = ("/etc/sudoers", "/etc/sudoers.d")
 _sudoers_cache: dict = {"sig": None, "names": frozenset()}
 _sudo_runs: list[float] = []
@@ -1344,8 +1346,7 @@ def _sudoers_names() -> frozenset:
     sig = []
     for f in files:
         try:
-            st = os.stat(f)
-            sig.append((f, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            sig.append((f, statsig.settling(os.stat(f))))
         except OSError:
             continue
     sig = tuple(sig)
@@ -1494,20 +1495,15 @@ def _gate_admins_compute(now: float | None = None) -> bool:
     from arx.modules import gate
     now = time.monotonic() if now is None else now
     st = _gate_admins_state
-    sig = []
-    for p in _ADMIN_FILES:
-        try:
-            sig.append(os.stat(p).st_mtime_ns)
-        except OSError:
-            sig.append(None)
-    if tuple(sig) != st["sig"] or now - st["at"] >= GATE_ADMINS_EVERY_S:
+    sig = tuple(statsig.settling_at(p) for p in _ADMIN_FILES)
+    if sig != st["sig"] or now - st["at"] >= GATE_ADMINS_EVERY_S:
         base = set()
         for name in response._admin_accounts():
             try:
                 base.add(pwd.getpwnam(name).pw_uid)
             except KeyError:
                 continue
-        st.update(base=base, at=now, sig=tuple(sig), seen={})
+        st.update(base=base, at=now, sig=sig, seen={})
     active = set()
     try:
         for entry in os.listdir("/sys/fs/cgroup/user.slice"):
@@ -2048,6 +2044,7 @@ def _budget_left(cfg: dict) -> int:
 _budget_lock = threading.Lock()  # el hilo del modelo y los demás gastan del mismo presupuesto
 
 
+@serialized("ai_day", soft=True)
 def _spend_budget() -> None:
     today = datetime.now(timezone.utc).date().isoformat()
     with _budget_lock:
@@ -2428,6 +2425,7 @@ AI_DOWN_MIN_S = 600   # B106: lo transitorio solo se avisa tras 10 min seguidos 
 _ai_checked = [-AI_NOTICES_EVERY_S]
 
 
+@serialized("ai_notices", soft=True)
 def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     """Lo que el operador IA te dice por su cuenta, como mucho una vez: un día de gasto anómalo (alguien provocando
     alertas para gastar tokens) y que ya tiene historia para salir de la sombra. Sin canales, nada."""
@@ -2471,6 +2469,7 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     return sent
 
 
+@serialized("ai_notices", soft=True)
 def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
     """B106: cuando NINGÚN proveedor del modelo contesta, se dice una vez (incidente alto en el registro, y por los
     canales si los hay) y otra cuando vuelven. Servidor de pruebas: Kimi suspendida por saldo 36 h sin que nada lo
@@ -2512,6 +2511,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
     return None
 
 
+@serialized("daily_report", soft=True)
 def _daily_report(cfg: dict, now: float | None = None) -> bool:
     """Una vez al día, lo que espera tu decisión y cómo va el ruido. Sin canales, nada."""
     if not notify.channels(cfg) or (cfg.get("notify") or {}).get("daily_report") is False:
@@ -3144,6 +3144,16 @@ def _shutdown_check_soon() -> None:
                      name="arx-shutdown-check", daemon=True).start()
 
 
+def _still_pending(pending: bool, wait, service: bool) -> bool:
+    """¿Sigue el apagado con el que arrancó el guardián? Si se canceló, en el servicio se mira también si el apagado
+    por el que se paró Arx ocurrió (_shutdown_check_soon)."""
+    if pending and _quietly(wait.over, False):
+        if service:
+            _shutdown_check_soon()
+        return False
+    return pending
+
+
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
@@ -3338,9 +3348,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
     if not once and response._is_linux_root():   # gatepin: lo nuevo de un paquete del TPM, al gate sin esperar al barrido
-        from arx.modules import selfprotect as _sp, tpmusers as _tu
-        if any(os.path.exists(d) for d in _tu.DEVICES):
-            _spawn(_sp.guardian_tpm_watch, "arx-tpm-watch")
+        from arx.modules import selfprotect as _sp   # y sin TPM, en dpkg, los de WATCH_PKGS (kubelet)
+        _watch = _quietly(_sp.pkg_watch_mode, None)
+        if _watch:
+            _spawn(lambda: _sp.guardian_tpm_watch(tpm=_watch == "tpm"), "arx-tpm-watch")
     started_with = enforce
     _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
@@ -3380,10 +3391,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     reported = _Recent(REPORTED_MAX)
     away_told = None
     while True:
-        if pending and _quietly(pending_wait.over, False):
-            pending = False             # el apagado se canceló
-            if service:
-                _shutdown_check_soon()  # y el que paró a Arx, tampoco ocurrió
+        pending = _still_pending(pending, pending_wait, service)
         # con un apagado en curso, journalctl no abre el diario de /var/log (que se va a desmontar); sin él, en reposo
         # se sigue leyendo, con su cursor en /run (sensors._cursor_dir)
         sensors.hold_journal(pending)
@@ -3440,6 +3448,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(response.note_clock, None)   # 04-M7: un salto del reloj mueve los plazos, no los vence de golpe
             _quietly(response.reconcile_intents, [])   # 03-H8: intenciones de un proceso que murió (la CLI, otro hilo)
             expired = _quietly(response.expire_blocks, [])  # auto-expira bloqueos Tier 1 vencidos
+            _quietly(response.refresh_sshslow_ok, None)   # Y1: con un /64 frenado, lo legítimo de ahora sigue entrando
             if expired:
                 print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
             base = _quietly(lambda: _reload_base(base), None) or base  # `arx accept` vale sin reiniciar el servicio

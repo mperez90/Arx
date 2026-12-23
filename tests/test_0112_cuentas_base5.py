@@ -9,6 +9,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import io  # noqa: E402
 import json  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -40,35 +41,59 @@ def by_hand(fn):
 class X1WhatDoesNotDecideDoesNotTravel(_Gate):
     SMALL = [[] for _ in range(720000)]      # unos 2 MiB de valores pequeños
 
-    def works_and_tells(self, where):
+    def rejected_and_rebuilt(self, where):
+        """Lo que no cabe en lo que Arx lee lo rechazan igual el gate (aviso crítico) y la orden (que lo deja donde está y
+        dice cómo volver); `arx protect revert` lo rehace desde la foto del gate (guardando antes una copia) y las
+        órdenes vuelven a valer."""
         self.start()
         self.watch()
         by_hand(where)
+        self.watch()
+        self.watch(after=GRACE)
+        told = [e for e in self.tampered() if e.get("file") == "accounts" and e.get("too_large")]
+        self.assertTrue(told)
+        self.assertEqual([f["sev"] for f in selfprotect.findings(told)], ["crit"] * len(told))
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
+        ok, why = accounts.passwd("mperez", NEW)
+        self.assertFalse(ok)
+        self.assertIn("arx protect revert", why)
+        self.assertTrue(accounts._path().exists())                                  # se queda donde está
+        self.now += 30
+        creds = self.login("mperez", KEY, "configure", "protect revert", creds=True)
+        out = io.StringIO()
+        with mock.patch.object(accounts, "authorize_creds", lambda *a, **k: creds), mock.patch("sys.stdout", out):
+            rc = selfprotect.revert_cmd(ask=lambda prompt: "s")
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(sorted(config.read_strict(accounts._path())["accounts"]), sorted(self.k.accts["accounts"]))
+        self.assertTrue(list(config.config_dir().glob("accounts.json.corrupt-*")))   # la copia de lo que había
+        self.now += 30
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
+        self.assertTrue(accounts.passwd("mperez", NEW)[0])
+        self.assertTrue(accounts.verify_pw(NEW, self.k.accts["accounts"]["mperez"]["pw"]))
+
+    def test_two_mebibytes_of_small_values_in_the_file(self):
+        self.rejected_and_rebuilt(lambda d: d.update(x=self.SMALL))
+
+    def test_two_mebibytes_in_a_field_of_an_account(self):
+        self.rejected_and_rebuilt(lambda d: d["accounts"]["luis"].update(x=self.SMALL))
+
+    def test_twenty_mebibytes_in_the_file(self):
+        self.rejected_and_rebuilt(lambda d: d.update(x="x" * (20 << 20)))
+
+    def test_what_fits_and_does_not_decide_neither_travels_nor_stops_anything(self):
+        self.start()
+        self.watch()
+        by_hand(lambda d: d.update(x=["y" * 100] * 2000))
         self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
         sent, real = [], accounts._ask_gate
 
         def ask(req, timeout=20.0):
             sent.append(len(json.dumps(req)))
             return real(req, timeout)
-        for i in range(2):
-            with mock.patch.object(accounts, "_ask_gate", ask):
-                self.assertTrue(accounts.passwd("mperez", f"{NEW} {i}")[0])
-        self.assertTrue(accounts.verify_pw(f"{NEW} 1", self.k.accts["accounts"]["mperez"]["pw"]))
-        self.assertLess(max(sent), 64 * 1024)                     # lo que viaja no crece con lo que no decide
-        self.watch()
-        self.watch(after=GRACE)
-        told = [e for e in self.tampered() if e.get("file") == "accounts" and e.get("too_large")]
-        self.assertTrue(told)                                     # y queda aviso
-        self.assertEqual([f["sev"] for f in selfprotect.findings(told)], ["crit"] * len(told))
-
-    def test_two_mebibytes_of_small_values_in_the_file(self):
-        self.works_and_tells(lambda d: d.update(x=self.SMALL))
-
-    def test_two_mebibytes_in_a_field_of_an_account(self):
-        self.works_and_tells(lambda d: d["accounts"]["luis"].update(x=self.SMALL))
-
-    def test_twenty_mebibytes_in_the_file(self):
-        self.works_and_tells(lambda d: d.update(x="x" * (20 << 20)))
+        with mock.patch.object(accounts, "_ask_gate", ask):
+            self.assertTrue(accounts.passwd("mperez", NEW)[0])
+        self.assertLess(max(sent), 64 * 1024)
+        self.assertTrue(accounts.verify_pw(NEW, self.k.accts["accounts"]["mperez"]["pw"]))
 
     def test_the_announcement_carries_only_what_is_compared(self):
         self.start()

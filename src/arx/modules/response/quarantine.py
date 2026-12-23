@@ -13,11 +13,12 @@ import subprocess
 import sys
 import time
 
-from arx import config, runcmd
+from arx import config, i18n, runcmd
 from arx.i18n import tr
 from arx.modules import procsig
 from arx.redact import printable
 from arx.modules.response import _base, actuators, confinement, policy, vault
+from arx.statelock import serialized
 
 
 _ZEROS = bytes(1 << 20)
@@ -290,6 +291,7 @@ def _stamp(path: str) -> str:
     return f"{_base._now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}-{os.path.basename(path)[:100]}"
 
 
+@serialized("state")
 def _manifest_put(q, entry: dict) -> None:
     manifest = config.read_json(vault._vault_manifest_path(), {})
     manifest[str(q)] = entry
@@ -316,6 +318,7 @@ def _keep_link(path: str, target: str, lst: os.stat_result, remove: bool, restor
 ROTATE_KEEP_PER_INCIDENT = 2   # las copias más recientes de cada incidente nunca se rotan
 
 
+@serialized("state")
 def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
     """Para retirar algo que no cabe: las copias de SOLO evidencia más antiguas (lo que corría desde memoria, un minero
     copiado sin quitar nada) se quedan en su hash y salen del vault, hasta que quepa. Nunca un respaldo de lo vigilado
@@ -356,6 +359,7 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
     return len(rotated)
 
 
+@serialized("state")
 def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool | None,
           bfp: str | None, no_copy: bool = False, persistence: bool = False,
           hash_budget: float | None = HASH_CPU_S) -> Kept | None:
@@ -976,6 +980,11 @@ def forget_quarantined(qid: str) -> str | None:
     vault._usage["t"] = None
     _base.record({"kind": "quarantine_forgotten", "sev": "med", "detail": meta.get("quarantined_from"), "result": qid})
     return tr("{q} forgotten: it is no longer in the vault", q=qid)
+
+
+def restore_done(done) -> bool:
+    """¿Volvió a su sitio? Todo mensaje de una restauración hecha empieza por «restored» (en los dos idiomas)."""
+    return i18n.starts(done, "restored")
 
 
 def restore_quarantined(qid: str) -> str | None:

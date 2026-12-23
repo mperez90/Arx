@@ -650,6 +650,70 @@ class TheGuardLooksWhenItStarts(t._Clean):
         self.assertEqual(seen, [True])
 
 
+class WhenTheShutdownItFoundIsOver(unittest.TestCase):
+    """El guardián que arrancó con un apagado en curso: cuando se cancela, mira también el apagado por el que se paró
+    Arx (_shutdown_check_soon); mientras sigue, no."""
+
+    def test_it_looks_once_it_is_over(self):
+        seen = []
+
+        class Wait:
+            def __init__(self, over):
+                self.v = over
+
+            def over(self):
+                return self.v
+        with mock.patch.object(guard, "_shutdown_check_soon", lambda: seen.append(1)):
+            self.assertTrue(guard._still_pending(True, Wait(False), True))
+            self.assertEqual(seen, [])
+            self.assertFalse(guard._still_pending(True, Wait(True), True))
+            self.assertEqual(seen, [1])
+            self.assertFalse(guard._still_pending(True, Wait(True), False))       # fuera del servicio, no
+            self.assertFalse(guard._still_pending(False, Wait(True), True))
+            self.assertEqual(seen, [1])
+
+
+class WhatIsAcceptedInsideItsDirectories(unittest.TestCase):
+    """accept_inner: lo montado dentro que /etc/fstab declara se acepta por su identidad entera (mnt_id, punto, origen
+    y tipo); y la recuperación monta sus versiones fuera de los directorios de Arx (en /run)."""
+
+    def setUp(self):
+        self.addCleanup(lambda: config._inner.update(accepted=set()))
+
+    def test_by_its_whole_identity(self):
+        m = _mount(9, "/var/lib/arx/vault", parent=5, source="/dev/vdc1")
+        table = [_mount(1, "/"), _mount(5, "/var/lib/arx", parent=1), m]
+        with mock.patch.object(config, "mount_table", lambda info=None: list(table)):
+            self.assertEqual(config.inner_foreign("/var/lib/arx"), [m])
+            config.accept_inner(m)
+            self.assertEqual(config.inner_foreign("/var/lib/arx"), [])
+            table[2] = dict(m, source="/dev/otro")                     # el mismo número, otro montaje
+            self.assertEqual([x["id"] for x in config.inner_foreign("/var/lib/arx")], [9])
+            self.assertEqual(len(config.inner_foreign("/var/lib/arx", own=False)), 1)
+
+    def test_the_recovery_view_is_mounted_in_run(self):
+        from arx.modules import recovery
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        ran = []
+        with mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(d, "run")}), \
+                mock.patch.object(recovery, "_run", lambda argv, **kw: ran.append(argv) or (0, "")):
+            with recovery._View({"kind": "lvm-thin", "vg": "vg0", "fstype": "ext4"}, "arx-20261221T000000") as v:
+                mnt = v.mnt
+        self.assertTrue(mnt.startswith(os.path.join(d, "run", "recovery-mnt")))
+        self.assertIn(["umount", mnt], ran)
+
+
+class TheGateStopsAfterTheGuard(unittest.TestCase):
+    """La unidad del gate arranca antes que arx.service y, por eso, para después (también en un apagado): el gate sigue
+    ahí cuando la parada de arx.service le pide algo."""
+
+    def test_its_unit_orders_it_before_the_guard(self):
+        from arx.modules import gate
+        lines = gate.unit_text("/usr/bin/arx").splitlines()
+        self.assertIn("arx.service", [u for line in lines if line.startswith("Before=") for u in line[7:].split()])
+
+
 class TheWitnessScannerThread(unittest.TestCase):
     """El hilo de la red del testigo: en cada vuelta, los apagados sin arranque y la vista desde fuera; un fallo en
     una no deja sin la otra."""

@@ -17,6 +17,14 @@ on:
 permissions:
   contents: read
 
+# En una rama de trabajo, un push nuevo reemplaza la ejecución del anterior: solo interesa el último commit, y así la
+# cola no se llena. En la rama principal, las de versión, las etiquetas y a mano, cada ejecución termina.
+concurrency:
+  group: >-
+    build-${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp'
+    || startsWith(github.ref_name, 'release/')) && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 # Pruebas privadas: parte de la suite (tests/, lab/ y las del Worker) vive en un repositorio privado con la misma forma
 # que este. Los jobs test, test-el, worker y lab lo descargan con una llave de despliegue de solo lectura (secreto
 # ARX_PRIVATE_TESTS_KEY; el repositorio, la variable ARX_PRIVATE_TESTS_REPO o <dueño>/Arx-pruebas), solo en push y
@@ -36,7 +44,9 @@ jobs:
     strategy:
       matrix:
         # 3.10 = Ubuntu 22.04 LTS (mínimo soportado) · 3.12 = 24.04 · 3.13 = actual
-        python-version: ["3.10", "3.12", "3.13", "3.14"]
+        # En una rama dev/ basta el mínimo soportado: todo lo demás (las cuatro versiones, la familia RHEL, los paquetes y
+        # las cadenas) corre en feat/, release/, la principal, las etiquetas y las pull requests.
+        python-version: ${{ fromJSON(startsWith(github.ref_name, 'dev/') && '["3.10"]' || '["3.10", "3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Private tests (own push and workflow_dispatch only)
@@ -127,6 +137,7 @@ jobs:
   # (05-A1). Las imágenes, por digest (scripts/ci-image, 05-A8).
   test-el:
     needs: test
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -251,6 +262,7 @@ jobs:
 
   build-package:
     needs: test
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -402,6 +414,7 @@ jobs:
     # W11: las reglas de Arx (arx export wazuh-rules) en un manager de Wazuh de verdad: cada evento de muestra sale por
     # wazuh-logtest con su regla, su nivel y su técnica de ATT&CK.
     needs: test
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -426,6 +439,7 @@ jobs:
     # W11: Arx contra un CrowdSec de verdad: bouncer (decisiones aplicadas, rangos enormes rechazados, bajas) y watcher
     # (una alerta de Arx que CrowdSec convierte en decisión).
     needs: test
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -479,6 +493,7 @@ jobs:
   chain:
     # El lab construye sus propios paquetes con la llave del lab (O-H12): no espera a build-package.
     needs: test
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:

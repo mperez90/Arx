@@ -22,6 +22,7 @@ la firma no vale (None). Quien llama decide qué hacer con «no se puede probar�
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import hmac
 import re
@@ -39,7 +40,9 @@ PQC = {30: ("ML-DSA-65", "ed25519", 32, 1952, 64, 3309), 31: ("ML-DSA-87", "ed44
 _DIGESTINFO = {"sha224": bytes.fromhex("302d300d06096086480165030402040500041c"),
                "sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
                "sha384": bytes.fromhex("3041300d060960864801650304020205000430"),
-               "sha512": bytes.fromhex("3051300d060960864801650304020305000440")}
+               "sha512": bytes.fromhex("3051300d060960864801650304020305000440"),
+               "sha3_256": bytes.fromhex("3031300d060960864801650304020805000420"),   # RFC 9580, tabla 24
+               "sha3_512": bytes.fromhex("3051300d060960864801650304020a05000440")}
 ED25519_OID = bytes.fromhex("2b06010401da470f01")
 RSA_MIN_BITS = 2048
 FLAG_CERTIFY, FLAG_SIGN = 0x01, 0x02
@@ -272,8 +275,26 @@ SALT_SIZES = {"sha256": 16, "sha384": 24, "sha512": 32, "sha224": 16,   # RFC 95
               "sha3_256": 16, "sha3_512": 32}
 
 
-def parse_signature(body: bytes) -> Signature:
-    """Una firma v4 (RFC 4880) o v6 (RFC 9580: longitudes de subpaquetes de 4 octetos y una sal antes del material)."""
+def _parse_v3(body: bytes) -> Signature:
+    """Una firma v3 (RFC 4880 §5.2.2), solo RSA: versión, 5 (lo resumido: tipo y hora), tipo, hora, id de quien firma
+    (8), algoritmo, resumen, los 16 bits de delante del resumen y el MPI."""
+    if len(body) < 21 or body[1] != 5:
+        raise Error("bad v3 signature")
+    algo, halgo = body[15], body[16]
+    if algo not in (1, 3):
+        raise Error("v3 signatures: RSA only")
+    sig = Signature(body, 3, body[2], algo, HASHES.get(halgo), 0, created=int.from_bytes(body[3:7], "big"),
+                    issuer_id=body[7:15].hex().upper(), left16=body[17:19])
+    s, _ = _mpi(body, 19)
+    sig.mpis = (s,)
+    return sig
+
+
+def parse_signature(body: bytes, v3: bool = False) -> Signature:
+    """Una firma v4 (RFC 4880) o v6 (RFC 9580: longitudes de subpaquetes de 4 octetos y una sal antes del material).
+    `v3`: también una v3 RSA (las cabeceras de rpm: rpm las acepta, y las firma así, por ejemplo, pkgs.k8s.io)."""
+    if body and body[0] == 3 and v3:
+        return _parse_v3(body)
     if not body or body[0] not in (4, 6):
         raise Error("only v4 and v6 signatures")
     if len(body) < 6:
@@ -345,6 +366,10 @@ def parse_signature(body: bytes) -> Signature:
 
 def _digest(sig: Signature, data: bytes):
     h = hashlib.new(sig.hash)
+    if sig.version == 3:
+        h.update(data)
+        h.update(sig.body[2:7])   # RFC 4880 §5.2.4: tras los datos, el tipo y la hora (lo resumido de una v3)
+        return h.digest()
     if sig.version == 6:
         h.update(sig.salt)        # RFC 9580 §5.2.4: la sal, antes que nada
     h.update(data)
@@ -356,13 +381,20 @@ def _digest(sig: Signature, data: bytes):
 # Tercera revisión de L3 (T8): el resumen mínimo por algoritmo, en octetos. RFC 9580 §5.2.3.3-5: EdDSALegacy sobre
 # Ed25519 y Ed25519, 256 bits; Ed448, 512. draft-ietf-openpgp-pqc-17 §5.2.2 y §9.4: las compuestas ML-DSA + EdDSA, al
 # menos 256 bits, también la 31 (ML-DSA-87 + Ed448: el borrador NO exige 512; con la sal de v6 basta la resistencia a
-# segunda preimagen). RSA, lo que hay en HASHES (SHA-1 y MD5 ni se entienden).
-MIN_DIGEST = {22: 32, 27: 32, 28: 64, 30: 32, 31: 32}
+# segunda preimagen). RSA (rev-pkgtofu3, nota 1), también 256: SHA-224 ya no (ningún repositorio de las distribuciones
+# ni de los terceros habituales firma con ella; SHA-1 y MD5 ni se entienden).
+MIN_DIGEST = {1: 32, 3: 32, 22: 32, 27: 32, 28: 64, 30: 32, 31: 32}
+# rev-pkgtofu3 (nota 2): una v3 (las cabeceras de rpm), solo con SHA-2: la RFC 4880 es anterior a SHA-3 y nadie la usa
+V3_HASHES = ("sha224", "sha256", "sha384", "sha512")
 
 
 def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
     """La matemática de la firma (y nada más: ni tiempos ni capacidades)."""
-    if sig.hash is None or sig.critical_unknown or not sig.mpis or sig.version != key.version:
+    # una cabecera de rpm, con su llave v4: binaria (rev-pkgtofu3, A1: una v4 reescrita como v3 resume lo mismo, con
+    # tipo 0xFF; la para aquí y no solo quien llama) y con SHA-2
+    v3_rsa = sig.version == 3 and sig.type == 0x00 and key.version == 4 and sig.algo in (1, 3) and \
+        sig.hash in V3_HASHES
+    if sig.hash is None or sig.critical_unknown or not sig.mpis or (sig.version != key.version and not v3_rsa):
         return False   # (RFC 9580: una llave v6 firma en v6 y una v4 en v4)
     if hashlib.new(sig.hash).digest_size < MIN_DIGEST.get(sig.algo, 0):
         return False
@@ -371,15 +403,8 @@ def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
         return False
     kind = key.material[0]
     if kind == "rsa" and sig.algo in (1, 3):
-        _, n, e = key.material
-        k = (n.bit_length() + 7) // 8
-        if n.bit_length() < RSA_MIN_BITS or e < 3 or sig.mpis[0] >= n:
-            return False
-        em = pow(sig.mpis[0], e, n).to_bytes(k, "big")
-        t = _DIGESTINFO[sig.hash] + digest
-        if k < len(t) + 11:
-            return False
-        return hmac.compare_digest(em, b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t)
+        info = _DIGESTINFO.get(sig.hash)
+        return info is not None and _rsa_ok(key, sig.mpis[0], info + digest)
     if kind == "pqc" and sig.algo == key.algo and sig.algo in PQC:
         # las dos mitades, sobre el mismo resumen (de al menos 256 bits); las dos tienen que verificar
         _k, ml, ed, ed_pk, ml_pk = key.material
@@ -406,6 +431,47 @@ def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
             return False
         return ed25519.verify(key.material[1], digest, raw)
     return False
+
+
+def _rsa_ok(key: PubKey, s: int, t: bytes) -> bool:
+    """EMSA-PKCS1-v1_5 comparada entera: `s` es la firma de `t` (DigestInfo y resumen) con la llave RSA `key`."""
+    _, n, e = key.material
+    k = (n.bit_length() + 7) // 8
+    if n.bit_length() < RSA_MIN_BITS or e < 3 or s >= n or k < len(t) + 11:
+        return False
+    em = pow(s, e, n).to_bytes(k, "big")
+    return hmac.compare_digest(em, b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t)
+
+
+_SHA1_INFO = bytes.fromhex("3021300906052b0e03021a05000414")
+
+
+def material_sha256(k: PubKey) -> str:
+    """El SHA-256 del material público de la llave: lo mismo que resume su huella v4 (0x99, la longitud y el paquete),
+    con SHA-256 (64 hex, mayúsculas)."""
+    return hashlib.sha256(_key_blob(k)).hexdigest().upper()
+
+
+def _pinned_material(primary: PubKey) -> frozenset | None:
+    """Si `primary` es una llave oficial fijada por el SHA-256 de su material (archivekeys.MATERIAL_SHA256): los SHA-256
+    de sus subllaves fijadas. None si no lo es."""
+    if primary.version != 4 or primary.material[0] != "rsa":
+        return None
+    from arx import archivekeys
+    pin = archivekeys.MATERIAL_SHA256.get(primary.fpr)
+    if not pin or not hmac.compare_digest(pin[0], material_sha256(primary)):
+        return None
+    return frozenset(pin[1])
+
+
+def _legacy_self_ok(sig: Signature, key: PubKey, data: bytes) -> bool:
+    """Una autofirma SHA-1 (v4, RSA) de una llave fijada por el SHA-256 de su material: su matemática, con SHA-1. Solo
+    para autofirmas (identidades, uniones de subllaves y revocaciones); una firma de datos con SHA-1 no vale nunca."""
+    if sig.version != 4 or key.version != 4 or sig.algo not in (1, 3) or key.material[0] != "rsa" or \
+            len(sig.body) < 4 or sig.body[3] != 2 or sig.critical_unknown or len(sig.mpis) != 1:
+        return False
+    digest = _digest(dataclasses.replace(sig, hash="sha1"), data)
+    return hmac.compare_digest(digest[:2], sig.left16) and _rsa_ok(key, sig.mpis[0], _SHA1_INFO + digest)
 
 
 def _key_blob(k: PubKey) -> bytes:
@@ -544,8 +610,17 @@ def _cert(group: list) -> Cert | None:
             claimed += 1
     if claimed > MAX_SIGS_PER_CERT or len(revocations) > MAX_REVOCATIONS:
         return None
+    # una llave oficial fijada por el SHA-256 de su material (archivekeys.MATERIAL_SHA256): sus autofirmas valen también
+    # con SHA-1 (la autofirma no añade nada a lo que fija Arx); sus subllaves, solo las fijadas igual
+    pinned = _pinned_material(primary)
+
+    def self_ok(sig: Signature, blob: bytes, subkey: PubKey | None = None) -> bool:
+        if _check_math(sig, primary, blob):
+            return True
+        return pinned is not None and (subkey is None or material_sha256(subkey) in pinned) and \
+            _legacy_self_ok(sig, primary, blob)
     for sig in revocations:
-        if _check_math(sig, primary, _key_blob(primary)):
+        if self_ok(sig, _key_blob(primary)):
             _revoke(cert, sig)
     checked = 0
     best_uid = None
@@ -581,10 +656,10 @@ def _cert(group: list) -> Cert | None:
             if sub is not None and sig.type in (0x18, 0x28):
                 sub_states[-1][1].append(sig)
             elif uid_blob and 0x10 <= sig.type <= 0x13:
-                if _check_math(sig, primary, _key_blob(primary) + uid_blob) and \
+                if self_ok(sig, _key_blob(primary) + uid_blob) and \
                         (best_uid is None or sig.created >= best_uid.created):
                     best_uid = sig
-            elif sig.type == 0x1F and _check_math(sig, primary, _key_blob(primary)):
+            elif sig.type == 0x1F and self_ok(sig, _key_blob(primary)):
                 if best_uid is None or sig.created >= best_uid.created:
                     best_uid = sig
     if best_uid is None:
@@ -595,16 +670,17 @@ def _cert(group: list) -> Cert | None:
         cert.expires = primary.created + best_uid.key_expires_after
     for s, sigs in sub_states:
         blob = _key_blob(primary) + _key_blob(s.key)
-        binds = [g for g in sigs if g.type == 0x18 and _check_math(g, primary, blob)]
+        binds = [g for g in sigs if g.type == 0x18 and self_ok(g, blob, s.key)]
         if not binds:
             continue
         last = max(binds, key=lambda g: g.created)
         s.flags = last.flags or 0
         s.expires = s.key.created + last.key_expires_after if last.key_expires_after else None
-        if s.flags & FLAG_SIGN and not _backsig_ok(last, primary, s.key, blob):
+        if s.flags & FLAG_SIGN and not _backsig_ok(last, primary, s.key, blob,
+                                                   pinned is not None and material_sha256(s.key) in pinned):
             s.flags &= ~FLAG_SIGN      # sin firma cruzada no firma por la primaria (ataque de subclave ajena)
         for g in sigs:
-            if g.type == 0x28 and _check_math(g, primary, blob):
+            if g.type == 0x28 and self_ok(g, blob, s.key):
                 soft = g.reason in REASON_SOFT
                 if s.revoked_at is None or not soft or g.created < s.revoked_at:
                     s.revoked_at = g.created if soft else 0
@@ -626,13 +702,15 @@ def _by_primary(sig: Signature, primary: PubKey) -> bool:
     return not sig.issuer_id or sig.issuer_id == primary.keyid
 
 
-def _backsig_ok(bind: Signature, primary: PubKey, subkey: PubKey, blob: bytes) -> bool:
+def _backsig_ok(bind: Signature, primary: PubKey, subkey: PubKey, blob: bytes, legacy: bool = False) -> bool:
+    """La firma cruzada (0x19) de la subllave. `legacy`: una subllave fijada por el SHA-256 de su material, también
+    con SHA-1."""
     for raw in bind.embedded:
         try:
             emb = parse_signature(raw)
         except Error:
             continue
-        if emb.type == 0x19 and _check_math(emb, subkey, blob):
+        if emb.type == 0x19 and (_check_math(emb, subkey, blob) or (legacy and _legacy_self_ok(emb, subkey, blob))):
             return True
     return False
 
@@ -662,15 +740,17 @@ MAX_SIGNATURES = 16      # revisión B4: un Release.gpg con miles de firmas no c
 
 
 def verify_bytes(sig_packets: bytes, data: bytes, certs: list[Cert], now: float | None = None,
-                 text: bool = False, alive_at: float | None = None, hashes: set | None = None) -> Verified | None:
+                 text: bool = False, alive_at: float | None = None, hashes: set | None = None,
+                 v3: bool = False) -> Verified | None:
     """La primera firma de `sig_packets` que una llave de `certs` hizo sobre `data`, válida en el momento en que se
     firmó (llave viva, sin revocar, con capacidad de firma) y no del futuro; None si ninguna. `text`: firma en modo
     texto (0x01) sobre el texto ya canónico. `alive_at` (revisión M1, como gpgv para apt): la llave tiene que seguir
     viva y sin revocar también en ese instante (la hora de confianza): una firma con fecha anterior hecha con una llave
-    ya caducada no vale. `hashes`: los algoritmos que anuncia la cabecera «Hash:» (otro no vale)."""
+    ya caducada no vale. `hashes`: los algoritmos que anuncia la cabecera «Hash:» (otro no vale). `v3`: también una
+    firma v3 RSA (solo las cabeceras de rpm)."""
     now = time.time() if now is None else now
     try:
-        sigs = [parse_signature(b) for t, b in packets(sig_packets) if t == 2][:MAX_SIGNATURES]
+        sigs = [parse_signature(b, v3=v3) for t, b in packets(sig_packets) if t == 2][:MAX_SIGNATURES]
     except Error:
         return None
     for sig in sigs:

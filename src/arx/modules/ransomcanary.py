@@ -25,6 +25,7 @@ import time
 import zipfile
 
 from arx import config
+from arx.modules import safepath
 
 MAX_DIRS = 500             # directorios con cebo, como mucho (los que más ficheros tienen primero; ~20 MB)
 MAX_DEPTH = 6
@@ -236,7 +237,8 @@ def choose_name(directory: str, existing: list[str], sb: dict | None, seed: int)
     return make(0), False
 
 
-def _first_in_listing(directory: str, name: str) -> bool:
+def _first_in_listing(directory, name: str) -> bool:
+    """¿Sale `name` el primero al listar `directory` (una ruta o el descriptor del directorio)?"""
     try:
         names = [n for n in os.listdir(directory) if n not in (".", "..")]
     except OSError:
@@ -279,26 +281,28 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
     placed = kept = first = 0
     wanted = set()
     for d, _n in candidate_dirs(roots, s["max_dirs"], skip=web_roots()):
-        try:
-            dst = os.lstat(d)
-            existing = os.listdir(d)
-        except OSError:
-            continue
         have = next((c for p, c in items.items() if os.path.dirname(p) == d), None)
         if have and _intact(have):
             wanted.add(have["path"])
             kept += 1
             first += bool(have.get("first"))
             continue
-        if dst.st_dev not in sbs:
-            sbs[dst.st_dev] = ext4hash.superblock(d)
-        seed = int(hashlib.sha256(f"{d}|{now}".encode()).hexdigest()[:8], 16)
-        name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed)
-        path = os.path.join(d, name)
-        data = content(os.path.splitext(name)[1], seed)
+        # C1: el directorio, abierto sin seguir enlaces por el camino (safepath, como canaries); lo que se mira, se
+        # crea y se le da dueño es ESE directorio, por su descriptor
+        dfd = safepath.open_dir(d)
+        if dfd is None:
+            continue
         try:
+            dst = os.fstat(dfd)
+            existing = os.listdir(dfd)
+            if dst.st_dev not in sbs:
+                sbs[dst.st_dev] = ext4hash.superblock(d)
+            seed = int(hashlib.sha256(f"{d}|{now}".encode()).hexdigest()[:8], 16)
+            name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed)
+            path = os.path.join(d, name)
+            data = content(os.path.splitext(name)[1], seed)
             response.note_own_write("ransomcanary", self_write=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, BAIT_MODE)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | safepath.NOFOLLOW, BAIT_MODE, dir_fd=dfd)
             with os.fdopen(fd, "wb") as f:
                 # del dueño del directorio (quien cifra sus ficheros lo abre), por el DESCRIPTOR: por la ruta, el dueño
                 # de la carpeta podría cambiar el cebo por un enlace a /etc/shadow entre crearlo y el chown
@@ -307,9 +311,11 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
                 f.write(data)
                 f.flush()
                 st = os.fstat(f.fileno())
+            top = _first_in_listing(dfd, name)
         except OSError:
             continue
-        top = _first_in_listing(d, name)
+        finally:
+            os.close(dfd)
         items[path] = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
                        "sha256": hashlib.sha256(data).hexdigest(), "at": now, "first": top,
                        "by_hash": by_hash}
@@ -334,25 +340,38 @@ def _intact(c: dict) -> bool:
 
 
 def _remove_one(c: dict) -> bool:
-    """Solo si sigue siendo el cebo que puso Arx (mismo inodo y contenido): nunca un fichero de otro."""
-    try:
-        fd = os.open(c["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    """Solo si sigue siendo el cebo que puso Arx (mismo inodo y contenido): nunca un fichero de otro. C1: se comprueba y
+    se borra en su directorio abierto sin seguir enlaces por el camino (safepath), y solo si ese nombre sigue siendo el
+    inodo comprobado."""
+    path = str(c.get("path") or "")
+    dfd = safepath.open_dir(os.path.dirname(path)) if path else None
+    if dfd is None:
         return False
     try:
-        st = os.fstat(fd)
-        if st.st_ino != c.get("ino") or not stat.S_ISREG(st.st_mode):
+        name = os.path.basename(path)
+        try:
+            fd = os.open(name, os.O_RDONLY | safepath.NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        except OSError:
             return False
-        data = os.read(fd, 1 << 21)
+        try:
+            st = os.fstat(fd)
+            if st.st_ino != c.get("ino") or not stat.S_ISREG(st.st_mode):
+                return False
+            data = os.read(fd, 1 << 21)
+        finally:
+            os.close(fd)
+        if hashlib.sha256(data).hexdigest() != c.get("sha256"):
+            return False
+        try:
+            now_st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if (now_st.st_dev, now_st.st_ino) != (st.st_dev, st.st_ino):
+                return False
+            os.unlink(name, dir_fd=dfd)
+            return True
+        except OSError:
+            return False
     finally:
-        os.close(fd)
-    if hashlib.sha256(data).hexdigest() != c.get("sha256"):
-        return False
-    try:
-        os.unlink(c["path"])
-        return True
-    except OSError:
-        return False
+        os.close(dfd)
 
 
 def remove_all() -> int:

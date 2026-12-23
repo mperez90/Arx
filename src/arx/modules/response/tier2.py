@@ -514,8 +514,11 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     e = findings_store.load_findings().get(fp)
     if not e or not e.get("set"):
         return None
-    from arx.modules import trust
+    if e["set"] == "gate_habit" and by == "ai":   # lo que un servicio ejecuta de un sitio escribible lo acepta una persona
+        return None
+    from arx.modules import gate, trust
     accepted = (profile.accept(e["item"]) if e["set"] == "egress_profile"
+                else gate.accept_habit(e["item"]) if e["set"] == "gate_habit"
                 else profile.accept_exec(e["item"], scope) if e["set"] == "unexpected_exec"
                 else profile.accept_domain(e["item"]) if e["set"] == "dns_profile"
                 else profile.accept_library(e["item"]) if e["set"] == "library_profile"

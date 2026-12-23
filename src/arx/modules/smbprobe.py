@@ -60,6 +60,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.statelock import serialized
 
 SYMBOL = "auth_check_ntlm_password"
 SYS_PERF_EVENT_OPEN = {"x86_64": 298, "aarch64": 241, "arm64": 241, "riscv64": 241, "ppc64le": 319, "s390x": 331}
@@ -856,6 +857,7 @@ def _close() -> None:
     _last.clear()
 
 
+@serialized("smbprobe")
 def _note(active: bool, why: str | None, args: dict | None = None, lib: str | None = None, mode: str | None = None,
           mode_why: str | None = None, mode_args: dict | None = None) -> None:
     st = {"active": active, "why": why, "args": args or {}, "lib": lib, "mode": mode, "mode_why": mode_why,

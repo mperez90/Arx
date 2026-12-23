@@ -27,6 +27,7 @@ import ctypes
 import os
 import platform
 import struct
+import threading
 import time
 
 from arx.i18n import tr
@@ -194,6 +195,14 @@ def st_dw(dst, off, imm):
 
 def atomic_add_dw(dst, src, off):
     return insn(0xDB, dst, src, off, 0)
+
+
+def lsh_imm(dst, imm):
+    return insn(0x67, dst, 0, 0, imm)
+
+
+def or_reg(dst, src):
+    return insn(0x4F, dst, src)
 
 
 def rsh_imm(dst, imm):
@@ -495,6 +504,57 @@ def attach(prog_fd: int) -> int:
     return _sys(BPF_RAW_TRACEPOINT_OPEN, _attr([(0, "Q", 0), (8, "I", prog_fd)]))
 
 
+CLOSE_WIDTH = 8        # los hilos que sueltan enlaces a la vez (cuentan en el TasksMax de la unidad)
+CLOSE_WAIT_S = 8.0     # lo que se espera, como mucho, a que los suelten
+
+
+def close_fds(fds, links=(), width: int = CLOSE_WIDTH, wait: float = CLOSE_WAIT_S) -> None:
+    """Cierra los descriptores, cada número una vez: primero los enlaces, varios a la vez (soltar uno hace al núcleo
+    rehacer el trampolín de su gancho; en serie, lo que tarda cada uno se suma), y después el resto, del último al
+    primero. Sin hilos, uno tras otro, en este."""
+    seen: set[int] = set()
+
+    def once(seq) -> list[int]:
+        out = []
+        for fd in seq:
+            if isinstance(fd, int) and fd >= 0 and fd not in seen:
+                seen.add(fd)
+                out.append(fd)
+        return out
+    first = once(links)
+    rest = once(reversed(list(fds)))
+    _close_together(first, width, wait)
+    _close_each(rest)
+
+
+def _close_each(fds: list[int]) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _close_together(fds: list[int], width: int, wait: float) -> None:
+    n = min(max(1, int(width)), len(fds))
+    if n <= 1:
+        _close_each(fds)
+        return
+    threads = []
+    for i in range(n):
+        share = fds[i::n]
+        t = threading.Thread(target=_close_each, args=(share,), name="arx-close-links", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:   # sin hilos (TasksMax): los suyos, aquí
+            _close_each(share)
+            continue
+        threads.append(t)
+    end = time.monotonic() + wait
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+
+
 BPF_OBJ_PIN, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD = 6, 7, 15
 BPF_F_RDONLY = 1 << 3
 
@@ -705,9 +765,10 @@ class Enforcer:
 # Dos programas sobre los mismos mapas, en ganchos LSM:
 #   · task_kill: una señal a un proceso de Arx (el guardián, rol 1; el gate, rol 2) desde cualquiera que no sea Arx se
 #     niega, salvo: las inofensivas (0, SIGCHLD, SIGCONT, SIGURG, SIGWINCH), la ventana que abre tu palabra, y systemd
-#     (pid 1) en lo que necesita: su SIGTERM (el guardián decide: apagado, actualización del paquete o tu palabra), todo
-#     al gate (si se cuelga, debe poder matarlo) y todo al guardián cuando el gate lo permite (un
-#     apagado en curso, o un guardián colgado: el vigía de systemd tiene que poder reiniciarlo);
+#     (pid 1) en lo que necesita: su SIGTERM (cada proceso de Arx decide: apagado, actualización del paquete o tu palabra)
+#     y todo cuando el gate lo permite (un apagado en curso, o un guardián colgado: el vigía de systemd tiene que poder
+#     reiniciarlo). Al gate, igual: un gate colgado se va él solo antes de que venza su WatchdogSec (gate.py) y systemd
+#     lo vuelve a arrancar;
 #   · ptrace_access_check: adjuntarse a Arx (ptrace, /proc/<pid>/mem, process_vm_writev) desde fuera de Arx se niega
 #     siempre, salvo la ventana; leer (ps, ls -l /proc/<pid>/exe) no se toca.
 # Cada negativa cuenta en `tries` (por quién la intentó): el gate lo lee y el guardián lo convierte en un aviso.
@@ -722,10 +783,13 @@ CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
 # Revisión A3 (rendimiento): también sus topes. Un memory.high o memory.max rebajado frena al guardián (y lo hace
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
-# diferencia de kill y freeze (acciones), los topes son atributos que systemd vuelve a aplicar a una unidad en marcha
-# (set-property, un drop-in con daemon-reload): pid 1 los escribe siempre (el gate los registra con el rol que pid 1
-# puede tocar, ver selfprotect._arx_cgfiles); cualquier otro, no. El camino de root por systemd lo ven la vigilancia de
-# las unidades (un drop-in ajeno) y la comparación del guardián con el tope de la unidad.
+# diferencia de kill y freeze (acciones), los topes son atributos que systemd escribe al crear el cgroup de la unidad
+# (antes de que el gate los anote) y vuelve a aplicar a una unidad en marcha (set-property, daemon-reload). Los de las
+# unidades de Arx (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado o con el
+# guardián colgado, como lo demás de Arx; cualquier otro, no. Los de los cgroups de encima (system.slice…,
+# ROLE_SLICE_LIMITS): pid 1 siempre (el administrador los cambia por systemd); el guardián y el gate, también. Con la
+# autoprotección puesta, el guardián quita los drop-ins ajenos (selfprotect.keep_units) y el guardián y el gate escriben
+# sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
 CG_ATTR_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
 CG_FILES = CG_ACTION_FILES + CG_ATTR_FILES
@@ -746,6 +810,13 @@ ROLE_WATCH = 3   # 0.1.2: el vigía del DNS: protegido como el guardián, sin po
 # Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
 # como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
 ROLE_CHILD = 4
+# En el mapa de ficheros de los cgroups: los topes de las unidades de Arx (memory.high, memory.max…), que pid 1 escribe
+# solo cuando puede con Arx (ventana, apagado, guardián colgado), y los de los cgroups de encima, que escribe siempre
+ROLE_LIMITS = 5
+ROLE_SLICE_LIMITS = 6
+# el estado: {hasta cuándo dura la ventana, systemd puede, desde cuándo el gate se da por colgado} (CLOCK_MONOTONIC)
+STATE_VALUE = 24
+GATE_STALE_NS = 9 * 10**9     # sin decir que sigue vivo; por debajo del WatchdogSec=10s de su unidad
 MAX_SELF = 512
 MAX_TPM_EXES = 64
 TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
@@ -767,6 +838,17 @@ def self_offsets(btf: BTF) -> dict | None:
     from arx.modules import kbrake
     params = kbrake.func_params(btf, SETATTR_HOOK) or []
     out["setattr_dentry"] = params.index("dentry") if "dentry" in params else None
+    # cgvista (M1): montar encima de lo de los cgroups de Arx (sb_mount: el destino es «path»; move_mount: «to_path»),
+    # desde el espacio de montajes de systemd o el de Arx; opcional
+    from arx.modules import kshield
+    out["p_dentry"] = btf.member("path", "dentry")
+    out["nsproxy"] = btf.member("task_struct", "nsproxy")
+    out["mnt_ns"] = btf.member("nsproxy", "mnt_ns")
+    out["mntns_inum"] = kshield._mntns_inum(btf)
+    for key, (hook, arg) in MOUNT_HOOKS.items():
+        names = kbrake.func_params(btf, hook) or []
+        out[key] = btf.find(BTF.KIND_FUNC, hook)
+        out[key + "_arg"] = names.index(arg) if arg in names else None
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -774,7 +856,85 @@ def self_offsets(btf: BTF) -> dict | None:
     # pasar lo que PID 1 lanza para usar el TPM (systemd-executor, systemd-cryptsetup, tpm2-abrmd…)
     out["mm"] = btf.member("task_struct", "mm")
     out["exe_file"] = btf.member("mm_struct", "exe_file")
+    # rev-gatepin13 (N2): la generación del inodo en la clave de `exes` (un inodo liberado y reutilizado por otro
+    # fichero no es el que pasó: ni abre el TPM ni se le niega escribir)
+    out["i_generation"] = btf.member("inode", "i_generation")
+    # N2 de raíz (con protect.tpm_strict): lo que se escribe por un descriptor de antes o por una proyección compartida
+    out["perm"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_permission")
+    out["mmap"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_mmap_file")
+    out["mprot"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_mprotect")
+    out["vm_flags"] = btf.member("vm_area_struct", "vm_flags")
+    out["vm_file"] = btf.member("vm_area_struct", "vm_file")
+    # rev-gatepin14 (N1): truncar por la ruta (truncate, O_TRUNC) o por un descriptor (ftruncate)
+    out["ptrunc"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_path_truncate")
+    out["ftrunc"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_truncate")
+    out["path_dentry"] = btf.member("path", "dentry")
+    out["d_inode"] = btf.member("dentry", "d_inode")
     return out
+
+
+# La clave de `tries` lleva el tgid en los 22 bits de abajo (PID_MAX_LIMIT es 2^22) y encima la clase del intento (r7: la
+# señal o la marca): lo que un proceso intenta de una clase no tapa lo de otra. La clave 0 (ningún intento la da: la señal
+# 0 no se niega) cuenta los que no cupieron: la pone quien crea o adopta el mapa. Hasta el esquema 3 la clave era el tgid
+# solo: el mapa es el mismo y quien lee entiende las dos (drain_tries).
+TRY_CLASS_SHIFT = 22
+TRY_PID_MASK = (1 << TRY_CLASS_SHIFT) - 1
+TRIES_LOST = 0
+
+
+def try_key(tgid: int, kind: int) -> bytes:
+    """La clave de `tries` de lo que ese proceso intentó de esa clase (una señal o una marca)."""
+    return struct.pack("<I", int(tgid) | int(kind) << TRY_CLASS_SHIFT)
+
+
+def _note_try(tries_fd: int, slot: int, label: str | None = "record") -> list:
+    """Anota un intento negado, con el tgid de quien lo hace en [r10+slot], su clase en r7 y el destino en r8; sigue en la
+    etiqueta «deny». Gasta r1-r6, [r10+slot] y [r10-88, r10-40)."""
+    return ([label] if label else []) + [
+        ldx_w(1, 10, slot),
+        mov_reg(2, 7),
+        lsh_imm(2, TRY_CLASS_SHIFT),
+        or_reg(1, 2),
+        stx_w(10, 1, slot),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, slot),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "new"),
+        mov_reg(6, 0),                          # r6 (el ctx ya no hace falta) = el valor del mapa
+        mov_imm(1, 1),
+        atomic_add_dw(6, 1, 0),
+        stx_dw(6, 7, 8),
+        stx_dw(6, 8, 16),
+        call(HELPER_UID_GID),
+        stx_dw(6, 0, 24),
+        mov_reg(1, 6), add_imm(1, 32),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ("ja", "deny"),
+        "new",
+        st_dw(10, -88, 1),
+        stx_dw(10, 7, -80),
+        stx_dw(10, 8, -72),
+        call(HELPER_UID_GID),
+        stx_dw(10, 0, -64),
+        mov_reg(1, 10), add_imm(1, -56),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, slot),
+        mov_reg(3, 10), add_imm(3, -88),
+        mov_imm(4, BPF_ANY),
+        call(HELPER_MAP_UPDATE),
+        ("jeq_imm", 0, 0, "deny"),
+        st_w(10, slot, TRIES_LOST),             # no cupo: se cuenta aparte
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, slot),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "deny"),
+        mov_imm(1, 1),
+        atomic_add_dw(0, 1, 0),
+        "deny",
+    ]
 
 
 def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True,
@@ -816,49 +976,26 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
         ldx_dw(3, 0, 8),                        # ¿systemd puede con el guardián? (apagado o guardián colgado)
     ]
     if pid1_rules:
+        # systemd: su SIGTERM (lo decide el proceso de Arx) y, con cualquier papel de destino, lo demás solo cuando el gate
+        # se lo permite (un apagado en curso o un guardián colgado)
         out += [("jne_imm", 9, 1, "record")]
         if sigterm_ok:
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_GATE, "allow"),
+            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de los cgroups de encima (system.slice…)
             ("jne_imm", 3, 0, "allow"),
+            # el gate, colgado (lleva GATE_STALE_NS sin decir que sigue vivo): su WatchdogSec lo mata y lo vuelve a
+            # arrancar
+            ("jne_imm", 4, ROLE_GATE, "record"),
+            ldx_dw(1, 0, 16),
+            ("jeq_imm", 1, 0, "record"),
+            ldx_dw(2, 10, -24),
+            ("jgt_reg", 2, 1, "allow"),
         ]
-    # tries[quién] = {veces, señal, destino, uid/gid, comm[16]}: el nombre y la cuenta se toman aquí, en el núcleo (un
-    # `kill` dura milisegundos: cuando el gate lo lee de /proc ya no está)
-    out += [
-        "record",
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        mov_reg(6, 0),                          # r6 (el ctx ya no hace falta) = el valor del mapa
-        mov_imm(1, 1),
-        atomic_add_dw(6, 1, 0),
-        stx_dw(6, 7, 8),
-        stx_dw(6, 8, 16),
-        call(HELPER_UID_GID),
-        stx_dw(6, 0, 24),
-        mov_reg(1, 6), add_imm(1, 32),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ("ja", "deny"),
-        "new",
-        st_dw(10, -88, 1),
-        stx_dw(10, 7, -80),
-        stx_dw(10, 8, -72),
-        call(HELPER_UID_GID),
-        stx_dw(10, 0, -64),
-        mov_reg(1, 10), add_imm(1, -56),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        mov_reg(3, 10), add_imm(3, -88),
-        mov_imm(4, BPF_ANY),
-        call(HELPER_MAP_UPDATE),
-        "deny",
-    ]
+    # tries[{quién, clase}] = {veces, señal, destino, uid/gid, comm[16]}: el nombre y la cuenta se toman aquí, en el núcleo
+    # (un `kill` dura milisegundos: cuando el gate lo lee de /proc ya no está)
+    out += _note_try(tries_fd, -12)
     if strict_slot is not None:
         out += [ldx_w(1, 10, strict_slot), ("jeq_imm", 1, 0, "allow")]
     out += [
@@ -942,8 +1079,9 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
 # Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
-# (sec_rename_program). Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
-SET_SCHEMA = 3
+# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try). Un gate que adopta uno de
+# esquema menor pone sus programas encima (upgrade_programs)
+SET_SCHEMA = 4
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
@@ -958,7 +1096,7 @@ NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
-MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 16
+MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 32
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -1000,37 +1138,7 @@ def _sec_vacant(occupied_fd: int, yes: str) -> list:
 def _sec_tail(tries_fd: int) -> list:
     """r7 = marca, r8 = destino; el tgid en [r10-16]. Cuenta en `tries` y niega."""
     return [
-        "record",
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -16),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        mov_reg(6, 0),
-        mov_imm(1, 1),
-        atomic_add_dw(6, 1, 0),
-        stx_dw(6, 7, 8),
-        stx_dw(6, 8, 16),
-        call(HELPER_UID_GID),
-        stx_dw(6, 0, 24),
-        mov_reg(1, 6), add_imm(1, 32),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ("ja", "deny"),
-        "new",
-        st_dw(10, -88, 1),
-        stx_dw(10, 7, -80),
-        stx_dw(10, 8, -72),
-        call(HELPER_UID_GID),
-        stx_dw(10, 0, -64),
-        mov_reg(1, 10), add_imm(1, -56),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -16),
-        mov_reg(3, 10), add_imm(3, -88),
-        mov_imm(4, BPF_ANY),
-        call(HELPER_MAP_UPDATE),
-        "deny",
+        *_note_try(tries_fd, -16),
         mov_imm(0, -EPERM),
         exit_(),
         "allow",
@@ -1101,36 +1209,7 @@ def arxfile_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) 
         ("jne_imm", 5, ROLE_CHILD, "allow"),   # el guardián o el gate
         "record",
         mov_imm(7, ARXFILE_MARK),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "new"),
-        mov_reg(6, 0),
-        mov_imm(1, 1),
-        atomic_add_dw(6, 1, 0),
-        stx_dw(6, 7, 8),
-        stx_dw(6, 8, 16),
-        call(HELPER_UID_GID),
-        stx_dw(6, 0, 24),
-        mov_reg(1, 6), add_imm(1, 32),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ("ja", "deny"),
-        "new",
-        st_dw(10, -88, 1),
-        stx_dw(10, 7, -80),
-        stx_dw(10, 8, -72),
-        call(HELPER_UID_GID),
-        stx_dw(10, 0, -64),
-        mov_reg(1, 10), add_imm(1, -56),
-        mov_imm(2, 16),
-        call(HELPER_COMM),
-        ld_map_fd(1, tries_fd),
-        mov_reg(2, 10), add_imm(2, -12),
-        mov_reg(3, 10), add_imm(3, -88),
-        mov_imm(4, BPF_ANY),
-        call(HELPER_MAP_UPDATE),
-        "deny",
+        *_note_try(tries_fd, -12, label=None),
         mov_imm(0, -EPERM),
         exit_(),
         "allow",
@@ -1203,6 +1282,65 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
     ])
 
 
+# 0.1.2 · cgvista (rev-lanzamiento2, M1, pieza 3): montajes sobre el árbol de cgroups de Arx. El gate lee el árbol
+# desde un descriptor de su raíz sin cruzar montajes; además, el núcleo niega a quien no es Arx montar (mount,
+# move_mount) sobre un inodo de `files` (los directorios de las unidades de Arx y sus ficheros de control) o de `mnts`
+# (la raíz de cgroup2 y system.slice, que no van en `files`: ahí crean cgroups docker o kubelet con su driver
+# cgroupfs, y mkdir_program los negaría), con las reglas de pid 1, pero solo desde los espacios de montajes que
+# importan (`mntns`: el de pid 1 y los de las unidades de Arx, que lo reciben por propagación). systemd prepara cada
+# unidad (ProtectControlGroups=, ReadOnlyPaths=…) en un espacio de montajes nuevo, y lo de un contenedor va en el suyo:
+# eso no se toca.
+MOUNT_HOOKS = {"mount": ("bpf_lsm_sb_mount", "path"), "move_mount": ("bpf_lsm_move_mount", "to_path")}
+MOUNT_MARK = 248           # 248 = montar sobre el árbol de cgroups de Arx (249 es MAPW_MARK)
+MAX_MNTNS = 16
+MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
+
+
+def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int, mnts_fd: int,
+                  mntns_fd: int, arg: int) -> bytes:
+    """sb_mount(dev, path, …) o move_mount(from, to): el destino (`arg`: la posición del struct path) es un inodo de
+    `files` o de `mnts`, y quien monta está en un espacio de montajes de `mntns`. r8 = el inodo, r7 = MOUNT_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(1, 1, off["mnt_ns"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["mntns_inum"]),
+        stx_w(10, 1, -44),
+        ld_map_fd(1, mntns_fd),
+        mov_reg(2, 10), add_imm(2, -44),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),            # otro espacio de montajes: el de una unidad que se prepara, un contenedor
+        ldx_dw(2, 6, 8 * arg),                 # struct path * del destino
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 2, off["p_dentry"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 2, off["d_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_dw(3, 3, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ld_map_fd(1, files_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "found"),
+        ld_map_fd(1, mnts_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        "found",
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol
+        mov_imm(7, MOUNT_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
 # Revisión de L3 (R6): el TPM (/dev/tpmrm0, /dev/tpm0) solo para Arx. Quien sea root podía pedirle al TPM lo mismo que
 # el gate (abrir la llave sellada del estado del gate, subir el contador hasta dejar inservible el estado guardado).
 # file_open de un dispositivo de caracteres cuyo número (i_rdev, en el formato del núcleo) está en `devs`.
@@ -1215,6 +1353,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # (protect.tpm_strict, que pone el administrador). Opcional: si el núcleo no lo admite, el TPM queda como estaba.
 DEV_MARK = 252             # 253 es SECRET_MARK (pista cuentas)
 DEV_STRICT = 1 << 8
+EXEW_MARK = 247            # 247 = abrir para escribir un ejecutable de la lista del TPM (rev-gatepin13, N2; 248 es MOUNT_MARK)
 
 
 def _exe_in(off: dict, task_reg: int, exes_fd: int, fail: str) -> list:
@@ -1233,12 +1372,19 @@ def _exe_in(off: dict, task_reg: int, exes_fd: int, fail: str) -> list:
         ("jeq_imm", 3, 0, fail),
         ldx_w(4, 3, off["s_dev"]),
         stx_w(10, 4, -96),
-        st_w(10, -92, 0),
+        *_exe_gen(off, 1),
         ld_map_fd(1, exes_fd),
         mov_reg(2, 10), add_imm(2, -104),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, fail),
     ]
+
+
+def _exe_gen(off: dict, inode_reg: int) -> list:
+    """La generación del inodo en [-92, -88) de la clave de `exes` (0 si este núcleo no la da por BTF)."""
+    if off.get("i_generation") is None:
+        return [st_w(10, -92, 0)]
+    return [ldx_w(4, inode_reg, off["i_generation"]), stx_w(10, 4, -92)]
 
 
 def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, devs_fd: int,
@@ -1299,6 +1445,149 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
                    target_is_task=False),
     ]
     return assemble(parts)
+
+
+MAY_WRITE = 0x2            # el `mask` de file_permission
+PROT_WRITE = 0x2
+MAP_SHARED_BIT = 0x1       # MAP_SHARED y MAP_SHARED_VALIDATE (MAP_PRIVATE no lo lleva)
+VM_SHARED = 0x8
+
+
+def _exe_listed(off: dict, inode_reg: int, exes_fd: int, no: str) -> list:
+    """¿El inodo de `inode_reg` (inodo, dispositivo del superbloque, generación) está en `exes`? Si no, salta a `no`.
+    Deja el número del inodo en r8 (el «destino» que se anota). Usa r1-r4 y la pila en [-104, -88)."""
+    return [
+        ("jeq_imm", inode_reg, 0, no),
+        ldx_dw(8, inode_reg, off["i_ino"]),
+        stx_dw(10, 8, -104),
+        ldx_dw(3, inode_reg, off["i_sb"]),
+        ("jeq_imm", 3, 0, no),
+        ldx_w(4, 3, off["s_dev"]),
+        stx_w(10, 4, -96),
+        *_exe_gen(off, inode_reg),
+        ld_map_fd(1, exes_fd),
+        mov_reg(2, 10), add_imm(2, -104),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, no),
+    ]
+
+
+def _exe_denied(protect_fd: int, state_fd: int, tries_fd: int) -> list:
+    """Lo común de negar escribir un ejecutable de la lista: sin rol, EXEW_MARK, y pasa lo de Arx y la ventana."""
+    return [
+        st_w(10, -8, 0),                       # sin rol: ni los hijos de Arx
+        mov_imm(7, EXEW_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, target_is_task=False),
+    ]
+
+
+def permwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz (con protect.tpm_strict): file_permission con MAY_WRITE (cada write, pwrite, writev, copy_file_range,
+    splice…) sobre un inodo de la lista del TPM: un descriptor abierto para escribir ANTES de que el inodo entrara en la
+    lista no le cambia el contenido después. Lo primero que mira es la máscara: sin MAY_WRITE (toda lectura) sale ya."""
+    return assemble([
+        ldx_dw(2, 1, 8),                       # mask
+        and_imm(2, MAY_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # file
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def mmapwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz: mmap_file compartido y para escribir (PROT_WRITE y MAP_SHARED) de un inodo de la lista del TPM: lo
+    que se escribe en esa memoria va al fichero sin pasar por file_permission."""
+    return assemble([
+        ldx_dw(2, 1, 16),                      # prot
+        and_imm(2, PROT_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 1, 24),                      # flags
+        and_imm(3, MAP_SHARED_BIT),
+        ("jeq_imm", 3, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # file (NULL: memoria anónima)
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def mprotwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz: file_mprotect a PROT_WRITE de una proyección compartida (VM_SHARED) de un inodo de la lista: la que
+    se proyectó para leer de un descriptor que también escribe."""
+    return assemble([
+        ldx_dw(2, 1, 16),                      # prot
+        and_imm(2, PROT_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # vma
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(3, 1, off["vm_flags"]),
+        and_imm(3, VM_SHARED),
+        ("jeq_imm", 3, 0, "allow"),
+        ldx_dw(1, 1, off["vm_file"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def _close_quiet(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def truncate_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int, by_path: bool) -> bytes:
+    """rev-gatepin14 (N1): path_truncate (truncate por la ruta, un open con O_TRUNC) o file_truncate (ftruncate, también
+    por un descriptor de antes) de un inodo de la lista del TPM: se queda vacío sin escribir nada dentro, y eso tampoco
+    cambia lo que pasó sin cambiar el inodo. EPERM, con la misma excepción de Arx y la ventana de tu palabra."""
+    head = [
+        ldx_dw(1, 1, 0),                       # path | file
+        ("jeq_imm", 1, 0, "allow"),
+    ]
+    if by_path:
+        head += [
+            ldx_dw(1, 1, off["path_dentry"]),
+            ("jeq_imm", 1, 0, "allow"),
+            ldx_dw(2, 1, off["d_inode"]),
+        ]
+    else:
+        head += [ldx_dw(2, 1, off["f_inode"])]
+    return assemble([
+        *head,
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+TRUNCATE_PROGRAMS = (("ptrunc", True, b"arx_self_tpmt"), ("ftrunc", False, b"arx_self_tpmf"))
+
+
+STRICT_WRITE_PROGRAMS = (("perm", permwrite_program, b"arx_self_tpmp"), ("mmap", mmapwrite_program, b"arx_self_tpmm"),
+                         ("mprot", mprotwrite_program, b"arx_self_tpmr"))
+
+
+def exewrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """rev-gatepin13 (N2): file_open PARA ESCRIBIR un ejecutable de la lista del TPM (`exes`: su inodo y el dispositivo
+    de su superbloque), también por el enlace mágico de /proc (el systemd-executor de antes que PID 1 retiene tras una
+    actualización): nadie, tampoco PID 1. Lo que la lista permite se permite por inodo: escribir encima cambiaría lo que
+    pasó sin cambiar el inodo. dpkg y rpm no escriben encima: crean el nuevo y lo renombran sobre la ruta. Lo negado se
+    anota en `tries` (EXEW_MARK, destino = el inodo); pasa con la ventana de tu palabra."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_w(2, 1, off["f_mode"]),
+        and_imm(2, FMODE_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
 
 
 def sec_pin_program(off: dict, m: dict) -> bytes:
@@ -1522,10 +1811,11 @@ class SelfGuard:
         try:
             self.protect_fd = map_create(4, 4, MAX_SELF, b"arx_self")
             self.fds.append(self.protect_fd)
-            self.state_fd = map_create(4, 16, 1, b"arx_self_state", BPF_MAP_TYPE_ARRAY)
+            self.state_fd = map_create(4, STATE_VALUE, 1, b"arx_self_state", BPF_MAP_TYPE_ARRAY)
             self.fds.append(self.state_fd)
             self.tries_fd = map_create(4, TRIES_VALUE, MAX_DENIED, b"arx_self_tries")
             self.fds.append(self.tries_fd)
+            seed_tries(self.tries_fd)
             self.files_fd = map_create(8, 4, MAX_SELF, b"arx_self_cgf")
             self.fds.append(self.files_fd)
             self.arxfiles_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_own")   # L3, M1
@@ -1560,6 +1850,7 @@ class SelfGuard:
                     self.tpm_guarded = True
                 except BpfError:
                     self.tpm_guarded = False
+            self._load_exe_writes()
             self.mkdir_guarded = False
             if self.off.get("mkdir") is not None:
                 try:   # L3-6: si este núcleo no lo admite, sigue lo demás (y el repaso de 2 s del gate)
@@ -1570,6 +1861,27 @@ class SelfGuard:
                     self.mkdir_guarded = True
                 except BpfError:
                     self.mkdir_guarded = False
+            self.mounts_guarded: list[str] = []
+            self.mnts_fd = self.mntns_fd = None
+            if all(self.off.get(k) is not None for k in MOUNT_KEYS):
+                for key in MOUNT_HOOKS:
+                    if self.off.get(key) is None or self.off.get(key + "_arg") is None:
+                        continue
+                    try:   # cgvista (M1): si este núcleo no lo admite, sigue lo demás
+                        if self.mnts_fd is None:
+                            self.mnts_fd = map_create(8, 4, 16, b"arx_self_mnts")
+                            self.fds.append(self.mnts_fd)
+                            self.mntns_fd = map_create(4, 4, MAX_MNTNS, b"arx_self_mntns")
+                            self.fds.append(self.mntns_fd)
+                        fd, _log = prog_load(mount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                           self.files_fd, self.mnts_fd, self.mntns_fd,
+                                                           self.off[key + "_arg"]), self.off[key],
+                                             b"arx_self_" + key.encode()[:6])
+                        self.fds.append(fd)
+                        self.fds.append(attach(fd))
+                        self.mounts_guarded.append(key)
+                    except BpfError:
+                        continue
             self.setattr_guarded = False
             if all(self.off.get(k) is not None for k in ("setattr", "setattr_dentry", "d_inode")):
                 try:   # rev-lanzamiento (N2): si este núcleo no lo admite, sigue lo demás
@@ -1589,8 +1901,41 @@ class SelfGuard:
         self.tpm_exes: dict[tuple[int, int], str] = {}
         self.tpm_strict = False
         self.seen: dict[int, int] = {}
+        self.lost: int | None = 0
         self.unlock_until_ns = 0
         self.pid1_ok = False
+        self.gate_stale_ns = 0
+        # el reloj de bpf_ktime_get_ns: CLOCK_MONOTONIC del espacio de tiempo inicial (dentro de uno con desfase se le
+        # quita, como en Enforcer.beat)
+        self.mono_offset_ns = timens_monotonic_offset_ns()
+
+    def _load_exe_writes(self) -> None:
+        """N2 y N1 (rev-gatepin13/14): abrir para escribir y truncar un ejecutable de la lista del TPM, negado (programas
+        opcionales: lo que este núcleo no admite se queda sin cargar y lo dice el estado del gate)."""
+        self.exes_write_guarded = False
+        self.exes_truncate_guarded = []
+        if self.tpm_guarded and self.exes_fd is not None and self.off.get("s_dev") is not None:
+            try:   # N2: opcional (sin él, lo que cambie en el sitio sale de la lista en la vuelta siguiente)
+                fd, _log = prog_load(exewrite_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                      self.exes_fd), self.off["open"], b"arx_self_tpmw")
+                self.fds.append(fd)
+                self.fds.append(attach(fd))
+                self.exes_write_guarded = True
+            except BpfError:
+                self.exes_write_guarded = False
+            for hook, by_path, tname in TRUNCATE_PROGRAMS:   # N1: opcional, según el núcleo
+                needs = ("path_dentry", "d_inode") if by_path else ()
+                if self.off.get(hook) is None or any(self.off.get(k) is None for k in needs):
+                    continue
+                try:
+                    fd, _log = prog_load(truncate_program(self.off, self.protect_fd, self.state_fd,
+                                                          self.tries_fd, self.exes_fd, by_path),
+                                         self.off[hook], tname)
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.exes_truncate_guarded.append(hook)
+                except BpfError:
+                    continue
 
     def protect(self, procs: dict[int, int]) -> None:
         """Exactamente esos procesos (tgid → rol)."""
@@ -1603,9 +1948,14 @@ class SelfGuard:
                 map_update(self.protect_fd, struct.pack("<I", p), struct.pack("<I", role))
             self.procs[p] = role
 
-    def protect_files(self, inodes: dict[int, int]) -> None:
-        """Exactamente esos ficheros de control de cgroup (inodo → rol de su unidad)."""
+    def protect_files(self, inodes: dict[int, int], keep: bool = False) -> None:
+        """Exactamente esos ficheros de control de cgroup (inodo → rol de su unidad). `keep` (cgvista, M1): la vista del
+        árbol no se pudo comprobar o le falta el directorio de una unidad en marcha: se añade lo que se ve y no se quita
+        nada (un inodo de cgroupfs no se reutiliza en un arranque: lo que sobra no protege a nadie más)."""
         want = dict(list(inodes.items())[:MAX_SELF])
+        if keep:
+            want = {**{i: r for i, r in self.cgfiles.items() if i not in want}, **want}
+            want = dict(list(want.items())[-MAX_SELF:])
         for i in [i for i in self.cgfiles if i not in want]:
             map_delete(self.files_fd, struct.pack("<Q", i))
             self.cgfiles.pop(i, None)
@@ -1613,6 +1963,29 @@ class SelfGuard:
             if self.cgfiles.get(i) != role:
                 map_update(self.files_fd, struct.pack("<Q", i), struct.pack("<I", role))
             self.cgfiles[i] = role
+
+    def protect_mounts(self, inodes: dict[int, int], namespaces) -> None:
+        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, system.slice) y
+        esos espacios de montajes (los inodos de /proc/<pid>/ns/mnt) desde los que se mira."""
+        if getattr(self, "mnts_fd", None) is None:
+            return
+        want = dict(list(inodes.items())[:16])
+        have = self.__dict__.setdefault("mnts", {})
+        for i in [i for i in have if i not in want]:
+            map_delete(self.mnts_fd, struct.pack("<Q", i))
+            have.pop(i, None)
+        for i, role in want.items():
+            if have.get(i) != role:
+                map_update(self.mnts_fd, struct.pack("<Q", i), struct.pack("<I", role))
+            have[i] = role
+        ns_want = {int(n) for n in list(namespaces)[:MAX_MNTNS] if n}
+        ns_have = self.__dict__.setdefault("mntns", set())
+        for n in [n for n in ns_have if n not in ns_want]:
+            map_delete(self.mntns_fd, struct.pack("<I", n))
+            ns_have.discard(n)
+        for n in sorted(ns_want - ns_have):
+            map_update(self.mntns_fd, struct.pack("<I", n), struct.pack("<I", 1))
+            ns_have.add(n)
 
     def protect_arx_files(self, files) -> None:
         """M1: exactamente esos ficheros que solo lee Arx [(dispositivo del núcleo, inodo)]."""
@@ -1632,6 +2005,7 @@ class SelfGuard:
             return out
         import os as _os
         self.tpm_strict = bool(strict)
+        self.strict_writes(self.tpm_strict)
         for p in paths:
             try:
                 st = _os.stat(p)
@@ -1643,25 +2017,89 @@ class SelfGuard:
             out.append(p)
         return out
 
-    def allow_tpm_exes(self, exes: dict[tuple[int, int], str]) -> None:
-        """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo) → nombre) pasan si los lanzó PID 1."""
+    def strict_writes(self, on: bool) -> list[str]:
+        """N2 de raíz, solo con protect.tpm_strict: file_permission, mmap_file y file_mprotect niegan escribir en un
+        ejecutable de la lista del TPM por un descriptor o una proyección de antes. Se cargan al ponerlo y se sueltan al
+        quitarlo (una búsqueda en un mapa por escritura, solo mientras esté puesto). Devuelve los ganchos cargados."""
+        loaded = self.__dict__.setdefault("strict_fds", {})
+        off = getattr(self, "off", None) or {}
+        if not on or getattr(self, "exes_fd", None) is None:
+            for hook in list(loaded):
+                for fd in loaded.pop(hook):
+                    _close_quiet(fd)
+            return []
+        for hook, build, name in STRICT_WRITE_PROGRAMS:
+            needs = {"perm": (), "mmap": (), "mprot": ("vm_flags", "vm_file")}[hook]
+            if hook in loaded or off.get(hook) is None or any(off.get(k) is None for k in needs):
+                continue
+            try:
+                fd, _log = prog_load(build(off, self.protect_fd, self.state_fd, self.tries_fd, self.exes_fd),
+                                     off[hook], name)
+            except BpfError:
+                continue
+            try:
+                loaded[hook] = [fd, attach(fd)]
+            except (BpfError, OSError):
+                _close_quiet(fd)
+        return sorted(loaded)
+
+    def strict_stats(self) -> dict[str, list[int]]:
+        """{gancho: [ns, veces]} de los programas de strict_writes (bpf_prog_info: run_time_ns y run_cnt). El núcleo solo
+        los cuenta con kernel.bpf_stats_enabled=1 (si no, 0): es cómo se mide lo que cuesta cada escritura."""
+        out = {}
+        for hook, fds in (getattr(self, "strict_fds", None) or {}).items():
+            try:
+                info = obj_info(fds[0], 232)
+                out[hook] = [struct.unpack_from("<Q", info, 192)[0], struct.unpack_from("<Q", info, 200)[0]]
+            except (OSError, struct.error):
+                continue
+        return out
+
+    def allow_tpm_exes(self, exes: dict[tuple, str]) -> None:
+        """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo[, generación]) → nombre) pasan si los lanzó
+        PID 1. rev-gatepin13 (N2): con la generación del inodo si el núcleo la da (si no, 0 en la clave)."""
         if self.exes_fd is None:
             return
-        want = dict(list(exes.items())[:MAX_TPM_EXES])
+        gen = (getattr(self, "off", None) or {}).get("i_generation") is not None
+        want = {(int(k[0]), int(k[1]), int(k[2]) if gen and len(k) > 2 else 0): name
+                for k, name in list(exes.items())[:MAX_TPM_EXES]}
         for k in [k for k in self.tpm_exes if k not in want]:
-            map_delete(self.exes_fd, struct.pack("<QII", k[0], k[1], 0))
+            map_delete(self.exes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF))
             self.tpm_exes.pop(k, None)
         for k, name in want.items():
             if k not in self.tpm_exes:
-                map_update(self.exes_fd, struct.pack("<QII", k[0], k[1], 0), struct.pack("<I", 1))
+                map_update(self.exes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF),
+                           struct.pack("<I", 1))
             self.tpm_exes[k] = name
 
     def _state(self) -> None:
-        map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<QQ", self.unlock_until_ns, int(self.pid1_ok)))
+        map_update(self.state_fd, struct.pack("<I", 0),
+                   struct.pack("<QQQ", self.unlock_until_ns, int(self.pid1_ok), self.gate_stale_ns))
 
     def unlock(self, until_ns: int) -> None:
-        """Hasta `until_ns` (CLOCK_MONOTONIC del núcleo), nada se niega: lo abrió tu palabra."""
-        self.unlock_until_ns = max(0, int(until_ns))
+        """Hasta `until_ns` (CLOCK_MONOTONIC de este proceso; al núcleo, sin el desfase de su espacio de tiempo), nada
+        se niega: lo abrió tu palabra."""
+        until_ns = int(until_ns)
+        self.unlock_until_ns = max(0, until_ns - getattr(self, "mono_offset_ns", 0)) if until_ns else 0
+        self._state()
+
+    def gate_alive(self, now_ns: int | None = None) -> None:
+        """El gate sigue vivo (cada vuelta de su bucle): si deja de decirlo durante GATE_STALE_NS, systemd puede con él
+        (su WatchdogSec lo mata y lo vuelve a arrancar). Una vez decidido irse (leaving), ya no lo dice."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
+        now = (time.monotonic_ns() - getattr(self, "mono_offset_ns", 0)) if now_ns is None else int(now_ns)
+        self.gate_stale_ns = now + GATE_STALE_NS
+        self._state()
+
+    def leaving(self) -> None:
+        """El gate ya decidió irse (una parada que aceptó él mismo): deja de decir que sigue vivo y su latido vence desde
+        ya, como el de un gate colgado. Si su salida pasa del TimeoutStopSec de la unidad, pid 1 puede con él; nadie
+        más (la regla es solo de pid 1, y este mapa solo lo escribe el gate)."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
+        self.leaving_since = time.monotonic()
+        self.gate_stale_ns = 1
         self._state()
 
     def allow_systemd(self, yes: bool) -> None:
@@ -1671,19 +2109,11 @@ class SelfGuard:
 
     def attempts(self) -> list[dict]:
         """Los intentos nuevos desde la última vez: [{sender, n, sig, target}] (sig 255: ptrace)."""
-        out = []
-        for k, v in map_items(self.tries_fd, 4, TRIES_VALUE).items():
-            sender = struct.unpack("<I", k)[0]
-            n, sig, target, ugid = struct.unpack_from("<QQQQ", v)
-            comm = v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")
-            new = n - self.seen.get(sender, 0)
-            if new > 0:
-                self.seen[sender] = n
-                out.append({"sender": sender, "n": new, "sig": int(sig), "target": int(target),
-                            "uid": int(ugid & 0xFFFFFFFF), "comm": comm})
+        out, self.lost = drain_tries(self.tries_fd, self.seen)
         return out
 
     def close(self) -> None:
+        self.strict_writes(False)
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
@@ -1702,15 +2132,21 @@ PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
-                 "episode": (16, 40, 16, b"arx_sec_epis")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode")
+                 "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
-SEC_OPTIONAL = ("episode",)
+SEC_OPTIONAL = ("episode", "anchors")
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
+# Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
+# el siguiente de este arranque. Clave {tipo, aux, id}; valor {at, digest}. Escriben solo el gate o el guardián
+# registrados; leer lo deja el núcleo a todos. Tipos: la parada por apagado (1, y 2 ya avisada) y el traspaso de una
+# retirada con permiso (3, y 4 ya usado)
+ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
+ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
 
 
 def pin_root() -> str:
@@ -1727,6 +2163,40 @@ def secret_sets(root: str | None = None) -> list[str]:
     except OSError:
         return []
     return [os.path.join(root, n) for n in sorted(names, key=lambda n: (len(n), n))]
+
+
+def anchor_key(kind: int, aux: int, aid: int) -> bytes:
+    return struct.pack("<IIQ", int(kind) & 0xFFFFFFFF, int(aux) & 0xFFFFFFFF, int(aid) & 0xFFFFFFFFFFFFFFFF)
+
+
+def anchor_value(at: float, digest: bytes) -> bytes:
+    return struct.pack("<d", float(at)) + bytes(digest or b"")[:32].ljust(32, b"\0")
+
+
+def anchor_entries(root: str | None = None) -> list[dict] | None:
+    """Las anclas de todos los conjuntos fijados (leer lo deja el núcleo a todos): [{"set", "kind", "aux", "id", "at",
+    "digest"}]. Un conjunto sin el mapa (de antes) no aporta ninguna; None si uno que lo tiene no se puede leer (quien
+    lo usa falla cerrado)."""
+    import errno as _errno
+    out = []
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "anchors"), BPF_F_RDONLY)
+        except OSError as e:
+            if e.errno == _errno.ENOENT:
+                continue
+            return None
+        try:
+            items = map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2])
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        for k, v in items.items():
+            kind, aux, aid = struct.unpack("<IIQ", k)
+            out.append({"set": path, "kind": kind, "aux": aux, "id": aid, "at": struct.unpack_from("<d", v)[0],
+                        "digest": bytes(v[8:40])})
+    return out
 
 
 def episode_key(kind: int, eid: int) -> bytes:
@@ -1855,11 +2325,18 @@ FS_IOC_GETVERSION = 0x80087601    # _IOR('v', 1, long): inode->i_generation en e
 
 def file_generation(fd: int) -> int:
     """La generación del inodo de un descriptor abierto (FS_IOC_GETVERSION); 0 si el sistema de ficheros no la da."""
+    got = file_generation_or_none(fd)
+    return 0 if got is None else got
+
+
+def file_generation_or_none(fd: int) -> int | None:
+    """La generación del inodo de un descriptor abierto (FS_IOC_GETVERSION), o None si el sistema de ficheros no la da
+    por ese ioctl (tmpfs, overlayfs: el núcleo puede tener una que desde aquí no se lee)."""
     import fcntl
     try:
         got = fcntl.ioctl(fd, FS_IOC_GETVERSION, b"\0" * 8)
     except OSError:
-        return 0
+        return None
     return struct.unpack_from("<I", got)[0]
 
 
@@ -1894,6 +2371,62 @@ def map_take(fd: int, key: bytes, value_size: int) -> bytes:
     got = _elem(BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * max(value_size, 8))
     _elem(BPF_MAP_DELETE_ELEM, fd, key)
     return got[:value_size]
+
+
+def seed_tries(fd: int) -> bool:
+    """Pone la clave de los intentos que no caben (TRIES_LOST), a cero. False si no se pudo (un mapa lleno: se vuelve a
+    intentar al leerlo, ya con sitio)."""
+    try:
+        map_update(fd, struct.pack("<I", TRIES_LOST), b"\0" * TRIES_VALUE)
+        return True
+    except OSError:
+        return False
+
+
+def drain_tries(fd: int, seen: dict) -> tuple[list[dict], int | None]:
+    """Lo anotado en un mapa de intentos, leído y borrado (leído: fuera; un mapa lleno no anota los siguientes):
+    ([{sender, n, sig, target, uid, comm}], cuántos no cupieron). `seen`: lo ya contado de lo que no se pudo borrar.
+    El segundo es None si el mapa estaba lleno y sin contador (los programas de un esquema anterior): no se sabe."""
+    import errno as _errno
+    out = []
+    items = map_items(fd, 4, TRIES_VALUE)
+    lost_key = struct.pack("<I", TRIES_LOST)
+    counter = items.pop(lost_key, None)
+    for k, v in items.items():
+        key = struct.unpack("<I", k)[0]
+        try:
+            v, before, taken = map_take(fd, k, TRIES_VALUE), seen.pop(key, 0), True
+        except OSError as e:
+            if e.errno == _errno.ENOENT:
+                continue                      # lo sacó otro (el relevo y el gate leen el mismo conjunto)
+            before, taken = seen.get(key, 0), False
+        n, sig, target, ugid = struct.unpack_from("<QQQQ", v)
+        if not taken:
+            seen[key] = n
+        if n > before:
+            out.append({"sender": key & TRY_PID_MASK, "n": n - before, "sig": int(sig), "target": int(target),
+                        "uid": int(ugid & 0xFFFFFFFF), "comm": v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")})
+    if counter is None:
+        seed_tries(fd)
+        return out, None if len(items) >= MAX_DENIED else 0
+    n = struct.unpack_from("<Q", counter)[0]
+    lost = max(0, n - seen.get(TRIES_LOST, 0))
+    if n:
+        seen[TRIES_LOST] = 0 if seed_tries(fd) else n
+    return out, lost
+
+
+def drain_counts(fd: int, seen: dict, limit: int) -> dict[int, int]:
+    """{tgid: cuántos nuevos} de un mapa de contadores por proceso, leído y borrado como drain_tries."""
+    out = {}
+    for k, v in map_items(fd, 4, 8, limit=limit).items():
+        tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
+        new = n - seen.pop(tgid, 0)
+        if not map_delete(fd, k):
+            seen[tgid] = n
+        if new > 0:
+            out[tgid] = new
+    return out
 
 
 def gate_map_fd(path: str, name: bytes, flags: int = BPF_F_RDONLY) -> int | None:
@@ -2076,6 +2609,7 @@ class SecretGuard:
         self.files: set[tuple[int, int]] = set()
         self.who: set[tuple[int, int, int]] = set()
         self.seen: dict[int, int] = {}
+        self.lost: int | None = 0            # los que no cupieron en `tries` desde la última lectura (drain_tries)
         self.unheld: dict[str, str] = {}     # enlaces fijados que no son el programa de ahora (hold_links)
         self.dir_fd: int | None = None       # O_PATH del directorio: sujeta el montaje de bpffs (set_dir_fd)
 
@@ -2103,6 +2637,7 @@ class SecretGuard:
                 map_update(fds["ids"], struct.pack("<I", mid), struct.pack("<I", 1))
             map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
+            seed_tries(fds["tries"])
             for hook, link, build, kname in SEC_PROGRAMS:
                 if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
                     continue
@@ -2347,7 +2882,7 @@ class SecretGuard:
     def prune_ids(self, keep=()) -> int:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
-        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS}
+        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL}
         want = own | {int(x) for x in keep}
         gone = 0
         for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
@@ -2355,7 +2890,7 @@ class SecretGuard:
             if mid not in want:
                 map_delete(self.fds["ids"], k)
                 gone += 1
-        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS and int(v) not in want]:
+        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL and int(v) not in want]:
             self.ids.pop(name, None)
         return gone
 
@@ -2393,6 +2928,28 @@ class SecretGuard:
         map_update(fd, episode_key(kind, eid), episode_value(since, sha))
         return True
 
+    def anchor_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes, only: bool = False) -> bool:
+        """Anota un ancla en este conjunto; con `only`, quita antes las demás de ese tipo. False sin el mapa."""
+        fd = self.fds.get("anchors")
+        if fd is None:
+            return False
+        if only:
+            for k in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]):
+                if struct.unpack("<IIQ", k)[0] == int(kind):
+                    map_delete(fd, k)
+        map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
+        return True
+
+    def anchors(self) -> dict:
+        """Las de este conjunto: {(tipo, aux, id): (at, digest)}."""
+        fd = self.fds.get("anchors")
+        if fd is None:
+            return {}
+        out = {}
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]).items():
+            out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
+        return out
+
     def episode_drop(self, eid: int) -> None:
         fd = self.fds.get("episode")
         if fd is not None:
@@ -2426,16 +2983,7 @@ class SecretGuard:
 
     def attempts(self) -> list[dict]:
         """Los intentos negados desde la última vez (también los de mientras el gate estaba parado)."""
-        out = []
-        for k, v in map_items(self.fds["tries"], 4, TRIES_VALUE).items():
-            sender = struct.unpack("<I", k)[0]
-            n, sig, target, ugid = struct.unpack_from("<QQQQ", v)
-            comm = v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")
-            new = n - self.seen.get(sender, 0)
-            if new > 0:
-                self.seen[sender] = n
-                out.append({"sender": sender, "n": new, "sig": int(sig), "target": int(target),
-                            "uid": int(ugid & 0xFFFFFFFF), "comm": comm})
+        out, self.lost = drain_tries(self.fds["tries"], self.seen)
         return out
 
     def close(self) -> None:

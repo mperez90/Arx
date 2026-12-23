@@ -12,6 +12,7 @@ import os
 import pwd
 import re
 import stat
+from arx import redact
 
 from arx.ai import dossier as dos
 from arx.textio import textlines
@@ -104,7 +105,7 @@ def process(args: dict, ctx: dict) -> list[tuple]:
     except OSError:
         uid = None
     box = containers.of_process(pid)
-    cg = _proc_read(pid, "cgroup").strip().rsplit("::", 1)[-1][:300]
+    cg = redact.cut(_proc_read(pid, "cgroup").strip().rsplit("::", 1)[-1], 300)
     clean = exe.removesuffix(" (deleted)")
     facts = [(f"process[{pid}].exe", exe, dos.ATTACKER),
              (f"process[{pid}].exe_sha256", fingerprint.content_hash(None, [pid]), "hash"),
@@ -302,7 +303,7 @@ def logins(args: dict, ctx: dict) -> list[tuple]:
 def recent_incidents(args: dict, ctx: dict) -> list[tuple]:
     from arx.modules import guard
     items = _quiet(lambda: guard._recent_incidents(12), []) or []
-    return [("recent_incidents", [f"{i.get('at', '')[:16]} {i.get('sev')} {i.get('detail')}" for i in items],
+    return [("recent_incidents", [f"{redact.cut(i.get('at', ''), 16)} {i.get('sev')} {i.get('detail')}" for i in items],
              dos.ATTACKER)]
 
 
@@ -333,7 +334,7 @@ def blocks(args: dict, ctx: dict) -> list[tuple]:
     rows = _quiet(response._load_blocks, []) or []
     if ip:
         rows = [b for b in rows if str((b.get("revert") or {}).get("ip") or "") == str(ip)]
-    return [("arx.blocks", [f"{b.get('detail')} (until {str(b.get('expires_at'))[:16]})" for b in rows[:15]]
+    return [("arx.blocks", [f"{b.get('detail')} (until {redact.cut(b.get('expires_at'), 16)})" for b in rows[:15]]
              or "none", dos.ATTACKER)]  # el detalle de cada bloqueo lleva nombres y rutas del hallazgo
 
 
@@ -353,7 +354,7 @@ def run(name: str, args: dict | None, ctx: dict) -> list[tuple]:
     """(nombre, valor, procedencia) de una herramienta. Una desconocida o con argumentos inválidos no ejecuta nada."""
     fn = _IMPL.get(name)
     if fn is None:
-        return [("tool_error", f"unknown tool: {str(name)[:40]}", dos.META)]
+        return [("tool_error", f"unknown tool: {redact.cut(name, 40)}", dos.META)]
     try:
         return fn(args if isinstance(args, dict) else {}, ctx)
     except BadArgs as e:

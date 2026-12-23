@@ -146,7 +146,7 @@ class WholeNetworks(Isolated):
         self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
 
     def test_never_a_network_someone_known_logged_in_from(self):
-        self.patch(response, "_known_origins", lambda: {"77.239.124.10"})
+        self.patch(response, "_legit_origins", lambda: {"77.239.124.10"})   # Y2: lo legítimo de ahora
         now = datetime(2026, 12, 10, 8, tzinfo=timezone.utc)
         for ip in ("77.239.124.75", "77.239.124.77", "77.239.124.217"):
             out = response.handle(brute(ip), enforce=True, cfg={}, now=now)
