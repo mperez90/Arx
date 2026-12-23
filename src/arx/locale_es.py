@@ -10643,4 +10643,10 @@ ES = {
         "  ⓘ el testigo vigiló un Arx anterior de este servidor: {status}{permit}",
     ", removed with a permit":
         ", quitado con permiso",
+    "read Arx's signing key {name}":
+        "leer la llave de firma de Arx {name}",
+    "only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)":
+        "solo el gate de Arx abre las llaves con las que firma Arx (los latidos, la red, el registro de incidentes)",
+    "  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept its signature ({why})":
+        "  ⚠ el testigo dice que vigiló un Arx anterior de este servidor, pero el gate no aceptó su firma ({why})",
 }

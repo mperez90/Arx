@@ -9,7 +9,6 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import base64  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
@@ -23,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, consensus, ed25519, statefile, tpmseal  # noqa: E402
-from arx.modules import gatesign, logchain, peers, response, selfprotect, witness  # noqa: E402
+from arx.modules import bpflsm, gatesign, logchain, peers, response, selfprotect, witness  # noqa: E402
 from arx.modules import witness_cli as wcli  # noqa: E402
 from arx.modules import witness_server as ws  # noqa: E402
 from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
@@ -118,6 +117,12 @@ class TheGateSignsHeartbeats(_Signed):
         self.grant("configure", "witness remove")
         self.assertTrue(self.sign(self.beat(pid=CLI, source="cli", state="stopped", why="witness_removed"),
                                   pid=CLI)["ok"])
+
+    def test_the_command_is_not_enough_without_its_permission(self):
+        self.pid = CLI
+        self.grant("decide", "witness test")
+        r = self.sign(self.beat(pid=CLI, source="cli"), pid=CLI)
+        self.assertEqual((r["ok"], r["why"]), (False, "who"))
 
     def test_a_permission_for_another_command_does_not_sign_beats(self):
         self.pid = CLI
@@ -365,7 +370,9 @@ class TheLogWaitsForTheGate(_Signed):
         unsealed = [x.get("n") for x in self.lines() if x.get("kind") == "incident" and
                     set(x.get(logchain.FIELD) or {}) == {"error"}]
         self.assertEqual(unsealed, [0, 1, 2])
-        self.k = gate                                   # vuelve
+        self.k = gate                                   # vuelve: el repaso siguiente lo vuelca y lo dice
+        logchain.tick(path=self.path)
+        self.assertIn("log_gate_late", [x.get("kind") for x in self.lines()])
         response.record({"kind": "incident", "sev": "low", "n": 4})
         got = [x for x in self.lines() if x.get("kind") in ("incident", "log_gate_late")]
         self.assertEqual([x.get("n") for x in got if x.get("kind") == "incident"], [-1, 0, 1, 2, 3, 4])
@@ -405,6 +412,41 @@ class TheSetListsTheKeys(_Signed):
             with mock.patch.object(selfprotect.Keeper, "_registered", lambda s: True):
                 self.k._sync_extra()
         self.assertTrue(calls and got <= calls[0])
+
+    def test_without_the_secrets_file_the_set_still_lists_the_keys(self):
+        for name in gatesign.KEY_FILES:
+            (Path(os.environ["ARX_STATE_DIR"]) / name).write_bytes(b"x")
+
+        class Set:
+            schema, unheld, files, path, pinned = bpflsm.SET_SCHEMA, {}, set(), "/sys/fs/bpf/arx-sec-9", True
+
+            def __init__(self):
+                self.calls = []
+
+            def set_who(self, who):
+                pass
+
+            def set_files(self, files):
+                self.calls.append(set(files))
+                self.files = set(files)
+        self.k.sec, self.k.totp_inode, self.k.totp_wait = Set(), None, False
+        with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 7), \
+                mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev), \
+                mock.patch.object(selfprotect.Keeper, "_registered", lambda s: True), \
+                mock.patch.object(selfprotect.Keeper, "_kernel_record", lambda s: None):
+            self.k._sync_secrets()
+        self.assertTrue(self.k.sec.calls and self.k._keys_guard() <= self.k.sec.calls[-1])
+
+    def test_a_denied_open_of_a_signing_key_says_which_key(self):
+        path = Path(os.environ["ARX_STATE_DIR"]) / "node.key"
+        path.write_bytes(b"x")
+        e = {"at": time.time(), "action": "self_denied", "sender": 4321, "comm": "cat", "exe": "/usr/bin/cat",
+             "uid": 0, "sig": 253, "n": 1, "target": os.stat(path).st_ino}
+        got = selfprotect.findings([e])
+        self.assertEqual([f["sev"] for f in got], ["crit"])
+        self.assertIn("node.key", got[0]["detail"])
+        other = selfprotect.findings([{**e, "target": 1}])
+        self.assertNotIn("node.key", other[0]["detail"])
 
     def test_walkers_of_the_state_leave_them_alone(self):
         for name in gatesign.KEY_FILES:
@@ -450,11 +492,27 @@ class WhatTheWitnessSaw(_Signed):
         self.assertTrue(self.w.agents[r["agent"]]["removed"]["permit"])
         self.assertNotIn("SIN permiso", " ".join(self.alerts))
 
+    def sevs(self):
+        out = []
+        for raw in (self.base / "events.jsonl").read_bytes().split(b"\n"):
+            if raw:
+                e = json.loads(raw)
+                out.append((e.get("sev"), e.get("text")))
+        return out
+
     def test_a_removal_its_gate_did_not_vouch_for_is_critical(self):
         r = self.paired()
         self.w.beat(self.stopped("uninstall", signer="gate"))
         self.assertFalse(self.w.agents[r["agent"]]["removed"]["permit"])
-        self.assertTrue(any("sin permiso" in t.lower() for t in self.alerts), self.alerts)
+        self.assertTrue(any(sev == "crit" and "sin permiso" in t.lower() for sev, t in self.sevs()), self.sevs())
+
+    def test_a_removal_with_a_permit_is_not_critical_and_says_who(self):
+        self.paired()
+        rem = {"what": "remove", "who": "mperez", "used_at": 1.0, "boot_id": BOOT}
+        self.w.beat(self.stopped("uninstall", signer="gate", removed=rem))
+        last = self.sevs()[-1]
+        self.assertEqual(last[0], "med")
+        self.assertIn("mperez", last[1])
 
     def test_pairing_again_the_witness_signs_what_it_saw(self):
         r = self.paired()
@@ -467,6 +525,7 @@ class WhatTheWitnessSaw(_Signed):
         self.k.auth_seal = "previous"
         again = self.paired()
         self.assertEqual((again.get("seen") or {}).get("verdict"), "reinstalled")
+        self.assertTrue(again["seen"]["checked"])
         self.assertEqual(self.k.auth_seal, "reinstalled")
         self.assertIn("self_state_reinstalled", self.events())
 

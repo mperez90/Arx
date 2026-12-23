@@ -213,11 +213,14 @@ def run(args: argparse.Namespace) -> int:
             if seen.get("verdict") == "reinstalled":
                 print(tr("  ⓘ the witness saw the previous Arx of this server removed with a permit: self-protection "
                          "now reports a reinstall (high), not an unchecked earlier installation"))
-            elif isinstance(seen.get("seen"), dict):
+            elif isinstance(seen.get("seen"), dict) and seen.get("checked"):
                 was = seen["seen"]
                 print(tr("  ⓘ the witness watched an earlier Arx of this server: {status}{permit}",
                          status=printable(str(was.get("status") or "?"))[:20],
                          permit=tr(", removed with a permit") if was.get("permit") is True else ""))
+            elif isinstance(seen.get("seen"), dict):
+                print(tr("  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept "
+                         "its signature ({why})", why=printable(str(seen.get("why") or "?"))[:40]))
             return 0
         print(tr("Could not pair: {e}", e=printable(r.get("error"))))
         return 1

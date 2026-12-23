@@ -6054,6 +6054,20 @@ class Keeper:
                 pass
 
 
+def _signing_key_of(target) -> str | None:
+    """0.1.2 (gatesign): which of Arx's signing keys (gatesign.KEY_FILES) has the inode a denial names, if any."""
+    if not isinstance(target, int) or isinstance(target, bool) or target <= 0:
+        return None
+    from arx.modules import gatesign
+    for name in gatesign.KEY_FILES:
+        try:
+            if os.stat(config.state_dir() / name, follow_symlinks=False).st_ino == target:
+                return name
+        except OSError:
+            continue
+    return None
+
+
 def _user(uid) -> str | None:
     import pwd
     try:
@@ -8024,7 +8038,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": ((e.get("holders") or [{}])[0]).get("pid")},
                         "fp_key": f"self_tamper|tpm_held|{names}"})
             continue
-        if a == "self_denied" and e.get("sig") == 253 and _backup_tool(e):
+        if a == "self_denied" and e.get("sig") == 253 and _backup_tool(e) and not _signing_key_of(e.get("target")):
             # verificación de 0c8abc4, punto 3: una copia de seguridad o un antivirus que recorre /var/lib tropieza con el
             # fichero de los secretos. El núcleo lo niega igual; el aviso es alto (no crítico), uno por herramienta, y
             # dice cómo dejar de verlo. Las copias nunca llevan esos secretos (están solo con el gate)
@@ -8049,6 +8063,18 @@ def findings(events: list[dict]) -> list[dict]:
                                      "«Failed to thaw slice»: it is expected", slice=_slice_thaw(e.get("target")),
                                      n=e.get("n")),
                         "fp_key": f"self_tamper|slice_thaw|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_denied" and e.get("sig") == 253 and _signing_key_of(e.get("target")):
+            # 0.1.2 (gatesign): una de las llaves que firman (latido, red, registro), que solo abre el gate
+            name = _signing_key_of(e.get("target"))
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
+                                     "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
+                                     uid=e.get("uid") if e.get("uid") is not None else "?",
+                                     what=tr("read Arx's signing key {name}", name=name), n=e.get("n")),
+                        "why": tr("only Arx's gate opens the keys Arx signs with (heartbeats, the network, the "
+                                  "incident log)"),
+                        "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
+                        "fp_key": f"self_tamper|signkey|{e.get('exe')}|{name}"})
         elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \

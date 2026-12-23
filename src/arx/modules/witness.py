@@ -944,8 +944,8 @@ def _seen(resp: dict, code: str, pub: str, pin: str, wkey: str | None) -> dict |
     try:
         r = gatesign.ask("sign_seen", wkey=wkey, pin=pin, sig=sig, statement=st, timeout=10.0)
     except gatesign.Unavailable as e:
-        return {"seen": st.get("seen"), "verdict": None, "why": e.why}
-    return {"seen": st.get("seen"), "verdict": r.get("verdict")}
+        return {"seen": st.get("seen"), "verdict": None, "checked": False, "why": e.why}
+    return {"seen": st.get("seen"), "verdict": r.get("verdict"), "checked": True}
 
 
 def remove(which: str) -> bool:

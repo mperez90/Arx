@@ -305,6 +305,7 @@ class Signer:
         self.waiting: str | None = None
         self.checks: dict = {}
         self._stops: dict = {}
+        self._pubs: dict[str, tuple[bytes, str]] = {}     # la pública de cada llave (calcularla cuesta milisegundos)
         _SIGNER[0] = self
 
     def close(self) -> None:
@@ -330,7 +331,8 @@ class Signer:
                 raise Waiting(name) from None
             self.waiting = None
             self.cache[name] = key
-        self._note(name, ed25519.public_key(key).hex(), created)
+        self._pubs[name] = (key, ed25519.public_key(key).hex())
+        self._note(name, self._pubs[name][1], created)
         return key
 
     def _note(self, name: str, pub: str, created: bool) -> None:
@@ -354,8 +356,16 @@ class Signer:
         except Exception:  # noqa: BLE001 - kept in memory; written with the next change
             pass
 
+    def pub(self, name: str) -> str:
+        seed = self.seed(name)
+        hit = self._pubs.get(name)
+        if hit is None or hit[0] != seed:
+            hit = (seed, ed25519.public_key(seed).hex())
+            self._pubs[name] = hit
+        return hit[1]
+
     def pubs(self) -> dict:
-        return {n: ed25519.public_key(self.seed(n)).hex() for n in (WITNESS, NODE)}
+        return {n: self.pub(n) for n in (WITNESS, NODE)}
 
     def note_held(self) -> None:
         """The gate starts: what is already there is now the gate's (its public halves recorded, nothing created)."""
@@ -502,7 +512,7 @@ class Signer:
                 add["removed"] = removed
         from arx import consensus
         sig = ed25519.sign(seed, consensus.canonical({**beat, **add})).hex()
-        return {"ok": True, "sig": sig, "add": add, "agent": witness.agent_id(ed25519.public_key(seed).hex())}
+        return {"ok": True, "sig": sig, "add": add, "agent": witness.agent_id(self.pub(WITNESS))}
 
     def beat_problem(self, beat, role: str, pid) -> str | None:
         """Why the gate does not sign this heartbeat for this caller; None if it does."""
@@ -511,7 +521,7 @@ class Signer:
             return "beat"
         if "removed" in beat or "signer" in beat:
             return "beat"            # only the gate says those
-        pub = ed25519.public_key(self.seed(WITNESS)).hex()
+        pub = self.pub(WITNESS)
         if beat.get("agent") != witness.agent_id(pub):
             return "agent"
         if beat.get("source") != role:
@@ -573,13 +583,13 @@ class Signer:
             response.record({"kind": "witness_pair", "sev": "info", "detail": tr("pairing with a witness: {url}",
                                                                                url=url)})
         seed = self.seed(WITNESS)
-        pub = ed25519.public_key(seed).hex()
+        pub = self.pub(WITNESS)
         out = {"ok": True, "pub": pub, "proof": ed25519.sign(seed, witness.pair_message(code, pub)).hex(),
                "anchor": logchain.anchor_local()}
         pa = logchain.public_anchor()
         try:
             nseed = self.seed(NODE)
-            out["node"] = ed25519.public_key(nseed).hex()
+            out["node"] = self.pub(NODE)
             out["node_sig"] = ed25519.sign(nseed, witness.pair_node_message(code, pub, (pa or {}).get("id"),
                                                                             (pa or {}).get("pk0"))).hex()
         except (Waiting, OSError, ValueError):
@@ -588,7 +598,7 @@ class Signer:
 
     def _node(self, req: dict) -> dict:
         obj = _content(req).get("obj")
-        pub = ed25519.public_key(self.seed(NODE)).hex()
+        pub = self.pub(NODE)
         if not isinstance(obj, dict) or obj.get("ctx") not in NODE_CTX or not isinstance(obj.get("net"), str):
             return {"ok": False, "why": "ctx"}
         if (obj.get("juror") if obj.get("ctx") == "arx-vote-v1" else obj.get("node")) != pub:
@@ -608,7 +618,7 @@ class Signer:
         st = req.get("statement")
         if not (_hex(wkey, 64) and _hex(pin, 64) and _hex(sig, 128) and isinstance(st, dict)):
             return {"ok": False, "why": "form"}
-        pub = ed25519.public_key(self.seed(WITNESS)).hex()
+        pub = self.pub(WITNESS)
         if st.get("ctx") != SEEN_CTX or st.get("pin") != pin or st.get("pub") != pub:
             return {"ok": False, "why": "bound"}
         msg = seen_statement(st.get("code") or "", pub, pin, st.get("host") or "", st.get("seen"))
