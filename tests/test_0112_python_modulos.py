@@ -68,7 +68,7 @@ class _Tree(unittest.TestCase):
 class WhatCounts(_Tree):
     def test_alone_nothing(self):
         self.put("c/copia.sh", "c/nota.txt", "c/copia.py.bak", "c/no-vale.py", "c/.oculto.py", "c/python3.13/x.py", "c/datos/a.csv",
-                 "c/fotos.zip", "c/x-y/z.py")
+                 "c/fotos.zip", "c/x-y/z.py", "c/dir.py/z.py", "c/paq/z.egg", "c/__pycache__")
         self.assertEqual(self.near(), [])
 
     def test_everything_that_can_be_imported(self):
@@ -140,6 +140,12 @@ class WhatCounts(_Tree):
                                      safe_stat=lambda p, follow=True: no() if p == path else looked(p, follow=follow)):
                 self.near()
             self.assertIn([path, None, None], self.whole, name)
+        self.put("c/nota.txt")                                     # lo que no se importa da igual que no se deje mirar
+        note = os.path.join(self.d, "nota.txt")
+        with mock.patch.object(fusefence, "safe_stat", lambda p, follow=True: fusefence._no("risky") if p == note
+                               else looked(p, follow=follow)):
+            self.near()
+        self.assertFalse([m for m in self.whole if m[2] is None])
         path = os.path.join(self.d, "paq", "sub")
         with mock.patch.object(fsworker, "_names", lambda p: None if p == path else names(p)):     # se ve, y no se lista
             self.near()

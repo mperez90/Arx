@@ -145,7 +145,7 @@ def _caches(folder: str, names: list[str], until: float) -> list | None:
             return None
         path = os.path.join(at, name)
         got, data = _do({"op": "read", "path": path, "limit": SOURCE_CAP + 1})
-        whole = bool(got) and len(data) == got["st"]["size"] <= SOURCE_CAP
+        whole = bool(got) and len(data) == got["st"]["size"]
         src, code = _do({"op": "read", "path": os.path.join(folder, source), "limit": SOURCE_CAP + 1})
         _beat()
         if whole and src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name):
