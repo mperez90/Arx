@@ -895,6 +895,7 @@ sudo arx status --json     # the same, for scripts
 | `T1 blocks` | automatic blocks in force. `⚠ SAFETY BRAKE active` means Arx stopped acting automatically for now (see [10.3](#103-guardrails)) |
 | `mode` | `observe (the unequivocal is still contained)`, `protect (--enforce)`, `observe only` (nothing automatic, from `"observe_only": true`) or `has not run yet` |
 | `process watch`, `capture stats` | the kernel process watcher and short-lived process capture. `dropped` or `overflow` above 0 mean events were lost |
+| `web roots` | only when going through a whole web root takes more than an hour: how long. New scripts are seen as they are written; this is the check behind it, which goes on where it left off |
 | `sensitive files` | the fanotify watch on shadow, keys and credentials: `full`, `partial`, `degraded` or `unavailable` |
 | `guard health` | the guard's own health: the live sensors it watches, detectors or sweeps that fail, and the room left for its state (see [11.8](#118-arx-doctor-is-arx-really-protecting-this-server)) |
 | `alerts` | configured channels |
@@ -970,6 +971,11 @@ baseline anything (that is `arx accept`): it leaves your decision on record, and
 back, Arx watches it and tells you, reminding you that you undid it. An incident with several actions
 (a reverse shell: its channel blocked and its process suspended; a container: its network cut and its
 process stopped) is listed once and undone whole. The specific commands below still work.
+
+The containment of an account, a service or a container ([10.3](#103-guardrails)) is listed with everything it holds,
+each thing with its own id. `sudo arx undo <its id>` releases it whole; `sudo arx undo <id of one thing>` releases only
+that. Releasing it whole is not a verdict on each thing in it: for one day Arx only watches those same things, with
+those same processes, and anything new from the same account is contained again.
 
 #### `arx blocks`: what an intrusion left blocked with no time limit
 
@@ -1117,7 +1123,7 @@ sudo arx ai level high=3 med=2       # autonomy per severity (raising it asks fo
 sudo arx ai shadow off               # let it act within its levels (asks for your account); `on` to go back
 sudo arx ai history                  # what it judged, what it proposed, what it decided
 sudo arx ai label <id> tp|fp|unsure  # your label: precision is measured with them
-sudo arx ai decisions                # what you reverted and Arx remembers (--forget to let it act again)
+sudo arx ai decisions                # what you reverted or released and Arx remembers (--forget to let it act again)
 sudo arx ai spend                    # queries, tokens and cost of the last 7 days
 sudo arx ai learned                  # what you confirmed as normal (add <fp> asks for your account; --forget)
 sudo arx ai key set kimi             # your API key (asked without echo) for openai, anthropic or kimi (Moonshot)
@@ -1213,7 +1219,9 @@ without it, with Arx's usual response, and the alert says which cap it was), at 
 queries an hour (30% for low and medium) and three judgements per kind of critical incident and account per hour
 (the next ones go to you citing the earlier incident, without the model; the deterministic defense acts as usual).
 What one single actor causes (an account, a service, a container, an address) uses at most a quarter of each cap, the
-reserve included, and a third of the operator's automatic actions; the questions and the alerts are put in order of
+reserve included, and a third of the operator's automatic actions. Addresses count by network (/24 in IPv4, /48 in
+IPv6), and everything that comes from the network together uses at most half: the rest is for what happens inside the
+server. The questions and the alerts are put in order of
 severity and by turns, so the noise of one does not take the place of the others. A
 verdict is only reused for the same behavior, and the alert says so. With a cap reached, a verdict already given is
 still reused. When the 30% for low and medium is spent, a low-severity entry says so: serious and critical incidents
@@ -1780,7 +1788,8 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "A process of container … is outside it, in the host's mount namespace / root / cgroups" (critical with drift: something dropped in that container, a cgroup `release_agent`, or a process that moved itself out of the container's cgroup; high without it) | Critical: with `--enforce`, kept a copy and froze the whole container (Kubernetes: no network and the process suspended). High: alerted only, because storage and network drivers (Longhorn, OpenEBS, Cilium, NVIDIA) enter the host with what came in their image | Critical: treat the host as compromised. High and a driver of yours: `sudo arx accept <id>` (by image repository) |
 | "… in container … is talking to the host's docker.sock" (high) | Alerted | Not Portainer, Traefik or a tool of yours: stop that container |
 | "The web server wrote a new script …" with a webshell signature (critical) | Moved it to quarantine, also without `--enforce`. With an account per site (a PHP-FPM pool each, cPanel, Plesk), what counts is that the web process wrote it; what you upload by SFTP or FTP with that same account does not | `sudo arx restore <id>` only if it was yours |
-| "A new script with the signature of a webshell appeared …" (high) | Alerted, nothing moved: it belongs to a site's account and it was not seen who wrote it | Not yours: take it out and change the site's passwords |
+| "A new script with the signature of a webshell appeared …", or "a script that was already in … now carries the signature of a webshell" (high) | Alerted, nothing moved: it belongs to a site's account, and what wrote it was neither the web server nor someone who logged in (a scheduled task, a deployment), or it was not seen who wrote it. Logging in is SSH, SFTP, FTP, the console or a desktop; `su`, cron or a timer is not | Not yours: take it out, change the site's passwords and look at what that account has scheduled (crontab, `at`, timers) |
+| "A new script appeared …, and it was not seen who wrote it" (low; high in an upload directory) | Alerted, nothing moved: it is only said when some notice of what was being written there was lost | A deployment of yours: `sudo arx accept <id>`. Otherwise take it out |
 | "The web server injected webshell code into an existing script" (critical) | Alerted; the quarantine waits for you (it would take that page down) | `sudo arx authorize <id>`, then restore the page from your deployment |
 | "The web server rewrote an existing script" (medium), or "rewrote N scripts (an update from the panel?)" (low) | Alerted | An update: `sudo arx accept <id>`. Otherwise compare the page with your deployment |
 | "… called …php: a script the web server itself wrote N min ago" (critical when that script carries a webshell signature; high otherwise, also in an upload directory: a plugin just installed from the panel looks the same. A `.user.ini` or `.htaccess` only has a signature when `auto_prepend_file` points into the uploads, a temporary directory or outside the web root, or when a handler turns `.jpg`, `.png`, `.txt`… into PHP or CGI; Wordfence, NinjaFirewall, cPanel MultiPHP and WordPress permalinks do not) | Critical: moved the script to quarantine and blocked the caller (temporary) when the answer was 2xx and the kernel saw that address really connect to the web ports (conntrack: an established connection, two when the access log can be written by the web account, as with nginx on Debian, Ubuntu or RHEL after logrotate; a forged SYN is not enough). Never an own, internal, cloud-metadata or CDN address, nor a proxy the web server trusts (`set_real_ip_from`, `RemoteIPTrustedProxy`) or listed in `web.trusted_proxies` in the configuration. An address that brings a large share of the traffic is only mentioned. The same rules decide whether an HTTP brute force is blocked | Critical: treat the site as compromised and find how the script got there. High: check that script; a plugin of yours: `sudo arx accept <id>` |
@@ -1850,7 +1859,7 @@ tool for creating bots is itself a bot called **@BotFather**.
 Use one bot per server, created only for Arx. Do not reuse a bot that another program already uses:
 two programs cannot read the same bot's messages. If another one reads them, someone else has the token: Arx raises a
 high alert on every channel (`another program is reading the messages of Arx's Telegram bot`), and `arx doctor` keeps
-saying it. **Renew the token:** in Telegram, open @BotFather, send `/revoke`, choose the bot and paste the new token into
+saying it. Readings now and then count too: Arx adds up those of the last 7 days, also across restarts. **Renew the token:** in Telegram, open @BotFather, send `/revoke`, choose the bot and paste the new token into
 `sudo arx setup` (step 6). Until then, do not send codes in that chat.
 
 ### 9.3 Step 3: connect the bot to Arx
@@ -2355,7 +2364,9 @@ and closes that session. The account itself stays open.
     on the same unit or program;
   - in total: 40 on the whole server, and one single actor never counts for more than 8 of them. Past the total, Arx
     only observes;
-  - what comes from the network (blocking an address) has quotas of its own and never spends these.
+  - what comes from the network (blocking an address) has quotas of its own and never spends these;
+  - what Arx cannot attribute to anyone is contained by what it does know (the parent process, the file, the kind of
+    finding), and all of it together counts as one actor.
 
   Critical findings keep a small reserve at every level, and the brake re-arms by itself.
 
@@ -2365,7 +2376,8 @@ and closes that session. The account itself stays open.
   for 60 minutes: its sessions, what it has in cron, everything it runs. A Docker, Podman or nerdctl container is frozen
   whole when whoever acts in it is the account that runs it. Never frozen whole: a service (only its flagged processes
   stop; the service goes on), root, an account that administers the server or that has an administration session open,
-  a system account, the session Arx itself runs in, what you marked `out_of_bounds`, and whoever you already released.
+  a system account, the session Arx itself runs in, and what you marked `out_of_bounds`. If you already released it
+  today, the same signs do not freeze it again; a new one does ([7.4](#74-arx-undo-undo-anything-arx-did-on-its-own)).
   Who the actor is comes from the kernel: an account's slice of cgroups, the container, the login session (it survives
   `sudo` and `su`, and owns that account's cron jobs), the account of the process or its unit.
 - Slowing down a flood has its own hourly limit, so an attacker cannot use up the safety brake with
@@ -3269,7 +3281,9 @@ week ends, what nobody accepted is denied. A malicious hash is always denied. In
 server; a unit of a system that runs inside it (LXC, nspawn) is written with the path of its cgroup, for example
 `--unit lxc.payload.web/system.slice/app.service`. **Administrators' sessions (root, sudo,
 wheel) are never in the way.** A denial is a high finding ("blocked before it ran"), with the service or the account
-that tried; in observe mode, a low one ("the gate would have blocked"). For an account it is also a step of its
+that tried; in observe mode, a low one ("the gate would have blocked"). Many different programs denied to the same one
+in a few minutes make one single finding, and the gate goes on denying them: one account, service or container alone, or
+several ordinary accounts, never sends the gate back to observing. For an account it is also a step of its
 story (section 10.1): right after a login from a new place, with a key just added, it confirms an intrusion and the
 account is contained.
 

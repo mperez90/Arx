@@ -98,13 +98,16 @@ investigation's results; the model's own confidence weighs little. Scope limits 
 automatic Tier 2 on a service in the baseline or an account with a verified legitimate session; releasing needs a
 benign verdict on trustworthy evidence; a verdict that contradicts its action is asked, not done; at most 10 actions an
 hour. What you undo is remembered by behavior fingerprint, so the same behavior coming back is reported, not acted on
-again. Exceptions it learns need your explicit confirmation, are narrow and expire after 90 days.
+again. What you release whole together with the rest of an actor is remembered for a day by actor, cause and process, so
+a new cause contains it again. Exceptions it learns need your explicit confirmation, are narrow and expire after 90 days.
 
 Guardrails that hold whoever decides: never your SSH port, PID 1, Arx itself, root, the last account that can
 administer the host, or an authenticated SSH session seen to persist. The safety brake counts what acts on the host
 itself by class (new ports, processes, services) and by actor: the account, service or container that causes it, as the
 kernel tells it (its slice of cgroups, its container, its login uid, its uid, its unit). An overall ceiling, in which one
-actor counts for at most 8 of 40, and a reserve for critical findings complete it. Past its own quota an actor stays
+actor counts for at most 8 of 40, and a reserve for critical findings complete it. One rule says who the actor is for all
+of Arx, the gate included (`modules/actorkey.py`); what has no known actor is keyed by what is known of it and shares one
+quota. Past its own quota an actor stays
 contained in one single record (`response/actors.py`), undone at once. Blocking an attacker's address is counted apart, by the kind of proof:
 failed logins that the system journal attributes to sshd, over a completed TCP connection, get a reversible /32 block
 with an expiry; what can be forged with SYN packets (a port scan, a connection flood) is counted on its own and never
