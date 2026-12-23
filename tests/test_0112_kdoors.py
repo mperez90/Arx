@@ -20,8 +20,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import cli, kinds  # noqa: E402
-from arx.modules import (hardening, integrity, intrusion, kdoors, modguard, proposals, response, sensors,  # noqa: E402
-                         vulns)
+from arx.modules import (hardening, integrity, intrusion, kdoors, modguard, proposals, response,  # noqa: E402
+                         sensors)
 
 COPY, ESP, RXRPC, FRAG, ALG = ("CVE-2026-31431", "CVE-2026-43284", "CVE-2026-43500", "CVE-2026-46300",
                                "CVE-2025-39964")
