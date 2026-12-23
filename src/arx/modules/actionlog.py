@@ -110,6 +110,7 @@ REASONS = {
     "no_login": N_("a process with no login session: it does not say on whose behalf"),
     "via_container": N_("written through a container: the session that ran the container command, by closeness"),
     "tool_unconfirmed": N_("the command's result is not known"),
+    "before_root": N_("the last program that session ran before it went to root: never left out"),
     "via_service": N_("written by a unit that systemd-run launched for that session"),
     "hash_size": N_("too big to read its SHA-256: kept by its device and inode"),
     "hash_budget": N_("too many programs at once to read each one: kept by its device and inode"),
@@ -657,24 +658,94 @@ def _sealed_removals(paths: list[Path]) -> tuple[dict[str, str], set]:
     return out, comp
 
 
-def _false_caps(paths: list[Path]) -> list[str]:
-    """The days a sealed line says the size cap took out while the log was under its cap (or without saying its size):
-    that is no size cap, it is someone removing days with Arx's own function."""
+def _seg_t0(name: str) -> float | None:
+    m = SEG_RE.match(name)
+    if not m:
+        return None
+    import calendar
+    try:
+        return float(calendar.timegm(time.strptime(m.group(1), "%Y%m%dT%H%M%SZ")))
+    except ValueError:
+        return None
+
+
+def recorded_caps() -> list[tuple[float, int]]:
+    """[(when, cap in bytes)] of each change of actions.max_mb that went through Arx's configuration (config_changed in
+    the incident log, which the witness has): the cap is what those say, not what a file edited by hand says."""
+    try:
+        recs = logchain.records(_incidents_path(), ("config_changed",))
+    except Exception:  # noqa: BLE001
+        recs = []
     out = []
+    for r in recs:
+        if r.get("key") != "actions.max_mb":
+            continue
+        mb = MAX_MB if r.get("new") is None else r.get("new")
+        if type(mb) is not int:
+            continue
+        try:
+            t = datetime.fromisoformat(str(r.get("at") or "").replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        out.append((t, max(MAX_MB_MIN, min(MAX_MB_MAX, mb)) << 20))
+    return sorted(out)
+
+
+def recorded_cap(t: float, caps: list | None = None) -> int:
+    caps = recorded_caps() if caps is None else caps
+    cap = MAX_MB << 20
+    for when_, c in caps:
+        if when_ <= t:
+            cap = c
+    return cap
+
+
+def _false_caps(paths: list[Path]) -> list[str]:
+    """The days a sealed line says the size cap took out while the log was under its cap. Nothing a removal line says
+    of itself is trusted (root running Arx's code in its own process can make it say anything): the size of the log at
+    that moment is recomputed from what is sealed (the size of each day in the line that closes it, and in the
+    removals; the live part, the place of that line in its file), and the cap from the changes that went through Arx's
+    configuration."""
+    sizes: dict[str, int] = {}
+    events: list = []
     for p in paths:
-        for obj in _lines(p, b'"actions_'):
-            k = obj.get("kind")
-            if k == "actions_removed" and obj.get("how") == "size_cap":
-                t, c = obj.get("total"), obj.get("cap")
-                names = [str(g.get("name")) for g in obj.get("segments") or [] if isinstance(g, dict)]
-            elif k == "actions_compacted":
-                gs = [g for g in obj.get("segments") or [] if isinstance(g, dict)]
-                t, c = (gs[0].get("total"), gs[0].get("cap")) if gs else (None, None)
-                names = [str(g.get("name")) for g in gs]
-            else:
-                continue
-            if not (type(t) is int and type(c) is int and t > c):
-                out += names
+        off = 0
+        try:
+            with open(p, "rb") as f:
+                for raw in f:
+                    obj = logchain.parse(raw.rstrip(b"\n"))
+                    if isinstance(obj, dict) and isinstance((obj.get(FIELD) or {}).get("seq"), int):
+                        k = obj.get("kind")
+                        if k == "actions_chain_cont":
+                            c = obj.get("cont") or {}
+                            if c.get("name") and type(c.get("bytes")) is int:
+                                sizes[str(c["name"])] = c["bytes"]
+                        elif k in ("actions_removed", "actions_compacted"):
+                            for g in obj.get("segments") or []:
+                                if isinstance(g, dict) and g.get("name"):
+                                    b = g.get("bytes_before") if k == "actions_compacted" else g.get("bytes")
+                                    if type(b) is int:
+                                        sizes.setdefault(str(g["name"]), b)
+                            events.append((float((obj.get("when") or {}).get("t") or 0), obj, p.name, off))
+                    off += len(raw)
+        except OSError:
+            continue
+    caps = recorded_caps()
+    gone: set = set()
+    out = []
+    for t, obj, fname, off in events:
+        names = [str(g.get("name")) for g in obj.get("segments") or [] if isinstance(g, dict)]
+        alive = sum(b for n, b in sizes.items() if n not in gone and n != fname and (_seg_t0(n) or 0) < t)
+        total = alive + off
+        claims_cap = obj.get("kind") == "actions_compacted" or obj.get("how") == "size_cap"
+        if claims_cap and total <= recorded_cap(t, caps):
+            out += names
+        if obj.get("kind") == "actions_removed":
+            gone |= set(names)
+        else:
+            for g in obj.get("segments") or []:
+                if isinstance(g, dict) and g.get("name") and type(g.get("bytes")) is int:
+                    sizes[str(g["name"])] = g["bytes"]
     return out
 
 
@@ -2147,33 +2218,93 @@ def rationable(a: dict) -> bool:
         and path.startswith(sessexec.DROP_ZONES)
 
 
-def _distinct(acts: list, key: str, limit: int = MANY_KEEP) -> list:
-    out: list = []
-    for x in acts:
-        v = (x.get("object") or {}).get(key)
-        if v and v not in out:
-            out.append(v)
-            if len(out) >= limit:
-                break
-    return out
+def _ident(a: dict) -> tuple[str, str]:
+    o = a.get("object") or {}
+    return str(o.get("sha256") or ""), str(o.get("path") or "")
 
 
-def _many(acct: str, who: dict, what: str, folder: str, rest: list, now: float, why: str, n: int | None = None,
-          paths: list | None = None, shas: list | None = None) -> dict:
-    first = rest[0]
-    return action("many", dict(who), {"of": what, "folder": folder, "n": len(rest) if n is None else n,
-                                      "paths": (paths if paths is not None else _distinct(rest, "path"))[:MANY_KEEP],
-                                      "sha256": (shas if shas is not None else _distinct(rest, "sha256"))[:MANY_KEEP],
+class _Sample:
+    """What a «many» line keeps of what it counts: the first and the last distinct programs (by SHA-256, with a path),
+    and how many distinct ones there were. Decoys go before what matters: the last ones stay."""
+    def __init__(self, d: dict | None = None):
+        d = d or {}
+        self.first = [tuple(x) for x in d.get("first") or []]
+        self.last = [tuple(x) for x in d.get("last") or []]
+        self.seen = set(d.get("seen") or [])
+        self.n = int(d.get("n") or 0)
+
+    def add(self, a: dict) -> None:
+        self.n += 1
+        sha, path = _ident(a)
+        key = sha or path
+        if key in self.seen:
+            return
+        if len(self.seen) < 10000:
+            self.seen.add(key)
+        if len(self.first) < MANY_KEEP // 2:
+            self.first.append((sha, path))
+            return
+        self.last = (self.last + [(sha, path)])[-(MANY_KEEP // 2):]
+
+    def dump(self) -> dict:
+        return {"first": [list(x) for x in self.first], "last": [list(x) for x in self.last],
+                "seen": sorted(self.seen)[:10000], "n": self.n}
+
+
+def _many(acct: str, who: dict, what: str, folder: str, sample: _Sample, first: dict, now: float, why: str) -> dict:
+    keep = sample.first + [x for x in sample.last if x not in sample.first]
+    return action("many", dict(who), {"of": what, "folder": folder, "n": sample.n, "distinct": len(sample.seen),
+                                      "paths": [p for _s, p in keep], "sha256": [s for s, _p in keep if s],
                                       "why": why},
                   float((first.get("when") or {}).get("t") or now), first.get("certainty") or WEAK,
                   list(first.get("why") or []), None, src="ration", now=now)
 
 
-def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
-    """(the lines to write, the accounts that flooded today). Only `rationable` lines are counted."""
-    out, bursts = [], {}
+def _root_at(acts: list) -> dict:
+    """{(account, session): when it first went to root in these lines}: an action of that session as euid 0."""
+    out: dict = {}
     for a in acts:
-        if rationable(a):
+        w = a.get("who") or {}
+        if w.get("euid") == 0 and w.get("ses") is not None and a.get("what") not in ("many",):
+            k = (_acct(a), w.get("ses"))
+            t = float((a.get("when") or {}).get("t") or 0)
+            out[k] = min(out.get(k, t), t)
+    return out
+
+
+BEFORE_ROOT_S = 3600.0
+
+
+def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
+    """(the lines to write, the accounts that flooded today). Only `rationable` lines are counted, and never the last
+    program a session ran before it went to root (the shape of a local exploit): that one is always written, also
+    when the session goes to root in a later sweep."""
+    out, bursts = [], {}
+    roots = _root_at(acts)
+    held = st.setdefault("before_root", {})        # (account|ses) → the last rationed program, while it may matter
+    for k in [k for k, v in held.items() if now - float(v.get("t") or 0) > BEFORE_ROOT_S]:
+        held.pop(k, None)
+    for (acct, ses), t_root in roots.items():
+        h = held.pop(f"{acct}|{ses}", None)
+        if h and float(h.get("t") or 0) <= t_root:   # rationed in an earlier sweep, before it went to root
+            a = dict(h["a"])
+            a["why"] = list(dict.fromkeys([*(a.get("why") or []), "before_root"]))
+            out.append(a)
+    last_before: dict = {}
+    for a in acts:
+        if not rationable(a):
+            continue
+        w = a.get("who") or {}
+        k = (_acct(a), w.get("ses"))
+        t = float((a.get("when") or {}).get("t") or 0)
+        if k in roots and t <= roots[k]:
+            last_before[k] = a
+    exempt = {id(a) for a in last_before.values()}
+    for a in acts:
+        if id(a) in exempt:
+            a["why"] = list(dict.fromkeys([*(a.get("why") or []), "before_root"]))
+            out.append(a)
+        elif rationable(a):
             key = (_acct(a), (a.get("who") or {}).get("ses"), _folder(a), a.get("what"))
             bursts.setdefault(key, []).append(a)
         else:
@@ -2187,32 +2318,38 @@ def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
     over = st.setdefault("quota_over", {})
     flooded: list = []
 
-    def keep_distinct(lst: list, v) -> None:
-        if v and v not in lst and len(lst) < MANY_KEEP:
-            lst.append(v)
+    def hold(a: dict) -> None:
+        w = a.get("who") or {}
+        if w.get("ses") is not None:
+            held[f"{_acct(a)}|{w['ses']}"] = {"t": float((a.get("when") or {}).get("t") or now), "a": a}
 
     for (acct, _ses, folder, what), group in bursts.items():
         keep = group[:BURST_MAX]
         rest = group[BURST_MAX:]
         if rest:
-            out.append(_many(acct, keep[0].get("who") or {}, what, folder, rest, now, "burst"))
+            sample = _Sample()
+            for a in rest:
+                sample.add(a)
+            out.append(_many(acct, keep[0].get("who") or {}, what, folder, sample, rest[0], now, "burst"))
+            hold(rest[-1])
         for a in keep:
             k = f"low|{acct}"
             if int(used.get(k, 0)) < LOW_DAY_MAX:
                 used[k] = int(used.get(k, 0)) + 1
                 out.append(a)
                 continue
-            o = over.setdefault(k, {"n": 0, "since": now, "who": a.get("who") or {}, "first": a, "what": what,
-                                    "folder": folder, "paths": [], "sha256": []})
-            o["n"] += 1
-            keep_distinct(o.setdefault("paths", []), (a.get("object") or {}).get("path"))
-            keep_distinct(o.setdefault("sha256", []), (a.get("object") or {}).get("sha256"))
+            o = over.setdefault(k, {"since": now, "who": a.get("who") or {}, "first": a, "what": what,
+                                    "folder": folder})
+            sample = _Sample(o.get("sample"))
+            sample.add(a)
+            o["sample"] = sample.dump()
+            hold(a)
             if acct not in flooded:
                 flooded.append(acct)
     for k, o in list(over.items()):   # once an hour: one line per account with what went past its quota
-        if o["n"] and now - float(o.get("since") or now) >= 3600:
-            out.append(_many(k.partition("|")[2], o["who"], o["what"], o["folder"], [o["first"]], now, "quota",
-                             n=o["n"], paths=list(o.get("paths") or []), shas=list(o.get("sha256") or [])))
+        sample = _Sample(o.get("sample"))
+        if sample.n and now - float(o.get("since") or now) >= 3600:
+            out.append(_many(k.partition("|")[2], o["who"], o["what"], o["folder"], sample, o["first"], now, "quota"))
             over.pop(k, None)
     return out, flooded
 
@@ -2655,7 +2792,9 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
     that, the administrator is told once a day. Each step is recorded in the chain and in the incident log. True if
     the reminder state changed."""
     r = {} if r is None else r
-    total, cap = stt["bytes"], stt["max_bytes"]
+    # a cap lowered by hand in config.json (not through arx config) takes nothing out: the one that counts is the last
+    # that went through Arx's configuration, if it is higher
+    total, cap = stt["bytes"], max(stt["max_bytes"], recorded_cap(now))
     changed = False
     st = load_chain()
     segs = list(st.get("segs") or [])
