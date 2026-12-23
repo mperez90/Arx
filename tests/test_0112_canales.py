@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _cuentas_fake import CLI, GUARD, KEY, _Accounts, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402
 
-from arx import accounts, config, throttle  # noqa: E402
+from arx import accounts, config, throttle, tpmseal  # noqa: E402
 from arx.modules import remote, selfprotect  # noqa: E402
 
 DEV, OTHER = "0a1b2c3d", "11223344"
@@ -205,6 +205,30 @@ class TheCountsOfBefore(_Gate):
         self.assertEqual(got[accounts.UNKNOWN]["streak"], 7)
         saved = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
         self.assertEqual(set(saved["fails"]["mperez"]), set(got), "y así queda escrito")
+
+    def test_without_knowing_the_devices_they_wait(self):
+        """Con el estado sin comprobar no se sabe qué equipos hay: los contadores se quedan hasta comprobarlo."""
+        day = throttle._day(self.now)
+        self.enrol(DEV, "mperez")
+        k = self.start()
+        held = k.files["remote"]
+        mine = {"remote:" + DEV: {"streak": 5, "until": 0, "days": {day: 9}},
+                "otro": {"streak": 1, "until": 0, "days": {day: 1}}}
+        k.auth["fails"]["mperez"] = {c: dict(e) for c, e in mine.items()}
+        k.files["remote"] = selfprotect.UNKNOWN
+        self.assertFalse(k._tidy_fails())
+        self.assertEqual(k.auth["fails"]["mperez"], mine)
+        self.assertEqual(k._channel({"channel": "remote:" + DEV, "account": "mperez"}, GUARD), accounts.UNKNOWN)
+
+        def checked(verdict, d, now):
+            k.files["remote"] = held
+        k._auth_recheck = {"x": 1}
+        k._auth_recheck_at = 0.0
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("ok", {})), \
+                mock.patch.object(k, "_after_waiting", checked):
+            k._recheck_auth()
+        self.assertEqual(k.auth["fails"]["mperez"]["remote:" + DEV]["days"], {day: 9})
+        self.assertEqual(set(k.auth["fails"]["mperez"]), {"remote:" + DEV, accounts.UNKNOWN})
 
     def test_with_nothing_to_tidy_nothing_changes(self):
         day = throttle._day(self.now)

@@ -3526,8 +3526,15 @@ sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los fi
 sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts de antes)
 sudo arx protect reseal          # antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva sin aviso crítico
 sudo arx protect tpm-sync        # (lo ejecuta dpkg al terminar cada operación) espera a que el gate tenga los usuarios del TPM de ahora
+sudo arx protect limits          # los topes de memoria y de tareas de las unidades de Arx: los suyos, los aceptados y los de ahora
+sudo arx protect limits arx-gate MemoryMax=768M   # otros topes para una unidad (una cuenta con configure); --default: volver
 sudo arx protect off             # apagarla (cuenta)
 ```
+
+Con la autoprotección encendida, los topes de las unidades de Arx (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) son
+los que declaran, o los que aceptó una cuenta con `arx protect limits`: systemd solo aplica otros con la ventana de una
+cuenta, un drop-in que Arx no puso se quita, y un tope del slice de encima (system.slice) más bajo de lo que necesita
+Arx se repone. Cada una de esas cosas es un aviso crítico.
 
 Un intruso con root para primero al guardián. Con la autoprotección encendida, tiene tres paredes delante:
 

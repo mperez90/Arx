@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -113,11 +114,14 @@ def _observed_habits(days: int = 30) -> dict[tuple, int]:
 
 
 def _restart_gate() -> None:
-    from arx.modules import gate
+    from arx.modules import gate, selfprotect
     if gate.install_unit():
         gate.systemctl("daemon-reload")
         gate.systemctl("enable", "arx-gate.service")
-        gate.systemctl("restart", "arx-gate.service")
+        if not gate.systemctl("restart", "arx-gate.service") and os.path.exists(selfprotect.DROPIN_GATE):
+            # la autoprotección no deja reiniciarlo: el modo lo toma en su repaso (15 s); lo demás, al arrancar
+            print(tr("  Self-protection keeps the gate running: it takes the new mode within 15 s; a new backend, the "
+                     "next time it starts (arx protect unlock, then: systemctl restart arx-gate)."))
 
 
 def run(args: argparse.Namespace) -> int:

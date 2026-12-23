@@ -1,0 +1,1093 @@
+"""0.1.2 · la parada del gate con la autoprotección.
+
+  · arx-gate.service lleva su drop-in con RefuseManualStop, como arx.service y arx-dnsearly.service;
+  · el SIGTERM del gate lo decide su política (GateStopPolicy): un apagado, una transacción del paquete de Arx que el
+    guardián comprobó al irse, o la ventana de una cuenta; sin la autoprotección al arrancar, se va siempre;
+  · el gate dice en cada vuelta que sigue vivo: colgado, systemd puede con él (su WatchdogSec lo reinicia);
+  · los topes de los cgroups que systemd vuelve a aplicar, con su propio papel (ROLE_LIMITS);
+  · la actualización: el gate se para después del guardián y vuelve a arrancar con el código nuevo; needrestart no toca
+    las unidades de Arx;
+  · con la autoprotección, las unidades de Arx son las que Arx declara: sin drop-ins que no puso, habilitadas y sin
+    máscara; el guardián y el gate mantienen los topes y la puntuación para el OOM de su unidad;
+  · un gate que encuentra otro de Arx vivo y contestando en su socket no lo sustituye;
+  · instalar otra vez la versión que ya está pide el permiso de una cuenta, como volver a una anterior."""
+import contextlib
+import json
+import os
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import config  # noqa: E402
+from arx.modules import bpflsm, selfprotect  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+
+
+class _Env(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
+                                         "ARX_CONFIG_DIR": os.path.join(self.d, "c")})
+        p.start()
+        self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+        os.makedirs(os.path.join(self.d, "c"))
+
+
+class TheGatesDropIn(unittest.TestCase):
+    def test_it_refuses_a_manual_stop_like_the_others(self):
+        self.assertIn(selfprotect.DROPIN_GATE, selfprotect.dropins())
+        self.assertIn("RefuseManualStop=yes", selfprotect.DROPIN_GATE_TEXT)
+        self.assertTrue(selfprotect.DROPIN_GATE.startswith("/etc/systemd/system/arx-gate.service.d/"))
+
+    def test_wanted_when_the_gate_is_installed(self):
+        from arx.modules import dnsearly, gate
+        unit = os.path.join(tempfile.mkdtemp(), "arx-gate.service")
+        self.addCleanup(shutil.rmtree, os.path.dirname(unit), True)
+        with mock.patch.object(dnsearly, "installed", lambda: False), mock.patch.object(gate, "UNIT_PATH", unit):
+            self.assertNotIn(selfprotect.DROPIN_GATE, selfprotect._dropins_wanted())
+            open(unit, "w").close()
+            self.assertIn(selfprotect.DROPIN_GATE, selfprotect._dropins_wanted())
+
+    def test_it_is_arxs_own(self):
+        shown = {"DropInPaths": selfprotect.DROPIN_GATE}
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: shown):
+            self.assertEqual(selfprotect.unit_foreign("arx-gate.service"), ([], []))
+        shown = {"DropInPaths": "/etc/systemd/system/arx-gate.service.d/99-otro.conf"}
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: shown):
+            self.assertEqual(selfprotect.unit_foreign("arx-gate.service")[0],
+                             ["/etc/systemd/system/arx-gate.service.d/99-otro.conf"])
+
+
+def _keeper(**kw):
+    base = {"package_stop_until": 0.0, "unlocked_until": 0.0, "_still_stuck": lambda: False}
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+class TheGatesStopPolicy(_Env):
+    """GateStopPolicy.decide: por qué se puede ir el gate («off», «shutdown», «package», «unlocked»)."""
+
+    on = {"protect": {"enabled": True}}
+
+    def decide(self, keeper, cfg=None, down=False, pkg=False):
+        pol = selfprotect.GateStopPolicy(keeper, self.on if cfg is None else cfg)
+        with mock.patch.object(selfprotect, "shutting_down", lambda run=None: down), \
+                mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": pkg):
+            return pol.decide()
+
+    def test_without_self_protection_it_leaves(self):
+        self.assertEqual(self.decide(_keeper(), cfg={}), "off")
+
+    def test_a_shutdown(self):
+        self.assertEqual(self.decide(_keeper(), down=True), "shutdown")
+
+    def test_an_arx_package_the_guard_checked(self):
+        k = _keeper(package_stop_until=time.monotonic() + 60)
+        self.assertEqual(self.decide(k, pkg=True), "package")
+
+    def test_the_window(self):
+        self.assertEqual(self.decide(_keeper(unlocked_until=time.time() + 60)), "unlocked")
+
+    def test_it_leaves_through_the_gates_orderly_stop(self):
+        left = []
+        pol = selfprotect.GateStopPolicy(_keeper(), {}, on_leave=left.append)
+        pol.leave("off")
+        pol.leave("off")
+        self.assertEqual((left, pol.left), (["off"], "off"))
+
+
+class TheGuardTellsTheGate(_Env):
+    """El guardián que se va por una transacción del paquete de Arx se lo dice al gate (package_stop), que solo lo
+    acepta del guardián."""
+
+    def test_the_guard_says_it_when_it_leaves_for_the_package(self):
+        asked = []
+        pol = selfprotect.StopPolicy({"protect": {"enabled": True}})
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: asked.append(req) or {"ok": True}), \
+                mock.patch.object(selfprotect, "exit_now", lambda *a, **k: None), \
+                mock.patch.object(selfprotect, "guardian_leave_secrets", lambda: None):
+            pol.leave("package")
+        self.assertEqual(asked, [{"op": "package_stop"}])
+
+    def handle(self, keeper, req, peer):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.sendall((json.dumps(req) + "\n").encode())
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer):
+            keeper._handle(b)
+        return json.loads(a.recv(4096).decode() or "{}")
+
+    def test_the_gate_takes_it_only_from_the_guard(self):
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        with mock.patch.object(selfprotect, "is_service", lambda pid: pid == 500):
+            self.handle(k, {"op": "package_stop"}, 777)
+            self.assertEqual(k.package_stop_until, 0.0)
+            self.assertTrue(self.handle(k, {"op": "package_stop"}, 500).get("ok"))
+        self.assertGreater(k.package_stop_until, time.monotonic() + selfprotect.PACKAGE_STOP_S - 5)
+
+
+class TheGateSaysItIsAlive(unittest.TestCase):
+    def test_the_deadline_goes_to_the_kernel_state(self):
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.state_fd, sg.unlock_until_ns, sg.pid1_ok, sg.gate_stale_ns = 7, 0, False, 0
+        wrote = []
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: wrote.append((fd, k, v))):
+            sg.gate_alive(1_000)
+        self.assertEqual(wrote, [(7, struct.pack("<I", 0), struct.pack("<QQQ", 0, 0, 1_000 + bpflsm.GATE_STALE_NS))])
+        self.assertEqual(bpflsm.STATE_VALUE, 24)
+        self.assertLess(bpflsm.GATE_STALE_NS, 10 * 10**9)        # antes de que venza el WatchdogSec=10s del gate
+
+    def test_the_keeper_says_it_each_round(self):
+        calls = []
+        k = SimpleNamespace(sg=SimpleNamespace(gate_alive=lambda: calls.append(1)))
+        selfprotect.Keeper.alive(k)
+        self.assertEqual(calls, [1])
+        selfprotect.Keeper.alive(SimpleNamespace(sg=None))
+
+
+class TheLimitsSystemdReapplies(unittest.TestCase):
+    """Los topes de las unidades de Arx (ROLE_LIMITS): pid 1 solo cuando puede con Arx (la ventana, un apagado, el
+    guardián colgado). Los de los cgroups de encima (ROLE_SLICE_LIMITS): pid 1 siempre."""
+
+    def branch(self):
+        tail = bpflsm._self_tail(3, 4, 5, pid1_rules=True)
+        i = tail.index(("jne_imm", 9, 1, "record"))
+        return tail[i:tail.index("record", i)]
+
+    def test_they_have_their_own_roles(self):
+        roles = (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE, bpflsm.ROLE_WATCH, bpflsm.ROLE_CHILD)
+        self.assertNotIn(bpflsm.ROLE_LIMITS, roles)
+        self.assertNotIn(bpflsm.ROLE_SLICE_LIMITS, roles + (bpflsm.ROLE_LIMITS,))
+
+    def test_pid_1_writes_the_slices_always_and_arxs_only_when_it_may(self):
+        b = self.branch()
+        self.assertIn(("jeq_imm", 4, bpflsm.ROLE_SLICE_LIMITS, "allow"), b)
+        self.assertNotIn(("jeq_imm", 4, bpflsm.ROLE_LIMITS, "allow"), b)
+        allows = [x for x in b if isinstance(x, tuple) and x[-1] == "allow"]
+        # lo único que deja pasar ROLE_LIMITS es «systemd puede con Arx» (r3: pid1_ok), y antes, la ventana
+        self.assertEqual(allows[-3:], [("jeq_imm", 4, bpflsm.ROLE_SLICE_LIMITS, "allow"), ("jne_imm", 3, 0, "allow"),
+                                       ("jgt_reg", 2, 1, "allow")])
+        self.assertEqual(b[b.index(("jne_imm", 3, 0, "allow")) + 1], ("jne_imm", 4, bpflsm.ROLE_GATE, "record"))
+
+    def test_what_pid_1_could_not_write_is_said_low(self):
+        unit = os.path.join(tempfile.mkdtemp(), "arx-gate.service")
+        self.addCleanup(shutil.rmtree, os.path.dirname(unit), True)
+        os.makedirs(unit)
+        open(os.path.join(unit, "memory.high"), "w").close()
+        ino = os.stat(os.path.join(unit, "memory.high")).st_ino
+        with mock.patch.object(selfprotect, "CGROUP", os.path.dirname(unit)):
+            self.assertEqual(selfprotect._unit_limit(ino, os.path.dirname(unit)), "arx-gate.service/memory.high")
+            f = selfprotect.findings([{"at": 1_800_000_000.0, "action": "self_denied", "sig": 254, "sender": 1,
+                                       "target": ino, "n": 3, "comm": "systemd"}])
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("info", "self_tamper")])
+        self.assertIn("arx protect limits", f[0]["why"])
+
+
+class TheRefusedStopIsSaid(unittest.TestCase):
+    def test_once_an_hour(self):
+        at = 1_800_000_000.0
+        f = selfprotect.findings([{"at": at, "action": "self_gate_stop_refused"},
+                                  {"at": at + 10, "action": "self_gate_stop_refused"}])
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("high", "self_tamper")] * 2)
+        self.assertEqual(len({x["fp_key"] for x in f}), 1)
+        self.assertIn("gate de Arx", f[0]["detail"])
+
+
+class ProtectOn(_Env):
+    def run_on(self, cfg):
+        config.write_json(config.config_path(), cfg)
+        ran = []
+        with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: ran.append(argv) or
+                               mock.Mock(returncode=0, stdout="")), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), mock.patch("sys.stdout"):
+            selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
+        return ran
+
+    def test_turning_it_on_restarts_them_before_the_drop_in(self):
+        ran = self.run_on({})
+        self.assertIn(["systemctl", "try-restart", "arx-gate.service"], ran)
+
+    def test_already_on_nothing_is_restarted(self):
+        self.assertEqual(self.run_on({"protect": {"enabled": True}}), [])
+
+
+class ThePackage(unittest.TestCase):
+    def read(self, name):
+        with open(os.path.join(ROOT, "packaging", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_gate_stops_after_the_guard_and_with_its_drop_in_lifted(self):
+        for name in ("build-deb.sh", "build-rpm.sh"):
+            s = self.read(name)
+            i_guard = s.index("guard_left=1")
+            i_dropin = s.index("GD=/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf")
+            i_stop = s.index("systemctl stop arx-gate.service", i_dropin)
+            self.assertLess(i_guard, i_dropin, name)
+            self.assertLess(i_dropin, i_stop, name)
+            self.assertIn("open the window first:  sudo arx protect unlock", s[i_dropin:i_stop])
+            self.assertIn("arx-gate.service.d/50-arx-protect.conf", s[s.index("arx-gate.service /etc/systemd"):])
+
+    def test_needrestart_leaves_arxs_units_alone(self):
+        s = self.read("build-deb.sh")
+        self.assertIn("etc/needrestart/conf.d/50-arx.conf", s)
+        self.assertIn("$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\\.service$)} = 0;", s)
+
+
+
+class ThePackageStopLasts(_Env):
+    """Lo que dijo el guardián al irse por el paquete de Arx vale PACKAGE_STOP_S y después ya no."""
+
+    def test_after_its_time_a_transaction_is_not_enough(self):
+        pol = selfprotect.GateStopPolicy(_keeper(package_stop_until=time.monotonic() - 1), {"protect": {"enabled": True}})
+        with mock.patch.object(selfprotect, "shutting_down", lambda run=None: False), \
+                mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            self.assertIsNone(pol.decide())
+
+    def test_the_gate_keeps_it_five_minutes(self):
+        self.assertEqual(selfprotect.PACKAGE_STOP_S, 300)
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        with mock.patch.object(selfprotect, "is_service", lambda pid: True):
+            TheGuardTellsTheGate.handle(self, k, {"op": "package_stop"}, 500)
+        self.assertLessEqual(k.package_stop_until, time.monotonic() + selfprotect.PACKAGE_STOP_S)
+
+
+class TheLimitsInsideArxsUnits(unittest.TestCase):
+    def test_the_limits_go_with_their_role_and_the_actions_with_the_units(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        roles = {}
+        for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
+            for sub in ("", "inner"):
+                path = os.path.join(d, unit, sub)
+                os.makedirs(path, exist_ok=True)
+                for name in bpflsm.CG_FILES:
+                    open(os.path.join(path, name), "w").close()
+                    roles[os.path.join(path, name)] = bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
+        got = selfprotect._arx_cgfiles(d)
+        self.assertEqual({p: got.get(os.stat(p).st_ino) for p in roles}, roles)
+
+
+class TheGateStartsWithItsStopPolicy(_Env):
+    def test_run_service_puts_it_in_place(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_0112_tmpleak as tl
+        from arx.modules import gate
+        seen = []
+
+        def loop_once(g):
+            g.stop.set()
+        watched = []
+        r = tl._serve(loop_once, patches=[mock.patch.object(gate, "_stop_policy",
+                                                            lambda g, keeper: seen.append((g, keeper))),
+                                          mock.patch.object(gate, "_limits_watch",
+                                                            lambda keeper, stop: watched.append(stop))])
+        self.assertIsNone(r["err"])
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0][1])
+        self.assertEqual(len(watched), 1)                     # y el hilo de sus topes, con su parada
+        self.assertTrue(watched[0].is_set())
+
+
+class TheUnitsAsArxDeclaresThem(_Env):
+    """Con la autoprotección puesta y sin ventana, el guardián deja las unidades de Arx como Arx las declara."""
+
+    on = {"protect": {"enabled": True}}
+
+    def setUp(self):
+        super().setUp()
+        self.roots = [os.path.join(self.d, r) for r in ("etc-control", "run-control", "etc")]
+        own = os.path.join(self.roots[2], "arx-gate.service.d", "50-arx-protect.conf")
+        os.makedirs(os.path.dirname(own))
+        open(own, "w").close()
+        self.own, self.reloads, self.ran = own, [], []
+        from arx.modules import gate
+        for target, name, value in (
+                (selfprotect, "UNIT_DROPIN_ROOTS", tuple(self.roots)), (selfprotect, "DROPIN_GATE", own),
+                (selfprotect, "_in_guard_unit", lambda: True), (selfprotect, "_systemd_show", lambda u, p: {}),
+                (selfprotect, "_identity_units", lambda: ("arx.service", "arx-gate.service")),
+                (selfprotect, "_daemon_reload", lambda: self.reloads.append(1) or True),
+                (selfprotect, "_arx_unit_files", lambda: []),
+                (selfprotect.runcmd, "run", lambda argv, **k: self.ran.append(argv[1:]) or SimpleNamespace(returncode=0)),
+                (gate, "keep_own_limits", lambda *a, **k: [])):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, root, unit, name, text="[Service]\n"):
+        path = os.path.join(root, f"{unit}.d", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_a_drop_in_arx_did_not_put_is_removed_and_said(self):
+        a = self.put(self.roots[0], "arx-gate.service", "50-MemoryMax.conf", "[Service]\nMemoryMax=8M\n")
+        b = self.put(self.roots[2], "arx.service", "override.conf")
+        c = self.put(self.roots[1], "arx-.service", "10-all.conf")        # el prefijo: todas las arx-*.service
+        out = selfprotect.keep_units(self.on, {})
+        self.assertFalse(any(os.path.exists(p) for p in (a, b, c)))
+        self.assertTrue(os.path.exists(self.own))
+        self.assertEqual(self.reloads, [1])
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("crit", "self_tamper")])
+        self.assertIn("50-MemoryMax.conf", out[0]["detail"])
+        self.assertEqual(selfprotect.keep_units(self.on, {}), [])     # ya no queda nada
+        self.assertEqual(self.reloads, [1])
+
+    def test_what_systemd_already_read_counts_too(self):
+        path = self.put(self.roots[1], "arx-gate.service", "50-TasksMax.conf")
+        with mock.patch.object(selfprotect, "_systemd_show", lambda u, p: {"DropInPaths": path}
+                               if u == "arx-gate.service" else {}):
+            self.assertEqual(selfprotect.foreign_dropins("arx-gate.service"), [path])
+        self.assertEqual(selfprotect.foreign_dropins("arx.service"), [])
+
+    def test_only_its_own_conf_files(self):
+        self.put(self.roots[2], "arx-gate.service", "notes.txt")
+        self.put(self.roots[2], "nginx.service", "50-x.conf")
+        self.assertEqual(selfprotect.foreign_dropins("arx-gate.service"), [])
+        self.assertIn(os.path.join(self.roots[0], "arx-.service.d"), selfprotect._dropin_dirs("arx-gate.service"))
+        self.assertNotIn(os.path.join(self.roots[0], "arx-.service.d"), selfprotect._dropin_dirs("arx.service"))
+
+    def test_with_a_window_without_protection_or_outside_the_guard_nothing_is_touched(self):
+        path = self.put(self.roots[0], "arx-gate.service", "50-MemoryHigh.conf")
+        self.assertEqual(selfprotect.keep_units(self.on, {"unlocked_until": time.time() + 60}), [])
+        self.assertEqual(selfprotect.keep_units({}, {}), [])
+        with mock.patch.object(selfprotect, "_in_guard_unit", lambda: False):
+            self.assertEqual(selfprotect.keep_units(self.on, {}), [])
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_masked_or_disabled_unit_is_enabled_again(self):
+        states = {"arx.service": {"UnitFileState": "enabled", "LoadState": "loaded"},
+                  "arx-gate.service": {"UnitFileState": "masked-runtime", "LoadState": "masked"},
+                  "arx-revive.timer": {"UnitFileState": "disabled", "LoadState": "loaded"}}
+        with mock.patch.object(selfprotect, "_arx_unit_files", lambda: list(states)), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda u, p: states.get(u, {})):
+            out = selfprotect.keep_units(self.on, {})
+        self.assertEqual(self.ran, [["unmask", "arx-gate.service"], ["unmask", "--runtime", "arx-gate.service"],
+                                    ["enable", "arx-gate.service"], ["enable", "arx-revive.timer"]])
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("crit", "self_tamper")])
+        self.assertIn("arx-gate.service", out[0]["detail"])
+        self.assertIn("arx-revive.timer", out[0]["detail"])
+
+    def test_the_guard_puts_its_own_limits_back(self):
+        from arx.modules import gate, service
+        with mock.patch.object(gate, "keep_own_limits", lambda limits=None, oom=None, **k:
+                               ["pids.max=1"] if (limits, oom) == (service.GUARD_LIMITS, service.GUARD_OOM_SCORE)
+                               else []):
+            out = selfprotect.keep_units(self.on, {})
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("crit", "self_tamper")])
+        self.assertIn("pids.max=1", out[0]["detail"])
+
+
+class TheInstalledUnits(_Env):
+    def test_the_ones_that_are_there(self):
+        from arx.modules import dnsearly, gate, service
+        units = {n: os.path.join(self.d, n) for n in ("arx.service", "arx-gate.service", "arx-dnsearly.service",
+                                                       "arx-revive.timer")}
+        with mock.patch.object(service, "UNIT_PATH", units["arx.service"]), \
+                mock.patch.object(gate, "UNIT_PATH", units["arx-gate.service"]), \
+                mock.patch.object(dnsearly, "UNIT_PATH", units["arx-dnsearly.service"]), \
+                mock.patch.object(selfprotect, "REVIVE_TIMER", units["arx-revive.timer"]):
+            self.assertEqual(selfprotect._arx_unit_files(), [])
+            for path in units.values():
+                open(path, "w").close()
+            self.assertEqual(selfprotect._arx_unit_files(), list(units))
+
+
+class TheLimitsItsUnitDeclares(unittest.TestCase):
+    def tree(self, files: dict, oom="0"):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        cg = os.path.join(d, "cg", "system.slice", "arx-gate.service")
+        os.makedirs(cg)
+        os.makedirs(os.path.join(d, "proc"))
+        with open(os.path.join(d, "proc", "cgroup"), "w") as f:
+            f.write("0::/system.slice/arx-gate.service\n")
+        with open(os.path.join(d, "proc", "oom_score_adj"), "w") as f:
+            f.write(oom + "\n")
+        for name, text in files.items():
+            with open(os.path.join(cg, name), "w") as f:
+                f.write(text + "\n")
+        return os.path.join(d, "cg"), os.path.join(d, "proc"), cg
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read().strip()
+
+    def test_what_is_below_is_written_again(self):
+        from arx.modules import gate
+        root, proc, cg = self.tree({"memory.high": "8388608", "memory.max": "max", "memory.swap.max": "0",
+                                    "pids.max": "1"}, oom="500")
+        got = gate.keep_own_limits(cgroup_root=root, proc=proc)
+        self.assertEqual(sorted(got), ["memory.high=8388608", "memory.swap.max=0", "oom_score_adj=500", "pids.max=1"])
+        self.assertEqual({n: self.read(os.path.join(cg, n)) for n in os.listdir(cg)},
+                         {"memory.high": "max", "memory.max": "max", "memory.swap.max": "max",
+                          "pids.max": str(gate.GATE_TASKS_MAX)})
+        self.assertEqual(self.read(os.path.join(proc, "oom_score_adj")), str(gate.GATE_OOM_SCORE))
+        self.assertEqual(gate.keep_own_limits(cgroup_root=root, proc=proc), [])
+
+    def test_what_is_at_or_above_stays(self):
+        from arx.modules import gate
+        root, proc, cg = self.tree({"memory.max": str(1 << 30), "pids.max": "100", "memory.high": "max"},
+                                   oom=str(gate.GATE_OOM_SCORE))
+        self.assertEqual(gate.keep_own_limits(cgroup_root=root, proc=proc), [])
+        self.assertEqual(self.read(os.path.join(cg, "memory.max")), str(1 << 30))
+
+    def test_the_units_say_the_same(self):
+        from arx.modules import gate, service, vitals
+        g = gate.unit_text("/usr/bin/arx").splitlines()
+        for line in (f"MemoryMax={gate.GATE_MEMORY_MAX_TEXT}", f"TasksMax={gate.GATE_TASKS_MAX}",
+                     f"OOMScoreAdjust={gate.GATE_OOM_SCORE}", f"RestartPreventExitStatus={gate.GATE_TAKEN_EXIT}",
+                     f"SuccessExitStatus={gate.GATE_TAKEN_EXIT}",
+                     "ReadWritePaths=-/sys/fs/cgroup/system.slice/arx-gate.service",
+                     "ReadWritePaths=-/sys/fs/cgroup/system.slice/memory.high -/sys/fs/cgroup/system.slice/memory.max",
+                     "ReadWritePaths=-/sys/fs/cgroup/system.slice/pids.max"):
+            self.assertIn(line, g)
+        self.assertIn("CAP_SYS_RESOURCE", [x for x in g if x.startswith("CapabilityBoundingSet=")][0])
+        self.assertEqual(gate.GATE_MEMORY_MAX, vitals._size(gate.GATE_MEMORY_MAX_TEXT))
+        self.assertFalse([x for x in g if x.startswith(("MemoryHigh=", "MemorySwapMax="))])
+        u = service.unit_text("/usr/bin/arx").splitlines()
+        self.assertIn(f"OOMScoreAdjust={service.GUARD_OOM_SCORE}", u)
+        fac = vitals.factory_caps()
+        self.assertEqual((fac["high"], fac["max"], fac["pids_max"], fac["swap_max"]),
+                         (service.GUARD_LIMITS["memory.high"], service.GUARD_LIMITS["memory.max"],
+                          service.GUARD_LIMITS["pids.max"], service.GUARD_LIMITS["memory.swap.max"]))
+
+    def test_slowed_down_by_the_kernel_is_not_hung(self):
+        from arx.modules import gate
+        self.assertFalse(gate._stuck(gate.STALL_S - 0.1, None))
+        self.assertTrue(gate._stuck(gate.STALL_S + 0.1, None))
+        self.assertFalse(gate._stuck(gate.STALL_S + 1.0, 1.0))           # frenado hace 1 s por sus topes de memoria
+        self.assertTrue(gate._stuck(gate.STALL_THROTTLED_S + 0.1, 1.0))
+        self.assertTrue(gate._stuck(gate.STALL_S + 1.0, gate.STALL_THROTTLED_S + 1))   # de hace rato: como siempre
+        self.assertLess(gate.STALL_THROTTLED_S, bpflsm.GATE_STALE_NS / 1e9)
+
+    def test_the_kernels_count_of_memory_throttling(self):
+        from arx.modules import gate
+        root, proc, cg = self.tree({})
+        self.assertIsNone(gate.throttle_mark(root, proc))
+        with open(os.path.join(cg, "memory.events"), "w") as f:
+            f.write("low 0\nhigh 7\nmax 2\noom 0\noom_kill 0\n")
+        self.assertEqual(gate.throttle_mark(root, proc), 9)
+
+    def test_its_own_thread_looks_often_and_stops_with_the_gate(self):
+        import threading
+        from arx.modules import gate
+        calls, stop = [], threading.Event()
+        with mock.patch.object(gate, "_keep_limits", lambda keeper, held=None: calls.append((keeper, held)) or []), \
+                mock.patch.object(gate, "LIMITS_EVERY_S", 0.01):
+            t = gate._limits_watch("k", stop)
+            for _ in range(500):
+                if len(calls) >= 3:
+                    break
+                time.sleep(0.01)
+            stop.set()
+            t.join(5)
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertIsInstance(calls[0][1], gate.HeldSliceLimits)        # los ficheros de encima, abiertos de antemano
+        self.assertFalse(t.is_alive())
+        self.assertEqual(t.name, "arx-gate-limits")
+        self.assertLessEqual(gate.LIMITS_EVERY_S, 1.0)
+
+    def test_the_gate_does_it_with_protection_and_without_a_window_and_says_it(self):
+        import threading
+        from arx.modules import gate
+        k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[])
+        with mock.patch.object(gate, "keep_own_limits", lambda *a, **k: ["pids.max=1"]), \
+                mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: ([], [])), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx-gate.service"):
+            self.assertEqual(gate._keep_limits(k), ["pids.max=1"])
+            self.assertEqual([e["action"] for e in k.events], ["self_limits_restored"])
+            k.unlocked_until = time.time() + 60
+            self.assertEqual(gate._keep_limits(k), [])
+            k.unlocked_until, k.cfg = 0.0, {}
+            self.assertEqual(gate._keep_limits(k), [])
+        f = selfprotect.findings([{"at": 1_800_000_000.0, "action": "self_limits_restored", "what": ["pids.max=1"]}])
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
+        self.assertIn("pids.max=1", f[0]["detail"])
+
+
+class ASecondGate(_Env):
+    """Un gate que encuentra otro de Arx vivo en el cgroup de su unidad y contestando en el socket no lo sustituye."""
+
+    def listen(self):
+        import threading
+        d = tempfile.mkdtemp(prefix="g")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "gate.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)
+        self.addCleanup(srv.close)
+        self.asked = []
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c, contextlib.suppress(OSError):
+                    line = c.makefile().readline()
+                    if line:
+                        self.asked.append(json.loads(line))
+                        c.sendall(b'{"ok": true}\n')
+        threading.Thread(target=serve, daemon=True).start()
+        return d, path
+
+    def gate_behind(self, arx=True, cgroup="/system.slice/arx-gate.service"):
+        return [mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242),
+                mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: arx),
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: cgroup),
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 100) if pid == 4242 else None)]
+
+    def test_it_does_not_take_the_socket_of_a_gate_that_answers(self):
+        d, path = self.listen()
+        ps = self.gate_behind() + [mock.patch.object(selfprotect, "SOCK", path),
+                                   mock.patch.object(selfprotect, "SOCK_DIR", d)]
+        for p in ps:
+            p.start()
+        try:
+            self.assertEqual(selfprotect.other_gate(path), 4242)
+            k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+            self.assertFalse(k.serve())
+            self.assertEqual(k.taken_by, 4242)
+            k.abandon()
+            self.assertEqual(selfprotect.other_gate(path), 4242)     # el socket sigue siendo del primero
+        finally:
+            for p in reversed(ps):
+                p.stop()
+        self.assertEqual([a.get("from_gate") for a in self.asked], [True, True, True])
+
+    def test_anything_else_behind_the_socket_is_not_a_gate(self):
+        d, path = self.listen()
+        for patches in (self.gate_behind(arx=False), self.gate_behind(cgroup="/system.slice/otro.service")):
+            for p in patches:
+                p.start()
+            try:
+                self.assertIsNone(selfprotect.other_gate(path))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        self.assertIsNone(selfprotect.other_gate(os.path.join(d, "nadie.sock")))
+        stale = os.path.join(d, "viejo.sock")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(stale)
+        s.close()                                                     # el fichero queda, nadie escucha
+        self.assertIsNone(selfprotect.other_gate(stale))
+
+    def test_the_gate_that_has_it_says_so(self):
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        with mock.patch.object(selfprotect, "_second_gate", lambda pid: pid == 4242):
+            TheGuardTellsTheGate.handle(self, k, {"op": "status", "from_gate": True}, 4242)
+            TheGuardTellsTheGate.handle(self, k, {"op": "status", "from_gate": True}, 777)
+            TheGuardTellsTheGate.handle(self, k, {"op": "status"}, 4242)
+        self.assertEqual([(e["action"], e["pid"]) for e in k.events if e["action"] == "self_gate_second"],
+                         [("self_gate_second", 4242)])
+        f = selfprotect.findings([{"at": 1_800_000_000.0, "action": "self_gate_second", "pid": 4242}])
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("high", "self_tamper")])
+
+    def test_run_service_leaves_before_opening_anything(self):
+        from arx.modules import gate
+        out = []
+        with mock.patch.object(gate.sys, "platform", "linux"), \
+                mock.patch.object(selfprotect, "other_gate", lambda *a, **k: 4242), \
+                mock.patch.object(selfprotect, "gate_places", lambda: out.append("places"), create=True), \
+                mock.patch.object(gate.Gate, "open", lambda g: out.append("open")), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(gate.run_service({}), gate.GATE_TAKEN_EXIT)
+        self.assertEqual(len(out), 1)
+        self.assertIn("4242", out[0])
+
+
+class TheReviveTimer(unittest.TestCase):
+    def test_it_starts_again_the_guard_and_the_gate_after_a_failure(self):
+        from arx.modules import service
+        text = service.revive_unit_text().splitlines()
+        cond = [x for x in text if x.startswith("ExecCondition=")]
+        self.assertEqual(len(cond), 1)
+        self.assertTrue(cond[0].endswith("is-failed -q arx.service arx-gate.service"))
+        starts = [x.split("=", 1)[1] for x in text if x.startswith("ExecStart=")]
+        self.assertEqual([x.lstrip("-").split()[1:] for x in (starts[0], starts[1], starts[3])],
+                         [["reset-failed", "arx-gate.service"], ["reset-failed", "arx.service"],
+                          ["start", "arx.service"]])
+        self.assertEqual([x.startswith("-") for x in starts], [True, False, True, False])
+
+    def test_the_gate_only_if_nothing_is_left_in_its_cgroup(self):
+        """Un gate que negó su parada sigue en su cgroup: arrancar otro solo lo haría salir (76) y dejar la unidad en
+        fallo cada cuarto de hora. Se le quita el fallo y no se arranca otro."""
+        import subprocess
+        from arx.modules import service
+        line = [x for x in service.revive_unit_text().splitlines() if "arx-gate.service'" in x][0]
+        script = line.split(" -c ", 1)[1].strip("'")
+        self.assertIn(service.GATE_CGROUP_PROCS, script)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        procs, calls = os.path.join(d, "cgroup.procs"), os.path.join(d, "calls")
+        fake = os.path.join(d, "systemctl")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {calls}\n')
+        os.chmod(fake, 0o755)
+        run = script.replace(service.GATE_CGROUP_PROCS, procs).replace(script.split("exec ", 1)[1].split()[0], fake)
+        with open(procs, "w") as f:
+            f.write("4242\n")
+        subprocess.run(["/bin/sh", "-c", run], check=False)
+        self.assertFalse(os.path.exists(calls))                  # queda uno: no se arranca otro
+        with open(procs, "w") as f:
+            f.write("")
+        subprocess.run(["/bin/sh", "-c", run], check=False)
+        with open(calls) as f:
+            self.assertEqual(f.read().split(), ["start", "arx-gate.service"])
+
+
+class TheSameVersionAgain(_Env):
+    """Instalar otra vez la versión que ya está pide lo mismo que volver a una anterior: el permiso de una cuenta."""
+
+    def test_the_guard_asks_for_the_permit(self):
+        from arx import __version__
+        from arx.modules import upgrade_permit as up
+        calls = []
+        pol = selfprotect.StopPolicy.__new__(selfprotect.StopPolicy)
+        pol.ask = lambda req, **kw: {}
+        with mock.patch.object(up, "transaction_packages", lambda strict=True: [("/tmp/arx_same.deb", __version__)]), \
+                mock.patch.object(up, "check", lambda what, *a, **k: calls.append(what) or (False, "no")), \
+                mock.patch.object(up, "snap_of", lambda p: None):
+            self.assertEqual(pol._package_without_permit(), "no")
+        self.assertEqual(calls, ["downgrade"])
+
+    def test_the_codes_secrets_stay_with_the_gate(self):
+        from arx import __version__
+        older = "0.1.0"
+        with mock.patch.object(selfprotect, "TOTP_IN_GATE_SINCE", "99.0"):
+            self.assertTrue(selfprotect.totp_back_for(older))
+            self.assertFalse(selfprotect.totp_back_for(__version__))
+
+    def test_the_package_check_treats_it_like_going_back(self):
+        from arx import __version__, accounts
+        from arx.modules import upgrade_permit as up
+        with mock.patch.object(accounts, "governed", lambda: True), \
+                mock.patch.object(accounts, "gate_silent", lambda: False), \
+                mock.patch.object(up, "permitted", lambda *a, **k: None), \
+                mock.patch.object(up, "genuine", lambda *a, **k: self.fail("no es una versión mayor")), \
+                mock.patch.object(up, "_record", lambda *a, **k: None), \
+                mock.patch.object(up, "_say", lambda *a, **k: None):
+            ok, why = up.check("upgrade", __version__)
+        self.assertFalse(ok)
+        self.assertIn("otra vez", why)
+        self.assertIn(f"--to {__version__}", why)
+
+
+
+class ThePackageScripts(unittest.TestCase):
+    """Los scripts del .deb, ejecutados con un systemctl falso y las rutas en un temporal."""
+
+    SYSTEMCTL = """#!/bin/sh
+echo "$*" >> "$FAKE/calls"
+case "$*" in
+  "show -p ActiveState --value arx-gate.service") cat "$FAKE/gate" 2>/dev/null; exit 0 ;;
+  *arx-gate*) exit 0 ;;
+esac
+case "$1" in
+  show) cat "$FAKE/state" ;;
+  stop) echo inactive > "$FAKE/state" ;;
+  start) echo active > "$FAKE/state" ;;
+esac
+exit 0
+"""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "packaging", "build-deb.sh"), encoding="utf-8") as fh:
+            self.build = fh.read()
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.fake, self.bin = os.path.join(self.d, "fake"), os.path.join(self.d, "bin")
+        for sub in ("fake", "bin", "run/systemd/system", "etc/systemd/system/arx-gate.service.d"):
+            os.makedirs(os.path.join(self.d, sub))
+        open(os.path.join(self.d, "etc/systemd/system/arx.service"), "w").close()
+        self.gd = os.path.join(self.d, "etc/systemd/system/arx-gate.service.d/50-arx-protect.conf")
+        open(self.gd, "w").close()
+        for name, text in (("systemctl", self.SYSTEMCTL), ("arx", '#!/bin/sh\nexit 0\n')):
+            with open(os.path.join(self.bin, name), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(self.bin, name), 0o755)
+
+    def put(self, name, value):
+        with open(os.path.join(self.fake, name), "w") as f:
+            f.write(value + "\n")
+
+    def preinst(self, guard, gate):
+        import subprocess
+        self.put("state", guard)
+        self.put("gate", gate)
+        text = self.build.split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF", 1)[0]
+        for prefix in ("/run/", "/etc/", "/var/lib/"):
+            text = text.replace(prefix, self.d + prefix)
+        path = os.path.join(self.d, "preinst")
+        with open(path, "w") as f:
+            f.write(text + "\n")
+        calls = os.path.join(self.fake, "calls")
+        if os.path.exists(calls):
+            os.unlink(calls)
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE": self.fake}
+        r = subprocess.run(["/bin/sh", path, "upgrade", "0.1.2~rc1"], env=env, capture_output=True, text=True)
+        try:
+            with open(calls) as f:
+                return r, f.read().splitlines()
+        except FileNotFoundError:
+            return r, []
+
+    def test_a_protected_gate_without_the_guard_leaving_waits_for_the_window(self):
+        r, calls = self.preinst("inactive", "active")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("open the window first:  sudo arx protect unlock", r.stderr)
+        self.assertTrue(os.path.exists(self.gd))
+        self.assertNotIn("stop arx-gate.service", calls)
+
+    def test_with_the_guard_leaving_for_the_package_the_gate_goes_after_it(self):
+        r, calls = self.preinst("active", "active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.gd))
+        self.assertLess(calls.index("stop arx.service"), calls.index("stop arx-gate.service"))
+
+    def test_a_gate_that_is_not_running_does_not_hold_it(self):
+        r, calls = self.preinst("inactive", "inactive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.gd))
+
+    def test_needrestart_leaves_arxs_units_alone(self):
+        import subprocess
+        perl = shutil.which("perl")
+        if not perl:
+            self.skipTest("sin perl (needrestart lee su configuración con perl)")
+        start = self.build.index('mkdir -p "$PKG/etc/needrestart/conf.d"')
+        end = self.build.index("\n", self.build.index('chmod 0644 "$PKG/etc/needrestart/conf.d/50-arx.conf"'))
+        r = subprocess.run(["/bin/sh", "-c", self.build[start:end]], env={"PKG": self.d, "PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conf = os.path.join(self.d, "etc/needrestart/conf.d/50-arx.conf")
+        units = ("arx.service", "arx-gate.service", "arx-dnsearly.service", "nginx.service", "arx-gate.service.old")
+        # como needrestart: cada clave de override_rc es una expresión que se compara con el nombre de la unidad
+        prog = ('our %nrconf; my $f = shift; do $f; die $@ if $@; for my $u (@ARGV) { my $v = "-"; '
+                'for my $re (keys %{$nrconf{override_rc}}) { $v = $nrconf{override_rc}{$re} if $u =~ /$re/ } '
+                'print "$u=$v\\n" }')
+        r = subprocess.run([perl, "-e", prog, conf, *units], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["arx.service=0", "arx-gate.service=0", "arx-dnsearly.service=0",
+                                                 "nginx.service=-", "arx-gate.service.old=-"])
+
+
+
+class TheSlicesAbove(_Env):
+    """El frenado y los topes de los cgroups de encima de Arx (system.slice)."""
+
+    def cg(self):
+        root = os.path.join(self.d, "cg")
+        sl = os.path.join(root, "system.slice")
+        unit = os.path.join(sl, "arx-gate.service")
+        os.makedirs(unit)
+        for d in (root, sl, unit):
+            open(os.path.join(d, "cgroup.controllers"), "w").close()
+        os.makedirs(os.path.join(self.d, "proc"))
+        with open(os.path.join(self.d, "proc", "cgroup"), "w") as f:
+            f.write("0::/system.slice/arx-gate.service\n")
+        return root, sl, unit
+
+    def events(self, d, high, mx=0):
+        with open(os.path.join(d, "memory.events"), "w") as f:
+            f.write(f"low 0\nhigh {high}\nmax {mx}\noom 0\noom_kill 0\n")
+
+    def test_throttling_from_above_counts(self):
+        from arx.modules import gate
+        root, sl, unit = self.cg()
+        self.events(unit, 0)
+        self.events(sl, 0)
+        before = gate.throttle_mark(root, os.path.join(self.d, "proc"))
+        self.events(sl, 40, 3)
+        self.assertEqual(gate.throttle_mark(root, os.path.join(self.d, "proc")), before + 43)
+
+    def test_what_arx_needs_above(self):
+        from arx.modules import dnsearly, gate, service
+        with mock.patch.object(dnsearly, "UNIT_PATH", os.path.join(self.d, "nada")):
+            floor = selfprotect.arx_floor()
+        self.assertEqual(floor["memory.max"], service.GUARD_LIMITS["memory.max"] + gate.GATE_LIMITS["memory.max"])
+        self.assertEqual(floor["pids.max"], service.GUARD_LIMITS["pids.max"] + gate.GATE_LIMITS["pids.max"])
+        more = selfprotect.arx_floor({"arx-gate.service": {"MemoryMax": "1G"}})
+        self.assertEqual(more["memory.max"] - floor["memory.max"], (1 << 30) - gate.GATE_LIMITS["memory.max"])
+        caps = selfprotect.unit_caps(dnsearly.unit_text("/usr/bin/arx"))
+        self.assertTrue(caps["memory.max"] and caps["pids.max"])
+
+    def test_a_lower_slice_limit_is_put_back_and_its_set_property_drop_in_goes(self):
+        root, sl, unit = self.cg()
+        for name, v in (("memory.high", "8388608"), ("memory.max", "max"), ("pids.max", "100000")):
+            with open(os.path.join(sl, name), "w") as f:
+                f.write(v + "\n")
+        control = os.path.join(self.d, "control")
+        low = os.path.join(control, "system.slice.d", "50-MemoryHigh.conf")
+        other = os.path.join(control, "system.slice.d", "50-CPUWeight.conf")
+        high = os.path.join(control, "system.slice.d", "50-MemoryMax.conf")
+        os.makedirs(os.path.dirname(low))
+        for path, text in ((low, "MemoryHigh=8388608"), (other, "CPUWeight=50"), (high, "MemoryMax=64G")):
+            with open(path, "w") as f:
+                f.write(f"[Slice]\n{text}\n")
+        floor = {"memory.high": 1 << 30, "memory.max": 1 << 30, "pids.max": 320}
+        with mock.patch.object(selfprotect.vitals, "slice_writer", lambda *a, **k: None), \
+                mock.patch.object(selfprotect, "CGROUP_ROOT", root):
+            removed, restored = selfprotect.keep_slices(floor, sl, (control,))
+        self.assertEqual(removed, [low])
+        self.assertTrue(os.path.exists(other) and os.path.exists(high))
+        self.assertEqual(restored, ["system.slice/memory.high=8388608"])
+        with open(os.path.join(sl, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), str(1 << 30))
+
+    def test_the_gate_keeps_the_files_open_and_puts_them_back(self):
+        from arx.modules import gate
+        root, sl, unit = self.cg()
+        for name, v in (("memory.high", "8388608"), ("memory.max", "max"), ("pids.max", "10")):
+            with open(os.path.join(sl, name), "w") as f:
+                f.write(v + "\n")
+        with mock.patch.object(selfprotect, "CGROUP_ROOT", root):
+            held = gate.HeldSliceLimits(sl)
+        self.addCleanup(held.close)
+        self.assertEqual(sorted(n for _s, n in held.fds), ["memory.high", "memory.max", "pids.max"])
+        floor = {"memory.high": 1 << 30, "memory.max": 1 << 30, "pids.max": 320}
+        self.assertEqual(sorted(held.keep(floor)), ["system.slice/memory.high=8388608", "system.slice/pids.max=10"])
+        with open(os.path.join(sl, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), str(1 << 30))
+        self.assertEqual(held.keep(floor, skip={"memory.high"}), [])
+        held.close()
+        self.assertEqual(held.keep(floor), [])
+
+    def test_it_writes_first_and_does_the_expensive_part_after(self):
+        import threading
+        from arx.modules import gate
+        order = []
+        held = gate.HeldSliceLimits("/nonexistent")
+        held.in_unit, held.floor = True, {"memory.high": 1 << 30}
+        held.keep = lambda floor, skip: order.append(("keep", floor)) or ["system.slice/memory.high=8388608"]
+        held.refresh = lambda accepted: order.append(("refresh", accepted))
+        k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[],
+                            auth={})
+        with mock.patch.object(gate, "keep_own_limits", lambda *a, **kw: order.append(("own",)) or []), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.fail("no abre nada en la vuelta")):
+            gate._keep_limits(k, held)
+        self.assertEqual([x[0] for x in order], ["keep", "refresh", "own"])
+        self.assertEqual([e["action"] for e in k.events], ["self_slice_limits_restored"])
+
+    def test_what_kubelet_writes_is_left(self):
+        root, sl, unit = self.cg()
+        with open(os.path.join(sl, "memory.max"), "w") as f:
+            f.write("8388608\n")
+        with mock.patch.object(selfprotect.vitals, "slice_writer", lambda *a, **k: "kubelet"), \
+                mock.patch.object(selfprotect, "CGROUP_ROOT", root):
+            self.assertEqual(selfprotect.keep_slices({"memory.max": 1 << 30}, sl, ()), ([], []))
+
+
+class TheLimitsAnAccountAccepts(_Env):
+    """arx protect limits: una cuenta con «configure» acepta otros topes para una unidad de Arx."""
+
+    def test_what_is_accepted_and_how_it_is_written(self):
+        self.assertIsNone(selfprotect.limits_why({"MemoryMax": "256M", "TasksMax": "infinity"}))
+        for bad in ({"MemoryMax": "8M"}, {"TasksMax": "4"}, {"CPUQuota": "10%"}, {"MemoryMax": "lots"},
+                    {"TasksMax": "64K"}):
+            self.assertTrue(selfprotect.limits_why(bad), bad)
+        a = selfprotect.limits_action("arx-gate.service", {"TasksMax": "128", "MemoryMax": "256M"})
+        b = selfprotect.limits_action("arx-gate.service", {"TasksMax": "128", "MemoryMax": "257M"})
+        from arx import accounts
+        self.assertNotEqual(accounts._slug(a), accounts._slug(b))       # la huella va dentro de lo que se firma
+        self.assertTrue(accounts._slug(a).startswith(selfprotect.USES["limits"]))
+        self.assertEqual(selfprotect.declared_limits({"memory.max": 1, "pids.max": 64}, {"MemoryMax": "256M"}),
+                         {"memory.max": 256 << 20, "pids.max": 64})
+
+    def keeper(self):
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        k.accts = {"accounts": {"ana": {"status": "active"}}}
+        return k
+
+    def grant(self, k, action, perm="configure", full=True):
+        from arx import accounts
+        k.grants["t"] = {"account": "ana", "perm": perm, "op": accounts._slug(action), "full": full, "pid": 500,
+                         "exp": time.time() + 60, "spent": False}
+
+    def test_the_gate_keeps_them_and_opens_a_short_window(self):
+        k = self.keeper()
+        props = {"MemoryMax": "256M"}
+        self.grant(k, selfprotect.limits_action("arx-gate.service", props))
+        with mock.patch.object(k, "_persist_auth", lambda now=False: True):
+            r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, 500)
+        self.assertTrue(r.get("ok"))
+        self.assertEqual(k.auth["unit_limits"], {"arx-gate.service": props})
+        self.assertGreater(k.unlocked_until, time.time())
+        self.assertLessEqual(k.unlocked_until, time.time() + selfprotect.LIMITS_WINDOW_S)
+
+    def test_a_grant_for_other_limits_or_other_permission_does_not_count(self):
+        k = self.keeper()
+        self.grant(k, selfprotect.limits_action("arx-gate.service", {"MemoryMax": "1G"}))
+        r = k._unit_limits({"unit": "arx-gate.service", "set": {"MemoryMax": "256M"}, "grant": "t"}, 500)
+        self.assertEqual(r, {"ok": False, "why": "grant"})
+        self.grant(k, selfprotect.limits_action("arx.service", {"MemoryMax": "256M"}), perm="maintain")
+        r = k._unit_limits({"unit": "arx.service", "set": {"MemoryMax": "256M"}, "grant": "t"}, 500)
+        self.assertEqual(r, {"ok": False, "why": "grant"})
+        r = k._unit_limits({"unit": "sshd.service", "set": {"MemoryMax": "256M"}, "grant": "t"}, 500)
+        self.assertEqual(r, {"ok": False, "why": "limits"})
+        self.assertFalse(k.auth.get("unit_limits"))
+
+    def test_its_drop_in_is_arxs_only_with_that_content(self):
+        accepted = {"arx-gate.service": {"MemoryMax": "256M"}}
+        path = os.path.join(self.d, "60-arx-limits.conf")
+        with open(path, "w") as f:
+            f.write(selfprotect.limits_text(accepted["arx-gate.service"]))
+        self.assertTrue(selfprotect.own_limits_dropin("arx-gate.service", accepted, path))
+        with open(path, "a") as f:
+            f.write("MemoryHigh=8M\n")
+        self.assertFalse(selfprotect.own_limits_dropin("arx-gate.service", accepted, path))
+        self.assertFalse(selfprotect.own_limits_dropin("arx.service", accepted, path))
+        shown = {"DropInPaths": selfprotect.dropin_limits("arx-gate.service")}
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: shown), \
+                mock.patch.object(selfprotect, "own_limits_dropin", lambda unit, acc, path=None: bool(acc)):
+            self.assertEqual(selfprotect.unit_foreign("arx-gate.service", accepted)[0], [])
+            self.assertEqual(selfprotect.unit_foreign("arx-gate.service", {})[0],
+                             [selfprotect.dropin_limits("arx-gate.service")])
+
+    def test_the_gate_keeps_the_accepted_ones(self):
+        import threading
+        from arx.modules import gate
+        got = []
+        k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[],
+                            auth={"unit_limits": {"arx-gate.service": {"MemoryMax": "1G"}}})
+        floors = []
+        with mock.patch.object(gate, "keep_own_limits", lambda limits=None, *a, **kw: got.append(limits) or []), \
+                mock.patch.object(selfprotect, "keep_slices", lambda floor, **kw: floors.append(floor) or
+                                  ([], ["system.slice/memory.high=8388608"])), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx-gate.service"):
+            gate._keep_limits(k)
+        self.assertEqual(got[0]["memory.max"], 1 << 30)
+        self.assertEqual(got[0]["pids.max"], gate.GATE_TASKS_MAX)
+        # y los del slice de encima, con lo que necesita Arx (también con lo aceptado), dicho en crítico
+        self.assertEqual(floors[0], selfprotect.arx_floor({"arx-gate.service": {"MemoryMax": "1G"}}))
+        self.assertEqual([e["action"] for e in k.events], ["self_slice_limits_restored"])
+        f = selfprotect.findings(k.events)
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
+
+    def test_it_waits_until_systemd_wrote_them(self):
+        self.assertTrue(selfprotect._same_limit("max", None))
+        self.assertTrue(selfprotect._same_limit(str((768 << 20) - 4096), 768 << 20))   # en páginas
+        self.assertFalse(selfprotect._same_limit(str(512 << 20), 768 << 20))
+        self.assertEqual(selfprotect.unit_caps("[Service]\nMemoryMax=512M\nTasksMax=64\n")["memory.max"], 512 << 20)
+        unit = os.path.join(self.d, "cg", "arx-gate.service")
+        os.makedirs(unit)
+        with open(os.path.join(unit, "memory.max"), "w") as f:
+            f.write(str(512 << 20))
+        want = {"memory.max": 768 << 20, "memory.high": None, "pids.max": 64}
+        with mock.patch.object(selfprotect, "CGROUP", os.path.dirname(unit)), \
+                mock.patch.object(selfprotect, "expected_limits", lambda u, p: want):
+            self.assertFalse(selfprotect._wait_limits("arx-gate.service", {}, timeout=0.3))
+            with open(os.path.join(unit, "memory.max"), "w") as f:
+                f.write(str(768 << 20))
+            self.assertTrue(selfprotect._wait_limits("arx-gate.service", {}, timeout=0.3))
+
+    def test_the_command_says_what_is_wrong_before_asking(self):
+        from types import SimpleNamespace as NS
+        from arx import accounts
+        out = []
+        with mock.patch.object(selfprotect, "ask_relaying", lambda req, **k: {}), \
+                mock.patch.object(accounts, "authorize_creds", lambda *a, **k: self.fail("no debe pedir la cuenta")), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(selfprotect.limits_cmd(NS(unit="arx-gate", limits=["MemoryMax=8M"], default=False)), 1)
+            self.assertEqual(selfprotect.limits_cmd(NS(unit="arx-gate", limits=["MemoryMax"], default=False)), 1)
+            self.assertEqual(selfprotect.limits_cmd(NS(unit="arx-gate", limits=[], default=False)), 1)
+        self.assertEqual(len(out), 3)
+
+
+class TheGuardWaitsForTheGate(_Env):
+    """Sin respuesta del gate no se sabe si hay una ventana abierta: el guardián no repone ni quita nada ese barrido."""
+
+    def test_nothing_is_touched_or_said(self):
+        on = {"protect": {"enabled": True}}
+        with mock.patch.object(selfprotect, "_in_guard_unit", lambda: True), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: self.fail("no se escribe")), \
+                mock.patch.object(selfprotect, "foreign_dropins", lambda *a, **k: self.fail("no se mira")), \
+                mock.patch.object(selfprotect.os.path, "exists", lambda p: False):
+            self.assertEqual(selfprotect.keep_units(on, None), [])
+            self.assertEqual(selfprotect._keep_dropin(on), [])
+
+    def test_the_set_property_folders_are_looked_at(self):
+        self.assertIn("/etc/systemd/system.control", selfprotect.UNIT_DROPIN_ROOTS)
+        self.assertIn("/run/systemd/system.control", selfprotect.UNIT_DROPIN_ROOTS)
+        self.assertEqual(set(selfprotect.SLICE_CONTROL_ROOTS),
+                         {"/etc/systemd/system.control", "/run/systemd/system.control"})
+
+
+class AGateThatDoesNotAnswer(_Env):
+    def test_alive_in_its_cgroup_it_keeps_its_socket(self):
+        d = tempfile.mkdtemp(prefix="g")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "gate.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)                                     # escucha, pero no contesta
+        self.addCleanup(srv.close)
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 100)):
+            self.assertEqual(selfprotect.other_gate(path, timeout=0.2), 4242)
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: None):
+            self.assertIsNone(selfprotect.other_gate(path, timeout=0.2))   # ya no existe
+
+
+class TheLoopSaysItIsAlive(_Env):
+    def test_each_ping_also_goes_to_the_kernel(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_0112_tmpleak as tl
+        from arx.modules import gate
+        beats = []
+
+        class K:
+            extra_fds = None
+
+            def __init__(self, *a, **k):
+                pass
+
+            def serve(self, *a, **k):
+                return None
+
+            start_follow = sync = close = serve
+
+            def poll(self, *a, **k):
+                return []
+
+            def accept_ok(self):
+                return True
+
+            def alive(self):
+                beats.append(1)
+
+        def loop_once(g):
+            g.stop.set()
+        r = tl._serve(loop_once, patches=[mock.patch.object(selfprotect, "Keeper", K),
+                                          mock.patch.object(gate, "WATCHDOG_PING_S", 0),
+                                          mock.patch.object(gate, "_stop_policy", lambda g, keeper: None),
+                                          mock.patch.object(gate, "_limits_watch", lambda keeper, stop: None)])
+        self.assertIsNone(r["err"])
+        self.assertIn("WATCHDOG=1", r["calls"])
+        self.assertTrue(beats)
+
+
+if __name__ == "__main__":
+    unittest.main()

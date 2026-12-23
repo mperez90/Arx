@@ -47,6 +47,20 @@ DEVICES = ("/dev/tpmrm0", "/dev/tpm0")
 # módulo; ninguna variable de entorno cambia de TPM a Arx fuera de ellas (antes, ARX_TPM_DEVICE)
 TEST_DEVICE: str | None = None
 NEGATIVE_TTL_S = 60.0      # A1: un «no hay TPM» se vuelve a mirar pasado esto (un fallo pasajero no dura todo el proceso)
+# A1: un TPM que no contestó en todo RETRY_BUDGET_S (ocupado, sin sesiones libres) no se vuelve a esperar en cada sellado
+# o apertura durante BUSY_TTL_S: el gate arranca a tiempo, con su estado por comprobar, y lo comprueba después
+BUSY_TTL_S = 20.0
+_busy: dict = {"until": 0.0}
+
+
+def _busy_now() -> bool:
+    import time as _time
+    return _time.monotonic() < _busy["until"]
+
+
+def _mark_busy() -> None:
+    import time as _time
+    _busy["until"] = _time.monotonic() + BUSY_TTL_S
 
 
 class SealUnavailable(ValueError):
@@ -99,9 +113,13 @@ def seal(name: str, data: bytes, pcrs: str | None = None, require_tpm: bool = Fa
     if pcrs is not None and not _PCRS.fullmatch(pcrs):
         raise ValueError("bad pcr list")
     if available():
+        if _busy_now():
+            raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
         try:
             return _seal_tpm(name, bytes(data), [int(x) for x in pcrs.split("+")] if pcrs else [])
         except (OSError, TPMError, ValueError) as e:
+            if not isinstance(e, TPMError) or not e.definitive:
+                _mark_busy()
             raise SealUnavailable(f"the TPM did not seal ({e})"[:200]) from None
     if require_tpm:
         raise SealUnavailable("no TPM now, and what is there was sealed with one")
@@ -116,9 +134,10 @@ def sealed_kind(blob: bytes) -> str | None:
     return None
 
 
-def unseal(name: str, blob: bytes) -> bytes:
+def unseal(name: str, blob: bytes, auth: bytes | None = None) -> bytes:
     """El secreto; ValueError si no abre (otra máquina u otro TPM, otro arranque medido, otro nombre, sobre roto, el
-    TPM borrado)."""
+    TPM borrado). `auth`: el valor de autorización con que se selló, si no es el de ahora (relevo: lo sellado con un
+    tpm-auth.key dejado aparte, para volver a sellarlo con el nuevo)."""
     head, _, body = bytes(blob).partition(b"\n")
     parts = head.split()
     if len(parts) != 2 or parts[0] not in (HEADER, HEADER2) or not _NAME.fullmatch(name):
@@ -130,15 +149,23 @@ def unseal(name: str, blob: bytes) -> bytes:
             raise SealGone("broken plain blob") from None
     if parts != [HEADER2, b"tpm2"]:
         raise SealGone("cannot open this blob here")
+    if _busy_now():
+        raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
     try:
-        return _unseal_tpm(name, body)
-    except (SealGone, SealUnavailable):
+        return _unseal_tpm(name, body, auth=auth)
+    except SealGone:
+        raise
+    except SealUnavailable:
+        _mark_busy()
         raise
     except TPMError as e:
         # A1: solo lo definitivo es «no abre»; lo demás (un aviso que no pasó en el plazo, una respuesta rota) se reintenta
+        if not e.definitive:
+            _mark_busy()
         cls = SealGone if e.definitive else SealUnavailable
         raise cls(f"the TPM2 blob does not open ({e})"[:200]) from None
     except OSError as e:
+        _mark_busy()
         raise SealUnavailable(f"the TPM did not answer ({e})"[:200]) from None
     except (KeyError, TypeError, ValueError, struct.error) as e:
         raise SealGone(f"broken TPM2 blob ({e})"[:200]) from None
@@ -204,6 +231,25 @@ RC_WARN_TRANSIENT = frozenset({0x901, 0x902, 0x903, 0x904, 0x905, 0x906, 0x908, 
 # BAD_AUTH, 0x9A2)
 RC_FMT1_DEFINITIVE = frozenset({0x09D, 0x09F, 0x08B, 0x08E, 0x0A2})
 RETRY_BUDGET_S = 10.0      # un TPM en autoprueba (TESTING) tarda unos segundos al arrancar
+_budget = threading.local()
+_budget_all: dict = {"s": None}
+
+
+def set_budget(seconds: float | None, everywhere: bool = False) -> None:
+    """Lo que espera, como mucho, un comando del TPM en este hilo (None: RETRY_BUDGET_S); con `everywhere`, en todos
+    los hilos del proceso que no pongan el suyo. El gate, ya en marcha, pone menos que su WatchdogSec: un TPM que no
+    contesta no lo deja sin latir, tampoco un hilo que lo espera con el cerrojo del estado cogido (N1)."""
+    if everywhere:
+        _budget_all["s"] = seconds
+    else:
+        _budget.s = seconds
+
+
+def retry_budget() -> float:
+    own = getattr(_budget, "s", None)
+    if own is None:
+        own = _budget_all["s"]
+    return min(own, RETRY_BUDGET_S) if own is not None else RETRY_BUDGET_S
 RETRY_FIRST_S = 0.05
 
 
@@ -357,7 +403,7 @@ class _Tpm:
                 self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
                 return self
             except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
-                if e.errno != errno.EBUSY or waited >= RETRY_BUDGET_S:
+                if e.errno != errno.EBUSY or waited >= retry_budget():
                     raise
             _time.sleep(delay)
             waited += delay
@@ -399,7 +445,7 @@ class _Tpm:
             try:
                 return self._run_once(cc, handles, params, names, session, attrs, pw, out_handles)
             except TPMError as e:
-                if not e.transient or waited >= RETRY_BUDGET_S:
+                if not e.transient or waited >= retry_budget():
                     raise
             _time.sleep(delay)
             waited += delay
@@ -501,8 +547,10 @@ def pcr_policy(bank: int, pcrs: list[int], values: list[bytes], auth_value: bool
 
 
 # Cuarta revisión de L3 (M1): el objeto sellado también pide un valor de autorización (PolicyAuthValue), que vive en
-# un fichero que el LSM de Arx solo deja leer al guardián y al gate (bpflsm: arxfile_program): otro programa que hable
-# con el TPM (systemd-executor, tpm2-abrmd) no abre lo de Arx sin ese valor. Es 0600 de root, como el resto del estado.
+# un fichero que solo lee el gate: lo lista el conjunto fijado (bpflsm: SecretGuard, también con el gate parado) y,
+# mientras el gate corre, arxfile_program. Otro programa que hable con el TPM (systemd-executor, tpm2-abrmd) no abre lo
+# de Arx sin ese valor; lo que el guardián sella (el llavero de los cebos) se lo sella y abre el gate. Es 0600 de root,
+# como el resto del estado.
 AUTH_FILE = "tpm-auth.key"
 
 
@@ -569,15 +617,16 @@ def _seal_tpm(name: str, data: bytes, pcrs: list[int]) -> bytes:
     return HEADER2 + b" tpm2\n" + json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _unseal_tpm(name: str, body: bytes) -> bytes:
+def _unseal_tpm(name: str, body: bytes, auth: bytes | None = None) -> bytes:
     env = json.loads(body.decode("ascii"))
     pcrs = [int(x) for x in env.get("pcrs") or []]
     if any(not 0 <= p < 24 for p in pcrs) or len(pcrs) > 8:
         raise ValueError("bad pcr list")
     bank = int(env.get("bank") or TPM_ALG_SHA256)
     pub, priv = bytes.fromhex(env["pub"]), bytes.fromhex(env["priv"])
-    auth = None
-    if env.get("auth"):
+    if not env.get("auth"):
+        auth = None
+    elif auth is None:
         auth = _auth_value(create=False)
         if auth is None:
             raise SealGone("the TPM authorization value is gone")
@@ -615,6 +664,7 @@ CC_NV_INCREMENT = 0x00000134
 CC_NV_READ = 0x0000014E
 CC_NV_READPUBLIC = 0x00000169
 RC_NV_UNINITIALIZED = 0x014A
+RC_HANDLE = 0x008B          # formato 1, TPM_RC_HANDLE (el número del handle va en los bits 8-11): ese índice no existe
 # TPMA_NV: OWNERWRITE | AUTHWRITE | TPM_NT_COUNTER (1 << 4) | OWNERREAD | AUTHREAD | NO_DA
 NV_COUNTER_ATTRS = 0x00000002 | 0x00000004 | 0x00000010 | 0x00020000 | 0x00040000 | 0x02000000
 NV_INDEX = 0x01005258           # rango del propietario (0x01000000-0x013FFFFF); 5258 = «RX»
@@ -655,7 +705,7 @@ class NVCounter:
             if len(resp) < 10:
                 raise TPMError(-1, "short response")
             _tag, size, rc = struct.unpack(">HII", resp[:10])
-            if rc_warning(rc) not in RC_WARN_TRANSIENT or waited >= RETRY_BUDGET_S:
+            if rc_warning(rc) not in RC_WARN_TRANSIENT or waited >= retry_budget():
                 return rc, resp[10:size]
             _time.sleep(delay)
             waited += delay
@@ -837,6 +887,45 @@ def state_commit(obj: dict) -> None:
         pass
 
 
+def _nv_raw() -> NVCounter:
+    return NVCounter(device=TEST_DEVICE) if TEST_DEVICE else NVCounter()
+
+
+def _nv_seen() -> int | None:
+    """El valor del contador de Arx sin crearlo: 0 si nunca se creó; None si el TPM no contesta ahora. ¿Ya selló Arx en
+    esta máquina?"""
+    c = _nv["counter"] or _nv_raw()   # el que ya usa este proceso, si lo hay
+    if not c.device:
+        return 0                      # sin dispositivo no hay contador que leer (ni que Arx haya podido crear)
+    try:
+        rc, _ = c._xfer(c._cmd(TPM_ST_NO_SESSIONS, CC_NV_READPUBLIC, struct.pack(">I", c.index)))
+        if rc & 0xFF == RC_HANDLE:
+            return 0
+        if rc != 0:
+            return None
+        return c.read()
+    except (OSError, TPMError):
+        return None
+
+
+def state_missing(name: str) -> str:
+    """W5: el veredicto de un estado que no está (el fichero falta o está vacío). Con TPM: su llave sellada al TPM sin el
+    estado, «forged»; sin la llave pero con el contador pasado de cero, «previous» (hubo aquí una instalación de Arx
+    antes, y desde la máquina no se puede comprobar cómo se fue); si no, «empty». Sin TPM, «empty» (lo demás lo decide
+    quien lo abre, con lo que quede en el disco)."""
+    if not available():
+        return "empty"
+    _key, kind = _state_key(name, create=False)
+    if kind == "unavailable":
+        return "unavailable"
+    if kind in ("tpm2", "lost"):
+        return "forged"
+    seen = _nv_seen()
+    if seen is None:
+        return "unavailable"
+    return "previous" if seen > 0 else "empty"
+
+
 def can_verify(name: str) -> bool:
     """¿Hay con qué comprobar un estado sellado con `name` (su llave, del TPM o en claro sin él)? Sin ella, state_open
     da «plain» también a lo que no ha comprobado."""
@@ -851,7 +940,19 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
     body = dict(obj or {})
     seal_ = body.pop("tpm", None)
     if not isinstance(seal_, dict):
-        return ("unsealed" if available() else "plain"), body
+        if not available():
+            return "plain", body
+        # V2: con TPM, un estado sin sello en una máquina que ya selló (su llave está sellada al TPM, o su contador ya
+        # pasó de cero) no es «de antes de sellar»: lo escribió otro. Sin TPM no hay con qué decirlo («plain»)
+        _key, kind = _state_key(name, create=False)
+        if kind == "unavailable":
+            return "unavailable", body
+        if kind in ("tpm2", "lost"):
+            return "forged", body
+        seen = _nv_seen()                # rev-cuentasfix4h (H4): se mira sin crear el contador
+        if seen is None:
+            return "unavailable", body
+        return ("forged" if seen > 0 else "unsealed"), body
     key, kind = _state_key(name, create=False)
     if kind == "unavailable":
         return "unavailable", body   # A1: no se sabe AHORA (el TPM no contesta): ni bueno ni falsificado

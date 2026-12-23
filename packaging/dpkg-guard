@@ -80,7 +80,8 @@ check() {   # $1: un fichero regular; 3 si es un Arx anterior sin permiso
   # tampoco estorba (sería impedir la que lo arregla), salvo que se exija la firma del mantenedor.
   cur=$($T dpkg-query -W -f='${Version}' arx 2>/dev/null) || cur=""
   # 0.1.2 · lim-confianza (L3-5): una versión mayor ya no pasa por serlo cuando este Arx trae una llave de mantenedor:
-  # Arx comprueba en local (sin el gate ni el servicio) que es un paquete que firmó el mantenedor (relsig)
+  # Arx comprueba en local (sin el gate ni el servicio) que es un paquete que firmó el mantenedor (relsig). La misma
+  # versión que la instalada no es mayor: se pregunta, y Arx la trata como una bajada (el permiso de una cuenta)
   higher=0
   if [ -n "$cur" ] && dpkg --compare-versions "$v" gt "$cur" 2>/dev/null; then higher=1; fi
   rc=0

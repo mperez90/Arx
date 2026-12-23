@@ -244,6 +244,7 @@ def patch_tpm(tc, fake: FakeTPM2 | None = None, raw=None) -> FakeTPM2:
               mock.patch.object(T._Tpm, "_raw", (lambda s, cmd: raw(s, cmd)) if raw else (lambda s, cmd: fake.raw(cmd))),
               mock.patch.dict(T._state, {"available": None, "why": None, "at": 0.0}),
               mock.patch.dict(T._keys, {}, clear=True),
+              mock.patch.dict(T._busy, {"until": 0.0}),
               mock.patch.object(T, "RETRY_FIRST_S", 0.001), mock.patch.object(T, "RETRY_BUDGET_S", 0.05)):
         p.start()
         tc.addCleanup(p.stop)

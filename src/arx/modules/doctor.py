@@ -1035,8 +1035,24 @@ def check_tpm(c: dict) -> dict:
                               if st.get("strict") else
                               tr("Arx warns when they open it (with protect.tpm_strict it would deny them): {names}",
                                  names=", ".join(left)[:200]))
+    try:
+        nogen = tpmusers.no_generation()
+    except Exception:  # noqa: BLE001
+        nogen = []
+    if nogen:   # rev-gatepin14 (N2): sin la generación del inodo, lo que no se distingue de un inodo reutilizado no pasa
+        extra += " · " + tr("on its filesystem Arx cannot tell these from a reused inode, so the kernel never lets "
+                            "them open the TPM{strict}: {paths}", paths=", ".join(nogen)[:200],
+                            strict="" if st.get("strict") else tr(" (with protect.tpm_strict)"))
     if st.get("srk"):   # cuarta revisión de L3 (M2): la llave primaria, confiada al primer uso; su huella, a la vista
         extra += " · " + tr("TPM storage key {fpr} (trusted on first use)", fpr=st["srk"])
+    if nogen and st.get("strict"):
+        # rev-gatepin15 (N2-a): con el estricto puesto, esos usuarios del TPM no abren nunca (ZFS, tmpfs, overlayfs):
+        # se dice como aviso, con la salida (quitar el estricto o llevarlos a un sistema de ficheros con generación)
+        return _check("tpm", WARN, tr("with protect.tpm_strict, these TPM users never open the TPM: their filesystem "
+                                     "does not give the inode generation (ZFS, tmpfs, overlayfs): {paths}",
+                                     paths=", ".join(nogen)[:200]) + extra,
+                      tr("turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it "
+                         "(ext4, xfs, btrfs)"))
     if not st["nv"]:
         return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): a restored copy of the gate "
                                      "state is not detected", why=st.get("nv_why") or "?") + extra)
