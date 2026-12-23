@@ -272,8 +272,26 @@ SALT_SIZES = {"sha256": 16, "sha384": 24, "sha512": 32, "sha224": 16,   # RFC 95
               "sha3_256": 16, "sha3_512": 32}
 
 
-def parse_signature(body: bytes) -> Signature:
-    """Una firma v4 (RFC 4880) o v6 (RFC 9580: longitudes de subpaquetes de 4 octetos y una sal antes del material)."""
+def _parse_v3(body: bytes) -> Signature:
+    """Una firma v3 (RFC 4880 §5.2.2), solo RSA: versión, 5 (lo resumido: tipo y hora), tipo, hora, id de quien firma
+    (8), algoritmo, resumen, los 16 bits de delante del resumen y el MPI."""
+    if len(body) < 21 or body[1] != 5:
+        raise Error("bad v3 signature")
+    algo, halgo = body[15], body[16]
+    if algo not in (1, 3):
+        raise Error("v3 signatures: RSA only")
+    sig = Signature(body, 3, body[2], algo, HASHES.get(halgo), 0, created=int.from_bytes(body[3:7], "big"),
+                    issuer_id=body[7:15].hex().upper(), left16=body[17:19])
+    s, _ = _mpi(body, 19)
+    sig.mpis = (s,)
+    return sig
+
+
+def parse_signature(body: bytes, v3: bool = False) -> Signature:
+    """Una firma v4 (RFC 4880) o v6 (RFC 9580: longitudes de subpaquetes de 4 octetos y una sal antes del material).
+    `v3`: también una v3 RSA (las cabeceras de rpm: rpm las acepta, y las firma así, por ejemplo, pkgs.k8s.io)."""
+    if body and body[0] == 3 and v3:
+        return _parse_v3(body)
     if not body or body[0] not in (4, 6):
         raise Error("only v4 and v6 signatures")
     if len(body) < 6:
@@ -345,6 +363,10 @@ def parse_signature(body: bytes) -> Signature:
 
 def _digest(sig: Signature, data: bytes):
     h = hashlib.new(sig.hash)
+    if sig.version == 3:
+        h.update(data)
+        h.update(sig.body[2:7])   # RFC 4880 §5.2.4: tras los datos, el tipo y la hora (lo resumido de una v3)
+        return h.digest()
     if sig.version == 6:
         h.update(sig.salt)        # RFC 9580 §5.2.4: la sal, antes que nada
     h.update(data)
@@ -362,7 +384,8 @@ MIN_DIGEST = {22: 32, 27: 32, 28: 64, 30: 32, 31: 32}
 
 def _check_math(sig: Signature, key: PubKey, data: bytes) -> bool:
     """La matemática de la firma (y nada más: ni tiempos ni capacidades)."""
-    if sig.hash is None or sig.critical_unknown or not sig.mpis or sig.version != key.version:
+    v3_rsa = sig.version == 3 and key.version == 4 and sig.algo in (1, 3)   # una cabecera de rpm, con su llave v4
+    if sig.hash is None or sig.critical_unknown or not sig.mpis or (sig.version != key.version and not v3_rsa):
         return False   # (RFC 9580: una llave v6 firma en v6 y una v4 en v4)
     if hashlib.new(sig.hash).digest_size < MIN_DIGEST.get(sig.algo, 0):
         return False
@@ -662,15 +685,17 @@ MAX_SIGNATURES = 16      # revisión B4: un Release.gpg con miles de firmas no c
 
 
 def verify_bytes(sig_packets: bytes, data: bytes, certs: list[Cert], now: float | None = None,
-                 text: bool = False, alive_at: float | None = None, hashes: set | None = None) -> Verified | None:
+                 text: bool = False, alive_at: float | None = None, hashes: set | None = None,
+                 v3: bool = False) -> Verified | None:
     """La primera firma de `sig_packets` que una llave de `certs` hizo sobre `data`, válida en el momento en que se
     firmó (llave viva, sin revocar, con capacidad de firma) y no del futuro; None si ninguna. `text`: firma en modo
     texto (0x01) sobre el texto ya canónico. `alive_at` (revisión M1, como gpgv para apt): la llave tiene que seguir
     viva y sin revocar también en ese instante (la hora de confianza): una firma con fecha anterior hecha con una llave
-    ya caducada no vale. `hashes`: los algoritmos que anuncia la cabecera «Hash:» (otro no vale)."""
+    ya caducada no vale. `hashes`: los algoritmos que anuncia la cabecera «Hash:» (otro no vale). `v3`: también una
+    firma v3 RSA (solo las cabeceras de rpm)."""
     now = time.time() if now is None else now
     try:
-        sigs = [parse_signature(b) for t, b in packets(sig_packets) if t == 2][:MAX_SIGNATURES]
+        sigs = [parse_signature(b, v3=v3) for t, b in packets(sig_packets) if t == 2][:MAX_SIGNATURES]
     except Error:
         return None
     for sig in sigs:
