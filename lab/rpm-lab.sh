@@ -88,7 +88,9 @@ vb 'arx service install --enforce >/dev/null 2>&1'
 check "arx.service activo" v systemctl is-active -q arx
 check "arx-gate activo" v systemctl is-active -q arx-gate
 sleep 40
-check "doctor sin fallos" vb 'arx doctor >/tmp/arxlab/doctor.txt 2>&1; ! grep -q "✗" /tmp/arxlab/doctor.txt'
+# testigo: doctor terminó (sale con 0 o 1, no con 2 ni con un traceback) y escribió su línea de resumen, con 0 fallos
+check "doctor sin fallos" vb 'arx doctor >/tmp/arxlab/doctor.txt 2>&1; rc=$?
+  [ "$rc" -le 1 ] && grep -qE "[0-9]+ ok · [0-9]+ warning\(s\) · 0 failure\(s\)" /tmp/arxlab/doctor.txt'
 grep_doctor() { vb "grep -q '$1' /tmp/arxlab/doctor.txt"; }
 check "doctor: SELinux enforcing" grep_doctor "SELinux enforcing"
 check "el log de incidentes encadenado e intacto" vb 'arx log verify >/dev/null 2>&1'
