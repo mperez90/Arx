@@ -4457,6 +4457,8 @@ ES = {
         '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
     'the file system does not answer':
         'el sistema de ficheros no contesta',
+    "it has no layers of its own: its files are on the server's disk":
+        'no tiene capas propias: sus ficheros están en el disco del servidor',
     'served by a program (FUSE) or over the network: the gate does not go in':
         'la sirve un programa (FUSE) o la red: el gate no entra',
     '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
@@ -12513,6 +12515,12 @@ ES = {
         "atender las órdenes y al guardián",
     "letting go of an answer that got stuck":
         "soltar una respuesta que se quedó atascada",
+    "looking after its marks":
+        "repasar sus marcas",
+    "The gate goes on deciding with the marks it had, and starts that thread again on its own. A server short of memory, of "
+    "open files or of processor does this; if it was not, look at who touched the gate at that time":
+        "El gate sigue decidiendo con las marcas que tenía, y arranca otra vez ese hilo él solo. Le pasa a un servidor sin "
+        "memoria, sin ficheros abiertos libres o sin procesador; si no era eso, mira quién tocó el gate a esa hora",
     "Arx's gate stopped {what} from {at} to {until}":
         "el gate de Arx dejó de {what} desde las {at} hasta las {until}",
     "Arx's gate has not been {what} since {at}":
