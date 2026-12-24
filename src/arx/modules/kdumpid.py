@@ -460,10 +460,10 @@ def _file_id(fd: int) -> tuple[int, int]:
 class Watch:
     """El grupo de fanotify, su hilo lector (contesta al momento a todos menos al kexec que se comprueba) y el que
     comprueba. `gate` da: `kdump_box()` (lo sellado; None si aún no se sabe, False si no se puede comprobar),
-    `kdump_save(caja)`, `kdump_turn()` (¿queda la vez de este arranque?), `kdump_mark()` (qué se cargó en él: 16 bytes de lo
-    cargado y 16 de la versión de sus paquetes), `kdump_window()` ((cuenta, loginuid, sesión) de la ventana de módulos
-    abierta, o None), `kdump_grant(…)`, `kdump_drop(…)`, `kdump_done(marca)`, `kdump_restart(unidad)`,
-    `kdump_unproven(unidad, pid, paquetes)` y `kdump_event(acción, …)`."""
+    `kdump_save(caja)`, `kdump_left()` (¿queda la vez de este arranque?; None si aún no se sabe), `kdump_mark()` (qué se
+    cargó en él: 16 bytes de lo cargado y 16 de la versión de sus paquetes), `kdump_window()` ((cuenta, loginuid, sesión)
+    de la ventana de módulos abierta, o None), `kdump_grant(…)`, `kdump_drop(…)`, `kdump_done(marca)`,
+    `kdump_restart(unidad)`, `kdump_unproven(unidad, pid, paquetes, motivo)` y `kdump_event(acción, …)`."""
 
     def __init__(self, gate, dirs=WATCH_DIRS):
         self.gate, self.dirs = gate, dirs
@@ -486,6 +486,8 @@ class Watch:
         self.last_written: tuple[str, str] | None = None  # qué pasó con el último initramfs que se escribió
         self.snap: dict | None = None                     # la configuración al abrirse la ventana
         self.ready = threading.Event()                    # ya reconoce al de kdump, también al que estaba en marcha
+        self.ready_at: float | None = None
+        self.retried: int | None = None                   # el kexec por el que ya se reinició su servicio (early)
         self.threads: list[threading.Thread] = []
         self.waiting: dict | None = None                  # los paquetes nuevos que corre kdump, hasta comprobar su firma
         self.refused_pkgs: set[str] = set()               # los que no eran de la distribución: --kdump los acepta también
@@ -720,7 +722,7 @@ class Watch:
             except Exception as e:  # noqa: BLE001
                 vitals.swallowed("kdumpid.Watch._work_loop", e)
             if self.ready.is_set():
-                self.wake.wait(30.0)
+                self.wake.wait(5.0 if (self.waiting or {}).get("early") else 30.0)
             self.wake.clear()
             while not self.stop_ev.is_set():
                 with self.lock:
@@ -737,6 +739,11 @@ class Watch:
                         self._settle(job["key"])
                     elif "fd" in job:
                         os.close(job["fd"])
+            self._is_ready()
+
+    def _is_ready(self) -> None:
+        if not self.ready.is_set():
+            self.ready_at = time.monotonic()
             self.ready.set()
 
     def _already(self) -> None:
@@ -791,9 +798,9 @@ class Watch:
                     return                 # se acabó el plazo: siguió sin identidad
             self.loaded[pid] = {"unit": plan["unit"], "kernel": plan["kernel"], "initrd": plan["initrd"],
                                 "exe": plan["exe"]}
-            self.gate.kdump_grant(pid, start, until, plan["ids"][0], plan["ids"][1], plan["window"])
+            self.gate.kdump_grant(pid, start, until, *plan["ids"], plan["window"], set(self.exes.values()))
             self._settle(job["key"])
-            self.ready.set()
+            self._is_ready()
             try:
                 self._until_done(pid, start, plan)
             finally:
@@ -818,14 +825,15 @@ class Watch:
     def judge(self, pid: int, start: int, leases: list[int]) -> dict:
         """Todo lo que tiene que cumplir ese kexec. Refused con lo primero que falla."""
         window = self.gate.kdump_window()
-        again = not window and not self.gate.kdump_turn()
         links = chain(pid)
         if not links or links[0]["start"] != start or links[0]["id"] not in self.exes:
             raise Refused("gone")
         if _tracer(pid) != 0:
             raise Refused("traced")
         unit, frag = self._unit_of(links)
-        box = self._box(time.monotonic() + HOLD_S)
+        until = time.monotonic() + HOLD_S
+        box = self._box(until)
+        again = not window and not self._left(until)
         conf = self._conf_ok(unit, box, window)
         ok = packaged(_mapped(pid) + [x for ln in links[1:] for x in (ln["exe"], ln["script"]) if x])
         for path, good in ok.items():
@@ -915,21 +923,49 @@ class Watch:
             raise Refused("unsigned", " ".join(sorted(ed)))
         return mark
 
+    def early(self, unit: str, pid: int, code: str | None, since: float) -> bool:
+        """¿El núcleo negó esa carga de kdump porque aquí aún no se podía comprobar? O pasó antes de estar listo (`since`:
+        cuándo se miró la vez anterior), o no dio tiempo. Ni se acepta ni se da por perdida: `_follow` reinicia su
+        servicio cuando ya se puede, una sola vez, y entonces se comprueba entera."""
+        before = code in (None, "gone") and (self.ready_at is None or self.ready_at > since)
+        if not before and (code != "late" or self.retried not in (None, pid)):
+            return False
+        if self.retried is None and self.waiting is None:
+            self.retried = pid
+            self.waiting = {"unit": unit, "pid": pid, "at": time.monotonic(), "pkgs": [], "fixed": {}, "early": True}
+            self.wake.set()
+        return True
+
     def _follow(self) -> None:
-        """Los paquetes recién instalados que corre kdump, hasta saber si son los de la distribución."""
+        """Lo que no se pudo comprobar todavía: los paquetes recién instalados que corre kdump, hasta saber si son los de la
+        distribución, y lo que cargó antes de que se pudiera mirar (early)."""
         wait, box = self.waiting, self.gate.kdump_box()
-        if wait is None or not box:
+        if wait is None:
+            return
+        if wait.get("early"):
+            if self.ready.is_set() and (box is False or (box and self.gate.kdump_left() is not None)):
+                self._restart(wait)
+            elif time.monotonic() - wait["at"] >= PROVE_S:
+                self.waiting = None
+                self.gate.kdump_unproven(wait["unit"], wait["pid"], "", "late")
+            return
+        if not box:
             return
         ed, (bad, unknown) = edition(), trust(ids_of(wait["pkgs"]), box.get("pkgs") or {})
         old = trust(wait["fixed"], box.get("pkgs") or {})
         bad, unknown = bad + old[0], unknown + old[1]
         if (ed is None or (unknown and not bad)) and time.monotonic() - wait["at"] < PROVE_S:
             return
-        self.waiting = None
         if ed is None or bad or unknown:
-            self.gate.kdump_unproven(wait["unit"], wait["pid"], " ".join(bad or unknown or wait["pkgs"]))
+            self.waiting = None
+            self.gate.kdump_unproven(wait["unit"], wait["pid"], " ".join(bad or unknown or wait["pkgs"]), "unsigned")
         else:
-            self.gate.kdump_restart(wait["unit"])
+            self._restart(wait)
+
+    def _restart(self, wait: dict) -> None:
+        self.waiting = None
+        if not self.gate.kdump_restart(wait["unit"]):
+            self.gate.kdump_unproven(wait["unit"], wait["pid"], "", "restart")
 
     def _remember(self, ed: dict | None) -> None:
         """Las versiones con las que cargó, para saber si las siguientes son más nuevas (en el ancla solo cabe su huella)."""
@@ -993,7 +1029,14 @@ class Watch:
             if box:
                 return box
             if time.monotonic() >= until or self.stop_ev.wait(0.5):
-                raise Refused("state")
+                raise Refused("late" if box is None else "state")
+
+    def _left(self, until: float) -> bool:
+        """¿Queda la vez de este arranque? Esperando a que se sepa: al arrancar, el conjunto fijado puede no estar aún."""
+        while (left := self.gate.kdump_left()) is None:
+            if time.monotonic() >= until or self.stop_ev.wait(0.5):
+                raise Refused("late")
+        return left
 
     def _conf_ok(self, unit: str | None, box: dict, window, generators: bool = False) -> set[str]:
         """Lo que no está como lo trajo su paquete, si está avalado (o cambió dentro de la ventana). Refused si no."""

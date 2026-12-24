@@ -405,7 +405,7 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int, win_fd: int |
     que sale de él aunque se mueva de cgroup, cron y at incluidos); un servicio que arranca systemd y lo que pide el
     propio kernel no lo tienen. Se anota todo salvo lo que pide el kernel (sin cgroup de servicio ni sesión). La ventana
     de tu palabra, solo para la sesión que la abrió (`win`). Un kernel para kexec, con BPF_F_KEXEC en el estado, va por
-    su rama (_kexec_branch); con BPF_F_KBOOT, el de volcado va como un módulo: el de un servicio pasa."""
+    su rama (_kexec_branch)."""
     arg = 8 * off["arg"][hook]
     via = 1 if hook == "read" else 2
     lu = off.get("loginuid")
@@ -434,9 +434,7 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int, win_fd: int |
             b.mov_imm(6, 0),
             ("jeq_imm", 9, KIND_MODULE, "who"),
             *_kexec_kind(off),
-            b.ldx_dw(2, 7, 24), b.and_imm(2, BPF_F_KEXEC), ("jeq_imm", 2, 0, "who"),
-            ("jne_imm", 9, KIND_KDUMP, "kexec"),
-            b.ldx_dw(2, 7, 24), b.and_imm(2, BPF_F_KBOOT), ("jeq_imm", 2, 0, "kexec"),
+            b.ldx_dw(2, 7, 24), b.and_imm(2, BPF_F_KEXEC), ("jne_imm", 2, 0, "kexec"),
             "who",
             b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP),     # el cgroup de primer nivel
             ("jeq_imm", 0, 0, "rootcg"),
@@ -475,7 +473,6 @@ BPF_PROG_LOAD = 5
 LOADS_VALUE = 72         # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, tipo|instrucciones<<32, decisión, comm[16]
 LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown"}
 BPF_F_ENFORCE, BPF_F_KEXEC = 2, 4      # del estado: las cargas de BPF se niegan; kexec, con ventana para todos
-BPF_F_KBOOT = 16                       # y el kernel de volcado, todavía no: el servidor acaba de arrancar (set, `boot`)
 LV = -216                # el valor del registro de una carga, en la pila: [LV, LV+72) (debajo de lo de kguard.classify)
 
 
@@ -890,19 +887,15 @@ class ModGuard:
         return list(self.fds)
 
     def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None,
-            now: float | None = None, kexec: bool = False, kdump: bool = False, session=None,
-            boot: bool = False) -> None:
+            now: float | None = None, kexec: bool = False, kdump: bool = False, session=None) -> None:
         """`kexec`: un kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`). `kdump`:
         ¿puede aún el kdump comprobado cargar el suyo sin ventana? (una vez por arranque). `session`: (loginuid, sesión
-        de auditoría) de quien abrió la ventana; sin ella, ninguna sesión carga nada con esa ventana. `boot`: el servidor
-        acaba de arrancar y el gate aún no puede reconocer a su kdump: el kernel de volcado de un servicio pasa; ningún
-        otro."""
+        de auditoría) de quien abrió la ventana; sin ella, ninguna sesión carga nada con esa ventana."""
         self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
         # sin user.slice conocido (0) nada casa con una sesión
-        self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC | (BPF_F_KBOOT if boot else 0) if kexec else 0)) \
-            if self.enforce else 0
+        self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC if kexec else 0)) if self.enforce else 0
         value = struct.pack("<QQQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
                             self.bpf_flags, int(bool(kdump)))
         now = time.monotonic() if now is None else now
@@ -911,7 +904,7 @@ class ModGuard:
         if value == getattr(self, "_state_value", None) and 0 <= now - getattr(self, "_state_at", 0.0) < STATE_EVERY_S:
             return
         b.map_update(self.state_fd, struct.pack("<I", 0), value)
-        self._state_value, self._state_at = value, now
+        self._state_value, self._state_at, self.kdump_left = value, now, bool(kdump)     # lo que ya sabe el núcleo
 
     def _set_window(self, session) -> None:
         """La sesión de la ventana abierta, en el núcleo. Quien no entró por ninguna (sin loginuid) no es una sesión. El
@@ -1068,7 +1061,6 @@ class ModGuard:
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
                         "unit": unit, **({"short": True} if short else {}),
                         **({"typed": self.off.get("kexec") is not None} if (kv & 0xFF) != KIND_MODULE else {}),
-                        **({"boot": True} if d == "allowed" and (kv & 0xFF) == KIND_KDUMP and self.kexec_all else {}),
                         # negado con una ventana abierta: quien cargaba no era de su sesión
                         **({"window": "other"} if d == "denied" and self.unlock_until_ns > time.monotonic_ns() else {}),
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
@@ -1267,11 +1259,8 @@ def findings(events: list[dict]) -> list[dict]:
             boot = _was_kdump(e) and e.get("unit") in ("", "kdump.service", "kdump-tools.service")
             out.append({"sev": "info" if boot else "high", "kind": "kernel_code_load",
                         "detail": tr("{who} loaded {what} from {unit}", who=who, what=what, unit=unit),
-                        "why": tr("the crash kernel is what runs if the server panics; the server was starting, before Arx "
-                                  "could check its kdump. From then on another service needs a window to load one")
-                        if e.get("boot") else
-                        tr("kexec swaps the running kernel for another one without going through the firmware; "
-                           "with self-protection on it needs a window:  arx protect on"),
+                        "why": tr("kexec swaps the running kernel for another one without going through the firmware; "
+                                  "with self-protection on it needs a window:  arx protect on"),
                         "target": {"pid": e.get("pid"), "comm": e.get("comm"), "unit": e.get("unit")},
                         "fp_key": f"kernel_code_unit|{e.get('kind')}|{e.get('comm')}|{e.get('unit')}"})
         elif d == "allowed" and e.get("short"):     # una unidad que nadie instaló (systemd-run): aviso propio
@@ -1321,6 +1310,8 @@ def kdump_why(code: str | None, what: str = "") -> str | None:
         "pending": tr("it runs packages that have just changed; Arx checks them against the distribution's signature and "
                       "then restarts its service"),
         "unsigned": tr("these packages are neither the ones the distribution signed nor accepted: {what}", what=what),
+        "early": tr("Arx was still starting; it restarts its service as soon as it can check what it loads"),
+        "restart": tr("Arx could not have its service restarted"),
         "late": tr("Arx could not finish checking it in time"),
         "gone": tr("it ended before Arx finished checking it"),
         "traced": tr("another process was attached to it"),
@@ -1391,7 +1382,7 @@ def _kexec_finding(e: dict, who: str) -> dict:
         changed = e.get("why_not") in ("initrd", "kernel_changed")
         accept = tr(". If that change is yours, add --kdump to accept the files there are now") \
             if e.get("why_not") in ("initrd", "conf", "state", "unsigned") else ""
-        return {"sev": "crit" if changed else "info" if e.get("why_not") == "pending" else "high",
+        return {"sev": "crit" if changed else "info" if e.get("why_not") in ("pending", "early") else "high",
                 "kind": "kernel_code_denied", "target": target,
                 "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}", who=who,
                              place=place, why=why_not, now=now) if why_not else

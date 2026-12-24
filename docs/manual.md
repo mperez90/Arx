@@ -2581,7 +2581,7 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
-| Loading a kernel for kexec, or a crash kernel (kdump) after boot, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
+| Loading a kernel for kexec, or a crash kernel other than your distribution's kdump, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
 | MSR, I/O ports, PCI, hibernation (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
@@ -3725,11 +3725,11 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    program, the unit and the kernel of their packages, and by the initramfs its own tool generated. It lets it load and
    records it with the unit, the program and the files. In the same boot it can load that same one again, if you restart
    its service, and the one an update of its packages brings: Arx verifies the distribution's signature and, if needed,
-   restarts the service itself. To load a different one, open the window and then `sudo systemctl restart kdump` (RHEL
-   family) or `kdump-tools` (Debian, Ubuntu). If you changed its configuration, generated the initramfs yourself outside
-   a window, or use a kexec or a kernel your distribution does not sign, accept them when you open it:
-   `sudo arx protect modules unlock --kdump`. If it does not let it load, the alert says why, and
-   `sudo arx protect modules` says how it stands.
+   restarts the service itself. It also restarts it if kdump started before Arx could check what it loads. To load a
+   different one, open the window and then `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian,
+   Ubuntu). If you changed its configuration, generated the initramfs yourself outside a window, or use a kexec or a
+   kernel your distribution does not sign, accept them when you open it: `sudo arx protect modules unlock --kdump`. If
+   it does not let it load, the alert says why, and `sudo arx protect modules` says how it stands.
 
    On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
    all until the next reboot, where nothing uses it.
