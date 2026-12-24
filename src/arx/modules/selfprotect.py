@@ -14915,6 +14915,11 @@ def _kdump_event_finding(e: dict) -> dict:
             "fp_key": f"kernel_code_window|left|{at}"}
 
 
+def _tree_mark() -> int:
+    from arx.modules import bpflsm
+    return bpflsm.TREE_MARK
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
@@ -15051,6 +15056,8 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("write over a program that may use the TPM") if e.get("sig") == 247 \
                 else tr("make, in bpffs, something named like the sets that guard those secrets") \
                 if e.get("sig") == 246 \
+                else tr("remove, empty, move or link what is in Arx's own folders or its units") \
+                if e.get("sig") == _tree_mark() \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx's gate makes those sets, and the one there keeps the place while Arx runs") \
@@ -15060,6 +15067,8 @@ def findings(events: list[dict]) -> list[dict]:
                 if e.get("sig") == 248 \
                 else tr("a TPM user is what its signed package installed, unchanged: the package manager replaces it, "
                         "nobody writes over it") if e.get("sig") == 247 \
+                else tr("only Arx's gate and guardian change them, an account's window or the verified package "
+                        "transaction") if e.get("sig") == _tree_mark() \
                 else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "

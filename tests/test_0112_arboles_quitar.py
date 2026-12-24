@@ -246,6 +246,16 @@ class RemovingInTheTrees(_Tree, unittest.TestCase):
         self.assertEqual(self.unlink(vm, self.build(vm, "baseline.json", base=self.state)), "allow")
 
 
+class AnAttemptIsSaidAsItself(unittest.TestCase):
+    def test_its_mark_is_its_own_and_says_what_it_is(self):
+        from arx.modules import selfprotect
+        self.assertEqual(bpflsm.TREE_MARK, 234)
+        f = selfprotect.findings([{"at": 1.0, "action": "self_denied", "sig": bpflsm.TREE_MARK, "sender": 4242,
+                                   "comm": "rm", "uid": 0, "n": 1}])
+        self.assertEqual(f[0]["sev"], "crit")
+        self.assertIn("carpetas propias de Arx", f[0]["detail"])
+
+
 class TheProgramInTheSet(unittest.TestCase):
     def test_its_hooks_links_and_flow(self):
         progs = {p[0]: p for p in bpflsm.SEC_PROGRAMS}

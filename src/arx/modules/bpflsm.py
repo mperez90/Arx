@@ -2781,7 +2781,7 @@ def _tree_allowed_once(m: dict, at: int, yes: str) -> list:
 
 # ── los árboles de Arx: quitar lo que hay dentro ──────────────────────────────────────────────────────────────────────
 TREE_DEPTH = 16              # niveles de directorio que se suben buscando una raíz (lo de Arx está a menos)
-TREE_MARK = 245              # 245 = quitar, vaciar o mover lo de los árboles de Arx (246 es ROOT_MARK)
+TREE_MARK = 234              # 234 = quitar, vaciar o mover lo de los árboles de Arx (235-243: ftguard, tpm y cgroup2)
 TREE_UNIT_PREFIX = 0x787261  # «arx»: los tres primeros bytes de un nombre, leídos como u32 (little-endian)
 _TREE_PREV = -104            # el dentry anterior de la subida: el hijo directo de un directorio de unidades
 _TREE_NAMEP, _TREE_NAME4 = -120, -112
