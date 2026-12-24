@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import glob
 import gzip
+import contextlib
 import hashlib
 import io
 import lzma
@@ -56,6 +57,14 @@ MAX_DATA_UNPACKED = 1024 * 1024 * 1024   # lo que se descomprime de un data.tar 
 ZSTD_WINDOW_LOG = 25    # revisión de L3 (R4): ventana zstd de 32 MiB como mucho (dpkg-deb usa 8 MiB); una «bomba» de
                         # 18 KB con ventana de 256 MiB se llevaba 1,1 GB de memoria
 DOWNLOAD_TIMEOUT_S = 60
+# Un .deb que el espejo no da a Arx (un repositorio con credenciales, como ESM de Ubuntu Pro): lo baja apt, que es el
+# dueño de sus fuentes y de sus credenciales (Arx no las lee), a un directorio temporal de _apt, sin instalar nada
+APT_GET = "/usr/bin/apt-get"
+APT_USER = "_apt"
+APT_TMP = "/var/tmp"                # donde _apt llega (el estado de Arx es solo de root): un directorio propio y suyo
+APT_DL_LIMIT_KBPS = 2048            # ritmo: Acquire::http(s)::Dl-Limit
+APT_DL_TIMEOUT_S = 600
+APT_ERROR_MAX = 160                 # lo que se guarda de por qué no se pudo (pasado por redact)
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _lock = threading.Lock()
 _release_cache: dict = {}
@@ -420,14 +429,95 @@ def deb_records(index_path: str, wanted: set[tuple[str, str, str]], known: set |
     return out
 
 
-def signed_records(certs: list[openpgp.Cert], wanted: set[tuple[str, str, str]], known: set | None = None) -> dict:
+# Los formatos de firma de un índice que Arx no admite: v3 (RFC 4880 §5.2.2, solo por compatibilidad), un resumen
+# débil (MD5, SHA-1, RIPEMD-160) o un algoritmo de llave que no comprueba (DSA, ElGamal)
+_WEAK_HASHES = {1: "MD5", 2: "SHA-1", 3: "RIPEMD-160"}
+_OTHER_ALGOS = {16: "ElGamal", 17: "DSA", 20: "ElGamal"}
+
+
+def signature_format(sig_packets: bytes) -> str | None:
+    """Si TODAS las firmas de `sig_packets` son de un formato que Arx no admite: cuál («v3», «hash:SHA-1»,
+    «algo:DSA»…). None si alguna es de un formato que sí (lo que falle entonces es otra cosa) o si no hay firmas."""
+    found = []
+    try:
+        for t, body in openpgp.packets(sig_packets):
+            if t != 2 or not body:
+                continue
+            if body[0] == 3:
+                found.append("v3")
+            elif body[0] in (4, 6) and len(body) > 3:
+                if body[3] in _WEAK_HASHES:
+                    found.append("hash:" + _WEAK_HASHES[body[3]])
+                elif body[2] in _OTHER_ALGOS:
+                    found.append("algo:" + _OTHER_ALGOS[body[2]])
+                else:
+                    return None
+            else:
+                found.append(f"v{body[0]}")
+    except openpgp.Error:
+        return None
+    return found[0] if found else None
+
+
+def _release_signatures(path: str) -> bytes:
+    """Las firmas de un InRelease (el bloque armado) o del Release.gpg de un Release."""
+    try:
+        if path.endswith("_InRelease"):
+            with open(path, "rb") as fh:
+                raw = fh.read(openpgp.MAX_INPUT + 1)
+            m = re.search(rb"-----BEGIN PGP SIGNATURE-----.*?-----END PGP SIGNATURE-----", raw, re.S)
+            return openpgp.dearmor(m.group(0).decode("ascii", "replace"), "SIGNATURE") if m else b""
+        with open(path + ".gpg", "rb") as fh:
+            sig = fh.read(1 << 20)
+        return openpgp.dearmor(sig.decode("ascii", "replace"), "SIGNATURE") if sig[:5] == b"-----" else sig
+    except (OSError, openpgp.Error, ValueError):
+        return b""
+
+
+def unverified_release(path: str) -> Release | None:
+    """El Release de `path` SIN verificar su firma: solo para saber qué paquetes sirve un índice que no se pudo
+    comprobar (nunca para dar nada por firmado)."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(openpgp.MAX_INPUT + 1)
+        text = openpgp.split_cleartext(raw)[0] if path.endswith("_InRelease") else raw.decode("utf-8", "replace")
+    except (OSError, openpgp.Error, ValueError):
+        return None
+    fields, sums = parse_release(text)
+    return Release(path, os.path.basename(path).rsplit("_", 1)[0] + "_", fields, sums, None)
+
+
+def repo_of(prefix: str) -> str:
+    """El repositorio de un prefijo de lists, como lo escribe la fuente («URI suite»), o el prefijo."""
+    for s in sources():
+        for uri in s.get("uris") or []:
+            for suite in s.get("suites") or []:
+                cands = [uri.rstrip("/") + "/dists/" + suite + "/"]
+                if suite.endswith("/"):   # un repositorio plano («deb URI /»: pkgs.k8s.io)
+                    cands.append(uri.rstrip("/") + "/" + suite.strip("/") + ("/" if suite.strip("/") else ""))
+                if prefix in {uri_to_filename(c) for c in cands}:
+                    return f"{uri.rstrip('/')} {suite}"
+    return prefix
+
+
+def signed_records(certs: list[openpgp.Cert], wanted: set[tuple[str, str, str]], known: set | None = None,
+                   unsupported: dict | None = None) -> dict:
     """{(paquete, arq, versión): [registro con «release» (el prefijo de lists) y «signer»]} de todos los índices
     firmados por `certs`. `known`: los nombres buscados que algún índice firmado trae, en cualquier versión (sin eso no
-    se puede decir «ningún repositorio firmado sirve esta versión»: puede que su repositorio no se pueda comprobar)."""
+    se puede decir «ningún repositorio firmado sirve esta versión»: puede que su repositorio no se pueda comprobar).
+    `unsupported`: {prefijo: {"why", "repo", "pkgs"}} de los índices firmados en un formato que Arx no admite, con lo
+    de `wanted` que sirven (sin dar nada por firmado)."""
     out: dict = {}
     for rp in release_files():
         rel = load_release(rp, certs)
         if rel is None:
+            why = signature_format(_release_signatures(rp)) if unsupported is not None else None
+            if why:
+                raw = unverified_release(rp)
+                served = sorted({k for f, _r in (index_files(raw) if raw else [])
+                                 for k in deb_records(f, wanted, None)})
+                unsupported[raw.prefix if raw else rp] = {"why": why, "repo": repo_of(raw.prefix if raw else rp),
+                                                          "pkgs": [list(k) for k in served]}
             continue
         for f, _relpath in index_files(rel):
             for k, r in deb_records(f, wanted, known).items():
@@ -727,6 +817,92 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
         except OSError:
             pass
     return None
+
+
+def apt_download(pkg: str, version: str, arch: str, want_sha: str, want_size: int, dest: str,
+                 budget: list[int] | None = None, why: list | None = None,
+                 timeout: float | None = None) -> str | None:
+    """El .deb de esa versión, bajado por apt (`apt-get download`, con sus fuentes y sus credenciales: Arx no las ve) a un
+    directorio temporal que escriben sus métodos como _apt; solo queda en `dest` (una copia de root, hecha desde el
+    mismo descriptor con que se comprueba) si su tamaño y su sha256 son los firmados. Con tope de tamaño (el firmado y
+    `budget`) y de ritmo (APT_DL_LIMIT_KBPS). `why`: [por qué no], ya pasado por redact (la salida de apt puede llevar
+    una URL con credenciales). En el slice de mantenimiento (runcmd, via «maintenance»: ni la memoria ni la CPU del
+    guardián). `timeout`: lo que le queda a la pasada (como mucho APT_DL_TIMEOUT_S)."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    from arx import runcmd
+
+    def fail(reason: str) -> None:
+        if why is not None:
+            from arx import redact
+            why[:] = [redact.scrub(" ".join(str(reason).split()))[:APT_ERROR_MAX]]
+        return None
+    if want_size > MAX_DEB or (budget is not None and want_size > budget[0]):
+        return fail("over the download budget")
+    if not os.access(APT_GET, os.X_OK):
+        return fail("no apt-get")
+    try:
+        tmp = tempfile.mkdtemp(prefix="arx-apt-", dir=APT_TMP)
+    except OSError as e:
+        return fail(f"temporary directory: {e.strerror or e}")
+    try:
+        try:
+            import pwd
+            os.chown(tmp, pwd.getpwnam(APT_USER).pw_uid, 0)   # sus métodos (http, https) escriben ahí como _apt
+        except (KeyError, OSError, ImportError):
+            pass
+        os.chmod(tmp, 0o700)
+        limit = str(APT_DL_LIMIT_KBPS)
+        cmd = [APT_GET, "-q", "-o", f"Acquire::http::Dl-Limit={limit}", "-o", f"Acquire::https::Dl-Limit={limit}",
+               "-o", f"APT::Sandbox::User={APT_USER}", "download",
+               f"{pkg}={version}" if arch == "all" else f"{pkg}:{arch}={version}"]
+        limit_s = APT_DL_TIMEOUT_S if timeout is None else max(1.0, min(float(timeout), APT_DL_TIMEOUT_S))
+        try:
+            r = runcmd.run(cmd, cwd=tmp, capture_output=True, timeout=limit_s, stdin=subprocess.DEVNULL,
+                           env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}, via="maintenance")
+        except (OSError, subprocess.SubprocessError) as e:
+            return fail(f"apt-get: {type(e).__name__}")
+        got = [n for n in os.listdir(tmp) if n.endswith(".deb")]
+        if r.returncode != 0 or len(got) != 1:
+            err = [ln for ln in r.stderr.decode("utf-8", "replace").split("\n") if ln.strip()]
+            return fail(f"apt-get {r.returncode}: {(err[-1] if err else '')}")
+        try:
+            fd = os.open(os.path.join(tmp, got[0]), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError as e:
+            return fail(f"the .deb: {e.strerror or e}")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size != want_size:
+                return fail("not the signed size")
+            if budget is not None:
+                budget[0] -= st.st_size
+            part = dest + ".part"
+            h, n = hashlib.sha256(), 0
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(part)                 # el de un corte de antes
+                with open(part, "wb", opener=lambda p, f: os.open(p, f | os.O_EXCL, 0o600)) as out:
+                    while chunk := os.read(fd, 1 << 20):
+                        n += len(chunk)
+                        if n > want_size:
+                            break
+                        h.update(chunk)
+                        out.write(chunk)
+                if n != want_size or h.hexdigest() != want_sha:
+                    os.unlink(part)
+                    return fail("not the signed sha256")
+                os.replace(part, dest)
+            except OSError as e:                    # el disco lleno, un .part que no se deja quitar
+                with contextlib.suppress(OSError):
+                    os.unlink(part)
+                return fail(f"the copy: {e.strerror or e}")
+            return dest
+        finally:
+            os.close(fd)
+    finally:
+        shutil.rmtree(tmp, True)
 
 
 def release_urls(prefix: str) -> list[str]:
