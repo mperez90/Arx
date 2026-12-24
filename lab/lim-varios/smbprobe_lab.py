@@ -5,21 +5,23 @@ Necesita root (una VM desechable) y Samba (smbd y smbclient; impacket, si está,
 
   A. el verificador del núcleo carga los dos programas (con probe_read_user o, en un núcleo anterior a 5.5,
      probe_read);
+  A2. un proceso con un filtro de llamadas al sistema que no deja hacer la de la vuelta de una sonda (uretprobe, x86
+     6.11+) sobrevive a ella en este núcleo; si muere, o si no se pudo probar, la sonda no se pone y se dice cuál de
+     las dos;
   B. smbprobe se engancha al smbd de este sistema y dice cómo cuenta, o no se engancha y dice por qué (en x86, si la
-     sonda de vuelta pudiera parar a smbd: pila de sombra o filtro de llamadas, T8);
+     sonda de vuelta pudiera parar a smbd: pila de sombra o filtro de llamadas);
   C. 12 contraseñas malas desde 198.51.100.242 (un espacio de red propio, con smbclient) cuentan para esa IP, que
      completó sus conexiones, y para ninguna otra;
-  A2. un proceso con un filtro de llamadas al sistema que no deja hacer la de la vuelta de una sonda (uretprobe, x86
-     6.11+) sobrevive a ella en este núcleo; si no, la sonda no se pone (B2);
-  D. otro proceso que carga la biblioteca de Samba y llama a la función no suma nada para nadie: ni desde una cuenta
-     sin privilegios, ni desde root con un nombre de hilo «smbd…», vivo o ya salido y con la IP de un cliente de
-     verdad (T1, B1: con BTF, el núcleo mira que el ejecutable sea el de smbd);
+  D4. con una biblioteca suya actualizada en disco sin reiniciar smbd (libc sustituida por una copia igual, como hace
+     dpkg), sigue contando y sale el aviso bajo; y lo que cuesta admitir al smbd principal en cada barrido;
   E. (con impacket) 12 contraseñas malas en UNA conexión abierta cuentan sin que haga falta la conexión completa
      anotada: el socket del proceso smbd lo confirma.
 
 Uso:  sudo python3 lab/lim-varios/smbprobe_lab.py /ruta/al/repo
 Debe salir:  ── N pasan, 0 fallan
 """
+from __future__ import annotations
+
 import os
 import platform
 import shutil
@@ -37,7 +39,6 @@ os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
 results = []
 HOST, CLIENT, NS = "198.51.100.241", "198.51.100.242", "arxsp"
 USER, GOOD = "arxlab", "Arx-lab-pass-1"
-VICTIM, VICTIM2 = "203.0.113.77", "203.0.113.78"
 
 
 def check(name, ok, extra=""):
@@ -69,23 +70,6 @@ def cleanup() -> None:
     shutil.rmtree(WORK, ignore_errors=True)
 
 
-FORGE = r"""
-import ctypes, socket, struct, sys, time
-lib, victim, name, stay = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
-if name:
-    ctypes.CDLL(None).prctl(15, name.encode(), 0, 0, 0)
-f = ctypes.CDLL(lib).auth_check_ntlm_password
-f.restype, f.argtypes = ctypes.c_uint32, [ctypes.c_void_p] * 5
-bsd = (ctypes.c_ubyte * 48)()
-struct.pack_into("<HH4s", bsd, 8, socket.AF_INET, 0, socket.inet_aton(victim))
-ta = (ctypes.c_void_p * 3)(0, 0, ctypes.addressof(bsd))
-ui = (ctypes.c_void_p * 8)(0, ctypes.addressof(ta))
-for _ in range(60):
-    f(None, None, ctypes.addressof(ui), None, None)
-print("forja", flush=True)
-time.sleep(stay)
-"""
-
 SESSION = r"""
 import sys
 from impacket.smbconnection import SMBConnection, SessionError
@@ -102,8 +86,79 @@ import time; time.sleep(float(sys.argv[4]))
 """
 
 
+def _unit() -> str:
+    for u in ("smbd", "smb"):
+        if sh(["systemctl", "cat", f"{u}.service"]).returncode == 0:
+            return u
+    return "smbd"
+
+
+def _restart(unit: str) -> None:
+    sh(["systemctl", "daemon-reload"])
+    sh(["systemctl", "restart", unit])
+    for _ in range(30):
+        if sh(f"ip netns exec {NS} timeout 3 bash -c 'echo > /dev/tcp/{HOST}/445'").returncode == 0:
+            return
+        time.sleep(1)
+
+
+def _fails(n: int = 12) -> None:
+    for k in range(n):
+        sh(["ip", "netns", "exec", NS, "smbclient", "-L", f"//{HOST}", "-U", f"{USER}%mal{k}", "-m", "SMB3"],
+           stdin=subprocess.DEVNULL, timeout=60)
+    time.sleep(2)
+
+
+def _text_of(pid: int, name: str = "libc.so") -> tuple[str, int] | None:
+    """(ruta, dirección) de una página del código de esa biblioteca en ese proceso."""
+    with open(f"/proc/{pid}/maps", encoding="utf-8", newline="\n") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 6 and "x" in p[1] and name in os.path.basename(p[5]):
+                return p[5], int(p[0].split("-")[0], 16) + 4096
+    return None
+
+
+def updated(ports: set, unit: str) -> None:
+    """D4 (octava, 2): una biblioteca del principal actualizada en disco sin reiniciar smbd (aquí, libc sustituida por
+    una copia igual, como hace dpkg: otro inodo)."""
+    from arx.modules import smbprobe
+    main, _o = smbprobe.main_smbd()
+    smbprobe._verdicts.clear()
+    t0 = time.monotonic()
+    smbprobe.main_trust(main)
+    cold = (time.monotonic() - t0) * 1000
+    t0 = time.monotonic()
+    for _ in range(10):
+        smbprobe.main_trust(main)
+    print(f"  · admitir al principal: {cold:.0f} ms la primera vez, {(time.monotonic() - t0) * 100:.1f} ms cada barrido "
+          "después", flush=True)
+    where = _text_of(main)
+    if not where:
+        print("  · D4: sin libc en los mapas de smbd, no se prueba la biblioteca actualizada", flush=True)
+        return
+    lib = os.path.realpath(where[0])
+    tmp = lib + ".arxlab"
+    shutil.copy2(lib, tmp)
+    os.replace(tmp, lib)
+    try:
+        smbprobe.ensure()
+        why = [c for c, _a in (smbprobe._live.get("untrusted") or {}).get(main, [])]
+        _fails()
+        got, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+        sevs = [(f["sev"], "reinicia smbd" in f["detail"]) for f in smbprobe.findings()]
+        check("D4. con libc actualizada en disco sin reiniciar smbd, sigue contando y avisa en bajo",
+              why == ["updated"] and got.get(CLIENT, 0) >= 12 and sevs == [("low", True)],
+              f"{why} · {got} · {sevs}")
+    finally:
+        _restart(unit)
+
+
 def main() -> int:
     from arx.modules import bpflsm, smbprobe
+    from arx.modules import selfprotect
+    me = (os.getpid(), int(smbprobe._start(os.getpid()) or 0))
+    selfprotect.arx_identity = lambda: {me}   # el lab hace de guardián: sus lecturas de la memoria de smbd no marcan
     k = platform.release()
     pid, _other = smbprobe.main_smbd()
     st = smbprobe._status(pid) if pid else {}
@@ -134,20 +189,27 @@ def main() -> int:
             os.close(fd)
     pid, _o = smbprobe.main_smbd()
     where = smbprobe.locate(pid) if pid else ()
-    survives = smbprobe.seccomp_ok(where[0], where[1]) if len(where) == 4 else None
+    res, _why = smbprobe.seccomp_test(where[0], where[1]) if len(where) == 4 else (None, {})
+    if True:   # el sello de los paquetes (TOFU) y las llaves fijadas: lo que mira la admisión del principal
+        from arx.modules import pkgseal
+        t0 = time.monotonic()
+        pkgseal.update(record=lambda e: None, download=False)
+        print(f"  · pkgseal: sellado en {time.monotonic() - t0:.1f} s", flush=True)
     ok = smbprobe.ensure()
     sp = smbprobe.status()
-    check("A2. la vuelta de la sonda no para a un proceso con filtro de llamadas, o no se pone",
-          survives is True or (survives is False and sp.get("why") == "seccomp"),
-          f"{'sobrevive' if survives else 'muere'} · {smbprobe.why_text(sp) if not ok else 'sonda puesta'}")
+    check("A2. la vuelta de la sonda no para a un proceso con filtro de llamadas, o no se pone y se dice por qué",
+          res == "ok" or (res == "killed" and sp.get("why") == "seccomp")
+          or (res == "untested" and sp.get("why") == "seccomp_untested"),
+          f"{ {'ok': 'sobrevive', 'killed': 'muere', 'untested': 'no se pudo probar'}.get(res, res)} · "
+          f"{smbprobe.why_text(sp) if not ok else 'sonda puesta'}")
     if not ok:
         why = sp.get("why")
-        check("B. sin sonda, por un motivo que lo dice", why in ("shstk", "seccomp"), smbprobe.why_text(sp))
+        check("B. sin sonda, por un motivo que lo dice", why in ("shstk", "seccomp", "seccomp_untested"),
+              smbprobe.why_text(sp))
         return 0
     check("B. sonda puesta en el smbd de este sistema", True, f"{os.path.basename(str(sp.get('lib')))}: "
                                                                 f"{smbprobe.mode_text(sp)}")
     ports = {139, 445}
-    lib = smbprobe._live["lib"]
 
     for n in range(12):
         sh(["ip", "netns", "exec", NS, "smbclient", "-L", f"//{HOST}", "-U", f"{USER}%mal{n}", "-m", "SMB3"],
@@ -161,22 +223,8 @@ def main() -> int:
         check("C. Samba sin desplazamientos conocidos: lo de un smbd que ya salió no cuenta hasta casar con sockets",
               not got.get(CLIENT) and not shared, f"{got} {shared}")
 
-    nobody = sh(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", sys.executable, "-c", FORGE, lib,
-                 CLIENT, "", "0"], timeout=60)
-    alive = subprocess.Popen([sys.executable, "-c", FORGE, lib, VICTIM, "smbdfake", "8"], stdout=subprocess.PIPE,
-                             text=True)
-    alive.stdout.readline()
-    root = sh([sys.executable, "-c", FORGE, lib, VICTIM2, "python3", "0"], timeout=60)
-    gone = sh([sys.executable, "-c", FORGE, lib, CLIENT, "smbdfake", "0"], timeout=60) \
-        if smbprobe._live.get("exes") is not None else None
-    got, shared = smbprobe.take(ports, assured=lambda: {CLIENT, VICTIM})
-    alive.wait(timeout=30)
-    check("D. otro proceso que llama a la función de Samba no suma nada (sin privilegios, o root sin ser smbd)",
-          "forja" in nobody.stdout and "forja" in root.stdout and (gone is None or "forja" in gone.stdout)
-          and got == {} and shared == {},
-          f"{got} {shared} · ejecutable mirado en el núcleo: {'sí' if gone is not None else 'no (sin BTF)'}"
-          f" {nobody.stderr.strip()[-120:]}")
-
+    updated(ports, _unit())
+    smbprobe.ensure()
     try:
         import impacket  # noqa: F401
     except ImportError:

@@ -76,7 +76,7 @@ def peer_pidfd(conn: socket.socket, pid: int | None) -> tuple[int | None, str | 
 def pidfd_pid(pidfd: int) -> int | None:
     """El pid del proceso de ese pidfd (su fdinfo); None si ya salió (-1) o no se puede leer."""
     try:
-        with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Pid:"):
                     v = int(line.split()[1])
@@ -152,7 +152,7 @@ def diag_peer(ino: int, ck: int, timeout: float = DIAG_TIMEOUT_S) -> int | None:
 def _cloexec(pid: int, fd: int) -> bool | None:
     """¿Ese descriptor del proceso lleva close-on-exec? (su fdinfo; None si no se puede leer)."""
     try:
-        with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("flags:"):
                     return bool(int(line.split()[1], 8) & O_CLOEXEC_FLAG)

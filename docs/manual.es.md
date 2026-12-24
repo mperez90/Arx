@@ -431,11 +431,16 @@ arx --version
 
 ## 5. Primera vez: setup, recon, learn, guard
 
-El ciclo de vida de Arx son cuatro pasos:
+`arx setup` es el único paso que tienes que ejecutar. Si contestas que sí a su última pregunta, «¿Empezar a proteger
+ya?», comprueba el servidor, instala el servicio, y desde entonces el servicio vigila y aprende solo y sella la línea
+base cuando está madura. El resto de esta sección explica cada parte, para cuando quieras mirarla o hacerla a mano:
 
 ```
 setup  →  recon  →  learn  →  guard
 ```
+
+Con el servicio de guardia, no ejecutes además `arx learn` ni `arx guard` en una terminal: `sudo arx status` enseña lo
+que ve y cómo va el aprendizaje, y `sudo arx doctor`, si todo funciona.
 
 ### 5.1 `arx setup`: la configuración, pregunta a pregunta
 
@@ -471,10 +476,10 @@ Language / Idioma (en/es) [es]:
 ```
 
 Para cada proveedor que quieras, pega su clave de API; Enter lo omite. Tras una clave, Arx pregunta qué
-modelo usar, con uno por defecto (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3`). El orden es el orden
+modelo usar, con uno por defecto (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3.1-pro`). El orden es el orden
 de respaldo: si el primero no contesta, Arx pregunta al siguiente. Las claves se guardan en
-`/etc/arx/secrets.json` (0600, solo root). Si los omites todos, Arx dice `⚠ Sin proveedores` y defiende
-exactamente igual: los hallazgos no se explican en lenguaje claro, y las decisiones que usarían el
+`/etc/arx/secrets.json` (0600, solo root). Si los omites todos, Arx defiende exactamente igual, y
+lo dice: los hallazgos no se explican en lenguaje claro, y las decisiones que usarían el
 modelo te esperan a ti.
 
 Las claves también pueden venir del entorno en vez del fichero: `ARX_OPENAI_API_KEY`,
@@ -503,6 +508,11 @@ todas). Este paso crea la primera, la del **superadmin**: la persona responsable
 4. **Las 12 palabras de recuperación.** Arx las muestra una sola vez, numeradas, y después pide dos de ellas al azar
    para comprobar que las apuntaste. Guárdalas en papel, fuera del servidor. Con ellas (y root en este servidor)
    puedes volver a entrar si pierdes el teléfono o el ordenador.
+5. **La primera llave.** En una instalación nueva, lo crítico (cambiar la configuración, gestionar cuentas, abrir la
+   autoprotección, quitar Arx o volver a una versión anterior) pide además la firma de una **llave**: una llave física
+   FIDO2 o un fichero de llave SSH con contraseña. El asistente te lo recuerda al final; dala de alta en ese momento con
+   `sudo arx account key add` (sección 7.12). Mientras el superadmin no tenga una, esos cambios esperan. Para no usar
+   llaves, contesta una instalación desatendida con `"require_key": false`.
 
 El asistente no termina sin el superadmin. En un servidor que ya tiene cuentas, este paso solo dice quién es el
 superadmin. En un servidor instalado antes de 0.1.0 que todavía usa la palabra de autorización, la palabra se pide una
@@ -576,9 +586,10 @@ quien nunca ha usado Telegram.
 ```
 7) Respuesta automática  (lo inequívoco siempre se contiene; esto es para lo que solo es nuevo)
    Ante un escaneo: block (cortar la IP) o tarpit (estrangularla: útil si la IP puede ser compartida) [block]:
-   Si el modelo confirma como amenaza un acceso desconocido, Arx puede bloquear esa cuenta y
-   cerrar sus sesiones sin esperarte, y te avisa con todo el contexto. Nunca toca root,
-   cuentas de sistema ni la última cuenta de administración.
+   Una cuenta se juzga por lo que hace después de entrar. Una intrusión que confirman las reglas se contiene
+   en el acto, con o sin modelo. El operador IA también puede bloquear una cuenta cuya sesión
+   se comporta como un intruso, dentro de sus niveles de autonomía. Nunca root, las cuentas de sistema ni la
+   última cuenta de administración; siempre con un botón para desbloquear.
    ¿Permitirlo? (s/n) [s]:
 ```
 
@@ -605,6 +616,26 @@ quien nunca ha usado Telegram.
    ¿Te unes? (s/n) [n]:
 ```
 
+Con un modelo configurado, pregunta también si te unes a la red de Arx (sección 11.4.1), por defecto no.
+
+**Paso 9: vulnerabilidades conocidas** (por defecto sí). Cada día Arx compara lo que hay instalado con listas públicas; no
+se les envía nada de este servidor. Con un modelo configurado, ofrece una primera revisión de seguridad ahora: lee,
+propone arreglos y no cambia nada.
+
+```
+9) Vulnerabilidades conocidas  (listas públicas: OSV de tu distribución, CISA KEV, EPSS; no se les envía nada de este servidor)
+   ¿Comprobar cada día lo que hay instalado aquí? (s/n) [s]:
+   ¿Revisión de seguridad de este servidor con tu modelo ahora? Lee las vulnerabilidades, lo expuesto y lo que se filtra, y propone arreglos; no cambia nada (s/n) [s]:
+```
+
+**Paso 10: protección desde ya** (como root, en un servidor con systemd). Si contestas que sí, Arx comprueba primero que
+el servidor no esté ya comprometido (sección 5.1.1) e instala el servicio, que vigila y aprende a la vez.
+
+```
+10) Protección desde ya  (primero se comprueba que este servidor no esté ya comprometido; después Arx lo vigila y lo aprende a la vez, y sella la línea base por sí solo)
+   ¿Empezar a proteger ya? (s/n) [s]:
+```
+
 Al final:
 
 ```
@@ -612,8 +643,14 @@ Al final:
     /etc/arx/config.json  (0600)
     /etc/arx/secrets.json  (0600)
 
-Siguiente paso:  arx recon
+Arx vigila este servidor desde ya: lo inequívoco (una intrusión, un ransomware, una reverse shell, la fuerza bruta) ya se contiene, mientras aprende lo normal de aquí. Míralo:  arx status
+
+Falta una cosa: la primera llave de ana. La configuración, las cuentas y abrir la autoprotección piden su firma, así que dala de alta ya (una llave FIDO2, o un fichero de llave con contraseña):  sudo arx account key add
 ```
+
+Si contestaste que no en el paso 10, te dice cómo instalar el servicio (`sudo arx service install`). Si el servicio ya
+estaba de guardia, te dice que lo que cambiaste vale al reiniciarlo, con la orden para hacerlo (con la autoprotección
+encendida, antes va `sudo arx protect unlock`).
 
 Ver la configuración actual, con los secretos tapados:
 
@@ -1011,13 +1048,17 @@ consola); mantener y hacer permanente endurecen, así que no piden código; leva
 del cortafuegos no le devuelve el canal: Arx lo repone. El origen de una fuerza bruta es distinto: su bloqueo sigue
 caducando (una dirección cambia de manos), y crece si vuelve.
 
-### 7.5 `arx unblock`: levantar un bloqueo antes de tiempo
+### 7.5 `arx block` y `arx unblock`: bloquear una dirección ya, o levantar un bloqueo antes de tiempo
 
 ```bash
+sudo arx block <ip>            # bloquear una dirección ya (60 minutos; sin pedir cuenta: endurece)
 sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
 sudo arx unblock <ip|id>       # levantar uno ya (pide tu cuenta)
 sudo arx unblock <red>         # levantar el freno de una red entera (como 2001:db8:1:2::/64)
 ```
+
+`arx block` es la misma acción que el botón **Bloquear el origen** de un aviso, con las mismas salvaguardas: nunca bloquea
+las direcciones de este servidor, aquella desde la que estás conectado ni una que marcaste fuera de límites.
 
 Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los 60 minutos, o a los
 30 si es una inundación. Un origen que vuelve se bloquea otra vez solo, cada vez más tiempo: 1 hora, 6 horas, 24 horas y
@@ -1378,7 +1419,7 @@ Las claves:
 | `pkgseal.snapshot` | true / false | false | comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), que ven entonces qué versiones tiene este servidor |
 | `ports.bind_trace` | on / off | on | ver en el núcleo qué programa abre cada puerto en escucha |
 | `protect.tpm_strict` | true / false | false | el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM; apagado, se avisa (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs): esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar y verificado contra su repositorio firmado (con apt, cuando alguien con cuenta acepta la llave de pkgs.k8s.io; con dnf, cuando alguien con cuenta acepta la llave que dnf importó de pkgs.k8s.io), que dice usar cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs), para una unidad de Arx instalada antes de `arx.slice` que aún corre en `system.slice` hasta que vuelve a arrancar: esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar y verificado contra su repositorio firmado (con apt, cuando alguien con cuenta acepta la llave de pkgs.k8s.io; con dnf, cuando alguien con cuenta acepta la llave que dnf importó de pkgs.k8s.io), que dice usar cgroupfs |
 | `public_ports` | puerto, puerto… | — | puertos públicos: un escaneo nunca corta las conexiones nuevas hacia ellos (los que alcanzan muchas redes se descubren solos) |
 | `ransomware.canaries` | true / false | true | ficheros cebo que un cifrador encuentra primero |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | como mucho, cuántos directorios reciben un cebo |
@@ -2600,15 +2641,53 @@ hay nada que clasificar. Docker dentro de un contenedor: su propio runc se exime
 imagen (no está en la capa escribible de su overlay); uno cambiado no se exime y `arx status` lo dice.
 
 **Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
-documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar o truncar como mucho `budget`
-ficheros cada `window_s` segundos dentro de cada árbol; pasado eso recibe EPERM hasta que pase la ventana, y una alerta
-alta dice quién y dónde. Solo cuenta lo que destruye: ficheros con datos que no se escribieron en los últimos 10 minutos
-(los temporales y los nuevos no), y un gestor de paquetes verificado no cuenta. Un directorio del sistema (`/etc`,
-`/usr`, `/var/log`…) no se toma como árbol. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
+documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar, truncar o escribir como
+mucho su presupuesto de ficheros cada `window_s` segundos dentro de cada árbol (cada fichero, una vez por ventana, al
+escribirlo); pasado eso recibe EPERM hasta que pase la ventana, y una alerta alta dice quién y dónde, hasta dónde llegó y
+la orden exacta para fijar el presupuesto de ese árbol. Una sesión con la ventana de una cuenta de Arx abierta (`sudo arx
+protect unlock`) no se frena: lo que cambia se sigue contando y, al cerrarse la ventana, un aviso bajo dice cuántos
+ficheros tocó en cada árbol. Una carpeta (o un
+enlace duro de un fichero) de dentro de un árbol solo sale de él desde la sesión que abrió una ventana con una cuenta de Arx (`sudo arx protect
+unlock`): cuenta uno y se avisa; si no, el movimiento recibe EPERM y un aviso dice cómo hacerlo. Moverla a otro sitio del
+mismo árbol cuenta uno, y una carpeta creada en los últimos 10 minutos (un archivo desempaquetado, por ejemplo) se mueve
+sin más. Solo cuenta lo que destruye:
+ficheros con datos que no se crearon en los últimos 10 minutos, también el que un renombre sustituye (los temporales y
+los nuevos no, tampoco los hechos con `O_TMPFILE`), y un gestor de paquetes verificado no cuenta. Un directorio del
+sistema (`/etc`, `/usr`, `/var/log`…) no se toma como árbol.
+
+Escribir por una proyección compartida en memoria también cuenta, aunque se hiciera antes. Pasado el presupuesto, el
+proceso que escribe se detiene (SIGSTOP), y Arx lo reanuda al acabar la ventana; hasta entonces solo lo puede reanudar
+una sesión con la ventana de una cuenta de Arx abierta (desde ahí ya no se retiene), y si sigue escribiendo una vez
+detenido, o lo están depurando, se termina. Una alerta alta dice qué proceso (su pid y desde cuándo corre), la orden
+para subir el presupuesto de ese árbol y cómo reanudarlo. Las peticiones que intercambian o mueven bloques entre dos ficheros
+(`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`, `F2FS_IOC_MOVE_RANGE`…) cuentan en una cuenta propia
+en un disco con árbol. Borrar un subvolumen de btrfs dentro de un árbol, desde una carpeta de encima o por su id en un
+disco con árbol pide una ventana, y también uno de bcachefs en un disco con árbol. Por el servidor NFS del núcleo, la
+cuenta que presenta cada cliente cuenta aparte, también de la cuenta local con su número. Un árbol que es un
+subvolumen de btrfs es ese subvolumen, no el resto del disco. La carpeta del árbol y las de encima tampoco se renombran
+sin ventana. Un árbol es la carpeta a la que llevaba su ruta (por el nombre que le diste, también por un enlace): si la
+ruta deja de llevar a ella (renombrada, sustituida, un enlace cambiado, algo montado encima, un disco que no se ve
+montado), Arx sigue protegiendo las dos, también tras reiniciarse, y un aviso medio lo dice. Solo `sudo arx protect
+tree-accept <árbol>` (una cuenta con configure) hace que tome lo que hay ahora en la ruta, y soltar la de antes siempre
+se avisa.
+
+**El presupuesto aprende.** Un árbol que añades sin `budget` propio pasa sus primeros 7 días de vigilancia (el tiempo
+que Arx está en marcha: un reinicio sigue donde iba, y cambiar la hora no lo acorta ni lo alarga) aprendiendo, mientras
+Arx guarda el pico de cada cuenta por ventana. Después, cada cuenta que vio queda en el doble de su pico, nunca por
+debajo de `budget` (el de toda cuenta que no vio), y ya no sube solo. Una ventana que se dispara muy por encima de lo
+que esa cuenta hacía no se aprende y es un aviso medio, y una muy por encima de `budget` es un aviso alto con la orden
+para aceptarla: puede ser un cifrador. Los árboles que ya tenías al actualizar se quedan con `budget`. Un árbol
+que se añade dentro o encima de uno que ya aprendió (o la misma carpeta por otra ruta) parte de lo que aprendió ese. Lo
+aprendido se guarda sellado y en el registro encadenado: un fichero cambiado o borrado no sube un presupuesto ni vuelve
+a empezar el aprendizaje. `arx doctor` dice en qué punto está cada árbol (aprendiendo, día n de 7; fijado; el
+presupuesto general). El presupuesto propio de un árbol siempre manda: `sudo arx config tree-budget /var/lib/kafka
+2000` (o `auto` para volver a
+lo aprendido; subirlo pide tu cuenta de Arx). Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
 un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
 
 ```json
-"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/lib/kafka", {"path": "/var/backups", "budget": 800}],
+            "budget": 200, "window_s": 60, "snapshots": true}}
 ```
 
 Un agente SSH se reconoce por quién escucha en su socket (un ssh-agent, gpg-agent o sshd verificado), sea cual sea su
@@ -3119,9 +3198,9 @@ sudo arx witness verify <servidor>           # comprobar su copia del registro d
 En cada servidor a proteger:
 
 ```bash
-sudo arx witness add https://testigo:8445 --pin <sha256> --code <código>   # emparejar (lo imprime `pair`)
+sudo arx witness add https://testigo:8445 --pin <sha256> --code <código> --key <llave>   # emparejar (cuenta; lo imprime `pair`)
 sudo arx witness status                      # testigos, último latido aceptado, cuánto registro se envió
-sudo arx witness test                        # un latido ahora
+sudo arx witness test                        # un latido ahora (cuenta)
 sudo arx witness pause 30m --reason "actualizar el kernel"   # vas a parar Arx (cuenta; como mucho 24 h)
 sudo arx witness pause --end
 sudo arx witness deadman https://hc-ping.com/<uuid>          # opcional: una URL dead-man en cada latido sano
@@ -3133,6 +3212,14 @@ número que solo crece (nada se puede reenviar), el id de arranque, cuándo barr
 sensores y su modo, y la cabeza del registro de incidentes sellado. **Las líneas nuevas del registro viajan con
 él**, y lo alto o crítico sale en segundos, no al minuto siguiente. Cuando Arx se para, su último latido dice por
 qué: un reinicio, un apagado, la pausa que declaraste, su desinstalación o una parada que nadie anunció.
+
+Las llaves con las que firma Arx (el latido, la red de Arx y el registro de incidentes sellado) las tiene **el gate
+de Arx** (`arx-gate.service`): con la autoprotección puesta, el núcleo solo le deja abrirlas a él, y el gate firma
+lo que le piden el guardián, el último latido de una parada y las órdenes de arriba, cada una con el permiso de su
+cuenta. Cuando quitas Arx con el permiso de retirada (`arx authorize-upgrade --remove`), el último latido lleva ese
+permiso, firmado por el gate: el testigo avisa de la desinstalación con la cuenta que la permitió, y de una sin
+permiso en crítico. El testigo tiene su propia llave (`--key`, la imprime `arx witness pair`): si el mismo servidor
+se instala de nuevo y se empareja con él, el testigo le dice, firmado, lo que vio del Arx anterior.
 
 El testigo avisa por sus propios canales de Arx (Telegram o webhook de ese host; siempre en su journal) cuando un
 servidor **se calla** 3 minutos (parado, congelado, sin red, caído), cuando **Arx se para** sin ser un reinicio, un
@@ -3583,8 +3670,9 @@ sudo arx protect off             # apagarla (cuenta)
 
 Con la autoprotección encendida, los topes de las unidades de Arx (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) son
 los que declaran, o los que aceptó una cuenta con `arx protect limits`: systemd solo aplica otros con la ventana de una
-cuenta, un drop-in que Arx no puso se quita, y un tope del slice de encima (system.slice) más bajo de lo que necesita
-Arx se repone. Cada una de esas cosas es un aviso crítico. Aceptar otros topes necesita cuentas de Arx, y cada unidad
+cuenta, y un drop-in que Arx no puso se quita. Las unidades de Arx corren en su propio slice de primer nivel,
+`arx.slice`: lo que se haga con `system.slice` (un `set-property`, la reserva de kubelet, congelarlo) no les llega, y un
+tope puesto al propio `arx.slice` se quita. Cada una de esas cosas es un aviso crítico. Aceptar otros topes necesita cuentas de Arx, y cada unidad
 tiene un suelo por debajo del cual no se aceptan (lo que necesita para hacer su trabajo, y nunca menos de lo que ocupa
 ahora).
 
@@ -4090,7 +4178,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
 | `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
-| `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `--json` | toda la configuración por consola (sección 7.11) |
+| `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |
@@ -4109,7 +4197,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx witness` | `add <URL> --pin <sha256> --code <código> [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |

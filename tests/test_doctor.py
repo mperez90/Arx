@@ -25,13 +25,16 @@ from arx import runcmd  # noqa: E402
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 BOOT = NOW.timestamp() - 100000.0
-IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
+IDS = ["version", "service", "gate_pin", "gate_secrets",
+       "peer_identity",   # 0.1.2 · V1 (peerid): si el gate puede saber quién tiene el otro extremo de cada conexión
+       "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host", "repo_keys",
        "blocks",   # 0.1.2 (contención-identidad, revisión O9): los bloqueos de ufw que sobrevivirían a Arx
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
        "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
        "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
+       "valuable",                 # 0.1.2: el presupuesto de cada árbol valioso (aprendiendo, fijado o el suyo)
        "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
        "samba"]                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
 

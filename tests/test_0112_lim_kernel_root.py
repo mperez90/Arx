@@ -816,14 +816,13 @@ except b.BpfError as e:
                     f.write("datos\n")
                 os.utime(p, (old, old))                                   # con datos y de hace una hora
             sh(f"chown -R {uid} {d}")
-        # lo vacío y lo recién escrito no cuentan (verificación de 5e578fe): un temporal, lo que se está creando
         open(os.path.join(tree, "sub", "empty"), "w").close()
-        with open(os.path.join(tree, "sub", "fresh"), "w") as f:
-            f.write("nuevo\n")
-        sh(f"chown {uid} {tree}/sub/empty {tree}/sub/fresh")
+        sh(f"chown {uid} {tree}/sub/empty")
         try:
             got = self.kc.set_valuable([tree], budget=10, window_s=4)
             self.assertEqual(list(got), [tree], self.kc.why.get("valuable"))
+            # lo vacío y lo recién creado no cuentan: un temporal, lo que se está creando
+            self.assertEqual(sh(f"su {USER} -s /bin/sh -c 'echo nuevo > {tree}/sub/fresh'")[0], 0)
             self.assertEqual(sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/empty {tree}/sub/fresh'")[0], 0)
             sh(f"su {USER} -s /bin/sh -c 'rm -f {tree}/sub/f* {other}/sub/f*'")
             self.assertEqual(len(os.listdir(os.path.join(tree, "sub"))), 30)
