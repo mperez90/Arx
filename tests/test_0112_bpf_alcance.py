@@ -255,7 +255,10 @@ def sweep() -> tuple[list, list]:
         run(f"modguard request con puertas loginuid={lu}",
             lambda o={**moff, "arg": AnyOff(), "ident": AnyOff()}: modguard.request_program(o, 3, 4, 5, 6))
     run("modguard bpf", lambda: modguard.bpf_program(koff, 3, 4, 5))
-    run("modguard bpf con cargas", lambda: modguard.bpf_program(koff, 3, 4, 5, 6, AnyFds(), 7, 8))
+    who = AnyOff({"ctime_nsec_w": 4})
+    for name, fields in (("sin quién", None), ("con quién", who), ("ctime en 8", AnyOff({"ctime_nsec_w": 8}))):
+        run(f"modguard bpf con cargas, {name}",
+            lambda w=fields: modguard.bpf_program(AnyOff({**koff, "who": w}), 3, 4, 5, 6, AnyFds(), 7, 8))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
     return bad, errs
 

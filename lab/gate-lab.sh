@@ -80,9 +80,9 @@ code() {   # un código nuevo de la cuenta (uno por ventana de 30 s), con el sec
     local w; w=$(( $(date +%s) / 30 ))
     if [ "$w" = "$(cat "$W/win" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
     echo "$w" > "$W/win"
-    python3 -c "import base64, time, hmac, hashlib, struct, re
+    python3 -c "import base64, hmac, hashlib, struct, re
 s = re.search('secret=([A-Z2-7]+)', open('$ARX_CONFIG_DIR/enroll-$ACCT.txt').read()).group(1)
-h = hmac.new(base64.b32decode(s), struct.pack('>Q', int(time.time() // 30)), hashlib.sha1).digest(); o = h[-1] & 15
+h = hmac.new(base64.b32decode(s), struct.pack('>Q', $w), hashlib.sha1).digest(); o = h[-1] & 15
 print(str((struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 10 ** 6).zfill(6))"
 }
 acct() { local c; c=$(code); printf '%s\n%s\n' "$KEY" "$c" | ARX_ACCOUNT="$ACCT" python3 -m arx.cli "$@" 2>&1; }

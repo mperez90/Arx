@@ -2741,6 +2741,11 @@ def fork_program(off: dict, fds: dict) -> bytes:
             b.st_dw(10, L_PTR, 0), *_pr(L_PTR, 8, 7, off["group_leader"]),
             b.ldx_dw(4, 10, L_PTR), b.st_dw(10, L_TMP, 0), *_pr(L_TMP, 8, 4, off["start_boottime"]),
             b.st_dw(10, L_BIRTH, 0), *_pr(L_BIRTH, 8, 8, off["start_boottime"])]
+    if "kids" in fds:   # 0.1.2: lo que lanza el PID 1, con su nacimiento. Quien lo lanza es quien hace el fork
+        out += [b.ldx_w(1, 10, L_PTGID), ("jne_imm", 1, 1, "f_kids"),
+                b.ld_map_fd(1, fds["kids"]), b.mov_reg(2, 10), b.add_imm(2, L_CTGID), b.mov_reg(3, 10),
+                b.add_imm(3, L_BIRTH), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+                "f_kids"]
     for i, name in enumerate(("holds", "ctrs")):
         if name not in fds:
             continue
@@ -3215,7 +3220,11 @@ class Lineage:
         "lineage_cnt": ("lcnt_fd", 4, 8, len(LCNT), 0, b.BPF_MAP_TYPE_ARRAY, b"arx_ks_lcnt"),
         # revisión de L1 (#15): la identidad de un setuid que el gancho dejó pasar, hasta que su cred se aplica
         "pending": ("pending_fd", 4, 16, 4096, 0, 9, b"arx_ks_pending"),
+        # los procesos que lanzó el PID 1 (los servicios y el gestor de cada sesión): su tgid y su nacimiento. LRU: quedan
+        # los últimos, también los que ya terminaron
+        "kids": ("kids_fd", 4, 8, 4096, 0, 9, b"arx_ks_kids"),
     }
+    ADDED = ("kids",)   # los que un gate anterior no clavó: se crean, sin soltar los demás
 
     def __init__(self, btf_path: str = b.BTF_PATH, store: PinStore | None = None):
         with open(btf_path, "rb") as f:
@@ -3240,6 +3249,7 @@ class Lineage:
         self.pinned = False
         self.seeded = 0
         self.prev_links: set[str] = set()
+        self.fresh: list[str] = []        # los mapas nuevos de una reutilización (ADDED): faltan por clavar
         try:
             specs = self._specs()
             got = self._reuse(specs) if self.store is not None else None
@@ -3247,6 +3257,10 @@ class Lineage:
                 for name, fd in got.items():
                     setattr(self, specs[name][0], fd)
                     self.fds.append(fd)
+                for name in [n for n in specs if n not in got]:
+                    attr, k, v, n, flags, kind, label = specs[name]
+                    setattr(self, attr, self._map(k, v, n, label, kind=kind, flags=flags))
+                    self.fresh.append(name)
                 self.reused = True
             else:
                 for name, (attr, k, v, n, flags, kind, label) in specs.items():
@@ -3314,6 +3328,8 @@ class Lineage:
         for name, (_attr, k, v, n, flags, kind, _label) in specs.items():
             fd = self.store.get(name)
             if fd is None:
+                if name in self.ADDED and not self.store.exists(name):
+                    continue
                 ok = False
                 break
             got[name] = fd
@@ -3337,8 +3353,8 @@ class Lineage:
 
     def _pin_all(self, specs: dict, links: dict) -> bool:
         ok = True
-        if not self.reused:
-            for name, spec in specs.items():
+        for name, spec in specs.items():
+            if not self.reused or name in self.fresh:
                 ok = self.store.pin(getattr(self, spec[0]), name) and ok
         for name, lfd in links.items():
             ok = self.store.pin(lfd, name) and ok
@@ -3378,7 +3394,17 @@ class Lineage:
     def fds_dict(self) -> dict:
         return {"credexp": self.credexp_fd, "holds": self.holds_fd, "ctrs": self.ctrs_fd,
                 "escapes": self.escapes_fd, "esc_seq": self.esc_seq_fd, "shield_state": self.state_fd,
-                "lineage_state": self.lstate_fd, "lineage_cnt": self.lcnt_fd, "pending": self.pending_fd}
+                "lineage_state": self.lstate_fd, "lineage_cnt": self.lcnt_fd, "pending": self.pending_fd,
+                "kids": self.kids_fd}
+
+    def born_of_init(self, pid: int, birth_ns: int) -> bool | None:
+        """¿Lanzó el PID 1 a ese proceso (el que nació en ese instante, en ns desde el arranque)? None: no se sabe (nació
+        antes que este seguimiento, o el PID 1 lanzó miles después)."""
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.kids_fd, struct.pack("<I", pid), b"\0" * 8)
+        except (b.BpfError, OSError):
+            return None
+        return True if birth_ns and raw and struct.unpack("<Q", raw[:8])[0] == birth_ns else None
 
     def counters(self) -> dict[str, int]:
         """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor}."""
