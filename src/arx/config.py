@@ -2453,6 +2453,13 @@ def load_config_disk() -> dict:
     if held_path(config_path()) and _config_kept["v"] is not None:
         return dict(_config_kept["v"])
     got = read_json(config_path())
+    if isinstance(got, dict) and IN_FORCE_MARK in got:
+        got = {k: v for k, v in got.items() if k != IN_FORCE_MARK}
+        if not _in_force.get("told_mark"):
+            _in_force["told_mark"] = True
+            import sys as _sys
+            print(tr("⚠ config.json has the key {k}, which Arx keeps for itself: it is ignored", k=IN_FORCE_MARK),
+                  file=_sys.stderr, flush=True)
     if isinstance(got, dict) and not held:
         _config_kept["v"] = dict(got)
     return got
@@ -2489,11 +2496,13 @@ def config_after_places(load=None, fallback=None):
     if held and _config_kept["v"] is not None:
         return dict(_config_kept["v"])
     try:
-        got = (load or load_config)()   # retenido y sin nada leído antes: lo que el cargador haga con lo que no se lee
+        got = (load or load_config_disk)()   # retenido y sin nada leído antes: lo que el cargador haga con lo que no se lee
     except OSError:                     # también HeldUnreadable: sin poder leerla, la última leída o `fallback`
         got = dict(_config_kept["v"]) if _config_kept["v"] is not None else None
-    if isinstance(got, dict) and got and not held:
-        _config_kept["v"] = dict(got)
+    if isinstance(got, dict) and got and not held and IN_FORCE_MARK not in got:
+        _config_kept["v"] = dict(got)   # lo del disco: lo en vigor se pone encima al leerlo (load_config)
+    if load is None and isinstance(got, dict) and got:
+        got = load_config()
     return got or fallback
 
 

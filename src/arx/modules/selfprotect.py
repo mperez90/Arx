@@ -7960,7 +7960,8 @@ class Keeper:
         held = (getattr(self, "files", None) or {}).get("config")
         if not has_accounts:
             return {"ok": True, "none": True}
-        if not isinstance(held, dict) or _unknown(held):
+        if not isinstance(held, dict) or _unknown(held) or "config" in (getattr(self, "_strict_files", None) or {}):
+            # sin foto, o la provisional mientras el TPM no deja comprobar el estado: nada que dar por avalado aún
             return {"ok": True, "unknown": True}
         gen = _cur_digest(held)
         return {"ok": True, "gen": gen} if op == "config_gen" else {"ok": True, "gen": gen, "config": held}
@@ -9291,7 +9292,7 @@ def client_in_force(raw: dict) -> dict:
     if vouched == "none":
         return raw
     if vouched is None:
-        if not _in_force_cache["told"]:
+        if not _in_force_cache["told"] and os.path.exists(SOCK):   # sin socket aún (arrancando antes que el gate): calla
             _in_force_cache["told"] = True
             print(tr("⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the "
                      "configuration without what loosens"), file=sys.stderr, flush=True)
@@ -12136,7 +12137,7 @@ def run(args) -> int:
             print(tr("arx: the gate did not confirm the TPM users of now in time; it keeps checking"), file=sys.stderr)
         return 0
     if cmd == "status":
-        st = status(cfg)
+        st = status(config.load_config())   # lo en vigor (y aparte, si el fichero dice otra cosa)
         print(tr("▸ Arx: self-protection"))
         print(tr("  state          {v}", v=tr("on") if st["enabled"] else tr("off (arx protect on)")))
         print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))

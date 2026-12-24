@@ -564,7 +564,7 @@ class Relay(Base):
 class Cli(Base):
     def test_actions_on_needs_the_word_and_creates_a_code(self):
         self.pair()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg["auth_word"] = config.hash_word("palabra-larga-1") if hasattr(config, "hash_word") else cfg.get("auth_word")
         if not cfg.get("auth_word"):
             self.skipTest("sin hash de palabra en esta versión")

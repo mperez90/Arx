@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import config  # noqa: E402
+from arx import accounts, config  # noqa: E402
 from arx.modules import gate, selfprotect  # noqa: E402
 from _cuentas_fake import KEY, _Gate  # noqa: E402
 
@@ -26,6 +26,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 # quien lee config.json tal cual (load_config_disk), y por qué
 DISK_READERS = {
     "config:load_config": "la propia lectura en vigor parte del disco",
+    "config:config_after_places": "lo último leído del disco, para un directorio retenido; lo en vigor va encima",
     "accounts:init_superadmin": "edita: el alta del superadmin escribe accounts_since y require_key",
     "console.cli:_actions": "edita config.json",
     "export.cli:_add": "edita config.json", "export.cli:_rm": "edita config.json",
@@ -104,9 +105,12 @@ class WhenTheGateDoesNotAnswer(_Installed):
         self.assertIs(got["protect"]["tpm_strict"], True)
 
     def test_never_had_it_the_disk_without_what_loosens_and_it_is_said(self):
-        self.k = None
+        self.k = None                                                # su socket está, pero no contesta
         self.by_hand(protect={"enabled": False})
-        with mock.patch("sys.stderr") as err:
+        sock = tempfile.NamedTemporaryFile(delete=False)
+        sock.close()
+        self.addCleanup(os.unlink, sock.name)
+        with mock.patch.object(selfprotect, "SOCK", sock.name), mock.patch("sys.stderr") as err:
             got = config.load_config()
             config.load_config()
         self.assertIs(got["protect"]["enabled"], True)               # lo más estricto
@@ -164,6 +168,145 @@ class WhatIsInForceIsNeverWritten(_Installed):
         self.assertEqual(disk.get("ip_response"), "off")             # lo del disco, tal cual
         self.assertEqual(disk.get("notify", {}).get("webhook_url"), "https://avisos.example/de-siempre")
         self.assertNotIn("require_key", disk.get("accounts") or {})
+
+
+class TheMarkNeitherShowsNorChangesAnything(_Installed):
+    def test_comparisons_views_and_the_guardian(self):
+        import json
+        from types import SimpleNamespace
+        from arx.modules import config_cli, guard
+        self.assertEqual(selfprotect.config_suspicious(config.load_config(), config.load_config_disk()), [])
+        out = []
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            config_cli.run(SimpleNamespace(config_cmd="show", json=True, all=True))
+        self.assertNotIn(config.IN_FORCE_MARK, "".join(out))
+        rows = json.loads("".join(out))
+        self.assertTrue(rows)
+        layer = guard.SlowLayer(config.load_config(), {})            # el guardián, con lo de su arranque
+        self.assertEqual(layer.cfg.get("ip_response"), "block")
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="config set ip_response"))
+        self.by_hand(ip_response="tarpit")                           # oficial: lo de ahora, no lo del arranque
+        self.assertEqual(layer.cfg.get("ip_response"), "tarpit")
+        self.assertEqual(guard.SlowLayer({"x": 1}, {}).cfg, {"x": 1})   # una dada a mano, tal cual
+
+    def test_a_refused_save_is_said_plainly_and_the_file_is_intact(self):
+        from arx import cli
+        before = config.config_path().read_bytes()
+        with mock.patch.object(cli, "cmd_status", lambda args: config.save_config(config.load_config())), \
+                mock.patch("sys.stderr") as err:
+            rc = cli.main(["status"])
+        said = "".join(str(c.args[0]) for c in err.write.call_args_list if c.args)
+        self.assertEqual(rc, 1)
+        self.assertIn("config.json", said)
+        self.assertNotIn("Traceback", said)
+        self.assertEqual(config.config_path().read_bytes(), before)
+
+    def test_a_mark_written_by_hand_is_ignored_and_said(self):
+        raw = __import__("json").loads(config.config_path().read_text())
+        raw[config.IN_FORCE_MARK] = True
+        config.config_path().write_text(__import__("json").dumps(raw))
+        with mock.patch("sys.stderr") as err, mock.patch.dict(config._in_force, {"told_mark": False}):
+            disk = config.load_config_disk()
+            config.load_config_disk()
+        self.assertNotIn(config.IN_FORCE_MARK, disk)
+        self.assertEqual(sum(config.IN_FORCE_MARK in str(c) for c in err.write.call_args_list), 1)
+        config.save_config({**disk, "tier": "core"})                  # guardar no se bloquea
+        self.assertNotIn(config.IN_FORCE_MARK, __import__("json").loads(config.config_path().read_text()))
+
+    def test_a_provisional_photo_is_not_given_as_vouched(self):
+        self.k._strict_files = {"config": self.k.files["config"]}
+        self.assertEqual(self.ask({"op": "config"}), {"ok": True, "unknown": True})
+
+    def test_before_the_gate_starts_nothing_is_said(self):
+        self.k = None
+        with mock.patch.object(selfprotect, "SOCK", "/no/esta/el/socket"), mock.patch("sys.stderr") as err:
+            config.load_config()
+        self.assertFalse(any("gate" in str(c) for c in err.write.call_args_list))
+
+
+class EachPieceOnItsOwn(_Installed):
+    """Cada pieza de la lectura en vigor, con su prueba (mutaciones de la revisión)."""
+
+    def test_the_gate_side_with_an_unknown_photo_is_the_disk_without_what_loosens(self):     # M16
+        self.k.files["config"] = selfprotect.UNKNOWN
+        self.by_hand(protect={"enabled": False})
+        self.assertIs(self.k.in_force_here(config.load_config_disk())["protect"]["enabled"], True)
+
+    def test_the_gate_side_without_accounts_is_the_disk(self):                               # M15
+        self.k.accts = {"accounts": {}, "secrets": {}}
+        self.by_hand(ip_response="off")
+        self.assertEqual(self.k.in_force_here(config.load_config_disk())["ip_response"], "off")
+
+    def test_a_new_generation_with_the_same_file_is_asked_again(self):                       # M9 y M17
+        self.assertEqual(config.load_config()["ip_response"], "block")
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="config set ip_response"))
+        self.by_hand(ip_response="tarpit")
+        held = dict(self.k.files["config"])
+        self.k.files["config"] = {**held, "ip_response": "block"}    # el gate aún no lo tiene
+        self.assertEqual(config.load_config()["ip_response"], "block")
+        self.k.files["config"] = held                                # lo adopta después, sin tocar el fichero
+        with mock.patch.object(selfprotect, "CONFIG_GEN_RECHECK_S", 0.0):
+            self.assertEqual(config.load_config()["ip_response"], "tarpit")
+        r1 = self.ask({"op": "config_gen"})
+        self.k.files["config"] = {**held, "x": 1}
+        self.assertNotEqual(r1["gen"], self.ask({"op": "config_gen"})["gen"])
+
+    def test_without_accounts_the_gate_says_so_and_the_disk_rules(self):                    # M14 y M19
+        self.k.accts = {"accounts": {}, "secrets": {}}
+        self.assertEqual(self.ask({"op": "config"}), {"ok": True, "none": True})
+        self.by_hand(ip_response="off")
+        self.assertEqual(config.load_config()["ip_response"], "off")
+
+    def test_in_the_gate_process_it_does_not_ask_itself(self):                               # M18
+        config.set_in_force(self.k.in_force_here)
+        self.addCleanup(config.set_in_force, None)
+        with mock.patch.object(selfprotect, "ask_gate", side_effect=AssertionError("se pregunta a sí mismo")):
+            config.load_config()
+
+    def test_without_accounts_file_nothing_is_asked(self):                                   # M12
+        os.unlink(accounts._path())
+        with mock.patch.object(selfprotect, "ask_gate", side_effect=AssertionError("sin cuentas no se pregunta")):
+            config.load_config()
+
+    def test_a_silent_gate_is_asked_less_and_less(self):                                     # M8 y M11
+        config.load_config()                                         # ya tenido
+        asked = []
+        clock = [1000.0]
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=None, **k: asked.append(timeout)), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            selfprotect._in_force_cache["sig"] = None                # el fichero cambió: hay que preguntar
+            for _ in range(40):
+                config.load_config()
+                clock[0] += 0.5
+        self.assertTrue(asked)
+        self.assertLess(len(asked), 10)                              # 20 s de lecturas: la espera crece
+        self.assertTrue(all(t <= selfprotect.CONFIG_ASK_S for t in asked))   # ya tenido: nunca la del primer arranque
+
+    def test_a_read_inside_the_hook_does_not_loop(self):                                     # M6
+        calls = []
+
+        def hook(raw):
+            calls.append(1)
+            config.load_config()                                     # el gancho lee también
+            return raw
+        config.set_in_force(hook)
+        self.addCleanup(config.set_in_force, None)
+        config.load_config()
+        self.assertEqual(len(calls), 1)
+
+    def test_a_closed_gate_stops_answering_for_its_process(self):                            # M7
+        with mock.patch.object(self.k, "_follow_stop", create=True), contextlib_quiet():
+            try:
+                self.k.close()
+            except Exception:  # noqa: BLE001 - lo que cierre aquí no importa: solo la marca
+                pass
+        self.assertIsNone(self.k.in_force_here({"a": 1}))
+
+
+def contextlib_quiet():
+    import contextlib
+    import io
+    return contextlib.redirect_stdout(io.StringIO())
 
 
 # quien guarda una configuración que le llega por parámetro, y por qué es la del disco

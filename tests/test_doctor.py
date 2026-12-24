@@ -221,7 +221,7 @@ class WitnessTests(Host):
     """W8 (0.1.0): ¿alguien de fuera notaría que Arx se para? ¿El registro sigue intacto?"""
 
     def test_no_witness_is_a_warning_with_the_way_to_get_one(self):
-        cfg = self.config.load_config()
+        cfg = self.config.load_config_disk()
         cfg.pop("witness")
         self.config.save_config(cfg)
         c = self.check("witness")
@@ -237,7 +237,7 @@ class WitnessTests(Host):
 
     def test_a_long_interval_is_not_a_dead_witness(self):
         """Revisión de la fase 3: con interval_s = 600, entre latidos doctor daba FAIL a un testigo sano."""
-        cfg = self.config.load_config()
+        cfg = self.config.load_config_disk()
         cfg["witness"]["interval_s"] = 600
         self.config.save_config(cfg)
         (self.state / "witness_state.json").write_text(json.dumps(

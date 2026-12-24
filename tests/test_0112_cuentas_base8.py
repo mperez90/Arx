@@ -67,7 +67,7 @@ class V1OnlyExactlyWhatWasSealedComesBack(_Restart):
 
     def test_the_previous_copy_does_not_come_back_on_its_own(self):
         self.start()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         config.save_config({**cfg, "modules": {"guard": "observe"}})
         config.save_config({**config.load_config_disk(), "modules": {"guard": "enforce"}})   # el último cambio: endurece
         self.restart()

@@ -396,7 +396,7 @@ class N5_TheWitnessKeepsWhatItSaw(_Restart):
         self.start()
         self.sweep()
         g1 = selfprotect.gate_beat(ask=True)
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.setdefault("channels", {})["loosen"] = "code"
         with mock.patch.dict(accounts._GATE, {"seen": False}):
             config.save_config(cfg)
@@ -504,7 +504,7 @@ class S4_RemovingArxWithTheGateStopped(_Restart):
         self.assertTrue(accounts.gate_rules())
         self.k = None                                         # systemctl stop arx-gate
         os.unlink(config.config_dir() / "accounts.json")
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.pop("accounts_since", None)
         config.save_config(cfg)
         with self.quiet():

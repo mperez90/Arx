@@ -37,7 +37,7 @@ class _Fresh(_Gate):
         self.start()
 
     def write(self, change):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         change(cfg)
         config.save_config(cfg)
         self.watch(5)

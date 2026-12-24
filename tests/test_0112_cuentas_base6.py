@@ -162,7 +162,7 @@ class Y1TheOrderOfTwoWritersNoLongerMatters(_Gate):
 
 class Y2WhatCannotBeReadAtStartIsNeverThePhoto(_Revert):
     def test_a_padded_configuration_at_start_is_unknown_and_read_strictly(self):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         config.save_config({**cfg, "accounts": {**(cfg.get("accounts") or {}), "require_key": False}})
         size = pad(config.config_path())
         self.assertGreater(size, selfprotect.WATCH_CAPS["config.json"])

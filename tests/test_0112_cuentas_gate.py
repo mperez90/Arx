@@ -415,7 +415,7 @@ class FilesWrittenByHand(_Gate):
 
     def test_a_config_key_changed_by_hand_is_told_with_its_name(self):
         self.watch()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         with mock.patch.dict(accounts._GATE, {"seen": False}):
             config.save_config({**cfg, "flood": {"allow": ["0.0.0.0/0"]}})
         self.watch()
@@ -425,7 +425,7 @@ class FilesWrittenByHand(_Gate):
 
     def test_what_only_hardens_is_not_an_alarm(self):
         self.watch()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         with mock.patch.dict(accounts._GATE, {"seen": False}):
             config.save_config({**cfg, "observe_only": False, "lang": "en", "ai": {"shadow": True},
                                 "modules": {"guard": "enforce"}})
@@ -548,7 +548,7 @@ class RemovingArx(_Gate):
         """El PoC: fuera accounts.json y la marca de la configuración."""
         os.unlink(config.config_dir() / "accounts.json")
         with mock.patch.dict(accounts._GATE, {"seen": False}):
-            cfg = config.load_config()
+            cfg = config.load_config_disk()
             cfg.pop("accounts_since", None)
             config.save_config(cfg)
 
