@@ -740,3 +740,36 @@ class ClosingMore(unittest.TestCase):
             self.assertTrue(actuators.REGISTRY["file_restore"].prepare(rv))
         self.assertEqual((rv["left_owner"], rv["left_mode"] & 0o7777), ([12345, 23456], 0o640))
         self.assertEqual(rv["now_owner"], [os.getuid(), os.getgid()])
+
+
+class ClosingTogether(Isolated):
+    """K2, the mutants that lived: what is marked and what is applied, looked at together."""
+
+    def _two_own(self):
+        self.admins = {"mallory"}
+        self.log = [act(1, "group_add", {"account": "mallory", "group": "sudo"},
+                        {"op": "group_remove", "account": "mallory", "group": "sudo"}),
+                    act(2, "group_add", {"account": "mallory", "group": "wheel"},
+                        {"op": "group_remove", "account": "mallory", "group": "wheel"})]
+
+    def test_the_marked_items_together(self):
+        self._two_own()
+        both = lambda n, after, since=None: len(after.get("groups_removed") or ()) >= 2  # noqa: E731
+        pl = self.plan()
+        self.assertEqual(sum(1 for i in pl["items"] if i["default"]), 2)   # each alone, nothing to fear
+        with mock.patch.object(revert, "_leaves_nobody", side_effect=both):
+            pl = self.plan()
+        self.assertEqual([i["id"] for i in pl["items"] if i["default"]], [])
+        self.assertTrue(all(i["danger"] == "last_admin" for i in pl["items"]))
+
+    def test_the_applied_items_together(self):
+        self._two_own()
+        pl = self.plan()
+        both = lambda n, after, since=None: len(after.get("groups_removed") or ()) >= 2  # noqa: E731
+        with mock.patch.object(revert, "_leaves_nobody", side_effect=both), \
+                mock.patch.object(actuators.REGISTRY["gpasswd"], "apply", return_value=True) as g, \
+                mock.patch("arx.modules.response.accounts_lock._lock_account", return_value=(True, "ok")) as lk:
+            rep = revert.apply(pl, [i for i in pl["items"] if i["available"]], "m", now=T0)
+        g.assert_not_called()
+        lk.assert_not_called()
+        self.assertTrue(all("junto" in d["done"] for d in rep["done"]), rep["done"])
