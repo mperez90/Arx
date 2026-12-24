@@ -225,8 +225,10 @@ UnsetEnvironment={UNSET_ENV}
 # (OnFailure records it). The external witness (arx witness) notices within 3 minutes.
 WatchdogSec=15min
 NotifyAccess=main
-# Whoever stops Arx gets reported outside the host (unless it is Arx's own uninstall, or a shutdown).
-ExecStopPost=-{exec_start} service stopped
+# Whoever stops Arx gets reported outside the host (unless it is Arx's own uninstall, or a shutdown): the guardian says it
+# as it leaves, with the code it has loaded. Here, only a stop it did not say (it died, or was killed) is left noted for
+# the next start; nothing of Arx runs here (its program may be being replaced) and nothing it reads decides anything.
+ExecStopPost={STOP_POST}
 # Alerts have a 45 s total budget; the rest is margin to persist every channel result.
 TimeoutStopSec=90
 Restart=always
@@ -817,6 +819,11 @@ def _refresh_own_units(sealed: dict) -> list[str]:
 
 # ── autoprotección (DoD-6): parar o tocar a Arx se avisa fuera del host ───────
 PLANNED_STOP = "/run/arx/planned-stop"
+# 0.1.2: el guardián que se va lo dice él (goodbye); el ExecStopPost solo deja anotado lo que no dijo
+GOODBYE = "/run/arx/goodbye"
+UNSAID = "/run/arx/stopped-unsaid"
+STOP_POST = ("-/bin/sh -c 'if [ -e " + GOODBYE + " ]; then /bin/rm -f " + GOODBYE + "; else /bin/mkdir -p /run/arx && "
+             "/bin/echo \"$${SERVICE_RESULT:-} $${EXIT_CODE:-} $${EXIT_STATUS:-}\" > " + UNSAID + "; fi'")
 PLANNED_STOP_S = 300
 # El preinst la deja al parar un Arx activo antes de reemplazar su zipapp; el postinst lo arranca si sigue.
 UPGRADE_MARK = "/run/arx/package-upgrade-active"
@@ -1374,7 +1381,44 @@ def _drop(path: Path | None) -> None:
         pass
 
 
-def stopped(env=None, notify_send=None) -> int:
+def goodbye(why: str) -> None:
+    """0.1.2: el guardián que se va (una salida aceptada, o su reinicio por memoria) dice él lo que antes decía su
+    ExecStopPost, con el código que ya tiene cargado: el último latido, el registro y los avisos. Primero deja su marca
+    (el ExecStopPost ya no anota una parada sin decir) y todo va dentro del tope de su salida (selfprotect.exit_now)."""
+    try:
+        os.makedirs(os.path.dirname(GOODBYE), exist_ok=True)
+        with open(GOODBYE, "w", encoding="ascii", newline="\n") as f:
+            f.write(f"{str(why)[:32]}\n")
+    except OSError as _err:
+        from arx.modules import vitals
+        vitals.counted("service.goodbye", _err)
+    if why == "memory":
+        _final_beat("memory")   # lo demás ya lo registró y avisó el guardián (guard._memory_restart)
+        return
+    stopped(in_guardian=True)
+
+
+def report_unsaid() -> dict | None:
+    """Al arrancar el guardián: una parada que el anterior no dijo (murió, o lo mataron) y que su ExecStopPost dejó
+    anotada, en crítico, con lo que systemd contó de ella. None si no hubo."""
+    try:
+        with open(UNSAID, "rb") as f:
+            raw = f.read(256)
+        os.unlink(UNSAID)
+    except OSError:
+        return None
+    parts = [p for p in raw.decode("ascii", "replace").split() if p][:3]
+    safe = [p if (p.isascii() and p.replace("-", "").isalnum() and len(p) <= 24) else "?" for p in parts]
+    result, code, status = (safe + ["?", "?", "?"])[:3]
+    from arx.modules import response
+    rec = {"kind": "self_stopped", "sev": "crit", "result": result, "exit_code": code, "exit_status": status,
+           "detail": tr("Arx's guardian stopped before without saying why (systemd: {result}, {code} {status}): it died "
+                        "or was killed", result=result, code=code, status=status)}
+    response.record(rec)
+    return rec
+
+
+def stopped(env=None, notify_send=None, in_guardian: bool = False) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
     env = os.environ if env is None else env
@@ -1398,7 +1442,8 @@ def stopped(env=None, notify_send=None) -> int:
         # la deja la desinstalación o una actualización del paquete (que además deja su marca y vuelve a arrancarlo)
         _final_beat("upgrade" if os.path.exists(UPGRADE_MARK) else "uninstall")
         return 0
-    memory, bad_mark = _memory_restart(env)   # el reinicio por memoria que el propio guardián ya registró y avisó
+    # el reinicio por memoria que el propio guardián ya registró y avisó (desde el guardián lo dice él: goodbye)
+    memory, bad_mark = (False, None) if in_guardian else _memory_restart(env)
     if memory:
         _final_beat("memory")
         return 0

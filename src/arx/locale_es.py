@@ -11285,4 +11285,6 @@ ES = {
     "⚠ gate: the new pinned set could not take the files it guards ({e}); it tries again on the next turn":
         "⚠ gate: el conjunto fijado nuevo no pudo tomar los ficheros que guarda ({e}); lo intenta otra vez en la vuelta "
         "siguiente",
+    "Arx's guardian stopped before without saying why (systemd: {result}, {code} {status}): it died or was killed":
+        "el guardián de Arx se paró antes sin decir por qué (systemd: {result}, {code} {status}): murió o lo mataron",
 }

@@ -97,12 +97,16 @@ class TheGateSignsHeartbeats(_Signed):
     def test_a_beat_that_is_not_the_callers_is_not_signed(self):
         cases = {"pid": {**self.beat(), "pid": CLI}, "started": {**self.beat(), "started": 5.0},
                  "boot": {**self.beat(), "boot_id": "otro"}, "source": self.beat(source="cli"),
-                 "state": self.beat(state="stopped"), "agent": {**self.beat(), "agent": "0" * 32},
+                 "state": self.beat(state="frozen"), "agent": {**self.beat(), "agent": "0" * 32},
                  "hseq": {**self.beat(), "hseq": 0}, "entries": {**self.beat(), "entries": [1]}}
         for why, b in cases.items():
             r = self.sign(b)
             self.assertFalse(r["ok"], why)
             self.assertEqual(r["why"], why)
+
+    def test_the_guardian_gives_its_own_last_beat_as_it_leaves(self):
+        r = self.sign(self.beat(state="stopped", why="upgrade"))   # service.goodbye: ya no lo da su ExecStopPost
+        self.assertTrue(r["ok"], r)
 
     def test_what_only_the_gate_says_is_not_taken_from_the_caller(self):
         for extra in ({"removed": {"what": "remove"}}, {"signer": "gate"}):
