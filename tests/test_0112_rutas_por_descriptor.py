@@ -48,7 +48,6 @@ CHANGED_BY_PATH = {
     ("modules/response/quarantine.py", "forget_quarantined"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "restore_quarantined"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "_drop_empty_quarantine"): "el almacén de la cuarentena, solo de root",
-    ("modules/response/actuators.py", "_flood_response"): "/proc/sys, del núcleo",
 }
 
 
