@@ -404,6 +404,18 @@ def _auto_texts() -> tuple[str, str]:
 
 
 @serialized("self_seal")
+def write_unit(path, text: str, mode: int = 0o644) -> None:
+    """C8-1: una unidad de Arx (o su copia) se sustituye de golpe: un temporal en su directorio, al disco, y renombrado
+    encima. Nunca queda a medias ni vacía (el disco lleno, un corte) y no se escribe encima del inodo: lo que juzgan
+    los sellos se reemplaza. OSError si no se pudo."""
+    import errno
+
+    from arx.modules import safepath
+    got = safepath.replace_file(str(path), text.encode(), mode)
+    if got != "ok":
+        raise OSError(errno.EIO, f"{path}: {got}")
+
+
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
     from arx.modules import integrity
@@ -425,8 +437,8 @@ def install_auto_timer() -> bool:
     if not (_systemd_available() and _is_root()):
         return False
     svc, tmr = _auto_texts()
-    Path(AUTO_SERVICE_PATH).write_text(svc)
-    Path(AUTO_TIMER_PATH).write_text(tmr)
+    write_unit(AUTO_SERVICE_PATH, svc)
+    write_unit(AUTO_TIMER_PATH, tmr)
     _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=True)  # pieza propia: no se acusa a sí misma (B73)
     systemctl("daemon-reload", check=False)
     return systemctl("enable", "--now", "arx-learn.timer", check=False).returncode == 0
@@ -464,7 +476,7 @@ def _refresh_auto_timer() -> bool:
         print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)",
                  path=AUTO_TIMER_PATH))
         return False
-    Path(AUTO_TIMER_PATH).write_text(tmr)
+    write_unit(AUTO_TIMER_PATH, tmr)
     _seal_extra([AUTO_TIMER_PATH], add=True)
     try:
         runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
@@ -618,17 +630,17 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         pass
     if not (_systemd_available() and _is_root()):
         dest = config.state_dir() / "arx.service"
-        dest.write_text(text)
-        (config.state_dir() / "arx-maintenance.slice").write_text(maintenance_slice_text())
+        write_unit(dest, text)
+        write_unit(config.state_dir() / "arx-maintenance.slice", maintenance_slice_text())
         _manual_instructions(dest)
         return 0
     _say_tpm_users()
-    Path(UNIT_PATH).write_text(text)
-    Path(EARLY_UNIT_PATH).write_text(early_unit_text(exec_start or _default_exec()))
-    Path(DOWN_UNIT_PATH).write_text(down_unit_text(exec_start or _default_exec()))
-    Path(REVIVE_UNIT_PATH).write_text(revive_unit_text())
-    Path(REVIVE_TIMER_PATH).write_text(revive_timer_text())
-    Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
+    write_unit(UNIT_PATH, text)
+    write_unit(EARLY_UNIT_PATH, early_unit_text(exec_start or _default_exec()))
+    write_unit(DOWN_UNIT_PATH, down_unit_text(exec_start or _default_exec()))
+    write_unit(REVIVE_UNIT_PATH, revive_unit_text())
+    write_unit(REVIVE_TIMER_PATH, revive_timer_text())
+    write_unit(MAINTENANCE_SLICE_PATH, maintenance_slice_text())
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
     was_active = systemctl("is-active", "--quiet", "arx", check=False).returncode == 0
     _seal_units()
@@ -731,7 +743,7 @@ def refresh_maintenance() -> int:
     _refresh_auto_timer()  # B80: también si el servicio aún espera al sellado
     if not os.path.exists(UNIT_PATH):
         return 0
-    Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
+    write_unit(MAINTENANCE_SLICE_PATH, maintenance_slice_text())
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
     sealed[MAINTENANCE_SLICE_PATH] = _sha(MAINTENANCE_SLICE_PATH)
     _refresh_own_units(sealed)
@@ -814,7 +826,7 @@ def _refresh_own_units(sealed: dict) -> list[str]:
             print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
                      path=path))
             continue
-        Path(path).write_text(text)
+        write_unit(path, text)
         sealed[path] = _sha(path)
         done.append(path)
     return done

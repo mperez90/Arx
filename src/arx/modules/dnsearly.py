@@ -1089,8 +1089,7 @@ def install_unit(exec_start: str, start: bool = True) -> bool:
         current = None
     try:
         if current != text:
-            Path(UNIT_PATH).write_text(text)
-            os.chmod(UNIT_PATH, 0o644)
+            service.write_unit(UNIT_PATH, text)
             service._seal_extra([UNIT_PATH], add=True)
         if start:
             try:

@@ -1741,7 +1741,7 @@ def install(listen: str | None = None, exec_start: str | None = None, console_ui
         print(tr("could not create the {u} user: {e}", u=USER, e=e))
         return 1
     with_creds = _write_creds()
-    Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds, console_ui))
+    service.write_unit(UNIT, unit_text(exec_start or service._default_exec(), listen, with_creds, console_ui))
     os.chmod(UNIT, 0o644)
     for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "arx-witness.service"],
                 ["systemctl", "restart", "arx-witness.service"]):   # restart: de testigo a consola, sin parar a mano
