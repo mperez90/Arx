@@ -9,6 +9,7 @@ os.environ["ARX_LANG"] = "es"
 
 import ast  # noqa: E402
 import contextlib  # noqa: E402
+import ctypes  # noqa: E402
 import errno  # noqa: E402
 import glob  # noqa: E402
 import io  # noqa: E402
@@ -164,6 +165,29 @@ class EveryLoadGoesThroughIt(Kernel):
         self.assertEqual(bpflsm.prog_load(bytes(16), 5)[0], 7)
         self.assertEqual(kshield._raw_load(bytes(16), b"x"), 7)
         self.assertEqual(self.calls, [5, 5])
+
+    def test_the_verifiers_record_is_only_asked_for_when_it_says_no(self):
+        asked, answers = [], []
+
+        def sys_(cmd, attr):
+            level, size, at = struct.unpack_from("<IIQ", attr, 24)
+            asked.append((level, size))
+            if at:
+                ctypes.memmove(at, b"R1 invalid mem access\0", 22)
+            if (e := answers.pop(0)) is not None:
+                raise bpflsm.BpfError(e, "no")
+            return 9
+        with mock.patch.object(bpflsm, "_sys", sys_):
+            answers[:] = [None]
+            self.assertEqual(bpflsm.prog_load(bytes(16), 5), (9, ""))
+            self.assertEqual(asked, [(0, 0)])
+            answers[:] = [errno.EACCES, errno.ENOSPC]               # el registro no cupo: el error es el del programa
+            with self.assertRaises(bpflsm.BpfError) as got:
+                bpflsm.prog_load(bytes(16), 5)
+            self.assertEqual((got.exception.errno, asked[1:]), (errno.EACCES, [(0, 0), (1, bpflsm.LOG_SIZE)]))
+            self.assertIn("R1 invalid mem access", str(got.exception))
+            answers[:] = [errno.EAGAIN, None]
+            self.assertEqual(bpflsm.prog_load(bytes(16), 5)[0], 9)
 
     def test_the_functions_one_only_for_what_uses_it(self):
         self.keys[FTRACE], self.stuck = "0", {FTRACE: "refused"}

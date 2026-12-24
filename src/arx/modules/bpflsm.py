@@ -515,21 +515,25 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
 
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
-    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
-    `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
+    """(fd, registro del verificador, que solo se le pide si no lo acepta: escribirlo cuesta más que comprobar el programa).
+    `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir). `prog_type`/`attach_type`: otro tipo que un LSM
+    (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
-    log = ctypes.create_string_buffer(LOG_SIZE)
     a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM if prog_type is None else prog_type), (4, "I", len(insns) // 8),
-                         (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (24, "I", 1),
-                         (28, "I", LOG_SIZE), (32, "Q", ctypes.addressof(log)), (44, "I", flags),
+                         (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (44, "I", flags),
                          (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id)]))
     a[48:48 + 16] = name[:15].ljust(16, b"\0")
     try:
-        fd = _sys(BPF_PROG_LOAD, bytes(a))
+        return _sys(BPF_PROG_LOAD, bytes(a)), ""
     except BpfError as e:
-        raise BpfError(e.errno, f"{e.strerror}: {log.value.decode('ascii', 'replace')[-2000:]}") from None
-    return fd, log.value.decode("ascii", "replace")
+        first = e
+    log = ctypes.create_string_buffer(LOG_SIZE)
+    struct.pack_into("<IIQ", a, 24, 1, LOG_SIZE, ctypes.addressof(log))
+    try:
+        return _sys(BPF_PROG_LOAD, bytes(a)), log.value.decode("ascii", "replace")
+    except BpfError:
+        raise BpfError(first.errno, f"{first.strerror}: {log.value.decode('ascii', 'replace')[-2000:]}") from None
 
 
 def attach(prog_fd: int) -> int:
@@ -1856,19 +1860,25 @@ def _knob(knobs_fd: int, knob: int) -> list:
     return [st_w(10, -60, knob), ld_map_fd(1, knobs_fd), mov_reg(2, 10), add_imm(2, -60), call(HELPER_MAP_LOOKUP)]
 
 
+def _nonzero(reg: int, bits: int) -> list:
+    """reg = 1 si no es cero, sin saltar. Cabe en `bits`, 32 como mucho. Usa r0."""
+    return [mov_imm(0, 1), insn(0x67, 0, 0, 0, bits), add_imm(0, -1), insn(0x0F, reg, 0), rsh_imm(reg, bits)]
+
+
 def sec_prog_program(off: dict, m: dict) -> bytes:
     """bpf_prog: el núcleo pasa por aquí antes de dar un descriptor de un programa (al cargarlo, por su id, desde bpffs). De
     los de sysctl mira qué hacen, en sus instrucciones ya comprobadas. Uno que llama a bpf_sysctl_set_new_value cambia lo que
     escriben los demás: solo lo tiene el gate registrado. Cuentan igual uno que salta a otro programa, uno de más de JUDGE_MAX
     instrucciones o que no se deja leer, y uno que sustituye una función de otro de sysctl. Los que solo miran, pasan.
     El número que esa llamada lleva en este núcleo está en `knobs` (KNOB_NEW_VALUE; lo apunta sysctlguard, y sin él todos
-    cuentan). Lo que ve cuando lo pide el gate queda en `judged`: {primera llamada, ¿cambia lo que se escribe?, id}."""
+    cuentan). Lo que ve cuando lo pide el gate queda en `judged`: {última llamada, ¿cambia lo que se escribe?, id}.
+    Cada vuelta va sin saltos: el verificador guarda un estado por cada uno, y así recorrerlas todas es barato."""
     if m.get("knobs") is None or m.get("judged") is None:
         return assemble([mov_imm(0, 0), exit_()])          # un conjunto de antes, que aún no tiene esos mapas
     return assemble([
         ldx_dw(6, 1, 0),
         ("jeq_imm", 6, 0, "allow"),
-        st_dw(10, -56, 0),                                 # la primera llamada
+        st_dw(10, -56, 0), st_dw(10, -48, 0),              # la última llamada, y si cambia lo que se escribe
         ldx_w(1, 6, off["p_type"]),
         ("jeq_imm", 1, PROG_TYPE_CGROUP_SYSCTL, "scan"),
         ("jne_imm", 1, PROG_TYPE_EXT, "allow"),
@@ -1880,16 +1890,21 @@ def sec_prog_program(off: dict, m: dict) -> bytes:
         ldx_w(7, 6, off["p_len"]), ("jgt_imm", 7, JUDGE_MAX, "changes"),
         mov_imm(8, 0),
         "loop", ("jgt_reg", 7, 8, "more"),
-        mov_imm(7, 0), ("jne_imm", 9, 0, "who"), ("ja", "changes"),
+        ("jeq_imm", 9, 0, "changes"), ldx_dw(7, 10, -48), ("jeq_imm", 7, 0, "who"), ("ja", "changes"),
         "more",
         mov_reg(3, 8), insn(0x67, 3, 0, 0, 3), insn(0x0F, 3, 6), add_imm(3, off["p_insns"]),
-        mov_reg(1, 10), add_imm(1, -72), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL), ("jne_imm", 0, 0, "changes"),
-        insn(0x69, 1, 10, -72),                            # código y registros
-        ("jeq_imm", 1, 0x85, "call"), ("jeq_imm", 1, 0xF5, "changes"),
-        "next", add_imm(8, 1), ("ja", "loop"),
-        "call",                                            # una función del núcleo (no una del propio programa: src_reg 1)
-        ldx_w(1, 10, -68), ldx_w(2, 10, -56), ("jne_imm", 2, 0, "later"), stx_w(10, 1, -56),
-        "later", ("jeq_reg", 1, 9, "changes"), ("ja", "next"),
+        mov_reg(1, 10), add_imm(1, -72), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
+        ldx_dw(5, 10, -48), insn(0x4F, 5, 0),              # r5: ¿cambia? Una que no se lee cuenta
+        ldx_dw(1, 10, -72),
+        mov_reg(2, 1), and_imm(2, 0xFF), insn(0xA7, 2, 0, 0, 0xF5), *_nonzero(2, 8), insn(0xA7, 2, 0, 0, 1),
+        insn(0x4F, 5, 2),                                  # salta a otro programa
+        # una función del núcleo (no una del propio programa ni un kfunc: src_reg 1 y 2): r2, todo unos si lo es
+        mov_reg(2, 1), and_imm(2, 0xFFFF), insn(0xA7, 2, 0, 0, 0x85), *_nonzero(2, 16), add_imm(2, -1),
+        rsh_imm(1, 32),                                    # r1: su número
+        ldx_dw(3, 10, -56), mov_reg(4, 3), insn(0xAF, 4, 1), insn(0x5F, 4, 2), insn(0xAF, 3, 4), stx_dw(10, 3, -56),
+        insn(0xAF, 1, 9), *_nonzero(1, 32), insn(0xA7, 1, 0, 0, 1), insn(0x5F, 1, 2), insn(0x4F, 5, 1),
+        stx_dw(10, 5, -48),
+        add_imm(8, 1), ("ja", "loop"),
         "changes", mov_imm(7, 1),
         "who", *_sec_vacant(m["occupied"], "allow"), *_sec_who(off, m["who"], (ROLE_GATE,), "gate"),
         ("jeq_imm", 7, 0, "allow"),

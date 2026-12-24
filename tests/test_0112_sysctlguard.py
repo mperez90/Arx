@@ -163,9 +163,9 @@ class WhoChangesThem(unittest.TestCase):
 class WhatTheyDo(unittest.TestCase):
     """sec_prog_program: qué hace un programa de sysctl, en sus instrucciones, y quién puede tenerlo."""
     OFF = {**WhoChangesThem.OFF, "p_type": 4, "p_len": 8, "p_aux": 0x20, "p_insns": 0x48, "a_id": 0x10, "a_dst": 0x40}
-    PROG, AUX, SET, GET = 0x100000, 0x200000, 0x3E5A0, 0x3E4F0
+    PROG, AUX, SET, GET, LAST = 0x100000, 0x200000, 0x3E5A0, 0x3E4F0, -0x3E5A0 & 0xFFFFFFFF
     GATE = (5, bpflsm.ROLE_GATE, 123)
-    LOOKS = (bpflsm.mov_imm(0, 1), bpflsm.call(GET), bpflsm.call(14), bpflsm.insn(0x85, 0, 1, 0, 3),
+    LOOKS = (bpflsm.mov_imm(0, 1), bpflsm.call(GET), bpflsm.call(-SET), bpflsm.insn(0x85, 0, 1, 0, 3),
              sysctlguard._imm64(1, SET), bpflsm.mov_imm(0, SET), bpflsm.exit_())
 
     def ask(self, code, kind=23, who=None, vacant=False, number=SET, dst=0, unreadable=None):
@@ -195,7 +195,7 @@ class WhatTheyDo(unittest.TestCase):
         self.assertEqual((self.vm.items(TRIES), self.vm.maps[JUDGED].items), ({}, {}))
         for src in (1, 2):                                       # una función del propio programa o un kfunc: su número es otro
             self.assertEqual(self.ask([bpflsm.insn(0x85, 0, src, 0, self.SET), *self.LOOKS], who=self.GATE), 0)
-            self.assertEqual(self.judged(), (self.GET, 0, 77, 0))
+            self.assertEqual(self.judged(), (self.LAST, 0, 77, 0))
 
     def test_one_that_changes_what_is_written_is_only_the_gates(self):
         for at in range(len(self.LOOKS)):
@@ -220,12 +220,12 @@ class WhatTheyDo(unittest.TestCase):
     def test_without_the_number_of_that_call_all_count_as_changing(self):
         self.assertEqual(self.ask(self.LOOKS, number=None), -1)
         self.assertEqual(self.ask(self.LOOKS, number=None, who=self.GATE), 0)
-        self.assertEqual(self.judged(), (self.GET, 1, 77, 0))
+        self.assertEqual(self.judged(), (self.LAST, 1, 77, 0))
 
     def test_the_gate_reads_what_it_does(self):
         self.assertEqual(self.ask(self.LOOKS, who=self.GATE), 0)
-        self.assertEqual(self.judged(), (self.GET, 0, 77, 0))
-        self.assertEqual(self.ask([bpflsm.call(self.SET), *self.LOOKS], who=self.GATE, number=None), 0)
+        self.assertEqual(self.judged(), (self.LAST, 0, 77, 0))
+        self.assertEqual(self.ask([*self.LOOKS, bpflsm.call(self.SET)], who=self.GATE, number=None), 0)
         self.assertEqual(self.judged(), (self.SET, 1, 77, 0))
 
     def test_the_reference_calls_only_that(self):

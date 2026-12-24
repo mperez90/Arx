@@ -532,7 +532,7 @@ class SysctlGuard:
 
     # los de otros
     def _judge(self, fd: int) -> tuple[int, bool] | None:
-        """Qué hace ese programa, que se acaba de pedir con `fd` (sec_prog_program lo dejó en `judged`): (su primera llamada,
+        """Qué hace ese programa, que se acaba de pedir con `fd` (sec_prog_program lo dejó en `judged`): (su última llamada,
         ¿cambia lo que escriben los demás?). None si no se miró: no es de sysctl."""
         try:
             raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.sec.fds["judged"], struct.pack("<I", 0), b"\0" * 16)
