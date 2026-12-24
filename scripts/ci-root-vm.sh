@@ -78,4 +78,4 @@ vm 'mkdir -p arx'
 tar -C "$repo" --exclude=.git -cf - . | vm 'tar -C arx -xf -'
 
 args=$(printf '%q ' "$@")
-vm "cd arx || exit 1; sudo env ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt /usr/bin/python3 scripts/run_tests.py $args"
+vm "cd arx || exit 1; sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt /usr/bin/python3 scripts/run_tests.py $args"
