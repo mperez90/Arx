@@ -1135,9 +1135,12 @@ def check_gate_secrets(c: dict) -> dict:
                                                "the kernel refused it", n=left),
                       tr("if it repeats, look at  journalctl -u arx-gate  around the last restart"))
     if state == "kernel":
-        return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
-                                             "stopped (pinned set)") if st.get("secrets_pinned") else
-                      tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+        from arx.modules import secretreads
+        told = secretreads.summary_line()
+        return _check("gate_secrets", OK, (tr("the accounts' code secrets are guarded in the kernel, also with the gate "
+                                              "stopped (pinned set)") if st.get("secrets_pinned") else
+                                           tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+                      + (f"  ·  {told}" if told else ""))
     m = SECRETS_OLD.match(state)
     if m:
         return _check("gate_secrets", WARN, tr("the set that guards the accounts' code secrets keeps programs of a "
@@ -1197,6 +1200,24 @@ def check_kernel_switches(c: dict) -> dict:
         return _check("switches", WARN, "; ".join(t for t, _ in bad), bad[0][1])
     return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys})",
                                      keys=", ".join(sorted(st["switches"]))))
+
+
+def check_own_sockets(c: dict) -> dict:
+    """¿Pasan las conexiones de Arx por delante de sus propios bloqueos (ownmark)? Lo que el guardián le dice al gate."""
+    from arx.modules import ownmark, selfprotect
+    st = (selfprotect.ask_gate({"op": "status"}) or {}).get("own_sockets")
+    if not isinstance(st, dict):
+        return _check("own_sockets", OK, tr("not checked: the gate has not heard from the guardian yet"))
+    if st.get("active"):
+        return _check("own_sockets", OK, tr("Arx's own connections go ahead of its blocks"))
+    if st.get("why") == ownmark.NO_CGROUP:
+        return _check("own_sockets", WARN, tr("Arx's own connections do not go ahead of its blocks: this system does not "
+                                              "give each service its own cgroup v2"),
+                      tr("boot with systemd.unified_cgroup_hierarchy=1; meanwhile Arx does not block the addresses it uses"))
+    return _check("own_sockets", WARN, tr("Arx's own connections do not go ahead of its blocks: {why}",
+                                          why=str(st.get("why") or "?")[:200]),
+                  tr("Arx tries again on its own, and meanwhile it does not block the addresses it uses; if it lasts, send "
+                     "this report (arx doctor --json)"))
 
 
 def check_valuable(c: dict) -> dict:
@@ -1377,6 +1398,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
           ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("valuable", check_valuable),
+          ("own_sockets", check_own_sockets),
           ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 

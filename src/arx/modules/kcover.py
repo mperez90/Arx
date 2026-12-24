@@ -267,6 +267,8 @@ def shield_report(st: dict) -> dict:
         # dentro de un contenedor con su espacio de pids) también se dice
         for part, why in sorted((st.get("lineage_partial") or {}).items()):
             missing[f"lineage.{part}"] = str(why)
+    for part, why in sorted((st.get("kernel_reads") or {}).items()):   # quién hizo una carga, quién abrió lo guardado
+        missing[str(part)] = str(why)
     full = {k: int(v) for k, v in (st.get("lineage_counters") or {}).items() if isinstance(v, int) and v > 0}
     # revisión de L1 (punto 5d): un runc dentro de un contenedor que no es el de su imagen no se exime: se dice
     for r in st.get("inner_runtimes") or []:
@@ -455,7 +457,9 @@ def packaged_fcaps(now: float | None = None, scan=FCAP_SCAN) -> list[str]:
 
 
 # ── S5: quién cambia un loginuid ─────────────────────────────────────────────
+# systemd-executor: desde systemd 255, quien abre la sesión PAM de una unidad (user@<uid>.service, un PAMName=) es él
 PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "sshd-auth", "login", "cron", "crond", "atd", "systemd",
+                          "systemd-executor",
                           "gdm-session-worker", "gdm-session-wor", "lightdm", "sddm-helper", "xrdp-sesman",
                           "systemd-logind", "vsftpd", "proftpd", "pure-ftpd", "run0", "systemd-run", "cockpit-session",
                           "dovecot", "screen", "tmux", "runuser",

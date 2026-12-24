@@ -34,6 +34,7 @@ IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_wat
        "switches",                 # 0.1.2: los interruptores del núcleo que usan los programas de Arx
        "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
        "valuable",                 # 0.1.2: el presupuesto de cada árbol valioso (aprendiendo, fijado o el suyo)
+       "own_sockets",              # 0.1.2: las conexiones de Arx pasan por delante de sus propios bloqueos
        "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
        "samba"]                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
 

@@ -132,6 +132,11 @@ class BTF:
         tid = self.find(self.KIND_STRUCT, struct_name)
         return None if tid is None else self._member_in(tid, field, 0, 0)
 
+    def size(self, name: str) -> int | None:
+        """Lo que ocupa, en bytes, un struct o un union."""
+        tid = self.find(self.KIND_STRUCT, name) or self.find(self.KIND_UNION, name)
+        return self.types[tid][3] if tid else None
+
     def _member_in(self, tid: int, field: str, base_bits: int, depth: int) -> int | None:
         if depth > 6:
             return None
@@ -222,6 +227,10 @@ def lsh_imm(dst, imm):
 
 def or_reg(dst, src):
     return insn(0x4F, dst, src)
+
+
+def lsh_reg(dst, src):
+    return insn(0x6F, dst, src)
 
 
 def rsh_imm(dst, imm):
@@ -2741,6 +2750,7 @@ def set_dir_fd(path: str) -> int | None:
 
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
+    on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
 
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
@@ -3082,6 +3092,8 @@ class SecretGuard:
         for d, i, g in self.files - want:
             map_delete(self.fds["files"], file_key(d, i, g))
         self.files = want
+        if self.on_files is not None:
+            self.on_files()
 
     def _held(self) -> dict:
         """{clave: [dueño, (dispositivo, inodo) de su stat, ya en su ruta]}. Ni el tiempo ni que el fichero se quede sin

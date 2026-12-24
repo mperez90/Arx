@@ -124,7 +124,9 @@ vb 'nft list set inet arx seen_ports 2>&1 | tr "\n" " " | cut -c1-200'
 vb "nft list set inet arx seen_ports 2>/dev/null | grep -q '$SVC.service'" && pass "$SVC está en seen_ports" || fail "$SVC no está en seen_ports"
 NEWN=$(mine seen4); PN=$(mine seenp4)
 echo "  seen4 tras NEW: $NEWN elementos del servicio · seenp4: $PN"
+# testigo: sin respuesta de la VM, NEWN vale 99 y falla; y seenp4, justo debajo, trae al menos un puerto del servicio
 [ "${NEWN:-99}" -le 10 ] && pass "seen4 ≤ 10 elementos del servicio (antes $OLDN)" || fail "seen4 sigue lleno ($NEWN)"
+# testigo: al menos un puerto del servicio (PN ≥ 1)
 [ "${PN:-0}" -ge 1 ] && [ "${PN:-9}" -le 3 ] && pass "seenp4 trae sus puertos ($PN ≤ 3)" || fail "seenp4 inesperado ($PN)"
 NEWMS=$(list_ms seen4)
 echo "  listar seen4: ${OLDMS} ms con ${OLDN} elementos suyos → ${NEWMS} ms con ${NEWN} (en esta VM, con pocos cgroups, listar es barato:"

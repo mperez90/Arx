@@ -50,8 +50,9 @@ FPR=$(bb "GNUPGHOME=/tmp/arxrepo/gpg gpg --batch --with-colons --list-secret-key
 check "llave de usar y tirar" test -n "$FPR"
 check "build-repos.sh firma y se verifica a sí mismo" bb "cd /tmp/arxrepo/src && GNUPGHOME=/tmp/arxrepo/gpg ARX_REPO_KEY=$FPR \
     ARX_REPO_URL=$REPO ARX_REPO_INSECURE_URL=1 packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out >/dev/null"
-check "sin https:// se niega" bb "cd /tmp/arxrepo/src && ! GNUPGHOME=/tmp/arxrepo/gpg ARX_REPO_KEY=$FPR ARX_REPO_URL=$REPO \
-    packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out2 >/dev/null 2>&1"
+# testigo: se niega con su mensaje («must be https://»), no por otro fallo
+check "sin https:// se niega" bb "cd /tmp/arxrepo/src || exit 1; out=\$(GNUPGHOME=/tmp/arxrepo/gpg ARX_REPO_KEY=$FPR ARX_REPO_URL=$REPO \
+    packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out2 2>&1); [ \$? != 0 ] && grep -q 'must be https://' <<<\"\$out\""
 limactl shell "$B" sudo tar cf - -C /tmp/arxrepo out | tar xf - -C "$WORK"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$WORK/out" >/dev/null 2>&1 < /dev/null &
 SRV=$!
@@ -71,6 +72,7 @@ eb 'dnf -y -q remove arx >/dev/null 2>&1; dnf clean all >/dev/null 2>&1'
 # Lo alterado se rechaza por la firma, no por otra cosa: primero el bueno pasa, luego el alterado falla diciendo GPG.
 check "makecache con el repomd.xml bueno" eb 'dnf -y -q --disablerepo="*" --enablerepo=arxlab makecache >/dev/null 2>&1'
 (cd "$WORK/out/rpm/repodata" && cp repomd.xml repomd.xml.good && perl -pi -e 's/<revision>/<revision>9/' repomd.xml)
+# testigo: dnf dice por qué (gpg o signature), y el bueno pasó justo antes
 check "un repomd.xml alterado se rechaza por su firma" eb 'dnf clean all >/dev/null 2>&1
     ! out=$(dnf -y --disablerepo="*" --enablerepo=arxlab makecache 2>&1) && echo "$out" | grep -qi "gpg\|signature"'
 mv "$WORK/out/rpm/repodata/repomd.xml.good" "$WORK/out/rpm/repodata/repomd.xml"
@@ -78,6 +80,7 @@ mv "$WORK/out/rpm/repodata/repomd.xml.good" "$WORK/out/rpm/repodata/repomd.xml"
 step "3. apt (Ubuntu)"
 bb "cp /tmp/arxrepo/out/arx-archive-keyring.gpg /usr/share/keyrings/arxlab-keyring.gpg
     sed -e 's#arx-archive-keyring#arxlab-keyring#' /tmp/arxrepo/out/arx.sources > /etc/apt/sources.list.d/arxlab.sources"
+# testigo: apt trajo el InRelease del repositorio del lab (Get o Hit)
 check "apt-get update verifica InRelease con signed-by" bb "apt-get update 2>&1 | grep -Eq '^(Get|Hit):[0-9]+ $REPO/apt stable InRelease' && \
     ! apt-get update 2>&1 | grep -qi 'NO_PUBKEY\\|not signed\\|BADSIG\\|is not signed'"
 check "el paquete viene de ese repositorio y baja verificado" bb 'd=$(mktemp -d) && chown _apt "$d" && cd "$d" && \
