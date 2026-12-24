@@ -6058,6 +6058,30 @@ ES = {
         'alguien intenta parar Arx',
     "Arx: {path} waits for Arx's gate to say which limits an account accepted; it is judged then":
         "Arx: {path} espera a que el gate de Arx diga qué topes aceptó una cuenta; se juzga entonces",
+    "{entry} in secrets.json is not vouched by an Arx account: nothing is sent to {n} until it is":
+        "{entry} de secrets.json no lo avala una cuenta de Arx: a {n} no se envía nada hasta entonces",
+    "  destination secrets (secrets.json): {v}":
+        "  secretos de destino (secrets.json): {v}",
+    "⚠ {entry} in secrets.json is not the one an Arx account set: Arx does not use it. If it was you:  sudo arx protect adopt":
+        "⚠ {entry} en secrets.json no es el que puso una cuenta de Arx: Arx no lo usa. Si fuiste tú:  sudo arx protect adopt",
+    "⚠ secrets.json also has {entries} that no account set: this command does not vouch them, so Arx does not use them. If they are yours:  sudo arx protect adopt":
+        "⚠ secrets.json tiene además {entries}, que no puso ninguna cuenta: esta orden no los avala, así que Arx no los usa. Si son tuyos:  sudo arx protect adopt",
+    "{entries} in secrets.json changed without an Arx account: Arx does not use them (data goes only to the destinations an account vouched)":
+        "{entries} en secrets.json cambiaron sin una cuenta de Arx: Arx no los usa (los datos van solo a los destinos que avaló una cuenta)",
+    "a key or token there decides which account receives Arx's data. If it was you:  sudo arx protect adopt":
+        "una llave o un token de ahí decide qué cuenta recibe los datos de Arx. Si fuiste tú:  sudo arx protect adopt",
+    "with a gate state that cannot be believed, Arx uses none of the destination secrets in secrets.json until an account accepts them:  sudo arx protect adopt":
+        "con un estado del gate que no se puede creer, Arx no usa ninguno de los secretos de destino de secrets.json hasta que una cuenta los acepte:  sudo arx protect adopt",
+    "Arx now keeps a print of the destination secrets in secrets.json ({entries}): from here on only an Arx account changes them (arx ai key set, arx setup, arx protect adopt)":
+        "Arx guarda ahora una huella de los secretos de destino de secrets.json ({entries}): desde aquí solo los cambia una cuenta de Arx (arx ai key set, arx setup, arx protect adopt)",
+    "⚠ Arx's gate did not answer: {entry} in secrets.json is not used until it can check it":
+        "⚠ el gate de Arx no contestó: {entry} de secrets.json no se usa hasta que pueda comprobarlo",
+    "Arx's strict loader does not accept secrets.json: Arx uses none of its destination secrets until it does":
+        "el cargador estricto de Arx no acepta secrets.json: Arx no usa ninguno de sus secretos de destino hasta que lo acepte",
+    "look at the file (a repeated key, a byte order mark), or, if what is there is yours:  sudo arx protect adopt":
+        "mira el fichero (una clave repetida, una marca BOM) o, si lo que hay es tuyo:  sudo arx protect adopt",
+    "⚠ Arx's gate is still checking its state (the TPM has not answered yet): what this command wrote in secrets.json is not vouched yet. Run the command again in a moment.":
+        "⚠ el gate de Arx aún está comprobando su estado (el TPM no ha contestado): lo que esta orden escribió en secrets.json aún no queda avalado. Repite la orden en un momento.",
     'refused (drop-in)':
         'se niega (drop-in)',
     "unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop":
