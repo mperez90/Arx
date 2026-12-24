@@ -3383,10 +3383,19 @@ class SecretGuard:
         self.schema = SET_SCHEMA
         return True
 
-    def _new_maps(self) -> None:
-        """Los mapas que traen los esquemas que a este conjunto le faltan: creados ahora (lo que hubiera con ese nombre
-        se sustituye), en «ids» antes de fijarlos."""
-        for name in [n for v, names in SEC_NEW_MAPS.items() if v > getattr(self, "schema", 1) for n in names]:
+    def ensure_map(self, name: str) -> bool:
+        """gate-vuelve: un mapa opcional que ningún programa usa (`progs`) y a este conjunto le falta (uno de antes): lo
+        crea el gate registrado, como los de un esquema nuevo. True si el conjunto lo tiene."""
+        if name not in self.fds and self.path:
+            self._new_maps([name])
+        return name in self.fds
+
+    def _new_maps(self, only: list[str] | None = None) -> None:
+        """Los mapas que traen los esquemas que a este conjunto le faltan (o los de `only`): creados ahora (lo que
+        hubiera con ese nombre se sustituye), en «ids» antes de fijarlos."""
+        names = list(only) if only is not None else \
+            [n for v, names in SEC_NEW_MAPS.items() if v > getattr(self, "schema", 1) for n in names]
+        for name in names:
             ks, vs, n, kname = SEC_MAP_SPECS[name]
             fd = map_create(ks, vs, n, kname, flags=BPF_F_RDONLY_PROG if name in SEC_RDONLY_PROG else 0)
             mid = None

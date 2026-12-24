@@ -3872,6 +3872,12 @@ class Keeper:
             return
         aux = bpflsm.seal_aux()
         progs = (bpflsm.ANCHOR_PROG_LOADING, bpflsm.ANCHOR_PROG_SEALED, bpflsm.ANCHOR_PROG_DIED)
+        ensure = getattr(sec, "ensure_map", None)
+        if ensure is not None:
+            try:
+                ensure("progs")          # un conjunto de antes, sin el mapa de los programas: ya lo tiene
+            except OSError as _err:
+                vitals.swallowed("selfprotect.Keeper._seal_programs", _err)
         try:
             have = sec.progs()
             if not isinstance(have, dict):

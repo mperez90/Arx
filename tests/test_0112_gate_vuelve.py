@@ -768,6 +768,31 @@ class RestartingTheGateWithTheWindowSaysNothingFalse(unittest.TestCase):
         self.assertEqual(out, [[], []])
 
 
+class ASetFromBeforeGetsItsProgramMap(unittest.TestCase):
+    def test_the_registered_gate_makes_the_missing_map(self):
+        made = []
+        sec = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        sec.fds, sec.path = {}, "/sys/fs/bpf/arx-sec-x"
+        with mock.patch.object(bpflsm.SecretGuard, "_new_maps", lambda self, only=None: made.append(only)
+                               or self.fds.update({n: 9 for n in only})):
+            self.assertTrue(sec.ensure_map("progs"))
+            self.assertTrue(sec.ensure_map("progs"))
+        self.assertEqual(made, [["progs"]])
+        sec2 = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        sec2.fds, sec2.path = {}, None                   # sin fijar: nada que crear
+        self.assertFalse(sec2.ensure_map("progs"))
+
+    def test_sealing_asks_for_it_first(self):
+        asked = []
+        sec = FakeSet()
+        sec.ensure_map = lambda name: asked.append(name) or True
+        k = selfprotect.Keeper({})
+        k.sec = sec
+        with mock.patch.object(bpflsm, "seal_with", lambda s: None):
+            k._seal_programs()
+        self.assertEqual(asked, ["progs"])
+
+
 class WhatItWritesIsOpenedOnce(unittest.TestCase):
     def setUp(self):
         import tempfile, shutil
