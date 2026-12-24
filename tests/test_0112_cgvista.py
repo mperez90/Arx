@@ -15,6 +15,7 @@ import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -76,10 +77,21 @@ class TheRootOfTheTree(_Tree):
         with self.assertRaises(cgroupfs.ViewError):
             cgroupfs.Root(self.d)                                   # un directorio temporal no es cgroup2
         with mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC):
-            cgroupfs.Root(self.d).close()
-            open(os.path.join(self.d, "cgroup.events"), "w").close()   # la raíz de un espacio de nombres de cgroups
             with self.assertRaises(cgroupfs.ViewError):
-                cgroupfs.Root(self.d)
+                cgroupfs.Root(self.d, host_root="")                 # su inodo no es el de la raíz del árbol
+            with mock.patch.object(cgroupfs, "CGROUP2_ROOT_INO", os.stat(self.d).st_ino):
+                cgroupfs.Root(self.d, host_root="").close()
+                real_stat = os.stat
+                other = SimpleNamespace(st_dev=os.stat(self.d).st_dev + 1)
+                with mock.patch.object(cgroupfs.os, "stat",
+                                       lambda p, *a, **k: other if p == "/h" + os.path.abspath(self.d)
+                                       else real_stat(p, *a, **k)):
+                    with self.assertRaises(cgroupfs.ViewError):
+                        cgroupfs.Root(self.d, host_root="/h")       # no es el árbol de cgroups de PID 1
+                cgroupfs.Root(self.d, host_root="/sin-pid1").close()   # sin poder mirarlo: como antes
+                open(os.path.join(self.d, "cgroup.events"), "w").close()   # la raíz de un espacio de nombres de cgroups
+                with self.assertRaises(cgroupfs.ViewError):
+                    cgroupfs.Root(self.d, host_root="")
 
     def test_the_walk_lists_files_and_goes_down(self):
         os.makedirs(os.path.join(self.sl, "arx.service", "sub"))
@@ -133,6 +145,14 @@ class WithoutOpenat2(_Tree):
         with self.assertRaises(cgroupfs.ViewError):
             r.stat("system.slice/arx.service")
 
+    def test_with_the_mount_of_each_descriptor_it_can(self):
+        """Sin mountinfo pero con el mnt_id de cada descriptor (paso a paso, cada uno del montaje de la raíz)."""
+        r = self.root([])
+        os.unlink(os.path.join(self.d, "mountinfo"))
+        r._below = (0.0, None)
+        r.mnt = 1
+        self.assertTrue(r.checkable())
+
     def test_a_space_in_the_mount_point(self):
         os.makedirs(os.path.join(self.sl, "a b"))
         r = self.root([os.path.join(self.sl, "a b")])
@@ -143,6 +163,7 @@ class WithoutOpenat2(_Tree):
         r = self.root([])
         os.unlink(os.path.join(self.d, "mountinfo"))
         r._below = (0.0, None)
+        r.mnt = None                                                   # ni el montaje de cada descriptor
         self.assertFalse(r.checkable())
         self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # se lee, pero sin comprobar
         with mock.patch.object(selfprotect, "CGROUP_ROOT", self.d), mock.patch.object(selfprotect, "CGROUP", self.sl), \
@@ -199,17 +220,17 @@ class WhatTheGateProtects(_Tree):
         opened = []
 
         class R:
-            def __init__(self, path, magic=cgroupfs.CGROUP2_SUPER_MAGIC):
-                opened.append(path)
+            def __init__(self, path, magic=cgroupfs.CGROUP2_SUPER_MAGIC, clone=False):
+                opened.append((path, clone))
                 self.path, self.fd = path, 3
         selfprotect._cgroot.update(root=None, why=None)
         self.addCleanup(selfprotect._cgroot.update, {"root": None, "why": None})
         with mock.patch.object(cgroupfs, "Root", R):
             self.assertIs(selfprotect._cg_root(), selfprotect._cg_root())
-        self.assertEqual(opened, [selfprotect.CGROUP_ROOT])
+        self.assertEqual(opened, [(selfprotect.CGROUP_ROOT, True)])      # su copia separada
 
     def test_a_hybrid_tree_uses_its_unified_root(self):
-        def root(path, magic=cgroupfs.CGROUP2_SUPER_MAGIC):
+        def root(path, magic=cgroupfs.CGROUP2_SUPER_MAGIC, clone=False):
             if not path.endswith("unified"):
                 raise cgroupfs.ViewError(18, "not cgroup2", path)
             return mock.Mock(path=path, fd=3)

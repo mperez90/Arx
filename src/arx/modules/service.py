@@ -32,6 +32,7 @@ DOWN_UNIT_PATH = "/etc/systemd/system/arx-down.service"
 REVIVE_UNIT_PATH = "/etc/systemd/system/arx-revive.service"
 REVIVE_TIMER_PATH = "/etc/systemd/system/arx-revive.timer"
 MAINTENANCE_SLICE_PATH = "/etc/systemd/system/arx-maintenance.slice"
+SLICE_PATH = "/etc/systemd/system/arx.slice"   # S1: el slice propio de Arx (el de mantenimiento cuelga de él)
 # instalado antes de sellar: espera al sellado para arrancar (no un bucle de reinicios)
 START_PENDING = "start-when-sealed.json"
 
@@ -219,6 +220,8 @@ OnFailure=arx-down.service
 
 [Service]
 Type=simple
+# In Arx's own slice: what is done to system.slice does not reach it.
+Slice=arx.slice
 ExecStart={exec_start} guard{' --enforce' if enforce else ''}
 # Nothing from the manager's environment loads code into Arx (systemctl set-environment LD_PRELOAD=…, PYTHONPATH=…).
 UnsetEnvironment={UNSET_ENV}
@@ -236,7 +239,7 @@ RestartSec=10
 # starved either: an attacker who saturates the host must not blind it (saturation lab, 0.0.9.1). More CPU and
 # I/O weight than an ordinary service, a small memory reserve, and among the last the OOM killer picks: its own
 # leak still hits MemoryMax inside its cgroup, never the host.
-MemoryMin=64M
+MemoryMin={GUARD_MEMORY_MIN_TEXT}
 MemoryLow=128M
 MemoryHigh={GUARD_MEMORY_HIGH_TEXT}
 MemoryMax={GUARD_MEMORY_MAX_TEXT}
@@ -313,6 +316,28 @@ Type=oneshot
 ExecStart={exec_start} service down
 # notify.send gets 45 s in total; keep ample margin for JSONL persistence and slow storage.
 TimeoutStartSec=90
+"""
+
+
+GUARD_MEMORY_MIN_TEXT = "64M"
+
+
+def slice_text() -> str:
+    """S1: el slice propio de Arx, de primer nivel (arx-maintenance.slice cuelga de él). Sin topes: los de cada unidad
+    bastan, y lo que se haga con system.slice no le llega. Con más peso que un slice cualquiera y la reserva de memoria
+    de sus unidades (la de una unidad solo vale si su slice la tiene)."""
+    return """[Unit]
+Description=Arx - the slice of Arx's own services
+Documentation=man:arx(1)
+# Only systemd stops it, in a shutdown: its units refuse a manual stop too.
+RefuseManualStop=yes
+
+[Slice]
+CPUWeight=1000
+IOWeight=1000
+# What its units reserve (the guard 64M, the gate 32M) holds only if their slice reserves it too.
+MemoryMin=96M
+MemoryLow=128M
 """
 
 
@@ -513,6 +538,7 @@ def _manual_instructions(dest: Path) -> None:
     else:
         print(tr("Requires root. Install it with:"))
     print(f"  sudo cp {dest} {UNIT_PATH}")
+    print(f"  sudo cp {dest.with_name('arx.slice')} {SLICE_PATH}")
     slice_dest = dest.with_name("arx-maintenance.slice")
     print(f"  sudo cp {slice_dest} {MAINTENANCE_SLICE_PATH}")
     print("  sudo systemctl daemon-reload && sudo systemctl enable --now arx")
@@ -631,6 +657,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     if not (_systemd_available() and _is_root()):
         dest = config.state_dir() / "arx.service"
         write_unit(dest, text)
+        write_unit(config.state_dir() / "arx.slice", slice_text())
         write_unit(config.state_dir() / "arx-maintenance.slice", maintenance_slice_text())
         _manual_instructions(dest)
         return 0
@@ -640,6 +667,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     write_unit(DOWN_UNIT_PATH, down_unit_text(exec_start or _default_exec()))
     write_unit(REVIVE_UNIT_PATH, revive_unit_text())
     write_unit(REVIVE_TIMER_PATH, revive_timer_text())
+    write_unit(SLICE_PATH, slice_text())
     write_unit(MAINTENANCE_SLICE_PATH, maintenance_slice_text())
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
     was_active = systemctl("is-active", "--quiet", "arx", check=False).returncode == 0
@@ -743,8 +771,10 @@ def refresh_maintenance() -> int:
     _refresh_auto_timer()  # B80: también si el servicio aún espera al sellado
     if not os.path.exists(UNIT_PATH):
         return 0
+    write_unit(SLICE_PATH, slice_text())   # S1: antes que las unidades que cuelgan de él
     write_unit(MAINTENANCE_SLICE_PATH, maintenance_slice_text())
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
+    sealed[SLICE_PATH] = _sha(SLICE_PATH)
     sealed[MAINTENANCE_SLICE_PATH] = _sha(MAINTENANCE_SLICE_PATH)
     _refresh_own_units(sealed)
     config.write_json(config.state_dir() / "self.json", sealed)
@@ -938,7 +968,7 @@ def clear_upgrade_mark(env=None) -> bool:
 
 def _units() -> tuple:
     return (UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, REVIVE_TIMER_PATH,
-            MAINTENANCE_SLICE_PATH)
+            MAINTENANCE_SLICE_PATH, SLICE_PATH)
 DNSEARLY_UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"   # = dnsearly.UNIT_PATH (sellada aparte, como el gate)
 DROPIN_DIRS = tuple(f"{p}.d" for p in (*_units(), DNSEARLY_UNIT_PATH))
 

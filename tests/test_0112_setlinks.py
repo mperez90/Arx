@@ -23,7 +23,8 @@ from arx.modules import bpflsm, bpflsm_hist, selfprotect  # noqa: E402
 
 SET = "/sys/fs/bpf/arx-sec-77"
 FULL_OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
-            "map_id": 9, "i_generation": 10, "tgid": 11}
+            "map_id": 9, "i_generation": 10, "tgid": 11,
+            "s_magic": 12, "d_name": 13, "qstr_name": 14, "p_dentry": 15, "d_parent": 16, "pid": 17}   # pinroot
 
 
 class ByteVM:
@@ -441,7 +442,8 @@ class GuardRegistered(unittest.TestCase):
 
 class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
     def test_this_version_and_the_earlier_rename(self):
-        g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}, {}, False)
+        g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "lead": 9,
+                                     "gone": 10}, {}, False)
         loaded = {}
         counter = iter(range(300, 400))
 

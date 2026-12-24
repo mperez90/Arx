@@ -610,7 +610,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 INTERNAL_KINDS = {"log_epoch": N_("public seal of the log"), "pkg_manifest_sealed": N_("package seal"),
                   "maintainers_pinned": N_("maintainer keys"), "maintainers_rotated": N_("maintainer keys"),
                   "log_rotated": N_("log rotation"), "log_compacted": N_("log compaction"),
-                  "vaccine_applied": N_("vaccines")}
+                  "vaccine_applied": N_("vaccines"), "valuable_budget_sealed": N_("valuable trees' budgets")}
 RECENT_TAIL_BYTES = 512 * 1024
 
 

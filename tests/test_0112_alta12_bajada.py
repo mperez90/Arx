@@ -14,7 +14,6 @@ os.environ["ARX_LANG"] = "es"
 
 import json  # noqa: E402
 import sys  # noqa: E402
-import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
