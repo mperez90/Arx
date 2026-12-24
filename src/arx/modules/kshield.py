@@ -483,8 +483,9 @@ def copy_verdict(off: dict, fds: dict) -> list:
     (PX_ASK). Si el gate la dio por buena, a «allow»; si no lo era, sigue la política. Si aún no lo ha dicho, se le
     pregunta una vez y la llamada se repite: devuelve -ERESTARTNOINTR y el proceso vuelve a entrar en ella desde el
     principio, sin que haya corrido nada de la copia. Para repetirla, el núcleo pide que haya algo pendiente al volver:
-    una parada que se retira en el acto. Como mucho COPY_WAIT_NS, y solo si quien contesta late: pasado eso, la política,
-    y la próxima vez se pregunta de nuevo. Usa r0-r5, r7, r8, CV, SCRATCH y HB; r9 (la clase) se conserva."""
+    una parada que se retira en el acto (si no se pudiera retirar, el proceso acaba ahí: parado no se queda). Como mucho
+    COPY_WAIT_NS, y solo si quien contesta late: pasado eso, la política, y la próxima vez se pregunta de nuevo.
+    Usa r0-r5, r7, r8, CV, SCRATCH y HB; r9 (la clase) se conserva."""
     from arx.modules import kguard as k
     if "copies" not in fds:
         return []
@@ -519,8 +520,9 @@ def copy_verdict(off: dict, fds: dict) -> list:
         b.add_imm(8, -1), ("jne_imm", 8, 0, "cp_pause"),
         "cp_repeat",
         b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), ("jne_imm", 0, 0, "cp_done"),
-        b.mov_imm(1, SIGCONT), b.call(HELPER_SEND_SIGNAL),
+        b.mov_imm(1, SIGCONT), b.call(HELPER_SEND_SIGNAL), ("jne_imm", 0, 0, "cp_stuck"),
         b.mov_imm(0, -ERESTARTNOINTR), b.exit_(),
+        "cp_stuck", b.mov_imm(1, SIGKILL), b.call(HELPER_SEND_SIGNAL), ("ja", "cp_done"),
         "cp_late", b.st_dw(8, 0, 0),
         "cp_done",
     ]

@@ -36,7 +36,7 @@ class Vm(_bpfvm.VM):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.asked, self.signals, self.stored, self.room, self.ring_ok, self.signal_ok = [], [], {}, True, True, True
-        self.hash = -95
+        self.hash, self.lost = -95, None
 
     def _call(self, fn, r):
         if fn == 5:
@@ -57,7 +57,7 @@ class Vm(_bpfvm.VM):
             return 0
         if fn == kshield.HELPER_SEND_SIGNAL:
             self.signals.append(r[1])
-            return 0 if self.signal_ok else -1
+            return 0 if self.signal_ok and r[1] != self.lost else -1
         if fn == kshield.HELPER_IMA_FILE_HASH:
             return self.hash
         return super()._call(fn, r)
@@ -180,6 +180,12 @@ class TheWait(unittest.TestCase):
             self.assertNotIn(kshield.SIGCONT, vm.signals, what)
             if what == "ring_ok":
                 self.assertEqual((vm.noted(), vm.signals), (0, []))
+
+    def test_it_never_stays_stopped(self):
+        vm = machine()
+        vm.lost = kshield.SIGCONT                    # la parada no se pudo retirar
+        self.assertEqual(vm.run(memexec()), POLICY)
+        self.assertEqual(vm.signals, [kshield.SIGSTOP, kshield.SIGCONT, kshield.SIGKILL])
 
     def test_the_pause_ends_by_itself(self):
         vm = machine()
