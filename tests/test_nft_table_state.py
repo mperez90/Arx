@@ -723,12 +723,15 @@ class When(Tables):
                 over = threading.Event()
 
                 def release(tried=tried, over=over):
-                    for ev, wait in ((tried, None), (over, 30)):      # si no puede ahora, cuando lo suelte quien escribe la tabla
-                        if wait:
-                            ev.wait(wait)
-                        with contextlib.suppress(config.LockTimeout, ValueError), config.locked(timeout=0):
+                    try:
+                        with config.locked(timeout=0):
                             self.k.tables["arx"]["sets"]["block_ipv4"]["elements"].remove("192.0.2.50")
-                        ev.set()
+                    except config.LockTimeout:         # ahora no puede: cuando lo suelte quien escribe la tabla
+                        tried.set()
+                        over.wait(30)
+                        with config.locked(timeout=0):
+                            self.k.tables["arx"]["sets"]["block_ipv4"]["elements"].remove("192.0.2.50")
+                    tried.set()
 
                 def saved(name, real=real, others=others, release=release, tried=tried):
                     got = real(name)
