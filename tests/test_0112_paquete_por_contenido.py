@@ -35,8 +35,8 @@ class APackageIsKnownByWhatItSaysInside(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        selfprotect._pkg_seen.clear()
-        self.addCleanup(selfprotect._pkg_seen.clear)
+        selfprotect._pkg_memo.forget()
+        self.addCleanup(selfprotect._pkg_memo.forget)
 
     def put(self, name, data):
         p = os.path.join(self.d, name)

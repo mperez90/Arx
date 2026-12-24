@@ -116,8 +116,8 @@ class StopPolicyTests(Base):
         for path, name in ((pkg, "arx"), (other, "bash")):     # Arx reconoce su paquete por lo que dice dentro
             with open(path, "wb") as f:
                 f.write(rpm_bytes(name))
-        selfprotect._pkg_seen.clear()
-        self.addCleanup(selfprotect._pkg_seen.clear)
+        selfprotect._pkg_memo.forget()
+        self.addCleanup(selfprotect._pkg_memo.forget)
         for pid, argv, opened in ((20, ["/usr/bin/python3", "/usr/bin/dnf", "upgrade", "-y"], [other]),
                                   (21, ["python3", "/tmp/fake.py"], [pkg])):          # no es un gestor: no cuenta
             os.makedirs(os.path.join(proc, str(pid), "fd"))

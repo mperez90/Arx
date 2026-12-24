@@ -12580,14 +12580,14 @@ def exit_now(code: int = 0, budget: float = EXIT_BUDGET_S, first=None) -> None:
 
 
 _PKG_EXT = re.compile(r"\.(?:rpm|deb)$")
-_pkg_seen: dict = {}            # {(dispositivo, inodo, tamaño, mtime_ns): ¿es el paquete arx?}
+_pkg_memo = memo.Memo(ttl=3600.0, retry=1.0, retry_max=30.0, size=64)   # (disco, inodo, tamaño, fecha) → ¿es el paquete arx?
 
 
 def arx_package_file(path: str) -> bool:
     """0.1.2: ¿Es ese fichero un paquete de Arx? Por lo que dice dentro (el campo Package del control de un .deb, el
     NAME de la cabecera de un .rpm), nunca por su nombre: un paquete autorizado puede llamarse como quiera (arx.deb,
     paquete.deb) y uno llamado arx_… puede no serlo. Sin lanzar nada (también en el gate): los lectores de aptchain y
-    rpmdb. Lo leído se recuerda por inodo, tamaño y fecha."""
+    rpmdb. Lo leído se recuerda por inodo, tamaño y fecha; lo que no se entendió se vuelve a leer."""
     if not isinstance(path, str) or not path.startswith("/") or not _PKG_EXT.search(path):
         return False
     try:
@@ -12598,25 +12598,19 @@ def arx_package_file(path: str) -> bool:
     if not _st.S_ISREG(st.st_mode):
         return False
     key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    hit = _pkg_seen.get(key)
-    if hit is not None:
-        return hit
-    name = None
-    try:
-        if path.endswith(".deb"):
-            from arx.modules import aptchain
-            m = aptchain.deb_manifest(path, need_conffiles=False)
-            name = (m or {}).get("package")
-        else:
+
+    def read():
+        try:
+            if path.endswith(".deb"):
+                from arx.modules import aptchain
+                m = aptchain.deb_manifest(path, need_conffiles=False)
+                return memo.UNKNOWN if m is None else m.get("package") == "arx"
             from arx.modules import rpmdb
-            name = rpmdb.rpm_file_header(path).str("NAME")
-    except Exception as _err:  # noqa: BLE001 - lo que no se entiende no es un paquete de Arx (y se cuenta)
-        vitals.swallowed("selfprotect.arx_package_file", _err)
-    ok = name == "arx"
-    if len(_pkg_seen) > 64:
-        _pkg_seen.clear()
-    _pkg_seen[key] = ok
-    return ok
+            return rpmdb.rpm_file_header(path).str("NAME") == "arx"
+        except Exception as _err:  # noqa: BLE001 - lo que no se entiende no es un paquete de Arx (se cuenta, y no se recuerda)
+            vitals.swallowed("selfprotect.arx_package_file", _err)
+            return memo.UNKNOWN
+    return bool(_pkg_memo.get(key, read, False))
 
 
 def _holds_arx_package(proc: str, pid: str) -> bool:
