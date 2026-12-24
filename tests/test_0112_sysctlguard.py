@@ -862,7 +862,6 @@ class TheSet(Fake):
         self.k.pins["/sys/fs/bpf/arx-sec-3/c_sysctl"] = held
         with mock.patch.object(selfprotect, "_cg_root", lambda: self.root), \
                 mock.patch.object(selfprotect, "_relay_holding", lambda: None), \
-                mock.patch.object(selfprotect, "_holds_handoff", lambda p: False), \
                 mock.patch.object(bpflsm, "discard_set") as gone:
             selfprotect.release_relay()
             self.assertEqual(self.k.at[1], [held, other])
