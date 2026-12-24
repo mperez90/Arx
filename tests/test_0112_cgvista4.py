@@ -10,6 +10,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -522,6 +523,37 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
                                    lambda want: order.append("repone") or list(want)):
                 selfprotect.guardian_cg_watch()
         self.assertEqual(order, ["repone", "aviso"])
+
+    def test_the_ring_and_the_watch_are_made_as_arx(self):
+        """El ringbuf y los programas del aviso se crean dentro de creating_bpf: el gate los tiene por de Arx."""
+        inside, made = [False], []
+
+        @contextlib.contextmanager
+        def creating():
+            inside[0] = True
+            try:
+                yield None
+            finally:
+                inside[0] = False
+
+        class Disp:
+            def on(_s, kind, fn):
+                pass
+
+            def on_lost(_s, fn, key=None):
+                pass
+
+        def urgent():
+            made.append(("ringbuf", inside[0]))
+            return mock.Mock(fd=5, lost_fd=6), Disp()
+
+        def watch(ring):
+            made.append(("Cg2Watch", inside[0]))
+            return self.watch
+        with mock.patch.object(selfprotect, "creating_bpf", creating), mock.patch.object(bpfring, "urgent", urgent), \
+                mock.patch.object(bpflsm, "Cg2Watch", watch):
+            self.assertIsNone(selfprotect.guardian_cg_watch())
+        self.assertEqual(made, [("ringbuf", True), ("Cg2Watch", True)])
 
     def test_without_a_ring_the_round_stays(self):
         with mock.patch.object(bpfring, "urgent", lambda: (None, None)), \
