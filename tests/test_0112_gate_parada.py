@@ -1613,7 +1613,7 @@ class TheLimitsWindow(_Env):
         with mock.patch.object(k, "_persist_auth", lambda now=False: True):
             r = k._unit_limits({"unit": "arx-gate.service", "set": props, "grant": "t"}, 500)
         self.assertEqual((r["ok"], r["opened"]), (True, False))
-        self.assertEqual(k.unlocked_until, until)
+        self.assertAlmostEqual(k.unlocked_until, until, delta=1.0)   # la misma (su hora de pared, calculada ahora)
 
     def test_a_grant_without_the_key_does_not_count(self):
         k = self.keeper()
