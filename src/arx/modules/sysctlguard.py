@@ -12,6 +12,9 @@ Vive en el conjunto fijado (bpflsm, SEC_SYSCTL) y usa sus mapas: `occupied` (con
 `knobs` y `tries`. Va enganchado sin enlace, así que sigue decidiendo mientras el gate vuelve; quitarlo es cosa del gate
 registrado (bpflsm.sec_bpf_program). Hasta que el gate tiene su conjunto, uno provisional con mapas propios.
 
+Donde no se puede poner (un servidor sin cgroup2), las dos primeras las guarda bpflsm.sec_switch_program: solo el gate abre
+esos ficheros para escribir.
+
 `SysctlGuard` lo tiene el gate (ftguard.Guard.cg): lo pone antes de su primer programa LSM, en cada vuelta mira que sigue
 enganchado y el último (cada programa ve lo que dejó escrito el anterior), y quita los ajenos que cambian lo que se escribe o
 que no dejan que las claves valgan lo que deben. De los ajenos cuenta lo que hacen, no de quién son: bpflsm.sec_prog_program
@@ -42,6 +45,7 @@ MAX_PROGS = 64                    # los que caben en un cgroup (BPF_CGROUP_MAX_P
 NAME = b"arx_sysctl"
 SYSRQ_KEY = "kernel/sysrq"
 KEYS = (ftguard.FTRACE_KEY, ftguard.JIT_KEY, SYSRQ_KEY)      # su orden es el «destino» que se anota en `tries`
+OPENED = 8                        # y con esto sumado, la que alguien quiso abrir para escribir (sec_switch_program)
 SYSRQ_ALL = 0x1FF                 # lo que vale kernel.sysrq = 1: todas las funciones
 OWN_MAPS = ("tries", "occupied", "knobs")
 WAIT_S, WAIT_MAX_S = 2.0, 300.0   # tras un fallo, la espera hasta volver a probar (se dobla)
@@ -281,6 +285,7 @@ class SysctlGuard:
         self._seen: dict[int, int] = {}
         self._tries: list[dict] = []
         self._asked = None                          # el último conjunto con el que se probó
+        self._told: tuple | None = None             # (conjunto, KNOB_OPEN) que se le escribió
         self._next, self._wait = 0.0, 0.0
         self._events: collections.deque = collections.deque(maxlen=64)
         self._lock = threading.RLock()
@@ -301,7 +306,20 @@ class SysctlGuard:
                     self.state, self.why = "error", f"{type(e).__name__}: {str(e)[:200]}"
                     self._wait = min(WAIT_MAX_S, 2 * self._wait or WAIT_S)
                     self._next = time.monotonic() + self._wait
+            self._tell_open(sec)
             return [self._events.popleft() for _ in range(len(self._events))]
+
+    def _tell_open(self, sec) -> None:
+        """Con el programa de sysctl sin poner (un servidor sin cgroup2, o un fallo), quien guarda las claves es l_switch, que
+        no mira qué se escribe; puesto, el de sysctl."""
+        want = int(self.state in ("none", "error"))
+        if sec is None or not sec.fds or sec.fds.get("knobs") is None or self._told == (sec, want):
+            return
+        try:
+            b.map_update(sec.fds["knobs"], struct.pack("<I", b.KNOB_OPEN), struct.pack("<IIQ", want, 0, 0))
+            self._told = (sec, want)
+        except OSError as e:
+            vitals.swallowed("sysctlguard.SysctlGuard._tell_open", e)
 
     def window(self, until_ns: int) -> None:
         """La ventana de una cuenta: hasta `until_ns` (CLOCK_MONOTONIC de este proceso; 0 la cierra), kernel.sysrq admite
@@ -328,7 +346,7 @@ class SysctlGuard:
                 b._close_quiet(fd)
             self._drop_maps()
             self.sec, self.base, self.until, self.held, self.others = None, None, 0, None, {}
-            self.state, self.why, self._known, self._opened = "off", None, None, None
+            self.state, self.why, self._known, self._opened, self._told = "off", None, None, None, None
 
     def own_fds(self) -> list[int]:
         """Sin cerrojo: lo pide quien está creando otros objetos (Keeper.creating), y este los crea con el suyo tomado."""
@@ -710,6 +728,12 @@ def denied_finding(e: dict) -> dict:
         out["sev"] = "high"
         what = tr("give kernel.sysrq functions it did not have on this server")
         why = tr("if it was you: sudo arx protect unlock, change it, and Arx keeps the new value")
+    elif isinstance(at, int) and OPENED <= at < OPENED + len(KEYS):
+        key = ftguard.dotted(KEYS[at - OPENED])
+        out.update(sev="high", fp_key=f"{out['fp_key']}|open|{key}")
+        what = tr("open {key} to write", key=key)
+        why = tr("on this server only Arx's gate writes it, and it keeps it at 1; if a file of /etc/sysctl.d sets it, take "
+                 "that line out")
     else:
         key = ftguard.dotted(KEYS[at]) if isinstance(at, int) and 0 <= at < len(KEYS) else "?"
         out["fp_key"] += f"|{key}"

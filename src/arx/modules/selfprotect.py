@@ -6811,8 +6811,9 @@ class Keeper:
                 if a["sig"] == bpflsm.SECRET_MARK and (a["sender"] == os.getpid()
                                                        or (guard is not None and a["sender"] == guard)):
                     continue        # y el propio gate, al arrancar antes del relevo (espera; no es un intento)
-                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK) and a["sender"] == os.getpid():
-                    continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos
+                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK, bpflsm.SWITCH_MARK) and a["sender"] == os.getpid():
+                    continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos; ni sus
+                    #                 interruptores (ftguard) antes de estar registrado
                 if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.ARXFILE_MARK) and a["sender"] in left:
                     # el gate anterior, aún el mismo proceso, ya sin registro al irse (lo anotó él, registrado aún): se
                     # cuenta en el estado sin avisar, hasta GATE_LEFT_QUIET por gate (rev-integra2, G1: ya no abre esos

@@ -1320,10 +1320,11 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
              "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
              "ioctl32": "bpf_lsm_file_ioctl_compat", "bpf": "bpf_lsm_bpf", "prog": "bpf_lsm_bpf_prog",
-             "sigio": "bpf_lsm_file_send_sigiotask", "limit": "bpf_lsm_task_setrlimit"}
+             "sigio": "bpf_lsm_file_send_sigiotask", "limit": "bpf_lsm_task_setrlimit",
+             "switch": "bpf_lsm_file_open"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
-             "l_ioctl32", "l_bpf", "l_prog", "l_sigio", "l_limit")
+             "l_ioctl32", "l_bpf", "l_prog", "l_sigio", "l_limit", "l_switch")
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1334,8 +1335,8 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
 # (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
 # file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl; SYSCTL_SCHEMA = l_bpf, l_prog y los mapas `knobs` y
-# `judged` (sysctlguard); PROC_SCHEMA = l_sigio y l_limit (procguard). Un gate que adopta uno de esquema menor pone sus
-# programas encima (upgrade_programs)
+# `judged` (sysctlguard); PROC_SCHEMA = l_sigio y l_limit (procguard) y l_switch. Un gate que adopta uno de esquema menor
+# pone sus programas encima (upgrade_programs)
 SYSCTL_SCHEMA = 6
 PROC_SCHEMA = SYSCTL_SCHEMA + 1
 SET_SCHEMA = PROC_SCHEMA
@@ -1345,7 +1346,7 @@ GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en 
 ROLE_RELAY = 5
 # si un núcleo no los acepta, el conjunto se crea igual (sin la guarda del relevo; sin la de ioctl y bloqueos, el relevo no
 # da el reto y no atiende cuentas)
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog", "sigio", "limit")
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog", "sigio", "limit", "switch")
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -1377,9 +1378,14 @@ def sec_offsets(btf: BTF) -> dict | None:
     prog = {"p_type": btf.member("bpf_prog", "type"), "p_len": btf.member("bpf_prog", "len"),
             "p_insns": btf.member("bpf_prog", "insnsi"), "p_aux": btf.member("bpf_prog", "aux"),
             "a_id": btf.member("bpf_prog_aux", "id"), "a_dst": btf.member("bpf_prog_aux", "saved_dst_prog_type")}
-    if None in prog.values():
-        out["prog"] = None
-    return {**out, **prog} if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS) else None
+    entry, inode = btf.member("proc_inode", "sysctl_entry"), btf.member("proc_inode", "vfs_inode")
+    switch = {"f_mode": btf.member("file", "f_mode"), "s_magic": btf.member("super_block", "s_magic"),
+              "sysctl_entry": None if entry is None or inode is None else entry - inode,
+              "procname": btf.member("ctl_table", "procname")}
+    for hook, needs in (("prog", prog), ("switch", switch)):
+        if None in needs.values():
+            out[hook] = None
+    return {**out, **prog, **switch} if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS) else None
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -2157,6 +2163,39 @@ def sec_limit_program(off: dict, m: dict) -> bytes:
     ])
 
 
+def sec_switch_program(off: dict, m: dict) -> bytes:
+    """file_open: mientras `knobs` lo diga (KNOB_OPEN: el programa de sysctl de Arx no está puesto, como en un servidor sin
+    cgroup2), abrir para escribir las claves de ftguard.SWITCHES es solo del gate registrado. La clave se reconoce por el
+    nombre de su ctl_table, el mismo en todos los montajes de /proc."""
+    if m.get("knobs") is None:
+        return assemble([mov_imm(0, 0), exit_()])       # un conjunto de antes, que aún no tiene ese mapa
+    from arx.modules import ftguard, procguard, sysctlguard
+    names = [(sysctlguard.KEYS.index(key), key.rsplit("/", 1)[1].encode("ascii")) for key in ftguard.SWITCHES]
+    size = max(len(n) for _i, n in names) + 1           # con su cero
+    out = [
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),
+        ldx_w(2, 1, off["f_mode"]), and_imm(2, FMODE_WRITE), ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(9, 1, off["f_inode"]),
+        ldx_dw(2, 9, off["i_sb"]), ldx_dw(2, 2, off["s_magic"]), ("jne_imm", 2, procguard.PROC_MAGIC, "allow"),
+        st_w(10, -20, KNOB_OPEN), ld_map_fd(1, m["knobs"]), mov_reg(2, 10), add_imm(2, -20), call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(1, 0, 0), ("jeq_imm", 1, 0, "allow"),
+        *_sec_vacant(m["occupied"], "allow"),
+        *procguard._read(9, off["sysctl_entry"], 8), ldx_dw(7, 10, -40), ("jeq_imm", 7, 0, "allow"),
+        *procguard._read(7, off["procname"], 8), ldx_dw(7, 10, -40),
+        st_dw(10, -40, 0), st_dw(10, -32, 0),
+        *procguard._read(7, 0, size),
+        ldx_dw(7, 10, -40), ldx_dw(9, 10, -32),
+    ]
+    for i, name in names:
+        out += [sysctlguard._imm64(1, sysctlguard._word(name)), ("jne_reg", 7, 1, f"k{i}"),
+                sysctlguard._imm64(1, sysctlguard._word(name[8:])), ("jne_reg", 9, 1, f"k{i}"),
+                mov_imm(8, sysctlguard.OPENED + i), ("ja", "who"), f"k{i}"]
+    return assemble([*out, ("ja", "allow"), "who", *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
+                     mov_imm(7, SWITCH_MARK), *_sec_tail(m["tries"])])
+
+
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
@@ -2171,7 +2210,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("bpf", "l_bpf", sec_bpf_program, b"arx_sec_bpf"),
                 ("prog", "l_prog", sec_prog_program, b"arx_sec_prog"),
                 ("sigio", "l_sigio", sec_sigio_program, b"arx_sec_sigio"),
-                ("limit", "l_limit", sec_limit_program, b"arx_sec_limit"))
+                ("limit", "l_limit", sec_limit_program, b"arx_sec_limit"),
+                ("switch", "l_switch", sec_switch_program, b"arx_sec_switch"))
 
 
 def old_builds(link: str) -> tuple:
@@ -2608,10 +2648,11 @@ SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchor
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
 # Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
-# vale una ventana, en el CLOCK_MONOTONIC del núcleo), y `judged`, lo que sec_prog_program le contesta
+# vale una ventana, en el CLOCK_MONOTONIC del núcleo), `judged`, lo que sec_prog_program le contesta, y desde
+# PROC_SCHEMA, KNOB_OPEN: 1 si las claves las guarda sec_switch_program (l_switch)
 SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged")
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged")}   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
-KNOB_SYSRQ, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 2, 3
+KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
 # el siguiente de este arranque. Clave {tipo, aux, id}; valor {at, digest}. Escriben solo el gate o el guardián

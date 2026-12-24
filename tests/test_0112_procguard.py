@@ -784,7 +784,7 @@ class InTheSet(unittest.TestCase):
             self.assertEqual(self.ask(bpflsm.sec_limit_program, 800 + i, 7, role=role), (0, []))
 
     def test_they_are_part_of_the_set(self):
-        for hook, link in (("sigio", "l_sigio"), ("limit", "l_limit")):
+        for hook, link in (("sigio", "l_sigio"), ("limit", "l_limit"), ("switch", "l_switch")):
             self.assertIn(hook, bpflsm.SEC_OPTIONAL_HOOKS)
             self.assertIn(link, bpflsm.SEC_LINKS)
             self.assertIn((hook, link), [p[:2] for p in bpflsm.SEC_PROGRAMS])

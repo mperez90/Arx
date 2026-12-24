@@ -251,6 +251,76 @@ class WhatTheyDo(unittest.TestCase):
         self.assertEqual(VM({}).run(code), 0)
 
 
+class WhoOpensThem(unittest.TestCase):
+    """bpflsm.sec_switch_program: donde el programa de sysctl no está puesto."""
+    OFF = {"tgid": 0x10, "group_leader": 0x18, "start": 0x28, "f_mode": 0x08, "f_inode": 0x20, "i_sb": 0x28, "s_magic": 0x60,
+           "sysctl_entry": -0x40, "procname": 0x10}
+    FILE, INODE, SB, TABLE, TEXT = (0x100000 * i for i in range(2, 7))
+
+    def ask(self, name=b"ftrace_enabled", knob=1, mode=2, magic=0x9FA0, role=None, vacant=False, pid=900, maps=()):
+        self.tries = HashMap(4, 48)
+        who = {} if role is None else {bpflsm.who_key(pid, role, 70): b"\1\0\0\0"}
+        self.vm = VM({TRIES: self.tries, OCCUPIED: HashMap(4, 4, {} if vacant else {bytes(4): b"\6\0\0\0"}),
+                      WHO: HashMap(16, 4, who),
+                      KNOBS: HashMap(4, 16, {} if knob is None else {b"\1\0\0\0": struct.pack("<IIQ", knob, 0, 0)})}, pid=pid)
+        o, put = self.OFF, self.vm.put
+        put(CTX, struct.pack("<Q", self.FILE))
+        put(self.FILE + o["f_mode"], struct.pack("<I", mode))
+        put(self.FILE + o["f_inode"], struct.pack("<Q", self.INODE))
+        put(self.INODE + o["i_sb"], struct.pack("<Q", self.SB))
+        put(self.SB + o["s_magic"], struct.pack("<Q", magic))
+        put(self.INODE + o["sysctl_entry"], struct.pack("<Q", self.TABLE if name is not None else 0))
+        put(self.TABLE + o["procname"], struct.pack("<Q", self.TEXT))
+        put(self.TEXT, (name or b"") + b"\0lo que siga")
+        put(TASK + o["tgid"], struct.pack("<I", pid))
+        put(TASK + o["group_leader"], struct.pack("<Q", TASK))
+        put(TASK + o["start"], struct.pack("<Q", 70 * bpflsm.NSEC_PER_TICK))
+        m = {"tries": TRIES, "occupied": OCCUPIED, "knobs": KNOBS, "who": WHO}
+        got = self.vm.run(bpflsm.sec_switch_program(o, {k: v for k, v in m.items() if k not in maps}))
+        return got, [struct.unpack_from("<QQQ", v)[1:] for v in self.vm.items(TRIES).values()]
+
+    def test_only_the_gate(self):
+        for i, name in enumerate((b"ftrace_enabled", b"bpf_jit_enable")):
+            for mode in (2, 3):
+                self.assertEqual(self.ask(name, mode=mode),
+                                 (-errno.EPERM, [(bpflsm.SWITCH_MARK, sysctlguard.OPENED + i)]))
+            for role in (bpflsm.ROLE_GUARD, bpflsm.ROLE_RELAY):
+                self.assertEqual(self.ask(name, role=role)[0], -errno.EPERM)
+            self.assertEqual(self.ask(name, role=bpflsm.ROLE_GATE), (0, []))
+            self.assertEqual(self.ask(name, pid=1)[0], -errno.EPERM)
+
+    def test_everything_else(self):
+        for kw in ({"mode": 1}, {"magic": 0x62656572}, {"name": None}, {"name": b"ftrace_enabled2"}, {"name": b"ftrace_enable"},
+                   {"name": b"pid_max"}, {"name": b"bpf_jit_harden"}, {"vacant": True}):
+            self.assertEqual(self.ask(**kw), (0, []), kw)
+
+    def test_with_the_sysctl_program_in_place_it_decides(self):
+        self.assertEqual(self.ask(knob=0), (0, []))
+        self.assertEqual(self.ask(knob=None), (0, []))
+        self.assertEqual(self.ask(maps=("knobs",)), (0, []))
+
+    def test_each_key_is_one_of_the_switches(self):
+        self.assertEqual({k.rsplit("/", 1)[1] for k in ftguard.SWITCHES}, {"ftrace_enabled", "bpf_jit_enable"})
+
+    def test_a_kernel_without_those_fields_does_without_it(self):
+        class Btf:
+            def __init__(self, gone=()):
+                self.gone = gone
+
+            def find(self, kind, name):
+                return 7
+
+            def member(self, struct_name, field):
+                return None if (struct_name, field) in self.gone else 0x40 if field == "vfs_inode" else 8
+        off = bpflsm.sec_offsets(Btf())
+        self.assertEqual((off["switch"], off["sysctl_entry"]), (7, 8 - 0x40))
+        for gone in (("proc_inode", "sysctl_entry"), ("proc_inode", "vfs_inode"), ("ctl_table", "procname"),
+                     ("super_block", "s_magic"), ("file", "f_mode")):
+            off = bpflsm.sec_offsets(Btf({gone}))
+            self.assertIsNotNone(off, gone)
+            self.assertIsNone(off["switch"], gone)
+
+
 class Kernel:
     """Los programas de sysctl de los cgroups, los mapas y bpffs, de mentira."""
     NUMBER = 0x3E5A0                              # lo que lleva en él la llamada a bpf_sysctl_set_new_value
@@ -716,6 +786,27 @@ class InTheRoot(Fake):
         (what, todo), = ftguard.sysctl_problems({"sysctl": self.g.status()})
         self.assertIn("cgroup2", what)
 
+    def test_who_opens_the_keys_while_it_is_not_in_place(self):
+        opened = lambda s: struct.unpack("<IIQ", self.k.maps[s.fds["knobs"]][b"\1\0\0\0"])[0]  # noqa: E731
+        root, self.root, s = self.root, None, self.set_()
+        self.g.round(True, s)
+        self.assertEqual((self.g.state, opened(s)), ("none", 1))
+        with mock.patch.object(bpflsm, "map_update", side_effect=AssertionError):
+            self.g.round(True, s)                              # ya está dicho
+        self.root = root
+        self.g.round(True, s)
+        self.assertEqual((self.g.state, opened(s)), ("on", 0))
+        with mock.patch.object(sysctlguard.SysctlGuard, "_round", side_effect=OSError(5, "x")):
+            self.g.round(True, s)
+        self.assertEqual((self.g.state, opened(s)), ("error", 1))
+        other = self.set_("/sys/fs/bpf/arx-sec-2")
+        with mock.patch.object(bpflsm, "map_update", side_effect=OSError(1, "x")):
+            self.g._tell_open(other)
+        self.g._tell_open(other)                               # la vez siguiente lo vuelve a intentar
+        self.assertEqual(opened(other), 1)
+        for none in (None, types.SimpleNamespace(fds={}), types.SimpleNamespace(fds={"tries": 1})):
+            self.g._tell_open(none)
+
     def test_a_failure_is_told_and_tried_again_later(self):
         for what in ("load", "attach", "query", "map"):
             g = sysctlguard.SysctlGuard(root=lambda: self.root)
@@ -1091,6 +1182,10 @@ class Told(unittest.TestCase):
         self.assertEqual(f["sev"], "crit")
         self.assertIn("cambiar net.core.bpf_jit_enable", f["detail"])
         self.assertIn("/etc/sysctl.d", f["why"])
+        g = self.finding(sig=245, target=sysctlguard.OPENED + 1)
+        self.assertEqual(g["sev"], "high")
+        self.assertIn("abrir net.core.bpf_jit_enable para escribir", g["detail"])
+        self.assertNotEqual(f["fp_key"], g["fp_key"])
         f = self.finding(sig=244, target=2)
         self.assertEqual(f["sev"], "high")
         self.assertIn("kernel.sysrq", f["detail"])

@@ -12248,6 +12248,10 @@ ES = {
     "arx-gate":
         "el núcleo no deja llegar señales de fuera a los procesos de Arx: mira quién tenía root entonces, y journalctl -u "
         "arx-gate",
+    "open {key} to write": "abrir {key} para escribir",
+    "on this server only Arx's gate writes it, and it keeps it at 1; if a file of /etc/sysctl.d sets it, take that line out":
+        "en este servidor solo lo escribe el gate de Arx, y lo mantiene en 1; si lo pone un fichero de /etc/sysctl.d, quita "
+        "esa línea",
     "follow a process of Arx (pid {pid}) with perf": "seguir con perf a un proceso de Arx (pid {pid})",
     "copy with perf the stack or the registers of every process of the server, Arx's included":
         "copiar con perf la pila o los registros de todos los procesos del servidor, también los de Arx",
