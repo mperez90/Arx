@@ -172,7 +172,8 @@ class Plan(Isolated):
         text = contain.preview_text(self.plan())
         self.assertIn("no se ha cambiado nada", text)
         self.assertIn("[ ] lock", text)
-        self.assertIn("[x] linger", text)
+        self.assertIn("[ ] linger", text)                # J3: its user services may be its only way in (a VPN)
+        self.assertIn("[x] sudo_cache", text)
         self.assertIn("[ ] group:docker", text)          # the last administrator: only what never touches its door
         self.assertIn("--accept-lockout", text)
         self.assertIn("no se puede deshacer", text)
@@ -758,6 +759,8 @@ class TheLastAdministratorKeepsItsDoor(Isolated):
             self.pl = contain.plan("alice", {}, me=me, now=T0)
             todo, _ = contain.chosen(self.pl, None)
             self.assertTrue({i["kind"] for i in todo} <= contain.ACCESS_SAFE, [i["id"] for i in todo])
+            # J3: its units, containers and linger may be its only way in (a tunnel, a VPN): not by default either
+            self.assertFalse({i["kind"] for i in todo} & contain.LAST_ADMIN_UNSAFE, [i["id"] for i in todo])
             self.assertNotIn("brandnew", [i["kind"] for i in todo])
             touched = self.doors_after(todo)
             # what the way in of the last administrator rests on is untouched: password, keys, groups, sudo rules,
@@ -795,67 +798,49 @@ class SudoAsSudoSaysIt(unittest.TestCase):
             self.assertIsNone(contain._primary_power("mallory", 1002))
 
 
-class LastWayIn(unittest.TestCase):
-    """C3: the last administrator, as sshd is really set, checked again when it is applied."""
+class LastWayInIsDoors(unittest.TestCase):
+    """J1/J2 (rev-013 cierre): the last administrator is decided by doors, the same guard as the automatic lock, from
+    the start of the account's incident and without the cache."""
 
-    def gets_in(self, user, sshd, shadow, keys=(), sudo_ok=True):
-        from arx.modules import users
-        with mock.patch.object(accounts_lock, "_shadow_entry", return_value=shadow), \
-                mock.patch("pwd.getpwnam", side_effect=fake_pw), \
-                mock.patch.object(users, "read_groups", return_value={}), \
-                mock.patch.object(users, "authorized_keys", return_value=list(keys)), \
-                mock.patch.object(contain, "_sudo_works", return_value=sudo_ok):
-            return contain._gets_in(user, sshd)
+    def test_the_last_admin_asks_doors_from_the_start_of_the_incident(self):
+        from arx.modules import doors
+        seen = {}
 
-    def test_keys_that_give_no_shell_or_that_sshd_does_not_take_are_no_door(self):
-        shadow = ["admin", "!", "", "", "", "", "", "", ""]
-        on = {"passwordauthentication": "no"}
-        for k in ({"fingerprint": "f", "forced": True}, {"fingerprint": "f", "options": ["restrict"]},
-                  {"fingerprint": "f", "from": "10.9.9.9"}):
-            self.assertFalse(self.gets_in("admin", on, shadow, keys=[k]), k)
-        self.assertTrue(self.gets_in("admin", on, shadow, keys=[{"fingerprint": "f"}]))
-        self.assertFalse(self.gets_in("admin", {"pubkeyauthentication": "no"}, shadow, keys=[{"fingerprint": "f"}]))
-        self.assertFalse(self.gets_in("root", {"permitrootlogin": "forced-commands-only"},
-                                      ["root", "!", "", "", "", "", "", "", ""], keys=[{"fingerprint": "f"}]))
+        def fake(exclude=(), **kw):
+            seen.update(kw, exclude=set(exclude))
+            return [{"user": "bob", "state": "no", "ways": [], "admin": {"via": "sudo", "state": "no",
+                                                                         "why": "shell"}}]
+        with mock.patch.object(accounts_lock, "_admin_accounts", lambda: {"alice", "bob"}), \
+                mock.patch.object(doors, "admins_with_door", fake), mock.patch.object(doors, "context", lambda s: {}), \
+                mock.patch.object(contain, "_incident_start", lambda n: 1234.0):
+            self.assertTrue(contain._last_admin("alice"))
+        self.assertEqual((seen["since"], seen["fresh"], seen["exclude"]), (1234.0, True, {"alice"}))
 
-    def test_in_but_unable_to_administer_is_no_door(self):
-        shadow = ["admin", "!", "", "", "", "", "", "", ""]
-        self.assertFalse(self.gets_in("admin", {"passwordauthentication": "no"}, shadow, keys=[{"fingerprint": "f"}],
-                                      sudo_ok=False))
-        self.assertTrue(self.gets_in("admin", {"passwordauthentication": "no"}, shadow, keys=[{"fingerprint": "f"}],
-                                     sudo_ok=True))
-        from arx.modules import users
-        with mock.patch.object(users, "sudo_list", return_value="x"), \
-                mock.patch.object(users, "sudo_grants", return_value=[{"root": True, "nopasswd": False}]):
-            self.assertFalse(contain._sudo_works("admin", pw_ok=False))     # it asks for a password it does not have
-            self.assertTrue(contain._sudo_works("admin", pw_ok=True))
-        with mock.patch.object(users, "sudo_list", return_value="x"), \
-                mock.patch.object(users, "sudo_grants", return_value=[{"root": True, "nopasswd": True}]):
-            self.assertTrue(contain._sudo_works("admin", pw_ok=False))
+    def test_with_the_real_doors(self):
+        import test_0112_doors as td
+        from arx.modules import doors
+        for shell, expected in (("/bin/bash", ["bob"]), ("/usr/sbin/nologin", [])):
+            box = td.Box(user="bob")
+            self.addCleanup(box.close)
+            td.apply(box, {"shell": shell})
+            base = td._sealed_base(box, td.NOW - 30 * 86400, marks={"bob": "gate:m"})
+            env = box.env()
+            ctx = {"base": base, "origin_of": lambda u: ["127.0.0.1"], "marks": {"bob": "gate:m"},
+                   "incidents": lambda at, until: False}
+            with mock.patch.object(doors, "ENV", env), mock.patch.object(doors, "context", lambda s: ctx), \
+                    mock.patch.object(doors, "_blocked_origins", lambda: set()), \
+                    mock.patch.object(accounts_lock, "_admin_accounts", lambda: {"alice", "bob"}):
+                self.assertEqual(contain.admin_doors(exclude={"alice"}, since=td.NOW - 3600), expected, shell)
+                accounts_lock._LOCKOUT_HINT.pop("alice", None)
+                self.assertEqual(contain._last_admin("alice", since=td.NOW - 3600), not expected)
 
-    def test_the_match_blocks_of_that_account(self):
-        from arx.modules import users
-        with mock.patch("arx.runcmd.tool", return_value="/usr/sbin/sshd"), \
-                mock.patch.object(users, "sshd_settings", return_value={"passwordauthentication": "yes"}), \
-                mock.patch.object(contain, "_run_out", return_value=(True, "passwordauthentication no\n"
-                                                                            "pubkeyauthentication no\n")) as run:
-            d = contain._sshd_for("admin", "198.51.100.4")
-        self.assertEqual(run.call_args.args[0][-2:], ["-C", "user=admin,host=localhost,addr=198.51.100.4"])
-        self.assertEqual((d["passwordauthentication"], d["pubkeyauthentication"]), ("no", "no"))
-
-    def test_root_with_keys_but_no_ssh_login_is_no_way_in(self):
-        shadow = ["root", "!", "", "", "", "", "", "", ""]
-        self.assertFalse(self.gets_in("root", {"permitrootlogin": "no"}, shadow, keys=[{"fingerprint": "f"}]))
-        self.assertTrue(self.gets_in("root", {"permitrootlogin": "prohibit-password"}, shadow,
-                                     keys=[{"fingerprint": "f"}]))
-
-    def test_a_password_counts_only_where_a_password_alone_gets_in(self):
-        shadow = ["admin", "$6$x$y", "", "", "", "", "", "", ""]
-        self.assertFalse(self.gets_in("admin", {"passwordauthentication": "no"}, shadow))
-        self.assertTrue(self.gets_in("admin", {"passwordauthentication": "yes"}, shadow))
-        self.assertFalse(self.gets_in("admin", {"passwordauthentication": "yes", "allowusers": ["other"]}, shadow))
-        expired = ["admin", "$6$x$y", "", "", "", "", "", "1", ""]
-        self.assertFalse(self.gets_in("admin", {"passwordauthentication": "yes"}, expired))
+    def test_the_incident_starts_with_the_oldest_open_finding_of_the_account(self):
+        from arx.modules.response import findings_store
+        st = {"a": {"target": {"user": "alice@203.0.113.9"}, "first_seen": 2000.0},
+              "b": {"target": {"user": "alice"}, "first_seen": 1500.0},
+              "c": {"target": {"user": "bob"}, "first_seen": 100.0}}
+        with mock.patch.object(findings_store, "load_findings", return_value=st):
+            self.assertEqual(contain._incident_start("alice"), 1500.0)
 
 
 class SecondRound(Isolated):
@@ -889,6 +874,31 @@ class SecondRound(Isolated):
             rep = contain.apply(pl, [i for i in pl["items"] if i["kind"] == "lock"], "m", {}, now=T0)
         lk.assert_not_called()
         self.assertFalse(rep["done"][0]["ok"])
+
+    def test_keys_groups_and_sudoers_are_checked_again_too(self):
+        """J4: two containments at once (alice and bob) would take each other's way in: each step that touches it is
+        checked again just before."""
+        pl = self.plan()
+        self.last_admin = True
+        steps = [i for i in pl["items"] if i["kind"] in ("keys", "group", "sudoers")]
+        self.assertTrue(steps)
+        with mock.patch.object(quarantine, "quarantine_file") as q, \
+                mock.patch.object(actuators.REGISTRY["gpasswd"], "apply") as g:
+            rep = contain.apply(pl, steps, "m", {}, now=T0)
+        q.assert_not_called()
+        g.assert_not_called()
+        self.assertFalse(any(d["ok"] for d in rep["done"]))
+
+    def test_what_was_not_by_default_is_also_marked_for_the_last_admin(self):
+        """J4: a shared origin was already not by default; for the last administrator it also says why, and needs
+        --accept-lockout when named."""
+        self.last_admin = True
+        pl = self.plan()
+        others = [i for i in pl["items"] if i["kind"] not in contain.ACCESS_SAFE]
+        self.assertTrue(others)
+        self.assertTrue(all(i["danger"] for i in others), [(i["id"], i["danger"]) for i in others])
+        _todo, problems = contain.chosen(pl, [others[0]["id"]])
+        self.assertTrue(problems)
 
     def test_without_a_binding_the_chat_asks_and_changes_nothing(self):
         from arx.modules import response
@@ -1091,3 +1101,32 @@ class OriginsShared(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClosingReviewF3(Isolated):
+    """The mutants that lived in the closing review of F3."""
+
+    def test_the_reserved_names_are_never_bound(self):
+        for name in ("root", "word"):
+            with mock.patch.object(contain, "requester", return_value={"loginuid": 1000, "user": "ana"}):
+                contain.bind(name)
+            self.assertNotIn(name, contain.bindings())
+        with mock.patch.object(contain, "requester", return_value={"loginuid": 1000, "user": "ana"}):
+            contain.bind("ana")
+        self.assertIn("ana", contain.bindings())
+
+    def test_a_step_that_fails_lets_go_of_its_intention(self):
+        from arx.modules.response import intents, policy
+        dropped = []
+        with mock.patch.object(policy, "_intend_block", return_value="i1"), \
+                mock.patch.object(intents, "_drop_intent", side_effect=dropped.append):
+            self.assertEqual(contain._intended({"fp_key": "x"}, {"tool": "t"}, lambda: False), (False, None))
+        self.assertEqual(dropped, ["i1"])
+
+    def test_freezing_an_account_with_no_session_now_is_said_and_done(self):
+        pl = self.plan()
+        it = [i for i in pl["items"] if i["kind"] == "freeze"]
+        with mock.patch.object(actuators.REGISTRY["user_freeze"], "scopes_of", return_value=[]):
+            rep = contain.apply(pl, it, "m", {}, now=T0)
+        self.assertTrue(rep["done"][0]["ok"])
+        self.assertIn("nada que congelar", rep["done"][0]["done"])

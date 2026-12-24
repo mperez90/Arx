@@ -51,6 +51,8 @@ _POWER_EXTRA = ("sudo", "wheel", "admin")
 # what never touches whether the account can get in and administer: the only kinds that may go by default when it is
 # the last administrator or whoever asks (anything else, also a kind added later, is not by default then)
 ACCESS_SAFE = frozenset({"window", "unit", "timer", "ctr", "task", "sudo_cache", "linger"})
+LAST_ADMIN_UNSAFE = frozenset({"unit", "ctr", "linger"})   # its tunnel or its VPN may be the only way in
+RECHECKED = frozenset({"lock", "keys", "group", "sudoers"})  # checked again just before, for the last one
 DANGER = {"last_admin": N_("it is the last account that can administer the server: you could lock yourself out"),
           "self": N_("it is your own account: you would lose this session and your way in"),
           "own_session": N_("your current session runs in it: it would freeze under you")}
@@ -311,116 +313,49 @@ def _groups_of_acct(name: str, gid: int) -> list[str]:
     return out
 
 
-def _sshd_for(user: str, addr: str | None) -> dict | None:
-    """What sshd would apply to this account coming from `addr` (sshd -T -C user=…,host=…,addr=…: its Match blocks
-    too); without it, the global settings."""
-    from arx.modules import users
-    exe = runcmd.tool("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
-    base = users.sshd_settings()
-    if not exe or base is None or not NAME_RE.fullmatch(user):
-        return base
-    a = addr if addr and re.fullmatch(r"[0-9a-fA-F:.]{2,45}", addr) else "127.0.0.1"
-    ok, out = _run_out([exe, "-T", "-C", f"user={user},host=localhost,addr={a}"])
-    if not ok or not out.strip():
-        return base
-    pairs = [(ln.strip().partition(" ")[0].lower(), ln.strip().partition(" ")[2].strip())
-             for ln in out.split("\n") if ln.strip()]
-    d = users._sshd_parse(pairs)
-    for k, v in pairs:     # what _sshd_parse does not keep and decides whether a key gets in
-        if k in ("pubkeyauthentication", "permitrootlogin", "passwordauthentication",
-                 "kbdinteractiveauthentication", "authenticationmethods"):
-            d[k] = v
-    merged = {**base, **{k: (v.lower() if isinstance(v, str) and k not in ("authorizedkeysfile",
-                                                                         "authorizedkeyscommand") else v)
-                         for k, v in d.items()}}
-    return merged
-
-
-def _key_lets_in(k: dict) -> bool:
-    """A key that gives a shell: no forced command, not «restrict», not tied to an origin (from=) Arx cannot vouch for."""
-    opts = set(k.get("options") or [])
-    return not k.get("forced") and "restrict" not in opts and not k.get("from")
-
-
-def _sudo_works(user: str, pw_ok: bool) -> bool:
-    """Can it administer once in: root itself, or sudo that gives root without a password, or with one it has."""
-    if user == "root":
-        return True
-    from arx.modules import users
+def _incident_start(name: str) -> float:
+    """When the incident of this account began: the first time Arx saw the oldest open finding about it; now if
+    there is none (then only what the accepted baseline already had counts)."""
+    from arx.modules.response import accounts_lock, findings_store
     try:
-        out = users.sudo_list(user)
+        st = findings_store.load_findings() or {}
     except Exception:  # noqa: BLE001
-        return False
-    grants = users.sudo_grants(out) if out else []
-    roots = [g for g in grants if g.get("root")]
-    return any(g.get("nopasswd") for g in roots) or (bool(roots) and pw_ok)
+        return time.time()
+    starts = []
+    for f in st.values():
+        if not isinstance(f, dict):
+            continue
+        u = str((f.get("target") or {}).get("user") or "").partition("@")[0]
+        if u == name:
+            starts.append(accounts_lock._since_of(f))
+    return min(starts) if starts else time.time()
 
 
-def _gets_in(user: str, sshd: dict | None | str = "auto", addr: str | None = None) -> bool:
-    """Can this account still get in today AND administer, as sshd is really set for it (sshd -T -C: its Match blocks,
-    AllowUsers, DenyUsers, PermitRootLogin, PubkeyAuthentication, passwords): by a key that gives a shell, or by its
-    password where a password alone is enough; and once in, root itself or a sudo that works (without a password, or
-    with one it has). Without sshd here, its password on the console."""
-    from arx.modules import users
+def _last_admin(name: str, since: float | None = None) -> bool:
+    """Would containing `name` leave nobody who administers and can still get in? The same guard as the automatic
+    lock (doors: only a sure way in that was already in the accepted baseline before the incident); unknown counts as
+    yes."""
     from arx.modules.response import accounts_lock
-    fields = accounts_lock._shadow_entry(user)
-    if fields is None:
-        return False
-    if fields[7].isdigit() and int(fields[7]) <= int(time.time() // 86400):
-        return False
-    pw_ok = bool(fields[1]) and fields[1][0] not in "!*"
-    try:
-        p = pwd.getpwnam(user)
-    except KeyError:
-        return False
-    if sshd == "auto":
-        sshd = _sshd_for(user, addr)
-    if sshd is None:
-        return pw_ok and _sudo_works(user, pw_ok)
-    if not users.ssh_lets_in(user, _groups_of_acct(user, p.pw_gid), sshd):
-        return False
-    root_keys_ok = not (user == "root" and sshd.get("permitrootlogin") in ("no", "forced-commands-only"))
-    by_key = False
-    if sshd.get("pubkeyauthentication", "yes") != "no" and root_keys_ok:
-        acc = {"name": user, "uid": p.pw_uid, "gid": p.pw_gid, "home": p.pw_dir, "shell": p.pw_shell}
-        try:
-            by_key = any(_key_lets_in(k) for k in users.authorized_keys(acc, sshd))
-        except Exception:  # noqa: BLE001 - its keys could not be read: they do not count
-            by_key = False
-    by_pw = pw_ok and users.ssh_password_alone(user, sshd)
-    return (by_key or by_pw) and _sudo_works(user, pw_ok)
+    accounts_lock._LOCKOUT_HINT[name] = {"since": since if since is not None else _incident_start(name),
+                                         "fresh": True}
+    return accounts_lock._leaves_no_admin(name)
 
 
-def _last_admin(name: str) -> bool:
-    """Would containing `name` leave nobody who administers and can still get in? Unknown counts as yes."""
+def admin_doors(exclude: set | None = None, since: float | None = None) -> list[str]:
+    """The accounts that administer and can surely get in (doors), leaving out `exclude`."""
+    from arx.modules import doors
     from arx.modules.response import accounts_lock
     try:
-        admins = set(accounts_lock._admin_accounts())
-    except Exception:  # noqa: BLE001
-        return True
-    return name in admins and not any(_gets_in(a, "auto", _last_origin(a)) for a in sorted(admins - {name}))
-
-
-def admin_doors(exclude: set | None = None) -> list[str]:
-    """The accounts that administer and can get in right now (the same test as the last administrator: sshd as it
-    really is for each, a key that gives a shell or a password that is enough, and sudo that works)."""
-    from arx.modules.response import accounts_lock
-    try:
-        admins = set(accounts_lock._admin_accounts()) - set(exclude or ())
+        names = set(accounts_lock._admin_accounts())
     except Exception:  # noqa: BLE001
         return []
-    return [a for a in sorted(admins) if _gets_in(a, "auto", _last_origin(a))]
-
-
-def _last_origin(user: str) -> str | None:
-    """Where that account logged in from last (for sshd's Match blocks by address)."""
-    from arx.modules import users
+    since = since if since is not None else time.time()
     try:
-        es = (users.merge_logins(users.journal_logins(ORIGIN_DAYS), users.wtmp_logins()) or {}).get(user) or []
+        res = doors.admins_with_door(exclude=set(exclude or ()), since=since, fresh=True, names=names,
+                                     **doors.context(since))
     except Exception:  # noqa: BLE001
-        return None
-    es = sorted(es, key=lambda e: -float(e.get("t") or 0))
-    return str(es[0].get("origin") or "") or None if es else None
+        return []
+    return [r["user"] for r in res if r["state"] == doors.YES]
 
 
 PROCS_MAX = 50000
@@ -899,9 +834,12 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
             it["danger"] = "own_session"
         items.append(it)
     if last_admin or myself:
-        # the last word: whatever could close its way in is not by default (also a kind added later)
+        # the last word: whatever could close its way in is not by default (also a kind added later), and says so also
+        # when it was not by default already. For the last administrator, a unit, a container or its linger it set
+        # running may be its only way in (a tunnel, a VPN): not safe either
+        safe = ACCESS_SAFE - LAST_ADMIN_UNSAFE if last_admin else ACCESS_SAFE
         for i in items:
-            if i["default"] and i["kind"] not in ACCESS_SAFE:
+            if i["kind"] not in safe:
                 i.update(default=False, danger=i["danger"] or ("last_admin" if last_admin else "self"))
     if last_admin:
         out["notes"].append(tr(DANGER["last_admin"]))
@@ -1012,12 +950,12 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
                 ok = True
                 fps.append(fp2)
         res.update(ok=ok, undo=fps, done=tr("frozen: nothing it runs moves until it is thawed (arx undo)"))
+    elif k in RECHECKED and _last_admin(name) and not item.get("accepted"):
+        # checked again now: between the plan and this, another administrator may have been contained (two
+        # containments at once take each other's way in)
+        res.update(ok=False, done=tr(DANGER["last_admin"]) + " · " + tr("not done (name it with --accept-lockout)"))
+        return res
     elif k == "lock":
-        # checked again now: between the plan and this, another administrator may have been contained
-        if _last_admin(name) and not item.get("accepted"):
-            res.update(ok=False, done=tr(DANGER["last_admin"]) + " · " + tr("not locked (name it with "
-                                                                              "--accept-lockout)"))
-            return res
         locked, msg = accounts_lock._lock_account(name, f, allow_last_admin=True)
         res.update(ok=locked, done=msg, undo=[f"user:{name}"] if locked else None)
     elif k == "keys":

@@ -13299,8 +13299,8 @@ ES = {
         "{n} elemento(s) no se pudieron deshacer y siguen en el registro",
     "also used by {names}: only if you name it":
         "también la usan {names}: solo si la nombras",
-    "not locked (name it with --accept-lockout)":
-        "no se bloquea (nómbralo con --accept-lockout)",
+    "not done (name it with --accept-lockout)":
+        "no se hace (nómbralo con --accept-lockout)",
     "it was already paused":
         "ya estaba pausado",
     "it was already frozen":
