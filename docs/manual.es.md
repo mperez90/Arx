@@ -681,8 +681,8 @@ y sus `*_model`, `scope`, `out_of_bounds`,
 `baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (o `ai_daily_tokens` sin precio conocido), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = una clave nueva de 6 dígitos), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (unirse a la red de Arx), `vulns` (la revisión diaria de vulnerabilidades),
-`review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya), `require_key`
-(`false`: lo crítico sigue con el código de 6 dígitos hasta que lo actives). El tope diario de
+`review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya), `hibernate`
+(`true`: hiberna sin ventana, sección 11.16), `require_key` (`false`: lo crítico sigue con el código de 6 dígitos hasta que lo actives). El tope diario de
 consultas al modelo no se pregunta: `arx config set llm_daily_budget 48`. Un valor
 `env:NOMBRE` se lee de esa variable de entorno. Un fichero con un secreto escrito tal cual (no `env:`)
 debe poder leerlo solo su dueño (`chmod 600`); si no, Arx lo rechaza. Aquí Telegram no espera a tu
@@ -1834,6 +1834,7 @@ resumen:
 | «un programa BPF … desde una sesión de X, que no administra» (crítico si se negó) (desde 0.1.2) | El núcleo lo negó; lo que llama el programa se mira al momento | Un rootkit eBPF instalándose: trata el servidor como comprometido |
 | «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
 | «el núcleo impidió a … cargar un núcleo para kexec desde … sin una ventana abierta» (crítico), o «… cargar un núcleo de volcado (kdump) …» (alto) (desde 0.1.2) | El núcleo lo negó. Con kdump, el aviso dice si sigue habiendo uno de volcado cargado | Si no fuiste tú: alguien con root intentó cambiar el núcleo, trata el servidor como comprometido. Si fuiste tú, o una actualización que reinició kdump: `sudo arx protect modules unlock --minutes 10` desde esa misma sesión y repítelo; si el aviso dice que cambió la configuración o el initramfs de kdump y es tuyo, añade `--kdump` |
+| «el núcleo frenó a … cuando intentó leer el swap» (medio), o «… leer la memoria del núcleo…», «… preparar otro núcleo con kexec», «… cargar un módulo del núcleo sin una firma que este núcleo acepte» (alto) (desde 0.1.2) | El núcleo lo negó, también si fue mientras se reiniciaba el gate de Arx | Si no fuiste tú: alguien con root iba a por la memoria o el núcleo; busca cómo consiguió root. Un programa de copias: deja fuera el fichero de swap, o `sudo arx accept <id>`. Un controlador compilado aquí: `sudo arx protect modules unlock --minutes 10` y cárgalo; Arx lo deja para este servidor |
 | «… descargó el núcleo de volcado (kdump) desde …» o «se descargó el núcleo de volcado (kdump)» (alto; info con una ventana abierta) (desde 0.1.2) | Avisó, con quién lo descargó | Si no fuiste tú: alguien con root quitó lo que guarda el volcado de un fallo. Si fuiste tú, vuelve a cargarlo con la ventana abierta |
 | «la ventana se cerró con un núcleo para kexec aún cargado» (medio si Arx lo descargó o pediste dejarlo; alto si no pudo) (desde 0.1.2) | Lo descargó, salvo que pidieras dejarlo | Para reiniciar con él, `sudo systemctl kexec` antes de que se cierre la ventana, o ábrela con `--keep-kexec` |
 | «… hizo que el núcleo cargara X, que nunca se había cargado en este servidor» (alto si el núcleo en marcha tiene un fallo conocido en ese módulo; medio si es un protocolo poco usado; bajo lo que usan los contenedores y los túneles) (desde 0.1.2) | Avisó, con quién lo pidió, el programa y por qué vía (y a través de qué servicio, si lo pidió uno por una cuenta) | Alto: actualiza el núcleo y reinicia, y mientras tanto `sudo arx proposals`. Si es tuyo: `sudo arx accept <id>` |
@@ -2641,9 +2642,10 @@ Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la
 | `/proc/kcore` | **Negado** | **Negado** | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado |
 | BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
 | `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado |
-| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Con la autoprotección puesta, el BPF **negado** sin una ventana abierta; si no, y el swap, apuntado |
+| Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado. Con la autoprotección puesta, el swap **negado** sin una ventana abierta salvo a las herramientas de discos del sistema y a lo que aceptaste | Con la autoprotección puesta, **negado** sin una ventana abierta (las herramientas de discos del sistema pueden leer el swap); si no, apuntado |
+| Cargar un módulo sin una firma que el núcleo acepte, con la autoprotección puesta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta, salvo que este servidor ya usara módulos así | **Negado** sin una ventana abierta |
 | Cargar un núcleo para kexec, o uno de volcado que no sea el del kdump de tu distribución, con la autoprotección puesta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta (`arx protect modules unlock`) |
-| Hibernar | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado | Igual | Igual |
+| Hibernar | Con la autoprotección puesta, **negado** sin una ventana abierta, salvo que este servidor ya hubiera hibernado o lo permitiera una cuenta (`arx protect hibernate`); si no, apuntado | Igual | Igual |
 | MSR, puertos de E/S, PCI (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
 
 Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
@@ -3860,7 +3862,19 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
    orden. El aviso lo dice con la orden exacta. Los programas de red (XDP, tc, cgroup) que no leen la memoria del núcleo no piden
    nada, y los servicios (Falco, Cilium, Docker, systemd) siguen como estaban. **Hibernar** deja esa memoria en el
    disco: con la autoprotección puesta también pide una ventana abierta, la abra quien la abra (`sudo arx protect
-   modules unlock --minutes 10` y después `sudo systemctl hibernate`), y al despertar Arx la cierra.
+   modules unlock --minutes 10` y después `sudo systemctl hibernate`), y al despertar Arx la cierra. Un servidor que ya
+   había hibernado cuando activaste la autoprotección lo sigue haciendo solo, y en un portátil `arx setup` te lo pregunta
+   una vez. Para cambiarlo: `sudo arx protect hibernate allow` (o `ask`), con una cuenta con configure.
+
+   **Lo que sigue puesto mientras el gate se reinicia (0.1.2).** Las reglas de arriba sobre `/proc/kcore`, `/dev/mem`,
+   kexec e hibernar están también en los programas que Arx deja fijados en el núcleo: una actualización o un reinicio del
+   gate no las quita. Ahí viven dos más. El **swap**, y el disco del que se reanuda el equipo, se leen con una ventana,
+   también los servicios y quien administra: guardan partes de la memoria de todos los procesos. Las herramientas del
+   sistema (udev, blkid, swapon, LVM, fsck…) no piden nada; un programa de copias debe dejar fuera el fichero de swap, o
+   lo aceptas desde su aviso. Y un **módulo sin una firma que este núcleo acepte** pide una ventana lo pida quien lo pida,
+   salvo que este servidor ya usara módulos así cuando activaste la autoprotección. Para añadir uno después (un
+   controlador compilado aquí), abre la ventana y cárgalo: Arx lo deja para este servidor y te lo dice. `sudo arx protect
+   status` enseña lo que se queda en este servidor.
 
    En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
    kexec hasta el próximo arranque, donde nada lo usa.
@@ -4344,7 +4358,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>`, `hibernate allow\|ask` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |

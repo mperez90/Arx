@@ -12,13 +12,13 @@ import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import bpflsm, procguard, selfprotect  # noqa: E402
+from arx.modules import bpflsm, coreguard, procguard, selfprotect  # noqa: E402
 
 SRCS = [os.path.join(os.path.dirname(__file__), "..", "src", "arx", "modules", f) for f in ("bpflsm.py", "bpflsm_hist.py")]
 
 
 def _marks() -> dict:
-    return {(m.__name__.rsplit(".", 1)[1] + "." if m is not bpflsm else "") + n: v for m in (bpflsm, procguard)
+    return {(m.__name__.rsplit(".", 1)[1] + "." if m is not bpflsm else "") + n: v for m in (bpflsm, procguard, coreguard)
             for n, v in vars(m).items() if n.endswith("_MARK") and isinstance(v, int)}
 
 

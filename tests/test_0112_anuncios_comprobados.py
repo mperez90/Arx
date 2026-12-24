@@ -178,7 +178,7 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
     def test_the_gate_says_it_once_the_kernel_has_it(self):
         """El anuncio sale tras ponerlo (set/protect), no al cargarlo; y si ponerlo falla, no sale."""
         out = []
-        k = SimpleNamespace(_mg_told=False, mod_unlocked_until=0.0, mg_why=None, cfg={}, mg_mode=None,
+        k = SimpleNamespace(sg=None, _mg_told=False, mod_unlocked_until=0.0, mg_why=None, cfg={}, mg_mode=None,
                             retry={"modguard": mock.Mock(ready=lambda: True)})
         mg = mock.Mock(bpf_hook=True, prog_ids=[], enforced_in_kernel=lambda: True)
         mg.set.side_effect = OSError("bpf")
@@ -187,6 +187,8 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
         k._mine = lambda ids=None: set()
         k._guardian_objects = None
         k._announce = lambda text: print(text)
+        for other in ("_window_resumed", "_sync_memlock", "_core_window", "_sync_kdump", "_kdump_free"):
+            setattr(k, other, lambda *a, **kw: None)
         with mock.patch("builtins.print", lambda *a, **kw: out.append(" ".join(map(str, a)))), \
                 mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \
                 mock.patch.object(modguard, "user_slice_id", lambda: 3):

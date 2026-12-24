@@ -209,7 +209,7 @@ class NobodyLoadsElsewhere(unittest.TestCase):
     """Quién usa bpf(2) en src/arx: solo bpflsm._sys puede cargar un programa."""
     # función → qué hace con el número de bpf(2) (ninguna, salvo _sys, da BPF_PROG_LOAD)
     KNOWN = {("bpflsm.py", "_sys"), ("bpflsm.py", "next_id"), ("bpflsm.py", "available"), ("rootcheck.py", "_bpf"),
-             ("selfprotect.py", "probe_outsider"), ("uprobes.py", "_bpf")}
+             ("selfprotect.py", "probe_outsider"), ("selfprotect.py", "probe"), ("uprobes.py", "_bpf")}
 
     @classmethod
     def setUpClass(cls):

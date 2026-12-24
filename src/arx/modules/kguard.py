@@ -1526,13 +1526,15 @@ class KernelCover:
                 b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", want))
                 self.flags = want
 
-    def set_lock(self, on: bool, until_ns: int, session, user_cg: int | None) -> None:
+    def set_lock(self, on: bool, until_ns: int, session, user_cg: int | None, hibernates: bool = False) -> None:
         """0.1.2: con la autoprotección puesta (`on`), leer la memoria del núcleo pide la ventana de módulos a cualquier
-        sesión, e hibernar, a todos. `until_ns` (reloj monótono) y `session` (loginuid, sesión de auditoría): la ventana
-        abierta y quién la abrió. El plazo se da de nuevo en cada repaso: solo se escribe si cambia de verdad."""
+        sesión, e hibernar, a todos, salvo que este servidor pueda sin ella (`hibernates`: coreguard). `until_ns` (reloj
+        monótono) y `session` (loginuid, sesión de auditoría): la ventana abierta y quién la abrió. El plazo se da de nuevo
+        en cada repaso: solo se escribe si cambia de verdad."""
         ok = bool(session) and None not in session and UNSET not in session and until_ns > 0
         who = int(session[0]) | int(session[1]) << 32 if ok else 0
-        want = (int(bool(on)), max(0, int(until_ns)), who, max(0, int(until_ns)) if ok else 0, int(user_cg or 0))
+        flags = (1 | (_ks.LOCK_HIBERNATES if hibernates else 0)) if on else 0
+        want = (flags, max(0, int(until_ns)), who, max(0, int(until_ns)) if ok else 0, int(user_cg or 0))
         was = self.lock_put
         if was is not None and (was[0], was[2], was[4], bool(was[1]), bool(was[3])) == \
                 (want[0], want[2], want[4], bool(want[1]), bool(want[3])) and abs(was[1] - want[1]) < LOCK_SLACK_NS:

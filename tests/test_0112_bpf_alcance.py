@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bindtrace, bpflsm, doctor, kbrake, kguard, kshield, modguard, selfprotect  # noqa: E402
+from arx.modules import bindtrace, bpflsm, coreguard, doctor, kbrake, kguard, kshield, modguard, selfprotect  # noqa: E402
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -221,7 +221,7 @@ def sweep() -> tuple[list, list]:
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FULL_OFF, AnyFds(_fds(LINEAGE)), d))
     # bpflsm
-    off, m = AnyOff(), AnyFds()
+    off, m = AnyOff({"reasons": {name: i for i, name in enumerate(coreguard.REASONS, 1)}, "kexec_regs": None}), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
@@ -239,6 +239,13 @@ def sweep() -> tuple[list, list]:
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5))
     for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
         run(build.__name__, lambda b_=build: b_(off, m))
+    for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm")):
+        for size in (4, 8):
+            core = AnyOff({**off, **dict.fromkeys(lost), "kexec_regs": {
+                "nr": 64, "nr_size": size, "load_nr": 246, "load_flags": 80, "load_segs": 96, "file_nr": 320, "file_flags": 88}})
+            for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
+                if hook in coreguard.HOOKS:
+                    run(f"{build.__name__} sin {lost}", lambda b_=build, o=core: b_(o, m))
     # kbrake (cada gancho tiene que ensamblarse: un fallo cuenta), modguard, bindtrace
     koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff()})
     for hook in kbrake.HOOKS:

@@ -144,6 +144,7 @@ PX_EXEMPT = 1 << 8
 # cuenta de administración robada no saca de ella nada de Arx). El filtro no sabe la clase: lo deja dicho en [P], y
 # kguard suma las sesiones a lo que ya se niega. PX_USER: corre en user.slice; PX_QUIET: a un servicio, ni se apunta
 PX_LOCK, PX_USER, PX_QUIET = 1 << 9, 1 << 10, 1 << 11
+LOCK_HIBERNATES = 2       # en el primer campo: puede hibernar sin ventana (coreguard)
 LOCK_VALUE = 40           # ¿puesta?, la ventana más larga (hasta), sesión que la abrió (loginuid|ses<<32), hasta, user.slice
 PV = -480                 # (cred nueva, identidad) pendiente de un setuid: [-480, -464) (solo en setuid, sin suidmap)
 
@@ -728,7 +729,8 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
     if "LOCKDOWN_HIBERNATION" in locked:
         # hiberna un servicio (systemd-sleep) por encargo de quien abrió la ventana: vale la de cualquier sesión
         out += ["md_LOCKDOWN_HIBERNATION", *_lock(off, fds, "mlh", "mlh_on", "allow", "allow", whole=True),
-                "mlh_on", b.mov_imm(1, C_ALL), b.stx_dw(10, 1, P), ("ja", "md_end")]
+                "mlh_on", b.ldx_dw(1, 8, 0), b.and_imm(1, LOCK_HIBERNATES), ("jne_imm", 1, 0, "allow"),
+                b.mov_imm(1, C_ALL), b.stx_dw(10, 1, P), ("ja", "md_end")]
     if "LOCKDOWN_KCORE" in deny:
         # B108: el guardián lee /proc/kcore para comprobar el texto del núcleo
         out += ["md_LOCKDOWN_KCORE", *_arx_itself(off, fds, PV, "allow"), *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
@@ -3751,10 +3753,11 @@ RUNTIMES = ("runc", "crun", "youki", "runsc", "containerd-shim-runc-v2", "contai
 # revisión de L1 (#18): sin sshd ni sshd-session: también escuchan los sockets de `ssh -R` (streamlocal), que no son
 # agentes; el del reenvío del agente (/tmp/ssh-XXXX/agent.<pid>) ya lo reconoce kguard por su nombre
 AGENTS = ("ssh-agent", "gpg-agent", "gnome-keyring-daemon", "ssh-agent-switcher")
-SWAP_TOOLS = ("systemd-udevd", "udevadm", "blkid", "lvm", "swapon", "swapoff", "mkswap", "swaplabel", "lsblk",
-              "udisksd", "mdadm", "multipathd", "cryptsetup", "wipefs", "blockdev", "partprobe", "grub-probe",
-              "grub2-probe", "os-prober", "fsck", "systemd-fsck", "e2fsck", "sfdisk", "fdisk", "parted", "dmsetup",
-              "kpartx", "zramctl", "systemd-zram-generator", "smartctl", "smartd", "hdparm", "fwupd")
+SWAP_TOOLS = ("systemd-udevd", "udevadm", "systemd-logind", "systemd-sleep", "blkid", "lvm", "swapon", "swapoff",
+              "mkswap", "swaplabel", "lsblk", "udisksd", "mdadm", "multipathd", "cryptsetup",
+              "wipefs", "blockdev", "partprobe", "grub-probe", "grub2-probe", "os-prober", "fsck", "systemd-fsck",
+              "e2fsck", "sfdisk", "fdisk", "parted", "dmsetup", "kpartx", "partx", "multipath", "btrfs", "bcachefs", "zpool",
+              "zramctl", "systemd-zram-generator", "smartctl", "smartd", "hdparm", "fwupd")
 # revisión de L1 (#8): kexec-tools lee /proc/kcore (cabeceras ELF) para preparar kdump en x86_64; kdump-tools corre como
 # servicio; makedumpfile también. crash no (verificación de 5e578fe): es una herramienta interactiva que lee la memoria
 # del núcleo a voluntad de quien la usa; quien la necesite, la acepta
@@ -4600,7 +4603,7 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                                   "without a window", who=who),
                      "why": tr("hibernating leaves the server's whole memory on the disk, with the secrets of everything "
                                "that runs. To do it:  sudo arx protect modules unlock --minutes 10  and then systemctl "
-                               "hibernate"),
+                               "hibernate. If this computer is to do it by itself:  sudo arx protect hibernate allow"),
                      "target": {**target, "reason": reason},
                      "fp_key": f"memory_access|{reason}|{e.get('exe')}|{user}"}]
         memory = reason in MEMORY_REASONS

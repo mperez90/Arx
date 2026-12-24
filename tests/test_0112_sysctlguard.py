@@ -959,8 +959,10 @@ class TheSet(Fake):
             gone.assert_not_called()
 
     def test_an_older_set_gets_the_new_maps(self):
-        for schema, names in ((3, ("knobs", "judged", "killed")), (4, ("knobs", "judged", "killed")),
-                              (5, ("knobs", "judged", "killed")), (bpflsm.SYSCTL_SCHEMA, ("killed",))):
+        last = ("core", "coreok", "swaps")
+        for schema, names in ((3, ("knobs", "judged", "killed", *last)), (4, ("knobs", "judged", "killed", *last)),
+                              (5, ("knobs", "judged", "killed", *last)), (bpflsm.SYSCTL_SCHEMA, ("killed", *last)),
+                              (bpflsm.PROC_SCHEMA, last)):
             with self.subTest(schema=schema):
                 fds = {"ids": self.k.fd(), "occupied": self.k.fd(), "knobs": self.k.fd()}
                 self.k.maps.update({fd: {} for fd in fds.values()})

@@ -504,8 +504,10 @@ def clean_base(d) -> dict | None:
     """La base guardada, si es de las que escribe HostBase."""
     if not isinstance(d, dict) or not isinstance(d.get("ha"), list):
         return None
-    at = d.get("at")
-    return {"ha": sorted(n for n in HA_SERVICES if n in d["ha"]), "at": at if isinstance(at, int) else 0}
+    from arx.modules import coreguard
+    at, core = d.get("at"), coreguard.clean_base(d.get("core"))
+    return {"ha": sorted(n for n in HA_SERVICES if n in d["ha"]), "at": at if isinstance(at, int) else 0,
+            **({"core": core} if core is not None else {})}
 
 
 def own_places() -> list[str]:

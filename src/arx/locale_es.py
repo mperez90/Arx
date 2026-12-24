@@ -3665,9 +3665,11 @@ ES = {
     "{who} asked the kernel to hibernate, or whether it can: with self-protection on, not without a window":
         "{who} pidió al núcleo hibernar, o si puede: con la autoprotección puesta, sin una ventana no",
     "hibernating leaves the server's whole memory on the disk, with the secrets of everything that runs. To do it:  sudo arx "
-    "protect modules unlock --minutes 10  and then systemctl hibernate":
+    "protect modules unlock --minutes 10  and then systemctl hibernate. If this computer is to do it by itself:  sudo arx "
+    "protect hibernate allow":
         "hibernar deja en el disco toda la memoria del servidor, con los secretos de todo lo que corre. Para hacerlo:  sudo "
-        "arx protect modules unlock --minutes 10  y luego systemctl hibernate",
+        "arx protect modules unlock --minutes 10  y luego systemctl hibernate. Si este equipo tiene que hacerlo solo:  sudo "
+        "arx protect hibernate allow",
     "reading the kernel's memory and hibernating need a window":
         "leer la memoria del núcleo e hibernar piden una ventana",
     "  kernel memory  {v}": "  memoria        {v}",
@@ -12687,4 +12689,53 @@ ES = {
     "the kernel keeps the limits, the priority and the /proc files of Arx's processes, and the signals that files send":
         "el núcleo guarda los límites, la prioridad y los ficheros de /proc de los procesos de Arx, y las señales que "
         "mandan los ficheros",
+    "if it was you: sudo arx protect modules unlock --minutes 10, and do it again":
+        "si fuiste tú: sudo arx protect modules unlock --minutes 10, y repítelo",
+    "Arx lets this server keep using: {names}": "Arx deja que este servidor siga usando: {names}",
+    "it happened while Arx's gate was restarting, so nothing else looked at it":
+        "fue mientras se reiniciaba el gate de Arx, así que nada más lo miró",
+    "modules without a signature this kernel accepts ({names})":
+        "módulos sin una firma que este núcleo acepte ({names})",
+    "hibernation": "la hibernación",
+    "it was in use while an Arx account had the window open":
+        "estaba en uso mientras una cuenta de Arx tenía la ventana abierta",
+    "it was already in use when self-protection was turned on": "ya estaba en uso al activar la autoprotección",
+    "this kernel does not take it": "este núcleo no lo admite",
+    "  kernel memory  reading it or the swap, kexec and modules without a valid signature wait for a window, also while the "
+    "gate restarts":
+        "  memoria núcleo leerla, leer el swap, kexec y los módulos sin una firma válida esperan a una ventana, también "
+        "mientras se reinicia el gate",
+    "  in use here    {names}": "  en uso aquí    {names}",
+    "  hibernation    waits for a window; to let this computer hibernate by itself: sudo arx protect hibernate allow":
+        "  hibernación    espera a una ventana; para que este equipo hiberne solo: sudo arx protect hibernate allow",
+    "read the kernel's memory (/proc/kcore)": "leer la memoria del núcleo (/proc/kcore)",
+    "open the physical memory (/dev/mem or /dev/port)": "abrir la memoria física (/dev/mem o /dev/port)",
+    "read the swap": "leer el swap",
+    "the swap holds parts of the memory of every process. A backup leaves the swap file out; if it was you: sudo arx protect "
+    "modules unlock --minutes 10, and do it again":
+        "el swap guarda partes de la memoria de todos los procesos. Una copia de seguridad deja fuera el fichero de swap; si "
+        "fuiste tú: sudo arx protect modules unlock --minutes 10, y repítelo",
+    "load a kernel module without a signature this kernel accepts":
+        "cargar un módulo del núcleo sin una firma que este núcleo acepte",
+    "if this server needs it (a driver built here): sudo arx protect modules unlock --minutes 10, load it, and Arx keeps such "
+    "modules for this server":
+        "si este servidor lo necesita (un controlador compilado aquí): sudo arx protect modules unlock --minutes 10, cárgalo, "
+        "y Arx deja esos módulos para este servidor",
+    "prepare another kernel with kexec": "preparar otro núcleo con kexec",
+    "load a crash kernel (kdump)": "cargar un núcleo de volcado (kdump)",
+    "\n   Hibernating writes the memory of this computer to its disk. Arx asks for a window to do it, unless you let it\n   "
+    "hibernate by itself (the lid, a low battery): then encrypt its swap.":
+        "\n   Hibernar escribe la memoria de este equipo en su disco. Arx pide una ventana para hacerlo, salvo que le dejes\n   "
+        "hibernar solo (la tapa, la batería baja): entonces cifra su swap.",
+    "   Let it hibernate by itself? (y/n)": "   ¿Le dejas hibernar solo? (s/n)",
+    "whether this server hibernates without a window: allow or ask (an account with configure)":
+        "si este servidor hiberna sin una ventana: allow o ask (una cuenta con configure)",
+    "The gate is still checking its saved state: nothing changed. Try again in a minute.":
+        "El gate aún está comprobando su estado guardado: no ha cambiado nada. Repítelo en un minuto.",
+    "✓ This server hibernates without a window. Hibernating leaves its memory on the disk: encrypt the swap.":
+        "✓ Este servidor hiberna sin una ventana. Hibernar deja su memoria en el disco: cifra el swap.",
+    "✓ Hibernating waits for a window: sudo arx protect modules unlock --minutes 10":
+        "✓ Hibernar espera a una ventana: sudo arx protect modules unlock --minutes 10",
+    "{account} let this server hibernate without a window": "{account} dejó que este servidor hiberne sin una ventana",
+    "{account} made hibernating wait for a window": "{account} hizo que hibernar espere a una ventana",
 }

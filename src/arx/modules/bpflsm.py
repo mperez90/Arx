@@ -1321,10 +1321,11 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
              "ioctl32": "bpf_lsm_file_ioctl_compat", "bpf": "bpf_lsm_bpf", "prog": "bpf_lsm_bpf_prog",
              "sigio": "bpf_lsm_file_send_sigiotask", "limit": "bpf_lsm_task_setrlimit",
-             "switch": "bpf_lsm_file_open"}
+             "switch": "bpf_lsm_file_open", "core": "bpf_lsm_locked_down", "kread": "bpf_lsm_kernel_read_file",
+             "kload": "bpf_lsm_kernel_load_data", "swap": "bpf_lsm_file_open"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
-             "l_ioctl32", "l_bpf", "l_prog", "l_sigio", "l_limit", "l_switch")
+             "l_ioctl32", "l_bpf", "l_prog", "l_sigio", "l_limit", "l_switch", "l_core", "l_kread", "l_kload", "l_swap")
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1335,18 +1336,21 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
 # (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
 # file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl; SYSCTL_SCHEMA = l_bpf, l_prog y los mapas `knobs` y
-# `judged` (sysctlguard); PROC_SCHEMA = l_sigio y l_limit (procguard), l_switch y el mapa `killed`. Un gate que adopta uno de esquema menor
-# pone sus programas encima (upgrade_programs)
+# `judged` (sysctlguard); PROC_SCHEMA = l_sigio y l_limit (procguard), l_switch y el mapa `killed`; CORE_SCHEMA = l_core,
+# l_kread, l_kload, l_swap y los mapas `core`, `coreok` y `swaps` (coreguard). Un gate que adopta uno de esquema menor pone
+# sus programas encima (upgrade_programs)
 SYSCTL_SCHEMA = 6
 PROC_SCHEMA = SYSCTL_SCHEMA + 1
-SET_SCHEMA = PROC_SCHEMA
+CORE_SCHEMA = PROC_SCHEMA + 1
+SET_SCHEMA = CORE_SCHEMA
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
 # si un núcleo no los acepta, el conjunto se crea igual (sin la guarda del relevo; sin la de ioctl y bloqueos, el relevo no
 # da el reto y no atiende cuentas)
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog", "sigio", "limit", "switch")
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog", "sigio", "limit", "switch",
+                      "core", "kread", "kload", "swap")
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -1382,10 +1386,14 @@ def sec_offsets(btf: BTF) -> dict | None:
     switch = {"f_mode": btf.member("file", "f_mode"), "s_magic": btf.member("super_block", "s_magic"),
               "sysctl_entry": None if entry is None or inode is None else entry - inode,
               "procname": btf.member("ctl_table", "procname")}
-    for hook, needs in (("prog", prog), ("switch", switch)):
+    from arx.modules import coreguard
+    guarded, extra = coreguard.needs(btf)
+    if any(v is None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS):
+        return None
+    for hook, needs in (("prog", prog), ("switch", switch), *guarded.items()):
         if None in needs.values():
             out[hook] = None
-    return {**out, **prog, **switch} if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS) else None
+    return {**extra, **guarded["core"], **guarded["swap"], **out, **prog, **switch}
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -2231,6 +2239,15 @@ def sec_switch_program(off: dict, m: dict) -> bytes:
                      mov_imm(7, SWITCH_MARK), *_sec_tail(m["tries"])])
 
 
+def _core(name: str):
+    """El programa de ese nombre de coreguard (que importa este módulo)."""
+    def build(off: dict, m: dict) -> bytes:
+        from arx.modules import coreguard
+        return getattr(coreguard, name)(off, m)
+    build.__name__ = name
+    return build
+
+
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
@@ -2246,7 +2263,11 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("prog", "l_prog", sec_prog_program, b"arx_sec_prog"),
                 ("sigio", "l_sigio", sec_sigio_program, b"arx_sec_sigio"),
                 ("limit", "l_limit", sec_limit_program, b"arx_sec_limit"),
-                ("switch", "l_switch", sec_switch_program, b"arx_sec_switch"))
+                ("switch", "l_switch", sec_switch_program, b"arx_sec_switch"),
+                ("core", "l_core", _core("reason_program"), b"arx_sec_core"),
+                ("kread", "l_kread", _core("read_program"), b"arx_sec_kread"),
+                ("kload", "l_kload", _core("load_program"), b"arx_sec_kload"),
+                ("swap", "l_swap", _core("swap_program"), b"arx_sec_swap"))
 
 
 def old_builds(link: str) -> tuple:
@@ -2676,8 +2697,10 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
                  "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
                  "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged"),
-                 "killed": (4, KILLED.size, 1, b"arx_sec_killed")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs")
+                 "killed": (4, KILLED.size, 1, b"arx_sec_killed"),
+                 "core": (4, 16, 8, b"arx_sec_core"), "coreok": (16, 4, 128, b"arx_sec_coreok"),
+                 "swaps": (4, 4, 64, b"arx_sec_swaps")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs", "core", "coreok", "swaps")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
@@ -2686,10 +2709,11 @@ SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchor
 # Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
 # vale una ventana, en el CLOCK_MONOTONIC del núcleo), `judged`, lo que sec_prog_program le contesta, y desde
 # PROC_SCHEMA, KNOB_OPEN: 1 si las claves las guarda sec_switch_program (l_switch), y `killed`, la última señal que le llegó
-# al gate (sec_kill_program)
-SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "killed")
+# al gate (sec_kill_program). Desde CORE_SCHEMA, los de coreguard: `core` (qué se hace con cada cosa y hasta cuándo dura la
+# ventana), `coreok` (los ejecutables que pasan) y `swaps` (los dispositivos de swap)
+SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged", "killed", "core", "coreok", "swaps")
 SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged"),   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
-                PROC_SCHEMA: ("killed",)}
+                PROC_SCHEMA: ("killed",), CORE_SCHEMA: ("core", "coreok", "swaps")}
 KNOB_SYSRQ, KNOB_OPEN, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 1, 2, 3
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para

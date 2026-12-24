@@ -336,12 +336,14 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "tgid": 10, "i_generation": 11, "p_type": 12, "p_len": 13, "p_aux": 14, "p_insns": 15, "a_id": 16,
-           "a_dst": 17, "f_mode": 18, "s_magic": 19, "sysctl_entry": -20, "procname": 21}
-    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10}
+           "a_dst": 17, "f_mode": 18, "s_magic": 19, "sysctl_entry": -20, "procname": 21, "i_flags": 22, "i_mode": 23,
+           "i_rdev": 24, "loginuid": 25, "mm": 26, "exe_file": 27, "reasons": {"LOCKDOWN_KCORE": 20}}
+    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "core": 11,
+            "coreok": 12, "swaps": 13}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
-        from arx.modules import procguard
+        from arx.modules import coreguard, procguard
         # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
@@ -350,7 +352,8 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
                  "ioctl32": bpflsm.SECRET_MARK,   # (los ioctl de 32 bits, con la regla de file_ioctl)
                  "bpf": bpflsm.CGBPF_MARK, "prog": bpflsm.CGBPF_MARK,
-                 "sigio": procguard.SIGIO_MARK, "limit": procguard.LIMIT_MARK, "switch": bpflsm.SWITCH_MARK}
+                 "sigio": procguard.SIGIO_MARK, "limit": procguard.LIMIT_MARK, "switch": bpflsm.SWITCH_MARK,
+                 **dict.fromkeys(coreguard.HOOKS, coreguard.CORE_MARK)}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -858,7 +861,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
-                                                        "knobs"})
+                                                        "knobs", "core", "coreok", "swaps"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para

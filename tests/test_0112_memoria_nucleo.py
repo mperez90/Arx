@@ -146,6 +146,11 @@ class Hibernating(unittest.TestCase):
             self.assertEqual(asked("LOCKDOWN_HIBERNATION", until=NOW + 1, own=own, **SERVICE), (False, None))
             self.assertTrue(asked("LOCKDOWN_HIBERNATION", until=NOW, own=own, **SERVICE)[0])
 
+    def test_a_server_that_hibernates_by_itself(self):
+        for who in (SERVICE, WHO["administra"], NOBODY):
+            self.assertEqual(asked("LOCKDOWN_HIBERNATION", locked=1 | s.LOCK_HIBERNATES, **who), (False, None))
+        self.assertTrue(asked("LOCKDOWN_KCORE", locked=1 | s.LOCK_HIBERNATES, **WHO["administra"])[0])
+
 
 LOADS, DENIED, IDS, PROCS = 50, 51, 52, 53
 BOFF = {**OFF, "arg": {"bpf": 0, "attr": 1}, "group_leader": IDENT["group_leader"], "start": IDENT["start"]}
@@ -368,7 +373,7 @@ class TheGate(_Gate):
     def cover(self):
         put = []
         c = types.SimpleNamespace(lock_fd=LOCK, lock_put=None, loaded={"memdev": True}, own_fds=lambda: [], prog_ids=set())
-        c.set_lock = lambda *a: put.append(a) or k.KernelCover.set_lock(c, *a)
+        c.set_lock = lambda *a, **kw: put.append(a) or k.KernelCover.set_lock(c, *a, **kw)
         return c, put
 
     def test_the_lock_follows_self_protection_and_the_window(self):
@@ -376,6 +381,7 @@ class TheGate(_Gate):
         c, put = self.cover()
         self.k.kc = c
         self.addCleanup(setattr, self.k, "kc", None)
+        self.k._core().base = {"modules": [], "hibernate": "", "at": 1}
         wrote = []
         with mock.patch.object(b, "map_update", lambda fd, key, v: wrote.append(struct.unpack("<QQQQQ", v))), \
                 mock.patch.object(m, "user_slice_id", lambda: USER_CG):
@@ -395,6 +401,9 @@ class TheGate(_Gate):
             self.k._sync_memlock()
             self.assertEqual(wrote[-1][2:4], (0, 0))
             self.assertGreater(wrote[-1][1], 0)
+            self.k._core().base["hibernate"] = "used"
+            self.k._sync_memlock()
+            self.assertEqual(wrote[-1][0], 1 | s.LOCK_HIBERNATES)
             with mock.patch.object(self.k, "cfg", {**self.k.cfg, "kernel": {"guard": "observe"}}):
                 self.assertFalse(self.k.memlock())
 

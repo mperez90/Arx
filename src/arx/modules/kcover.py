@@ -366,8 +366,9 @@ def _send_state(now: float) -> None:
     minuto. Lo que pide un proceso (sudo -n -l -U, zpool) se calcula aquí: el gate no lanza ninguno. 0.1.2 · lim-kernel:
     y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las excepciones
     aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados."""
-    from arx.modules import kguard, privwatch, selfprotect
-    st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict")),
+    from arx.modules import coreguard, kguard, privwatch, selfprotect
+    st = {**privwatch.kernel_state(), "hibernated": _quiet(coreguard.hibernated, None),
+          "strict_services": bool(_state.get("shield_strict")),
           "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or [])}
     admins_ = _state.get("admins")
     if admins_ is not None:   # sin calcular todavía, nada: el gate no confunde «aún no se sabe» con «nadie»
@@ -382,7 +383,8 @@ def _send_state(now: float) -> None:
     _state["tpm_origins"] = dict(st["tpm_origins"])   # rev-gatepin15 (Q1): lo último, para el relevo del gate
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
-           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())))
+           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())),
+           st["hibernated"])
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:

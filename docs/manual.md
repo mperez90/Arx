@@ -672,7 +672,8 @@ their `*_model`, `scope`, `out_of_bounds`,
 `baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (or `ai_daily_tokens` without a known price), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
-(the security review with your model), `start_now` (triage and the service, right away), `require_key` (`false`:
+(the security review with your model), `start_now` (triage and the service, right away), `hibernate` (`true`: it
+hibernates without a window, section 11.16), `require_key` (`false`:
 what is critical keeps the 6-digit code until you turn it on). The daily budget of model
 queries is not asked: `arx config set llm_daily_budget 48`. A value
 `env:NAME` is read from that environment variable. A file that holds a secret written out (not `env:`)
@@ -1822,6 +1823,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
 | "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
+| "the kernel stopped … when it tried to read the swap" (medium), or "… read the kernel's memory…", "… prepare another kernel with kexec", "… load a kernel module without a signature this kernel accepts" (high) (since 0.1.2) | The kernel refused it, also if it happened while Arx's gate was restarting | Not yours: someone with root was after the memory or the kernel; find how they got root. A backup program: leave the swap file out, or `sudo arx accept <id>`. A driver built here: `sudo arx protect modules unlock --minutes 10` and load it; Arx keeps it for this server |
 | "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
 | "the window closed with a kernel for kexec still loaded" (medium if Arx unloaded it or you asked to keep it; high if it could not) (since 0.1.2) | Unloaded it, unless you asked to keep it | To reboot with it, `sudo systemctl kexec` before the window closes, or open it with `--keep-kexec` |
 | "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what (and via which service, if one asked for an account) | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
@@ -2613,9 +2615,10 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | `/proc/kcore` | **Refused** | **Refused** | With self-protection on, **refused** without an open window; otherwise recorded |
 | BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | With self-protection on, **refused** without an open window; otherwise recorded |
-| Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | With self-protection on, the BPF is **refused** without an open window; otherwise, and the swap, recorded |
+| Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted. With self-protection on, the swap is **refused** without an open window except to the system's disk tools and what you accepted | With self-protection on, **refused** without an open window (the system's disk tools may read the swap); otherwise recorded |
+| Loading a module without a signature the kernel accepts, with self-protection on | **Refused** without an open window | **Refused** without an open window, unless this server already used such modules | **Refused** without an open window |
 | Loading a kernel for kexec, or a crash kernel other than your distribution's kdump, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
-| Hibernation | With self-protection on, **refused** without an open window; otherwise recorded | The same | The same |
+| Hibernation | With self-protection on, **refused** without an open window unless this server had already hibernated or an account allowed it (`arx protect hibernate`); otherwise recorded | The same | The same |
 | MSR, I/O ports, PCI (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
@@ -3800,7 +3803,18 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    alert says so with the exact command. Network programs (XDP, tc, cgroup) that do not read the kernel's memory need
    nothing, and services (Falco, Cilium, Docker, systemd) stay as they were. **Hibernating** leaves that memory on the
    disk: with self-protection on it needs an open window too, whoever opened it (`sudo arx protect modules unlock
-   --minutes 10`, then `sudo systemctl hibernate`), and Arx closes it on waking.
+   --minutes 10`, then `sudo systemctl hibernate`), and Arx closes it on waking. A server that had already hibernated
+   when you turned self-protection on keeps doing it by itself, and on a laptop `arx setup` asks you once. To change it:
+   `sudo arx protect hibernate allow` (or `ask`), with an account that has configure.
+
+   **What stays in place while the gate restarts (0.1.2).** The rules above for `/proc/kcore`, `/dev/mem`, kexec and
+   hibernating also live in the programs Arx leaves pinned in the kernel, so an update or a restart of the gate does not
+   lift them. Two more live there. The **swap**, and the disk the computer resumes from, are read with a window, by
+   services and administrators alike: they hold parts of the memory of every process. The system's own tools (udev,
+   blkid, swapon, LVM, fsck…) need nothing; a backup program should leave the swap file out, or you accept it from its
+   alert. And a **module without a signature this kernel accepts** needs a window whoever asks for it, unless this server
+   already used such modules when you turned self-protection on. To add one later (a driver built here), open the window
+   and load it: Arx keeps it for this server and says so. `sudo arx protect status` lists what this server keeps.
 
    On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
    all until the next reboot, where nothing uses it.
@@ -4276,7 +4290,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>`, `hibernate allow\|ask` | self-protection: nobody stops Arx without an account (section 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
