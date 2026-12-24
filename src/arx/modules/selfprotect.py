@@ -1578,8 +1578,9 @@ def _kernel_dev(st_dev: int) -> int:
 def forget_identity() -> None:
     """Olvida lo que se sabe de quién es Arx (un gate que arranca de cero; las pruebas)."""
     for d in (_main_cache, _forged, _ambiguous, _unresolved, _doubt, _ident_known, _refused, _images, _unit_code_seen,
-              _launched):
+              _launched, _unit_at):
         d.clear()
+    _unit_silent[0] = float("-inf")
     _dns_known["gate"] = None
 
 
@@ -1772,7 +1773,7 @@ def _untie(unit: str, cands: list[int], claimed: int) -> list[int]:
     estaba comprobado. Si así no queda nadie, los de antes."""
     def there(p: int) -> bool:
         cg = _proc_cgroup(p)
-        return cg is None or in_unit_cgroup(cg, unit)
+        return cg is None or in_unit_cgroup(cg, unit, unsure=True)
     left = [p for p in cands if p == claimed or there(p) or _registered(p, unit)]
     return left or cands
 
@@ -1955,21 +1956,70 @@ def _unit_cgroup(unit: str, root: str = CGROUP) -> str:
     return "/" + os.path.relpath(os.path.join(root, unit), "/sys/fs/cgroup")
 
 
+UNIT_AT_S = 5.0                # lo que vale lo que dijo systemd de dónde está una unidad, si el directorio sigue siendo el mismo
+UNIT_SILENT_S = 30.0           # si no contestó, lo que se tarda en volver a preguntárselo
+_unit_at: dict = {}            # (unidad, cgroup por el que se preguntó) → (cuándo, el id de ese cgroup, lo que dijo systemd)
+_unit_silent = [float("-inf")]
+STOPPED = ("inactive", "failed")
+
+
 def systemd_unit_cgroup(unit: str) -> str | None:
-    """El cgroup en que systemd tiene la unidad (su ControlGroup), o None si no se sabe."""
-    cg = str(_systemd_show(unit, ("ControlGroup",)).get("ControlGroup") or "")
-    return cg or None
+    """El cgroup en que systemd tiene la unidad en marcha (su ControlGroup): «» si está parada; None si systemd no contesta
+    o si la está arrancando y aún no se lo ha dado."""
+    if not _unit_cache["on"] and time.monotonic() - _unit_silent[0] < UNIT_SILENT_S:
+        return None
+    sh = _systemd_show(unit, ("ControlGroup", "ActiveState"))
+    if "ActiveState" not in sh:
+        _unit_silent[0] = time.monotonic()
+        return None
+    if sh["ActiveState"] == "activating" and not sh.get("ControlGroup"):
+        return None
+    return "" if sh["ActiveState"] in STOPPED else str(sh.get("ControlGroup") or "")
 
 
-def in_unit_cgroup(cg: str | None, unit: str) -> bool:
-    """¿Es `cg` el cgroup de esa unidad de Arx? El de su slice; o el de system.slice, solo mientras systemd la tiene
-    ahí (instalada antes de su slice propio y aún sin volver a arrancar)."""
-    if not cg:
+def _cgroup_id(cg: str) -> int | None:
+    """El id de ese cgroup (el inodo de su directorio): otro con el mismo nombre, creado después, tiene otro."""
+    for root in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
+        with contextlib.suppress(OSError):
+            return os.stat(root + cg).st_ino
+    return None
+
+
+def in_unit_cgroup(cg: str | None, unit: str, unsure: bool = False) -> bool:
+    """¿Es `cg` el cgroup de esa unidad de Arx? De los dos donde puede estar (el de su slice, o el de system.slice si se instaló
+    antes de tenerlo y aún no ha vuelto a arrancar), el que systemd tiene ahora para ella, en marcha. Lo que dijo vale
+    UNIT_AT_S, mientras el directorio sea el mismo: al volver a arrancar es otro.
+
+    Si systemd no contesta (o no cuadra en el gate, que lo lee de su caché: puede ser de antes de que la unidad volviera a
+    arrancar), sigue valiendo aquel en el que está el proceso principal que ya se comprobó. `unsure`: qué decir, cuando
+    systemd no contesta, de otro que esté en su slice. True solo donde además lo prueba otra cosa: que quien pregunta es
+    ese servicio, su registro en el núcleo, o lo que systemd dice de ese proceso."""
+    own = _unit_cgroup(unit)
+    if not cg or cg not in (own, _unit_cgroup(unit, LEGACY_CGROUP)):
         return False
-    if cg == _unit_cgroup(unit):
+    now, ino = time.monotonic(), None if _unit_cache["on"] else _cgroup_id(cg)
+    hit = _unit_at.get((unit, cg))
+    if hit and ino is not None and hit[1] == ino and now - hit[0] < UNIT_AT_S:
+        said = hit[2]
+    else:
+        said = systemd_unit_cgroup(unit)
+        if said is not None:
+            _unit_at[(unit, cg)] = (now, ino, said)
+    if cg == said:
         return True
-    legacy = _unit_cgroup(unit, LEGACY_CGROUP)
-    return cg == legacy and systemd_unit_cgroup(unit) == legacy
+    if said is not None and not _unit_cache["on"]:
+        return False
+    if unsure and said is None and cg == own:
+        return True
+    main = _main_cache.get(unit)
+    with _ident_lock:
+        known = {k for k, (u, _img) in _ident_known.items() if u == unit} | ({main[:2]} if main else set())
+    return any((_stat(pid) or (0, None))[1] == start and _proc_cgroup(pid) == cg for pid, start in known)
+
+
+def in_own_unit(unit: str) -> bool:
+    """¿Corre este proceso en el cgroup de esa unidad de Arx?"""
+    return in_unit_cgroup(_proc_cgroup(os.getpid()), unit, unsure=True)
 
 
 def _unit_root(unit: str, root: str | None = None) -> str:
@@ -2039,7 +2089,7 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
             s.connect(path)
             peer = _peer_pid(s)
             if not peer or peer == os.getpid() or not _looks_like_arx(peer, "arx-gate.service") \
-                    or not in_unit_cgroup(_proc_cgroup(peer), "arx-gate.service") or not registered_gate(peer):
+                    or not in_unit_cgroup(_proc_cgroup(peer), "arx-gate.service", unsure=True) or not registered_gate(peer):
                 return None
             with contextlib.suppress(OSError, ValueError):
                 exchange(s, {"op": "status", "from_gate": True})
@@ -2051,13 +2101,13 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
 def _second_gate(pid) -> bool:
     """¿Quien pregunta es otro gate de Arx en el cgroup de su unidad (uno que systemd lanzó con este vivo)?"""
     return bool(pid) and pid != os.getpid() and _looks_like_arx(pid, "arx-gate.service") \
-        and in_unit_cgroup(_proc_cgroup(pid), "arx-gate.service")
+        and in_unit_cgroup(_proc_cgroup(pid), "arx-gate.service", unsure=True)
 
 
 def _stop_post_of_guard(pid) -> bool:
     """¿Ese pid es lo que systemd está ejecutando ahora para arx.service (su ControlPID: el ExecStopPost de una parada),
     dentro del cgroup de la unidad? Preguntado a systemd en el momento, no a la caché."""
-    if pid is None or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
+    if pid is None or not in_unit_cgroup(_proc_cgroup(pid), "arx.service", unsure=True):
         return False
     try:
         from arx import sdbus
@@ -2082,7 +2132,7 @@ def is_arx(pid) -> bool:
         st = _stat(main) if main is not None else None
         if st:
             mains[main] = st[1]
-        elif in_unit_cgroup(_proc_cgroup(os.getpid()), unit) and (me := _stat(os.getpid())):
+        elif in_own_unit(unit) and (me := _stat(os.getpid())):
             mains[os.getpid()] = me[1]
     born = None
     for _ in range(LINEAGE_DEPTH):
@@ -2164,17 +2214,23 @@ MAYBE_S = 30.0                 # lo que se espera, desde que nació, a saber si 
 def maybe_arx(pid) -> bool:
     """¿Se está comprobando aún si este proceso es un servicio de Arx? Mientras tanto no se le para, y se registra y se avisa
     como a cualquiera. La espera termina cuando la unidad tiene a su proceso principal comprobado o a los MAYBE_S de
-    nacer; el que systemd nombra como proceso principal no tiene plazo."""
+    nacer; el que systemd nombra como proceso principal no tiene plazo. Con la unidad parada, según lo último que dijo
+    systemd, no hay nada que esperar: en el gate, el guardián que arranca se anuncia antes (is_service_now). Conteste o no
+    systemd, el núcleo tiene que decir que corre el programa de Arx y solo ese (arxprog)."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
     st = _stat(pid)
     if not st or st[0] != 1:
         return False
     for unit in _identity_units():
-        if in_unit_cgroup(_proc_cgroup(pid), unit) and _looks_like_arx(pid, unit):
-            if _main_pid(unit) is not None:
+        if in_unit_cgroup(_proc_cgroup(pid), unit, unsure=True) and _looks_like_arx(pid, unit):
+            if _main_pid(unit) is not None or (_unit_cache["data"].get(unit) or {}).get("ActiveState") in STOPPED:
                 return False
-            return _systemd_main(unit) == pid or _boot_clock() - st[1] / _clk_tck() < MAYBE_S
+            named = _systemd_main(unit) == pid
+            if not named and _boot_clock() - st[1] / _clk_tck() >= MAYBE_S:
+                return False
+            why = arxprog.why_not(pid, defer=_unit_cache["on"])
+            return why in (None, arxprog.PENDING) or named and why == arxprog.REPLACED
     return False
 
 
@@ -2188,7 +2244,7 @@ def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = No
     corre (unitcheck); y el proceso es el programa de Arx con «service stopped», comprobado como el del guardián
     (arxprog.why_not) y con su pidfd: lo leído es de ese proceso y no de otro que reutilice el pid. Lo usan el firmante del
     gate y el ancla de la parada."""
-    if not isinstance(pid, int) or pid <= 1 or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
+    if not isinstance(pid, int) or pid <= 1 or not in_unit_cgroup(_proc_cgroup(pid), "arx.service", unsure=True):
         return False
     try:
         from arx import sdbus
@@ -2253,8 +2309,9 @@ def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
         return True
     if pid is None:
         return False
-    st = _stat(pid)
-    if not st or st[0] != 1 or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
+    st = _stat(pid)      # lo de systemd puede ser de antes de que arrancara: aquí basta el nombre, solo decide si se relee
+    if not st or st[0] != 1 or _proc_cgroup(pid) not in (_unit_cgroup("arx.service"),
+                                                         _unit_cgroup("arx.service", LEGACY_CGROUP)):
         return False
     with _fresh_lock:
         if _fresh["busy"] or 0 <= time.monotonic() - _fresh["at"] < FRESH_EVERY_S:
@@ -2304,7 +2361,7 @@ def self_identity_findings(env=None) -> list[dict]:
     else:
         _identity_seen.pop("main", None)
     cg, want = _proc_cgroup(me), _unit_cgroup("arx.service")
-    if cg is not None and not in_unit_cgroup(cg, "arx.service"):
+    if cg is not None and not in_unit_cgroup(cg, "arx.service", unsure=True):
         if _identity_seen.get("cgroup") != cg:
             _identity_seen["cgroup"] = cg
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -4494,7 +4551,7 @@ class Keeper:
                 continue
             cg = _proc_cgroup(pid)
             key = ("moved", pid, cg)
-            if cg is not None and not in_unit_cgroup(cg, unit) and key not in told:
+            if cg is not None and not in_unit_cgroup(cg, unit, unsure=True) and key not in told:
                 told.add(key)
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
@@ -10310,7 +10367,7 @@ def known_to_gate(wait: float = KNOWN_WAIT_S, creating: bool | None = None) -> b
     Arx (leer /proc/kcore, cargar BPF que lee memoria del núcleo) y de lo que solo es suyo (plantar cebos). True: ya está;
     False: el gate contesta y aún no lo da por comprobado; None: no hay gate que conteste, o no es el servicio (nadie
     niega nada, o no se sabe). `creating`: ver creating_bpf."""
-    if not in_unit_cgroup(_proc_cgroup(os.getpid()), "arx.service"):
+    if not in_own_unit("arx.service"):
         return None
     until = time.monotonic() + wait
     while True:
@@ -15430,7 +15487,7 @@ def keep_slices(root: str = CGROUP) -> list[str]:
 
 def _in_guard_unit() -> bool:
     """¿Corre esto el guardián, en el cgroup de arx.service? (lo de keep_units es suyo: sus topes son los de su proceso)"""
-    return in_unit_cgroup(_proc_cgroup(os.getpid()), "arx.service")
+    return in_own_unit("arx.service")
 
 
 def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:

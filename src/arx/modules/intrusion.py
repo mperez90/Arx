@@ -332,6 +332,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
             # un SDK de un servicio pide token y credenciales por diseño: débil; confirma solo con algo grave (O4). Ronda
             # 3: también desde cualquier principal de una cuenta de sistema (cron:www-data con WP-CLI y el SDK de S3)
             cap = 2
+        if kind == "beacon" and str(t.get("principal") or "").startswith("unit:"):
+            cap = 2   # un servicio habla con regularidad por diseño: débil; confirma solo con algo grave
         return cls, min(sev, cap)
     if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia);
         return DISCOVERY, sev     # grave solo si fue contra la red interna desde una cuenta que no sirve nada
@@ -347,6 +349,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
     if kind in ("suid_new", "sgid_new", "file_caps_new", "uid0_account", "sensitive_denied",
                 "ptrace_attach", "kernel_module_new", "kernel_module_hidden"):
         return PRIVESC, sev
+    if kind == "table_emptied":   # la recarga del propio firewall del host no es de ninguna cuenta
+        return None if t.get("unit") else (EVASION, sev)
     if kind in _EVASION_KINDS:
         return EVASION, sev
     if kind == "integrity":

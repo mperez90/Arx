@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 
 from arx import config, consensus, jury  # noqa: E402
 from arx.modules import attack, beacon, intrusion, nftnl  # noqa: E402
+from _nft_listing import listing  # noqa: E402
 from unittest import mock  # noqa: E402
 
 NOW = 1_765_400_000.0
@@ -30,6 +31,7 @@ def reset():
     beacon._series.clear()
     beacon._watched.clear()
     beacon._bytes_last.clear()
+    beacon._packets.clear()
     beacon._state.update(analyzed=0.0, told={})
 
 
@@ -173,7 +175,9 @@ class Findings(unittest.TestCase):
         reset()
         svc = ("out", 33, 7, C2, 443)
         self._beacon(svc)
-        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: "system.slice/nginx.service", now=NOW, force=True)
+        watched = beacon._Eyes(False, None, NOW, guards=lambda path, opened=None: True, subjects={})
+        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: "system.slice/nginx.service", now=NOW, force=True,
+                                       eyes=watched)
         self.assertEqual(found, [])
 
     def test_a_beacon_to_a_bare_ip_is_never_learned_in_silence(self):
@@ -228,28 +232,28 @@ class Findings(unittest.TestCase):
 
     def test_rules_are_idempotent_and_fall_back_without_the_cgroup(self):
         text = beacon.rules_text("")
-        self.assertIn("ct state new meta l4proto tcp ip daddr != @beacon_ng4 update @beacon4 { meta skuid . socket "
-                      "cgroupv2 level 2 . ip daddr . tcp dport counter }", text)
-        self.assertIn("forward ct state new meta l4proto tcp ip6 daddr != @beacon_ng6 update @beaconf6 { ip6 saddr . "
-                      "ip6 daddr . tcp dport counter }", text)
+        key, key6 = "meta skuid . socket cgroupv2 level 2 . ip daddr . tcp dport", "ip6 saddr . ip6 daddr . tcp dport"
+        head, head6 = "ct state new meta l4proto tcp ip daddr != @beacon_ng4", "ct state new meta l4proto tcp ip6 daddr != @beacon_ng6"
+        # lo ya anotado se cuenta siempre; un destino nuevo pasa por los límites de su cuenta y entonces se anota
+        # y las instancias de una plantilla, que comparten el nivel 2, por el 3
+        inst = "meta skuid . socket cgroupv2 level 3 . ip daddr . tcp dport"
+        for whose, k in (("socket cgroupv2 level 2 != @nested2", key), ("socket cgroupv2 level 2 @nested2", inst)):
+            self.assertIn(f"output {head} {whose} {k} @beacon4 update @beacon4 {{ {k} counter }}", text)
+            self.assertIn(f"output {head} {whose} {k} != @beacon4 jump cap_beacon", text)
+            self.assertIn(f"cap_beacon_n meta nfproto ipv4 meta l4proto tcp {whose} update @beacon4 {{ {k} counter }}", text)
+        self.assertIn("add set inet arx nested2 { typeof socket cgroupv2 level 2; }", text)
+        self.assertNotIn("nested2", beacon.rules_text("", False))
+        self.assertIn(f"forward {head6} {key6} != @beaconf6 jump cap_beaconf6", text)
+        self.assertIn(f"cap_beaconf6_n meta nfproto ipv6 meta l4proto tcp update @beaconf6 {{ {key6} counter }}", text)
         # S11 (QUIC/UDP); ronda 3 (O-N6): solo al 443, para que TURN, WebRTC o BitTorrent no llenen el set
-        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 update @beacon4", text)
-        old_udp = text.replace("udp dport 443 ", "udp dport != { 53, 123 } ")
-        rules_old = [r for r in old_udp.splitlines() if r.startswith("add rule") and "@beaconb" not in r]
-        present_old = "\n".join(f"set {s} {{" for s in (*beacon.SETS_OUT, *beacon.SETS_FWD, *beacon.NG_SETS)) + \
-            "\ntable inet arx {\n\tchain output {\n" + "".join(
-                f"\t\t{r.split(' ', 5)[5]} # handle {i}\n" for i, r in enumerate(rules_old, 10))
-        self.assertIn("delete rule inet arx output handle", beacon.rules_text(present_old))
+        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 socket cgroupv2 level 2 != @nested2 meta skuid", text)
+        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 meta skuid", beacon.rules_text("", False))
+        self.assertIn("delete rule inet arx output handle", beacon.rules_text(listing(beacon.rules_text("", False))))
         self.assertIn("add set inet arx beacon_ng4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, "
                       "10.0.0.0/8,", text)
         self.assertNotIn("socket cgroupv2", beacon.rules_text("", cgroup_key=False))
-        rules = [r for r in text.splitlines() if r.startswith("add rule") and "@beaconb" not in r]
-        present = "\n".join(f"set {s} {{" for s in (*beacon.SETS_OUT, *beacon.SETS_FWD, *beacon.SETS_WATCH,
-                                                    *beacon.SETS_BYTES, *beacon.NG_SETS))
-        present += "\ntable inet arx {\n\tchain output {\n" + "".join(
-            f"\t\t{r.split(' ', 5)[5]} # handle {i}\n" for i, r in enumerate(rules, 10))
-        present += " ".join(f"@{s} " for s in beacon.SETS_BYTES)
-        self.assertEqual(beacon.rules_text(present), "")
+        for cg in (True, False):
+            self.assertEqual(beacon.rules_text(listing(beacon.rules_text("", cg)), cg), "")
 
     def test_the_counting_rules_of_before_are_replaced_by_their_handle(self):
         old = ("table inet arx {\n\tchain output {\n\t\tct state new meta l4proto tcp update @beacon4 { meta skuid . "
@@ -259,7 +263,7 @@ class Findings(unittest.TestCase):
         text = beacon.rules_text(old)
         self.assertIn("delete rule inet arx output handle 31", text)
         self.assertIn("delete rule inet arx forward handle 32", text)
-        self.assertEqual(text.count("update @beaconf4 "), 2)   # tcp y udp
+        self.assertEqual(text.count("jump cap_beaconf4 "), 2)   # tcp y udp
 
     def test_a_slow_beacon_survives_the_churn_of_one_off_connections(self):
         """O10: desalojar por «último latido más antiguo» echaba primero al latido lento de cada 30 min."""
@@ -299,7 +303,8 @@ class Findings(unittest.TestCase):
             self._beacon(("out", 1001, cg, C2, 443))
         for cg in (3, 4):
             self._beacon(("out", 33, cg, C2, 443))   # dos servicios (SSRF): no suman «quiénes»
-        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: paths.get(cg), now=NOW, force=True)
+        watched = beacon._Eyes(False, None, NOW, guards=lambda path, opened=None: True, subjects={})
+        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: paths.get(cg), now=NOW, force=True, eyes=watched)
         # antes: cuatro «quiénes» (sesión, cron y dos unidades) bastaban para darlo por infraestructura común
         self.assertGreaterEqual(len(found), 1)
         self.assertTrue(all(f["target"]["principal"].startswith(("session:", "cron:")) for f in found))
@@ -354,7 +359,7 @@ class Findings(unittest.TestCase):
         self.assertFalse(any(f["target"].get("rotating") for f in found))
         # y un latido de contenedor nunca es «una IP que nadie resolvió» (su DNS va por FORWARD): no sale alto
         r = beacon.tests({"m": list(range(0, 300, 5)), "c": [1] * 60, "b": [500.0] * 10}, int(NOW // 60))
-        f = beacon._finding(False, set(), {}, NOW, ("fwd", "172.17.0.6", C2, 443), "image:acme/api", "x", None, C2,
+        f = beacon._finding(False, beacon.Known(), {}, NOW, ("fwd", "172.17.0.6", C2, 443), "image:acme/api", "x", None, C2,
                             443, r)
         self.assertEqual((f["sev"], f["target"]["literal_ip"]), ("med", False))
 
@@ -371,7 +376,10 @@ class Findings(unittest.TestCase):
         beacon._owner_cgroups = lambda keys: got
         self.addCleanup(setattr, beacon, "_owner_cgroups", real)
         self._beacon(("out", 0, None, C2, 443))
-        self.assertEqual(beacon.analyze(False, now=NOW, force=True)[0], [])   # una unidad: la mira su perfil
+        asked = []
+        watched = beacon._Eyes(False, None, NOW, guards=lambda path, opened=None: asked.append(path) or True, subjects={})
+        self.assertEqual(beacon.analyze(False, now=NOW, force=True, eyes=watched)[0], [])   # una unidad: la mira su perfil
+        self.assertEqual(asked, ["system.slice/backup.service"])
 
 
 def _seal(secret_byte: int, body: dict) -> dict:
