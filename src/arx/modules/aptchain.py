@@ -296,7 +296,7 @@ def load_release(path: str, certs: list[openpgp.Cert]) -> Release | None:
             prefix = os.path.basename(path).rsplit("_", 1)[0] + "_"
             rel = Release(path, prefix, fields, sums, who)
     except OSError:
-        rel = None
+        return None                  # no se pudo leer: nada que recordar, se vuelve a leer la vez siguiente
     with _lock:
         _release_cache[path] = (key, rel)
     return rel

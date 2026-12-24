@@ -10,7 +10,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 
-from arx import config, runcmd, statefile
+from arx import config, memo, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, statsig, vitals
 from arx.redact import printable
@@ -238,7 +238,7 @@ def _can_log_in(user: str) -> bool:
 
 _ADMIN_SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
 _ADMIN_MAX_AGE_S = 600
-_admin_cache: dict = {}
+_admin_cache = memo.Memo(ttl=_ADMIN_MAX_AGE_S, retry=2.0, retry_max=60.0, size=8)   # por la firma de las fuentes
 
 
 def _admin_signature() -> tuple:
@@ -254,17 +254,28 @@ def _admin_signature() -> tuple:
     return tuple(out)
 
 
+def _admin_census() -> tuple[frozenset, frozenset] | None:
+    """(las que administran, las que no se pudo saber), recordado mientras passwd, group y sudoers no cambien (10 min
+    como mucho) y solo si se supo de todas: en el señuelo (rc9) eran ~5 `sudo -l -U` por minuto, uno por cuenta y por
+    cada señal de una intrusión. Un sudo que no contesta no deja a nadie como «no administra»: se vuelve a preguntar al
+    poco. None: no se pudo saber nada."""
+    def ask():
+        got = _admin_accounts_now()
+        unsure = frozenset(getattr(got, "unsure", ()) or ())
+        res = (frozenset(got), unsure)
+        return memo.Partial(res) if unsure else res
+    return _admin_cache.get(_admin_signature(), ask, None)
+
+
 def _admin_accounts() -> set[str]:
-    """Cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers. Se recuerda mientras passwd, group
-    y sudoers no cambien (10 min como mucho): en el señuelo (rc9) eran ~5 `sudo -l -U` por minuto, uno por cuenta y
-    por cada señal de una intrusión."""
-    sig, now = _admin_signature(), time.monotonic()
-    hit = _admin_cache.get("v")
-    if hit and hit[0] == sig and 0 <= now - hit[1] < _ADMIN_MAX_AGE_S:
-        return set(hit[2])
-    admins = _admin_accounts_now()
-    _admin_cache["v"] = (sig, now, frozenset(admins))
-    return admins
+    """Las cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers. Las que no se pudo saber
+    cuentan como si administraran (se exige más). Sin saber nada, lanza (como quien pregunta a sudo y no contesta)."""
+    census = _admin_census()
+    if census is None:
+        raise OSError("the accounts with administration could not be read")
+    out = admins.Census(census[0] | census[1])
+    out.unsure = census[1]
+    return out
 
 
 def _admin_accounts_now() -> set[str]:
@@ -279,8 +290,11 @@ def _leaves_no_admin(user: str) -> bool:
     Una defensa que te deja fuera de tu propio servidor es peor que ninguna: pase lo que pase,
     siempre queda otra puerta. Sin poder comprobarlo, se asume que no queda.
     """
-    admins = _admin_accounts()
-    return user in admins and not any(_can_log_in(a) for a in admins - {user})
+    census = _admin_census()
+    if census is None:
+        return True
+    sure, unsure = census
+    return user in (sure | unsure) and not any(_can_log_in(a) for a in sure - {user})   # solo cuentan las sabidas
 
 
 def _session_only_reason(user: str) -> str | None:

@@ -685,12 +685,12 @@ class Keys(Base):
 
     def test_t1_plain_key_with_a_tpm_is_reported(self):
         self.plant()
-        ce._tpm_memo["at"] = 0.0
+        ce._tpm_memo.forget()
         with self._tpm():
             tpmseal._state["available"] = None
             kinds = [f["fp_key"] for f in ce.findings(now=self.now)]
         tpmseal._state["available"] = None
-        ce._tpm_memo["at"] = 0.0
+        ce._tpm_memo.forget()
         self.assertIn("canary_echo_key|plain_with_tpm", kinds)
         self.assertFalse(tpmseal._state["available"])   # un «no» no se recuerda como «no»: se vuelve a mirar
 

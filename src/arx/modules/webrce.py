@@ -36,6 +36,7 @@ import threading
 import time
 import urllib.parse
 
+from arx import memo
 from arx.modules import webroots
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
@@ -187,17 +188,13 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
             w.setdefault("ua", ua[:120])
 
 
-_roots_cache = {"at": 0.0, "roots": []}
+_roots_cache = memo.Memo(ttl=300.0, retry=5.0, retry_max=120.0, size=1, stale=True)   # las raíces web
 
 
 def _roots(now: float | None = None) -> list[str]:
-    now = time.monotonic() if now is None else now
-    if now - _roots_cache["at"] > 300:
-        try:
-            _roots_cache.update(at=now, roots=webroots.roots())
-        except Exception:  # noqa: BLE001
-            _roots_cache.update(at=now, roots=[])
-    return list(_roots_cache["roots"])
+    """Las raíces web, renovadas cada 5 min; si al renovarlas no se pueden leer, siguen las de antes y se reintenta
+    al poco (nunca «ninguna» por un fallo)."""
+    return list(_roots_cache.get(None, webroots.roots, []) or [])
 
 
 # ── fanotify: lo que el servidor web escribe ─────────────────────────────────

@@ -42,7 +42,7 @@ import threading
 import time
 from pathlib import Path
 
-from arx import config, i18n, runcmd
+from arx import config, i18n, memo, runcmd
 from arx.i18n import tr
 from arx.modules import statsig, vitals
 from arx.textio import textlines, textread
@@ -13382,7 +13382,7 @@ RELAY_CONTRACT = 1              # lo que el relevo y el gate se dicen (secrets_p
 RELAY_CONTRACTS = (1,)          # lo que este gate entiende de un relevo (uno de otra versión lo comprueba al preguntar)
 PROBE_VALID_S = 30.0            # lo probado por el gate (secrets_probe) vale para el paso que viene enseguida
 _PROBE_CACHE_S = 60.0
-_probe_cache: dict = {}
+_probe_cache = memo.Memo(ttl=_PROBE_CACHE_S, retry=2.0, retry_max=30.0, size=64)   # (conjunto, «who») → veredicto
 
 
 def _set_name_ok(path: str) -> bool:
@@ -13494,43 +13494,43 @@ def probe_outsider(path: str) -> str | None:
         who_ino = os.stat(os.path.join(path, "who")).st_ino
     except OSError:
         return "who"
-    hit = _probe_cache.get(path)
-    if hit and hit[0] == who_ino and time.monotonic() - hit[2] < _PROBE_CACHE_S:
-        return hit[1]
-    nr = bpflsm.SYS_BPF.get(platform.machine())
-    why = None
-    if nr is None:
-        why = "bpf"
-    else:
-        try:
-            r = runcmd.run([sys.executable, "-I", "-S", "-c", _PROBE_CHILD, str(nr), os.path.join(path, "who")],
-                           capture_output=True, timeout=10)
-            rc = r.returncode
-            out = r.stdout if isinstance(r.stdout, (bytes, str)) else b""
-            child = (out.encode() if isinstance(out, str) else out).split()[:1]
-            if child and child[0].isdigit():
-                _probe_pids[:] = (_probe_pids + [int(child[0])])[-32:]   # el relevo se los pasa al gate
-        except (OSError, subprocess.TimeoutExpired):
-            rc = None
-        if rc == 0:
-            why = "gives its maps to who is not registered"
-        elif rc != errno.EPERM:
-            why = f"probe: {rc}"
-    if why is None:
-        idents = [i for _p, i in _guarded_idents()]
-        if idents:
+
+    def probe():
+        sure = True
+        nr = bpflsm.SYS_BPF.get(platform.machine())
+        why = None
+        if nr is None:
+            why = "bpf"
+        else:
             try:
-                ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
+                r = runcmd.run([sys.executable, "-I", "-S", "-c", _PROBE_CHILD, str(nr), os.path.join(path, "who")],
+                               capture_output=True, timeout=10)
+                rc = r.returncode
+                out = r.stdout if isinstance(r.stdout, (bytes, str)) else b""
+                child = (out.encode() if isinstance(out, str) else out).split()[:1]
+                if child and child[0].isdigit():
+                    _probe_pids[:] = (_probe_pids + [int(child[0])])[-32:]   # el relevo se los pasa al gate
+            except (OSError, subprocess.TimeoutExpired):
+                rc, sure = None, False
+            if rc == 0:
+                why = "gives its maps to who is not registered"
+            elif rc != errno.EPERM:
+                why = f"probe: {rc}"
+        if why is None:
+            idents = [i for _p, i in _guarded_idents()]
+            if idents:
                 try:
-                    # rev-gatepin14 (U2): el fichero de los secretos o tpm-auth.key (ver set_not_arx)
-                    if not any(bpflsm.file_listed(ffd, i[0], i[1]) for i in idents):
-                        why = "does not guard the secrets file"
-                finally:
-                    os.close(ffd)
-            except OSError:
-                why = "files"
-    _probe_cache[path] = (who_ino, why, time.monotonic())
-    return why
+                    ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
+                    try:
+                        # rev-gatepin14 (U2): el fichero de los secretos o tpm-auth.key (ver set_not_arx)
+                        if not any(bpflsm.file_listed(ffd, i[0], i[1]) for i in idents):
+                            why = "does not guard the secrets file"
+                    finally:
+                        os.close(ffd)
+                except OSError:
+                    why, sure = "files", False
+        return why if sure else memo.Partial(why)    # sin respuesta del hijo o sin leer «files»: no se recuerda
+    return _probe_cache.get((path, who_ino), probe, None)
 
 
 def relay_sender(pid, path: str) -> bool:

@@ -2295,7 +2295,7 @@ class ProbesAreNotAttempts(unittest.TestCase):
         import subprocess
         with mock.patch.object(selfprotect, "_set_name_ok", lambda p: True), \
                 mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=1)), \
-                mock.patch.object(selfprotect, "_probe_cache", {}), \
+                mock.patch.object(selfprotect, "_probe_cache", selfprotect.memo.Memo(ttl=60.0)), \
                 mock.patch.object(selfprotect, "_probe_pids", []), \
                 mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda *a, **kw: subprocess.CompletedProcess(

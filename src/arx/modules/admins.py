@@ -92,6 +92,7 @@ def _includes(files: list[str]) -> tuple[str, ...]:
     own = {os.path.normpath(d) for d in (*SUDOERS, *SUDOERS_D)}
     seen = {os.path.normpath(f) for f in files}
     out: list[str] = []
+    unread = False
     queue = [(f, 0) for f in files]
     while queue and len(out) < INCLUDE_FILES_MAX:
         f, depth = queue.pop(0)
@@ -100,7 +101,10 @@ def _includes(files: list[str]) -> tuple[str, ...]:
         try:
             with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 lines = textlines(fh.read(1 << 20))
+        except FileNotFoundError:
+            continue                 # no está: su firma lo dice, y si aparece se relee
         except OSError:
+            unread = True            # está y no se puede leer: lo que incluya no se sabe, no se recuerda
             continue
         for line in lines:
             m = _INCLUDE_RE.match(line)
@@ -123,6 +127,8 @@ def _includes(files: list[str]) -> tuple[str, ...]:
             else:
                 queue.append((path, depth + 1))
     out = out[:INCLUDE_FILES_MAX]
+    if unread:
+        return tuple(out)
     _includes_seen.update(sig=(key, tuple((p, _stat_sig(p)) for p in out)), paths=tuple(out))
     return _includes_seen["paths"]
 
@@ -691,19 +697,29 @@ def _ask_later(name: str, uid: int | None, sig: tuple, use_sudo: bool = True) ->
 NO_LOGIN_SHELLS = frozenset({"nologin", "false", "sync", "halt", "shutdown", ""})
 
 
+class Census(set):
+    """Las cuentas que administran; en `unsure`, las que no se pudo saber ahora (sudo sin contestar): ni dentro ni
+    fuera, y nadie las guarda como sabidas."""
+    unsure: frozenset = frozenset()
+
+
 def admin_names() -> set[str]:
     """Las cuentas LOCALES que administran (las que enumera passwd): uid 0, y las que pueden entrar al sistema (con
     shell de entrada) y `account_is_admin` dice que sí. Para «la última cuenta de administración» y lo que necesita una
     lista; la decisión de una sesión concreta va por `account_is_admin`. Una cuenta sin shell de entrada (nobody, o
     una de servicio con uid ≥ 1000) no abre sesión para administrar: no se le pregunta a sudo por ella."""
     import pwd
-    out = set()
+    out, unsure = Census(), set()
     for p in pwd.getpwall():
         if p.pw_uid == 0:
             out.add(p.pw_name)
             continue
         if os.path.basename(p.pw_shell or "") in NO_LOGIN_SHELLS:
             continue
-        if account_is_admin(p.pw_name, p.pw_uid):
+        said = account_is_admin(p.pw_name, p.pw_uid)
+        if said:
             out.add(p.pw_name)
+        elif said is None:
+            unsure.add(p.pw_name)
+    out.unsure = frozenset(unsure)
     return out
