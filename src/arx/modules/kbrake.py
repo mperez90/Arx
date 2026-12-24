@@ -70,7 +70,11 @@ def lsh_imm(dst, imm):
 
 
 def func_params(btf: b.BTF, func: str) -> list[str] | None:
-    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None."""
+    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None.
+
+    El núcleo marca algunos para el verificador con un sufijo (`file__nullable`, `x__ign`): va sin él, salvo que otro se
+    llame ya así o que dos se quedasen con el mismo nombre. Con `__nullable` el verificador no deja leer de un puntero sin
+    mirar antes si es nulo: los programas de Arx lo miran siempre."""
     tid = btf.find(btf.KIND_FUNC, func)
     if tid is None:
         return None
@@ -80,12 +84,14 @@ def func_params(btf: b.BTF, func: str) -> list[str] | None:
     _n, kind, vlen, _s, at, _f = btf.types[proto]
     if kind != 13:
         return None
-    return [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    names = [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    plain = [n.split("__")[0] or n for n in names]
+    return [p if plain.count(p) == 1 else n for n, p in zip(names, plain)]
 
 
 def offsets(btf: b.BTF) -> dict | None:
     """Ids de los ganchos que existen en ESTE núcleo, dónde va el inodo de cada uno y lo que sus filtros necesitan;
-    None si falta lo obligatorio."""
+    None si falta lo obligatorio. El que existe pero no nombra lo que Arx lee de él queda en `incomplete`: se dice."""
     out = {"hooks": {}, "arg": {}, "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_mode": btf.member("inode", "i_mode"), "d_inode": btf.member("dentry", "d_inode"),
            "p_dentry": btf.member("path", "dentry"), "real_parent": btf.member("task_struct", "real_parent"),
@@ -99,11 +105,13 @@ def offsets(btf: b.BTF) -> dict | None:
         tid = btf.find(btf.KIND_FUNC, func)
         params = func_params(btf, func) or []
         name = INODE_FROM[hook][0]
-        if tid is None or name not in params:
+        if tid is None:
+            continue                                         # el núcleo no trae esa función: lo normal
+        lack = [n for n in (name, *(("prot", "flags") if hook == "mmap" else ())) if n not in params]
+        if lack:
+            out.setdefault("incomplete", {})[hook] = ", ".join(lack)
             continue
         if hook == "mmap":
-            if not {"prot", "flags"} <= set(params):
-                continue
             out["mmap_prot"], out["mmap_flags"] = params.index("prot"), params.index("flags")
         if hook == "permission":
             out["perm_mask"] = params.index("mask") if "mask" in params else 1
@@ -274,6 +282,7 @@ class Brake:
             raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the kernel brake needs"))
         self.fds: list[int] = []
         self.links: dict[str, int] = {}
+        self.attach_why: str | None = None
         self.stop = None
         try:
             self.armed_fd = b.map_create(4, 8, 1, b"arx_brk_armed", b.BPF_MAP_TYPE_ARRAY)
@@ -308,6 +317,26 @@ class Brake:
         self.worker = threading.Thread(target=self._links_loop, name="arx-kbrake", daemon=True)
         self.worker.start()
 
+    def check(self) -> str | None:
+        """Comprobado en el núcleo antes de decir que está listo: los ganchos de siempre, enganchados, y el de las
+        escrituras (que se engancha cuando hay alguien frenado) se deja enganchar ahora. None si todo; si no, por qué.
+        Enganchar y soltar tarda (ver IDLE_DETACH_S): en el hilo que lo carga, antes de que nadie lo use."""
+        missing = [h for h in REQUIRED if h not in ON_DEMAND and h not in self.links]
+        if missing:
+            return "not hooked: " + ", ".join(missing)
+        for hook, fd in zip(self.hooks, self.progs):
+            if hook not in ON_DEMAND or hook in self.links:
+                continue
+            try:
+                link = b.attach(fd)
+            except b.BpfError as e:
+                return f"{hook}: {e}"
+            try:
+                os.close(link)
+            except OSError as e:
+                return f"{hook}: {e}"
+        return None
+
     def _links_loop(self) -> None:
         """Engancha file_permission en cuanto hay alguien congelado; lo suelta tras IDLE_DETACH_S sin nadie."""
         while not self.stop.is_set():
@@ -322,9 +351,12 @@ class Brake:
                 try:
                     if n and hook not in self.links:
                         self.links[hook] = b.attach(fd)
+                        self.attach_why = None
                     elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
                         os.close(self.links.pop(hook))
                 except Exception as err:  # noqa: BLE001 - se cuenta, y se intenta otra vez en la vuelta siguiente
+                    if n and hook not in self.links:
+                        self.attach_why = f"{hook}: {err}"[:200]     # lo dice el estado
                     vitals.counted("kbrake.Brake._links_loop", err)
 
     def _armed(self) -> None:

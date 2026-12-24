@@ -217,7 +217,7 @@ class GivingUp(Clean):
         look.assert_called_once_with()
 
     def test_the_loops_of_the_gate_look_before_they_beat(self):
-        alone, whole = inspect.getsource(gate._verifier_only), inspect.getsource(gate.run_service)
+        alone, whole = inspect.getsource(gate._verifier_only), inspect.getsource(gate._run_service)
         self.assertRegex(alone, r"_look_threads\(\)\n +if _beats\(keeper\):\n +_sd_notify\(\"WATCHDOG=1\"\)")
         self.assertIn('looker.start()\n        turns.essential("watchdog", looker)\n', whole)
         self.assertIn('if g.bait_error is None:\n                turns.mark("fanotify")\n            else:\n'

@@ -45,7 +45,8 @@ class _Raw(_Gate):
         lines = []
 
         def serve():
-            with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid):
+            with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid), \
+                    mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
                 self.k._handle(b)
         def send():
             try:

@@ -19,7 +19,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 from arx.modules import bpflsm, kshield, piprun, selfprotect, webopen  # noqa: E402
 
-CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "attach"),
+CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "_prog_load"),
+         ("modules/bpflsm.py", "attach"),
          ("modules/kshield.py", "_raw_load"), ("modules/kshield.py", "_raw_attach"), ("modules/ownmark.py", "_link"),
          ("modules/sysctlguard.py", "load"), ("modules/sysctlguard.py", "attach")}
 ONLY_OF_ITS_MODULE = {"attach", "_link", "load"}     # nombres de muchos: cuentan solo si se sabe de qué módulo son
@@ -220,7 +221,7 @@ class WhatTheGuardianLoads(unittest.TestCase):
 
     def test_who_opens_a_web_log(self):
         with mock.patch.dict(webopen._state, {"mode": None}):
-            self.assertEqual(self.order(webopen), ["[", "map", "map", "prog", "link", "]"])
+            self.assertEqual(self.order(webopen), ["[", "map", "map", "map", "prog", "link", "]"])
 
 
 if __name__ == "__main__":

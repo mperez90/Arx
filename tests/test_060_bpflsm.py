@@ -325,6 +325,64 @@ class Wiring(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("lsm=lockdown,capability,yama,apparmor,landlock,bpf", why)   # 0.1.2 (O5): conserva landlock
 
+    def test_what_the_kernel_did_not_take_starts_with_its_reason(self):
+        log = b"0: (bf) r6 = r1\n1: (79) r7 = *(u64 *)(r6 +0)\nR7 invalid mem access 'scalar'\n" \
+              b"processed 2 insns (limit 1000000) max_states_per_insn 0 total_states 0\n\n"
+        e = bpflsm.verifier_error(PermissionError(13, "Permission denied"), log)
+        self.assertIsInstance(e, bpflsm.BpfError)
+        self.assertEqual((e.errno, e.strerror.split(" \u00b7 ")[0]), (13, "Permission denied: R7 invalid mem access 'scalar'"))
+        self.assertIn("r6 = r1", str(e))
+        self.assertEqual(e.verifier_log, log.decode().strip())
+        long = b"".join(b"%d: (b7) r0 = 0\n" % i for i in range(5000)) + b"BPF program is too large\n"
+        got = bpflsm.verifier_error(OSError(7, "Argument list too long"), long).strerror
+        self.assertTrue(got.startswith("Argument list too long: BPF program is too large \u00b7 "))
+        self.assertLess(len(got), 2100)
+        self.assertEqual(bpflsm.verifier_error(OSError(1, "Operation not permitted"), b"").strerror, "Operation not permitted")
+
+    def test_the_reason_when_the_kernel_explains_it_at_length_after(self):
+        log = b"0: (79) r1 = *(u64 *)(r7 +48)\n1: (79) r2 = *(u64 *)(r1 +64)\nR1 invalid mem access 'trusted_ptr_or_null_'\n\n" \
+              b"Verification failed: Register Type Safety: Invalid dereference\n\nReason:\n  R1 may be NULL here.\n\n" \
+              b"Suggestion:\n  Add a NULL check before the access.\n\nprocessed 2 insns (limit 1000000)\n"
+        e = bpflsm.verifier_error(PermissionError(13, "Permission denied"), log)
+        self.assertEqual(e.strerror.split(" \u00b7 ")[0], "Permission denied: R1 invalid mem access 'trusted_ptr_or_null_'")
+        self.assertNotIn("Suggestion", str(e))
+        self.assertIn("Suggestion", e.verifier_log)                          # entero, en su registro
+        for before in (b"", b"processed 2 insns (limit 1000000)\n"):   # sin más motivo que el de la explicación
+            alone = before + b"Verification failed: Program Too Large\nprocessed 2 insns (limit 1000000)\n"
+            self.assertIn("Program Too Large", bpflsm.verifier_error(OSError(7, "x"), alone).strerror)
+
+    def loading(self, answers, load=None):
+        """prog_load con un núcleo que contesta eso, una respuesta por petición: [(nivel del registro, su tamaño)]."""
+        import ctypes
+        asked = []
+
+        def _sys(cmd, attr):
+            self.assertEqual((cmd, attr[48:64].rstrip(b"\0")), (bpflsm.BPF_PROG_LOAD, b"arx_x"))
+            level, size, buf = struct.unpack_from("<IIQ", attr, 24)
+            asked.append((level, size))
+            got = answers.pop(0)
+            if isinstance(got, int):
+                return got
+            if buf:
+                ctypes.memmove(buf, got[1] + b"\0", len(got[1]) + 1)
+            raise bpflsm.BpfError(got[0], os.strerror(got[0]))
+        with mock.patch.object(bpflsm, "_sys", _sys):
+            try:
+                return (load or (lambda: bpflsm.prog_load(b"\0" * 16, 7, b"arx_x")))(), asked
+            except bpflsm.BpfError as e:
+                return e, asked
+
+    def test_a_program_is_asked_without_the_log_and_with_it_only_to_say_why(self):
+        self.assertEqual(self.loading([5]), ((5, ""), [(0, 0)]))
+        e, asked = self.loading([(13, b""), (28, b"0: (bf) r6 = r1\nR7 invalid mem access 'scalar'\n")])
+        self.assertEqual(asked, [(0, 0), (1, bpflsm.LOG_SIZE)])
+        self.assertEqual(e.errno, 13)                       # lo que dijo la primera vez, no que el registro no cupo
+        self.assertTrue(e.strerror.startswith("Permission denied: R7 invalid mem access 'scalar'"), e.strerror)
+        self.assertEqual(self.loading([(11, b""), 6]), ((6, ""), [(0, 0), (1, bpflsm.LOG_SIZE)]))    # y si entonces entra, vale
+        from arx.modules import kshield
+        got, asked = self.loading([8], lambda: kshield._raw_load(b"\0" * 16, b"arx_x"))
+        self.assertEqual((got, asked), (8, [(0, 0)]))
+
     def test_protect_keeps_the_kernel_map_in_step(self):
         calls = []
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)

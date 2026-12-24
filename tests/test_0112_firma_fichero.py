@@ -129,7 +129,8 @@ class Caches(unittest.TestCase):
         self.rounds(lambda: (sorted(acc.refresh()[0]), sorted(acc.known)), "no", "si", ([], [1000]), ([1000], [1000]))
 
     def test_the_accounts_a_response_must_not_lock_out(self):
-        self.memo(accounts_lock._admin_cache)
+        accounts_lock._admin_cache.forget()
+        self.addCleanup(accounts_lock._admin_cache.forget)
         self.patch(accounts_lock, "_ADMIN_SOURCES", (self.p, self.d))
         self.patch(accounts_lock, "_admin_accounts_now", lambda: {self.content()})
         self.rounds(accounts_lock._admin_accounts, "ana", "eva", {"ana"}, {"eva"})
@@ -256,7 +257,8 @@ class Caches(unittest.TestCase):
 
     def test_the_package_files_the_shield_lets_through(self):
         from arx.modules import pkgdb, provenance
-        self.memo(kshield._verified_cache, {"key": None, "set": frozenset()})
+        kshield._verified_memo.forget()
+        self.addCleanup(kshield._verified_memo.forget)
         self.patch(pkgdb, "backend", lambda: "dpkg")
         self.patch(pkgdb, "generation", lambda: "g")
         self.patch(kshield, "_dpkg_owners", lambda paths: {p: "paquete" for p in paths})

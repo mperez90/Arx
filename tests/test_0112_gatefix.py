@@ -330,7 +330,9 @@ class ServiceOrder(unittest.TestCase):
 
         def loop_once(g):
             calls.append("loop_once")
-            g.stop.set()
+            g.rounds.first.wait(5)            # las marcas las pone el hilo de los repasos (gaterounds)
+            if "READY=1" in calls:
+                g.stop.set()
         from arx.modules import provenance
         def release(g):
             calls.append("release")
@@ -381,8 +383,8 @@ class ServiceOrder(unittest.TestCase):
         for early in ("mark_data", "keeper.sync", "signals"):
             self.assertLess(calls.index(early), calls.index("mark_files"), (early, calls))
         self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
-        self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
-        self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+        last = max(i for i, c in enumerate(calls) if c == "loop_once")
+        self.assertEqual(calls[last + 2], "release")   # tras la vuelta (bpf_poll), lo primero
 
     def test_the_writer_is_done_when_the_service_returns(self):
         """El escritor esperaba hasta un minuto a despertar y escribía después: en la suite, en el directorio de estado
@@ -557,6 +559,7 @@ class GuardToGate(unittest.TestCase):
         t = threading.Thread(target=b.sendall, args=(req,))   # más de lo que cabe en el búfer: a la vez que se lee
         t.start()
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [77] if unit == "arx.service"
                                   else []):
             k._handle(a)
@@ -595,7 +598,8 @@ class GuardToGate(unittest.TestCase):
         self.addCleanup(lambda: (stop.set(), t.join(2)))
         t0 = _t.monotonic()
         with mock.patch.object(selfprotect, "REQUEST_DEADLINE_S", 0.5), \
-                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999):
+                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             k._handle(a)
         self.assertLess(_t.monotonic() - t0, 2.0)
         self.assertEqual(told, [])
@@ -868,8 +872,8 @@ class GateRescue(unittest.TestCase):
         pre = deb.split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
         self.assertEqual(pre.count("@ARX_GATE_RESCUE@\n"), 1)
         self.assertIn('dpkg --compare-versions "$2" lt 0.1.2', pre)
-        self.assertIn("systemctl stop arx-gate.service", pre.split("@ARX_GATE_RESCUE@", 1)[1])
-        self.assertIn('packaging/gate-rescue.py"', deb)
+        self.assertIn("arx_stop_unit arx-gate.service", pre.split("@ARX_GATE_RESCUE@", 1)[1])
+        self.assertIn('b64("gate-rescue.py")', deb)            # el preinst lo lleva en base64
         with open(os.path.join(root, "packaging", "build-rpm.sh")) as f:
             rpm = f.read()
         self.assertIn("$GATE_RESCUE_B64\nARXRESCUE\n", rpm)
@@ -878,22 +882,21 @@ class GateRescue(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux") and __import__("shutil").which("python3"),
                          "el preinst de verdad, en Linux")
     def test_the_real_preinst_runs_the_helper_only_from_before_0_1_2(self):
-        import base64
         import shutil
         import subprocess
         root = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(root, "packaging", "build-deb.sh")) as f:
             pre = f.read().split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0] + "\n"
-        with open(os.path.join(root, "packaging", "gate-rescue.py"), "rb") as f:
-            pre = pre.replace("@ARX_GATE_RESCUE@\n", base64.encodebytes(f.read()).decode())
+        from _pkg_scripts import inline
+        pre = inline(pre)     # como build-deb.sh
         d = tempfile.mkdtemp(dir=_TMP)
         self.addCleanup(shutil.rmtree, d, True)
         pre = pre.replace("@ARX_DEB_VERSION@", "0.1.2").replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")
         os.makedirs(os.path.join(d, "run", "systemd", "system"))
         os.makedirs(os.path.join(d, "bin"))
         with open(os.path.join(d, "bin", "systemctl"), "w") as f:
-            f.write('#!/bin/sh\necho "$*" >> "%s/calls"\ncase "$*" in *ActiveState*) echo inactive ;; esac\n'
-                    'exit 0\n' % d)
+            f.write('#!/bin/sh\necho "$*" >> "%s/calls"\ncase "$*" in *"-p MainPID arx"*) echo ActiveState=inactive; '
+                    'echo MainPID=0 ;; *ActiveState*) echo inactive ;; esac\nexit 0\n' % d)
         with open(os.path.join(d, "bin", "dpkg"), "w") as f:   # 0.1.1.1 < 0.1.2; 0.1.2 no
             f.write('#!/bin/sh\n[ "$2" = 0.1.1.1 ] && [ "$3" = lt ] && exit 0\nexit 1\n')
         for n in ("systemctl", "dpkg"):

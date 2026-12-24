@@ -39,7 +39,8 @@ APPROVED = {
     "modules/logchain:append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
     "modules/logchain:_rotate": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/logchain:_compact_one": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
-    "modules/gate:_write_events": "la cola del gate: añade sin esperar nunca y recorta la línea que no cupo",
+    "modules/gate:_event_fd": "la cola del gate: abierto una vez, añade sin esperar nunca y recorta la línea que no "
+                              "cupo (_write_events)",
     "export/transports:JsonFile._open": "el fichero de exportación: añade líneas y lo gira quien lo configura",
     # la respuesta
     "modules/response/intents:ensure_reserves": "sitio apartado: su contenido no importa",
@@ -60,6 +61,8 @@ APPROVED = {
     "modules/canaries:_write_local": BAIT, "modules/canaryecho:write_decoy": BAIT, "modules/ransomcanary:place": BAIT,
     "modules/repokeys:upkeep": TEMP, "modules/trust:check_install_scripts": TEMP, "modules/upgrade_permit:Snap.__init__": TEMP,
     "modules/verifydisk:rpm_check": TEMP, "modules/smbprobe:seccomp_test": TEMP, "modules/doors:_revoked": TEMP,
+    "modules/aptchain:apt_download": TEMP,
+    "fswalk:_Spool.__init__": "la cola de un recorrido: sin nombre desde que se abre",
     "modules/upgrade_permit:_detached": DEVICE, "tpmseal:_Tpm.__enter__": DEVICE, "tpmseal:NVCounter._raw": DEVICE,
 }
 WRITE_FLAGS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC")

@@ -1228,11 +1228,24 @@ def _container_drift(sets: dict) -> list[dict]:
     return out
 
 
+_modules_waiting: set[str] = set()
+
+
+def _who_first(found: list[dict]) -> list[dict]:
+    """0.1.2 (kdoors): un módulo nuevo de la distribución (leve) espera un barrido: si lo hizo cargar una cuenta, el gate
+    lo cuenta entre tanto con quién y por qué vía, y no sale dos veces. Lo de fuera del árbol o escondido, ya."""
+    low = {f["item"] for f in found if f.get("sev") == "low" and f.get("item")}
+    out = [f for f in found if f.get("item") not in low or f["item"] in _modules_waiting]
+    _modules_waiting.clear()
+    _modules_waiting.update(low)
+    return out
+
+
 def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     """Los detectores que añadió 0.1.0 (fase 1), cada uno por su cuenta: uno roto no deja a los demás sin ver."""
     out: list[dict] = []
     out += _quietly(lambda: _fileless(sets), [])                 # W3: memfd y ejecutables borrados
-    out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
+    out += _quietly(lambda: _who_first(_kernel_modules(sets)), [])   # W6: módulos nuevos, fuera de árbol o escondidos
     out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
     out += _quietly(lambda: modguard.sweep(config.load_config()), [])   # rc10: solo módulos firmados, rechazos
     ssh_learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base) or \
@@ -3041,6 +3054,7 @@ def _vitals_tick() -> None:
     _quietly(vitals.check_writes, None)   # M5: lo que no se pudo escribir por otra cosa que el disco lleno
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
+    _quietly(vitals.check_kubelet, None)   # rev-firmas (H3): un kubelet que sigue con el binario de antes
     from arx.modules import selfprotect
     _quietly(selfprotect.poll_stop, None)   # R7b: un SIGTERM apuntado sin el hilo que decide, decidido aquí
     for rec in vitals.take_records():
@@ -3143,6 +3157,7 @@ def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
         _quietly(lambda: notify.send(tr("♻ {host}: {detail}", host=socket.gethostname(), detail=detail), cfg,
                                      budget_s=20.0), None)
     _quietly(persist_watch_status, None)
+    _quietly(lambda: service.goodbye("memory"), None)   # el último latido lo da él (el ExecStopPost ya no corre Arx)
     (exit_now or selfprotect.exit_now)(0)
 
 
@@ -3309,8 +3324,15 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # cuanto los directorios donde escribe Arx son otra vez los de este arranque (los que dejó el gate en /run): tras un
     # apagado cancelado después de desmontarlos, en su sitio está el directorio del disco raíz, y ahí no escribe nada.
     service = bool(not once and response._is_linux_root())
-    pending = bool(service and _quietly(shutdown_pending, False))
     from arx.modules import selfprotect
+    if service and hangguard.in_service():
+        # otro guardián de Arx sigue haciendo su trabajo (systemd dio por parado al que negó su parada y arrancó este):
+        # este espera sin hacer nada y, cuando el otro se va, arranca como él (selfprotect.standby, que no vuelve)
+        other = _quietly(selfprotect.other_guard, None)
+        if other is not None:
+            from arx.modules import gate as _gate
+            selfprotect.standby(other, "guardian", _gate._sd_notify)
+    pending = bool(service and _quietly(shutdown_pending, False))
     pending_wait = selfprotect.ShutdownWait()
     if service:
         _quietly(selfprotect.service_places, None)
@@ -3327,6 +3349,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # parado antes con el sistema parándose y de vuelta en el mismo arranque: ese apagado no ocurrió (crítico, con
         # aviso; en su hilo, para no esperar a los canales)
         _shutdown_check_soon()
+    if service and hangguard.in_service():
+        # 0.1.2: una parada que el guardián anterior no dijo (su ExecStopPost la dejó anotada), en crítico
+        from arx.modules import service as _service
+        _quietly(_service.report_unsaid, None)
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -3501,7 +3527,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _protect_cfg[0] = cfg
         from arx.modules import hangguard as _hangguard
         _unit = "arx.service" if _hangguard.in_service() else None   # también con cgroup v1
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
+        # 0.1.2: al irse, el guardián dice él lo que antes decía su ExecStopPost (service.goodbye)
+        from arx.modules import service as _svcmod
+        _goodbye = (lambda why: _svcmod.goodbye(why)) if _unit else None
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3526,7 +3555,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit).install(), None)
+            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye).install(), None)
         if hangguard.in_service() and threading.current_thread() is threading.main_thread():
             _quietly(_ignore_stray_signals, None)
     if pending:
