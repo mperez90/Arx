@@ -85,6 +85,19 @@ test_0112_lim_kernel_root.Shield.test_setuid_programs_run_during_the_load_are_no
 test_0112_lim_kernel_root.Shield.test_shared_executable_memfd_is_a_jit_and_passes  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_without_its_trackers_credforge_is_not_armed  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_limred_ownmark.OwnSocketsAreMarked.test_the_kernel_keeps_the_mark_on_the_socket  # corre en el trabajo root
+test_0112_nucleo_carga_root.EveryProgram.test_bind_trace  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_brake  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_enforcer  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_lineage_and_cover  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_module_guard  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_own_mark  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_pip_run  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_reader_log  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_secret_guard  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_self_guard  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_smb_probe  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_tree_brake  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_nucleo_carga_root.EveryProgram.test_web_open  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_refused_subscription_is_deaf_and_vitals_sees_it  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_second_subscription_with_the_old_one_open_is_refused_loudly  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_resubscribing_leaves_the_group_listened  # corre en el trabajo root
