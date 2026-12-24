@@ -37,6 +37,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
 
 AUDIT_PROCMEM, AUDIT_USERNS = "arx_procmem", "arx_userns"
@@ -111,6 +112,13 @@ def _read(path: str, limit: int = 1 << 20) -> str:
             return f.read(limit).decode("utf-8", "replace")
     except OSError:
         return ""
+
+
+def tpm_origins_known() -> dict | None:
+    """En el guardián: lo último que se calculó del origen de los paquetes del TPM (lo que se le manda al gate en
+    kcover_state), para el relevo de un gate reiniciado; None si aún no se calculó."""
+    got = _state.get("tpm_origins")
+    return dict(got) if isinstance(got, dict) else None
 
 
 def _quiet(fn, default):
@@ -364,6 +372,7 @@ def _send_state(now: float) -> None:
     # gatepin: lo que diría `apt-cache policy` de los dueños de los ejecutables que pasan por el TPM (el gate no lo lanza)
     from arx.modules import tpmusers
     st["tpm_origins"] = _quiet(tpmusers.origins, {})
+    _state["tpm_origins"] = dict(st["tpm_origins"])   # rev-gatepin15 (Q1): lo último, para el relevo del gate
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
            tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())))
@@ -381,11 +390,14 @@ FCAP_RESCAN_S = 6 * 3600
 
 
 def pkgdb_signature(files=PKGDB_FILES) -> tuple:
+    """La firma de la base de paquetes: cambia al escribirla y otra vez cuando se asienta (la regla de statsig, sobre el
+    mtime: el ctime de la de rpm lo mueve cualquiera que la abra, ver rpmdb.generation)."""
+    limit = statsig._clock() - statsig.RACY_NS
     out = []
     for f in files:
         try:
             st = os.stat(f)
-            out.append((f, st.st_mtime_ns, st.st_size))
+            out.append((f, st.st_mtime_ns, st.st_size, st.st_mtime_ns < limit))
         except OSError:
             continue
     return tuple(out)

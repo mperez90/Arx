@@ -77,7 +77,7 @@ class StrictByDefault(Base):
 
         def post(url, payload, timeout=15):
             if url.endswith("/getUpdates"):
-                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42}, "text": "/status"}}]}
+                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42, "type": "private"}, "text": "/status"}}]}
             answered.append(payload)
             return {"ok": True}
         with mock.patch.object(telegram, "handle_text", side_effect=lambda *a, **k: answered.append("orden") or "ok"):
@@ -184,7 +184,7 @@ class Retention(LogBase):
                 self.add(f"cosa {i:03d}", T0 + 1200 * (i + 1))
         rep = logchain.verify(self.log, anchor_key=anchor, history=True)
         self.assertFalse(rep["ok"])
-        self.assertIn("no se pudo aplicar el ancla", rep["anchor_note"])
+        self.assertIn("el ancla no se pudo aplicar", rep["anchor_note"])
         self.assertFalse(rep["anchored"])
         self.assertFalse([p for p in rep["problems"] if "falsific" in p["what"]])
         self.assertEqual(rep["missing"]["from"], 0)
@@ -413,7 +413,7 @@ class Corruption(Base):
         p.write_bytes(b'{"accounts": {"ana"')                                     # se daña
         self.assertEqual(accounts.load()["accounts"], {})
         self.assertTrue(accounts.lost())                                          # falla cerrado: nada se autoriza
-        self.assertFalse(p.exists())
+        self.assertEqual(p.read_bytes(), b'{"accounts": {"ana"')                  # U1: se queda donde está
         self.vitals.check_state()
         got = self.vitals.take_findings()
         self.assertEqual([(f["kind"], f["sev"]) for f in got], [("state_corrupt", "crit")])

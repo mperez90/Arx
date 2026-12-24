@@ -23,6 +23,7 @@ import threading
 import time
 
 from arx.modules import fanfd
+from arx.statelock import serialized
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x4, 0x1, 0x2
 FAN_CLASS_NOTIF = 0x0
@@ -354,6 +355,7 @@ def _gate_cursor_path():
     return config.state_dir() / "gate_files_cursor.json"
 
 
+@serialized("gate_files_cursor", soft=True)
 def _gate_events(limit_bytes: int = 1 << 20) -> list[dict]:
     """Lo que arx-gate capturó (identidad tomada con el lector retenido) desde el último cursor."""
     import json

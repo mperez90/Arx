@@ -638,22 +638,14 @@ class ModGuard:
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
                         "unit": unit_of(slice_id) if d == "allowed" else None,
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
-        for k, v in b.map_items(self.denied_fd, 4, 8, limit=MAX_LOG).items():
-            tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
-            new = n - self.seen_denied.get(tgid, 0)
-            if new > 0:
-                self.seen_denied[tgid] = n
-                out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
+        for tgid, new in b.drain_counts(self.denied_fd, self.seen_denied, MAX_LOG).items():
+            out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
         if self.bpf_loads:
             out += self.loads()
         return out
 
     def close(self) -> None:
-        for fd in reversed(self.fds + [x for x in getattr(self, "links", []) if x not in self.fds]):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        b.close_fds(self.fds, links=getattr(self, "links", []))
         self.fds, self.links = [], []
 
 

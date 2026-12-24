@@ -230,6 +230,11 @@ def sweep() -> tuple[list, list]:
     run("arxfile", lambda: bpflsm.arxfile_program(off, 3, 4, 5))
     for exes in (None, 7):
         run(f"devfile exes={exes}", lambda e=exes: bpflsm.devfile_program(off, 3, 4, 5, 6, e))
+    run("exewrite", lambda: bpflsm.exewrite_program(off, 3, 4, 5, 7))
+    for _hook, build, _name in bpflsm.STRICT_WRITE_PROGRAMS:
+        run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 7))
+    for _hook, by_path, _name in bpflsm.TRUNCATE_PROGRAMS:
+        run(f"truncate by_path={by_path}", lambda b_=by_path: bpflsm.truncate_program(off, 3, 4, 5, 7, b_))
     for build in (bpflsm.kill_program, bpflsm.ptrace_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5))
     for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:

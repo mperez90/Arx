@@ -145,7 +145,8 @@ class OneVerifier(_Gate):
         self.assertTrue(accounts.bind_channel("telegram", "luis")[0])      # la cuenta dedicada del chat
         self.start()
         for _ in range(8):
-            why, name = accounts.channel_check("telegram", "decide", "000000")
+            with self.as_guardian():
+                why, name = accounts.channel_check("telegram", "decide", "000000")
             self.assertEqual((name, bool(why)), ("luis", True))
         self.assertIn("locked", [e.get("why") for e in self.k.events if e["action"] == "self_auth_refused"])
         self.assertEqual(self.login("luis", LKEY), "luis", "el canal en espera es Telegram; la terminal, no")
@@ -257,12 +258,13 @@ class AdoptingChanges(_Gate):
     def test_a_channel_code_alone_does_not_change_a_key(self):
         """Un código de 6 dígitos (lo único que pide un canal) no basta para cambiar la clave de la cuenta."""
         self.link_telegram()
-        self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
-        with config.locked("accounts"):
-            d = accounts.load()
-            d["accounts"]["luis"]["pw"] = accounts.hash_pw("la clave que pone el ladrón")
-            accounts._save(d)
-        r = accounts.announce("accounts", ["luis"])
+        with self.as_guardian():
+            self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
+            with config.locked("accounts"):
+                d = accounts.load()
+                d["accounts"]["luis"]["pw"] = accounts.hash_pw("la clave que pone el ladrón")
+                accounts._save(d)
+            r = accounts.announce("accounts", ["luis"])
         self.assertEqual(r["refused"], ["luis"])
 
     def test_handing_over_the_role(self):
@@ -345,13 +347,15 @@ class AdoptingChanges(_Gate):
     def test_reopening_a_closed_channel(self):
         from arx import throttle
         self.link_telegram()
-        for _ in range(throttle.FREE + 2):
-            self.now += 31                                # cada fallo, pasada la espera del anterior: cuentan todos
-            accounts.channel_check("telegram", "decide", "000000")
-        self.assertIn("espera", accounts.channel_check("telegram", "decide", self.code("luis"))[0])
+        with self.as_guardian():
+            for _ in range(throttle.FREE + 2):
+                self.now += 31                            # cada fallo, pasada la espera del anterior: cuentan todos
+                accounts.channel_check("telegram", "decide", "000000")
+            self.assertIn("espera", accounts.channel_check("telegram", "decide", self.code("luis"))[0])
         self.manage("mperez", KEY)
         self.assertTrue(accounts.reopen("luis", "telegram")[0])
-        self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
+        with self.as_guardian():
+            self.assertIsNone(accounts.channel_check("telegram", "decide", self.code("luis"))[0])
 
 
 class FilesWrittenByHand(_Gate):
@@ -500,16 +504,18 @@ class TheGateRestarted(_Gate):
     def sweep(self):
         return selfprotect.keep_dropin(self.cfg)
 
-    def test_with_other_accounts_it_is_a_critical_alert(self):
+    def test_with_other_accounts_on_disk_it_keeps_its_own_and_warns(self):
         self.start()
         self.assertEqual([f["sev"] for f in self.sweep()], ["high"], "la primera vez: qué cuentas tomó (0.1.2, S3)")
         self.assertEqual(self.sweep(), [])
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
         self.assertEqual(self.sweep(), [], "el gate en marcha no la toma: nada que decir aquí (lo dice él)")
-        self.start().started += 5                       # systemctl restart arx-gate: foto nueva, la del disco
-        f = self.sweep()
-        self.assertEqual((f[0]["sev"], f[0]["kind"]), ("crit", "self_tamper"))
+        self.start().started += 5                       # systemctl restart arx-gate: sigue con las cuentas selladas
+        self.assertNotIn("intruso", self.k.accts["accounts"])
+        self.assertEqual([f["sev"] for f in self.sweep()], ["high"], "mismas cuentas que antes: el reinicio, en alto")
         self.assertEqual(self.sweep(), [], "una vez")
+        self.watch(after=selfprotect.START_GRACE_S + 1)
+        self.assertEqual([e["file"] for e in self.tampered() if e.get("while_stopped")], ["accounts"])
 
     def test_a_restart_with_the_same_accounts_is_high_not_critical(self):
         """Verificación S-N1: antes no decía nada; ahora un reinicio con el guardián corriendo se avisa en alto."""
@@ -576,8 +582,9 @@ class RemovingArx(_Gate):
         self.assertTrue(up.issue("downgrade", "0.0.9", creds)[0])
         self.assertIsNone(up.permitted("remove"))
         self.assertIsNone(up.permitted("downgrade", "0.0.8"))
-        self.assertTrue(up.check("downgrade", "0.0.9")[0])
-        self.assertTrue(up.check("downgrade", "0.0.9")[0])
+        with mock.patch.object(up, "asking_manager", lambda pid: ("/usr/bin/dpkg", 99)):   # lo pregunta el paquete
+            self.assertTrue(up.check("downgrade", "0.0.9")[0])
+            self.assertTrue(up.check("downgrade", "0.0.9")[0])
         self.assertEqual(self.records.count("upgrade_permit_used"), 1)
 
     def policy(self, targets):

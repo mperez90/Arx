@@ -88,7 +88,7 @@ def _clean(text: str) -> str:
     de la clave) y sin bytes de control: el texto lo escribe el proveedor (o quien se haga pasar por él en una red local
     con `local_url` http) y acaba en el registro, en Telegram y en la terminal."""
     text = _ID_RE.sub("[id]", redact.scrub(" ".join(str(text).split())))
-    return redact.printable(text)[:DETAIL_MAX]
+    return redact.cut(text, DETAIL_MAX, show=True)
 
 
 def classify(exc: BaseException) -> tuple[str, int | None, str]:
@@ -234,10 +234,11 @@ def class_text(cls: str | None) -> str:
 
 def _cut(text: str, n: int) -> str:
     """Corta en un límite de palabra, con «…» (tercera ronda, O-E: «…use https o)»)."""
-    text = str(text or "")
+    text = redact.scrub(str(text or ""))
     if len(text) <= n:
         return text
-    head = text[:n + 1].rsplit(" ", 1)[0] if " " in text[:n + 1] else text[:n]
+    room = redact.cut(text, n + 1)
+    head = room.rsplit(" ", 1)[0] if " " in room else redact.cut(room, n)
     return head.rstrip(" ,;:.") + "…"
 
 
@@ -248,8 +249,8 @@ def describe(prov: str, st: dict) -> str:
         else (tr(" ({msg})", msg=_cut(st.get("detail"), 90)) if st.get("detail") else "")
     good = _iso(float(st["last_ok"])) if st.get("last_ok") else tr("never")
     return tr("{prov}: {what} since {since} UTC{code} · last good answer: {good}", prov=prov,
-              what=class_text(st.get("class")), since=since[:16].replace("T", " "), code=code,
-              good=good[:16].replace("T", " ") if st.get("last_ok") else good)
+              what=class_text(st.get("class")), since=redact.cut(since, 16).replace("T", " "), code=code,
+              good=redact.cut(good, 16).replace("T", " ") if st.get("last_ok") else good)
 
 
 def fix_for(prov: str, st: dict) -> str:
