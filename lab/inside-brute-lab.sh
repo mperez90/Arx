@@ -89,7 +89,8 @@ within 60 inc "(intrusión confirmada en la cuenta|intrusion confirmed on accoun
     && pass "la cuenta del bot, contenida" || fail "la cuenta del bot no se contuvo"
 locked_bot() { LC_ALL=C chage -l $BOT 2>/dev/null | grep -i 'account expires' | grep -q 1970; }
 within 30 locked_bot && pass "$BOT bloqueada" || fail "$BOT sigue abierta"
-within 20 bash -c "! pgrep -u $BOT -f '\.b\.sh|sshpass' >/dev/null" && pass "los procesos del bot, terminados" \
+# testigo: la cuenta del bot existe (pgrep de una cuenta que no hay sale con 2)
+within 20 bash -c "id $BOT >/dev/null && ! pgrep -u $BOT -f '\.b\.sh|sshpass' >/dev/null" && pass "los procesos del bot, terminados" \
     || fail "procesos del bot vivos: $(pgrep -u $BOT -fa . | head -3 | tr '\n' ' ')"
 within 60 bash -c "passwd -S $SVC | grep -q ' L '" && pass "$SVC (sistema, con shell): contraseña cerrada" \
     || fail "$SVC sigue con la contraseña abierta ($(passwd -S $SVC))"

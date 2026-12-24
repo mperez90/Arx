@@ -201,8 +201,8 @@ ARXRESCUE
 fi
 exit 0
 EOF
-sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst" \
-  && rm -f "$PKG/DEBIAN/preinst.bak"
+sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst"
+rm -f "$PKG/DEBIAN/preinst.bak"
 # gatefix: el auxiliar que para un arx-gate anterior a 0.1.2, en base64 (líneas de 76: ni $ ni comillas ni %)
 python3 - "$PKG/DEBIAN/preinst" "$ROOT/packaging/gate-rescue.py" <<'PY'
 import base64, sys
@@ -302,7 +302,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         | awk '$1 ~ /^arx-maint-.*\.scope$/ {print $1}' | xargs -r systemctl stop 2>/dev/null || true
       rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \
         /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \
-        /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \
+        /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.slice \
         /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \
         /etc/audit/rules.d/50-arx.rules
       rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
@@ -316,7 +316,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 fi
 exit 0
 EOF
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm" && rm -f "$PKG/DEBIAN/prerm.bak"
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm"
+rm -f "$PKG/DEBIAN/prerm.bak"
 chmod 0755 "$PKG/DEBIAN/prerm"
 
 cat > "$PKG/DEBIAN/postrm" <<'EOF'

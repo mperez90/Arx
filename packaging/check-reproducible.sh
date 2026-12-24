@@ -34,7 +34,8 @@ for f in arx.pyz arx_all.deb arx.noarch.rpm; do
     echo "✗ $f differs: published $a, rebuilt $b"
     fail=1
     # lo reconstruido, junto al repositorio, para que diffoscope diga dónde (en la CI, fuera del constructor)
-    mkdir -p "$ROOT/dist-rebuild" && cp "$SRC/dist/$f" "$ROOT/dist-rebuild/$f"
+    mkdir -p "$ROOT/dist-rebuild"
+    cp "$SRC/dist/$f" "$ROOT/dist-rebuild/$f"
     if command -v diffoscope >/dev/null 2>&1; then
       diffoscope --text - "$PUB/$f" "$SRC/dist/$f" 2>&1 | head -n 200 || true
     fi
@@ -42,7 +43,7 @@ for f in arx.pyz arx_all.deb arx.noarch.rpm; do
 done
 # el mismo arx.pyz dentro de los dos paquetes que el que se publica suelto
 dpkg-deb --fsys-tarfile "$PUB/arx_all.deb" | tar -xO ./usr/lib/arx/arx.pyz > "$W/deb.pyz"
-(cd "$W" && rpm2cpio "$PUB/arx.noarch.rpm" | cpio -i --quiet --to-stdout ./usr/lib/arx/arx.pyz > "$W/rpm.pyz")
+(cd "$W" || exit 1; rpm2cpio "$PUB/arx.noarch.rpm" | cpio -i --quiet --to-stdout ./usr/lib/arx/arx.pyz > "$W/rpm.pyz")
 for p in deb rpm; do
   if cmp -s "$W/$p.pyz" "$PUB/arx.pyz"; then echo "✓ the .$p carries the published arx.pyz"
   else echo "✗ the arx.pyz inside the .$p is not the published one"; fail=1; fi

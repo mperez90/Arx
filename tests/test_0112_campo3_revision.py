@@ -371,12 +371,17 @@ class WebRevision(WebAccess):
 class OnlyWhatArxLaunched(unittest.TestCase):
     def test_m4_the_maintenance_slice_alone_is_not_enough(self):
         cg = {10: "0::/arx.slice/arx-maintenance.slice/arx-maint-1.scope\n", 11: "0::/system.slice/arx.service\n",
-              20: "0::/arx.slice/arx-maintenance.slice/run-x.scope\n", 21: "0::/user.slice/user-0.slice/session-1.scope\n"}
-        st = {10: ("S", "11"), 20: ("S", "21")}
-        from arx.modules import proctable
+              12: "0::/system.slice/arx.service\n", 20: "0::/arx.slice/arx-maintenance.slice/run-x.scope\n",
+              21: "0::/user.slice/user-0.slice/session-1.scope\n"}
+        st = {10: ("S", "11"), 11: ("S", "1"), 12: ("S", "21"), 20: ("S", "21"), 22: ("S", "11")}
+        cg[22] = "0::/system.slice/cron.service\n"
+        from arx.modules import proctable, selfprotect
         with mock.patch.object(proctable, "cgroup_text", lambda pid: cg.get(pid)), \
-                mock.patch.object(proctable, "stat_fields", lambda pid: st.get(pid)):
+                mock.patch.object(proctable, "stat_fields", lambda pid: st.get(pid)), \
+                mock.patch.object(selfprotect, "is_arx", lambda pid: pid in (10, 11, 22)):
             self.assertTrue(baseline._launched_by_arx(10))    # systemd-run del guardián
+            self.assertFalse(baseline._launched_by_arx(11))   # el servicio mismo es un programa de este sistema
+            self.assertFalse(baseline._launched_by_arx(12))   # en el cgroup del servicio, pero no lo lanzó él
             self.assertFalse(baseline._launched_by_arx(20))   # lo que root metió en el slice con su propio systemd-run
 
 

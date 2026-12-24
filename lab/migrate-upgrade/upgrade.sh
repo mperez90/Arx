@@ -269,10 +269,12 @@ if [ "${PHASE#protect-loop}" != "$PHASE" ]; then
         check "vuelta $i: los códigos valen (la ventana, con la cuenta)" unlock_with "$CURKEY"
         sleep 2
         J=$(journalctl -u arx-gate -u arx --since "$T0" --no-pager 2>/dev/null)
+        # testigo: el journal de las dos unidades desde T0 se leyó y trae algo
         check "vuelta $i: systemd no se queda esperando a un gate que se va" \
-            bash -c '! grep -qE "stop-sigterm. timed out|Failed to kill main process" <<<"$1"' _ "$J"
+            bash -c '[ -n "$1" ] && ! grep -qE "stop-sigterm. timed out|Failed to kill main process" <<<"$1"' _ "$J"
+        # testigo: el mismo journal, no vacío
         check "vuelta $i: el guardián pasa los secretos al gate nuevo" \
-            bash -c '! grep -qE "could not hand them over|no pudo pasárselos" <<<"$1"' _ "$J"
+            bash -c '[ -n "$1" ] && ! grep -qE "could not hand them over|no pudo pasárselos" <<<"$1"' _ "$J"
         grep -hE "gate: stopped in|its last writes took too long|stopping took too long" <<<"$J" \
             | sed 's/^.*python3[^:]*: /      /' | head -3
     done
@@ -370,7 +372,8 @@ check "config.json dice lo mismo que antes (lo que decide)" same_keys /etc/arx/c
     protect accounts_since lang accounts
 check "accounts.json dice lo mismo que antes (cuentas y papeles)" same_accounts /etc/arx/accounts.json /root/acc.before
 check "los originales, guardados aparte" bash -c "[ \$(ls /etc/arx/*.pre-0.1.2-* 2>/dev/null | wc -l) -ge 3 ]"
-check "nada se apartó como dañado" bash -c "! ls /etc/arx/*.corrupt-* >/dev/null 2>&1"
+# testigo: /etc/arx está y tiene los originales apartados (la comprobación de arriba)
+check "nada se apartó como dañado" bash -c "test -d /etc/arx && ! ls /etc/arx/*.corrupt-* >/dev/null 2>&1"
 check "la marca de esta versión" grep -q . /var/lib/arx/.state-migrated
 sleep 10
 check "arx activo" systemctl is-active --quiet arx
@@ -446,7 +449,8 @@ check "la orden escribió con su pase" grep -q "guardado" /tmp/arxlab-y5.log
 check "esperó al gate para repetir su anuncio" grep -q "waiting for it to take this change" /tmp/arxlab-y5.log
 check "arx-gate vuelve" waitfor 30 systemctl is-active --quiet arx-gate
 check "el gate nuevo lo tomó de esa orden (avala el disco)" waitfor 30 attest_same True
-check "sin fichero intermedio" bash -c "! ls /var/lib/arx/announce-pending.json >/dev/null 2>&1"
+# testigo: el estado está (y el gate acaba de avalar lo escrito: la comprobación de arriba)
+check "sin fichero intermedio" bash -c "test -d /var/lib/arx && test ! -e /var/lib/arx/announce-pending.json"
 sleep 100
 check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_Y5"
 
@@ -461,12 +465,15 @@ grep -q "allowed removing Arx" <<<"$R" || { said_tail "$R"; echo "    estado del
 check "el permiso de quitar, con la cuenta" grep -q "allowed removing Arx" <<<"$R"
 if [ "$KIND" = deb ]; then
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
-    check "Arx quitado y purgado" bash -c "! dpkg -l arx 2>/dev/null | grep -q '^[ir]'"
+    # testigo: dpkg contesta por el paquete y dice que no está (un o pn), o que no lo conoce
+    check "Arx quitado y purgado" bash -c "dpkg-query -W -f='\${db:Status-Abbrev}' arx 2>&1 | grep -qE '^(un|pn)|no packages found'"
 else
     dnf -y -q remove arx >/tmp/arxlab-mig-purge.log 2>&1; rm -rf /etc/arx /var/lib/arx
-    check "Arx quitado" bash -c "! rpm -q arx >/dev/null 2>&1"
+    # testigo: rpm contesta que no está
+    check "Arx quitado" bash -c "rpm -q arx 2>&1 | grep -q 'is not installed'"
 fi
-check "sin su estado ni su configuración" bash -c "! test -e /var/lib/arx/gate-auth.json && ! test -e /etc/arx/config.json"
+# testigo: el paquete ya no está (las dos de arriba); y /var/lib y /etc se ven
+check "sin su estado ni su configuración" bash -c "test -d /var/lib && test -d /etc && test ! -e /var/lib/arx/gate-auth.json && test ! -e /etc/arx/config.json"
 install_pkg "$NEW" >/tmp/arxlab-mig-reinstall.log 2>&1
 ( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
     "$ACCT" "$KEY" > /root/answers.json )
@@ -488,8 +495,9 @@ if [ "$PINNED" = 0 ] && { [ "$SWTPM" = 1 ] || ls -d /sys/fs/bpf/arx-sec-* >/dev/
 else
     check "su estado: una primera vez (ni «forged» ni «gone» ni «previous»)" waitfor 30 gate_state empty
     sleep 20
+    # testigo: el registro de incidentes está y se lee
     check "sin aviso crítico del estado del gate" \
-        bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl 2>/dev/null"
+        bash -c "test -r /var/lib/arx/incidents.jsonl && ! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl"
 fi
 remove_arx
 echo "migrate-upgrade ($KIND, primer arranque): $PASS bien, $FAIL mal"
@@ -518,8 +526,9 @@ if waitfor 60 pinned; then
     check "el gate tiene las cuentas nuevas" waitfor 30 gate_q "r.get('accounts')"
     check "su estado: una primera vez" waitfor 30 gate_state empty
     sleep 20
+    # testigo: el registro de incidentes está y se lee
     check "sin aviso crítico del estado del gate" \
-        bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl"
+        bash -c "test -r /var/lib/arx/incidents.jsonl && ! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl"
 else
     echo "  (sin el LSM bpf: sin conjunto fijado, el traspaso no se prueba)"
 fi

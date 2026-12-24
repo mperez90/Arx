@@ -659,7 +659,7 @@ def part_landlock() -> None:
         check("se aplica con el lanzador", os.path.exists(os.path.join(landlock.dropin_dir(unit), landlock.DROPIN)),
               res)
         sh("systemctl restart nginx")
-        log = sh("journalctl -u nginx -n 20 --no-pager").stdout
+        log = sh("journalctl -u nginx -n 20 --no-pager --since -10min").stdout
         check("nginx arranca confinado", sh("systemctl is-active nginx").stdout.strip() == "active" and
               "confined by Landlock" in log, log[-300:])
         # una actualización (de root) que añade un registro en un directorio nuevo: Landlock lo niega
@@ -1102,7 +1102,7 @@ def part_unit() -> None:
         got = open("/run/arx-labunit.out").read().split() if os.path.exists("/run/arx-labunit.out") else []
         selinux = sh("getenforce").stdout.strip() or "sin SELinux"
         check(f"la unidad real arranca ({selinux}; sin 226/NAMESPACE) y su programa corre", "ActiveState=active" in st
-              and bool(got), f"{st} {r.stderr} {sh(f'journalctl -u {unit} -n 5 --no-pager').stdout[-400:]}")
+              and bool(got), f"{st} {r.stderr} {sh(f'journalctl -u {unit} -n 5 --no-pager --since -10min').stdout[-400:]}")
         check("escribe tcp_syncookies (activar SYN cookies ante una inundación)", "syncookies=rw" in got, str(got))
         check("el resto de /proc/sys sigue de solo lectura (kernel.sysrq)", "kernel=ro" in got, str(got))
     finally:
