@@ -37,16 +37,13 @@ class SystemYara(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("rule r { condition: true }\n")
             self.rules.append(path)
-        self.made: list[tuple[str, bytes, int]] = []
+        self.plans: list[tuple] = []
 
-    def memfd(self, name, data):
-        fd, path = tempfile.mkstemp(dir=self.d)
-        os.write(fd, data)
-        os.lseek(fd, 0, os.SEEK_SET)
-        self.made.append((name, data, fd))
-        return fd
+    def plan(self, exe, rules, data):
+        self.plans.append((exe, list(rules), data))
+        return {"entries": [], "size": 1, "rules": [f"/r{i}.yar" for i in range(len(rules))], "target": "/target"}
 
-    def run_with(self, result, euid=0, uid=1900000000, arch="x86_64"):
+    def run_with(self, result, euid=0, uid=1900000000, arch="x86_64", mnt="/run/arx/yara-root"):
         seen = {}
 
         def launch(argv, pass_fds, preexec):
@@ -56,40 +53,38 @@ class SystemYara(unittest.TestCase):
             return result
         with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
                 mock.patch.object(yara, "files", lambda: list(self.rules)), \
-                mock.patch.object(yara.os, "memfd_create", create=True), \
                 mock.patch.object(yara.os, "setresuid", create=True), \
                 mock.patch.object(yara.os, "geteuid", lambda: euid), \
                 mock.patch.object(yara.os, "uname", lambda: SimpleNamespace(machine=arch)), \
                 mock.patch.object(yara, "free_uid", lambda: uid), \
-                mock.patch.object(yara, "_memfd", self.memfd), \
+                mock.patch.object(yara, "_mountpoint", lambda: mnt), \
+                mock.patch.object(yara, "root_plan", self.plan), \
                 mock.patch.object(yara, "_launch", launch):
             return yara._system_yara(b"lo que leyo Arx"), seen
 
-    def test_y1_yara_judges_the_bytes_arx_read_by_descriptor_in_one_run_without_privileges(self):
+    def test_y1_yara_judges_the_bytes_arx_read_in_its_own_root_in_one_run_without_privileges(self):
         with mock.patch.object(yara, "_LIBC", []):
-            hits, seen = self.run_with((0, "n1:r /proc/self/fd/9\nn7:fuera /proc/self/fd/9\nbasura\n"))
+            hits, seen = self.run_with((0, "n1:r /target\nn7:fuera /target\nn0:inventada /target\nbasura\n"))
             self.assertTrue(yara._LIBC)                                         # la libc, cargada en el padre
         argv = seen["argv"]
-        target = self.made[-1]
-        self.assertEqual(target[:2], ("arx-yara-target", b"lo que leyo Arx"))   # los bytes que leyó Arx…
-        self.assertEqual(argv[-1], f"/proc/self/fd/{target[2]}")               # …por su descriptor, no la ruta
-        self.assertEqual(argv[3:5], [f"n0:/proc/self/fd/{self.made[0][2]}", f"n1:/proc/self/fd/{self.made[1][2]}"])
+        exe, rules, data = self.plans[-1]
+        self.assertEqual((exe, data), ("/usr/bin/yara", b"lo que leyo Arx"))   # los bytes que leyó Arx…
+        self.assertEqual(rules, [b"rule r { condition: true }\n"] * 2)
+        self.assertEqual(argv[-1], "/target")                                  # …en la raíz del hijo, no la ruta
+        self.assertEqual(argv[3:5], ["n0:/r0.yar", "n1:/r1.yar"])
         self.assertIn("--print-namespace", argv)
-        self.assertEqual(set(seen["pass_fds"]), {m[2] for m in self.made})
+        self.assertEqual(seen["pass_fds"], ())                                 # nada heredado
         self.assertTrue(callable(seen["preexec"]))                             # el hijo sin privilegios
-        # b08: n1 es el segundo fichero; un espacio que no es de ninguno no cuenta
+        # b08: n1 es el segundo fichero; un espacio que no es de ninguno, o una regla que no está en él, no cuenta
         self.assertEqual(hits, [{"rule": "yara:r", "sev": "malicious", "why": "regla YARA r (b.yar)"}])
         self.assertEqual(yara.last()["engine"], "system")
-        for _n, _d, fd in self.made:                                            # los descriptores, cerrados
-            with self.assertRaises(OSError):
-                os.fstat(fd)
 
     def test_y1_without_root_or_when_it_cannot_drop_privileges_the_own_engine_judges_and_says_so(self):
         hits, seen = self.run_with((0, ""), euid=1000)
         self.assertIsNone(hits)
         self.assertEqual(seen, {})                                              # ni se lanza
         self.assertIn("no se pudo ejecutar sin privilegios", yara.last_text())
-        for kw in ({"uid": None}, {"arch": "riscv64"}):                         # sin uid libre; otra arquitectura
+        for kw in ({"uid": None}, {"arch": "riscv64"}, {"mnt": None}):          # sin uid libre; otra arquitectura; sin raíz
             self.assertEqual(self.run_with((0, ""), **kw), (None, {}))
             self.assertEqual(yara.last()["why"], "unprivileged")
         hits, _seen = self.run_with((97, ""))
@@ -112,11 +107,17 @@ class SystemYara(unittest.TestCase):
         self.assertIn("YARA       el motor propio de Arx (el programa yara falló)", buf.getvalue())
 
     def child(self, uid=1900000000, parent=4242, resuid=None, resgid=None, ppid=4242, prctl_rc=0, unshare_rc=0,
-              loaded=True):
+              loaded=True, mount_rc=0, root_error=None, plan=True):
         """El hijo con todo lo del sistema simulado: lo que hace, en orden, y si sale con 97."""
         calls = []
         libc = mock.Mock()
         libc.unshare.side_effect = lambda flags: calls.append(("unshare", flags)) or unshare_rc
+        libc.mount.side_effect = lambda *a: calls.append(("mount", a)) or mount_rc
+
+        def build(p, lc, mnt):
+            calls.append(("root", mnt))
+            if root_error:
+                raise root_error
         libc.prctl.side_effect = lambda *a: calls.append(("prctl", a)) or (prctl_rc(a) if callable(prctl_rc)
                                                                              else prctl_rc)
         exited = []
@@ -133,15 +134,17 @@ class SystemYara(unittest.TestCase):
                 mock.patch.object(yara.os, "getresuid", lambda: resuid or (uid, uid, uid), create=True), \
                 mock.patch.object(yara.os, "getresgid", lambda: resgid or (uid, uid, uid), create=True), \
                 mock.patch.object(yara.os, "getppid", lambda: ppid), \
+                mock.patch.object(yara, "_build_root", build), \
                 mock.patch.object(yara.os, "_exit", _exit):
             try:
-                yara._child(uid, parent, 0xABC)()
+                yara._child(uid, parent, 0xABC, {"entries": []} if plan else None, "/run/arx/yara-root")()
             except SystemExit:
                 pass
         return calls, exited
 
     def test_y1_the_unprivileged_child_runs_nothing_if_it_cannot_leave_root(self):
         for kw in ({"unshare_rc": -1}, {"loaded": False},                       # sin espacios propios; sin libc
+                   {"mount_rc": -1}, {"root_error": OSError("x")}, {"plan": False},   # B7: sin su raíz
                    {"resuid": (1900000000, 1900000000, 0)},                     # b03: el guardado aún de root
                    {"resgid": (1900000000, 0, 1900000000)},
                    {"ppid": 1},                                                 # Arx ya murió
@@ -154,7 +157,9 @@ class SystemYara(unittest.TestCase):
         uid = 1900000000
         calls, exited = self.child(uid=uid)
         self.assertEqual(exited, [])
-        self.assertEqual(calls[0], ("unshare", yara.CLONE_NEWNET | yara.CLONE_NEWIPC))   # B4: sin red ni IPC
+        self.assertEqual(calls[0], ("unshare", yara.CLONE_NEWNET | yara.CLONE_NEWIPC | yara.CLONE_NEWNS))   # B4, B7
+        self.assertEqual(calls[1], ("mount", (None, b"/", None, yara.MS_REC | yara.MS_PRIVATE, None)))  # nada sale
+        self.assertEqual(calls[2], ("root", "/run/arx/yara-root"))           # su raíz, antes de bajar de uid
         limits = {c[1]: c[2] for c in calls if c[0] == "rlimit"}
         self.assertEqual(limits, {resource.RLIMIT_CPU: (yara.YARA_CPU_S, yara.YARA_CPU_S),          # b05
                                   resource.RLIMIT_AS: (yara.YARA_MEM_MB << 20, yara.YARA_MEM_MB << 20),
@@ -167,9 +172,9 @@ class SystemYara(unittest.TestCase):
         self.assertIn(("prctl", (yara.PR_SET_SECCOMP, yara.SECCOMP_MODE_FILTER, 0xABC, 0, 0)), calls)
 
 
-def _seccomp(prog: bytes, nr: int, arch: int, arg0: int = 0) -> int:
+def _seccomp(prog: bytes, nr: int, arch: int, arg0: int = 0, arg1: int = 0, arg2: int = 0) -> int:
     """El filtro de llamadas (BPF clásico) ejecutado sobre un seccomp_data."""
-    data = struct.pack("<IIQ", nr, arch, 0) + struct.pack("<Q", arg0) + bytes(40)
+    data = struct.pack("<IIQ", nr, arch, 0) + struct.pack("<QQQ", arg0, arg1, arg2) + bytes(24)
     ins = [struct.unpack_from("<HBBI", prog, i) for i in range(0, len(prog), 8)]
     a, pc = 0, 0
     for _ in range(1000):
@@ -206,6 +211,93 @@ class Confinement(unittest.TestCase):
                                      (ARM, 220, yara.CLONE_THREAD, allow), (ARM, 220, 0, eperm),
                                      (0x40000003, 3, 0, eperm)):                                         # i386: todo
             self.assertEqual(_seccomp(f, nr, arch, arg0), want, (hex(arch), nr, arg0))
+
+    def test_b7_nothing_is_created_or_changed_by_its_path_and_files_open_only_to_read(self):
+        f = yara.seccomp_filter()
+        X86, ARM = yara.AUDIT_ARCH["x86_64"], yara.AUDIT_ARCH["aarch64"]
+        eperm, allow, enosys = yara.SECCOMP_RET_ERRNO | 1, yara.SECCOMP_RET_ALLOW, yara.SECCOMP_RET_ERRNO | 38
+        O_RDONLY_CLOEXEC, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC = 0o2000000, 0o1, 0o2, 0o100, 0o1000
+        for nr, a1, a2, want in ((257, 0, O_RDONLY_CLOEXEC, allow), (257, 0, O_WRONLY, eperm),     # openat
+                                 (257, 0, O_RDWR, eperm), (257, 0, O_CREAT, eperm), (257, 0, O_TRUNC, eperm),
+                                 (257, O_CREAT, 0, allow),                                    # la ruta, no banderas
+                                 (2, O_RDONLY_CLOEXEC, 0, allow), (2, O_CREAT | O_WRONLY, 0, eperm),   # open
+                                 (85, 0, 0, eperm), (83, 0, 0, eperm), (258, 0, 0, eperm),     # creat, mkdir(at)
+                                 (263, 0, 0, eperm), (264, 0, 0, eperm), (316, 0, 0, eperm),   # unlinkat, rename*
+                                 (265, 0, 0, eperm), (266, 0, 0, eperm), (259, 0, 0, eperm),   # linkat, symlinkat, mknodat
+                                 (76, 0, 0, eperm), (268, 0, 0, eperm), (260, 0, 0, eperm),    # truncate, fchmodat, fchownat
+                                 (280, 0, 0, eperm), (188, 0, 0, eperm), (161, 0, 0, eperm),   # utimensat, setxattr, chroot
+                                 (437, 0, 0, enosys), (0, 0, 0, allow), (1, 0, 0, allow)):     # openat2; read, write
+            self.assertEqual(_seccomp(f, nr, X86, 0, a1, a2), want, ("x86_64", nr, a1, a2))
+        for nr, a2, want in ((56, O_RDONLY_CLOEXEC, allow), (56, O_WRONLY | O_CREAT, eperm), (56, O_RDWR, eperm),
+                             (34, 0, eperm), (35, 0, eperm), (37, 0, eperm), (276, 0, eperm), (45, 0, eperm),
+                             (53, 0, eperm), (88, 0, eperm), (5, 0, eperm), (51, 0, eperm), (40, 0, eperm),
+                             (437, 0, enosys), (63, 0, allow), (64, 0, allow)):
+            self.assertEqual(_seccomp(f, nr, ARM, 0, 0, a2), want, ("aarch64", nr, a2))
+
+    def test_b7_its_root_has_the_system_programs_its_rules_and_the_file_and_nothing_else(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        cache = os.path.join(tmp, "ld.so.cache")
+        with open(cache, "wb") as f:
+            f.write(b"cache")
+        kinds = {"/usr": 0o040755, "/bin": 0o120777, "/lib": 0o120777, "/sbin": 0o040755}
+
+        def lstat(p):
+            if p not in kinds:
+                raise FileNotFoundError(p)
+            return SimpleNamespace(st_mode=kinds[p])
+        with mock.patch.object(yara.os, "lstat", lstat), \
+                mock.patch.object(yara.os, "readlink", lambda p: "usr" + p), \
+                mock.patch.object(yara.os.path, "realpath", lambda p: p), \
+                mock.patch.object(yara, "LOADER_FILES", (cache, os.path.join(tmp, "no-esta"))):
+            plan = yara.root_plan("/usr/bin/yara", [b"rule a {}", b"rule b {}"], b"muestra")
+            other = yara.root_plan("/opt/yara/bin/yara", [], b"")
+        self.assertEqual(plan["entries"], [("dir", "/usr", None), ("link", "/bin", "usr/bin"),
+                                           ("dir", "/sbin", None), ("link", "/lib", "usr/lib"),
+                                           ("file", cache, b"cache"), ("file", "/r0.yar", b"rule a {}"),
+                                           ("file", "/r1.yar", b"rule b {}"), ("file", "/target", b"muestra")])
+        self.assertEqual((plan["rules"], plan["target"]), (["/r0.yar", "/r1.yar"], "/target"))
+        self.assertGreaterEqual(plan["size"], 5 + 18 + 7)
+        self.assertIn(("dir", "/opt/yara", None), other["entries"])          # yara fuera de /usr: su carpeta
+
+    def test_b7_the_root_is_built_read_only_and_entered(self):
+        mnt = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, mnt, True)
+        plan = {"entries": [("dir", "/usr", None), ("link", "/bin", "usr/bin"), ("file", "/etc/ld.so.cache", b"c"),
+                            ("file", "/r0.yar", b"rule a {}"), ("file", "/target", b"muestra")], "size": 4096}
+        mounts, entered = [], []
+        libc = SimpleNamespace(mount=lambda *a: mounts.append(a) or 0)
+        with mock.patch.object(yara.os, "chroot", lambda p: entered.append(("chroot", p))), \
+                mock.patch.object(yara.os, "chdir", lambda p: entered.append(("chdir", p))):
+            yara._build_root(plan, libc, mnt)
+        ro = yara.MS_REMOUNT | yara.MS_BIND | yara.MS_RDONLY | yara.MS_NOSUID | yara.MS_NODEV
+        self.assertEqual(mounts[0][:4], (b"arx-yara", mnt.encode(), b"tmpfs", yara.MS_NOSUID | yara.MS_NODEV))
+        self.assertIn(b"size=4096", mounts[0][4])
+        self.assertEqual(mounts[1:3], [(b"/usr", f"{mnt}/usr".encode(), None, yara.MS_BIND | yara.MS_REC, None),
+                                       (None, f"{mnt}/usr".encode(), None, ro, None)])
+        self.assertEqual(mounts[-1], (None, mnt.encode(), None, ro, None))   # toda la raíz, de solo lectura
+        self.assertEqual(entered, [("chroot", mnt), ("chdir", "/")])
+        self.assertEqual(os.readlink(f"{mnt}/bin"), "usr/bin")
+        with open(f"{mnt}/target", "rb") as f:
+            self.assertEqual(f.read(), b"muestra")
+        self.assertEqual(os.stat(f"{mnt}/r0.yar").st_mode & 0o777, 0o444)
+        self.assertTrue(os.path.isfile(f"{mnt}/etc/ld.so.cache"))
+        libc = SimpleNamespace(mount=lambda *a: -1)
+        with self.assertRaises(OSError):
+            yara._build_root(plan, libc, mnt)
+
+    def test_b7_the_mount_point_is_an_empty_folder_of_root_only(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        with mock.patch.dict(os.environ, {"ARX_RUN_DIR": tmp}):
+            mnt = yara._mountpoint()
+            self.assertEqual(mnt, os.path.join(tmp, "yara-root"))
+            self.assertEqual(os.stat(mnt).st_mode & 0o777, 0o700)
+            os.chmod(mnt, 0o777)
+            self.assertIsNone(yara._mountpoint())                             # otro puede escribir en ella
+            os.rmdir(mnt)
+            os.symlink(tmp, mnt)
+            self.assertIsNone(yara._mountpoint())                             # un enlace
 
     def test_b2_the_uid_is_one_nobody_uses(self):
         tmp = tempfile.mkdtemp()

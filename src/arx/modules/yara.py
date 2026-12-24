@@ -39,7 +39,13 @@ NOBODY = 65534
 # rev-cierre (B2): un uid propio por análisis, de un rango que no reparte nadie: por encima de los de systemd-nspawn
 # (524288-1879048191) y por debajo de 2^31 (hay programas que leen el uid con signo)
 UID_LO, UID_HI = 1879048192, 2147483646
-CLONE_NEWNET, CLONE_NEWIPC, CLONE_THREAD = 0x40000000, 0x08000000, 0x00010000
+CLONE_NEWNET, CLONE_NEWIPC, CLONE_NEWNS, CLONE_THREAD = 0x40000000, 0x08000000, 0x00020000, 0x00010000
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_REMOUNT, MS_BIND, MS_REC, MS_PRIVATE = 1, 2, 4, 32, 4096, 16384, 1 << 18
+# rev-cierre (B7): la raíz del hijo. Los programas del sistema (para ejecutar yara y cargar sus bibliotecas), de solo
+# lectura; de /etc, solo lo que lee el cargador
+SYSTEM_DIRS = ("usr", "bin", "sbin", "lib", "lib32", "lib64", "libx32")
+LOADER_FILES = ("/etc/ld.so.cache", "/etc/ld.so.preload")
+LOADER_MAX = 16 * 1024 * 1024
 PR_SET_PDEATHSIG, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 1, 38, 22, 2
 _last: dict = {"engine": None, "why": None}
 
@@ -485,18 +491,86 @@ def remove(name: str) -> bool:
 
 
 # ── en el análisis ───────────────────────────────────────────────────────────
-def _memfd(name: str, data: bytes) -> int:
-    """Un fichero en memoria con esos bytes (heredable: el hijo lo abre por /proc/self/fd/N)."""
-    fd = os.memfd_create(name, 0)
+def _mountpoint() -> str | None:
+    """Donde el hijo monta su raíz, en SU espacio de montajes (fuera de él, una carpeta vacía de root): None si no se
+    puede tener tal cual (otro dueño, un enlace)."""
+    import stat as _stat
+    from pathlib import Path
+    path = (config.run_dir() or Path("/run/arx")) / "yara-root"
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.lseek(fd, 0, os.SEEK_SET)
+        os.makedirs(path, 0o700, exist_ok=True)
+        st = os.lstat(path)
     except OSError:
-        os.close(fd)
-        raise
-    return fd
+        return None
+    if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        return None
+    return str(path)
+
+
+def root_plan(exe: str, rules: list[bytes], data: bytes) -> dict:
+    """rev-cierre (B7): lo que verá el hijo como su raíz, preparado en el padre: una tmpfs que acaba de solo lectura con
+    /usr y las bibliotecas montados de solo lectura (y la carpeta de yara si vive fuera), lo que lee el cargador de
+    /etc, las reglas (/rN.yar) y el fichero que analiza (/target). Nada más: ni /etc, ni /home, ni /proc, ni /tmp."""
+    import stat as _stat
+    entries: list[tuple[str, str, object]] = []
+    for name in SYSTEM_DIRS:
+        p = "/" + name
+        try:
+            st = os.lstat(p)
+            if _stat.S_ISLNK(st.st_mode):
+                entries.append(("link", p, os.readlink(p)))
+            elif _stat.S_ISDIR(st.st_mode):
+                entries.append(("dir", p, None))
+        except OSError:
+            continue
+    real = os.path.realpath(exe)
+    if not any(k == "dir" and real.startswith(p + "/") for k, p, _x in entries):
+        prefix = os.path.dirname(os.path.dirname(real))     # /opt/yara/bin/yara → /opt/yara (con su lib)
+        if prefix not in ("", "/"):
+            entries.append(("dir", prefix, None))
+    for f in LOADER_FILES:
+        try:
+            with open(f, "rb") as fh:
+                entries.append(("file", f, fh.read(LOADER_MAX)))
+        except OSError:
+            continue
+    names = []
+    for i, text in enumerate(rules):
+        entries.append(("file", f"/r{i}.yar", text))
+        names.append(f"/r{i}.yar")
+    entries.append(("file", "/target", data))
+    size = sum(len(x) for k, _p, x in entries if k == "file") + (1 << 20)
+    return {"entries": entries, "size": size, "rules": names, "target": "/target"}
+
+
+def _build_root(plan: dict, libc, mnt: str) -> None:
+    """En el hijo (aún root, ya en su espacio de montajes privado): monta y llena su raíz, la deja de solo lectura y
+    entra en ella. OSError si algo falla."""
+    def mount(src, dst, fstype, flags, data=None):
+        if libc.mount(src, dst.encode(), fstype, flags, data) != 0:
+            raise OSError(f"mount {dst}")
+    mount(b"arx-yara", mnt, b"tmpfs", MS_NOSUID | MS_NODEV,
+          f"size={plan['size']},nr_inodes=4096,mode=0755".encode())
+    for kind, path, extra in plan["entries"]:
+        dst = mnt + path
+        if kind == "link":
+            os.symlink(extra, dst)
+        elif kind == "dir":
+            os.makedirs(dst, 0o755, exist_ok=True)
+            mount(path.encode(), dst, None, MS_BIND | MS_REC)
+            mount(None, dst, None, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV)
+        else:
+            os.makedirs(os.path.dirname(dst), 0o755, exist_ok=True)
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444)
+            try:
+                view = memoryview(extra)
+                while view:
+                    view = view[os.write(fd, view):]
+            finally:
+                os.close(fd)
+    mount(None, mnt, None, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV)
+    os.chroot(mnt)
+    os.chdir("/")
 
 
 _LIBC: list = []   # la libc, cargada en el padre: el hijo, entre fork y exec, solo llama
@@ -579,6 +653,17 @@ DENY = {"x86_64": (41, 53, 101, 310, 311, 57, 58, 29, 30, 31, 67, 64, 65, 66, 22
                    425, 426, 427, 321),
         "aarch64": (198, 199, 117, 270, 271, 194, 195, 196, 197, 190, 191, 192, 193, 186, 187, 188, 189, 97, 268,
                     425, 426, 427, 280)}
+# rev-cierre (B7): nada que cree, borre, renombre o cambie un fichero por su ruta, en ninguna parte (también si una
+# carpeta montada quedase escribible): crear, enlazar, borrar, renombrar, truncar, permisos, dueño, fechas y atributos
+WRITE_DENY = {"x86_64": (85, 83, 258, 133, 259, 84, 86, 265, 88, 266, 87, 263, 82, 264, 316, 76, 77, 285, 90, 91,
+                         268, 452, 92, 93, 94, 260, 132, 235, 261, 280, 188, 189, 190, 197, 198, 199, 463, 466, 303,
+                         304, 161, 165, 166, 155),
+              "aarch64": (34, 33, 35, 36, 37, 38, 276, 45, 46, 47, 52, 53, 452, 54, 55, 88, 5, 6, 7, 14, 15, 16, 463,
+                          466, 264, 265, 51, 40, 39, 41)}
+# abrir: solo para leer (open lleva las banderas en el segundo argumento; openat, en el tercero)
+OPEN_FLAGS_ARG = {"x86_64": {2: 1, 257: 2}, "aarch64": {56: 2}}
+OPEN_WRITE_FLAGS = 0o1 | 0o2 | 0o100 | 0o1000      # O_WRONLY, O_RDWR, O_CREAT, O_TRUNC (O_TMPFILE lleva una de las dos)
+OPENAT2_NR = 437                                  # sus banderas van en una estructura: ENOSYS, y glibc usa openat
 CLONE_NR = {"x86_64": 56, "aarch64": 220}
 CLONE3_NR = 435
 SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO = 0x7FFF0000, 0x00050000
@@ -587,8 +672,8 @@ EPERM, ENOSYS = 1, 38
 
 def seccomp_filter() -> bytes:
     """El filtro (BPF clásico) para el hijo: por arquitectura (x86_64 y aarch64; x32 y cualquier otra, todo negado con
-    EPERM), lo de DENY con EPERM, clone solo con CLONE_THREAD (los hilos de yara) y clone3 con ENOSYS (glibc vuelve a
-    clone y el filtro mira sus banderas). Lo demás se deja."""
+    EPERM), lo de DENY y WRITE_DENY con EPERM, abrir solo para leer, clone solo con CLONE_THREAD (los hilos de yara) y
+    clone3 y openat2 con ENOSYS (glibc vuelve a clone y a openat, cuyas banderas mira el filtro). Lo demás se deja."""
     prog: list = []
 
     def ins(code, k, jt=None, jf=None):
@@ -603,14 +688,21 @@ def seccomp_filter() -> bytes:
         ins(LD, 0)                                                   # seccomp_data.nr
         if arch == "x86_64":
             ins(JGE, 0x40000000, "eperm", None)                      # x32
-        for nr in DENY[arch]:
+        for nr in DENY[arch] + WRITE_DENY[arch]:
             ins(JEQ, nr, "eperm", None)
         ins(JEQ, CLONE3_NR, "enosys", None)
+        ins(JEQ, OPENAT2_NR, "enosys", None)
         ins(JEQ, CLONE_NR[arch], "clone", None)
+        for nr, arg in OPEN_FLAGS_ARG[arch].items():
+            ins(JEQ, nr, f"open{arg}", None)
         ins(RET, SECCOMP_RET_ALLOW)
     prog.append("clone")
     ins(LD, 16)                                                      # args[0], la parte baja: las banderas
     ins(JSET, CLONE_THREAD, "allow", "eperm")
+    for arg in (1, 2):
+        prog.append(f"open{arg}")
+        ins(LD, 16 + 8 * arg)                                        # args[arg], la parte baja: las banderas
+        ins(JSET, OPEN_WRITE_FLAGS, "eperm", "allow")
     prog.append("allow")
     ins(RET, SECCOMP_RET_ALLOW)
     prog.append("eperm")
@@ -641,15 +733,25 @@ def seccomp_filter() -> bytes:
     return bytes(out)
 
 
-def _child(uid: int, parent: int, fprog: int):
+def _child(uid: int, parent: int, fprog: int, plan: dict | None = None, mnt: str | None = None):
     """El hijo, antes de ejecutar yara, como función para preexec_fn (todo preparado en el padre; aquí solo llamadas):
-    sin red ni IPC (espacios propios, vacíos); límites de CPU, memoria, ficheros y procesos; sin poder ganar
-    privilegios; con el uid y el gid propios de este análisis (los tres de cada uno, comprobados); que muera si muere
-    Arx (PR_SET_PDEATHSIG, después de cambiar de credenciales, que lo borra, y comprobando que Arx sigue siendo el
-    padre); y el filtro de llamadas. Si algo de esto falla, el hijo sale con 97 y no ejecuta nada."""
+    sin red ni IPC (espacios propios, vacíos); en su propio espacio de montajes, con su raíz (B7: _build_root, de solo
+    lectura: los programas del sistema, las reglas y el fichero que analiza); límites de CPU, memoria, ficheros y
+    procesos; sin poder ganar privilegios; con el uid y el gid propios de este análisis (los tres de cada uno,
+    comprobados); que muera si muere Arx (PR_SET_PDEATHSIG, después de cambiar de credenciales, que lo borra, y
+    comprobando que Arx sigue siendo el padre); y el filtro de llamadas. Si algo de esto falla, el hijo sale con 97 y
+    no ejecuta nada."""
     def run() -> None:
         libc = _LIBC[0] if _LIBC else None
-        if libc is None or libc.unshare(CLONE_NEWNET | CLONE_NEWIPC) != 0:
+        if libc is None or plan is None or mnt is None or \
+                libc.unshare(CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWNS) != 0:
+            os._exit(97)
+        # que nada de lo que se monta aquí se propague fuera (systemd deja / compartido)
+        if libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None) != 0:
+            os._exit(97)
+        try:
+            _build_root(plan, libc, mnt)
+        except OSError:
             os._exit(97)
         for lim, val in ((resource.RLIMIT_CPU, YARA_CPU_S), (resource.RLIMIT_AS, YARA_MEM_MB * 1024 * 1024),
                          (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, YARA_NPROC)):
@@ -716,50 +818,48 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
     return (None if timed_out else rc), out.decode("utf-8", "replace")
 
 
+RULE_NAME = re.compile(rb"\brule\s+([A-Za-z_][A-Za-z0-9_]{0,127})\b")
+
+
 def _system_yara(data: bytes) -> list[dict] | None:
     """Con el programa yara instalado, él decide (todo YARA), sobre los MISMOS bytes que leyó y comprobó Arx
-    (rev-caza-012c, Y1): en un fichero en memoria que el hijo hereda (/proc/self/fd/N); las reglas también así (nobody
-    no lee el estado de Arx); un solo proceso y un solo plazo para todas; y sin privilegios (_unprivileged). None si
-    no está, si no se puede bajar de privilegios o si falla: entonces juzga el motor propio, y se dice (last())."""
+    (rev-caza-012c, Y1): copiados a la raíz propia del hijo (B7), con las reglas (nobody no lee el estado de Arx), y lo
+    único que ve de este sistema son sus programas; un solo proceso y un solo plazo para todas; y sin privilegios. De
+    lo que dice, solo cuenta una regla que esté en su fichero. None si no está, si no se puede bajar de privilegios o
+    si falla: entonces juzga el motor propio, y se dice (last())."""
     exe = runcmd.tool("yara")   # el del sistema (SYSTEM_PATH), nunca el primero del PATH del proceso
     fs = files()
     _last.update(engine="own", why=None)
     if not exe or not fs:
         return None
     arch = os.uname().machine
-    if not hasattr(os, "memfd_create") or not hasattr(os, "setresuid") or os.geteuid() != 0 or arch not in AUDIT_ARCH:
+    if not hasattr(os, "setresuid") or os.geteuid() != 0 or arch not in AUDIT_ARCH:
         _last["why"] = "unprivileged"   # sin root no se puede pasar a otro uid (ni dejar la red): el motor propio
         return None
-    uid = free_uid()
-    if uid is None:
+    uid, mnt = free_uid(), _mountpoint()
+    if uid is None or mnt is None:
         _last["why"] = "unprivileged"
         return None
     import ctypes
     flt = seccomp_filter()
     fbuf = ctypes.create_string_buffer(flt, len(flt))
     fprog = ctypes.create_string_buffer(struct.pack("<HxxxxxxQ", len(flt) // 8, ctypes.addressof(fbuf)), 16)
-    fds: list[int] = []
     try:
         _libc()   # en el padre, antes del fork
+        texts = []
         for f in fs:
             with open(f, "rb") as fh:
-                fds.append(_memfd("arx-yara-rules", fh.read(MAX_RULES_BYTES + 1)[:MAX_RULES_BYTES]))
-        target = _memfd("arx-yara-target", data)
-        fds.append(target)
+                texts.append(fh.read(MAX_RULES_BYTES + 1)[:MAX_RULES_BYTES])
+        names = [{m.decode("ascii") for m in RULE_NAME.findall(t)} for t in texts]
+        plan = root_plan(exe, texts, data)
         # cada fichero de reglas en su espacio de nombres (n0, n1…): dos reglas con el mismo nombre no chocan, y la
         # salida dice de qué fichero es cada una
-        argv = [exe, "--no-warnings", "--print-namespace", *(f"n{i}:/proc/self/fd/{fd}" for i, fd in enumerate(fds[:-1])),
-                f"/proc/self/fd/{target}"]
-        rc, out = _launch(argv, tuple(fds), _child(uid, os.getpid(), ctypes.addressof(fprog)))
+        argv = [exe, "--no-warnings", "--print-namespace", *(f"n{i}:{p}" for i, p in enumerate(plan["rules"])),
+                plan["target"]]
+        rc, out = _launch(argv, (), _child(uid, os.getpid(), ctypes.addressof(fprog), plan, mnt))
     except (OSError, subprocess.SubprocessError):
         _last["why"] = "failed"
         return None
-    finally:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
     if rc is None:
         _last["why"] = "timeout"     # rev-cierre (B5): el fichero lo colgó: sin veredicto, salvo coincidencias propias
         return None
@@ -776,7 +876,7 @@ def _system_yara(data: bytes) -> list[dict] | None:
     for line in textlines(out):
         ns, _, name = line.split(" ", 1)[0].partition(":")
         idx = int(ns[1:]) if ns[:1] == "n" and ns[1:].isdigit() else -1
-        if name and 0 <= idx < len(fs):
+        if name and 0 <= idx < len(fs) and name in names[idx]:
             hits.append({"rule": f"yara:{name}", "sev": "malicious",
                          "why": tr("YARA rule {n} ({f})", n=name, f=os.path.basename(fs[idx]))})
     _last.update(engine="system", why=None)
