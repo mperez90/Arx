@@ -3629,6 +3629,12 @@ ES = {
         "a bpftool prog list solo le falta la columna de qué proceso tiene cada programa",
     "a probe on the kernel's code (kprobe), which can read its memory":
         "una sonda en el código del núcleo (kprobe), que puede leer su memoria",
+    "the kernel's tracing files (tracefs), where probes that read memory are set":
+        "los ficheros de trazas del núcleo (tracefs), donde se ponen sondas que leen memoria",
+    "ftrace hooks: looked at by the running guard in every pass":
+        "ganchos de ftrace: los mira el guardián en marcha en cada barrido",
+    "with self-protection on, the kernel's tracing files need a window from a session":
+        "con la autoprotección puesta, los ficheros de trazas del núcleo piden una ventana desde una sesión",
     "{who} asked the kernel to hibernate, or whether it can: with self-protection on, not without a window":
         "{who} pidió al núcleo hibernar, o si puede: con la autoprotección puesta, sin una ventana no",
     "hibernating leaves the server's whole memory on the disk, with the secrets of everything that runs. To do it:  sudo arx "

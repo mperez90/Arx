@@ -714,7 +714,7 @@ every Arx.
 - With self-protection on and the bpf LSM, restarting through kexec needs a window (`sudo arx protect modules unlock`),
   also for a service that loads the kernel on its own; so does restarting kdump after boot.
 - `sudo arx protect modules unlock` opens the window for the session that runs it: load from that same session.
-- With self-protection on and the bpf LSM, bpftrace, bcc, `perf trace`, drgn and crash run from a session, and
+- With self-protection on and the bpf LSM, bpftrace, bcc, trace-cmd, `perf probe`, drgn and crash run from a session, and
   hibernation, need that window too. Services are not affected.
 - A scan with only SYN evidence blocks only new connections from that address, not everything, and never towards the
   host's public ports.

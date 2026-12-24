@@ -283,8 +283,14 @@ def rootkits(guard_up=None) -> list[dict]:
     from arx.modules import rootcheck, selfprotect
     if guard_up is None:
         guard_up = bool(selfprotect._procs_of("arx.service"))
-    out = rootcheck.check_hooks() + rootcheck.check_processes() + rootcheck.check_bpf() + \
-        rootcheck.check_ports(udp=not guard_up)
+    # 0.1.2: con la autoprotección puesta, tracefs pide la ventana a una sesión: esos ganchos los mira el guardián
+    locked = bool(((selfprotect.ask_gate({"op": "status"}) or {}).get("memlock") or {}).get("memory"))
+    out = (rootcheck.check_hooks(enabled="") if locked else rootcheck.check_hooks()) + rootcheck.check_processes() + \
+        rootcheck.check_bpf() + rootcheck.check_ports(udp=not guard_up)
+    if locked:
+        out.append(_f("rootkits", "info", "rootkit_hooks_guard",
+                      tr("ftrace hooks: looked at by the running guard in every pass"),
+                      tr("with self-protection on, the kernel's tracing files need a window from a session")))
     if guard_up:
         out.append(_f("rootkits", "info", "rootkit_port_udp_guard",
                       tr("UDP ports: probed by the running guard in its deep pass (every 2 to 4 hours)"),

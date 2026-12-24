@@ -18,12 +18,12 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bpflsm as b, doctor, kguard as k, kshield as s, modguard as m, selfprotect  # noqa: E402
+from arx.modules import bpflsm as b, doctor, kguard as k, kshield as s, modguard as m, rootcheck, selfprotect, triage  # noqa: E402
 from test_0112_cuentas_gate import _Gate  # noqa: E402
 from test_0112_kexec_ventana import IDENT, KEXEC, NOW, OFF, UNSET, USER_CG, Run  # noqa: E402
 
 REASONS = {"LOCKDOWN_KCORE": 5, "LOCKDOWN_DEV_MEM": 6, "LOCKDOWN_BPF_READ_KERNEL": 7, "LOCKDOWN_BPF_WRITE_USER": 8,
-           "LOCKDOWN_KPROBES": 9, "LOCKDOWN_HIBERNATION": 10, "LOCKDOWN_MSR": 11, "LOCKDOWN_PERF": 12}
+           "LOCKDOWN_KPROBES": 9, "LOCKDOWN_HIBERNATION": 10, "LOCKDOWN_MSR": 11, "LOCKDOWN_PERF": 12, "LOCKDOWN_TRACEFS": 13}
 KSTATE, LOCK, KLOG, KSEQ, EXEMPT, ARXCG = 30, 31, 32, 33, 34, 35
 MARKED, SESSIONS, NONADMINS, ADMINS, SLICES = 40, 41, 42, 43, 44
 MAPS = {"marked": MARKED, "sessions": SESSIONS, "nonadmins": NONADMINS, "admins": ADMINS, "slices": SLICES}
@@ -75,7 +75,8 @@ def asked(reason, off=KOFF, fds=FDS, **kw):
     return rc != 0, ev["class"]
 
 
-READS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER", "LOCKDOWN_KPROBES")
+READS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER", "LOCKDOWN_KPROBES",
+         "LOCKDOWN_TRACEFS")
 
 
 class Reading(unittest.TestCase):
@@ -90,7 +91,8 @@ class Reading(unittest.TestCase):
         for reason in READS[:3]:
             self.assertEqual(asked(reason, locked=False, **WHO["administra"]), (False, "admin"))
             self.assertEqual(asked(reason, locked=False, **NOBODY), (True, "nonadmin"))
-        self.assertEqual(asked("LOCKDOWN_KPROBES", locked=False, **WHO["administra"]), (False, None))
+        for reason in READS[4:]:
+            self.assertEqual(asked(reason, locked=False, **WHO["administra"]), (False, None))
 
     def test_a_service_stays_as_it_was(self):
         for locked in (True, False):
@@ -99,6 +101,7 @@ class Reading(unittest.TestCase):
             self.assertEqual(asked("LOCKDOWN_KCORE", locked=locked, **SERVICE), (True, "service"))
             self.assertEqual(asked("LOCKDOWN_BPF_READ_KERNEL", locked=locked, exempt=s.X_BPFREAD, **SERVICE), (False, None))
             self.assertEqual(asked("LOCKDOWN_KPROBES", locked=locked, **SERVICE), (False, None))
+            self.assertEqual(asked("LOCKDOWN_TRACEFS", locked=locked, **SERVICE), (False, None))
 
     def test_a_known_tool_is_known_only_for_a_service(self):
         for reason, bit in (("LOCKDOWN_KCORE", s.X_KCORE), ("LOCKDOWN_DEV_MEM", s.X_DEVMEM),
@@ -199,6 +202,7 @@ class Told(unittest.TestCase):
         self.assertEqual(self.memdev("LOCKDOWN_MSR", "admin", denied=False)["sev"], "info")
         self.assertEqual(self.memdev("LOCKDOWN_MSR", "service", denied=False)["sev"], "med")
         self.assertIn("kprobe", self.memdev("LOCKDOWN_KPROBES", "admin", locked=True)["detail"])
+        self.assertIn("tracefs", self.memdev("LOCKDOWN_TRACEFS", "admin", locked=True)["detail"])
 
     def test_hibernating(self):
         for cls, sev in (("service", "info"), ("admin", "info"), ("nonadmin", "med")):
@@ -225,7 +229,7 @@ class Told(unittest.TestCase):
 class TheGate(_Gate):
     def cover(self):
         put = []
-        c = types.SimpleNamespace(lock_fd=LOCK, lock_put=None, loaded={"memdev": True})
+        c = types.SimpleNamespace(lock_fd=LOCK, lock_put=None, loaded={"memdev": True}, own_fds=lambda: [], prog_ids=set())
         c.set_lock = lambda *a: put.append(a) or k.KernelCover.set_lock(c, *a)
         return c, put
 
@@ -271,6 +275,58 @@ class TheGate(_Gate):
         self.assertIsNone(self.k.mod_window)
         e = [e for e in self.k.events if e["action"] == "self_modules_resumed"]
         self.assertEqual([x["slept"] for x in e], [85])
+
+    def test_every_pass_gives_both_programs_the_same_window(self):
+        """El repaso del guardián de módulos: cierra la ventana si el servidor durmió, y da lo mismo a kshield y a
+        modguard."""
+        self.start()
+        c, put = self.cover()
+        self.k.kc, self.k.mg = c, mock.Mock(own_fds=lambda: [], prog_ids=set())
+        self.addCleanup(setattr, self.k, "kc", None)
+        self.addCleanup(setattr, self.k, "mg", None)
+        self.k.mod_unlocked_until, self.k.mod_window = time.time() + 600, {"loginuid": ADMIN, "ses": 7}
+        with mock.patch.object(b, "map_update"), mock.patch.object(m, "user_slice_id", lambda: USER_CG), \
+                mock.patch.object(selfprotect, "arx_procs", lambda: {}), \
+                mock.patch.object(selfprotect, "_publish_ids", lambda ids: None):
+            with mock.patch.object(selfprotect, "_suspended", lambda: 1.0):
+                self.k._sync_modules()
+            self.assertTrue(self.k.mg.set.call_args.kwargs["kmem"])
+            self.assertEqual(self.k.mg.set.call_args.kwargs["session"], (ADMIN, 7))
+            self.assertEqual((put[-1][0], put[-1][2]), (True, (ADMIN, 7)))
+            self.assertGreater(put[-1][1], 0)
+            with mock.patch.object(selfprotect, "_suspended", lambda: 60.0):
+                self.k._sync_modules()
+            self.assertEqual(self.k.mg.set.call_args.args[2], 0)
+            self.assertEqual(put[-1][1:3], (0, None))
+        f, = selfprotect.findings([e for e in self.k.events if e["action"] == "self_modules_resumed"])
+        self.assertEqual((f["sev"], f["kind"]), ("info", "self_unlocked"))
+        self.assertIn("durmió 59 s", f["detail"])
+
+    def test_what_the_state_says(self):
+        g = m.ModGuard.__new__(m.ModGuard)
+        g.state_fd, g.win_fd, g.windows, g.bpf_loads = 1, 2, {}, True
+        with mock.patch.object(b, "map_update") as up:
+            g.set(True, USER_CG, 0, now=1.0, kmem=True)
+            self.assertTrue(g.kmem_all)
+            self.assertEqual(struct.unpack("<QQQQQ", up.call_args.args[2])[3], m.BPF_F_ENFORCE | m.BPF_F_KMEM)
+            g.bpf_loads = False
+            self.assertFalse(g.kmem_all)
+            g.bpf_loads = True
+            for enforce, kmem in ((True, False), (False, True)):
+                g.set(enforce, USER_CG, 0, now=9.0, kmem=kmem)
+                self.assertFalse(g.kmem_all)
+
+    def test_arx_scan_leaves_tracefs_to_the_guard(self):
+        got = []
+        for locked in (True, False):
+            with mock.patch.object(selfprotect, "ask_gate", lambda *_a, **_k: {"memlock": {"on": locked, "memory": locked}}), \
+                    mock.patch.object(rootcheck, "check_hooks", lambda enabled=None: got.append(enabled) or []), \
+                    mock.patch.object(rootcheck, "check_processes", lambda: []), \
+                    mock.patch.object(rootcheck, "check_bpf", lambda: []), \
+                    mock.patch.object(rootcheck, "check_ports", lambda udp: []):
+                self.assertEqual([f["kind"] for f in triage.rootkits(guard_up=False)],
+                                 ["rootkit_hooks_guard"] if locked else [])
+        self.assertEqual(got, ["", None])
 
     def test_doctor_and_status_say_it(self):
         st = {"kcover": ["memdev"], "memlock": {"on": True, "bpf": True, "memory": True}}

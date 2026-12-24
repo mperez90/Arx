@@ -3732,7 +3732,7 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
 
    **Reading the kernel's memory from a session needs the window too (0.1.2).** That memory holds the secrets of
    everything that runs. With self-protection on, `/proc/kcore`, `/dev/mem` and the BPF programs that read it (bpftrace,
-   the bcc tools, `perf trace`, drgn, crash) are refused to any session, an administrator's included, until you open
+   the bcc tools, trace-cmd, `perf probe`, drgn, crash) are refused to any session, an administrator's included, until you open
    the window from that session: `sudo arx protect modules unlock --minutes 10`, then repeat the command. The alert
    says so with the exact command. Network programs (XDP, tc, cgroup) that do not read the kernel's memory need
    nothing, and services (Falco, Cilium, Docker, systemd) stay as they were. `bpftool prog list` works; it only lacks

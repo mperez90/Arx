@@ -116,9 +116,11 @@ BPF_F_NO_PREALLOC = 1
 BPF_PROG_TYPE_RAW_TRACEPOINT = 17
 LOCKDOWN_DENY = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER")
 # revisión de L1 (#17): sin HIBERNATION (systemd-logind lo pregunta en cada CanHibernate) ni KEXEC (lo mira modguard)
-# 0.1.2: y con la autoprotección puesta, sin ventana: leer el núcleo con una sonda (kprobe) desde una sesión, e hibernar
-# (la imagen de la memoria se queda en el disco)
-LOCKDOWN_LOCKED = ("LOCKDOWN_KPROBES", "LOCKDOWN_HIBERNATION")
+# 0.1.2: y con la autoprotección puesta, sin ventana: las sondas desde una sesión (una kprobe, y las que se escriben en
+# tracefs, que leen la memoria del núcleo y la del proceso que miran), e hibernar (la imagen de la memoria se queda en
+# el disco)
+LOCKDOWN_PROBES = ("LOCKDOWN_KPROBES", "LOCKDOWN_TRACEFS")
+LOCKDOWN_LOCKED = (*LOCKDOWN_PROBES, "LOCKDOWN_HIBERNATION")
 LOCKDOWN_RECORD = ("LOCKDOWN_IOPORT", "LOCKDOWN_MSR", "LOCKDOWN_PCI_ACCESS", "LOCKDOWN_MMIOTRACE", "LOCKDOWN_ACPI_TABLES", "LOCKDOWN_TIOCSSERIAL",
                    "LOCKDOWN_MODULE_PARAMETERS", "LOCKDOWN_EFI_TEST", "LOCKDOWN_XMON_WR", "LOCKDOWN_DBG_WRITE_KERNEL",
                    "LOCKDOWN_DBG_READ_KERNEL")
@@ -709,11 +711,11 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
         out += [("jeq_imm", 7, val, "md_record")]
     locked = {n: lv[n] for n in LOCKDOWN_LOCKED if n in lv} if _lock_ready(off, fds) else {}
     for name, val in locked.items():
-        out += [("jeq_imm", 7, val, f"md_{name}")]
+        out += [("jeq_imm", 7, val, "md_probes" if name in LOCKDOWN_PROBES else f"md_{name}")]
     end = "md_lock" if _lock_ready(off, fds) else "md_end"      # lo que además pide la ventana, tras la política de siempre
     out += [("ja", "allow")]
-    if "LOCKDOWN_KPROBES" in locked:
-        out += ["md_LOCKDOWN_KPROBES", *_lock(off, fds, "mlk", "mlk_on", "md_win", "allow"),
+    if any(n in locked for n in LOCKDOWN_PROBES):
+        out += ["md_probes", *_lock(off, fds, "mlk", "mlk_on", "md_win", "allow"),
                 "mlk_on", b.mov_imm(1, PX_QUIET), b.stx_dw(10, 1, P), ("ja", "md_locked")]
     if "LOCKDOWN_HIBERNATION" in locked:
         # hiberna un servicio (systemd-sleep) por encargo de quien abrió la ventana: vale la de cualquier sesión
@@ -4232,7 +4234,7 @@ class ShieldMaps:
 
 # ── lo que ve el guardián ─────────────────────────────────────────────────────
 MEMORY_REASONS = ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM", "LOCKDOWN_BPF_READ_KERNEL", "LOCKDOWN_BPF_WRITE_USER",
-                  "LOCKDOWN_KPROBES")
+                  *LOCKDOWN_PROBES)
 
 
 # Revisión de las decisiones de 0.1.2: dónde instalan sus paquetes cada demonio que el gate nunca para (Debian, Ubuntu,
@@ -4402,6 +4404,7 @@ def findings_for(e: dict, target: dict, who: str, user, verdict: str, cls: str) 
                 "LOCKDOWN_DEV_MEM": tr("physical memory through /dev/mem or /dev/port"),
                 "LOCKDOWN_BPF_READ_KERNEL": tr("kernel memory from a BPF program (bpf_probe_read_kernel)"),
                 "LOCKDOWN_KPROBES": tr("a probe on the kernel's code (kprobe), which can read its memory"),
+                "LOCKDOWN_TRACEFS": tr("the kernel's tracing files (tracefs), where probes that read memory are set"),
                 "LOCKDOWN_BPF_WRITE_USER": tr("the memory of other processes from a BPF program "
                                               "(bpf_probe_write_user)")}.get(reason) or \
             tr("an operation that kernel lockdown would refuse ({reason})", reason=reason)
