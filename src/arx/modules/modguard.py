@@ -1417,7 +1417,8 @@ def _kexec_finding(e: dict, who: str) -> dict:
                 "why": tr("the crash kernel is what runs if the server panics. If it was you, or an update that "
                           "restarted kdump:  arx protect modules unlock --minutes 10  and then systemctl restart kdump "
                           "(kdump-tools on Debian and Ubuntu)") + accept + _not_its_window(e),
-                "fp_key": f"kernel_code_denied|kdump|{key}|{e.get('why_not') or e.get('window') or 'no window'}"}
+                "fp_key": f"kernel_code_denied|kdump|{key}|{e.get('why_not') or e.get('window') or 'no window'}|"
+                          f"{e.get('what') or ''}"}                    # otro motivo u otro fichero, otro aviso
     return {"sev": "crit", "kind": "kernel_code_denied", "target": target,
             "detail": tr("the kernel refused {who} loading a kernel for kexec from {place} with a window that is not its "
                          "own", who=who, place=place) if e.get("window") in ("other", "none") else

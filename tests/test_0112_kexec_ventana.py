@@ -412,6 +412,10 @@ class Keeper(unittest.TestCase):
         self.assertTrue(self.sync(True)[1].kwargs["kexec"])
         self.assertFalse(self.sync(False)[1].kwargs["kexec"])
 
+    def test_not_until_kdump_can_be_recognized(self):
+        with mock.patch.object(selfprotect.Keeper, "_kexec_ready", lambda self: False):
+            self.assertFalse(self.sync(True)[1].kwargs["kexec"])
+
     def test_editing_the_configuration_does_not_loosen_it(self):
         """Los programas de la autoprotección siguen puestos hasta que una cuenta la apaga: kexec, igual."""
         self.assertTrue(self.sync(False, sg=object())[1].kwargs["kexec"])
@@ -542,11 +546,26 @@ class Told(unittest.TestCase):
         self.assertFalse(m.short_lived("web.service", False, str(d)))
         self.assertTrue(m.short_lived("web.service", True, str(d), (str(d / "none"),)))
 
+    def test_the_unit_that_goes_on_is_named_by_its_cgroup(self):
+        """El nombre que apuntó el núcleo vale solo si su cgroup ya no está."""
+        v = struct.pack("<QQ", 0, 0) + b"\0" * 40 + struct.pack("<Q", 2) + b"ended.service".ljust(m.UNIT_NAME, b"\0")
+        for alive, unit in (("web.service", "web.service"), ("", "ended.service"), (None, None)):
+            with mock.patch.object(m, "unit_of", lambda cg, alive=alive: alive):
+                self.assertEqual(m._from_unit(7, v)[0], unit)
+
+    def test_the_program_the_kernel_saw(self):
+        """Lo que apuntó el núcleo manda, también si ya no se puede nombrar: el pid puede ser de otro."""
+        with mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/bin/otro"):
+            self.assertIsNone(selfprotect._asker_exe({"pid": 9, "exe": None}))
+            self.assertEqual(selfprotect._asker_exe({"pid": 9, "exe": "/usr/sbin/kexec"}), "/usr/sbin/kexec")
+            self.assertEqual(selfprotect._asker_exe({"pid": 9}), "/usr/bin/otro")
+
     def test_different_things_are_different_alerts(self):
         """Lo que se dijo una vez no calla lo siguiente cuando es otra cosa."""
         def key(**kw):
             return m.findings([self.ev(**{"unit": "kdump.service", "kind": "kdump", **kw})])[0]["fp_key"]
-        keys = [key(), key(why_not="turn"), key(why_not="conf"), key(why_not="unit"), key(window="other"),
+        keys = [key(), key(why_not="turn"), key(why_not="conf"), key(why_not="conf", what="/etc/kdump.conf"),
+                key(why_not="conf", what="/etc/sysconfig/kdump"), key(why_not="unit"), key(window="other"),
                 key(kind="kexec"), key(kind="kexec", window="other"), key(kind="kdump_unload", decision="allowed", at=5),
                 key(kind="kdump_unload", decision="allowed", at=5, window="open"),
                 key(kind="kdump_unload", decision="allowed", at=5, unit="cron.service"),
