@@ -8273,6 +8273,7 @@ ES = {
     "Arx network": "red de Arx",
     "license": "licencia",
     "event export": "exportación de eventos",
+    "proxy of Arx's connections": "proxy de las conexiones de Arx",
     "package mirror": "espejo de paquetes",
     "untouchable IP: {why}": "IP intocable: {why}",
     "an address of this host, of the operator or one Arx itself needs is in it":

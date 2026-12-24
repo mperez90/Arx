@@ -96,5 +96,49 @@ class ArxWritesItsOwnDropin(unittest.TestCase):
         self.assertIn("a la vista de cualquiera", msg)
 
 
+
+class WhatArxGoesThroughIsNeverCut(unittest.TestCase):
+    """The proxy Arx goes out through, and the export destinations it keeps with the secrets, are among the destinations
+    Arx never blocks or cuts."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
+            p = mock.patch.dict(os.environ, {k: os.path.join(self.d, sub)})
+            p.start()
+            self.addCleanup(p.stop)
+            os.makedirs(os.path.join(self.d, sub))
+        from arx.modules import selfnet
+        self.selfnet = selfnet
+        for name, value in (("APT_SOURCES", ()), ("YUM_REPOS", ())):
+            p = mock.patch.object(selfnet, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def hosts(self, cfg, system=None):
+        from arx import runcmd
+        with mock.patch.object(runcmd, "system_proxy", lambda: dict(system or {})):
+            return self.selfnet.hosts(cfg)
+
+    def test_arxs_own_proxy_and_the_systems(self):
+        got = self.hosts({"network": {"proxy": "http://proxy.corp.example:3128"}},
+                         system={"https_proxy": "10.0.0.7:8080", "no_proxy": "internal.example"})
+        self.assertEqual(got.get("proxy.corp.example"), "proxy")
+        self.assertEqual(got.get("10.0.0.7"), "proxy")
+        self.assertNotIn("internal.example", got)       # lo que no va por el proxy no es el proxy
+
+    def test_export_destinations_kept_with_the_secrets(self):
+        from arx import config
+        config.save_secrets({"export_ops_url": "https://hooks.example.com/T0/X",
+                             "export_ops_proxy": "http://u:p@egress.example:3128",
+                             "export_other_url": "https://not-configured.example/x"})
+        got = self.hosts({"export": {"sinks": [{"name": "ops", "type": "webhook"},
+                                               {"name": "team", "type": "slack", "proxy": "http://10.0.0.8:3128"}]}})
+        for h in ("hooks.example.com", "egress.example", "10.0.0.8"):
+            self.assertEqual(got.get(h), "export", h)
+        self.assertNotIn("not-configured.example", got)
+
+
 if __name__ == "__main__":
     unittest.main()

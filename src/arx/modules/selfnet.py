@@ -265,12 +265,35 @@ def hosts(cfg: dict | None = None) -> dict[str, str]:
     except Exception:  # noqa: BLE001
         pass
     exp = cfg.get("export") if isinstance(cfg.get("export"), dict) else {}
-    for sink in exp.get("sinks") or []:
-        if isinstance(sink, dict):
-            for key in ("url", "endpoint"):
-                add(sink.get(key), "export")
-            if isinstance(sink.get("host"), str):
-                add(f"tcp://{sink['host']}", "export")
+    sinks = [s for s in exp.get("sinks") or [] if isinstance(s, dict)]
+    try:
+        # las URL de los webhooks y chats, y un proxy con usuario y clave, viven con los secretos, no en la configuración
+        from arx.export.sinks import secret_key
+        sec = (config.load_secrets() or {}) if sinks else {}
+    except Exception as _err:  # noqa: BLE001 - sin secretos legibles, lo de la configuración (y se cuenta)
+        from arx.modules import vitals
+        vitals.swallowed("selfnet.hosts.secrets", _err)
+        secret_key, sec = None, {}
+    for sink in sinks:
+        for key in ("url", "endpoint", "proxy", "lapi"):
+            add(sink.get(key), "export")
+        if isinstance(sink.get("host"), str):
+            add(f"tcp://{sink['host']}", "export")
+        if secret_key is not None and isinstance(sink.get("name"), str):
+            for field in ("url", "proxy"):
+                add(sec.get(secret_key(sink["name"], field)), "export")
+    # el proxy por el que salen las conexiones de Arx (el suyo, network.proxy, o el que declara el sistema): cortarlo
+    # deja a Arx sin alertas, sin IA y sin red
+    net = cfg.get("network") if isinstance(cfg.get("network"), dict) else {}
+    add(net.get("proxy"), "proxy")
+    try:
+        from arx import runcmd
+        for name, value in runcmd.system_proxy().items():
+            if not name.lower().startswith("no_"):
+                add(value if "://" in value else f"http://{value}", "proxy")
+    except Exception as _err:  # noqa: BLE001 - sin poder leer lo del sistema, lo de la configuración (y se cuenta)
+        from arx.modules import vitals
+        vitals.swallowed("selfnet.hosts.system_proxy", _err)
     cs = cfg.get("crowdsec") if isinstance(cfg.get("crowdsec"), dict) else {}
     add(cs.get("lapi"), "export")
     for url in _mirror_urls():
@@ -434,7 +457,8 @@ def _reason(kind: str) -> str:
     what, _, host = kind.partition("|")
     labels = {"Telegram": "Telegram", "webhook": tr("alert webhook"), "AI provider": tr("AI provider"),
               "witness": tr("external witness"), "Arx network": tr("Arx network"), "license": tr("license"),
-              "export": tr("event export"), "package mirror": tr("package mirror")}
+              "export": tr("event export"), "package mirror": tr("package mirror"),
+              "proxy": tr("proxy of Arx's connections")}
     return tr("a destination Arx itself needs ({what}: {host})", what=labels.get(what, what), host=host)
 
 
