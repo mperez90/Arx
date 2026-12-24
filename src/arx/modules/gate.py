@@ -104,6 +104,7 @@ _RESPONSE = struct.Struct("=iI")
 
 DECIDE_BUDGET_S = 0.1          # una decisión que tarda más se cuenta (vale igual)
 HASH_S = 1.0                   # lo que se lee de un fichero para saber su huella (por debajo de STALL_S)
+HALFWAY_MAX = 64               # ficheros a medio leer que se recuerdan, para seguir por donde iban
 STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
 # frenado por el núcleo por sus topes de memoria (memory.events: high, max), el gate no está colgado: la decisión tiene
 # hasta esto (cada frenazo dura como mucho 2 s; por debajo de los 9 s sin latir que el núcleo da al gate)
@@ -451,10 +452,12 @@ class Policy:
         self.learned: set[tuple[str, str]] = set()   # (ruta de la unidad, forma de la ruta) aprendidas (`Apart`)
         self.admins = read_admins() if admins is None else admins
         self._hashes: collections.OrderedDict = collections.OrderedDict()
+        self._halfway: collections.OrderedDict = collections.OrderedDict()   # firma → (lo leído hasta ahora, por dónde va)
 
     def allowed(self, path: str, unit: str | None, digest, uid: int | None = None) -> bool:
         """`unit`: la ruta del cgroup de su unidad. Una regla con un nombre es de la unidad de este sistema; la de uno que
-        corre dentro se escribe con su ruta (`unitpath.named`)."""
+        corre dentro se escribe con su ruta (`unitpath.named`). Si solo lo permitiría una huella que no se sabe, Unknown."""
+        unread = None
         if self.learned and unit and (unit, shape(path)) in self.learned:
             return True
         for a in self.allow:
@@ -462,17 +465,24 @@ class Policy:
                 continue
             if a.get("uid") is not None and a.get("uid") != uid:
                 continue
-            if a.get("sha256") and digest() != str(a["sha256"]).lower():
-                continue
             if a.get("path") and not path_matches(path, a["path"]):
                 continue
+            try:
+                if a.get("sha256") and digest() != str(a["sha256"]).lower():
+                    continue
+            except Unknown as err:
+                unread = err
+                continue
             return True
+        if unread is not None:
+            raise unread
         return False
 
     def sha256(self, fd: int) -> str | None:
         """Hash del fichero que se va a ejecutar, leyendo del fd del evento (el mismo fichero, sin carreras de ruta).
         Con caché por la firma completa (statsig: con ctime, que nadie devuelve, y sin fiarse de lo recién cambiado);
-        los muy grandes no se leen. Uno que no se deja leer, o no en HASH_S: Unknown (su huella no se sabe)."""
+        los muy grandes no se leen. Uno que no se deja leer, o no en HASH_S: Unknown (su huella no se sabe), y la vez
+        siguiente se sigue por donde iba si no ha cambiado."""
         end = time.monotonic() + HASH_S
         try:
             st = os.fstat(fd)
@@ -484,8 +494,7 @@ class Policy:
             return self._hashes[key]
         if st.st_size > HASH_MAX_BYTES:
             return None
-        h = hashlib.sha256()
-        off = 0
+        h, off = (hashlib.sha256(), 0) if statsig.racy(key) else self._halfway.pop(key, None) or (hashlib.sha256(), 0)
         try:
             while off < st.st_size:
                 chunk = os.pread(fd, 1 << 20, off)
@@ -494,6 +503,10 @@ class Policy:
                 h.update(chunk)
                 off += len(chunk)
                 if off < st.st_size and time.monotonic() > end:
+                    if not statsig.racy(key):
+                        self._halfway[key] = (h, off)
+                        if len(self._halfway) > HALFWAY_MAX:
+                            self._halfway.popitem(last=False)
                     raise Unknown("hash")
         except OSError as err:
             raise Unknown("hash") from err
@@ -553,7 +566,7 @@ class Apart:
 
     def lets(self, w: dict) -> bool:
         """¿Corre esta vez, aunque la política lo negaría?"""
-        return w.get("kind") == "service" and w.get("rule") not in ("hash", "unknown") and self.learning() and \
+        return w.get("kind") == "service" and w.get("rule") not in ("hash", "unknown", "unread") and self.learning() and \
             unitpath.apart(w.get("cgroup"))
 
     def note(self, path: str, w: dict, ident: tuple | None = None, row: dict | None = None) -> dict | None:
@@ -665,15 +678,39 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
 
     def digest():
         if not digest_cache:
-            digest_cache.append(policy.sha256(fd) if fd >= 0 else None)
+            try:
+                digest_cache.append(policy.sha256(fd) if fd >= 0 else None)
+            except Unknown as err:   # una vez por decisión, también si no se pudo
+                digest_cache.append(err)
+        if isinstance(digest_cache[0], Unknown):
+            raise digest_cache[0]
         return digest_cache[0]
 
-    if policy.deny_sha256 and digest() in policy.deny_sha256:
-        return True, tr("a known malicious file"), {**w, "rule": "hash"}
+    unread = None
+    if policy.deny_sha256:
+        try:
+            if digest() in policy.deny_sha256:
+                return True, tr("a known malicious file"), {**w, "rule": "hash"}
+        except Unknown as err:
+            unread = err
+    deny, why, w = _decide_place(path, pid, zone, policy, w, digest, kernel_cgroups, kernel_devs)
+    let = w.pop("let", False)
+    if unread is not None and not let:   # lo que tú permitiste no la necesita; lo demás, si corriera, sí
+        if not deny:
+            raise unread
+        w = {**w, "rule": "unread"}
+    return deny, why, w
+
+
+def _decide_place(path: str, pid: int, zone: dict, policy: Policy, w: dict, digest, kernel_cgroups,
+                  kernel_devs) -> tuple[bool, str, dict]:
+    """Por quién es y dónde está el fichero. `let` en quién: lo deja correr un permiso (tuyo o aprendido)."""
     if zone.get("kind") == "container":
         if zone.get("upper") and w.get("kind") == "container":
             rel = _in_container(path, zone["merged"])
-            if _in_upper(zone["upper"], rel) and not policy.allowed(rel, None, digest):
+            if _in_upper(zone["upper"], rel):
+                if policy.allowed(rel, None, digest):
+                    return False, "", {**w, "let": True}
                 return True, tr("not part of the image of an immutable container ({image})",
                                 image=zone.get("image") or "?"), w
         return False, "", w
@@ -687,7 +724,7 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
     svc = service_of(w)
     inside = _unit_cgroup(w.get("cgroup")) if w["kind"] == "container" else None   # la de dentro de un sistema en un LXC
     if policy.allowed(path, svc or (inside if inside and not unitpath.on_host(inside) else None), digest):
-        return False, "", w
+        return False, "", {**w, "let": True}
     who_text = unitpath.label(svc) if svc else tr("a container ({c})", c=w.get("container"))
     return True, tr("{who} tried to run a file from a writable place ({zone})", who=who_text,
                     zone=zone.get("name") or "?"), w
@@ -711,7 +748,7 @@ def _decide_session(path: str, pid: int, zone: dict, policy: Policy, w: dict, di
             _cgroup_id(m.group(1)) in kernel_cgroups:
         return False, "", {**w, "kernel": True}
     if policy.allowed(path, None, digest, uid=uid):
-        return False, "", w
+        return False, "", {**w, "let": True}
     return True, tr("account {uid} (no administration) tried to run a file from a writable place ({zone})",
                     uid=uid, zone=zone.get("name") or "?"), w
 
@@ -807,10 +844,10 @@ class _FileHandle(ctypes.Structure):
                 ("f_handle", ctypes.c_ubyte * MAX_HANDLE_SZ)]
 
 
-def _subdirs_wide(tops: list[str], limit: int, scan: int | None = None):
+def _subdirs_wide(tops: list[str], limit: int, scan: int | None = None, unread: list | None = None):
     """(directorios, cuentas, vistos): por anchura y repartido entre raíces, hasta `limit` (todas las raíces y su primer
     nivel antes de bajar: llenar una de directorios no deja las otras sin marca). Sigue contando hasta `scan` para saber
-    de quién son los que quedan fuera (collections.Counter por uid)."""
+    de quién son los que quedan fuera (collections.Counter por uid). `unread`: las que no se pudieron mirar."""
     out, owners, total = [], collections.Counter(), 0
     queue = collections.deque(t for t in tops if os.path.isdir(t) and not os.path.islink(t))
     scan = limit if scan is None else max(limit, scan)
@@ -828,8 +865,11 @@ def _subdirs_wide(tops: list[str], limit: int, scan: int | None = None):
                             owners[e.stat(follow_symlinks=False).st_uid] += 1
                     except OSError:
                         continue
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):   # se fue entre medias
             continue
+        except OSError as err:
+            if unread is not None:
+                unread.append((d, err))
     return out, owners, total + len(queue)
 
 
@@ -1220,6 +1260,7 @@ class Gate:
         self.unlimited = False         # los grupos con FAN_UNLIMITED_MARKS
         self.dir_handles: dict[bytes, str] = {}   # los directorios marcados, por su handle (los que salen, se desmarcan)
         self.top_fds: dict[str, int] = {}         # un descriptor de cada raíz, para abrir por handle
+        self.dirs_unread: dict | None = None      # carpetas que el repaso no pudo mirar: cuántas, la primera y por qué
         self.dirs_capped: dict | None = None      # el tope de marcas agotado: cuántos, y la cuenta que más tiene
         self.dirs_capped_at = 0.0
         self.bpf = None                # backend bpf-lsm (bpflsm.Enforcer) si está activo
@@ -1497,7 +1538,7 @@ class Gate:
 
     # marcas
     def _not_marked(self, path, why: str) -> None:
-        line = f"{path}: {why}"
+        line = f"{_short(str(path))}: {why}"
         if len(self.failed) < 50 and line not in self.failed:
             self.failed.append(line)
 
@@ -1510,7 +1551,7 @@ class Gate:
         except Exception as _err:  # noqa: BLE001 - una ruta no para el repaso de las otras
             vitals.swallowed("gate.Gate._each", _err)
             self.counts["path_errors"] += 1
-            self._not_marked(path, type(_err).__name__)
+            self._not_marked(path, _what_failed(_err))
 
     def _mark(self, flags: int, mask: int, path: str) -> bool:
         """La ruta, en los bytes del sistema de ficheros (os.fsencode): un nombre no tiene por qué ser UTF-8."""
@@ -2097,32 +2138,56 @@ class Gate:
         creerlo ya marcado). Lo marcado antes que ya no cuelga de una raíz (movido fuera) se desmarca, por su handle.
         Pasado el tope, lo que queda sin marca se dice (aviso alto) con la cuenta que más directorios tiene."""
         n, cap = 0, self.dir_cap()
-        dirs, owners, total = _subdirs_wide(self.tops, cap, scan=2 * cap)
+        unread: list = []
+        dirs, owners, total = _subdirs_wide(self.tops, cap, scan=2 * cap, unread=unread)
+        told = {d for d, _err in unread}
         seen: dict[bytes, str] = {}
         for d in dirs:
             with self._each(d):
+                raw = os.fsencode(d)
                 try:
                     st = os.stat(d)
-                except OSError:
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as err:
+                    if d not in told:
+                        unread.append((d, err))
                     continue
                 if self._mark(0, FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD, d):
                     self.zones.setdefault(st.st_dev, {"kind": "dir", "name": next(
                         (t for t in self.tops if d == t or d.startswith(t.rstrip("/") + "/")), "?"), "path": d})
                     if self.dirwatch_fd >= 0:   # sus subdirectorios nuevos, en cuanto aparezcan
-                        self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_ADD, FAN_CREATE | FAN_ONDIR, AT_FDCWD,
-                                                os.fsencode(d))
-                    h = self._handle(AT_FDCWD, os.fsencode(d), 0)
+                        self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_ADD, FAN_CREATE | FAN_ONDIR, AT_FDCWD, raw)
+                    h = self._handle(AT_FDCWD, raw, 0)
                     if h:
                         seen[h] = d
                     n += 1
-        for h in [h for h in getattr(self, "dir_handles", {}) if h not in seen]:   # ya no cuelga de una raíz
-            self._unmark_handle(h)
+        for h in [h for h in getattr(self, "dir_handles", {}) if h not in seen]:
+            if unread and self._still_inside(h):   # marcada al nacer, en lo que hoy no se pudo recorrer: se queda
+                seen[h] = "+"
+                n += 1
+            else:   # ya no cuelga de una raíz
+                self._unmark_handle(h)
+        self.dirs_unread = {"n": len(unread), "first": _short(unread[0][0]), "why": _what_failed(unread[0][1])} if unread else None
         self.dir_handles = seen
         self.dir_marks = n
         self.last_walk = time.monotonic()
         self.rewalk_due = False
         self._dirs_capped(total, cap, owners)
         return n
+
+    def _still_inside(self, h: bytes) -> bool:
+        """¿Sigue bajo una raíz esa carpeta marcada? La que está tan honda que su ruta no cabe en una lectura, sí."""
+        fd = self._open_handle(h)
+        if fd < 0:
+            return False
+        try:
+            path = _fd_path(fd)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+        return any(path == t or path.startswith(t.rstrip("/") + "/") for t in self.tops)
 
     def _dirs_capped(self, total: int, cap: int, owners) -> None:
         if total <= cap:
@@ -2207,7 +2272,10 @@ class Gate:
                 continue   # ya no está, o no es un directorio
             finally:
                 os.close(pfd)
-            ok = self._mark_tree_fd(cfd) and ok
+            done = False
+            with self._each(name):
+                done = self._mark_tree_fd(cfd)
+            ok = done and ok
         return ok
 
     def _mark_tree_fd(self, fd: int) -> bool:
@@ -2635,6 +2703,10 @@ def cover_lines(c: dict, marks: int = 0) -> list[str]:
     if cap:
         out.append(tr("  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}", seen=cap.get("seen"),
                       who=_uid_name(cap.get("uid")) or cap.get("uid"), n=cap.get("n")))
+    lost = c.get("unread") or {}
+    if lost and rest:
+        out.append(tr("  ⚠ not looked at {n} directories (the first: {path}, {why})", n=lost.get("n"),
+                      path=printable(str(lost.get("first"))), why=lost.get("why")))
     if "/tmp" in rest:
         out.append(tr("  proposal       make /tmp a tmpfs (sudo systemctl enable --now tmp.mount, then restart): Arx "
                       "watches it whole"))
@@ -2836,6 +2908,11 @@ def _fd_path(efd: int) -> str:
     return os.readlink(f"/proc/self/fd/{efd}")
 
 
+def _short(path: str) -> str:
+    """Para el estado: lo largo de una ruta lo pone quien la hace."""
+    return path if len(path) <= 300 else f"{path[:200]}…{path[-60:]}"
+
+
 def _path_anyhow(efd: int) -> str:
     """Su ruta o, si no se puede leer (una de más de PATH_MAX), qué fichero es: `inode:<mayor>:<menor>:<número>`."""
     try:
@@ -2849,7 +2926,7 @@ def _path_anyhow(efd: int) -> str:
 
 
 def _why_unknown(err: BaseException) -> str:
-    return tr("it could not be decided ({what})", what=_what_failed(err))
+    return tr("Arx could not decide about it ({what})", what=_what_failed(err))
 
 
 def _what_failed(err: BaseException) -> str:
@@ -3058,7 +3135,7 @@ def _save_status(g: Gate) -> None:
     if config.disk_resting():
         return
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), tuple(sorted(g.counts.items())),
-           len(g.failed), len(getattr(g.authorship, "failed", ())),
+           len(g.failed), len(getattr(g.authorship, "failed", ())), (getattr(g, "dirs_unread", None) or {}).get("n"),
            bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
@@ -3098,7 +3175,7 @@ def _save_status(g: Gate) -> None:
                       "kernel_roots": sorted(getattr(g.bpf, "roots", None) or {}) if g.bpf is not None else [],
                       "kernel_out": dict(getattr(g, "bpf_roots_out", None) or {}), "tops": list(g.tops),
                       "marks": g.dir_marks, "cap": g.dir_cap(), "unlimited": bool(getattr(g, "unlimited", False)),
-                      "capped": getattr(g, "dirs_capped", None)}})
+                      "capped": getattr(g, "dirs_capped", None), "unread": getattr(g, "dirs_unread", None)}})
         if getattr(g, "apart", None) is not None:
             st["apart"] = g.apart.dump()
 

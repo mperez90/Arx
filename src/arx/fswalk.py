@@ -9,9 +9,10 @@ import collections
 import os
 
 
-def walk(top: str, limit: int):
+def walk(top: str, limit: int, unreadable: list | None = None):
     """(carpeta, None) por cada una de `top` hacia abajo (como mucho `limit`), por niveles y sin seguir enlaces, y (carpeta,
-    entrada) por lo demás que tiene."""
+    entrada) por lo demás que tiene. `unreadable`: aquí van las que no se pudieron mirar (una de más de PATH_MAX, un error
+    del disco), con su error; las que ya no están, no."""
     pending, n = collections.deque([top]), 0
     while pending:
         d = pending.popleft()
@@ -28,5 +29,8 @@ def walk(top: str, limit: int):
                         yield d, e
                     elif n + len(pending) < limit:
                         pending.append(e.path)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        except OSError as err:
+            if unreadable is not None:
+                unreadable.append((d, err))

@@ -4211,8 +4211,10 @@ ES = {
         '⚠ gate: {where} intentó ejecutar {what}; el gate nunca lanza procesos',
     '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
         '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
-    'it could not be decided ({what})':
-        'no se pudo decidir ({what})',
+    'Arx could not decide about it ({what})':
+        'Arx no pudo decidir sobre ello ({what})',
+    '  ⚠ not looked at {n} directories (the first: {path}, {why})':
+        '  ⚠ sin mirar    {n} directorios (el primero: {path}, {why})',
     'blocked before it ran, because Arx could not decide about it: {who} tried to run {path}':
         'bloqueado antes de ejecutarse, porque Arx no pudo decidir sobre ello: {who} intentó ejecutar {path}',
     '{who} opened {path} with {exe}, and Arx could not read who it was in full':

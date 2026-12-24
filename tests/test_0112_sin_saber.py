@@ -126,7 +126,7 @@ class WhatIsNotKnownDoesNotRun(Base):
             before = self.g.counts["unknown"], self.g.counts[action]
             allowed, row = self.run_one(pid)
             self.assertEqual((allowed, row["action"], row["who"]["rule"], row["why"]),
-                             (runs, action, "unknown", f"no se pudo decidir ({what})"))
+                             (runs, action, "unknown", f"Arx no pudo decidir sobre ello ({what})"))
             self.assertEqual((self.g.counts["unknown"], self.g.counts[action]), (before[0] + 1, before[1] + 1))
             if path:
                 self.assertRegex(row["path"], path)
@@ -156,8 +156,87 @@ class WhatIsNotKnownDoesNotRun(Base):
             self.check("hash")
         with self.assertRaises(gate.Unknown):
             self.g.policy.sha256(1 << 30)            # ni se puede mirar
-        with mock.patch.object(gate, "HASH_S", -1.0), mock.patch.object(gate.os, "pread", lambda fd, n, off: b"x"):
+        with self.slow():
             self.check("hash")           # el fichero no se acaba de leer en su plazo
+
+    @contextlib.contextmanager
+    def slow(self):
+        """Cada lectura da un byte, y con la primera ya se pasó el plazo."""
+        real, self.reads = os.pread, []
+        with mock.patch.object(gate, "HASH_S", -1.0), \
+                mock.patch.object(gate.os, "pread", lambda fd, n, off: self.reads.append(off) or real(fd, 1, off)):
+            yield
+
+    def test_only_when_the_digest_makes_a_difference(self):
+        self.g.policy.deny_sha256 = {"0" * 64}
+        self.service(7)
+        with self.slow():
+            allowed, row = self.run_one()                      # se niega por donde está: la huella no hace falta
+            self.assertEqual((allowed, row["who"]["rule"], row["action"]), (False, "unread", "denied"))
+            self.assertIn("sitio escribible", row["why"])
+            self.assertEqual(self.reads, [0])                  # y se intentó una vez
+            for rule in ({"unit": "web.service", "path": self.path}, {"path": self.path}):
+                self.g.policy.allow = [rule]                   # lo que permitiste corre
+                self.assertEqual(self.run_one(), (True, None))
+            self.session(9, 1001)
+            self.g.policy.allow = [{"uid": 1001, "path": self.path}]
+            self.assertEqual(self.run_one(9), (True, None))
+            self.g.policy.allow = []
+            self.g.policy.learned = {(WEB, gate.shape(self.path))}
+            self.assertEqual(self.run_one(), (True, None))
+            self.g.policy.learned = set()
+            self.g.apart = gate.Apart({"week": obstime.mark(0), "done": 0})
+            self.service(7, "web.slice/app.service")           # en su primera semana correría: ahí sí hace falta
+            self.assertFalse(self.run_one()[0])
+        self.assertFalse(self.g.counts["unknown"])
+
+    def test_a_rule_by_digest_needs_it(self):
+        self.service(7)
+        digest = gate.hashlib.sha256(b"\x7fELF" + bytes(100)).hexdigest()
+        rule = {"unit": "web.service", "sha256": digest}
+        self.g.policy.allow = [rule]
+        with self.slow():
+            self.check("hash")
+            self.g.policy.deny_sha256 = {"0" * 64}             # y para las dos cosas se lee una vez
+            self.reads.clear()
+            self.assertEqual((self.run_one()[1]["who"]["rule"], self.reads), ("unknown", [0]))
+            self.g.policy.deny_sha256 = set()
+            self.g.policy.allow = [rule, {"path": self.path}]  # lo permite otra que no la necesita
+            self.assertEqual(self.run_one(), (True, None))
+            self.g.policy.allow = [{**rule, "path": "/otro"}]  # no es de este fichero: ni se lee
+            self.reads.clear()
+            self.assertEqual((self.run_one()[1]["who"].get("rule"), self.reads), (None, []))
+        self.g.policy.allow = [rule]
+        self.assertEqual(self.run_one(), (True, None))
+
+    def test_the_next_time_it_goes_on_where_it_was(self):
+        os.utime(self.f)
+        st = os.fstat(self.efd)
+        later = st.st_ctime_ns + 10 * gate.statsig.RACY_NS
+        with mock.patch.object(gate.statsig, "_clock", lambda: later), self.slow():
+            for i in range(103):
+                with self.assertRaises(gate.Unknown):
+                    self.g.policy.sha256(self.efd)
+            self.assertEqual(self.g.policy.sha256(self.efd), gate.hashlib.sha256(b"\x7fELF" + bytes(100)).hexdigest())
+            self.assertEqual((self.reads, len(self.g.policy._halfway)), (list(range(104)), 0))
+            self.reads.clear()
+            self.assertTrue(self.g.policy.sha256(self.efd))
+            self.assertEqual(self.reads, [])
+        self.g.policy._hashes.clear()
+        with mock.patch.object(gate.statsig, "_clock", lambda: st.st_ctime_ns), self.slow():      # recién cambiado: de cero
+            for _ in range(2):
+                self.assertRaises(gate.Unknown, self.g.policy.sha256, self.efd)
+            self.assertEqual((self.reads, len(self.g.policy._halfway)), ([0, 0], 0))
+
+    def test_not_if_it_changed_and_not_without_end(self):
+        clock = [0]
+        with mock.patch.object(gate.statsig, "_clock", lambda: clock[0]), mock.patch.object(gate, "HALFWAY_MAX", 2), self.slow():
+            for i in range(4):
+                with open(self.f, "ab") as f:
+                    f.write(b"x")
+                clock[0] = os.fstat(self.efd).st_ctime_ns + 10 * gate.statsig.RACY_NS
+                self.assertRaises(gate.Unknown, self.g.policy.sha256, self.efd)
+            self.assertEqual((self.reads, len(self.g.policy._halfway)), ([0] * 4, 2))
 
     def test_the_digest_of_a_file_that_is_read_in_time(self):
         with mock.patch.object(gate, "HASH_S", -1.0):      # de una sola lectura: ya se sabe
@@ -321,7 +400,7 @@ class AnEventThatCouldNotBeHandled(Base):
         keys = ("action", "event", "path", "exe", "start", "why")
         self.assertEqual([(*(r[k] for k in keys), r["who"]["unit"]) for r in self.g.queue],
                          [("denied", "exec", "/dev/shm/x", "/usr/bin/web", 555,
-                           "no se pudo decidir (RuntimeError)", "web.service")] * 2)
+                           "Arx no pudo decidir sobre ello (RuntimeError)", "web.service")] * 2)
         self.assertEqual((self.g.counts["errors"], self.g.counts["denied"], len(self.g.denies)), (2, 2, 2))
         self.assertEqual(self.events((gate.FAN_OPEN_EXEC_PERM, 7)), [False])      # y el siguiente se decide
 
@@ -394,7 +473,7 @@ class WhoOpensASensitiveFile(Base):
         self.assertFalse(self.g.files)
         row = self.g.queue.pop()
         self.assertEqual((row["action"], row["path"], row["exe"], row["pid"], row["why"]),
-                         ("untreated", "/etc/shadow", "/opt/x", 7, "no se pudo decidir (cgroup)"))
+                         ("untreated", "/etc/shadow", "/opt/x", 7, "Arx no pudo decidir sobre ello (cgroup)"))
         self.assertEqual((self.g.counts["errors"], self.g.pending_since), (1, 0.0))
         self.here = False                                      # se fue mientras se miraba
         self.open_it()
@@ -483,9 +562,17 @@ class TheLayerOfAContainer(Base):
                 self.assertEqual(self.runs(top + inside), (True, None))
             if top:
                 for out in ("/opt/x", "/usr/lib/x/merged/bin/sh"):
-                    self.assertEqual(self.runs(out)[1]["why"], "no se pudo decidir (layer)")
+                    self.assertEqual(self.runs(out)[1]["why"], "Arx no pudo decidir sobre ello (layer)")
                 self.g.counts.clear()
         self.assertFalse(self.g.counts["unknown"])
+
+    def test_what_you_allowed_runs(self):
+        self.g.policy.allow = [{"path": "/opt/x"}]
+        self.assertEqual(self.runs("/opt/x"), (True, None))
+        self.g.policy.deny_sha256 = {"0" * 64}
+        with mock.patch.object(gate.os, "pread", side_effect=OSError(errno.EIO, "x")):
+            self.assertEqual(self.runs("/opt/x"), (True, None))
+            self.assertEqual(self.runs("/bin/sh")[1]["who"]["rule"], "unknown")    # lo de la imagen, si se sabe qué es
 
     def test_a_file_that_was_taken_away_did_not_come_in_the_image(self):
         self.assertFalse(self.runs("/opt/z (deleted)")[0])
@@ -504,7 +591,7 @@ class TheLayerOfAContainer(Base):
             with mock.patch.object(containers.os, "open", opens):
                 self.assertEqual(containers.drifted("/bin/sh", self.upper), False if known else None)
                 allowed, row = self.runs("/bin/sh")
-            self.assertEqual((allowed, (row or {}).get("why")), (known, None if known else "no se pudo decidir (layer)"))
+            self.assertEqual((allowed, (row or {}).get("why")), (known, None if known else "Arx no pudo decidir sobre ello (layer)"))
         with mock.patch.object(containers.os, "stat", side_effect=OSError(errno.EIO, "x")):
             self.assertIsNone(containers.drifted("/opt/x", self.upper))
         self.assertIsNone(containers.drifted("/bin/sh", self.upper + "/no-esta"))      # sin la capa no se sabe nada
