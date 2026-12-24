@@ -36,7 +36,9 @@ def _escape(ch: str) -> str:
         return "\\\\"
     if ch.isprintable():
         return ch
-    if 0xD800 <= o <= 0xDFFF:   # un sustituto que no viene de un byte (no se puede escribir en UTF-8)
+    if 0xD800 <= o <= 0xDFFF or 0x80 <= o <= 0xFF:
+        # un sustituto que no viene de un byte, y los no imprimibles de U+0080 a U+00FF (U+00A0, U+00AD…): «\u00NN»,
+        # que «\xNN» es solo de un byte suelto
         return f"\\u{o:04x}"
     return ch.encode("unicode_escape").decode("ascii")
 

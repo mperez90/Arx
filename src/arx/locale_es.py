@@ -5419,6 +5419,8 @@ ES = {
         'nada cabe en el presupuesto de copias ({gb} GB)',
     '{n} file(s) left out (budget, size or count)':
         '{n} fichero(s) fuera (presupuesto, tamaño o número)',
+    "{n} folder(s) not walked (too many or unreadable): what is inside them is not in this version":
+        "{n} carpeta(s) sin recorrer (demasiadas o ilegibles): lo que tienen dentro no está en esta versión",
     'the encryptor is still running: contain it first (arx authorize) or stop it':
         'el cifrador sigue en marcha: contenlo primero (arx authorize) o páralo',
     'this incident has no list of files to bring back':

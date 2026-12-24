@@ -206,9 +206,22 @@ class NoRecursionOverATree(unittest.TestCase):
             b[:] = [x for x in b if x != "x"]
         self.assertEqual(sorted(pruned), [".", "z"])
         self.assertEqual(len(list(fswalk.tree(d, limit=2))), 2, "con tope")
+        left = []
+        list(fswalk.tree(d, limit=2, left=left))
+        self.assertTrue(left, "lo que el tope dejó sin recorrer, se dice")
+        walked = [a for a, _b, _c in fswalk.tree(d, limit=2)]
+        for real in (d, os.path.join(d, "x"), os.path.join(d, "x", "y"), os.path.join(d, "z")):
+            self.assertTrue(real in walked or any(real == x or real.startswith(x + os.sep) for x in left), real)
         lost = []
         self.assertEqual(list(fswalk.tree(os.path.join(d, "no-esta"), unreadable=lost)), [])
-        self.assertEqual(lost, [os.path.join(d, "no-esta")], "lo que no se pudo listar, para contarlo")
+        self.assertEqual(lost, [], "la que ya no está, no")
+        closed = os.path.join(d, "cerrada")
+        os.makedirs(closed)
+        os.chmod(closed, 0)
+        self.addCleanup(os.chmod, closed, 0o700)
+        if os.geteuid() != 0:
+            self.assertEqual(list(fswalk.tree(closed, unreadable=lost)), [])
+            self.assertEqual([p for p, _e in lost], [closed], "la que no se pudo listar, con su error")
 
     def test_rmtree_does_not_follow_links(self):
         d, out = tempfile.mkdtemp(), tempfile.mkdtemp()
@@ -243,6 +256,14 @@ class ShownAndBytes(unittest.TestCase):
         self.assertTrue(fsname.same(back, b"x\xff\xfe"))
         self.assertTrue(fsname.same(back, WEIRD))
         self.assertFalse(fsname.same(WEIRD, "x\\xff\\xfe"))
+
+    def test_a_lone_byte_is_not_a_character(self):
+        """El byte suelto 0x80 y el carácter U+0080 no se enseñan igual (ni U+00A0, ni U+00AD)."""
+        for ch in ("\x80", "\xa0", "\xad"):
+            byte = os.fsdecode(ch.encode("latin-1"))
+            self.assertNotEqual(fsname.shown(byte), fsname.shown(ch), repr(ch))
+            self.assertNotEqual(redact.printable(byte), redact.printable(ch), repr(ch))
+        self.assertEqual(fsname.shown("\x80"), "\\u0080")
 
     def test_text_out(self):
         self.assertEqual(fsname.text_out(f"borrado {WEIRD}"), "borrado x\\xff\\xfe")
@@ -291,6 +312,8 @@ class WhatGoesOutDoesNotBreak(unittest.TestCase):
         out = redact.cut(f"ruta {WEIRD}", 100)
         out.encode("utf-8")
         self.assertIn("x\\xff\\xfe", out)
+        many = "\n".join("/srv/" + os.fsdecode(b"\xff" * 200) for _ in range(12))
+        self.assertLessEqual(len(redact.cut(many, 3900)), 3900, "el tope sigue siendo el tope (Telegram: 4096)")
         self.assertEqual(redact.printable(WEIRD), "x\\xff\\xfe")
 
     def test_the_terminal_and_the_journal(self):
@@ -310,6 +333,17 @@ class WhatGoesOutDoesNotBreak(unittest.TestCase):
                       if hasattr(canon, n))
             data = fn({"p": WEIRD})
             self.assertEqual(json.loads(data)["p"], WEIRD, canon.__name__)
+
+    def test_the_same_bytes_as_the_worker(self):
+        """El vector que lee también el Worker (tools/network-worker/test/canonical.test.mjs): un sustituto suelto sale
+        «\\udcXX» en minúsculas, como JSON.stringify, y la firma de un nodo vale en los dos lados."""
+        from arx import consensus, jury, sealbox
+        with open(os.path.join(HERE, "vectors", "canonical_json.json"), encoding="ascii") as f:
+            cases = json.load(f)["cases"]
+        self.assertTrue(any(0xD800 <= ord(ch) <= 0xDFFF for c in cases for ch in json.dumps(c["obj"], ensure_ascii=False)))
+        for c in cases:
+            for fn in (consensus.canonical, jury.canonical, sealbox._canon):
+                self.assertEqual(fn(c["obj"]).hex(), c["hex"], (c["why"], fn.__module__))
 
     def test_the_state_on_disk_keeps_every_byte(self):
         from arx import config

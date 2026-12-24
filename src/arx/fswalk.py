@@ -14,9 +14,10 @@ import collections
 import os
 
 
-def walk(top, limit: int):
-    """(carpeta, None) por cada carpeta de `top` hacia abajo (como mucho `limit`), por niveles y sin seguir enlaces, y
-    (carpeta, entrada de os.scandir) por lo demás que tiene. Sin recursión y sin guardar las entradas."""
+def walk(top: str, limit: int, unreadable: list | None = None):
+    """(carpeta, None) por cada una de `top` hacia abajo (como mucho `limit`), por niveles y sin seguir enlaces, y (carpeta,
+    entrada) por lo demás que tiene. `unreadable`: aquí van las que no se pudieron mirar (una de más de PATH_MAX, un error
+    del disco), con su error; las que ya no están, no."""
     pending, n = collections.deque([top]), 0
     while pending:
         d = pending.popleft()
@@ -33,18 +34,24 @@ def walk(top, limit: int):
                         yield d, e
                     elif n + len(pending) < limit:
                         pending.append(e.path)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
-
+        except OSError as err:
+            if unreadable is not None:
+                unreadable.append((d, err))
 
 TREE_MAX = 100_000      # carpetas por recorrido, si quien llama no pone otro tope
 
 
-def tree(top, limit: int = TREE_MAX, followlinks: bool = False, unreadable: list | None = None):
+def tree(top, limit: int = TREE_MAX, followlinks: bool = False, unreadable: list | None = None,
+         left: list | None = None):
     """Como os.walk(top, followlinks=…): (carpeta, [subcarpetas], [lo demás]) de arriba abajo, y quitar nombres de la
     lista de subcarpetas evita bajar por ellas. Sin recursión (ver walk), por niveles y como mucho `limit` carpetas. Como
-    os.walk, un enlace a una carpeta va entre las subcarpetas y, sin `followlinks`, no se baja por él. `unreadable`: las
-    carpetas que no se pudieron listar (una ruta de más de PATH_MAX, una que se fue), para quien tiene que contarlas."""
+    os.walk, un enlace a una carpeta va entre las subcarpetas y, sin `followlinks`, no se baja por él. `unreadable`, como
+    en walk: (carpeta, error) de las que no se pudieron listar (una de más de PATH_MAX, un error del disco); las que ya
+    no están, no.
+    `left`: las que el tope dejó sin recorrer (como va por niveles, lo más hondo): quien no puede quedarse a medias
+    sin decirlo (una copia) las cuenta."""
     pending, n = collections.deque([os.fspath(top)]), 0
     while pending and n < limit:
         d = pending.popleft()
@@ -62,9 +69,11 @@ def tree(top, limit: int = TREE_MAX, followlinks: bool = False, unreadable: list
                             links.add(e.name)
                     else:
                         files.append(e.name)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as err:
             if unreadable is not None:
-                unreadable.append(d)
+                unreadable.append((d, err))
             continue
         n += 1
         yield d, dirs, files
@@ -72,8 +81,12 @@ def tree(top, limit: int = TREE_MAX, followlinks: bool = False, unreadable: list
             if name in links:
                 continue
             if n + len(pending) >= limit:
-                break
+                if left is not None:
+                    left.append(os.path.join(d, name))
+                continue
             pending.append(os.path.join(d, name))
+    if left is not None:
+        left.extend(pending)   # las que el tope dejó en la cola
 
 
 def rmtree(top) -> bool:
@@ -90,13 +103,14 @@ def rmtree(top) -> bool:
     except OSError:
         return False
     dirs = []
-    for d, subdirs, files in tree(top, limit=10 ** 9):
-        dirs.append(d)
-        for name in files + [n for n in subdirs if os.path.islink(os.path.join(d, n))]:
-            try:
-                os.unlink(os.path.join(d, name))
-            except OSError:
-                pass
+    for d, e in walk(top, 1 << 62):          # entero: es un árbol de Arx
+        if e is None:
+            dirs.append(d)
+            continue
+        try:
+            os.unlink(e.path)                 # un enlace (también a una carpeta) se quita, no se sigue
+        except OSError:
+            pass
     for d in reversed(dirs):
         try:
             os.rmdir(d)
