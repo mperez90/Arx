@@ -657,6 +657,18 @@ class WhatSystemdStarted(unittest.TestCase):
         gate_run = PLAIN[:2] + ("gate", "run")
         self.assertFalse(self.ask(ran_as(gate_run, 4242), argv=gate_run))
 
+    def test_who_the_relay_is(self):
+        shown, other = [ran_as(PLAIN, 4242)], [None]
+        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 4242), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ExecStart": shown[0]}), \
+                mock.patch.object(selfprotect, "_arx_argv", lambda pid: list(PLAIN)), \
+                mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: other[0]):
+            self.assertEqual(selfprotect._relay_main(), 4242)
+            other[0] = "environment: PYTHONPATH"
+            self.assertIsNone(selfprotect._relay_main())
+            other[0], shown[0] = None, ran_as(("python3", "/usr/lib/arx/otra.py"), 4242)
+            self.assertIsNone(selfprotect._relay_main())
+
 
 class StartRelay(unittest.TestCase):
     """_start_relay: systemd-run (hasta READY) fuera de la transacción del apagado (M4), con el resumen del .pyz del
