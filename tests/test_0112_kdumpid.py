@@ -649,11 +649,15 @@ class Keeper(Case):
         k.__dict__.update(kw)
         return k
 
-    def secrets(self, anchors=True):
+    def secrets(self, anchors=True, created=True, pinned=True):
         got: dict = {}
-        s = mock.Mock(fds={"anchors": 5 if anchors else None})
+        s = mock.Mock(fds={"anchors": 5 if anchors else None}, created=created, pinned=pinned)
         s.anchors = lambda: dict(got)
-        s.anchor_put = lambda kind, aux, aid, at, digest, only=False: got.update({(kind, aux, aid): (at, digest)})
+
+        def put(kind, aux, aid, at, digest, only=False):
+            got.update({(kind, aux, aid): (at, digest)} if anchors else {})
+            return anchors
+        s.anchor_put = put
         return s
 
     def test_the_turn_of_this_boot_outlives_the_gate(self):
@@ -813,11 +817,18 @@ class Keeper(Case):
             self.assertTrue(made[0].stopped)
             self.assertEqual((k.kd, k.kd_ready), (None, False))
 
-    def test_the_gate_and_kdump_start_together(self):
-        """La ventana se pide a todos cuando el gate ya puede reconocer al de kdump; con un tope, y sin vuelta atrás."""
-        loaded, now = [False], [100.0]
+    def boot(self, now=100.0, sets=()):
+        """Un arranque del servidor: (¿hay kernel de volcado?, el reloj)."""
+        loaded, clock = [False], [now]
         self.patch(m, "crash_kernel", lambda: (loaded[0], True))
-        self.patch(selfprotect.time, "monotonic", lambda: now[0])
+        self.patch(selfprotect, "_boot_clock", lambda: clock[0])
+        self.patch(b, "secret_sets", lambda root=None: list(sets))
+        return loaded, clock
+
+    def test_the_gate_and_kdump_start_together(self):
+        """Para el de volcado, la ventana se pide cuando el gate ya puede reconocer al de kdump; con un tope, y sin vuelta
+        atrás."""
+        loaded, now = self.boot()
         k = self.keeper(kd=object())
         self.assertFalse(k._kexec_ready())                              # aún sin el conjunto fijado
         k.sec = self.secrets()
@@ -837,6 +848,76 @@ class Keeper(Case):
         k = self.keeper(kd=object(), sec=self.secrets())
         loaded[0] = True
         self.assertTrue(k._kexec_ready())                               # cargó antes que el gate: esa fue la vez
+        self.assertFalse(k.kdump_turn())
+
+    def test_the_wait_is_one_for_each_boot(self):
+        """El gate siguiente no empieza otra: sigue la que quede, contada desde el primero."""
+        _loaded, now = self.boot()
+        sec = self.secrets()
+        k = self.keeper(kd=object())
+        self.assertFalse(k._kexec_ready())
+        now[0] += 1
+        k.sec = sec
+        self.assertFalse(k._kexec_ready())
+        self.assertEqual(sec.anchors(), {(b.ANCHOR_KDUMP_WAIT, 0, 0): (100.0, bytes(32))})      # desde antes del conjunto
+        now[0] += 2
+        sec.created = False
+        self.assertFalse(self.keeper(kd=object(), sec=sec)._kexec_ready())
+        now[0] += 2
+        self.assertTrue(self.keeper(kd=object(), sec=sec)._kexec_ready())
+        now[0] = 99.0                                                    # apuntada para después de ahora: no es de aquí
+        k = self.keeper(kd=object(), sec=sec, kexec_since=100.0)
+        self.assertTrue(k._kexec_ready())
+
+    def test_a_later_gate_does_not_wait(self):
+        _loaded, now = self.boot(sets=["/sys/fs/bpf/arx-1"])
+        self.assertTrue(self.keeper(kd=object())._kexec_ready())         # otro gate dejó su conjunto
+        self.assertTrue(self.keeper(kd=object(), sec=self.secrets(created=False))._kexec_ready())   # y no lo apuntó
+        self.assertTrue(self.keeper(kd=object(), sec=self.secrets(anchors=False))._kexec_ready())
+        broken = self.secrets()
+        broken.anchors = mock.Mock(side_effect=OSError(1, "x"))
+        self.assertTrue(self.keeper(kd=object(), sec=broken, kdump_turn=lambda: True)._kexec_ready())
+
+    def test_without_a_pinned_set_only_when_the_server_starts(self):
+        for sec in (None, self.secrets(pinned=False)):
+            for at, ready in ((100.0, False), (selfprotect.KDUMP_BOOT_S, True)):
+                self.boot(now=at)
+                self.assertIs(self.keeper(kd=object(), sec=sec)._kexec_ready(), ready)
+        self.boot(now=selfprotect.KDUMP_BOOT_S)                           # con él, tarde lo que tarde en arrancar
+        self.assertFalse(self.keeper(kd=object(), sec=self.secrets())._kexec_ready())
+
+    def test_a_new_set_in_the_same_boot_keeps_it(self):
+        old = [{"set": "/a", "kind": kind, "aux": 0, "id": 0, "at": 50.0, "digest": bytes(32)}
+               for kind in (b.ANCHOR_KDUMP, b.ANCHOR_KDUMP_WAIT, b.ANCHOR_GATE_LEFT)]
+        for entries, kinds in ((old, {b.ANCHOR_KDUMP, b.ANCHOR_KDUMP_WAIT}), ([], set()), (None, {b.ANCHOR_KDUMP}),
+                               ([{**old[0], "set": "/new"}], set())):
+            self.boot()
+            sec = self.secrets()
+            sec.path = "/new"
+            k = self.keeper(sec=sec)
+            with mock.patch.object(b, "anchor_entries", lambda root=None, entries=entries: entries):
+                k._keep_kdump(["/a"])
+            self.assertEqual({key[0] for key in sec.anchors()}, kinds)
+            self.assertEqual(k.kdump_turn(), b.ANCHOR_KDUMP not in kinds)
+        with mock.patch.object(b, "anchor_entries", side_effect=AssertionError):
+            self.keeper(sec=sec)._keep_kdump([])
+
+    def test_the_gate_that_makes_the_set_carries_it(self):
+        self.boot(sets=["/a"])
+        new = self.secrets()
+        new.path = "/new"
+        k = self.keeper(_handover=None, _auth_recheck=None, totp_inode=(5, 42), accts={"accounts": {}})
+        k._me, k.creating = lambda: (1, 2), contextlib.nullcontext
+        k._load_held = k._record_set = lambda: None
+        k._set_files = lambda compute: None
+        entry = {"set": "/a", "kind": b.ANCHOR_KDUMP, "aux": 0, "id": 0, "at": 50.0, "digest": bytes(32)}
+        with mock.patch.object(b, "anchor_entries", lambda root=None: [entry]), \
+                mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
+                mock.patch.object(selfprotect, "_set_orphan", lambda p: "orphan"), \
+                mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
+                mock.patch.object(b.SecretGuard, "create", lambda me, pin=True: new):
+            k._establish_secrets()
+        self.assertIs(k.sec, new)
         self.assertFalse(k.kdump_turn())
 
 
