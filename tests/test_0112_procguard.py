@@ -58,7 +58,7 @@ class Programs(unittest.TestCase):
         roles = {u32(ARX): u32(bpflsm.ROLE_GUARD), u32(HELPER): u32(bpflsm.ROLE_CHILD)}
         vm = VM({PROTECT: HashMap(4, 4, roles), STATE: HashMap(4, 24, {u32(0): u64(self.window, 0, 0)}),
                  TRIES: self.tries, OWNERS: self.owners, KFILES: self.kfiles, DAEMONS: self.daemons}, pid=pid, now=NOW,
-                comm=b"tarea", uid=33)
+                comm=b"tarea-con-nombre", uid=33)
         vm.put(CTX, u64(*args))
         vm.put(TASK + self.off["tgid"], u32(pid))
         vm.put(TASK + self.off["mm"], u64(MM))
@@ -99,7 +99,7 @@ class SignalsFromFiles(Programs):
         self.owner(SHELL)
         self.send(9, pid=ARX)
         v = next(iter(self.tries.items.values()))
-        self.assertEqual(v[24:], u32(33, 33) + b"tarea".ljust(16, b"\0"))
+        self.assertEqual(v[24:], u32(33, 33) + b"tarea-con-nombr\0")
 
     def test_a_window_does_not_open_it(self):
         self.window = NOW * 9
@@ -143,7 +143,12 @@ class SignalsFromFiles(Programs):
                     return -errno.E2BIG
                 return super()._call(fn, r)
         self.tries.items[u32(bpflsm.TRIES_LOST)] = bytes(48)
+        _got, _told, vm = self.send(9)                             # este cabe
+        self.assertEqual((len(vm.items(TRIES)), vm.items(TRIES)[u32(bpflsm.TRIES_LOST)]), (2, bytes(48)))
+        self.tries.items.clear()
         with mock.patch(f"{__name__}.VM", Full):
+            self.assertEqual(self.send(9)[0], -errno.EPERM)        # ni esa cuenta está
+            self.tries.items[u32(bpflsm.TRIES_LOST)] = bytes(48)
             got, _told, vm = self.send(9)
         self.assertEqual(got, -errno.EPERM)
         self.assertEqual(vm.items(TRIES), {u32(bpflsm.TRIES_LOST): u64(1) + bytes(40)})
@@ -169,6 +174,8 @@ class Limits(Programs):
             self.assertEqual(self.ask(what, pid=HELPER, target=HELPER), (0, {}))
             self.assertEqual(self.ask(what, target=SHELL + 1), (0, {}))
             self.assertEqual(self.ask(what, pid=HELPER)[0], -errno.EPERM)      # un hijo, sobre el guardián
+            with mock.patch.object(bpflsm, "ROLE_CHILD", bpflsm.ROLE_WATCH):
+                self.assertEqual(self.ask(what, pid=HELPER, target=HELPER)[0], 0)      # el vigía del DNS, los suyos
 
     def test_with_a_window(self):
         self.window = NOW * 9
@@ -188,6 +195,12 @@ class Limits(Programs):
         self.assertEqual(self.ask("sched", mm=0), (0, {}))                     # un hilo del núcleo
         self.assertEqual(self.ask("sched")[0], -errno.EPERM)                   # sin registros que leer
 
+    def test_the_calls_that_write(self):
+        """write, writev, pwrite64, pwritev2, sendfile, splice y io_uring_enter, en las dos tablas de cada máquina."""
+        for machine, numbers in (("x86_64", {1, 20, 18, 328, 40, 275, 426, 4, 146, 181, 379, 187, 239, 313}),
+                                 ("aarch64", {64, 66, 68, 287, 71, 76, 426, 4, 146, 181, 393, 187, 239, 340})):
+            self.assertLessEqual(numbers, set(procguard.WRITES[machine]), machine)
+
     def test_the_calls_that_write_are_never_one_that_sets_the_scheduling(self):
         theirs = {"x86_64": {142, 144, 203, 314, 154, 156, 241, 351, 97, 34, 289}, "aarch64": {118, 119, 122, 274, 154,
                                                                                                156, 241, 380, 140}}
@@ -197,7 +210,7 @@ class Limits(Programs):
 
 class Files(Programs):
     def open(self, pid=SHELL, mode=bpflsm.FMODE_WRITE, magic=procguard.PROC_MAGIC, ino=77, of=ARX, name=b"oom_score_adj",
-             parent=2, exe=(5, 6), off=None):
+             parent=2, exe=(5, 6), off=None, unreadable=()):
         """Abre un fichero; `of`: de qué proceso es (None: de ninguno; 0: de uno que ya no está)."""
         off = off or self.off
         vm = self.vm(pid, FILE)
@@ -212,7 +225,10 @@ class Files(Programs):
         vm.put(INODE + OFF["proc_pid"] - OFF["proc_vfs"], u64(0 if of is None else PID))
         vm.put(PID + OFF["tasks"], u64(VICTIM + OFF["pid_links"] if of else 0))
         vm.put(VICTIM + OFF["tgid"], u32(of or 0))
-        vm.put(TASK + OFF["real_parent"], u64(PARENT))
+        # con pid->tasks vacío no hay tarea: lo que hubiera en esa dirección no se mira
+        vm.put(OFF["tgid"] - OFF["pid_links"] & (1 << 64) - 1, u32(ARX))
+        vm.unreadable = set(unreadable)
+        vm.put(TASK + OFF["real_parent"], u64(PARENT if parent else 0))
         vm.put(PARENT + OFF["tgid"], u32(parent))
         vm.put(MM + OFF["exe_file"], u64(EXE))
         vm.put(EXE + OFF["f_inode"], u64(EXE_INODE))
@@ -232,7 +248,10 @@ class Files(Programs):
         self.assertEqual(self.open(mode=1), (0, {}))            # leer
         self.assertEqual(self.open(of=SHELL + 1), (0, {}))
         self.assertEqual(self.open(of=0), (0, {}))
+        self.kfile(1, True, magic=0xEF53)
         self.assertEqual(self.open(magic=0xEF53), (0, {}))      # el mismo número en otro sistema de ficheros
+        for at in (INODE + OFF["proc_pid"] - OFF["proc_vfs"], PID + OFF["tasks"], VICTIM + OFF["tgid"], NAME):
+            self.assertEqual(self.open(unreadable=[at]), (0, {}), hex(at))
         self.window = NOW * 9
         self.assertEqual(self.open(), (0, {}))
 
@@ -269,6 +288,7 @@ class Files(Programs):
         ask = lambda **kw: self.open(magic=procguard.SYSFS_MAGIC, **kw)[0]  # noqa: E731
         self.assertEqual(ask(parent=1), 0)
         self.assertEqual(ask(parent=2), -errno.EPERM)                      # no lo lanzó pid 1
+        self.assertEqual(ask(parent=0), -errno.EPERM)
         self.assertEqual(ask(parent=1, exe=(5, 7)), -errno.EPERM)          # otro ejecutable
         self.assertEqual(self.open(of=None, ino=80, parent=1)[0], -errno.EPERM)      # sysrq-trigger no entra en eso
         for missing in ("exe_file", "real_parent", "s_dev"):
@@ -307,7 +327,7 @@ class Perf(Programs):
 class Fanotify(Programs):
     """Un árbol de directorios de mentira: cada dentry en DENTRY + n·0x1000, con su inodo 100 + n."""
 
-    def ask(self, depth, own=None, mask=0x10000, kind=0, pid=SHELL, dev=5, off=None):
+    def ask(self, depth, own=None, mask=0x10000, kind=0, pid=SHELL, dev=5, off=None, empty=None):
         """Una marca en algo que está `depth` niveles por debajo del inodo 100, que es el de Arx (salvo `own`)."""
         off = off or self.off
         vm = self.vm(pid, FILE, mask, 0xDEAD00000000 | kind)
@@ -317,7 +337,7 @@ class Fanotify(Programs):
         vm.put(SB + OFF["s_dev"], u32(dev))
         for n in range(depth + 1):
             d, ino = DENTRY + n * 0x1000, INODE + n * 0x1000
-            vm.put(d + OFF["d_inode"], u64(ino))
+            vm.put(d + OFF["d_inode"], u64(0 if n == empty else ino))
             vm.put(d + OFF["d_parent"], u64(d - 0x1000 if n else d))
             vm.put(ino + OFF["i_ino"], u64(100 + n))
             vm.put(ino + OFF["i_sb"], u64(SB))
@@ -333,6 +353,8 @@ class Fanotify(Programs):
         self.assertEqual(self.ask(1, mask=0xFFFFFFFF & ~procguard.PERMISSION), (0, {}))     # solo mirar
         self.assertEqual(self.ask(1, dev=6), (0, {}))
         self.assertEqual(self.ask(1, own={}), (0, {}))
+        for level in (0, 3):                                        # un nombre sin fichero
+            self.assertEqual(self.ask(3, empty=level), (0, {}), level)
         for pid in (1, ARX, HELPER):
             self.assertEqual(self.ask(0, pid=pid), (0, {}), pid)
         self.window = NOW * 9
@@ -345,6 +367,7 @@ class Fanotify(Programs):
         self.tries.items.clear()
         self.assertEqual(self.ask(0, kind=1, dev=6), (0, {}))
         self.assertEqual(self.ask(0, kind=1, mask=0x20), (0, {}))
+        self.assertEqual(self.ask(0, kind=1, empty=0), (0, {}))
 
 
 class Kernel:
@@ -446,6 +469,11 @@ class Loading(unittest.TestCase):
             g.guard_kernel_files(sysrq_allowed=True)
             self.assertEqual(items, {trigger: u32(1, 0), soft: u32(3, 0)})
             self.assertEqual((g.denies(1), g.status()["sysrq"]), (False, False))
+            inos["/sys/devices/system/memory/hard_offline_page"] = 12
+            g.guard_kernel_files(sysrq_allowed=True)            # las páginas de memoria, igual que siempre
+            self.assertEqual(items.pop(u64(12, procguard.SYSFS_MAGIC)), u32(2, 1))
+            g.kfiles.pop(u64(12, procguard.SYSFS_MAGIC))
+            del inos["/sys/devices/system/memory/hard_offline_page"]
             del inos["/sys/devices/system/memory/soft_offline_page"]
             g.guard_kernel_files()
             self.assertEqual(items, {trigger: u32(1, 1)})
@@ -500,7 +528,8 @@ class Loading(unittest.TestCase):
     def test_without_the_program_nothing_to_write(self):
         k, g = self.guard({**OFF, "files": None, "notify": None})
         g.guard_own(["/etc"])
-        g.guard_kernel_files()
+        with mock.patch.object(procguard.os, "stat", lambda *_a, **_k: types.SimpleNamespace(st_ino=9)):
+            g.guard_kernel_files()
         g.allow_daemons([b"a" * 16])
         self.assertEqual(k.maps[g.owners_fd]["items"], {})
         self.assertIsNone(g.status()["sysrq"])
@@ -560,6 +589,8 @@ class ThisServer(unittest.TestCase):
         new, passing, added = self.look(base, window=True)
         self.assertEqual((new["ha"], passing, added), (["sbd"], True, ["sbd"]))
         self.assertEqual(self.look(new, window=True), (new, True, []))
+        self.active["pacemaker"], self.ok["/usr/sbin/pacemakerd"] = "active", True
+        self.assertEqual(self.look(new, window=True)[0]["ha"], ["pacemaker", "sbd"])
 
     def test_what_is_in_the_base_stays_while_its_package_is_there(self):
         base = {"ha": ["pacemaker"], "at": 1}
@@ -908,6 +939,21 @@ class Places(unittest.TestCase):
             got = sorted(procguard.permission_holders(d), key=lambda h: h["pid"])
         self.assertEqual(got, [{"pid": 10, "comm": "p10"}, {"pid": 14, "comm": "p14"}])
         self.assertEqual(procguard.permission_holders("/no/hay"), [])
+
+
+class AThreadOfAnother(unittest.TestCase):
+    def test_it_is_read_from_its_own_process(self):
+        from arx.modules import hangguard
+        d = tempfile.mkdtemp(prefix="arx-hilo-")
+        self.addCleanup(shutil.rmtree, d, True)
+        os.mkdir(os.path.join(d, "41"))
+        for name, text in (("stat", "41 (a) b) D " + " ".join(["0"] * 10) + " 3 4 0 0\n"), ("wchan", "fanotify_handle_event"),
+                           ("stack", "[<0>] fanotify_handle_event+0x1\n")):
+            with open(os.path.join(d, "41", name), "w", encoding="ascii") as f:
+                f.write(text)
+        self.assertEqual(hangguard._task(41, d), {"state": "D", "cpu": 7, "wchan": "fanotify_handle_event",
+                                                  "stack": "[<0>] fanotify_handle_event+0x1\n"})
+        self.assertIsNone(hangguard._task(42, d))
 
 
 class Held(unittest.TestCase):

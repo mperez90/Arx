@@ -158,8 +158,8 @@ class WhatReachesTheGate(unittest.TestCase):
         return vm.run(bpflsm.sec_kill_program(self.OFF, {k: v for k, v in maps.items() if k not in without}))
 
     def note(self):
-        with mock.patch.object(bpflsm.time, "monotonic_ns", lambda: NOW + 2 * 10 ** 9), \
-                mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 0), \
+        with mock.patch.object(bpflsm.time, "monotonic_ns", lambda: NOW + 7 * 10 ** 9), \
+                mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 5 * 10 ** 9), \
                 mock.patch.object(bpflsm.time, "time", lambda: T):
             return bpflsm.killed_note(self.vm.maps[KILLED].items.get(bytes(4)))
 
@@ -223,6 +223,11 @@ class ReadingIt(unittest.TestCase):
             with mock.patch.object(bpflsm, "_elem", side_effect=[raw]):
                 self.assertIsNone(self.guard(killed=9).killed_by(GATE))
         self.assertIsNone(bpflsm.killed_note(b"corto"))
+        self.assertIsNone(bpflsm.killed_note(bytes(bpflsm.KILLED.size)))
+
+    def test_where_it_is_kept(self):
+        self.assertEqual(set(bpflsm.SEC_MAP_SPECS), set(bpflsm.SEC_MAPS) | set(bpflsm.SEC_OPTIONAL))
+        self.assertEqual(bpflsm.SEC_MAP_SPECS["killed"][:3], (4, bpflsm.KILLED.size, 1))
 
     def test_those_of_every_pinned_set(self):
         closed = []

@@ -1187,7 +1187,8 @@ class Told(unittest.TestCase):
         g = self.finding(sig=245, target=sysctlguard.OPENED + 1)
         self.assertEqual(g["sev"], "high")
         self.assertIn("abrir net.core.bpf_jit_enable para escribir", g["detail"])
-        self.assertNotEqual(f["fp_key"], g["fp_key"])
+        self.assertEqual(len({f["fp_key"], g["fp_key"], self.finding(sig=245, target=sysctlguard.OPENED)["fp_key"],
+                              self.finding(sig=245, target=0)["fp_key"]}), 4)
         f = self.finding(sig=244, target=2)
         self.assertEqual(f["sev"], "high")
         self.assertIn("kernel.sysrq", f["detail"])

@@ -2056,7 +2056,6 @@ def sec_kill_program(off: dict, m: dict) -> bytes:
         "passes", *(_killed_note(m["killed"]) if m.get("killed") is not None else []), ("ja", "allow"),
         "relay",
         *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS if sig not in HARMLESS_SIGNALS],
-        call(HELPER_PID_TGID), rsh_imm(0, 32), ("jeq_reg", 0, 8, "allow"),      # él mismo
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
         "no", *_sec_tail(m["tries"]),
     ])

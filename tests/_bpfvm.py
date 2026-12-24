@@ -50,14 +50,17 @@ class VM:
             pc += 1
             size = {0x79: 8, 0x61: 4, 0x69: 2, 0x71: 1}.get(op)
             if size:
+                self._there((r[s] + off) & M64)
                 r[d] = int.from_bytes(self.get((r[s] + off) & M64, size), "little")
             elif op == 0x18:
                 r[d] = (imm & 0xFFFFFFFF) | ((insns[pc][3] & 0xFFFFFFFF) << 32) if s == 0 else imm
                 pc += 1
             elif op in (0x63, 0x7B, 0x62, 0x7A):
                 n = 4 if op in (0x63, 0x62) else 8
+                self._there((r[d] + off) & M64)
                 self.put(r[d] + off, ((r[s] if op in (0x63, 0x7B) else imm) & ((1 << 8 * n) - 1)).to_bytes(n, "little"))
             elif op == 0xDB:
+                self._there((r[d] + off) & M64)
                 self.put(r[d] + off, ((int.from_bytes(self.get(r[d] + off, 8), "little") + r[s]) & M64).to_bytes(8, "little"))
             elif op & 7 == 7:
                 r[d] = self._alu(op, r[d], r[s], imm)
@@ -75,6 +78,12 @@ class VM:
             else:
                 raise AssertionError(f"op {op:#x}")
         raise AssertionError("bucle")
+
+    @staticmethod
+    def _there(at: int) -> None:
+        """Un puntero que puede ser nulo (lo de un mapa, un campo de una estructura) se mira antes de usarlo."""
+        if not 0x1000 <= at < 1 << 63:
+            raise AssertionError(f"dirección {at:#x}")
 
     @staticmethod
     def _alu(op: int, a: int, src: int, imm: int) -> int:

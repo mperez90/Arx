@@ -346,7 +346,7 @@ class SysctlGuard:
                 b._close_quiet(fd)
             self._drop_maps()
             self.sec, self.base, self.until, self.held, self.others = None, None, 0, None, {}
-            self.state, self.why, self._known, self._opened, self._told = "off", None, None, None, None
+            self.state, self.why, self._known, self._opened = "off", None, None, None
 
     def own_fds(self) -> list[int]:
         """Sin cerrojo: lo pide quien está creando otros objetos (Keeper.creating), y este los crea con el suyo tomado."""

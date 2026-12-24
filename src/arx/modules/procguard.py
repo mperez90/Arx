@@ -540,8 +540,7 @@ def permission_holders(proc: str = "/proc") -> list[dict]:
 def _asks(path: str) -> bool:
     try:
         with open(path, encoding="ascii", errors="replace", newline="\n") as f:
-            return any(int(word[5:], 16) & PERMISSION for line in f if line.startswith("fanotify ")
-                       for word in line.split() if word.startswith("mask:"))
+            return any(int(word[5:], 16) & PERMISSION for line in f for word in line.split() if word.startswith("mask:"))
     except (OSError, ValueError):
         return False
 
