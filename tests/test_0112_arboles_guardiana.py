@@ -50,7 +50,7 @@ OUTSIDE = {
     ("arx/modules/review.py", "_auto_updates_off", "os.unlink", "info['apt']"): "/etc/apt/apt.conf.d",
     ("arx/modules/review.py", "_unharden_unit", "os.unlink", "path"): "drop-ins de unidades que no son de Arx",
     ("arx/modules/review.py", "_unharden_unit", "os.rmdir", "os.path.dirname(path)"): "drop-ins de otras unidades",
-    ("arx/modules/smbprobe.py", "seccomp_ok", "shutil.rmtree", "d"): "un temporal fuera de Arx",
+    ("arx/modules/smbprobe.py", "seccomp_test", "shutil.rmtree", "d"): "un temporal fuera de Arx",
     ("arx/modules/landlock.py", "_remove", "os.unlink", "path"): "drop-ins de unidades que no son de Arx",
     ("arx/modules/landlock.py", "_remove", "os.rmdir", "d"): "drop-ins de unidades que no son de Arx",
     ("arx/modules/landlock.py", "_memfd", "os.unlink", "MEMFD_DROPIN"): "drop-in de systemd de otra unidad",

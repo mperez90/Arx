@@ -1631,6 +1631,13 @@ def conffiles_ok(pkg: str) -> bool | None:
     return False if st["version"] == rec.get("ver") else None
 
 
+def level(pkg: str) -> str | None:
+    """El nivel con que está sellado el paquete («signed», «launchpad», «tofu», «pending», «local», «mismatch»,
+    «accepted»…), o None si no lo está o el sello no vale."""
+    rec, valid = _judged(pkg)
+    return rec.get("lvl") if rec and valid else None
+
+
 def origin(pkg: str) -> str | None:
     """«signed» (verificado contra la firma), «local» (ningún índice firmado sirve esa versión), «mismatch» o None
     (sin verificar todavía, o con un sello que no es el del registro). Habla de la versión que juzgó: con otra instalada

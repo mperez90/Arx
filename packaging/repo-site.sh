@@ -26,7 +26,8 @@ printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>'
   '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.2.</p>' > "$OUT/index.html"
 python3 "$HERE/pgp.py" show "$OUT/arx-archive-keyring.asc" | tee "$OUT/FINGERPRINT.txt"
 if ls "$ALL"/*.json >/dev/null 2>&1; then
-  mkdir -p "$OUT/releases" && cp "$ALL"/* "$OUT/releases/"
+  mkdir -p "$OUT/releases"
+  cp "$ALL"/* "$OUT/releases/"
 fi
 if [ -n "$ARX_RELEASES" ]; then
   grep -q "^Arx-Releases: $ARX_RELEASES\$" "$OUT/apt/dists/stable/InRelease" \

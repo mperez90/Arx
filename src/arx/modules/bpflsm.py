@@ -47,14 +47,15 @@ BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN = 5, 17
 BPF_MAP_TYPE_HASH = 1
 BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
-BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY = 26, 24
+BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT = 26, 24, 25
 BPF_LSM_MAC = 27
 BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
+HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_CURRENT_TASK_BTF = 158
-UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
+UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
@@ -79,7 +80,12 @@ class BTF:
               12: lambda v: 0, 13: lambda v: 8 * v, 14: lambda v: 4, 15: lambda v: 12 * v, 16: lambda v: 0,
               17: lambda v: 4, 18: lambda v: 0, 19: lambda v: 12 * v}
 
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, str_base: int = 0, type_base: int = 0, base_strs: bytes | None = None):
+        """`str_base` y `type_base`: en el BTF de un módulo (dividido), dónde acaban los nombres y los tipos del núcleo
+        (los suyos siguen a esos). `base_strs`: los nombres del núcleo, que el módulo reutiliza (un miembro «root» o
+        «vfs_inode» lleva el nombre que ya estaba en vmlinux)."""
+        self.str_base, self.type_base = int(str_base), max(0, int(type_base) - 1)
+        self.base_strs = base_strs
         if len(data) < 24:
             raise ValueError("not BTF")
         magic, _ver, _flags, hdr_len, type_off, type_len, str_off, str_len = struct.unpack_from("<HBBIIIII", data, 0)
@@ -101,8 +107,16 @@ class BTF:
         self._by_name: dict[tuple[int, str], int] = {}
 
     def name(self, off: int) -> str:
-        end = self.strs.find(b"\0", off)
-        return self.strs[off:end if end >= 0 else None].decode("ascii", "replace")
+        strs = self.strs
+        if self.str_base:
+            if off < self.str_base:
+                if self.base_strs is None:
+                    return ""
+                strs = self.base_strs    # un nombre que ya tenía el núcleo
+            else:
+                off -= self.str_base
+        end = strs.find(b"\0", off)
+        return strs[off:end if end >= 0 else None].decode("ascii", "replace")
 
     def find(self, kind: int, name: str) -> int | None:
         if not self._by_name:
@@ -115,6 +129,11 @@ class BTF:
         """Desplazamiento en BYTES de un campo de un struct (entra en los struct y union anónimos)."""
         tid = self.find(self.KIND_STRUCT, struct_name)
         return None if tid is None else self._member_in(tid, field, 0, 0)
+
+    def size(self, name: str) -> int | None:
+        """Lo que ocupa, en bytes, un struct o un union."""
+        tid = self.find(self.KIND_STRUCT, name) or self.find(self.KIND_UNION, name)
+        return self.types[tid][3] if tid else None
 
     def _member_in(self, tid: int, field: str, base_bits: int, depth: int) -> int | None:
         if depth > 6:
@@ -136,6 +155,8 @@ class BTF:
 
     def _resolve(self, tid: int) -> int | None:
         for _ in range(10):
+            if self.type_base:
+                tid = tid - self.type_base if tid > self.type_base else 0   # un tipo del núcleo: no se recorre
             if tid <= 0 or tid >= len(self.types):
                 return None
             _n, kind, _v, size_type, _a, _f = self.types[tid]
@@ -149,12 +170,24 @@ class BTF:
 
 
 def offsets(btf: BTF) -> dict | None:
-    """Lo que el programa necesita de ESTE núcleo, o None si algo falta."""
+    """Lo que el programa necesita de ESTE núcleo, o None si algo falta. Además, si están, lo de subir por los
+    directorios hasta la raíz de una zona que no es un sistema de ficheros propio (`walk`: /tmp y /var/tmp en la raíz) y,
+    para distinguir sus subvolúmenes en btrfs, lo de btrfs_inode (`btrfs`)."""
     out = {"hook": btf.find(BTF.KIND_FUNC, HOOK),
            "file": btf.member("linux_binprm", "file"), "f_inode": btf.member("file", "f_inode"),
            "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
            "s_magic": btf.member("super_block", "s_magic"), "s_dev": btf.member("super_block", "s_dev")}
-    return out if all(v is not None for v in out.values()) else None
+    if not all(v is not None for v in out.values()):
+        return None
+    walk = {"f_path": btf.member("file", "f_path"), "path_dentry": btf.member("path", "dentry"),
+            "d_parent": btf.member("dentry", "d_parent"), "d_inode": btf.member("dentry", "d_inode")}
+    out["walk"] = walk if all(v is not None for v in walk.values()) else None
+    out["btrfs"] = None
+    if out["walk"] is not None and getattr(btf, "data", None):
+        from arx.modules import kshield
+        bt = kshield.btrfs_offsets(btf.data)
+        out["btrfs"] = bt if kshield._vt_subvol_ready(bt) else None
+    return out
 
 
 # ── ensamblador (el subconjunto que usa el programa) ─────────────────────────
@@ -204,6 +237,10 @@ def lsh_imm(dst, imm):
 
 def or_reg(dst, src):
     return insn(0x4F, dst, src)
+
+
+def lsh_reg(dst, src):
+    return insn(0x6F, dst, src)
 
 
 def rsh_imm(dst, imm):
@@ -286,7 +323,69 @@ def _beat_ok(hb_fd: int | None) -> list:
             ("jgt_reg", 0, 2, "allow")]
 
 
-def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None) -> bytes:
+ZONE_DEPTH = 32           # desenrollado (sin bucles acotados): los directorios que se suben buscando la raíz de una zona
+ZONE_LOOP_DEPTH = 1024    # con un bucle acotado: más de los que caben en una ruta normal (PATH_MAX); más, dentro y aviso
+ZONE_ROOTS_MAX = 64
+ZONE_DEEP_MAX = 1024
+ZONE_TMPFS, ZONE_ROOTS = 1, 2   # el valor de `zones`: un tmpfs entero, o un disco con raíces de zona (zroots)
+ZONE_MANY = 0xFFFFFFFF    # zroots: esa clave es de raíces de varios subvolúmenes de btrfs (las busca zsub)
+
+
+def _zone_level(off: dict, zroots_fd: int, zsub_fd: int | None, up: str) -> list:
+    """Un nivel de la subida: r7 = el dentry. Su (ino, s_dev) en zroots (en btrfs, del mismo subvolumen: btrfs_inode.root
+    ->anon_dev; una clave de varios, en zsub con s_dev | subvolumen << 32): a «zone»; si no, a `up`. La pila: [-56, -40)
+    la clave, -80 y -88 lo del subvolumen."""
+    w, bt = off["walk"], off.get("btrfs")
+    out = [ldx_dw(1, 7, w["d_inode"]), ("jeq_imm", 1, 0, up),
+           ldx_dw(2, 1, off["i_ino"]), stx_dw(10, 2, -56),
+           ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, up), ldx_w(2, 2, off["s_dev"]), stx_dw(10, 2, -48),
+           ld_map_fd(1, zroots_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
+           ("jeq_imm", 0, 0, up), ldx_w(2, 0, 4), ("jeq_imm", 2, 0, "zone")]   # sin subvolumen: es ella
+    if bt is not None:   # en btrfs: el inodo, de ese subvolumen
+        out += [stx_dw(10, 0, -80), ldx_dw(3, 7, w["d_inode"]), add_imm(3, bt["btrfs_root"] - bt["btrfs_vfs_inode"]),
+                st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
+                ldx_dw(3, 10, -88), ("jeq_imm", 3, 0, up), add_imm(3, bt["btrfs_anon_dev"]),
+                st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 4), call(HELPER_PROBE_READ_KERNEL),
+                ldx_dw(0, 10, -80), ldx_w(1, 10, -88), ldx_w(2, 0, 4), ("jeq_reg", 1, 2, "zone")]
+        if zsub_fd is not None:
+            out += [("jne32_imm", 2, ZONE_MANY - (1 << 32), up), stx_w(10, 1, -44),
+                    ld_map_fd(1, zsub_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
+                    ("jne_imm", 0, 0, "zone")]   # (la clave de cada nivel se vuelve a escribir entera)
+    return out
+
+
+def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | None = None, loop: bool = True) -> list:
+    """bprm->file en un disco con raíces de zona: sube por d_parent desde su dentry buscando la raíz de una zona
+    (_zone_level). La halla: a «zone». Llega a la raíz del sistema de ficheros: «allow». Con `loop`, un bucle acotado
+    (Linux 5.3+) de ZONE_LOOP_DEPTH niveles, más de los que caben en una ruta normal; sin él, desenrollado, ZONE_DEPTH.
+    Más hondo que el límite: dentro («zone»), y su inodo y su disco quedan en zdeep para el aviso."""
+    w = off["walk"]
+    out = [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ldx_dw(7, 2, w["f_path"] + w["path_dentry"]),
+           ("jeq_imm", 7, 0, "allow")]
+    if loop:
+        out += [mov_imm(9, 0),
+                "zw_loop", *_zone_level(off, zroots_fd, zsub_fd, "zw_up"),
+                "zw_up", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
+                mov_reg(7, 2), add_imm(9, 1), ("jgt_imm", 9, ZONE_LOOP_DEPTH - 1, "zw_deep"), ("ja", "zw_loop")]
+    else:
+        for i in range(ZONE_DEPTH):
+            out += [*_zone_level(off, zroots_fd, zsub_fd, f"zu{i}"),
+                    f"zu{i}", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
+                    mov_reg(7, 2)]
+    out += ["zw_deep"]
+    if zdeep_fd is not None:   # zdeep[inodo del fichero] = {s_dev | uid << 32, veces}
+        out += [ld_map_fd(1, zdeep_fd), mov_reg(2, 10), add_imm(2, -72), call(HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "zw_dnew"), mov_imm(1, 1), atomic_add_dw(0, 1, 8), ("ja", "zone"),
+                "zw_dnew", call(HELPER_UID_GID), stx_w(10, 0, -100), ldx_w(1, 10, -32), stx_w(10, 1, -104),
+                st_dw(10, -96, 1),
+                ld_map_fd(1, zdeep_fd), mov_reg(2, 10), add_imm(2, -72), mov_reg(3, 10), add_imm(3, -104),
+                mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE)]
+    return out + [("ja", "zone")]
+
+
+def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None,
+            zroots_fd: int | None = None, zsub_fd: int | None = None, zdeep_fd: int | None = None,
+            loop: bool = True) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -295,22 +394,37 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
     El cgroup que cuenta es el de la unidad (su ancestro de nivel 2, o 3 dentro de un slice), no el exacto del hilo:
     un servicio con subárbol delegado podía mover el hilo que ejecuta a un sub-cgroup (threaded, profundo o recién
     creado) que el mapa no tenía (revisión de seguridad de la fase 6). Moverse dentro de su subárbol no cambia el
-    ancestro."""
+    ancestro.
+
+    Con `zroots_fd` (y lo de `walk` en off): las zonas que no son un sistema de ficheros propio (/tmp y /var/tmp en la
+    raíz, los directorios que añadiste) por su raíz, subiendo por los directorios (_zone_walk): sin marcas por
+    directorio, sin tope y sin la carrera de un directorio recién creado."""
+    walk = zroots_fd is not None and off.get("walk") is not None
     return assemble([
         mov_reg(6, 1),
         ldx_dw(2, 6, 0),                       # bprm (primer argumento del gancho)
         ldx_dw(2, 2, off["file"]),             # bprm->file
         ldx_dw(2, 2, off["f_inode"]),          # file->f_inode
         ldx_dw(7, 2, off["i_ino"]),            # inode->i_ino (para decir qué fichero)
+        stx_dw(10, 7, -72),
         ldx_dw(2, 2, off["i_sb"]),             # inode->i_sb
         ldx_dw(3, 2, off["s_magic"]),          # sb->s_magic
-        ("jne_imm", 3, TMPFS_MAGIC, "allow"),
+        stx_dw(10, 3, -64),
         ldx_w(3, 2, off["s_dev"]),             # sb->s_dev (dev_t del núcleo)
         stx_w(10, 3, -32),
         ld_map_fd(1, zones_fd),
         mov_reg(2, 10), add_imm(2, -32),
         call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),            # un tmpfs que el gate no vigila
+        ("jeq_imm", 0, 0, "allow"),            # un disco que el gate no vigila
+        ldx_w(1, 0, 0),
+        ldx_dw(3, 10, -64),
+        ("jne_imm", 1, ZONE_TMPFS, "z_roots"),
+        ("jne_imm", 3, TMPFS_MAGIC, "allow"),  # un tmpfs entero
+        ("ja", "zone"),
+        "z_roots",
+        *(_zone_walk(off, zroots_fd, zsub_fd, zdeep_fd, loop) if walk else [("ja", "allow")]),   # ZONE_ROOTS
+        "zone",
+        ldx_dw(7, 10, -72),                    # el inodo del fichero, para decir cuál
         mov_imm(1, UNIT_LEVELS[0]),
         call(HELPER_ANCESTOR_CGROUP),
         mov_reg(8, 0),
@@ -665,32 +779,132 @@ class Enforcer:
         self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect", flags=BPF_F_RDONLY_PROG)
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
         self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones", flags=BPF_F_RDONLY_PROG)
-        self.hb_fd = -1
+        self.hb_fd = self.zroots_fd = self.zsub_fd = self.zdeep_fd = -1
+        self.walk_mode = None                     # "loop" (bucle acotado) o "unrolled" (desenrollado)
         self.mono_offset_ns = timens_monotonic_offset_ns()
         try:
             self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY, flags=BPF_F_RDONLY_PROG)
+            if self.off.get("walk") is not None:   # las zonas de la raíz, por su carpeta (sin marcas por directorio)
+                self.zroots_fd = map_create(16, 8, ZONE_ROOTS_MAX, b"arx_zroots", flags=BPF_F_RDONLY_PROG)
+                self.zsub_fd = map_create(16, 8, ZONE_ROOTS_MAX, b"arx_zsub", flags=BPF_F_RDONLY_PROG)
+                self.zdeep_fd = map_create(8, 16, ZONE_DEEP_MAX, b"arx_zdeep")
             self.beat()
-            self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd, self.zones_fd,
-                                                       self.hb_fd), self.off["hook"])
+            self.prog_fd, self.log = self._load()
             self.link_fd = attach(self.prog_fd)
         except BaseException:
-            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd, getattr(self, "prog_fd", -1)):
+            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd, self.zroots_fd, self.zsub_fd,
+                       self.zdeep_fd, getattr(self, "prog_fd", -1)):
                 if fd >= 0:
                     os.close(fd)
             raise
         self.pinned: str | None = None            # el conjunto protegido donde quedó fijado (gatepin)
         self.protected: dict[int, str] = {}       # cgroup id → unidad
         self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
+        self.root_devs: set[int] = set()          # los discos con raíces de zona (zroots)
+        self.roots: dict[str, bytes] = {}         # ruta → (ino, s_dev, subvolumen) de cada raíz de zona en el núcleo
+        self.roots_out: dict[str, str] = {}       # ruta → por qué no va al núcleo (la cubren las marcas de fanotify)
         self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
+
+    def _load(self):
+        """El programa con la subida en un bucle acotado; si el verificador de este núcleo no lo acepta, desenrollado."""
+        args = (self.off, self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd,
+                self.zroots_fd if self.zroots_fd >= 0 else None, self.zsub_fd if self.zsub_fd >= 0 else None,
+                self.zdeep_fd if self.zdeep_fd >= 0 else None)
+        if self.zroots_fd < 0:
+            return prog_load(program(*args), self.off["hook"])
+        try:
+            got = prog_load(program(*args, loop=True), self.off["hook"])
+            self.walk_mode = "loop"
+            return got
+        except BpfError as e:
+            self.loop_why = str(e)[:200]
+        got = prog_load(program(*args, loop=False), self.off["hook"])
+        self.walk_mode = "unrolled"
+        return got
+
+    def deep(self) -> list[dict]:
+        """Lo ejecutado más hondo que el límite en un disco con zona (contó como dentro): [{ino, dev, n}], una vez."""
+        out = []
+        if getattr(self, "zdeep_fd", -1) < 0:
+            return out
+        for k in list(map_items(self.zdeep_fd, 8, 16, ZONE_DEEP_MAX)):
+            try:
+                v = map_take(self.zdeep_fd, k, 16)
+            except OSError:
+                continue
+            dev, uid, n = struct.unpack("<IIQ", v[:16])
+            out.append({"ino": struct.unpack("<Q", k)[0], "dev": dev, "uid": uid, "n": n})
+        return out
+
+    @property
+    def walking(self) -> bool:
+        """¿Decide el núcleo también las zonas de la raíz, por su carpeta?"""
+        return getattr(self, "zroots_fd", -1) >= 0
 
     def set_zones(self, st_devs) -> None:
         """Los tmpfs que el gate vigila (su st_dev visto desde aquí, en orden de prioridad): al dev_t del núcleo."""
-        want = {kernel_dev(d) for d in list(st_devs)[:MAX_ZONES]}
-        for d in self.zones - want:
+        self.zones = {kernel_dev(d) for d in list(st_devs)[:MAX_ZONES]}
+        self._put_zone_devs()
+
+    def _put_zone_devs(self) -> None:
+        """`zones`: cada tmpfs vigilado entero (ZONE_TMPFS) y cada disco con raíces de zona (ZONE_ROOTS)."""
+        want = {d: ZONE_ROOTS for d in getattr(self, "root_devs", set())}
+        want.update({d: ZONE_TMPFS for d in self.zones})
+        had = getattr(self, "_zone_devs", {})
+        for d in set(had) - set(want):
             map_delete(self.zones_fd, struct.pack("<I", d))
-        for d in want - self.zones:
-            map_update(self.zones_fd, struct.pack("<I", d), struct.pack("<I", 1))
-        self.zones = want
+        for d, v in list(want.items())[:MAX_ZONES]:
+            if had.get(d) != v:
+                map_update(self.zones_fd, struct.pack("<I", d), struct.pack("<I", v))
+        self._zone_devs = want
+
+    def set_roots(self, paths, mountinfo: str | None = None) -> dict:
+        """Las zonas que no son un sistema de ficheros propio (/tmp y /var/tmp en la raíz, las que añadiste), por su
+        carpeta: (ino, s_dev del superbloque, subvolumen de btrfs). En btrfs sin lo de btrfs_inode en el BTF, no: valdría
+        en todos los subvolúmenes del disco (las cubre fanotify, y queda en `roots_out`). {ruta: por qué no}."""
+        if not self.walking:
+            return {p: "walk" for p in paths}
+        from arx.modules import kshield
+        ids, out = {}, {}
+        for path in list(paths)[:ZONE_ROOTS_MAX]:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+            except OSError as e:
+                out[path] = e.strerror or "open"
+                continue
+            try:
+                st = os.fstat(fd)
+                dev = kernel_dev_of(fd, st.st_dev)
+            finally:
+                os.close(fd)
+            sub = kshield.subvol_dev(path, st)
+            if sub and self.off.get("btrfs") is None:
+                out[path] = "btrfs"
+                continue
+            ids[path] = struct.pack("<QQQ", st.st_ino, dev, sub)
+        top, low = {}, {}
+        by: dict[bytes, list] = {}
+        for k in ids.values():
+            by.setdefault(k[:16], []).append(struct.unpack_from("<Q", k, 16)[0] & 0xFFFFFFFF)
+        for k, subs in by.items():
+            subs = sorted(set(subs))
+            if len(subs) == 1:
+                top[k] = struct.pack("<II", 1, subs[0])
+                continue
+            top[k] = struct.pack("<II", 1, ZONE_MANY)
+            ino, dev = struct.unpack("<QQ", k)
+            for sv in subs:
+                low[struct.pack("<QQ", ino, (dev & 0xFFFFFFFF) | (sv << 32))] = struct.pack("<II", 1, sv)
+        for fd, items in ((self.zroots_fd, top), (self.zsub_fd, low)):
+            for k in list(map_items(fd, 16, 8, ZONE_ROOTS_MAX)):
+                if k not in items:
+                    map_delete(fd, k)
+            for k, v in items.items():
+                map_update(fd, k, v)
+        self.roots, self.roots_out = ids, out
+        self.root_devs = {struct.unpack_from("<QQ", k)[1] & 0xFFFFFFFF for k in ids.values()}
+        self._put_zone_devs()
+        return out
 
     def protect(self, cgroups: dict[int, str]) -> None:
         """Deja en el mapa exactamente esos cgroups (id → unidad)."""
@@ -732,8 +946,12 @@ class Enforcer:
         pueden pedir por id, y el programa del conjunto (que sigue con el gate muerto, a diferencia de modguard) solo
         guarda lo que está en «ids» (V1). Lo negado con IDS_ANY_FD; la política, las zonas y el latido, para escribir
         solo el registrado (para leer no sirve de nada: BPF_F_RDONLY_PROG)."""
-        return {"g_denied": map_info(self.denied_fd)["id"], "g_protect": map_info(self.protect_fd)["id"],
-                "g_zones": map_info(self.zones_fd)["id"], "g_hb": map_info(self.hb_fd)["id"]}
+        out = {"g_denied": map_info(self.denied_fd)["id"], "g_protect": map_info(self.protect_fd)["id"],
+               "g_zones": map_info(self.zones_fd)["id"], "g_hb": map_info(self.hb_fd)["id"]}
+        if self.walking:
+            out.update(g_zroots=map_info(self.zroots_fd)["id"], g_zsub=map_info(self.zsub_fd)["id"],
+                       g_zdeep=map_info(self.zdeep_fd)["id"])
+        return out
 
     def pin_into(self, path: str) -> None:
         """0.1.2 (gatepin): fija el enlace (y lo negado) dentro del conjunto protegido de la autoprotección. Lo que
@@ -752,7 +970,8 @@ class Enforcer:
     def close(self) -> None:
         """Suelta los descriptores. Sin fijar, el enlace se suelta y el núcleo deja de preguntar al programa; fijado en
         el conjunto, sigue decidiendo mientras dure el latido o hasta que se quite el conjunto."""
-        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd"):
+        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd", "zroots_fd", "zsub_fd",
+                     "zdeep_fd"):
             fd = getattr(self, name, -1)
             if fd >= 0:
                 try:
@@ -777,7 +996,7 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # Lab B4 en Debian 13: `systemctl kill -s KILL arx` pasaba. systemd intenta el proceso principal (negado) y después
 # escribe en `cgroup.kill` de la unidad: ese SIGKILL lo manda el núcleo y no pasa por task_kill. Lo mismo congelar con
 # `cgroup.freeze`. El tercer programa (file_open) niega abrir para escribir esos dos ficheros de los cgroups de Arx (y de
-# system.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
+# su slice, arx.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
 # arrancar la unidad (negarlo podía dejar a Arx sin volver tras un fallo) y sacar a Arx de su cgroup se escribe en el
 # del destino.
 CGROUP2_MAGIC = 0x63677270
@@ -786,9 +1005,10 @@ FMODE_WRITE = 0x2
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
 # diferencia de kill y freeze (acciones), los topes son atributos que systemd escribe al crear el cgroup de la unidad
 # (antes de que el gate los anote) y vuelve a aplicar a una unidad en marcha (set-property, daemon-reload). Los de las
-# unidades de Arx (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado o con el
-# guardián colgado, como lo demás de Arx; cualquier otro, no. Los de los cgroups de encima (system.slice…,
-# ROLE_SLICE_LIMITS): pid 1 siempre (el administrador los cambia por systemd); el guardián y el gate, también. Con la
+# unidades de Arx y de su slice (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado
+# o con el guardián colgado, como lo demás de Arx; cualquier otro, no. Los de un cgroup de encima que no es de Arx
+# (system.slice, mientras una unidad instalada antes aún corre ahí; ROLE_SLICE_LIMITS): pid 1 siempre (el
+# administrador los cambia por systemd); el guardián y el gate, también. Con la
 # autoprotección puesta, el guardián quita los drop-ins ajenos (selfprotect.keep_units) y el guardián y el gate escriben
 # sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
@@ -984,7 +1204,7 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de los cgroups de encima (system.slice…)
+            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de un cgroup de encima que no es de Arx
             ("jne_imm", 3, 0, "allow"),
             # el gate, colgado (lleva GATE_STALE_NS sin decir que sigue vivo): su WatchdogSec lo mata y lo vuelve a
             # arrancar
@@ -1070,9 +1290,11 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 # el gate parado: el siguiente lo lee y avisa.
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
-             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock"}
+             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
+             "ioctl32": "bpf_lsm_file_ioctl_compat"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
-SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock")
+SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
+             "l_ioctl32")
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
@@ -1080,14 +1302,15 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
 # Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
-# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try). Un gate que adopta uno de
-# esquema menor pone sus programas encima (upgrade_programs)
-SET_SCHEMA = 4
+# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
+# file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl. Un gate que adopta uno de esquema menor pone sus
+# programas encima (upgrade_programs)
+SET_SCHEMA = 5
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
 #                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
 #                                                     reto y no atiende cuentas)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
@@ -1289,7 +1512,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # 0.1.2 · cgvista (rev-lanzamiento2, M1, pieza 3): montajes sobre el árbol de cgroups de Arx. El gate lee el árbol
 # desde un descriptor de su raíz sin cruzar montajes; además, el núcleo niega a quien no es Arx montar (mount,
 # move_mount) sobre un inodo de `files` (los directorios de las unidades de Arx y sus ficheros de control) o de `mnts`
-# (la raíz de cgroup2 y system.slice, que no van en `files`: ahí crean cgroups docker o kubelet con su driver
+# (la raíz de cgroup2 y arx.slice, que no van en `files`: ahí crean cgroups systemd, docker o kubelet con su driver
 # cgroupfs, y mkdir_program los negaría), con las reglas de pid 1, pero solo desde los espacios de montajes que
 # importan (`mntns`: el de pid 1 y los de las unidades de Arx, que lo reciben por propagación). systemd prepara cada
 # unidad (ProtectControlGroups=, ReadOnlyPaths=…) en un espacio de montajes nuevo, y lo de un contenedor va en el suyo:
@@ -1778,7 +2001,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"),
                 # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
                 ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
-                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
+                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"),
+                ("ioctl32", "l_ioctl32", sec_open_program, b"arx_sec_ioctl32"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
@@ -1969,7 +2193,7 @@ class SelfGuard:
             self.cgfiles[i] = role
 
     def protect_mounts(self, inodes: dict[int, int], namespaces) -> None:
-        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, system.slice) y
+        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, arx.slice) y
         esos espacios de montajes (los inodos de /proc/<pid>/ns/mnt) desde los que se mira."""
         if getattr(self, "mnts_fd", None) is None:
             return
@@ -2249,6 +2473,67 @@ def open_episodes(root: str | None = None) -> dict:
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
     return struct.pack("<IIQ", int(tgid), int(role), int(ticks))
+
+
+# ── ¿es Arx quien corre? (rev-deteccion10, 1): por identidad, no por cgroup ──────────────────────────────────────────
+# Estar en el cgroup de una unidad de Arx no hace a nadie Arx (S-N6). La identidad es el proceso: su tgid y el comienzo
+# de su líder en ticks, los del guardián y el gate verificados (selfprotect.arx_identity), nunca sus hijos. Cada
+# programa que la necesita lleva su propio mapa de identidades (clave ident_key, valor u32 a 1) y lo pone al día con
+# sync_ident; en el núcleo, current_ident deja la clave de quien corre y is_ident salta si está.
+IDENT_MAX = 16
+
+
+def ident_key(tgid: int, ticks: int) -> bytes:
+    """Clave de un mapa de identidades: tgid, relleno a 0 y el comienzo del líder en ticks (como /proc/<pid>/stat)."""
+    return struct.pack("<IIQ", int(tgid), 0, int(ticks))
+
+
+def current_ident(off: dict, at: int, task_btf: bool = False) -> list:
+    """Deja en [r10+at, +16) la clave de quien corre (ident_key): su tgid y el comienzo de su group_leader en ticks. Usa
+    r0-r3 y solo esos 16 bytes; si una lectura falla, el comienzo queda en 0 y no casa con nadie.
+
+    Con `task_btf` (bpf_get_current_task_btf, Linux 5.11+), las lecturas son cargas directas: el programa no pide
+    probe_read_kernel y carga igual en un núcleo que se lo niega a todos. Sin él, con probe_read_kernel (vale en todo
+    programa de traza o LSM; el puntero al líder pasa por [at+8])."""
+    out = [call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, at), st_w(10, at + 4, 0)]
+    if task_btf:
+        out += [call(HELPER_CURRENT_TASK_BTF),
+                ldx_dw(1, 0, off["group_leader"]),
+                ldx_dw(1, 1, off["start"])]            # su comienzo, en ns
+    else:
+        out += [call(HELPER_CURRENT_TASK),
+                mov_reg(3, 0), add_imm(3, off["group_leader"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = task->group_leader
+                ldx_dw(3, 10, at + 8), add_imm(3, off["start"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = su comienzo, en ns
+                ldx_dw(1, 10, at + 8)]
+    return [*out, div_imm(1, NSEC_PER_TICK), stx_dw(10, 1, at + 8)]
+
+
+def is_ident(fd: int, at: int, yes: str) -> list:
+    """Salta a `yes` si la clave de [r10+at] (current_ident) está en el mapa de identidades `fd`. Usa r0-r3."""
+    return [ld_map_fd(1, fd), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, yes)]
+
+
+def sync_ident(fd: int, want, have) -> set:
+    """Pone el mapa de identidades `fd` en `want` ({(tgid, ticks)}), sabiendo que tenía `have`. Devuelve lo que tiene
+    ahora: lo que no cupo o no se pudo poner, fuera; lo que no se pudo quitar, dentro."""
+    want = {(int(t), int(s)) for t, s in want}
+    now = set(have)
+    for t, s in now - want:
+        if map_delete(fd, ident_key(t, s)):
+            now.discard((t, s))
+    for t, s in sorted(want - now):
+        if len(now) >= IDENT_MAX:
+            break
+        try:
+            map_update(fd, ident_key(t, s), struct.pack("<I", 1))
+            now.add((t, s))
+        except (BpfError, OSError):
+            continue
+    return now
 
 
 def file_key(kdev: int, ino: int, gen: int = 0) -> bytes:
@@ -2546,6 +2831,7 @@ def set_dir_fd(path: str) -> int | None:
 
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
+    on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
 
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
@@ -2869,6 +3155,8 @@ class SecretGuard:
         for d, i, g in self.files - want:
             map_delete(self.fds["files"], file_key(d, i, g))
         self.files = want
+        if self.on_files is not None:
+            self.on_files()
 
     def _held(self) -> dict:
         """{clave: [dueño, (dispositivo, inodo) de su stat, ya en su ruta]}. Ni el tiempo ni que el fichero se quede sin

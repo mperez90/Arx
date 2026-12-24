@@ -265,7 +265,9 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
     meta, raw = got
     head, tail, total = raw[:meta["head"]], raw[meta["head"]:], int(meta["size"])
     digest = _Hex(meta.get("sha256") or "")   # sin huella entera (más de HASH_CAP): parcial, nunca «limpio»
-    data = head + b"\n" + tail if tail else head
+    # rev-cierre (B6): leído entero (la cola empieza donde acaba la cabeza), los mismos bytes del fichero, sin nada en
+    # medio; con un hueco entre cabeza y cola, un separador (un patrón no cruza lo que no se leyó)
+    data = head + tail if total == len(head) + len(tail) else head + b"\n" + tail
     ftype = file_type(head)
     entropy = shannon_entropy(head)
     text = data.decode("latin-1")  # 1 byte ↔ 1 char: regex/substr sobre binario también
@@ -292,12 +294,19 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         else:
             unchecked = tr("the vaccine rules could not be checked on this file")
             pending = True
+    yara_text = None
     if with_yara:   # W11: tus reglas YARA (solo en `arx scan`: el guardián no espera a un yara externo)
         from arx.modules import yara
         try:
-            hits += yara.hits(data, total, path)
+            yh = yara.hits(data, total, path)
+            hits += yh
         except yara.YaraError:
-            pass
+            yh = []
+        yara_text = yara.last_text() if yara.files() else None
+        if (yara.last().get("why") in ("killed", "timeout")) and not yh:
+            # rev-cierre (B5): un fichero que tumba o cuelga al programa yara es en sí una señal: sin veredicto
+            unchecked = unchecked or tr("the yara program died or ran out of time on this file: without its verdict, "
+                                        "this file is not declared clean")
     partial = total > len(head) + len(tail)
     verdict = _verdict(hits)
     reasons = [h["why"] for h in hits]
@@ -317,6 +326,7 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
         # Revisión L4 (A2): también cuando ya hay coincidencias; `rules_incomplete`: alguna no se pudo comprobar aquí
         **({"rules_pending": True} if unchecked and pending else {}),
         **({"rules_incomplete": True} if unchecked else {}),
+        **({"yara": yara_text} if yara_text else {}),   # rev-caza-012c (Y1): quién juzgó tus reglas YARA
     }
 
 
@@ -356,7 +366,7 @@ def analyze_bytes(data: bytes) -> dict:
     """Análisis estático de unos bytes en memoria (sin ruta, sin disco). Nunca los ejecuta."""
     head = data[:MAX_READ]
     tail = data[len(head):][-TAIL_READ:] if len(data) > len(head) else b""
-    sample = head + b"\n" + tail if tail else head
+    sample = head + tail if len(head) + len(tail) == len(data) else head + b"\n" + tail   # B6: contiguo, sin nada
     ftype, entropy = file_type(head), shannon_entropy(head)
     text = sample.decode("latin-1")
     sha = hashlib.sha256(data).hexdigest()
@@ -523,6 +533,8 @@ def render(rep: dict) -> None:
           + (tr("  (partial analysis)") if rep["truncated"] else ""))
     print(tr("  entropy    {entropy} bits/byte", entropy=rep['entropy']))
     print(tr("  verdict    {v}", v=_c(tr(rep['verdict']).upper(), rep['verdict'])))
+    if rep.get("yara"):
+        print(tr("  YARA       {v}", v=rep["yara"]))
     if rep["verdict"] == "unknown":
         print(f"  {'; '.join(rep['reasons'])}")
     elif rep["hits"]:

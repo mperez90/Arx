@@ -80,9 +80,9 @@ code() {   # un código nuevo de la cuenta (uno por ventana de 30 s), con el sec
     local w; w=$(( $(date +%s) / 30 ))
     if [ "$w" = "$(cat "$W/win" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
     echo "$w" > "$W/win"
-    python3 -c "import base64, time, hmac, hashlib, struct, re
+    python3 -c "import base64, hmac, hashlib, struct, re
 s = re.search('secret=([A-Z2-7]+)', open('$ARX_CONFIG_DIR/enroll-$ACCT.txt').read()).group(1)
-h = hmac.new(base64.b32decode(s), struct.pack('>Q', int(time.time() // 30)), hashlib.sha1).digest(); o = h[-1] & 15
+h = hmac.new(base64.b32decode(s), struct.pack('>Q', $w), hashlib.sha1).digest(); o = h[-1] & 15
 print(str((struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 10 ** 6).zfill(6))"
 }
 acct() { local c; c=$(code); printf '%s\n%s\n' "$KEY" "$c" | ARX_ACCOUNT="$ACCT" python3 -m arx.cli "$@" 2>&1; }
@@ -228,8 +228,9 @@ import sys; from arx.modules import gate; sys.exit(0 if gate.effective_mode() ==
 step "20 arranques y paradas con exec a la vez: ninguno se cuelga"
 start_gate
 gate_mode prevent
-BAD=0
+BAD=0; ROUNDS=0
 for i in $(seq 20); do
+    ROUNDS=$((ROUNDS + 1))
     start_gate
     T0=$(date +%s.%N)
     for j in $(seq 20); do /bin/true; done
@@ -238,7 +239,8 @@ for i in $(seq 20); do
     D=$(python3 -c "import time; print(time.time() - $T0)")
     python3 -c "import sys; sys.exit(0 if $D < 10 else 1)" || { BAD=$((BAD + 1)); echo "    vuelta $i: ${D}s"; }
 done
-check "20/20 sin cuelgue" test "$BAD" -eq 0
+# testigo: las 20 vueltas corrieron de verdad
+check "20/20 sin cuelgue ($ROUNDS vueltas)" bash -c "[ '$BAD' -eq 0 ] && [ '$ROUNDS' = 20 ]"
 check "y en modo prevent de verdad" py "
 import json, sys; sys.exit(0 if json.load(open('$ARX_STATE_DIR/gate_state.json')).get('mode') == 'prevent' else 1)"
 
@@ -259,8 +261,9 @@ except OSError:
     sys.exit(0)
 sys.exit(0 if all(open(f'/proc/$1/task/{t}/stat').read().rsplit(')', 1)[1].split()[0] in 'ZX' for t in tids) else 1)
 " 2>/dev/null; }
-BAD=0
+BAD=0; ROUNDS=0
 for i in $(seq 10); do
+    ROUNDS=$((ROUNDS + 1))
     start_gate
     sleep 1
     P=$(gate_pid)
@@ -281,7 +284,9 @@ for i in $(seq 10); do
     fi
     systemctl stop "$GATE_UNIT" 2>/dev/null; systemctl reset-failed "$GATE_UNIT" 2>/dev/null
 done
-check "10/10 (SIGTERM y SIGKILL): sale en menos de 5 s y la apertura pendiente pasa" test "$BAD" -eq 0
+# testigo: las 10 vueltas corrieron de verdad
+check "10/10 (SIGTERM y SIGKILL): sale en menos de 5 s y la apertura pendiente pasa ($ROUNDS vueltas)" \
+    bash -c "[ '$BAD' -eq 0 ] && [ '$ROUNDS' = 10 ]"
 
 step "ficheros sensibles: el gate captura quién abre /etc/shadow; un guardián congelado no retiene nada"
 start_gate
@@ -344,8 +349,16 @@ cat > /etc/systemd/system/arxlab-ne.service <<UNIT
 [Service]
 ExecStart=/bin/sh -c '$SCRIPT_TMP; echo rc=\$?; sleep 600'
 UNIT
+# lo que escribió esta pasada del servicio (su invocación), no las de antes
+ne_says() {
+  local inv out
+  inv=$(systemctl show -p InvocationID --value arxlab-ne) || return 1
+  [ -n "$inv" ] || return 1
+  out=$(journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID="$inv" 2>/dev/null) || return 1
+  grep -qiE "$1" <<<"$out"
+}
 systemctl daemon-reload; systemctl restart arxlab-ne; sleep 2
-check "sin la propuesta, el servicio ejecuta desde /tmp" bash -c "journalctl -u arxlab-ne --no-pager -o cat | grep -q '^ran'"
+check "sin la propuesta, el servicio ejecuta desde /tmp" ne_says '^ran'
 py "
 from arx.modules import noexec, profile
 # lo que Arx habría aprendido observándolo: solo ejecuta /bin/sh (NoExecPaths solo se aplica a lo ya observado)
@@ -353,12 +366,12 @@ profile._save({'subjects': {'system.slice/arxlab-ne.service': {'unit': 'arxlab-n
                'status': 'watching', 'exec_until': '2020-01-01T00:00:00+00:00'}}})
 print('    ', noexec.apply('noexec:arxlab-ne.service'))"
 systemctl restart arxlab-ne; sleep 2
-check "con ella (tras reiniciarlo), el kernel lo deniega" bash -c "journalctl -u arxlab-ne --no-pager -o cat | tail -n 3 | grep -qiE 'permission denied|rc=126'"
+check "con ella (tras reiniciarlo), el kernel lo deniega" ne_says 'permission denied|rc=126'
 py "
 from arx.modules import noexec
 print('    ', noexec.revert('noexec:arxlab-ne.service'))"
 systemctl restart arxlab-ne; sleep 2
-check "y al deshacerla vuelve a poder" bash -c "journalctl -u arxlab-ne --no-pager -o cat | tail -n 3 | grep -q '^ran'"
+check "y al deshacerla vuelve a poder" ne_says '^ran'
 systemctl stop arxlab-ne; rm -f /etc/systemd/system/arxlab-ne.service; systemctl daemon-reload
 
 step "el guardián convierte lo decidido en hallazgos"

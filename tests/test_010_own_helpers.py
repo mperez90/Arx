@@ -65,16 +65,24 @@ class OwnCgroupIsAnchored(unittest.TestCase):
     """Revisión de fase 1: sin anclar, `systemd-run --user --unit=arx-minero` (cualquier usuario, sin root) casaba con
     la expresión y su proceso pasaba por el propio Arx: el minero no se veía y su reverse shell quedaba protegida."""
 
-    def own(self, cg, own_root=""):
-        from arx.modules import containers
+    def own(self, cg, own_root="", arx=True, task=False, maybe=False, ask=None):
+        """`arx`: lo dice su identidad (selfprotect.is_arx); `task`: systemd, de una unidad de tarea (service.runs_unit)."""
+        from arx.modules import containers, selfprotect, service
+        self.asked = []
         with mock.patch.object(response, "_cgroup_of", lambda pid: cg), \
-                mock.patch.object(containers, "_own", [own_root]):
-            return response._is_own_process(4242)
+                mock.patch.object(containers, "_own", [own_root]), \
+                mock.patch.object(selfprotect, "is_arx", lambda pid: arx), \
+                mock.patch.object(selfprotect, "maybe_arx", lambda pid: maybe), \
+                mock.patch.object(service, "runs_unit", lambda pid, c: self.asked.append(c) or task):
+            return (ask or response._is_own_process)(4242)
 
-    def test_arx_units_are_arx(self):
+    def test_arx_units_are_arx_if_the_process_is(self):
         for cg in ("system.slice/arx.service", "system.slice/arx-learn.service",
                    "arx.slice/arx-maintenance.slice/run-r1.scope"):
             self.assertTrue(self.own(cg), cg)
+            self.assertFalse(self.own(cg, arx=False), cg)          # estar en su cgroup no hace a nadie Arx
+        self.assertTrue(self.own("system.slice/arx-learn.service", arx=False, task=True))
+        self.assertEqual(self.asked, ["system.slice/arx-learn.service"])
 
     def test_a_user_unit_with_that_name_is_not(self):
         for cg in ("user.slice/user-1000.slice/user@1000.service/app.slice/arx-miner.service",
@@ -85,3 +93,14 @@ class OwnCgroupIsAnchored(unittest.TestCase):
     def test_inside_its_own_container_its_units_are_still_its_own(self):
         own = "system.slice/docker-" + "c" * 64 + ".scope"
         self.assertTrue(self.own(own + "/system.slice/arx.service", own_root=own))
+        self.assertTrue(self.own(own + "/system.slice/arx-learn.service", own_root=own, arx=False, task=True))
+        self.assertEqual(self.asked, ["system.slice/arx-learn.service"])
+
+    def test_a_service_of_arx_in_doubt_is_not_stopped_but_is_not_arx(self):
+        spared = response._spared
+        cg = "system.slice/arx.service"
+        self.assertTrue(self.own(cg, arx=False, maybe=True, ask=spared))
+        self.assertFalse(self.own(cg, arx=False, maybe=True))
+        self.assertFalse(self.own(cg, arx=False, ask=spared))
+        self.assertFalse(self.own("user.slice/x.scope", maybe=True, ask=spared))    # fuera de sus cgroups, ni se mira
+        self.assertTrue(self.own(cg, ask=spared))

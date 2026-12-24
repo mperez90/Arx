@@ -935,7 +935,7 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
     if not resp.get("ok") or resp.get("agent") != agent_id(pub):
         return {"ok": False, "error": str(resp.get("error") or tr("the witness rejected the pairing"))[:300]}
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         w = cfg.setdefault("witness", {})
         targets = [t for t in w.get("targets") or [] if t.get("url") != url]
         targets.append({"url": url, "pin": pin, "name": str(name or resp.get("witness") or "")[:60],
@@ -990,7 +990,7 @@ def remove(which: str) -> bool:
     """Quita un testigo (por URL o nombre). Antes le dice adiós: que lo sepa por ti y no por el silencio."""
     from arx.modules import response
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         targets = (cfg.get("witness") or {}).get("targets") or []
         keep = [t for t in targets if which not in (t.get("url"), t.get("name"))]
         gone = [t for t in targets if t not in keep]

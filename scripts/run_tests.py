@@ -27,19 +27,24 @@ procesos hijos) a ese fichero. Por la terminal solo sale «pruebas privadas: N, 
 pública + privada contra la suite entera. Lo privado es lo que la suite entera tiene y la pública no (también las
 variantes que una prueba pública genera de clases privadas). En este modo se admiten -v, -f y -k.
 
-Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
+Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v; varios -p: los ficheros de cualquiera de ellos]
       ARX_TESTS_KEEP_TMP=1 deja el directorio para mirar qué quedó.
       ARX_PRIVATE_TESTS=<dir>        las privadas de ese directorio (si no tiene tests/, falla)
       ARX_PRIVATE_TESTS=off          solo la suite pública, aunque exista ../arx-pruebas
       ARX_PRIVATE_TESTS_REQUIRED=1   falla si no hay pruebas privadas (lo usa la CI donde son obligatorias)
       ARX_PRIVATE_LOG=<fichero>      lo privado, aparte y con su salida sellada en ese fichero (la CI)
+      ARX_TESTS_SKIPS=<lista>        falla (código 5) si se salta alguna prueba pública que no está en esa lista
+                                     (una por línea: «módulo.Clase.prueba  # porqué»); lo de la lista que ya corre
+                                     se dice para quitarlo
 """
 from __future__ import annotations
 
 import atexit
+import fnmatch
 import functools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +59,8 @@ TREE = "arx-tree"         # el árbol público + privado de esta ejecución (tam
 PRIVATE_ENV = "ARX_PRIVATE_TESTS"
 SEALED_ENV = "ARX_PRIVATE_LOG"
 PRIVATE_SIBLING = "arx-pruebas"
+SKIPS_ENV = "ARX_TESTS_SKIPS"
+SKIPS_GREW = 5
 OFF = ("off", "none", "0", "no")
 # lo que nunca se lleva al árbol: cachés de compilación (se rehacen en el temporal) y lo del sistema
 SKIP = {"__pycache__", ".pytest_cache", ".ruff_cache", ".DS_Store"}
@@ -143,6 +150,7 @@ class _EnvResult(unittest.TextTestResult):
             _APPEARED[n] = f"tras {prev}" if prev else "antes de la primera prueba"
         self._before = now
         _NOW["test"] = test.id()
+        self.__dict__.setdefault("started", set()).add(test.id())
         super().startTest(test)
 
     def stopTest(self, test):
@@ -175,17 +183,87 @@ def _say_leftovers(base: str | None = None) -> list[str]:
     return lines
 
 
+def file_patterns(argv: list[str]) -> tuple[list[str], list[str]]:
+    """(los -p, lo demás). unittest se queda solo con el último -p; aquí valen todos: los ficheros de cualquiera de ellos."""
+    wanted, rest, it = [], [], iter(argv)
+    for a in it:
+        if a in ("-p", "--pattern"):
+            wanted.append(next(it, ""))
+        elif a.startswith("--pattern="):
+            wanted.append(a.partition("=")[2])
+        elif a.startswith("-p"):
+            wanted.append(a[2:])
+        else:
+            rest.append(a)
+    return wanted, rest
+
+
+class _Files(unittest.TestLoader):
+    def __init__(self, wanted: list[str]):
+        super().__init__()
+        self.wanted = wanted
+
+    def _match_path(self, path, full_path, pattern):
+        return any(fnmatch.fnmatch(path, p) for p in self.wanted or [pattern])
+
+
 def _inner(argv: list[str]) -> int:
     # lo primero que se registra sale lo último: después de lo que las pruebas borran al salir (sus atexit)
     atexit.register(_say_leftovers)
     _trace(tempfile.gettempdir())
-    start = "tests"
+    start, public = "tests", True
     if argv[:1] == ["--start"]:
-        start, argv = argv[1], argv[2:]
+        start, argv, public = argv[1], argv[2:], False
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if "-v" in argv else 1)
-    prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *[a for a in argv if a != "-v"]],
-                         testRunner=runner, exit=False)
-    return 0 if prog.result.wasSuccessful() else 1
+    wanted, argv = file_patterns([a for a in argv if a != "-v"])
+    prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *argv],
+                         testRunner=runner, testLoader=_Files(wanted), exit=False)
+    if not prog.result.wasSuccessful():
+        return 1
+    # con lo privado dentro, sus saltos no son de ninguna lista pública
+    return check_skips(prog.result) if public else 0
+
+
+def allowed_skips(path: str) -> dict[str, str]:
+    """{prueba: porqué} de una lista de lo que se salta a sabiendas: una por línea, «módulo.Clase.prueba  # porqué»."""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            ident, _, why = line.partition("#")
+            if ident.strip():
+                out[ident.strip()] = why.strip()
+    return out
+
+
+def check_skips(result, path: str | None = None) -> int:
+    """Con ARX_TESTS_SKIPS (o `path`): 0 si todo lo que se saltó está en esa lista; si no, SKIPS_GREW y cuáles. Lo de la
+    lista que corrió de verdad (empezó y no se saltó) se dice, para quitarlo de ella."""
+    path = path if path is not None else os.environ.get(SKIPS_ENV, "").strip()
+    if not path:
+        return 0
+    try:
+        allowed = allowed_skips(path)
+    except OSError as e:
+        print(f"✗ {SKIPS_ENV}={path}: no se puede leer ({e})", file=sys.stderr)
+        return SKIPS_GREW
+    skipped = {}
+    for test, why in result.skipped:
+        ident = test.id()
+        held = re.fullmatch(r"(\w+) \(([\w.]+)\)", ident)      # un setUpClass que se saltó: «setUpClass (m.C)»
+        ident = f"{held.group(2)}.{held.group(1)}" if held else ident.split(" ", 1)[0]   # una subprueba, por la suya
+        skipped.setdefault(ident, why)
+    new = sorted(set(skipped) - set(allowed))
+    ran = sorted(set(getattr(result, "started", ())) & set(allowed) - set(skipped))
+    if ran:
+        print(f"▸ {len(ran)} de {path} ya corren aquí; quítalas de la lista: " + ", ".join(ran[:20]), file=sys.stderr)
+    if new:
+        print(f"✗ {len(new)} prueba(s) se saltan sin estar en {path}. Si es a sabiendas, añádelas con su porqué:",
+              file=sys.stderr)
+        for ident in new:
+            print(f"    {ident}  # {skipped[ident]}", file=sys.stderr)
+        return SKIPS_GREW
+    print(f"▸ saltadas: {len(skipped)}, todas en {path}", file=sys.stderr)
+    return 0
 
 
 def _tests(suite):
@@ -230,7 +308,8 @@ def _inner_public(argv: list[str]) -> int:
     with open(ids_out, "w", encoding="utf-8") as f:
         json.dump(sorted(t.id() for t in tests), f)
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if verbose else 1, failfast=failfast)
-    return 0 if runner.run(unittest.TestSuite(tests)).wasSuccessful() else 1
+    result = runner.run(unittest.TestSuite(tests))
+    return check_skips(result) if result.wasSuccessful() else 1
 
 
 def _inner_private(argv: list[str]) -> int:
