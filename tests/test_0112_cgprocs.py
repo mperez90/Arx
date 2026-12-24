@@ -194,7 +194,9 @@ class _Units(unittest.TestCase):
         p = mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.cg.get(pid))
         p.start()
         self.addCleanup(p.stop)
-        for name, fn in (("_comm", lambda pid: "bash"), ("_exe", lambda pid: "/usr/bin/bash")):
+        # el de su unidad, el que systemd tiene para ella (en marcha)
+        for name, fn in (("_comm", lambda pid: "bash"), ("_exe", lambda pid: "/usr/bin/bash"),
+                         ("in_unit_cgroup", lambda cg, unit, unsure=False: cg == f"/arx.slice/{unit}")):
             p = mock.patch.object(selfprotect, name, fn)
             p.start()
             self.addCleanup(p.stop)
