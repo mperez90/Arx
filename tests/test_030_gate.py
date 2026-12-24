@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
-from arx.modules import gate, guard, response, service  # noqa: E402
+from arx.modules import filewatch, gate, guard, response, selfprotect, service  # noqa: E402
 
 SVC = "0::/system.slice/apache2.service\n"
 CTR = "0::/system.slice/docker-" + "a" * 64 + ".scope\n"
@@ -299,13 +299,41 @@ class Findings(Base):
 class Health(Base):
     def test_a_host_where_the_gate_cannot_run_gets_no_alarm(self):
         """Revisión de la fase 3: un LXC sin privilegios recibía un «arx-gate no está en marcha» alto para siempre."""
+        word, ahead = {"mode": "unavailable"}, [0.0]
+        mono = time.monotonic
+        for p in (mock.patch.object(filewatch, "gate_word", lambda: word["mode"]), mock.patch.dict(gate._quiet, since=None, ran=False),
+                  mock.patch.object(gate, "time", mock.Mock(wraps=time, monotonic=lambda: mono() + ahead[0]))):
+            p.start()
+            self.addCleanup(p.stop)
+
+        def quiet(s):
+            ahead[0] += s
+            return [f["kind"] for f in gate.health_findings()]
+        word["mode"] = None
+        self.assertEqual(gate.health_findings(), [])                 # sin instalar
         config.write_json(config.state_dir() / "self.json", {gate.UNIT_PATH: "x"})
-        config.write_json(gate._state_path(), {"unavailable": {"at": 1, "why": "EPERM"}})
-        self.assertEqual(gate.health_findings(), [])
-        config.write_json(gate._state_path(), {})                    # nunca arrancó: tampoco
-        self.assertEqual(gate.health_findings(), [])
-        config.write_json(gate._state_path(), {"ran": True, "at": time.time() - 3600, "pid": 999999})
-        self.assertEqual(gate.health_findings()[0]["kind"], "sensor_loss")
+        self.assertEqual((quiet(0), quiet(3600)), ([], []))          # nunca arrancó: tampoco
+        word["mode"] = "unavailable"                                 # no puede vigilar aperturas aquí, y lo dice
+        self.assertEqual((quiet(0), quiet(3600)), ([], []))
+        word["mode"] = None                                          # y si deja de contestar, sí, pasado un reinicio
+        self.assertEqual((quiet(0), quiet(60), quiet(20), quiet(3600)), ([], [], ["sensor_loss"], ["sensor_loss"]))
+        word["mode"] = "full"                                        # contesta: el próximo silencio cuenta desde cero
+        self.assertEqual(quiet(0), [])
+        word["mode"] = None
+        self.assertEqual((quiet(0), quiet(80)), ([], ["sensor_loss"]))
+
+    def test_a_guard_that_starts_with_the_gate_stopped_says_so_too(self):
+        """El guardián recién arrancado no ha visto al gate: lo dice el registro encadenado, o el propio estado del gate."""
+        config.write_json(config.state_dir() / "self.json", {gate.UNIT_PATH: "x"})
+        for chain, st, want in ((True, {}, 1), (True, {"unavailable": {"at": 1}, "at": time.time() + 9e6}, 1), (False, {"ran": True}, 1),
+                                (False, {}, 0)):
+            config.write_json(gate._state_path(), st)
+            with mock.patch.object(filewatch, "gate_word", lambda: None), \
+                    mock.patch.object(selfprotect, "_chain_says_sealed", lambda chain=chain: chain), \
+                    mock.patch.dict(gate._quiet, since=None, ran=False):
+                self.assertEqual(gate.health_findings(), [])
+                gate._quiet["since"] -= selfprotect.GATE_SILENT_GRACE_S
+                self.assertEqual(len(gate.health_findings()), want, (chain, st))
 
 
 class Modes(Base):

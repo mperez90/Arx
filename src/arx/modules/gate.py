@@ -198,8 +198,15 @@ def read_admins(path=None) -> set[int] | None:
         return None
 
 
+def tell(**said) -> None:
+    """El guardián, al gate, por su socket: su modo (`enforce`) y quién administra (`admins`)."""
+    from arx.modules import selfprotect
+    selfprotect.ask_gate({"op": "guard_says", **said}, timeout=2.0)
+
+
 def write_admins(uids) -> bool:
-    """Lo escribe el guardián, solo si cambió (el gate recarga su política al ver otra firma)."""
+    """Lo escribe el guardián, solo si cambió. Lo que cuenta para el gate es lo que le dice por su socket (`tell`); el fichero,
+    mientras no se lo haya dicho."""
     new = sorted({int(u) for u in uids})
     if read_admins() == set(new):
         return False
@@ -256,13 +263,16 @@ def file_identity(pid: int, root: str = "") -> dict | None:
             "parent_exe": parent_exe}
 
 
-def effective_mode(cfg: dict | None = None) -> str:
-    """Lo que el gate hace de verdad: «prevent» solo si lo pediste y el guardián corre con --enforce."""
+def effective_mode(cfg: dict | None = None, said: dict | None = None) -> str:
+    """Lo que el gate hace de verdad: «prevent» solo si lo pediste y el guardián corre con --enforce. El gate da en `said` lo que
+    el guardián le dijo por su socket: solo observa si se lo dijo él; guard_mode.json es para quien lo enseña."""
     from arx.modules import guard
     s = settings(cfg)
     if s["mode"] != "prevent":
         return s["mode"]
-    return "prevent" if guard.mode_seen() is True else "observe"
+    if said is None or guard.mode_seen() is True:
+        return "prevent" if guard.mode_seen() is True else "observe"
+    return "observe" if said.get("enforce") is False else "prevent"
 
 
 # ── quién ejecuta ────────────────────────────────────────────────────────────
@@ -980,7 +990,7 @@ class Gate:
         self.mode = mode or effective_mode(cfg)
         # lo que el gate mira sin parar, y lo que aprendió: nada hasta que lo diga su estado sellado (take_loose)
         self.apart, self.breaks, self.loose_from = Apart(), gatebreak.Breaks(), None
-        self._loose_sig = None
+        self._loose_sig, self.said = None, {}     # said: lo que el guardián dijo por el socket (Keeper.guard_said)
         self.load_policy()
         self.fd = -1
         self.zones: dict[int, dict] = {}          # st_dev → zona
@@ -1034,9 +1044,15 @@ class Gate:
         self.finished = threading.Event()         # …y lo último ya está escrito (el vigía deja de vigilar)
 
     def load_policy(self) -> None:
-        """La política de la configuración de ahora, con lo aprendido por el gate."""
-        self.policy = Policy(self.cfg)
+        """La política de la configuración de ahora, con lo aprendido por el gate y quién administra, según el guardián."""
+        admins = self.said.get("admins")
+        self.policy = Policy(self.cfg, admins=None if admins is None else set(admins))
         self.policy.learned = self.apart.habits
+
+    def opens(self) -> dict:
+        """Qué aperturas sensibles retiene (lo que enseña su estado y lo que contesta al guardián)."""
+        return {"mode": ("partial" if self.file_failed else "full") if self.file_marks else "off",
+                "marks": len(self.file_marks), "failed": self.file_failed[:10]}
 
     def take_loose(self, keeper) -> None:
         """La semana de los servicios de otros slices y lo que rompió varios a la vez, de donde los dejó el gate de antes: solo de
@@ -1050,7 +1066,8 @@ class Gate:
             vitals.swallowed("gate.take_loose", e)
         self.apart = Apart(kept.get("apart") if kept else {})
         self.breaks = gatebreak.Breaks(kept.get("breaks"), asked=asked)
-        self.policy.learned = self.apart.habits
+        self.said = keeper.guard_said()
+        self.load_policy()
         keeper.units_told = self.breaks.told
         self.loose_from = keeper       # lo último: el escritor solo guarda lo que ya se tomó
 
@@ -2592,8 +2609,7 @@ def _save_status(g: Gate) -> None:
     if getattr(g, "_saved_sig", None) == sig:
         return
     def fill(st: dict) -> None:
-        st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
-                             "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
+        st["files"] = g.opens()
         st.pop("unavailable", None)
         st["ran"] = True
         st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
@@ -3068,9 +3084,9 @@ def _gate_taken(pid: int) -> int:
     return GATE_TAKEN_EXIT
 
 
-def _verifier_only(cfg: dict | None) -> int:
+def _verifier_only(cfg: dict | None, opens: str = "off") -> int:
     """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
-    autoprotección (si el núcleo la admite), con su vigía de systemd."""
+    autoprotección (si el núcleo la admite), con su vigía de systemd. `opens`: por qué no mira las aperturas."""
     from arx.modules import selfprotect
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
@@ -3079,6 +3095,7 @@ def _verifier_only(cfg: dict | None) -> int:
                                 watch_path=str(config.state_dir() / "watch.json"))
     from arx.modules import gatesign
     keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
+    keeper.opens = lambda: {"mode": opens}
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
         keeper.signer.close()
         keeper.abandon()
@@ -3377,7 +3394,7 @@ def run_service(cfg: dict | None = None) -> int:
                 print(tr("⚠ gate: its state could not be written (another Arx process holds it)"), flush=True)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
-        return _verifier_only(cfg)      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
+        return _verifier_only(cfg, "unavailable")      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
     keeper = None
     writer = _Writer(g)
     reload_trouble = _Trouble()
@@ -3394,6 +3411,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
+        keeper.opens = g.opens
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
         # (los enlaces del freno van aparte, en brake.links: se enganchan y se sueltan según haga falta)
         keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + \
@@ -3421,6 +3439,7 @@ def run_service(cfg: dict | None = None) -> int:
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
         # la semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez
         g.take_loose(keeper)
+        g.mode = effective_mode(cfg, g.said)
         g.keep_loose()
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
@@ -3515,6 +3534,8 @@ def run_service(cfg: dict | None = None) -> int:
                 g.bpf_poll()
                 if g.loose_from is None:
                     g.take_loose(keeper)       # el TPM, o quien guardaba la llave, ya contestó
+                    if g.loose_from is not None:
+                        keeper.cfg_refresh = True      # y el modo, con lo que ahora sabe
                 g.break_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
                 with sec("gate.brake_poll(thaw)"):
@@ -3571,7 +3592,8 @@ def run_service(cfg: dict | None = None) -> int:
                     last_files = time.monotonic()
                 try:   # R1: solo las lecturas (la configuración y el estado); los repasos, fuera
                     cfg_now = keeper.config_in_force(g.cfg)   # W4: la avalada, no la del disco (Y3: con tope)
-                    new_mode = effective_mode(cfg_now)
+                    g.said = keeper.guard_said()
+                    new_mode = effective_mode(cfg_now, g.said)
                     asked = float((config.read_json(_state_path(), {}) or {}).get("prevent_asked") or 0)
                 except OSError as e:
                     # T2: sin directorio de configuración o de estado (quitados con su carpeta de encima) o sin poder
@@ -4521,19 +4543,25 @@ def _account_name(uid) -> str:
         return f"uid {uid}"
 
 
+_quiet: dict = {"since": None, "ran": False}     # el gate, visto por el guardián: desde cuándo calla y si llegó a correr
+
+
 def health_findings() -> list[dict]:
-    """Con arx-gate instalado (su unidad sellada) y sin latir: se pierde la retención de aperturas sensibles y, si estaba
-    activo, el bloqueo previo. Alguien que quiere trabajar a gusto lo para primero."""
-    from arx.modules import filewatch
+    """Con arx-gate instalado (su unidad sellada) y sin contestar más de lo que tarda un reinicio: se pierde la retención de
+    aperturas sensibles y, si estaba activo, el bloqueo previo. Donde no puede vigilar aperturas contesta igual, y lo dice."""
+    from arx.modules import filewatch, selfprotect
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
-    if UNIT_PATH not in sealed or filewatch.gate_active():
+    if UNIT_PATH not in sealed:
         return []
-    st = config.read_json(_state_path(), {}) or {}
-    if st.get("unavailable") or not st.get("ran"):
-        return []   # este host no lo admite, o aún no arrancó nunca: no se da por caído lo que nunca pudo correr
-    at = st.get("at")
-    if isinstance(at, (int, float)) and time.time() - at < 150:
-        return []   # recién reiniciado (actualización, avalancha apagada): un barrido de margen
+    if filewatch.gate_word() is not None:
+        _quiet.update(since=None, ran=True)
+        return []
+    now = time.monotonic()
+    if _quiet["since"] is None:      # ¿corrió aquí alguna vez? Si no arrancó nunca, no se da por caído
+        _quiet.update(since=now, ran=_quiet["ran"] or selfprotect._chain_says_sealed() or
+                      bool((config.read_json(_state_path(), {}) or {}).get("ran")))
+    if not _quiet["ran"] or now - _quiet["since"] < selfprotect.GATE_SILENT_GRACE_S:
+        return []
     return [{"kind": "sensor_loss", "sev": "high", "fp_key": "sensor_loss|arx-gate",
              "detail": tr("arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention "
                           "is off"),

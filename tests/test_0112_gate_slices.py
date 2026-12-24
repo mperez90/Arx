@@ -128,6 +128,9 @@ class Base(unittest.TestCase):
         self.kept = parts
         return True
 
+    def guard_said(self):
+        return {}
+
     def saved(self):
         return self.loose()
 

@@ -6221,6 +6221,8 @@ class Keeper:
             if (told := getattr(self, "units_told", None)) is not None:
                 told(req.get("units"), req.get("packages"))
             reply = {"ok": True}
+        elif op == "guard_says" and is_service(pid):   # 0.1.2: su modo y quién administra
+            reply = self._guard_says(req)
         elif op == "tpm_check":   # gatepin: `arx protect tpm-sync`, al terminar dpkg: lo de ahora, juzgado ahora
             reply = {"ok": True, "tpm": self._tpm_check()}
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
@@ -6333,6 +6335,8 @@ class Keeper:
                      "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
                      "tpm": self._tpm_status()}
+            # lo que mira el gate de las aperturas sensibles (filewatch.gate_word): el guardián lo sabe por aquí
+            reply["opens"] = {"mode": self.opens()["mode"]} if callable(getattr(self, "opens", None)) else None
             reply.update(self._health())   # tmpleak3: lo que el guardián tiene que saber aunque el disco no admita nada
         return reply
 
@@ -6779,6 +6783,8 @@ class Keeper:
         sello que casa, sigue; una primera vez, empieza; con cualquier otro, ya acabó, y el gate impide. Mientras no se pueda
         comprobar no se sabe (loose), y se toma otra vez al comprobarlo (_recheck_auth)."""
         from arx import tpmseal
+        if verdict in SEALED_GOOD and isinstance(raw.get("guard"), dict) and tpmseal.state_signed(GATE_SEAL, raw):
+            self.auth["guard"] = {**raw["guard"], **(self.auth.get("guard") or {})}   # manda lo que haya dicho mientras tanto
         if verdict == "empty" and not getattr(self, "_state_unverified", False):
             self.auth["loose"] = {}
         elif verdict in SEALED_GOOD and tpmseal.state_signed(GATE_SEAL, raw):
@@ -6809,6 +6815,26 @@ class Keeper:
             else:
                 out[name] = {**part, "done": None, "week": None, "mark": None}
         return out
+
+    def guard_said(self) -> dict:
+        """Lo último que dijo el guardián por el socket: «enforce» (si hace cumplir) y «admins» (quién administra). Lo que no
+        haya dicho a este gate ni a uno de antes, no está."""
+        return dict(self.auth.get("guard") or {})
+
+    def _guard_says(self, req: dict) -> dict:
+        said, admins = {}, req.get("admins")
+        if isinstance(req.get("enforce"), bool):
+            said["enforce"] = req["enforce"]
+        if isinstance(admins, list) and all(type(u) is int and u >= 0 for u in admins):
+            said["admins"] = sorted(set(admins))
+        with self.state_lock:
+            before = self.guard_said()
+            self.auth["guard"] = {**before, **said}
+            changed = self.auth["guard"] != before
+        if changed:
+            self.cfg_refresh = True
+            self._persist_auth(loose=True)
+        return {"ok": True}
 
     def keep_loose(self, parts: dict) -> bool:
         """Lo que el gate mira ahora sin parar, a su estado sellado. True si quedó escrito. Perderlo solo hace que impida antes:
@@ -7302,7 +7328,7 @@ class Keeper:
         """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
         que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4). En el
         reposo del disco de un apagado espera, salvo con `now` (un código gastado): entonces se escribe ya, si el
-        directorio de estado sigue siendo el de siempre. `loose`: solo cambió lo de keep_loose. True si quedó escrito."""
+        directorio de estado sigue siendo el de siempre. `loose`: solo cambió lo de keep_loose o _guard_says. True si quedó escrito."""
         from arx import accounts
         if config.disk_resting() and not (now and self._state_writable()):
             self._auth_dirty = True       # en el reposo de un apagado: al disco cuando acabe
@@ -7479,16 +7505,17 @@ class Keeper:
                    else {}),
                 **({"totp_v": 2} if self.auth.get("totp_v") == 2 else {}),
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {}),
-                **({"loose": self.auth["loose"]} if isinstance(self.auth.get("loose"), dict) else {}),
+                **{k: self.auth[k] for k in ("loose", "guard") if isinstance(self.auth.get(k), dict)},
                 # 0.1.2 (gatesign): que tiene las llaves que firman, y sus públicas
                 **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {})}
 
     def _auth_digest(self) -> str | None:
-        """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola, ni lo de keep_loose)."""
+        """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola, ni lo de keep_loose y _guard_says)."""
         try:
             d = self._auth_body()
             d.pop("clock", None)
             d.pop("loose", None)
+            d.pop("guard", None)
             return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()
         except (TypeError, ValueError):
             return None
@@ -9160,7 +9187,10 @@ def _line(s: socket.socket, limit: int) -> dict:
     return json.loads(data.decode("utf-8", "replace"))
 
 
-def exchange(s: socket.socket, req: dict, limit: int = 8192) -> dict:
+REPLY_MAX = 1 << 18      # lo que se lee de una respuesta del gate: con muchas cuentas y límites su estado pasa de 8 KiB
+
+
+def exchange(s: socket.socket, req: dict, limit: int = REPLY_MAX) -> dict:
     """Una petición por un socket ya abierto con el gate. Lo que lleva `content` va en un cuerpo: primero la cabecera
     (con el tamaño), y el cuerpo solo si el gate lo pide (W1)."""
     if "content" not in req:
@@ -9181,7 +9211,7 @@ def exchange(s: socket.socket, req: dict, limit: int = 8192) -> dict:
 BUSY_RETRY_S = (0.2, 0.5, 1.0)
 
 
-def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 8192) -> dict | None:
+def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = REPLY_MAX) -> dict | None:
     """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado). Con
     path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_checked antes de conectar y el reto, gatepin R2,
     ya conectado) antes de mandarle nada."""

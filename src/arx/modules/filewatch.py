@@ -256,24 +256,29 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
         fanfd.release(fd)  # solo el lector libera el número, cuando ya no va a leerlo
 
 
-GATE_FRESH_S = 90
+GATE_WORD_S = 5.0
+
+
+_gate_word: dict = {"at": None, "mode": None}
+
+
+def gate_word() -> str | None:
+    """Qué hace arx-gate con las aperturas sensibles, dicho por él en su socket: «full», «partial», «off», «unavailable», o ""
+    si contesta sin decirlo. None si no contesta. En un mismo barrido se le pregunta una vez."""
+    from arx.modules import selfprotect
+    now = time.monotonic()
+    if _gate_word["at"] is None or not 0 <= now - _gate_word["at"] < GATE_WORD_S:
+        st = selfprotect.ask_gate({"op": "status"}, timeout=2.0)
+        opens = st.get("opens") if isinstance(st, dict) else None
+        _gate_word.update(at=now, mode=None if not isinstance(st, dict) else
+                          str(opens.get("mode") or "") if isinstance(opens, dict) else "")
+    return _gate_word["mode"]
 
 
 def gate_active() -> bool:
-    """¿Captura arx-gate las aperturas sensibles (con permiso, fuera de este proceso)?"""
-    from arx import config
-    st = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
-    files = st.get("files") or {}
-    pid = st.get("pid")
-    if files.get("mode") not in ("full", "partial") or not isinstance(pid, int):
-        return False
-    # vivo y el mismo proceso (pid y arranque): el gate no reescribe su estado cada poco para demostrarlo
-    try:
-        with open(f"/proc/{pid}/stat", newline="\n") as f:
-            start = int(f.read().rsplit(")", 1)[1].split()[19])
-    except (OSError, ValueError, IndexError):
-        return False
-    return st.get("start") in (None, start)
+    """¿Captura arx-gate las aperturas sensibles (con permiso, fuera de este proceso)? Solo si lo dice él; si no, las mira
+    también el guardián."""
+    return gate_word() in ("full", "partial")
 
 
 def refresh() -> str:

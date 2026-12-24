@@ -1527,6 +1527,9 @@ def _gate_admins_compute(now: float | None = None) -> bool:
         if hit is None or now - hit[1] >= GATE_ADMINS_EVERY_S:
             st["seen"][uid] = (_is_admin_uid(uid), now)
     admins = st["base"] | {u for u, (yes, _t) in st["seen"].items() if yes}
+    before, st["told"] = st.get("told"), sorted(admins)
+    if st["told"] != before:                     # y en cada barrido, con el modo (_say_mode)
+        _quietly(lambda: gate.tell(admins=st["told"]), None)
     return gate.write_admins(admins)
 
 
@@ -2273,6 +2276,15 @@ def _chat(cfg: dict) -> int:
 
 def _mode_seen_path():
     return config.state_dir() / "guard_mode.json"
+
+
+def _say_mode(enforce: bool, once: bool) -> None:
+    """Con qué modo corre: al disco, para quien lo enseña, y (el servicio) al gate por su socket, con quién administra."""
+    _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
+    if not once:
+        from arx.modules import gate
+        admins = _gate_admins_state.get("told")
+        _quietly(lambda: gate.tell(enforce=bool(enforce), **({} if admins is None else {"admins": admins})), None)
 
 
 def mode_seen() -> bool | None:
@@ -3398,7 +3410,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if _watch:
             _spawn(lambda: _sp.guardian_tpm_watch(tpm=_watch == "tpm"), "arx-tpm-watch")
     started_with = enforce
-    _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
+    _say_mode(enforce, once)
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
         from arx.modules import selfprotect
         _protect_cfg[0] = cfg
@@ -3504,7 +3516,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 learning, base = _quietly(lambda: _learning_step(base, cfg, once), (learning, base))
             slow.base = base
             enforce = slow.enforce = _quietly(lambda: telegram.effective_enforce(started_with), enforce)  # /modo
-            _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
+            _say_mode(enforce, once)
             if not once:
                 _quietly(persist_watch_status, None)
             _quietly(lambda: _daily_report(cfg), None)

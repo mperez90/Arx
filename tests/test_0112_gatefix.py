@@ -364,7 +364,7 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate, "_seccomp_no_processes", lambda netlink=None: rec("seccomp")() or True),
                    mock.patch.object(gate, "_save_status", lambda g: None),
                    mock.patch.object(gate, "_append_events", lambda *a, **k: None),
-                   mock.patch.object(gate, "effective_mode", lambda cfg=None: "observe"),
+                   mock.patch.object(gate, "effective_mode", lambda *a: "observe"),
                    mock.patch.object(gate.sys, "setswitchinterval", lambda v: None)]
         for p in patches:
             p.start()

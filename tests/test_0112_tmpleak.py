@@ -175,6 +175,9 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def accept_ok(self):
             return False
 
+        def guard_said(self):
+            return {}
+
         def config_in_force(self, current):   # como el de verdad sin cuentas: lee la configuración (y puede fallar)
             return config.load_config() or current
 
@@ -230,7 +233,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
           mock.patch.object(gate, "_no_core_dumps", nothing),
           mock.patch.object(gate, "_forbid_processes", nothing),
           mock.patch.object(gate, "_seccomp_no_processes", lambda netlink=None: True),
-          mock.patch.object(gate, "effective_mode", mode or (lambda cfg=None: "observe")),
+          mock.patch.object(gate, "effective_mode", mode or (lambda *a: "observe")),
           mock.patch.object(gate.sys, "setswitchinterval", nothing),
           mock.patch.object(gate.sys, "platform", "linux"),   # run_service se niega fuera de Linux; con dobles, igual
           *patches]
@@ -661,7 +664,7 @@ class NothingIsLostOnTheWayOut(_Env):
             mode["v"] = "off"                # apagado el bloqueo previo: salir para volver a empezar
         sig = itertools.count()
         r = _serve(loop_once, writes=writes, status=lambda g: None, release_hook=lambda g: let_go.set(),
-                   mode=lambda cfg=None: mode["v"], after=let_go.set,
+                   mode=lambda *a: mode["v"], after=let_go.set,
                    patches=[mock.patch.object(gate, "REMARK_EVERY_S", 0),
                             mock.patch.object(gate, "_cfg_sig", lambda: next(sig)),
                             mock.patch.object(gate.os, "_exit", exit_)])
