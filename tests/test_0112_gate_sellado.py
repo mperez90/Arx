@@ -256,6 +256,7 @@ class WithATPM(TheSealedState):
 
     def test_an_older_state_with_its_seal_is_not_taken(self):
         g = self.start()
+        g.apart.habits.add((WEB, TOOL))
         g.keep_loose()
         older = self.path.read_text()
         self.start()                                            # otro arranque: el contador del TPM ya va por delante

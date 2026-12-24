@@ -276,6 +276,28 @@ class WhoWrites(Base):
         self.assertEqual([webworkers._this_host(h) for h in mine[:-1]], [True] * 7)
         self.assertEqual([webworkers._this_host(h) for h in ("otro.es", "web1.otra.es", "203.0.113.9", "y")], [False] * 4)
 
+    def test_this_server_by_the_address_the_network_gives_it(self):
+        self.patch(recon, "local_ips", lambda: {"10.0.0.5"})
+        rows = []
+        self.patch(recon, "collect_connections", lambda: [
+            {"local_port": here, "remote_ip": ip, "remote_port": there, "state": state} for here, ip, there, state in rows])
+        seen, up = "203.0.113.9", "ESTABLISHED"
+        for rows[:], mine in (
+                ([], False),
+                ([(22, seen, 50100, up)], False),                                              # alguien de fuera
+                ([(22, seen, 50100, up), (50100, seen, 22, up)], True),                        # los dos extremos, aquí
+                ([(22, seen, 50100, up), (50101, seen, 22, up)], False),                       # otra conexión
+                ([(22, seen, 50100, up), (50100, "203.0.113.10", 22, up)], False),             # a otro sitio
+                ([(22, seen, 50100, up), (50100, seen, 22, "SYN_SENT")], False),               # sin abrir
+                ([(22, seen, 22, up)], False)):
+            self.assertIs(webworkers._this_host(seen), mine, rows)
+        rows[:] = [(22, seen, 50100, up), (50100, seen, 22, up)]
+        self.assertTrue(webworkers._this_host(f"::ffff:{seen}"))
+        said = {"CLASS": "user", "SERVICE": "sshd", "REMOTE": "1", "REMOTE_HOST": seen}
+        self.assertFalse(webworkers._entered(said))
+        rows.pop()
+        self.assertTrue(webworkers._entered(said))
+
     def test_what_comes_out_of_the_ssh_of_the_system(self):
         unit, sftp = "system.slice/ssh.service", ("sftp-server", "sshd-session", "sshd")
         self.assertEqual(self.writer(unit, sftp, sshd={4244}), "session")

@@ -55,7 +55,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.fs)
         self.host = h = Host()
         self.signals, self.records = [], []
-        accounts = {0: "root", 33: "www-data", 1001: "bob", 1002: "alice", 1003: "ana"}
+        accounts = {0: "root", 33: "www-data", 1001: "bob", 1002: "alice", 1003: "ana", **{1100 + i: f"sitio{i}" for i in range(7)}}
         by_name = {v: k for k, v in accounts.items()}
 
         def getpwuid(uid):
@@ -207,6 +207,57 @@ class TheQuotaIsOfWhoSpendsIt(Base):
                 r._note_action(NOW, finding={"kind": f"k{i % 9}", "target": {"user": f"u{n}"}})
         self.assertTrue(r.breaker_tripped(NOW))
 
+    def site(self, i, n=1, kind="cryptominer", **k):
+        """`n` programas de la web de la cuenta i, cada una con su PHP."""
+        out = []
+        for j in range(n):
+            exe = f"/home/sitio{i}/m{j}"
+            pid = self.host.add(7000 + i * 100 + j, 1100 + i, None, "system.slice/php8.4-fpm.service", exe)
+            out.append((pid, self.handle({**self.program(pid, exe, kind), **k})))
+        return out
+
+    def test_with_the_total_used_up_by_others_the_next_one_is_contained_too(self):
+        """Una cuenta por sitio y seis a la vez: las cinco primeras llenan el techo del servidor."""
+        for i in range(r.MAX_TIER1_PER_HOUR // r.ACTOR_TOTAL):
+            self.assertTrue(all(o.get("revert") for _, o in self.site(i, r.ACTOR_TOTAL)))
+        self.assertTrue(r.breaker_tripped(NOW))
+        spent, blocks = len(r.recent_actions(NOW)), len(r._load_blocks())
+        got = self.site(5, 3)
+        self.assertTrue(all((p, signal.SIGSTOP) in self.signals and o.get("revert") for p, o in got), [o["status"] for _, o in got])
+        self.assertIn("sitio5", got[0][1]["status"])
+        self.assertEqual(len(r.recent_actions(NOW)), spent)                  # no es otra acción del techo
+        (own,) = [b for b in r._load_blocks() if b.get("actor")]             # y es una sola contención, que se suelta de una vez
+        self.assertEqual((len(r._load_blocks()), own["actor"], own["n"]), (blocks + 1, "user:sitio5", 3))
+        self.assertTrue(r.undo(own["fp"], NOW)[0])
+        self.assertEqual({p for p, s in self.signals if s == signal.SIGCONT}, {p for p, _ in got})
+
+    def test_with_the_total_used_up_what_is_not_clear_only_observes(self):
+        for i in range(r.MAX_TIER1_PER_HOUR // r.ACTOR_TOTAL):
+            self.site(i, r.ACTOR_TOTAL)
+        n, blocks = len(self.signals), len(r._load_blocks())
+        for i, kind in ((5, "executables"), (6, "processes")):
+            for _, o in self.site(i, 12, kind):
+                self.assertIn("FRENO", o["status"])
+                self.assertIsNone(o.get("revert"))
+        self.assertEqual((self.signals[n:], len(r._load_blocks())), ([], blocks))
+
+    def test_what_comes_back_with_the_total_used_up_is_contained_too(self):
+        pid, first = self.site(5)[0]
+        fp = first["fp"]
+        r._save_blocks([])
+        st = r.load_findings()
+        st[fp]["blocked_before"] = True
+        r._save_findings(st)
+        for i in range(r.MAX_TIER1_PER_HOUR // r.ACTOR_TOTAL):
+            self.site(i, r.ACTOR_TOTAL)
+        n, spent = len(self.signals), len(r.recent_actions(NOW))
+        o = self.handle(self.program(pid, "/home/sitio5/m0", "cryptominer"))
+        self.assertIn((pid, signal.SIGSTOP), self.signals[n:])
+        self.assertIsNotNone(o.get("revert"), o["status"])
+        self.assertTrue(o.get("pending_id"))
+        self.assertTrue([b for b in r._load_blocks() if b.get("actor") == "user:sitio5" and b.get("hold")])
+        self.assertEqual(len(r.recent_actions(NOW)), spent)
+
     def test_past_its_quota_an_actor_is_still_contained(self):
         got = self.noisy(33, None, "system.slice/php8.4-fpm.service", r.CLASS_LIMIT["proc"] + 5)
         self.assertTrue(all(o.get("revert") for o in got), [o["status"] for o in got])
@@ -343,10 +394,20 @@ class TheQuotaIsOfWhoSpendsIt(Base):
     def test_an_unknown_process_is_charged_to_who_started_it(self):
         bob = self.host.add(700, 1001, 1001, self.slice(1001), "/bin/bash")
         cron = self.host.add(701, 0, None, "system.slice/cron.service", "/usr/sbin/cron")
-        a = actors.actor_of({"kind": "fileless_exec", "target": {"exe": "/gone", "ppid": bob}})
-        self.assertEqual((a["key"], a["proven"], a["pids"]), ("user:bob", False, []))
-        self.assertEqual(actors.actor_key({"kind": "fileless_exec", "target": {"exe": "/gone", "ppid": cron}}),
-                         "?kind:fileless_exec")
+        def of(ppid, name="ppid", **t):
+            return actors.actor_of({"kind": "fileless_exec", "target": {"exe": "/gone", name: ppid, **t}})
+        born = self.host.field(bob, 0)
+        for t in ({"start": born + 5}, {"start": born}, {"births": {"9": born + 5}}, {"start": born + 9, "births": {"9": born}}):
+            a = of(bob, **t)
+            self.assertEqual((a["key"], a["proven"], a["pids"]), ("user:bob", False, []))
+            self.assertEqual(of(bob, "parent", **t)["key"], "user:bob")
+        self.assertEqual(of(cron, start=born + 5)["key"], "?kind:fileless_exec")
+        # el que hoy tiene ese número nació después, o no se sabe: no es quien lo lanzó
+        for t in ({"start": born - 1}, {}, {"start": True}, {"start": born + 5, "births": {"9": born - 1}}, {"births": {"9": None}}):
+            self.assertEqual(of(bob, **t)["key"], "?kind:fileless_exec", t)
+        self.assertEqual(of(999, start=born + 5)["key"], "?kind:fileless_exec")
+        with mock.patch.object(procsig, "birth_of", mock.Mock(side_effect=[None, born, born + 50])):     # el número cambió de dueño al mirarlo
+            self.assertEqual(of(bob, start=born + 5, pid=8)["key"], "?kind:fileless_exec")
 
     def test_status_names_who_used_up_its_quota(self):
         self.noisy(33, None, "system.slice/php8.4-fpm.service", r.CLASS_LIMIT["proc"])

@@ -412,7 +412,16 @@ def _this_host(host: str) -> bool:
         ip = ipaddress.ip_address(host.partition("%")[0].removeprefix("::ffff:"))
     except ValueError:
         return host.rstrip(".").lower() in _own_names()
-    return ip.is_loopback or str(ip) in recon.local_ips()
+    return ip.is_loopback or str(ip) in recon.local_ips() or _comes_back(str(ip))
+
+
+def _comes_back(ip: str) -> bool:
+    """¿Es la dirección con la que se ve a este servidor desde fuera? En muchas nubes la traduce la red y no está en ninguna
+    interfaz. Una conexión suya a esa dirección tiene aquí los dos extremos, con los puertos cruzados."""
+    from arx.modules import recon
+    ends = {(c["local_port"], c["remote_port"]) for c in recon.collect_connections()
+            if c["remote_ip"] == ip and c["state"] == "ESTABLISHED"}
+    return any((there, here) in ends for here, there in ends if here != there)
 
 
 def _own_names() -> frozenset:

@@ -123,8 +123,19 @@ def _observed_habits(days: int = 30) -> dict[tuple, int]:
 
 
 def _restart_gate() -> None:
+    from arx import accounts
     from arx.modules import gate, selfprotect
-    if not selfprotect.gate_holds_accounts():
+    held = selfprotect.gate_holds_accounts()
+    if held == "ahead":
+        # una orden que activaba una cuenta murió tras validar su código y antes de escribirlo: el gate la tiene activa
+        # y sellada; accounts.json se pone al día ahora y el gate se reinicia sin perder nada
+        print(tr("  Arx's gate already holds active an account that accounts.json still shows pending (its code was "
+                 "checked; the command that activated it did not finish): the file is brought up to date and the gate "
+                 "is restarted."))
+        for name, a in (accounts.load().get("accounts") or {}).items():
+            if isinstance(a, dict) and a.get("status") == "pending":
+                accounts._activate_if_pending(name)
+    elif not held:
         # lo último que se escribió de las cuentas (una activación, un alta) aún no está en lo que el gate tiene
         # sellado: reiniciarlo ahora lo perdería. No se reinicia: el cambio de modo lo toma en su repaso
         print(tr("  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now "

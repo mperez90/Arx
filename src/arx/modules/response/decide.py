@@ -280,18 +280,20 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 outcome["pending_id"] = pid
                 status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
                             "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {status}"
-        elif tier == 1 and entry.get("blocked_before") and enforce and policy._hold_worthy(finding, {"tool": "sigstop"}) \
-                and (blocking.brake_state(now, finding.get("sev"), finding) or {}).get("quota") != "total":
+        elif tier == 1 and entry.get("blocked_before") and enforce and policy._hold_worthy(finding, {"tool": "sigstop"}):
             # Volvió tras caducar su bloqueo y sigue con señales claras de daño (en pruebas, el bot siguió
             # así). Con la retención no hay bucle de bloquear y soltar: se suspende otra vez y queda retenido hasta que
             # decidas; la decisión de terminarlo queda pendiente. También lo que se escapó con una versión anterior.
             pid = tier2._add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
                                                       action=plan['action'])})
             outcome["pending_id"] = pid
-            with config.released():   # 04-M2
-                done, revert = tier1._execute_tier1(finding, cfg)
+            full = (blocking.brake_state(now, finding.get("sev"), finding) or {}).get("quota") == "total"
+            with config.released():   # 04-M2: con el techo del servidor lleno, en la contención de su actor
+                done, revert = (actors.contain_actor(finding, cfg, now) or ("", None)) if full else \
+                    tier1._execute_tier1(finding, cfg)
             if revert:
-                blocking._note_action(now, finding=finding)
+                if not full:
+                    blocking._note_action(now, finding=finding)
                 for b in (blocks := blocking._load_blocks()):
                     if b.get("fp") == fp and b.get("revert") == revert:   # retenido ya: no espera a otra hora
                         b["expires_at"], b["held_at"] = None, _base._iso(now)
@@ -303,7 +305,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             else:
                 outcome["tier"] = 2
                 status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
-                            "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {done}"
+                            "or accept: arx accept {fp}", pid=pid, fp=fp) + (f" · {done}" if done else "")
         elif tier == 1 and entry.get("blocked_before"):
             outcome["tier"] = 2
             pid = tier2._add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
@@ -323,9 +325,10 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 and not (finding.get("target") or {}).get("stopped"):
             # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo. H3: el
             # texto dice qué cupo se agotó (antes nombraba la IP, como si ella lo hubiera gastado). El de un actor no
-            # deja de contenerlo: lo que siga haciendo va a una sola contención suya
+            # deja de contenerlo: lo que siga haciendo va a una sola contención suya. Con el techo del servidor lleno,
+            # igual, pero solo con señales inequívocas de ataque: los que ya lo gastaron no dejan suelto al siguiente
             over = None
-            if brk["quota"] in ("actor", "origin", "unknown"):
+            if brk["quota"] in ("actor", "origin", "unknown") or (brk["quota"] == "total" and actors.clear_harm(finding)):
                 with config.released():   # 04-M2
                     over = actors.contain_actor(finding, cfg, now)
             if over:

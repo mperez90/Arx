@@ -1090,9 +1090,14 @@ def check_gate_pin(c: dict) -> dict:
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}
+    lim = st.get("limits") if isinstance(st.get("limits"), dict) else {}
+    limits = tr("the gate cannot put back its limits nor those of Arx's slice: {why}", why=str(lim["why"])[:160]) \
+        if lim.get("why") else None    # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups
     if not b.get("kernel"):
+        if limits:
+            return _check("gate_pin", WARN, limits, tr("look at  arx gate status  and  journalctl -u arx-gate"))
         return _check("gate_pin", OK, tr("the gate does not decide in the kernel here (bpf-lsm backend off)"))
-    problems = []
+    problems = [limits] if limits else []
     if b.get("pin_why"):
         problems.append(tr("not pinned in the self-protection set: {why}", why=str(b["pin_why"])[:160]))
     if b.get("beat_why"):
@@ -1158,16 +1163,19 @@ def check_kshield(c: dict) -> dict:
     """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
     (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
     from arx.modules import kcover, selfprotect
+    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    note = (" · " + tr("kernel brake: this kernel's BTF does not name {args}; it uses their usual place",
+                       args=", ".join(str(a) for a in brake["assumed"][:4]))) if brake.get("assumed") else ""
     st = selfprotect.ask_gate({"op": "status"}) or {}
     if not st:
-        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)"))
+        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)") + note)
     if st.get("kcover") is None and not st.get("kcover_failed"):
         # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
         why = st.get("kcover_why") or tr("the gate did not load it")
-        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]))
+        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]) + note)
     rep = kcover.shield_report(st)
     parts = kcover.shield_parts(rep)
-    count = tr("{n} programs loaded", n=rep["loaded"])
+    count = tr("{n} programs loaded", n=rep["loaded"]) + note
     if rep.get("total"):
         count += " · " + tr("shield {ok}/{total} verified", ok=rep.get("verified"), total=rep.get("total"))
     if parts:
@@ -1175,6 +1183,37 @@ def check_kshield(c: dict) -> dict:
                       tr("what did not load leaves that limit open on this server; send this report "
                          "(arx doctor --json) and look at: sudo arx protect modules status"))
     return _check("kshield", OK, count)
+
+
+def check_valuable(c: dict) -> dict:
+    """Los árboles valiosos (kernel.valuable): en qué punto está el presupuesto de cada uno (aprendiendo, día n de 7;
+    fijado; o el suyo propio)."""
+    from arx.modules import vbudget
+    rows = vbudget.status_from_disk(c.get("cfg"))
+    if not rows:
+        return _check("valuable", OK, tr("no valuable trees configured (kernel.valuable)"))
+    parts = []
+    for r in rows:
+        if r["mode"] == "explicit":
+            parts.append(tr("{tree}: its own budget, {n}", tree=r["tree"], n=r["budget"]))
+        elif r["mode"] == "learning":
+            parts.append(tr("{tree}: learning, day {d} of {of} (ceiling {c})", tree=r["tree"], d=r["day"],
+                            of=r["of"], c=r["ceiling"]))
+        elif r["mode"] == "fixed":
+            parts.append(tr("{tree}: fixed at up to {n} ({a} account(s); any other, {floor})", tree=r["tree"],
+                            n=r["budget"], a=r["actors"], floor=r["floor"]))
+        elif r["mode"] == "general":
+            parts.append(tr("{tree}: the general budget, {n}", tree=r["tree"], n=r["budget"]))
+        else:
+            parts.append(tr("{tree}: starts learning when the service takes it", tree=r["tree"]))
+    blind = vbudget.btrfs_blind([r["tree"] for r in rows])
+    if blind:
+        return _check("valuable", WARN, "; ".join(parts) + ". " +
+                      tr("this kernel does not describe btrfs to Arx (no BTF for it): for {trees}, files of the other "
+                         "subvolumes of the same disk count as files of the tree", trees=", ".join(blind)),
+                      tr("load the btrfs module with its BTF (a kernel of your distribution has it) or give each of "
+                         "those trees its own disk"))
+    return _check("valuable", OK, "; ".join(parts))
 
 
 def check_log_anchor(c: dict) -> dict:
@@ -1323,7 +1362,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable), ("dns_boot", check_dns_boot),
+          ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────
