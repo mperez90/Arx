@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, consensus, ed25519, statefile, tpmseal  # noqa: E402
-from arx.modules import bpflsm, gatesign, logchain, peers, response, selfprotect, witness  # noqa: E402
+from arx.modules import arxprog, bpflsm, gatesign, logchain, peers, response, selfprotect, witness  # noqa: E402
 from arx.modules import witness_cli as wcli  # noqa: E402
 from arx.modules import witness_server as ws  # noqa: E402
 from _cuentas_fake import CLI, GUARD, KEY, _Gate  # noqa: E402
@@ -97,12 +97,16 @@ class TheGateSignsHeartbeats(_Signed):
     def test_a_beat_that_is_not_the_callers_is_not_signed(self):
         cases = {"pid": {**self.beat(), "pid": CLI}, "started": {**self.beat(), "started": 5.0},
                  "boot": {**self.beat(), "boot_id": "otro"}, "source": self.beat(source="cli"),
-                 "state": self.beat(state="stopped"), "agent": {**self.beat(), "agent": "0" * 32},
+                 "state": self.beat(state="frozen"), "agent": {**self.beat(), "agent": "0" * 32},
                  "hseq": {**self.beat(), "hseq": 0}, "entries": {**self.beat(), "entries": [1]}}
         for why, b in cases.items():
             r = self.sign(b)
             self.assertFalse(r["ok"], why)
             self.assertEqual(r["why"], why)
+
+    def test_the_guardian_gives_its_own_last_beat_as_it_leaves(self):
+        r = self.sign(self.beat(state="stopped", why="upgrade"))   # service.goodbye: ya no lo da su ExecStopPost
+        self.assertTrue(r["ok"], r)
 
     def test_what_only_the_gate_says_is_not_taken_from_the_caller(self):
         for extra in ({"removed": {"what": "remove"}}, {"signer": "gate"}):
@@ -500,6 +504,25 @@ class NotReadOutsideTheGate(unittest.TestCase):
             finally:
                 signer.close()
 
+    def test_the_keys_the_gate_holds_are_not_made_nor_set_aside_here(self):
+        from arx import consensus
+        from arx.modules import peers
+        for read, name in ((witness.secret, "witness.key"), (consensus.node_secret, "node.key"), (peers.x25519_secret, "node.x25519")):
+            path = self.d / "s" / name
+            with self.subTest(name):
+                gatesign._HELD[0] = True
+                with self.assertRaises(gatesign.Unavailable):
+                    read()
+                self.assertFalse(path.exists())
+                path.write_text("ab" * 9, encoding="ascii")        # a medias: del gate
+                with self.assertRaises(gatesign.Unavailable):
+                    read()
+                self.assertEqual(sorted(p.name for p in path.parent.glob(name + "*")), [name])
+                path.unlink()
+                gatesign._HELD[0] = False                          # sin gate, la de siempre
+                self.assertEqual(read(), read())
+                self.assertEqual(len(read()), 32)
+
     def test_without_the_gate_no_beat_goes_out(self):
         gatesign._HELD[0] = True
         config.save_config({"witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32}]}})
@@ -657,7 +680,8 @@ class TheSetListsTheKeys(_Signed):
             self.assertEqual(len(got), len(gatesign.KEY_FILES))
             self.assertTrue(got <= self.k._extra_guard())
             calls = []
-            self.k.sec = mock.Mock(files=set(), set_files=lambda f: calls.append(set(f)), generation=None)
+            self.k.sec = mock.Mock(files=set(), set_files=lambda f, gen=None: calls.append(set(f)) or True,
+                                   generation=lambda: 0)
             self.k.totp_inode = None
             with mock.patch.object(selfprotect.Keeper, "_registered", lambda s: True):
                 self.k._sync_extra()
@@ -676,9 +700,13 @@ class TheSetListsTheKeys(_Signed):
             def set_who(self, who):
                 pass
 
-            def set_files(self, files):
+            def generation(self):
+                return 0
+
+            def set_files(self, files, gen=None):
                 self.calls.append(set(files))
                 self.files = set(files)
+                return True
         self.k.sec, self.k.totp_inode, self.k.totp_wait = Set(), None, False
         with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 7), \
                 mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev), \
@@ -963,7 +991,7 @@ class TheCliAsksForThePermission(unittest.TestCase):
 
     def test_each_signing_command_asks_for_its_permission(self):
         self.assertEqual(self.run_cli("witness", "add", "https://w.example:8445", "--pin", "ab" * 32,
-                                      "--code", "AAAA"), 1)
+                                      "--code-stdin"), 1)
         self.assertEqual(self.run_cli("witness", "test"), 1)
         self.assertEqual(self.run_cli("log", "anchor"), 1)
         self.assertEqual(self.asked, [("configure", "witness add"), ("maintain", "witness test"),
@@ -983,14 +1011,20 @@ class TheStopOfTheUnit(unittest.TestCase):
     OWN = "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; }"
     ARGV = ["/usr/bin/python3", "-I", "-S", "/usr/lib/arx/arx.pyz", "service", "stopped"]
 
-    def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True):
+    def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True, runs=None, unit=()):
         shown = {"ControlPID": "4321", "SubState": "stop-post", "DropInPaths": "", "ExecStopPost": self.OWN,
                  **(props or {})}
-        with mock.patch("arx.sdbus.show_many", lambda units, ps, path=None: {"arx.service": shown}), \
+        def show_many(units, props, path=None):          # como systemd: solo lo que se le pide
+            return {"arx.service": {k: v for k, v in shown.items() if k in props}}
+        with mock.patch("arx.sdbus.show_many", show_many), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service" if cgroup
                                   else "/user.slice"), \
                 mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, root=None: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_exe_argv", lambda pid: (exe, argv or self.ARGV)), \
+                mock.patch.object(arxprog, "programs", lambda: frozenset({("/usr/lib/arx/arx.pyz",)})), \
+                mock.patch.object(arxprog, "why_not", lambda pid, **kw: runs), \
+                mock.patch.object(selfprotect, "_read_unit_code", lambda _u, shown: list(unit)), \
                 mock.patch.object(selfprotect, "_pid_still", lambda pid, fd: alive):
             return selfprotect.verified_stop_post(4321, 9)
 
@@ -1006,6 +1040,11 @@ class TheStopOfTheUnit(unittest.TestCase):
         self.assertFalse(self.check({"ExecStopPost": "  "}))
         self.assertFalse(self.check(argv=["/usr/bin/python3", "/usr/lib/arx/arx.pyz", "service", "down"]))
         self.assertFalse(self.check(exe="/usr/bin/perl"))
+        self.assertFalse(self.check(argv=["/usr/bin/python3", "/srv/arx.pyz", "service", "stopped"]))
+        self.assertFalse(self.check({"ExecStart": "{ path=/bin/sh ; argv[]=/bin/sh -c x ; }"}))
+        self.assertFalse(self.check(runs="interpreter: /srv/python3"))      # la misma identidad que se pide al guardián
+        self.assertFalse(self.check(runs=arxprog.PENDING))
+        self.assertFalse(self.check(unit=["User= (/etc/systemd/system/service.d/x.conf)"]))
         self.assertFalse(self.check(alive=False))
         self.assertFalse(self.check(cgroup=False))
 
@@ -1297,9 +1336,11 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         sec = mock.Mock(files=set(files))
         sec.lists = lambda d, i: any((f[0], f[1]) == (d, i) for f in sec.files)
 
-        def set_files(fs):
+        def set_files(fs, gen=None):
             sec.files = set(fs)
+            return True
         sec.set_files = set_files
+        sec.generation = lambda: 0
         sec.add_file = lambda d, i, g=0: set_files(sec.files | {(d, i, g)})
         self.k.sec = sec
         for p in (mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 0),
@@ -1635,15 +1676,15 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(renamed, [])                        # ni se reclama
         self.assertEqual(tmp.read_bytes(), b"llave a medias")
         os.unlink(self.state / "otro-nombre")
-        st = selfprotect._stat(os.getppid())
-        if st is None:
-            self.skipTest("sin /proc")
-        self.g.who = {(os.getppid(), bpflsm.ROLE_GATE, st[1])}   # el gate de antes, registrado y vivo
-        self.k.signer.tick()
-        self.assertTrue(tmp.exists())
-        self.assertIsNone(self.k.signer.orphans_gone)
-        self.g.who = {(2 ** 22 + 7, bpflsm.ROLE_GATE, 5)}     # uno que ya no vive no cuenta
-        self.assertFalse(self.k.signer._other_gate())
+        alive = {4242: (1, 777)}                              # un proceso vivo: su padre y su comienzo
+        with mock.patch.object(selfprotect, "_stat", alive.get):
+            self.g.who = {(4242, bpflsm.ROLE_GATE, 777)}     # el gate de antes, registrado y vivo
+            self.k.signer.tick()
+            self.assertTrue(tmp.exists())
+            self.assertIsNone(self.k.signer.orphans_gone)
+            for gone in ((4242, bpflsm.ROLE_GATE, 5), (2 ** 22 + 7, bpflsm.ROLE_GATE, 777)):
+                self.g.who = {gone}                          # otro con su pid, o uno que ya no vive: no cuenta
+                self.assertFalse(self.k.signer._other_gate())
         self.g.who = set()
         self.k.signer.tick()
         self.assertFalse(tmp.exists())

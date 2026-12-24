@@ -23,6 +23,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import procsig, response  # noqa: E402
+from arx.modules.response import freezer  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(__file__))
+import _fakecgroup  # noqa: E402
 
 LINUX = sys.platform.startswith("linux")
 # como root, los ficheros «de la cuenta» de las pruebas son de nobody (los de root se apartan, no solo se neutralizan)
@@ -264,6 +268,8 @@ class UndoWithoutOrigin(Isolated):
         with open(os.path.join(self.cg, self.cell, "cgroup.freeze"), "w") as f:
             f.write("1")
         os.makedirs(os.path.join(self.cg, "system.slice", "vivo.service"))
+        with open(os.path.join(self.cg, "system.slice", "vivo.service", "cgroup.procs"), "w"):
+            pass   # el núcleo lo crea con el cgroup
         self.sent, self.cont = [], []
         world = self
 
@@ -374,6 +380,7 @@ class HoldAreaBySystemd(Isolated):
             return R()
         with mock.patch.object(response, "CGROUP_FS", cg), \
                 mock.patch.object(response, "_confine_root", lambda: "arxconfine.slice/"), \
+                mock.patch.object(freezer, "kernel_set", _fakecgroup.kernel_set), \
                 mock.patch.object(response.subprocess, "run", run), \
                 mock.patch.object(response.subprocess, "Popen", side_effect=AssertionError("un hijo de Arx")):
             self.assertEqual(response._hold_area(), "arxconfine.slice/arxhold.service")

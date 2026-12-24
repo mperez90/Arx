@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import config, sdbus  # noqa: E402
 from arx.modules import dnsearly, gate, selfprotect, service, vitals  # noqa: E402
+from _stopped import units_stopped  # noqa: E402
 
 REAL = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("shutdown.target", "start")]
 LINUX = sys.platform.startswith("linux")
@@ -914,6 +915,7 @@ class UninstallingForgetsTheWatch(_Gate):
                                   {"ok": True}), \
                 mock.patch.object(service, "_gate_holds_removal", lambda: False), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", self.unit), \
+                units_stopped(), \
                 mock.patch.object(service.maintenance, "stop_all", side_effect=Enough):
             with self.assertRaises(Enough):
                 service.uninstall()

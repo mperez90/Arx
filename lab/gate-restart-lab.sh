@@ -74,12 +74,15 @@ check "el gate contesta en /run/arx/gate.sock (la autoprotección y el canal del
     vb "for i in \$(seq 20); do python3 -c '$SOCK' && exit 0; sleep 1; done; exit 1"
 check "guardián y gate activos, el núcleo protege" vb "sleep 5; systemctl is-active -q arx && systemctl is-active -q arx-gate \
     && arx protect | grep -q 'bpf-lsm: nobody outside Arx'"
-T0=$(vb "date +%s" | tr -d '\r')
+T0=$(vb "date +%s")
+T0=${T0%$'\r'}
+[[ "$T0" =~ ^[0-9]+$ ]] || { echo "la marca de tiempo de la VM no es un instante ($T0)"; exit 2; }
 G=$(v systemctl show -p MainPID --value arx-gate | tr -d '\r')
 echo "  grupos fanotify del gate (fd: marcas de sistema de ficheros):"
 vb "for f in /proc/$G/fd/*; do case \$(readlink \$f) in *fanotify*) n=\${f##*/}; \
     echo \"    fd \$n: \$(grep -c 'fanotify sdev' /proc/$G/fdinfo/\$n) sb, \$(grep -c 'fanotify ino' /proc/$G/fdinfo/\$n) inodos, \
 \$(grep -m1 flags /proc/$G/fdinfo/\$n | tr -s '\t' ' ')\";; esac; done"
+# testigo: el grupo de permiso se encontró (perm no vacío); el «= 0» de dentro es la máscara de FAN_NONBLOCK
 check "el grupo de permiso (sin FAN_NONBLOCK) tiene el número más alto" vb "perm=; hi=0
     for f in /proc/$G/fd/*; do case \$(readlink \$f) in *fanotify*) n=\${f##*/}; [ \$n -gt \$hi ] && hi=\$n
       fl=\$(awk '/^flags/{print \$2; exit}' /proc/$G/fdinfo/\$n); [ \$(( 0\$fl & 04000 )) = 0 ] && perm=\$n;; esac; done
@@ -97,8 +100,7 @@ step "5. el gate no lanza procesos (ni sudo, ni zpool, ni dpkg-query) y sabe qui
 # solo lo que registró un sudo del cgroup del gate (la propia orden de esta consulta también sale en el registro de sudo)
 N=$(vb "journalctl --no-pager -o cat --since @$T0 -t sudo _SYSTEMD_UNIT=arx-gate.service | grep -c 'unable to open'" \
     | tr -d '\r')
-B=$(vb "journalctl --no-pager -o cat -t sudo _SYSTEMD_UNIT=arx-gate.service | grep -c 'unable to open'" | tr -d '\r')
-echo "  «unable to open /etc/sudoers» de un sudo lanzado por el gate: ${N:-?} desde el paso 2 (${B:-?} en todo el diario)"
+echo "  «unable to open /etc/sudoers» de un sudo lanzado por el gate: ${N:-?} desde el paso 2"
 check "ninguno" test "${N:-1}" = 0
 # gatefix3: ningún hijo del gate, nunca: su cgroup solo tiene al gate. Mirando cada 50 ms, en reposo y mientras alguien
 # intenta cargar un módulo desde una sesión (el guardián de módulos lo niega y el gate lo apunta)
@@ -115,7 +117,7 @@ if [ -n "$MOD" ]; then
         systemd-run -q --unit=arxlab-modprobe --slice=user.slice sh -c 'sleep 1; for i in 1 2 3 4 5 6; do \
         modprobe $MOD; modprobe -r $MOD; sleep 0.5; done'"
     check "ningún hijo del gate mientras se intenta cargar $MOD" vb "$NOKIDS"
-    vb "journalctl -u arxlab-modprobe --no-pager -o cat | tail -2 | sed 's/^/    modprobe: /'; modprobe -r $MOD 2>/dev/null; true"
+    vb "journalctl -u arxlab-modprobe --no-pager -o cat --since -2min | tail -2 | sed 's/^/    modprobe: /'; modprobe -r $MOD 2>/dev/null; true"
 fi
 # gatefix4: la barrera del núcleo (seccomp, en todos los hilos del gate de la unidad real), además de la de Python
 check "la barrera del núcleo contra procesos nuevos está puesta en el gate (seccomp en todos sus hilos)" vb \

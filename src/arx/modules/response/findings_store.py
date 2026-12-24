@@ -27,7 +27,7 @@ def _findings_path():
 # hallazgo persistente que nadie acepta (M5.4). Quien lee desde este proceso (`load_findings`) ve la cuenta exacta; otro
 # proceso (la CLI) la ve con hasta SEEN_FLUSH_S de retraso. Si Arx muere de golpe se pierde, como mucho, ese minuto de cuenta.
 SEEN_FLUSH_S = 60.0
-_pending_seen: dict[str, dict] = {}   # fp → {"n": vistas sin volcar, "last": la hora de la última}
+_pending_seen: dict[str, dict] = {}   # fp → {"n": vistas sin volcar, "last": la hora de la última, "o": y en tiempo observado}
 _seen_flushed = [0.0]
 
 
@@ -40,7 +40,8 @@ def _merge_pending(st: dict) -> dict:
     for fp, p in list(_pending_seen.items()):
         e = st.get(fp)
         if isinstance(e, dict):   # una copia: la entrada puede ser la de la caché de `_read_findings`
-            st[fp] = {**e, "seen": int(e.get("seen", 0)) + p["n"], "last_seen": p["last"]}
+            # con su tiempo observado: con el de una vista anterior, el reanclaje devolvía `last_seen` a aquella
+            st[fp] = {**e, "seen": int(e.get("seen", 0)) + p["n"], "last_seen": p["last"], **({"seen_o": p["o"]} if p.get("o") else {})}
     return st
 
 

@@ -10,7 +10,7 @@ En el host de la consola (uno aparte, o el menos expuesto):
   arx console passkey [--list | --remove N]      un código de alta para añadir una passkey desde el navegador (0.1.2)
   arx console password                           la clave de la consola: con el código, la otra forma de entrar (0.1.2)
 En cada servidor protegido:
-  arx witness add URL --pin … --code …          emparejar (la consola se reconoce sola)
+  arx witness add URL --pin …                    emparejar: pide el código (la consola se reconoce sola)
   arx console actions on|off [--url URL]         aceptar acciones de esa consola (con tu palabra)
   arx console status                             consolas, si aceptan acciones, último latido
 """
@@ -268,7 +268,7 @@ def _consoles(cfg: dict) -> list[dict]:
 
 def _actions(args) -> int:
     from arx.modules import response
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     cons = _consoles(cfg)
     if not cons:
         print(tr("This server is not paired with any console (arx witness add …, with the code from the console)."))
@@ -282,7 +282,7 @@ def _actions(args) -> int:
     c = cfg.setdefault("console", {})
     allowed = [u for u in c.get("actions_from") or [] if u != url]
     if args.state == "on":
-        if not _word(cfg):
+        if not _word(cfg, action="console actions"):
             return 1
         from arx import accounts
         sec = config.load_secrets()
@@ -322,7 +322,7 @@ def _status(_args=None) -> int:
     return 0
 
 
-def _word(cfg: dict) -> bool:
+def _word(cfg: dict, action: str = "console") -> bool:
     """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre)."""
     from arx import accounts
-    return accounts.authorize("configure", "console") is not None
+    return accounts.authorize("configure", action) is not None

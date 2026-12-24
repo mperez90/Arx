@@ -37,7 +37,7 @@ class _Fresh(_Gate):
         self.start()
 
     def write(self, change):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         change(cfg)
         config.save_config(cfg)
         self.watch(5)
@@ -79,7 +79,10 @@ class InAnyOrder(_Fresh):
                 self.assertEqual(got.get("ip_response"), "block")
 
     def tearDown_and_fresh(self):
-        for p in (accounts._path(), config.secrets_path()):
+        # de cero también lo del gate de la vuelta anterior: con su marca de que gobierna, o su foto de las cuentas, el
+        # servidor ya tuvo cuentas y no se crea otra primera
+        for p in (accounts._path(), config.secrets_path(), config.state_dir() / accounts.GATE_STATE,
+                  selfprotect._totp_path(), selfprotect._totp_key_path()):
             if os.path.exists(p):
                 os.unlink(p)
         config.save_config({})

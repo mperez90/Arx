@@ -5,6 +5,7 @@
   arx export add json file [--path /var/log/arx/events.json]
   arx export add slack team --min-sev high          (la URL del webhook por la entrada estándar o preguntada)
   arx export add webhook ops --hmac                 (genera la clave de firma y la enseña UNA vez)
+  arx export add webhook ops --proxy-stdin          (un proxy con usuario y clave: por la entrada estándar)
   arx export add smtp mail --host smtp.example.com --from arx@example.com --to ops@example.com --user arx@…
   arx export add prometheus prom [--path …/arx.prom]
   arx export test NOMBRE                            un evento de prueba ahora, con el resultado
@@ -16,6 +17,7 @@ import argparse
 import secrets
 import sys
 import time
+import urllib.parse
 
 from arx import config
 from arx.i18n import tr
@@ -50,7 +52,11 @@ def register(sub) -> None:
     pa.add_argument("--path", default=None)
     pa.add_argument("--url-stdin", action="store_true", help=tr("read the URL from standard input"))
     pa.add_argument("--hmac", action="store_true", help=tr("sign webhooks (X-Arx-Signature); shows the key once"))
-    pa.add_argument("--proxy", default=None, help="http://proxy:3128")
+    pa.add_argument("--proxy", default=None,
+                    help=tr("http://host:port, without user and password (a proxy with them: --proxy-stdin)"))
+    pa.add_argument("--proxy-stdin", action="store_true",
+                    help=tr("read the proxy URL from standard input, kept with the secrets (one with a user and a "
+                            "password goes this way)"))
     pa.add_argument("--from", dest="sender", default=None)
     pa.add_argument("--to", default=None, help=tr("addresses, comma separated"))
     pa.add_argument("--user", default=None)
@@ -123,13 +129,26 @@ def _read_secret(prompt: str, from_stdin: bool) -> str:
     return config.read_masked(prompt).strip()
 
 
+def _proxy_errors(args) -> list[str]:
+    """Lo que está mal en el proxy pedido; el de --proxy, sin usuario ni clave (la línea de órdenes la lee cualquiera
+    en este equipo: esos van por --proxy-stdin, con los secretos)."""
+    from arx.export import sinks
+    from arx.export.transports import proxy_problem
+    if args.type not in sinks.PROXY_TYPES:
+        return ["proxy: " + tr("only for {t}", t=", ".join(sinks.PROXY_TYPES))]
+    if args.proxy is not None and args.proxy_stdin:
+        return ["proxy: " + tr("--proxy or --proxy-stdin, not both")]
+    why = proxy_problem(args.proxy) if args.proxy is not None else None
+    return ["proxy: " + why] if why else []
+
+
 def _split(v):
     return [x.strip() for x in v.split(",") if x.strip()] if v else None
 
 
 def _add(args) -> int:
     from arx.export import sinks
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     exp = cfg.setdefault("export", {})
     lst = exp.setdefault("sinks", [])
     if any(isinstance(s, dict) and s.get("name") == args.name for s in lst):
@@ -152,6 +171,8 @@ def _add(args) -> int:
             print(tr("No node_exporter textfile directory here; give one with --path DIR/arx.prom"))
             return 1
     errs = sinks.validate(spec)
+    if args.proxy is not None or args.proxy_stdin:
+        errs += _proxy_errors(args)
     if errs:
         print(tr("Not valid: {e}", e="; ".join(errs)))
         return 1
@@ -165,12 +186,23 @@ def _add(args) -> int:
             print(tr("Not valid: {e}", e=str(e)))
             return 1
         new_secrets["url"] = url
+        # el servidor (no la ruta, que es el secreto), en la configuración que avala el gate: lo que Arx nunca corta
+        spec["url_host"] = urllib.parse.urlsplit(url).hostname
     if args.type == "webhook" and args.hmac:
         new_secrets["hmac"] = secrets.token_urlsafe(32)
     if args.type == "smtp" and spec.get("user"):
         new_secrets["password"] = _read_secret(tr("SMTP password (not shown): "), args.password_stdin)
     if args.type == "crowdsec":
         new_secrets["password"] = _read_secret(tr("CrowdSec machine password (not shown): "), args.password_stdin)
+    if args.proxy_stdin:
+        from arx.export.transports import proxy_problem
+        proxy = _read_secret(tr("Proxy URL (not shown): "), False)
+        why = proxy_problem(proxy, with_user=True)
+        if why:
+            print(tr("Not valid: {e}", e="proxy: " + why))
+            return 1
+        new_secrets["proxy"] = proxy
+        spec["proxy_host"] = urllib.parse.urlsplit(proxy).hostname   # sin usuario ni clave, como url_host
     if new_secrets:
         sec = config.load_secrets()
         for k, v in new_secrets.items():
@@ -180,7 +212,16 @@ def _add(args) -> int:
     from arx.export import runner
     runner.forget(args.name)                      # un destino viejo con ese nombre no deja su cursor
     runner.init_cursor(args.name, bool(args.backfill))
-    config.save_config(cfg)
+    from arx.modules import config_cli
+    ok, why = config_cli.official_save(cfg, f"export add {args.name}")
+    if not ok:
+        if new_secrets:                           # sin el destino, tampoco quedan sus secretos
+            sec = config.load_secrets()
+            for k in new_secrets:
+                sec.pop(sinks.secret_key(args.name, k), None)
+            config.save_secrets(sec)
+        print("⛔ " + why)
+        return 1
     from arx.modules import response
     response.record({"kind": "export_added", "sev": "info",
                      "detail": tr("export destination {n} added ({t})", n=args.name, t=args.type)})
@@ -227,7 +268,7 @@ def _test(args) -> int:
 def _rm(args) -> int:
     from arx.export import runner, sinks
     from arx.modules.witness_cli import _word
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     lst = (cfg.get("export") or {}).get("sinks") or []
     keep = [s for s in lst if not (isinstance(s, dict) and s.get("name") == args.name)]
     if len(keep) == len(lst):
@@ -237,9 +278,14 @@ def _rm(args) -> int:
     if not _word(cfg):
         return 1
     cfg["export"]["sinks"] = keep
-    config.save_config(cfg)
+    from arx.modules import config_cli
+    ok, why = config_cli.official_save(cfg, f"export rm {args.name}", asked=True)
+    if not ok:
+        print("⛔ " + why)
+        return 1
     sec = config.load_secrets()
-    if any(sec.pop(sinks.secret_key(args.name, f), None) for f in ("url", "hmac", "password")):
+    fields = sorted({f for fs in sinks.SECRET_FIELDS.values() for f in fs})
+    if [sec.pop(sinks.secret_key(args.name, f)) for f in fields if sinks.secret_key(args.name, f) in sec]:
         config.save_secrets(sec)
     runner.forget(args.name)
     from arx.modules import response

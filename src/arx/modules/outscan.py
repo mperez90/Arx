@@ -20,7 +20,6 @@ import asyncio
 import ipaddress
 import re
 import socket
-import subprocess
 import time
 
 from arx import runcmd
@@ -99,12 +98,8 @@ def _dnat_now(now: float) -> set[int]:
         return _dnat_cache["ports"]
     ports: set[int] = set()
     if runcmd.tool("nft"):
-        try:
-            r = runcmd.run(["nft", "list", "ruleset"], capture_output=True, text=True, timeout=10)
-            if r.returncode == 0:
-                ports = dnat_ports(r.stdout)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        from arx.modules import nftrules
+        ports = dnat_ports(nftrules.host_listing() or "")
     _dnat_cache.update(at=now, ports=ports)
     return ports
 

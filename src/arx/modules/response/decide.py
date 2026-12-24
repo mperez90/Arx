@@ -383,7 +383,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         else:  # un hallazgo conocido, con el mismo estado: una vista más, sin tocar el disco
             p = findings_store._pending_seen.setdefault(fp, {"n": 0, "last": entry["last_seen"]})
             p["n"] += 1
-            p["last"] = entry["last_seen"]
+            p["last"], p["o"] = entry["last_seen"], entry.get("seen_o")
     if outcome["new"] or changed or revised:  # registrar solo lo nuevo o lo que cambia, no cada barrido
         from arx.modules import explain  # M1: evidencia y acciones del incidente (campos opcionales)
         inc = {"kind": "incident", **outcome}

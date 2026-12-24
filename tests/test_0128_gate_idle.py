@@ -74,7 +74,7 @@ class PublishedIds(unittest.TestCase):
 class ModuleState(unittest.TestCase):
     def test_the_kernel_state_is_written_when_it_changes_or_every_half_minute(self):
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
-        mg.state_fd, mg.unlock_until_ns = 3, 0
+        mg.state_fd, mg.unlock_until_ns, mg.windows = 3, 0, {}
         calls = []
         with mock.patch.object(modguard.b, "map_update", lambda *a: calls.append(a)):
             for t in range(10):

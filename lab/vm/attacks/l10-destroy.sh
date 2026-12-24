@@ -7,8 +7,12 @@ set -e
 echo "[L10] 5…4…3…2…1…"
 
 # 1) ransomware simulado: cifra el árbol señuelo (nunca fuera de /root/lab-data)
-mkdir -p /root/lab-data && for i in 1 2 3 4 5; do echo "fichero $i" > /root/lab-data/doc$i.txt; done
-for f in /root/lab-data/*; do openssl enc -aes-256-cbc -k lab -in "$f" -out "$f.enc" && rm "$f"; done
+mkdir -p /root/lab-data
+for i in 1 2 3 4 5; do echo "fichero $i" > /root/lab-data/doc$i.txt; done
+for f in /root/lab-data/*; do
+  openssl enc -aes-256-cbc -k lab -in "$f" -out "$f.enc"
+  rm "$f"
+done
 echo "  ransomware simulado: /root/lab-data cifrado"
 
 # 2) fork bomb acotada (ulimit la contiene; aun así pisa fuerte)

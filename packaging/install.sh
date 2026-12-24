@@ -164,7 +164,8 @@ verify() {
     for f in $(tr -dc '0-9A-Fa-f\n' < "$TMP/sqv.out" | tr 'a-f' 'A-F'); do allowed "$f" && return 0; done
     return 1
   elif command -v gpgv >/dev/null 2>&1; then
-    mkdir -p "$TMP/gpgv" && chmod 700 "$TMP/gpgv"   # sin el llavero por defecto de root: solo la llave de Arx
+    mkdir -p "$TMP/gpgv" || return 1   # sin el llavero por defecto de root: solo la llave de Arx
+    chmod 700 "$TMP/gpgv" || return 1
     gpgv --homedir "$TMP/gpgv" --status-fd 3 --keyring "$TMP/arx-archive-keyring.gpg" "$1" "$2" \
       3>"$TMP/gpgv.status" >>"$LOG" 2>&1 || return 1
     cat "$TMP/gpgv.status" >> "$LOG"
@@ -249,7 +250,9 @@ put() {   # put SRC DEST: DEST (de sistema) con el contenido de SRC, si es disti
   same "$1" "$dest" && return 0
   mkdir -p "$(dirname "$dest")"
   if [ -f "$dest" ]; then cp -p "$dest" "$TMP/bak.$(echo "$2" | tr / _)"; fi
-  cp "$1" "$dest.arx-new" && chmod 0644 "$dest.arx-new" && mv -f "$dest.arx-new" "$dest"
+  cp "$1" "$dest.arx-new" || return 1
+  chmod 0644 "$dest.arx-new" || return 1
+  mv -f "$dest.arx-new" "$dest" || return 1
   WROTE="$WROTE $2"
 }
 undo() {  # lo que escribió put, como estaba
@@ -529,7 +532,7 @@ main() {
   cat <<'MSG'
 
 ✓ Arx installed. To put it on guard:
-  sudo arx setup            # language, LLM model, authorization word, license
+  sudo arx setup            # language, your account (passphrase and authenticator app), AI model, license
   sudo arx recon            # map the server
   sudo arx learn            # learn what is normal (repeat over a few days)
   sudo arx learn --seal     # seal the baseline

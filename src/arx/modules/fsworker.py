@@ -14,10 +14,14 @@ FUSE que no es de fiar): lo normal es que ni siquiera haga falta matarlo.
 
 Operaciones (todas devuelven un dict o None): `stat`, `chain` (stat de la ruta y de todos sus antecesores, para «¿lo
 puede reescribir otro?»), `hash` (sha256 o md5 del contenido, con tope), `sample` (cabeza, cola y sha256 entero, para el
-análisis estático), `read` (hasta N bytes).
+análisis estático), `read` (hasta N bytes), `modules` (lo que Python puede cargar del directorio de un guion: compila
+fuentes que puede haber escrito cualquiera, así que va con tope de memoria, en un proceso que no hace nada más, y nunca en
+un hilo del gate), `tree` (lo que Python puede cargar de un directorio suyo, con la firma de cada fichero) y `kept` (si cada
+bytecode guardado es el de su fuente; como `modules`, con tope y aparte).
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import select
@@ -99,7 +103,316 @@ def _glob(pattern: str, limit: int) -> list[str]:
             if len(nxt) > limit * 4:
                 break
         found = nxt[:limit * 4]
-    return [p for p in found if fusefence.safe_stat(p, follow=False) is not None][:limit]
+    return [p for p in found if fusefence.safe_stat(p, follow=False) is not None or fusefence.last_why() == "link"][:limit]
+
+
+_IMPORTS = (".py", ".pyc", ".so")
+_METADATA = (".dist-info", ".egg-info")
+_NODE = (".js", ".mjs", ".cjs", ".node", ".ts", ".mts", ".cts")   # y package.json, que dice cuál de ellos se carga
+_SITES = ("site-packages", "dist-packages")
+MARK = 20                # lo que ocupa la marca de un fichero (_tree)
+SOURCE_CAP = 256 << 10   # un fichero de Python más grande no se compila (cuesta memoria): cuenta el bytecode que haya de él
+CACHE_CAP = 2 << 20      # y el bytecode más grande no se lee: cuenta el resumen del fichero
+UNKNOWN = "?"            # delante del resumen de un bytecode que no se sabe leer: ni es el de su fuente ni deja de serlo
+WALK_S = 10.0            # lo más que se tarda en mirar lo que hay junto a un guion
+NAMES_CAP = 50_000       # los nombres que se miran, entre todos los directorios, para saber qué puede cargar un guion
+MEMORY_CAP = 96 << 20    # lo que ese trabajador puede pedir de más (un módulo de verdad de 256 KB pide menos de 40)
+KEPT_SOURCE = 768 << 10  # lo mismo, de lo que hay instalado (_kept): ahí hay fuentes de verdad más grandes
+KEPT_CACHE = 4 << 20
+KEPT_MEMORY = 160 << 20
+_CAPS = {"modules": MEMORY_CAP, "kept": KEPT_MEMORY}     # cada petición de estas, en un proceso nuevo y con su tope
+
+
+def _bounded(extra: int) -> None:
+    """Desde aquí este proceso no puede tener más de `extra` bytes por encima de los que ya tiene: lo que no quepa es un
+    MemoryError suyo, y el bytecode que no se pudo comparar cuenta por lo que lleva."""
+    if sys.platform.startswith("linux"):
+        import resource
+        _got, pages = _do({"op": "read", "path": "/proc/self/statm", "limit": 256})
+        top = int(pages.split()[0]) * resource.getpagesize() + extra
+        resource.setrlimit(resource.RLIMIT_AS, (top, top))
+
+
+def _names(folder: str) -> list[str] | None:
+    """Los nombres de un directorio (hasta NAMES_CAP + 1); None si no se deja listar."""
+    from arx.modules import fusefence
+    fd = fusefence.safe_open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if fd is None:
+            return None
+        with os.scandir(fd) as every:
+            return sorted(e.name for e in itertools.islice(every, NAMES_CAP + 1))
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _module(path: str) -> list:
+    """[ruta, [dev, ino, tamaño, mtime, ctime], sha256]: sin firma ni resumen, lo que no se deja leer."""
+    st, digest = _digest(path)
+    return [path, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None, digest]
+
+
+def _caches(folder: str, names: list[str], until: float, since: float = 0.0) -> list | None:
+    """El bytecode guardado (`folder`/__pycache__) de las fuentes de ese directorio que no es el que sale de compilarlas,
+    como lo de _module: Python lo carga en su lugar. Su resumen es el de lo que lleva (pycache.digest), sin la fecha de la
+    fuente; el de un Python que no se conoce, el del fichero, con UNKNOWN delante. El que sí lo es no cuenta: Python lo
+    escribe solo; con `since`, si ya estaba así en ese momento. None si se hace tarde (`until`) o hay demasiado."""
+    from arx.modules import pycache
+    out, at, sources = [], os.path.join(folder, "__pycache__"), {n for n in names if n.endswith(".py")}
+    inside = _names(at)
+    if inside is None:
+        return [] if _what(at) in (None, "file") else [[at, None, None]]
+    if len(inside) > NAMES_CAP:
+        return None
+    for name in inside:
+        source = name.split(".")[0] + ".py"
+        if not name.endswith(".pyc") or source not in sources:
+            continue                       # sin su fuente al lado Python no lo mira
+        if time.monotonic() > until:
+            return None
+        path = os.path.join(at, name)
+        got, data = _do({"op": "read", "path": path, "limit": CACHE_CAP})   # cortado o sin leer, no se entiende
+        src, code = _do({"op": "read", "path": os.path.join(folder, source), "limit": SOURCE_CAP + 1})
+        _beat()
+        mark = pycache.digest(data)
+        _beat()
+        if mark and src and len(code) <= SOURCE_CAP and not (since and got["st"]["ctime_ns"] / 1e9 > since) and \
+                pycache.compiled_from(code, data, name, mark) is True:
+            continue
+        mine = _module(path)               # se firma después de leerlo: uno que cambie entre medias no se reconoce
+        mine[2] = mine[2] and (mark or (mine[2] if pycache.known(data) else UNKNOWN + mine[2]))
+        out.append(mine)
+    return out
+
+
+def _modules(script: str, limit: int, seconds: float = WALK_S, since: float = 0.0) -> list | bool | None:
+    """Lo que Python puede cargar del directorio de un guion, que es donde busca primero, lo pida el guion, otro módulo o una
+    biblioteca: los ficheros que se importan, los de los directorios con nombre de módulo (tengan __init__ o no), los
+    metadatos de paquetes (dicen qué cargar) y el bytecode de todos ellos que no salga de su fuente (_caches).
+    [[ruta, [dev, ino, tamaño, mtime, ctime], sha256]…] (sin firma ni resumen, lo que no se deja leer); None si no se pudo
+    mirar; False si es más de `limit`, o hay que mirar demasiado (o más de `seconds`) para saberlo."""
+    from arx.modules import fusefence
+    real = _real(script, True)
+    if real is None:
+        return None
+    top = os.path.dirname(real)
+    out, todo, seen, looked, until = [], [top], set(), 0, time.monotonic() + min(seconds, WALK_S)
+    while todo:
+        at = todo.pop()
+        st = fusefence.safe_stat(at, follow=True)
+        key = (st.st_dev, st.st_ino) if st else at
+        if key in seen:
+            continue
+        seen.add(key)
+        names = _names(at)
+        if names is None:
+            if at == top:
+                return None
+            out.append([at, None, None])
+            continue
+        looked += len(names)
+        if looked > NAMES_CAP:
+            return False
+        root = at == top or at.endswith(".egg")
+        for name in names:
+            path = os.path.join(at, name)
+            if name == "__pycache__":
+                kept = _caches(at, names, until, since)
+                if kept is None:
+                    return False
+                out += kept
+            elif root and (name.endswith(_METADATA) or name == "EGG-INFO"):
+                inside = _names(path)
+                if inside and len(inside) > NAMES_CAP:
+                    return False
+                if inside is None:
+                    out.append(_module(path))         # un fichero, o no se deja listar
+                elif "entry_points.txt" in inside:
+                    out.append(_module(os.path.join(path, "entry_points.txt")))
+            elif root and name.endswith((".egg", ".egg-link")):
+                if name.endswith("-link"):
+                    out.append([path, None, None])    # lo que se carga está en otro directorio
+                elif _what(path) == "dir":
+                    todo.append(path)
+                else:
+                    out.append(_module(path))
+            elif name.split(".")[0].isidentifier() and path != real and (name.endswith(_IMPORTS) or "." not in name):
+                what = _what(path)
+                if what == "dir" and "." not in name:
+                    todo.append(path)
+                elif what == "?" or (what == "file" and name.endswith(_IMPORTS)):
+                    out.append(_module(path))
+            if len(out) > limit or time.monotonic() > until:
+                return False
+            _beat()
+    return sorted(out, key=lambda m: m[0])
+
+
+def _node_modules(script: str, homes: list[str], limit: int, seconds: float = WALK_S, each=_module) -> list | bool | None:
+    """Lo que Node puede cargar por un guion, como _modules: los ficheros con código y los package.json de su directorio, de
+    cada `node_modules` de ahí hacia arriba y de `homes` (los de la cuenta), con todo lo que cuelgue de ellos. `each`: lo que
+    se apunta de cada uno."""
+    from arx.modules import fusefence
+    real = _real(script, True)
+    if real is None:
+        return None
+    top = at = os.path.dirname(real)
+    todo, out, seen, looked, until = list(homes), [], set(), 0, time.monotonic() + min(seconds, WALK_S)
+    while at != (up := os.path.dirname(at)):
+        at = up
+        todo.append(os.path.join(at, "node_modules"))
+    may_miss = set(todo)
+    todo.append(top)
+    while todo:
+        at = todo.pop()
+        st = fusefence.safe_stat(at, follow=True)
+        if st is None and at in may_miss and fusefence.last_why() == "missing":
+            continue
+        key = (st.st_dev, st.st_ino) if st else at
+        if key in seen:
+            continue
+        seen.add(key)
+        names = _names(at)
+        if names is None:
+            if at == top:
+                return None
+            out.append([at, None, None])
+            continue
+        looked += len(names)
+        if looked > NAMES_CAP:
+            return False
+        for name in names:
+            path = os.path.join(at, name)
+            what = _what(path) if path != real else None
+            if what == "dir":
+                todo.append(path)
+            elif what and (name.endswith(_NODE) or name == "package.json"):
+                out.append(each(path))
+            if len(out) > limit or time.monotonic() > until:
+                return False
+            _beat()
+    return sorted(out, key=lambda m: m[0])
+
+
+def _photo(script: str, lang: str, homes: list[str], limit: int) -> str | bool | None:
+    """Cómo está ahora lo que ese guion puede cargar, en un resumen: la ruta y la firma de cada fichero, sin leer ninguno.
+    Sin el bytecode guardado, que Python escribe cuando le parece. False si es demasiado; None si no se pudo mirar."""
+    import hashlib
+    from arx.modules import fusefence
+
+    def sign(path):
+        st = fusefence.safe_stat(path, follow=True)
+        return [path, [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] if st else None]
+    real = _real(script, True)
+    got = None if real is None else _node_modules(real, homes, limit, each=sign) if lang == "node" else \
+        _tree(os.path.dirname(real), None, limit, caches=False)
+    return got if got is None or got is False else \
+        hashlib.sha256(repr(sorted(got.items()) if isinstance(got, dict) else got).encode("utf-8", "surrogateescape")).hexdigest()[:32]
+
+
+def _tree(top: str, only: str | None, limit: int, caches: bool = True) -> dict | bool | None:
+    """Lo que Python puede cargar de un directorio de los suyos (o de un zip que esté en su sitio), por entradas: lo que
+    cuelga de cada nombre de arriba. {nombre: marcas}, una por fichero (MARK letras: la ruta y su firma), en orden y seguidas.
+    Con `only`, los ficheros de esa entrada: [[ruta, a dónde lleva, [dev, ino, tamaño, mtime, ctime], marca]…] (sin firma, el
+    directorio que no se deja listar). {} si no está; False si hay más de `limit`; None si no se dejó mirar. Sin `caches`, el
+    bytecode de __pycache__ no se mira."""
+    import hashlib
+    import stat as _stat
+    from arx.modules import fusefence
+
+    def sign(st):
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+    def add(entry, path, sig, real=None):
+        rel = repr((path[len(top):], sig)).encode("utf-8", "surrogateescape")
+        mark = hashlib.blake2b(rel, digest_size=MARK // 2).hexdigest()
+        out.setdefault(entry, []).append([path, real or path, sig, mark] if only else mark)
+        total[0] += 1
+
+    out, total, first = {}, [0], fusefence.safe_stat(top, follow=True)
+    if first is None:
+        return {} if fusefence.last_why() == "missing" else None
+    if _stat.S_ISREG(first.st_mode):
+        add(os.path.basename(top), top, sign(first), _real(top, True))
+    todo, seen, names = [(top, "")] if _stat.S_ISDIR(first.st_mode) else [], set(), 0
+    while todo:
+        at, entry = todo.pop()
+        fd = fusefence.safe_open(at, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if fd is None:
+                raise OSError("no se abre")
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            with os.scandir(fd) as every:
+                for e in every:
+                    name, path, mine = e.name, os.path.join(at, e.name), entry or e.name
+                    names += 1
+                    if names > limit * 4 or total[0] > limit:
+                        return False
+                    if only and mine != only or not entry and name in _SITES:
+                        continue
+                    link, plain = e.is_symlink(), name.split(".")[0].isidentifier()
+                    if name.endswith(_IMPORTS) and (plain or at.endswith(".libs")):
+                        st = fusefence.safe_stat(path, follow=True) if link else e.stat(follow_symlinks=False)
+                        if st is not None and _stat.S_ISREG(st.st_mode):
+                            own = sign(e.stat(follow_symlinks=False)) if link else []
+                            add(mine, path, sign(st) + own, _real(path, True) if link and only else None)
+                    elif name == "__pycache__" and not caches:
+                        continue
+                    elif name == "__pycache__" or "." not in name and plain or not entry and name.endswith(".libs"):
+                        if e.is_dir(follow_symlinks=False) or link and _what(path) == "dir":
+                            todo.append((path, mine))
+        except OSError:
+            if not entry:
+                return None
+            add(entry, at, None)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        _beat()
+    if total[0] > limit:
+        return False
+    return out if only else {name: "".join(sorted(marks)) for name, marks in out.items()}
+
+
+def _kept(pairs: list, seconds: float) -> list:
+    """De cada [bytecode, su fuente]: [si es lo que sale de compilarla (None, no se sabe), la firma de lo que se leyó]. Los
+    que no dio tiempo, no están."""
+    from arx.modules import pycache
+    out, until = [], time.monotonic() + seconds
+    for cache, source in pairs:
+        if out and time.monotonic() > until:
+            break
+        got, data = _do({"op": "read", "path": cache, "limit": KEPT_CACHE + 1})
+        src, code = _do({"op": "read", "path": source, "limit": KEPT_SOURCE + 1})
+        _beat()
+        is_it = pycache.compiled_from(code, data, os.path.basename(cache)) if got and src and \
+            len(data) <= KEPT_CACHE and len(code) <= KEPT_SOURCE else None
+        st = got["st"] if got else None
+        out.append([is_it, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None])
+        _beat()
+    return out
+
+
+def _what(path: str) -> str | None:
+    """"dir", "file", None si no hay nada (tampoco al final de un enlace) o "?" si no se deja mirar."""
+    import stat as _stat
+    from arx.modules import fusefence
+    st = fusefence.safe_stat(path, follow=True)
+    if st is None:
+        return None if fusefence.last_why() == "missing" else "?"
+    return "dir" if _stat.S_ISDIR(st.st_mode) else "file"
+
+
+def _digest(path: str) -> tuple[dict | None, str | None]:
+    """(stat, sha256) de un fichero normal; el resumen, None si pasa de HASH_CAP."""
+    got, _data = _do({"op": "hash", "path": path})
+    return (got["st"], got.get("hex")) if got else (None, None)
 
 
 _hb = {"out": None, "t": 0.0}
@@ -149,6 +462,19 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         return {"chain": out}, b""
     if op == "glob":
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
+    if op == "modules" and req.get("lang") == "node":
+        return {"modules": _node_modules(path, [str(h) for h in req.get("homes") or []], int(req.get("limit") or 256),
+                                         float(req.get("seconds") or 0.0))}, b""
+    if op == "modules":
+        return {"modules": _modules(path, int(req.get("limit") or 256), float(req.get("seconds") or 0.0),
+                                    float(req.get("since") or 0.0))}, b""
+    if op == "photo":
+        return {"photo": _photo(path, str(req.get("lang")), [str(h) for h in req.get("homes") or []],
+                                int(req.get("limit") or 256))}, b""
+    if op == "tree":
+        return {"tree": _tree(path, req.get("only"), int(req.get("limit") or 0))}, b""
+    if op == "kept":
+        return {"kept": _kept(req.get("pairs") or [], float(req.get("seconds") or 0.0))}, b""
     if op == "fqdn":
         import socket
         return {"fqdn": socket.getfqdn(path or "")}, b""
@@ -233,6 +559,8 @@ def _serve() -> None:
             last["id"] = None
             out.write(b"A " + os.fsencode(str(req.get("path")))[:4096].replace(b"\n", b" ") + b"\n")
             out.flush()
+            if req.get("op") in _CAPS:
+                _bounded(_CAPS[req["op"]])
             meta, data = _do(req)
         except Exception as e:  # noqa: BLE001 - una petición mala no tumba al trabajador
             meta, data = {"error": type(e).__name__}, b""
@@ -275,15 +603,19 @@ def _spawn():
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd="/", bufsize=0)
 
 
-def _discard(p, at: str | None, mount: dict | None = None) -> None:
-    """El trabajador no contestó: se mata y se tira (si ni SIGKILL lo saca, se abandona: es otro proceso, no un hilo de
-    Arx). El montaje en el que entró (el que dijo él por su mnt_id; si no llegó a decirlo, el del texto de la ruta, sin
-    tocar el sistema de ficheros) se marca y se dice en el acto."""
+def _kill(p) -> None:
     for act in (lambda: p.send_signal(signal.SIGKILL), p.stdin.close, p.stdout.close):
         try:
             act()
         except (OSError, ValueError):
             pass
+
+
+def _discard(p, at: str | None, mount: dict | None = None) -> None:
+    """El trabajador no contestó: se mata y se tira (si ni SIGKILL lo saca, se abandona: es otro proceso, no un hilo de
+    Arx). El montaje en el que entró (el que dijo él por su mnt_id; si no llegó a decirlo, el del texto de la ruta, sin
+    tocar el sistema de ficheros) se marca y se dice en el acto."""
+    _kill(p)
     _fence(at, mount)
 
 
@@ -432,6 +764,9 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
     if INPROC or (not anyos and not sys.platform.startswith("linux") and os.environ.get("ARX_FSWORKER") != "1"):
         meta, data = _do(req)   # fuera de Linux no hay FUSE de usuarios que esperar: en el propio proceso
         return meta, data
+    alone = req.get("op") in _CAPS         # con su tope de memoria: un proceso para él solo, nunca un hilo del gate
+    if alone and NO_PROCESSES:
+        return None
     deadline = time.monotonic() + deadline_s
     path = req.get("path")
     if req.get("op") not in ("resolve", "fqdn"):
@@ -450,7 +785,7 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
             slots.release()
     try:
         p = None
-        while _idle:
+        while _idle and not alone:
             cand = _idle.pop()
             if cand.poll() is None:
                 p = cand
@@ -467,7 +802,10 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
         if len(got) == 3:
             _discard(p, got[1], got[2])
             return None
-        _idle.append(p)
+        if alone:
+            _kill(p)
+        else:
+            _idle.append(p)
         return got
     finally:
         slots.release()
@@ -507,3 +845,34 @@ def glob(pattern: str, limit: int = 256) -> list[str] | None:
     """Las rutas que casan con el patrón (hasta `limit`), o None si no se pudo mirar a tiempo."""
     got = call({"op": "glob", "path": pattern, "limit": limit})
     return (got[0] or {}).get("hits") if got and got[0] else None
+
+
+def modules(script: str, limit: int = 256, seconds: float = WALK_S, since: float = 0.0) -> list | bool | None:
+    """Lo que Python puede cargar del directorio de ese guion (ver _modules): False si es demasiado, None si no se sabe."""
+    got = call({"op": "modules", "path": script, "limit": limit, "seconds": seconds, "since": since})
+    return (got[0] or {}).get("modules") if got and got[0] else None
+
+
+def node_modules(script: str, homes: list[str], limit: int = 256, seconds: float = WALK_S) -> list | bool | None:
+    """Lo mismo, de un guion de Node (ver _node_modules)."""
+    got = call({"op": "modules", "lang": "node", "path": script, "homes": homes, "limit": limit, "seconds": seconds})
+    return (got[0] or {}).get("modules") if got and got[0] else None
+
+
+def photo(script: str, lang: str, homes: list[str], limit: int = 256) -> str | bool | None:
+    """Cómo está ahora lo que ese guion puede cargar, en un resumen (ver _photo)."""
+    got = call({"op": "photo", "path": script, "lang": lang, "homes": homes, "limit": limit})
+    return (got[0] or {}).get("photo") if got and got[0] else None
+
+
+def tree(path: str, only: str | None = None, limit: int = 100_000) -> dict | bool | None:
+    """Lo que Python puede cargar de uno de sus directorios (ver _tree): False si es demasiado, None si no se sabe."""
+    got = call({"op": "tree", "path": path, "only": only, "limit": limit}, deadline_s=DEADLINE_S * 2)
+    return (got[0] or {}).get("tree") if got and got[0] else None
+
+
+def kept(pairs: list, seconds: float = WALK_S) -> list | None:
+    """Si cada bytecode guardado es el de su fuente (ver _kept): los que dio tiempo, en orden. None si no se sabe de ninguno."""
+    got = call({"op": "kept", "path": pairs[0][0], "pairs": pairs, "seconds": seconds}, deadline_s=DEADLINE_S * 2) \
+        if pairs else None
+    return (got[0] or {}).get("kept") if got and got[0] else None

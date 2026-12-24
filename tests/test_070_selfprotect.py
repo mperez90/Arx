@@ -112,8 +112,12 @@ class StopPolicyTests(Base):
         pkg = os.path.join(self.d, "cache", "arx-0.1.0-1.noarch.rpm")
         other = os.path.join(self.d, "cache", "bash-5.2-1.x86_64.rpm")
         os.makedirs(os.path.dirname(pkg))
-        for path in (pkg, other):
-            open(path, "w").close()
+        from test_0112_paquete_por_contenido import rpm_bytes
+        for path, name in ((pkg, "arx"), (other, "bash")):     # Arx reconoce su paquete por lo que dice dentro
+            with open(path, "wb") as f:
+                f.write(rpm_bytes(name))
+        selfprotect._pkg_seen.clear()
+        self.addCleanup(selfprotect._pkg_seen.clear)
         for pid, argv, opened in ((20, ["/usr/bin/python3", "/usr/bin/dnf", "upgrade", "-y"], [other]),
                                   (21, ["python3", "/tmp/fake.py"], [pkg])):          # no es un gestor: no cuenta
             os.makedirs(os.path.join(proc, str(pid), "fd"))
@@ -338,6 +342,9 @@ class GateSocket(Base):
             k.sync({"protect": {"enabled": False}, "auth_word": self.word})
             self.assertEqual(closed, [])
             self.assertIsNotNone(k.sg)
+            with mock.patch.object(k, "_sync_readers", mock.Mock(side_effect=AttributeError("x"))):   # tampoco lo tumba
+                k.sync({"protect": {"enabled": False}, "auth_word": self.word})
+            self.assertEqual((closed, k.rl_why), ([], "AttributeError: x"))
             f = selfprotect.findings(k.poll())
             self.assertEqual((f[0]["sev"], f[0]["kind"]), ("high", "self_tamper"))
             k.unlocked_until = time.time() + 300                                # arx protect off abre antes la ventana

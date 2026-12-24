@@ -448,21 +448,31 @@ class TheGateDecides(Base):
         self.assertEqual(set(gate._PROTECTED), set(response._PROTECTED_DAEMONS))
 
     def test_arx_itself_reading_a_bait_is_not_an_event(self):
-        g = self.gate()
+        from arx.modules import selfprotect
+        g, looked = self.gate(), []
+        g._halt = lambda pid, birth=None: self.kills.append(pid) or True
         with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "cgroup": "system.slice/arx.service"}), \
-                mock.patch.object(gate, "open_intent", lambda pid: self.fail("no se mira")):
+                mock.patch.object(selfprotect, "is_arx", lambda pid: pid == 4242), \
+                mock.patch.object(selfprotect, "maybe_arx", lambda pid: pid == 4243), \
+                mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!x.pdf"), \
+                mock.patch.object(gate, "_start_of", lambda pid: 1), \
+                mock.patch.object(gate, "open_intent", lambda pid: looked.append(pid) or "write"):
             g.handle_canary(NO_FD, 4242)
-        self.assertEqual((self.answers, g.queue), ([True], []))
+            self.assertEqual((self.answers, g.queue, looked), ([True], [], []))
+            g.handle_canary(NO_FD, 4243)          # puede ser un servicio suyo recién arrancado: se apunta, sin pararlo
+        self.assertEqual([(r["pid"], r["stopped"]) for r in g.queue], [(4243, False)])
+        self.assertEqual(self.kills, [])
 
     def test_any_error_allows(self):
         g = gate.Gate.__new__(gate.Gate)
         g.queue, g.counts, g.written = [], __import__("collections").Counter(), __import__("threading").Event()
-        g.pending_since = 0.0
+        g.pending_since, g.mode = 0.0, "prevent"
         answers = []
         g._respond = lambda efd, allow: answers.append(allow)
         with mock.patch.object(gate, "open_intent", lambda pid: 1 / 0):
             g.handle_canary(NO_FD, 4242)
         self.assertEqual(answers, [True])
+        self.assertEqual([(r["action"], r["intent"], r["stopped"]) for r in g.queue], [("bait", "unknown", False)])
 
 
 class TheGuardHears(Base):

@@ -24,10 +24,10 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import bpflsm, selfprotect  # noqa: E402
+from arx.modules import arxprog, bpflsm, selfprotect  # noqa: E402
 
 GUARD_ARGV = ["/usr/bin/python3.12", "/usr/lib/arx/arx.pyz", "guard", "--enforce"]
-GATE_ARGV = ["/usr/bin/python3.12", "/usr/bin/arx", "gate", "run"]
+GATE_ARGV = ["/usr/bin/python3.12", "/usr/lib/arx/arx.pyz", "gate", "run"]
 TCK = 100
 
 
@@ -45,6 +45,8 @@ class FakeProcs:
         self.members = {}
         self.cgroup = {}
         self.age, self.threads, self.comm = {}, {}, {}   # por defecto: viejo, un hilo, sin nombre
+        self.why = {}             # pid → por qué no corre solo el programa de Arx (arxprog.why_not)
+        self.code = {}            # unidad → lo que en ella decide qué código corre y Arx no puso
 
     def add(self, pid, ppid, exe="/usr/bin/python3.12", argv=GUARD_ARGV, start=None):
         self.procs[pid] = (ppid, start if start is not None else pid * 10, exe, argv)
@@ -65,11 +67,15 @@ class FakeProcs:
                 mock.patch.object(selfprotect, "_unit_times",
                                   lambda unit: (self.started.get(unit), self.active.get(unit), self.types.get(unit, ""))),
                 mock.patch.object(selfprotect, "_launch_anchor", lambda unit: self.anchor.get(unit)),
+                mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: self.why.get(pid)),
+                mock.patch.object(arxprog, "image", lambda pid: tuple(map(str, self.procs[pid][1:])) if pid in self.procs else None),
+                mock.patch.object(selfprotect, "_unit_code", lambda unit: list(self.code.get(unit, []))),
                 mock.patch.object(selfprotect, "_children", children),
                 mock.patch.object(selfprotect, "_all_pids", lambda: list(self.procs)),
                 mock.patch.object(selfprotect, "_clk_tck", lambda: TCK),
                 mock.patch.object(selfprotect, "_suspended", lambda: 0.0),
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.cgroup.get(pid)),
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"),
                 mock.patch.object(selfprotect, "_age", lambda pid: self.age.get(pid, 3600.0)),
                 mock.patch.object(selfprotect, "_threads", lambda pid: self.threads.get(pid, 1)),
                 mock.patch.object(selfprotect, "_comm", lambda pid: self.comm.get(pid)),
@@ -92,6 +98,22 @@ class _Base(unittest.TestCase):
         for p in self.f.patches():
             p.start()
             self.addCleanup(p.stop)
+
+
+class TheProgramItRuns(_Base):
+    def test_python_updated_while_it_ran(self):
+        """Vale el que ya estaba comprobado: está en algún conjunto del núcleo, o no hay ninguno donde mirar."""
+        self.f.why[600] = arxprog.REPLACED
+        for registered, sets, ok in ((True, True, True), (False, True, False), (False, False, True)):
+            with mock.patch.object(selfprotect, "_registered", return_value=registered), \
+                    mock.patch.object(selfprotect, "_kernel_sets", return_value=sets):
+                self.assertIs(selfprotect._refusal(600, "arx-gate.service") is None, ok, (registered, sets))
+
+    def test_the_main_process_that_now_runs_something_else(self):
+        """El mismo proceso, otro programa: lo que se recordaba de él ya no vale."""
+        self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
+        self.f.procs[600] = (1, 4000, "/usr/bin/bash", ["bash"])
+        self.assertNotEqual(selfprotect._main_pid("arx-gate.service"), 600)
 
 
 class TheServiceIsItsMainPidAndItsChildren(_Base):
@@ -448,6 +470,19 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_SweepBase):
         self.sweep()
         self.assertEqual(self.killed, [])
 
+    def test_a_guardian_systemd_started_while_the_old_one_lives_waits_and_is_not_killed(self):
+        """systemd gave up stopping the guardian (it refused) and started another one: the old one still does the work
+        and the new one, systemd's main process now, waits (standby). It is Arx's: not killed; what is not Arx is."""
+        self.sweep()                                         # el guardián aceptado: 500 (y así queda, vivo)
+        self.f.add(960, 1, argv=GUARD_ARGV, start=90000)
+        self.f.add(961, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"] += [960, 961]
+        self.unit["arx.service"]["MainPID"] = "960"          # systemd ya nombra al nuevo
+        self.f.main["arx.service"] = 960
+        self.sweep()
+        self.assertNotIn(960, self.killed)
+        self.assertIn(961, self.killed)
+
     def test_a_subcgroup_with_the_guardian_inside_is_not_killed_whole(self):
         self.f.add(779, 4242, exe="/usr/bin/bash", argv=["bash"])
         self.tree["arx.service"] = {"/cg/arx.service": [501], "/cg/arx.service/x": [500, 779]}
@@ -585,7 +620,7 @@ class VF_N3_TheExemptionsAreBounded(_SweepBase):
 
     def test_arx_own_exec_stop_post_is_kept_even_when_slow(self):
         import time as _t
-        self.f.add(960, 1, exe="/usr/bin/python3.12", argv=["python3", "/usr/bin/arx", "service", "stopped"])
+        self.f.add(960, 1, exe="/usr/bin/python3.12", argv=["python3", "/usr/lib/arx/arx.pyz", "service", "stopped"])
         self.tree["arx.service"]["/cg/arx.service"].append(960)
         self.unit["arx.service"].update(ActiveState="deactivating", ControlPID="960",
                                         StateChangeTimestampMonotonic=str(int((_t.monotonic() - 600) * 1e6)))
@@ -644,16 +679,19 @@ class VF_N3_ForeignLinesInArxUnits(unittest.TestCase):
         self.show["arx.service"] = {"DropInPaths": selfprotect.DROPIN,
                                     "ExecStopPost": "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; "
                                                     "ignore_errors=yes ; start_time=[n/a] }"}
-        self.k._audit_units(now=1000.0)
+        with mock.patch.object(arxprog, "programs", lambda: {("/usr/bin/arx",)}):
+            self.k._audit_units(now=1000.0)
         self.assertEqual(self.k.events, [])
 
     def test_arx_launched_as_a_module_is_also_arx(self):
         """Verificación de 7db36d6: un ExecStopPost con `python3 -m arx.cli service stopped` salía como ajeno."""
-        for argv in ("/usr/bin/python3 -m arx.cli service stopped", "/usr/bin/env python3 /usr/lib/arx/arx.pyz service stopped"):
+        for argv, program in (("/usr/bin/python3 -m arx.cli service stopped", ("-m", "arx.cli")),
+                              ("/usr/bin/env python3 /usr/lib/arx/arx.pyz service stopped", (arxprog.PACKAGED,))):
             self.show["arx.service"] = {"ExecStopPost": "{ path=/usr/bin/python3 ; argv[]=%s ; ignore_errors=yes }" % argv}
             self.k.events.clear()
             self.k._units_at = -1e9
-            self.k._audit_units(now=1000.0)
+            with mock.patch.object(arxprog, "programs", lambda: {program}):
+                self.k._audit_units(now=1000.0)
             self.assertEqual(self.k.events, [], argv)
 
     def test_a_foreign_reload_and_drop_in_are_reported(self):

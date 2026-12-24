@@ -10,7 +10,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import procid, recon, vitals
+from arx.modules import procid, recon, safepath, vitals
 from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
 from arx.textio import textlines
 
@@ -69,11 +69,9 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
         os.makedirs(d, exist_ok=True)
         # B98 (rc10, Rocky 9 con systemd 252): sin esto, el guardián avisaba en alto de su propio drop-in como «unidad
         # nueva» (persistencia) justo después de confinar
-        integrity.register_own(target, text)
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(text)
-    except OSError:
-        integrity.forget_own(target)
+        integrity.place_own(target, text)
+    except OSError as e:
+        config.say_unwritten(target, e)
         return
     runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
 
@@ -137,10 +135,7 @@ def _strip_arx_nftset(name: str) -> bool:
         else:
             # sin el «NFTSet=» vacío que deja set-property al principio: ese vaciaría también lo del administrador
             body = [ln for ln in keep if ln.strip() != "NFTSet="]
-            tmp = path + ".arx-tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(body) + "\n")
-            os.replace(tmp, path)
+            safepath.put(path, "\n".join(body) + "\n", 0o644)
     except OSError:
         return False
     return True
@@ -163,18 +158,21 @@ def _pin_ssh_live(levels: set[int]) -> None:
                                  capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
-    ports = "{ " + ", ".join(str(p) for p in sorted(policy.ssh_ports())) + " }"
+    from arx.modules import tablestate
+    ports = sorted(policy.ssh_ports())
     for level in sorted(levels):
-        set_name = _CONFINE_SETS.get(level)
-        if not set_name or f"{_SSH_LIVE_MARK}-{level}" in listing:
+        if level not in _CONFINE_SETS or f"{_SSH_LIVE_MARK}-{level}" in listing:
             continue
-        r = runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
-                            "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept",
-                            "comment", f"{_SSH_LIVE_MARK}-{level}"], capture_output=True, text=True, timeout=15)
+        tablestate.pinned(ports)   # antes: si no, se tomaría por una regla de otro
+        rule = ["nft", "insert", "rule", "inet", "arx", "output", *ssh_live_rule(level, ports)]
+        r = runcmd.run([*rule, "comment", f"{_SSH_LIVE_MARK}-{level}"], capture_output=True, text=True, timeout=15)
         if r.returncode != 0:  # un nft viejo sin `comment`: la regla importa más que su etiqueta
-            runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
-                            "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept"],
-                           capture_output=True, text=True, timeout=15)
+            runcmd.run(rule, capture_output=True, text=True, timeout=15)
+
+
+def ssh_live_rule(level: int, ports: list[int]) -> list[str]:
+    return ["tcp", "sport", "{ " + ", ".join(map(str, ports)) + " }", "socket", "cgroupv2", "level", str(level),
+            f"@{_CONFINE_SETS[level]}", "accept"]
 
 
 def _unpin_ssh_live() -> None:
@@ -280,9 +278,8 @@ def _confine_ssh_instances(allow: list) -> list[dict]:
         d = os.path.join(_SYSTEMD_DIR, f"{t}@.service.d")
         try:
             os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, _ALLOW_DROPIN), "w", encoding="utf-8") as f:
-                f.write("# Arx: connections without outbound network, except what they need to authenticate.\n"
-                        "[Service]\n" + "\n".join(lines) + "\n")
+            safepath.put(os.path.join(d, _ALLOW_DROPIN), "# Arx: connections without outbound network, except what they need "
+                         "to authenticate.\n[Service]\n" + "\n".join(lines) + "\n", 0o644)
         except OSError:
             continue
         for name, elements in _allow_elements(path, allow).items():  # ya, si el slice existe
@@ -341,9 +338,19 @@ def _ensure_allow_sets(level: int) -> bool:
                                  timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return False
+    for argv in allow_cmds(level, listing):
+        try:
+            if runcmd.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return True
+
+
+def allow_cmds(level: int, listing: str) -> list[list[str]]:
+    cmds = []
     for fam, addr in ((4, "ip"), (6, "ip6")):
         name = _allow_set(level, fam)
-        cmds = []
         if f"set {name} " not in listing:
             cmds.append(["nft", "add", "set", "inet", "arx", name, "{", "typeof", "socket", "cgroupv2", "level",
                          str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th", "dport;", "}"])
@@ -351,13 +358,7 @@ def _ensure_allow_sets(level: int) -> bool:
             cmds.append(["nft", "insert", "rule", "inet", "arx", "output", "ct", "direction", "original", "socket",
                          "cgroupv2", "level", str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th",
                          "dport", f"@{name}", "accept"])
-        for argv in cmds:
-            try:
-                if runcmd.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
-                    return False
-            except (OSError, subprocess.TimeoutExpired):
-                return False
-    return True
+    return cmds
 
 
 def _allow_elements(path: str, allow: list) -> dict[str, str]:
@@ -383,9 +384,8 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
     d = os.path.join(_SYSTEMD_DIR, f"{unit}.d")
     try:
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, _ALLOW_DROPIN), "w", encoding="utf-8") as f:
-            f.write("# Arx: what this service needs to keep authenticating while confined.\n[Service]\n"
-                    + "\n".join(lines) + "\n")
+        safepath.put(os.path.join(d, _ALLOW_DROPIN), "# Arx: what this service needs to keep authenticating while confined.\n"
+                     "[Service]\n" + "\n".join(lines) + "\n", 0o644)
     except OSError:
         return False
     runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
@@ -474,8 +474,10 @@ def _nft_setup_confine() -> bool:
     if not nft._nft_setup():
         return False
     listing = nft._table_listing()
-    if listing is None:
-        return False
+    return listing is not None and nft._run_nft_cmds(confine_cmds(listing))
+
+
+def confine_cmds(listing: str) -> list[list[str]]:
     cmds = []
     for level, name in _CONFINE_SETS.items():
         if f"set {name} " not in listing:
@@ -488,7 +490,7 @@ def _nft_setup_confine() -> bool:
                      ["nft", "add", "rule", "inet", "arx", "output", "ct", "direction", "original",
                       "socket", "cgroupv2", "level", str(level), f"@{name}", "meta", "l4proto",
                       "{", "tcp,", "udp", "}", "th", "dport", "53", "drop"]]
-    return nft._run_nft_cmds(cmds)
+    return cmds
 
 
 def _can_confine() -> bool:
@@ -638,6 +640,12 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response.boot_restore", _err)
         confined = broken
+    try:   # 0.1.2 · egreso: la cadena que corta a los servicios vigilados, antes de que arranque el primero
+        from arx.modules import cutchain
+        if os.path.exists(cutchain.path()):
+            cutchain.lay()
+    except Exception as _err:  # noqa: BLE001 - cada servicio la vuelve a poner al arrancar
+        vitals.swallowed("response.boot_restore", _err)
     msg = tr("containment back in the kernel: {blocks} · confinements: {confined}", blocks=blocks, confined=confined)
     _base.record({"kind": "boot_restore", "detail": msg})
     return msg
@@ -776,7 +784,7 @@ def _extend_containment(blk: dict) -> int:
     if tool == "sigstop" and exe.startswith(baseline._SYSTEM_DIRS):
         return 0   # 03-H12: los procesos nuevos de un programa del sistema no se suspenden «por ser ese programa»
     births: dict = {}
-    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
+    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._spared(p)]
     if tool == "sigstop":
         cands = [p for p in pids if p not in (revert.get("pids") or [])]
         plan = {"tool": "sigstop", "exe": exe, "pids": cands, "pid_only": True,

@@ -217,6 +217,105 @@ def remove_device(did: str) -> bool:
     return True
 
 
+def vouched_keys() -> dict[str, str]:
+    """{huella: nombre} de las llaves de los equipos dados de alta y activos (`vouched_devices`)."""
+    return {fp: name for fp, (_did, name) in vouched_devices().items()}
+
+
+def vouched_devices() -> dict[str, tuple[str, str]]:
+    """{huella: (id, nombre)} de los equipos dados de alta y activos, si se puede probar: el authorized_keys de la cuenta
+    es, byte a byte, el que sale de esa lista, y el gate reconoce la lista. Si no, ninguno."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    try:
+        with open(AUTH_KEYS, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        return {}
+    d = config.read_json(_registry_path(), {})
+    d = d if isinstance(d, dict) and isinstance(d.get("devices"), dict) else {"devices": {}}
+    if text != render_keys(d, _arx_path()):
+        return {}
+    r = selfprotect.ask_gate({"op": "base", "file": "remote", "content": accounts.base_view("remote", d)}, timeout=2.0)
+    if not (r.get("same") if r is not None else not accounts.governed()):
+        return {}
+    return {str(dev["fp"]): (str(did), str(dev.get("name") or did)) for did, dev in d["devices"].items()
+            if isinstance(dev, dict) and dev.get("fp") and not dev.get("disabled")}
+
+
+# ── desde qué redes entra cada equipo ────────────────────────────────────────
+ORIGINS = "remote-origins.json"
+NETS_MAX = 256                 # redes que se recuerdan por equipo; de más, se olvida la que hace más que no se usa
+_arrivals: list = []           # lo que el guardián acaba de ver entrar: [(id, nombre, dirección)]
+
+
+def origin_net(ip: str) -> str | None:
+    """La red de esa dirección, con la que se cuenta «un sitio»: su /24, o su /48 en IPv6."""
+    try:
+        a = ipaddress.ip_address(str(ip).partition("%")[0])
+    except ValueError:
+        return None
+    a = getattr(a, "ipv4_mapped", None) or a
+    return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 48}", strict=False))
+
+
+def arrived(did: str, name: str, ip: str) -> None:
+    """El guardián vio entrar a ese equipo dado de alta, con su llave, desde un origen que la base no conoce."""
+    if len(_arrivals) < 1000 and (did, name, ip) not in _arrivals:
+        _arrivals.append((did, name, ip))
+
+
+def _origins(enrolled: dict) -> dict:
+    """{id: {red: {at, ip, name, told}}} de los equipos que siguen dados de alta."""
+    raw = config.read_json(config.state_dir() / ORIGINS, {})
+    raw = raw.get("devices") if isinstance(raw, dict) else None
+    return {did: {n: v for n, v in nets.items() if isinstance(v, dict)}
+            for did, nets in (raw.items() if isinstance(raw, dict) else ())
+            if did in enrolled and isinstance(nets, dict)}
+
+
+def tell_new_networks(cfg: dict) -> str | None:
+    """Un equipo que entra por primera vez desde una red se dice por los canales una vez, con la orden que lo retira. Lo
+    que no se pudo entregar, o llega en horas de silencio, queda pendiente. Devuelve lo que dijo."""
+    from arx import notify
+    path = config.state_dir() / ORIGINS
+    fresh = list(_arrivals)
+    registry = config.read_json(_registry_path(), {})
+    enrolled = registry.get("devices") if isinstance(registry, dict) else None
+    enrolled = enrolled if isinstance(enrolled, dict) else {}
+    origins = _origins(enrolled)
+    channels = notify.channels(cfg)
+    now = time.time()
+    for did, name, ip in fresh:
+        net = origin_net(ip)
+        if net is None or did not in enrolled:
+            continue
+        nets = origins.setdefault(did, {})
+        old = nets.get(net)
+        # sin canales no hay a quién decírselo: el acceso está en el registro
+        nets[net] = {**old, "at": now} if old else {"at": now, "ip": ip, "name": name, "told": not channels}
+        for gone in sorted(nets, key=lambda n: float(nets[n].get("at") or 0))[:max(0, len(nets) - NETS_MAX)]:
+            nets.pop(gone)
+    if fresh:
+        config.write_json(path, {"devices": origins})
+        del _arrivals[:len(fresh)]
+    waiting = [(did, net, v) for did, nets in sorted(origins.items()) for net, v in sorted(nets.items())
+               if not v.get("told")][:8]
+    if not waiting or not channels or notify.muted() or notify.in_quiet_hours(cfg):
+        return None
+    lines = [tr("The device {name} ({id}) of arx remote came in for the first time from the network {net} (address {ip}, "
+                "{at} UTC). If you do not recognise it, remove it on the server:  sudo arx remote remove {id}",
+                name=v.get("name") or did, id=did, net=net, ip=v.get("ip"),
+                at=time.strftime("%Y-%m-%d %H:%M", time.gmtime(float(v.get("at") or 0)))) for did, net, v in waiting]
+    text = "\n".join(lines)
+    if "ok" not in notify.send(text, cfg, budget_s=20).values():
+        return None                    # no salió por ninguno: otra vez en la próxima vuelta
+    for _did, _net, v in waiting:
+        v["told"] = True
+    config.write_json(path, {"devices": origins})
+    return text
+
+
 def _level_text(dev: dict) -> str:
     if dev.get("breakglass"):
         return tr("read and operate from anywhere; sensitive inside the network, or from outside with break-glass")
@@ -226,14 +325,10 @@ def _level_text(dev: dict) -> str:
 
 
 def _write_keys(d: dict) -> None:
-    from arx.modules import integrity
     if not os.path.isdir(os.path.dirname(AUTH_KEYS)):
         return   # sin `arx remote init`: el registro queda listo para cuando se inicie
     text = render_keys(d, _arx_path())
-    fd = os.open(AUTH_KEYS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    integrity.register_own(AUTH_KEYS, text)
+    _write_root_file(AUTH_KEYS, text, 0o644)
     _write_sudoers(d)   # 01-L5: la regla de sudo nombra a cada equipo; cambia con ellos
 
 
@@ -834,9 +929,7 @@ def _write_sudoers(d: dict, run=runcmd.run) -> bool:
     text = sudoers_text(_arx_path(), d)
     tmp = "/etc/sudoers.d/.arx-remote-check"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o440)
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
+        config.write_file(tmp, text, 0o440)
         ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -861,13 +954,7 @@ def sshd_text() -> str:
 
 def _write_root_file(path: str, text: str, mode: int) -> None:
     from arx.modules import integrity
-    tmp = f"{path}.arx-tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
-    integrity.register_own(path, text)
+    integrity.place_own(path, text, mode)
 
 
 def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
@@ -921,8 +1008,7 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     # 2) sudoers: solo la pasarela, y solo para los equipos dados de alta
     text = sudoers_text(arx_path, load())
     tmp = "/etc/sudoers.d/.arx-remote-check"
-    with open(tmp, "w") as f:
-        f.write(text)
+    config.write_file(tmp, text, 0o440)
     try:
         ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0

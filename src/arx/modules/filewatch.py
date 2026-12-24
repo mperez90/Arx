@@ -86,7 +86,7 @@ def _mark(libc, fd: int) -> None:
     for path in sensitive_files():  # un fichero reescrito (passwd) es otro inodo: se vuelve a marcar
         ctypes.set_errno(0)
         rc = libc.fanotify_mark(fd, FAN_MARK_ADD, FAN_OPEN_PERM if PERMISSION else FAN_OPEN, AT_FDCWD,
-                                path.encode())
+                                os.fsencode(path))
         if rc == 0:
             marked.append(path)
         else:
@@ -227,7 +227,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
             if not _state["running"] or _state["fd"] != fd:
                 break  # parado mientras esperaba: lo que haya en ese número ya no es nuestro
             try:
-                data = os.read(fd, 65536)
+                data, _emptied = fanfd.read(fd)
             except BlockingIOError:
                 continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
             except OSError:

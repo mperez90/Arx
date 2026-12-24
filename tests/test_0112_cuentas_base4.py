@@ -258,7 +258,7 @@ class W2WriteAndAnnounceUnderTheLock(_Gate):
         self.assertEqual(self.login("mperez", KEY, "configure", "config set lang"), "mperez")
         held, patch = self._announced_holding("config")
         with patch:
-            config.save_config({**config.load_config(), "lang": "es"})
+            config.save_config({**config.load_config_disk(), "lang": "es"})
         self.assertTrue(held and all("config" in h for h in held))
 
 

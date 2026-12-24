@@ -403,7 +403,7 @@ class Learning(Base):
 
     def test_the_service_writes_it_before_the_slow_part_of_its_start(self):
         import inspect
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertLess(src.index("_begin_week(g)"), src.index("g.bpf_sync()"))
 
     def test_what_goes_of_the_week_is_saved_as_it_goes(self):

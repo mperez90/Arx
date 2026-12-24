@@ -25,6 +25,7 @@ import argparse
 import atexit
 import gc
 import sys
+import threading
 import time
 
 from arx import __version__, term
@@ -36,7 +37,7 @@ from arx.textio import textlines, textread
 def cmd_setup(args: argparse.Namespace) -> int:
     from arx.modules import setup
     return setup.run(show_only=args.show, answers=getattr(args, "answers", None),
-                     key_stdin=getattr(args, "key_stdin", False))
+                     key_stdin=getattr(args, "key_stdin", False), start_over=getattr(args, "start_over", False))
 
 
 def cmd_recon(args: argparse.Namespace) -> int:
@@ -171,6 +172,11 @@ def cmd_service(args: argparse.Namespace) -> int:
 def cmd_accept(args: argparse.Namespace) -> int:
     from arx.modules import response
 
+    if getattr(args, "egress_seen", False):   # M1: la siembra única, dada por vista por una cuenta
+        from arx.modules import selfnet
+        ok, msg = selfnet.accept_egress(None)
+        print(msg)
+        return 0 if ok else 1
     st = response.load_findings()
     if args.fp is None:
         open_ = [(fp, e) for fp, e in st.items() if e.get("set")]
@@ -183,6 +189,15 @@ def cmd_accept(args: argparse.Namespace) -> int:
                      fp=fp, detail=e.get('detail'), seen=e.get('seen'), v=e.get('last_seen', '')[:16]))
         print(tr("\nAccept one with:  arx accept <id>"))
         return 0
+    egress = st.get(args.fp) if isinstance(st.get(args.fp), dict) else {}
+    if egress.get("set") == "egress_hosts":
+        # M1: un servidor de salida del sistema entre los que Arx nunca corta: lo anota el gate en su estado sellado,
+        # con un pase de esa orden exacta; después, la base lo aprende como cualquier aceptado
+        from arx.modules import selfnet
+        ok, msg = selfnet.accept_egress(egress.get("item"))
+        print(msg)
+        if not ok:
+            return 1
     who = _account_ok("decide", f"accept {args.fp}")   # rc14: aceptar es aflojar
     if not who:
         return 1
@@ -241,6 +256,43 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     if not _is_root():
         print(tr("This needs root:  sudo arx authorize-upgrade …"))
         return 1
+    if getattr(args, "mark_refused", False):
+        return 0 if up.mark_refused() else 1   # B1: que el gate anote la transacción cuya bajada no apartó a Arx
+    if args.check == "stop":
+        # 0.1.2: lo que decidiría el guardián en marcha si el paquete que se instala ahora le pidiera parar (el preinst
+        # y el %pre lo preguntan antes de parar nada). 3 = lo negaría; 1 = no se pudo saber (el paquete sigue y el
+        # guardián decide al pararlo)
+        import sys
+        from arx import config
+        from arx.modules import selfprotect
+        try:
+            why = selfprotect.StopPolicy(config.load_config()).package_verdict(background=True)
+        except Exception as e:  # noqa: BLE001
+            print(tr("arx: could not ask whether Arx would let this package stop it ({name})", name=type(e).__name__),
+                  file=sys.stderr)
+            return 1
+        if why:
+            print(why, file=sys.stderr)
+            return 3
+        return 0
+    if args.check == "upgrade" and not args.to and not getattr(args, "file", None):
+        # B1: el %triggerprein del .rpm no sabe qué versión se instala: la del paquete que tiene abierto el gestor de
+        # paquetes (leída del paquete, no de su nombre). Cada una se comprueba como siempre; se imprimen en la salida.
+        # Sin poder leerla, como hasta ahora: con cuentas, negado
+        import sys
+        try:
+            found = up.transaction_packages(strict=True)
+        except ValueError:
+            found = []
+        for path, v in found:
+            ok, msg = up.check("upgrade", v, background=True, path=path)
+            if msg:
+                print(msg, file=sys.stderr)
+            if not ok:
+                return 3
+        if found:
+            print(" ".join(v for _p, v in found))
+            return 0
     if args.check:
         import sys
         ok, msg = up.check(args.check, args.to, background=True,   # S-H3: decide antes de avisar
@@ -259,6 +311,8 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
             return 0 if ok else 1
         print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
         return 0
+    if args.to and (notice := up.downgrade_notice(args.to)):   # alta12: quién se queda fuera, antes de firmar
+        print(notice)
     # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara
     creds = accounts.authorize_creds("configure", "authorize-upgrade --remove" if args.remove
                                      else f"authorize-upgrade --to {args.to}")
@@ -267,6 +321,12 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     ok, msg = up.issue("remove" if args.remove else "downgrade", args.to, creds)
     print(msg if ok else "⚠ " + msg)
     return 0 if ok else 1
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    """alta12: quitar Arx y todo lo que guarda, en orden (arx.modules.uninstall)."""
+    from arx.modules import uninstall
+    return uninstall.run(package=bool(args.package))
 
 
 def cmd_confirm(args: argparse.Namespace) -> int:
@@ -405,11 +465,16 @@ def cmd_status(args: argparse.Namespace) -> int:
         n_acc = len(_acc.load()["accounts"])
         if n_acc:   # rc14: quién gobierna Arx aquí
             print(tr("  accounts       {n} · superadmin {o}  (arx account)", n=n_acc, o=_acc.owner() or "?"))
+            if (adv := _acc.require_key_advice()):   # alta12 (5): se propone, nunca se pone solo
+                print("                 ⚠ " + adv)
             from arx.modules import selfprotect as _sp
             if (line := _sp.unvouched_text()):
                 print(line)
         else:
             print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
+    from arx.modules import selfnet as _sn
+    if (line := _sn.seeded_text()):   # M1: la siembra única de los servidores de salida, hasta que una cuenta la mire
+        print(line)
     base = baseline.load()
     if not base:
         print(tr("  baseline       missing  (arx learn)"))
@@ -438,7 +503,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     if rb["baits"] or not rb["enabled"]:
         print(tr("  ransom baits   {n} in your data folders · {first} first in their folder", n=rb["baits"],
                  first=rb["first"]) if rb["enabled"] else tr("  ransom baits   off  (arx canaries baits place)"))
-    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    gst = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
+    from arx.modules import gate as _gate
+    zc = _gate.cover_short(gst.get("cover") or {}) if isinstance(gst, dict) else None
+    if zc:   # zonas: /tmp y /var/tmp de la raíz, en el núcleo o por marcas
+        print(tr("  root zones     {v}", v=zc))
+    brake = (gst.get("brake") or {}) if isinstance(gst, dict) else {}
     if brake.get("on") or brake.get("why"):   # rc9: el freno del núcleo para lo parado por ransomware
         print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
                  d=brake.get("denied", 0)) if brake.get("on") else
@@ -497,9 +567,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             from arx.modules import vitals
             try:   # 05-B R7: lo que el gate apartó sin decir nada (lo publica en su estado)
                 from arx.modules import gate
-                gate_silenced = gate.status().get("silenced")
+                gate_now = gate.status()
             except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
-                gate_silenced = None
+                gate_now = {}
+            gate_silenced = gate_now.get("silenced")
+            from arx.modules import ftguard
+            for line in ftguard.status_lines(gate_now):
+                print(line)
             # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
             print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
                                                               gate_silenced)))
@@ -625,9 +699,13 @@ def cmd_authorize(args: argparse.Namespace) -> int:
     # lo que vas a autorizar, antes de pedirte nada
     print(f"  [{item['sev']}] {printable(item['detail'])}")
     print(f"  → {printable(item['remediation'])}")
-    if not _authorized("decide", "authorize"):
+    lockout = bool(getattr(args, "accept_lockout", False))
+    if lockout:   # rc4 (puertas): bloquear la cuenta aunque pueda ser la última que puede entrar
+        print(tr("  ⚠ With --accept-lockout the account is locked even if nobody else can get in: then only your "
+                 "provider's console will."))
+    if not _authorized("decide", "authorize --accept-lockout" if lockout else "authorize"):
         return 1
-    item = response.authorize_pending(args.pending_id)
+    item = response.authorize_pending(args.pending_id, accept_lockout=lockout)
     print(tr("✓ Authorized: {detail}", detail=printable(item['detail'])))
     print(tr("  Remediation: {remediation}", remediation=printable(item['remediation'])))
     print(tr("  Executed:    {executed}", executed=printable(item.get('executed', '—'))))
@@ -793,8 +871,19 @@ def cmd_undo(args: argparse.Namespace) -> int:
     from arx.modules import response
     from arx.redact import printable
 
+    from arx.modules import kdoors
+    if args.ref is not None and kdoors.owns(args.ref):   # 0.1.2: lo que aprobaste en arx proposals (pide su permiso)
+        from arx.modules import proposals
+        return proposals.run("revert", args.ref)
     if args.ref is None:
         items = response.undoable()
+        mine = kdoors.applied()
+        if mine:
+            print(tr("What you approved in arx proposals, undone the same way:"))
+            for pid in mine:
+                print(f"  {pid}")
+        if not items and mine:
+            return 0
         if not items:
             print(tr("Arx has nothing in force that can be undone."))
             return 0
@@ -1011,7 +1100,12 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     if args.faction == "enroll" and not _account_ok("configure", "fleet enroll"):
         return 1
     if args.faction == "enroll":
-        r = fleet.enroll(args.console, args.token)
+        from arx import config
+        token = config.read_secret(tr("Enrollment token (shown as ***): "), getattr(args, "token_stdin", False))
+        if not token:
+            print(tr("No enrollment token: copy it from the console and type it when asked."))
+            return 1
+        r = fleet.enroll(args.console, token)
         if r.get("ok"):
             print(tr("✓ Host enrolled in the console. agent_id: {agent_id}", agent_id=r['agent_id']))
             return 0
@@ -1048,7 +1142,11 @@ def cmd_license(args: argparse.Namespace) -> int:
     if args.laction in ("activate", "deactivate") and not _account_ok("configure", f"license {args.laction}"):
         return 1
     if args.laction == "activate":
-        res = lic.activate(args.key, socket.gethostname(), platform.platform(), __version__)
+        key = config.read_secret(tr("License key (shown as ***): "), getattr(args, "key_stdin", False))
+        if not key:
+            print(tr("No license key: type the key you bought when asked."))
+            return 1
+        res = lic.activate(key, socket.gethostname(), platform.platform(), __version__)
         if not res.get("ok"):
             print(tr("Could not activate:"), res.get("reason", tr("unknown error")))
             return 1
@@ -1069,7 +1167,7 @@ def cmd_license(args: argparse.Namespace) -> int:
     # status
     st = lic.load()
     if not st.get("key"):
-        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate <KEY>"))
+        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate  (it asks for the key)"))
         return 0
     tier, why = lic.effective_tier()
     cache = st.get("cache", {})
@@ -1112,6 +1210,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--key-stdin", dest="key_stdin", action="store_true",
                          help=tr("with --answers: read the superadmin's key (\"admin_key\") from standard input"))
     p_setup.add_argument("--word-stdin", dest="key_stdin", action="store_true", help=argparse.SUPPRESS)
+    p_setup.add_argument("--start-over", dest="start_over", action="store_true",
+                         help=tr("this server had Arx accounts and nobody has the superadmin's 12 words: start over "
+                                 "(critical, told on every channel)"))
     p_recon = sub.add_parser("recon", help=tr("deep initial reconnaissance of the system"))
     p_recon.add_argument("--json", dest="json_path", metavar=tr("PATH"),
                          help=tr("path of the JSON inventory (default: Arx state dir)"))
@@ -1152,6 +1253,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help=tr("as JSON, for scripts"))
     p_auth = sub.add_parser("authorize", help=tr("view/approve pending Tier 2 actions"))
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
+    p_auth.add_argument("--accept-lockout", action="store_true",
+                        help=tr("lock the account even if it could be the last one that can get in"))
     from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
     ai_cli.register(sub)
     from arx.modules import config_cli, remote
@@ -1174,9 +1277,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to, or the installed one to "
                                                       "install it again"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
-    p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
+    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
     p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
+    p_aup.add_argument("--mark-refused", action="store_true", help=argparse.SUPPRESS)   # B1: el prerm de una bajada
+    p_uni = sub.add_parser("uninstall", help=tr("remove Arx's configuration, accounts, state and TPM counter (with the "
+                                                "permit of  arx authorize-upgrade --remove ), before removing the "
+                                                "package"))
+    p_uni.add_argument("--package", action="store_true", help=argparse.SUPPRESS)   # el gancho de dpkg en un purge
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
@@ -1318,11 +1426,15 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("stopped", help=tr("report that Arx was stopped (systemd runs it)"))
     ssub.add_parser("down", help=tr("report Arx's real systemd restart state (systemd runs it)"))
     ssub.add_parser("shutdown-check", help=tr("say whether a shutdown Arx stopped for did happen (systemd runs it)"))
+    ssub.add_parser("revive-due", help=tr("whether arx-revive has to start Arx again (systemd runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
+    ssub.add_parser("mend", help=tr("write again any unit of Arx left empty or cut short (systemd runs it)"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))
     p_acc = sub.add_parser("accept", help=tr("accept a legitimate change as normal (adds it to the "
                                              "baseline)"))
     p_acc.add_argument("fp", nargs="?", help=tr("finding id (no id: list acceptable findings)"))
+    p_acc.add_argument("--egress-seen", action="store_true",
+                       help=tr("you looked at the package mirrors and proxies Arx took when it was updated"))
     scope = p_acc.add_mutually_exclusive_group()
     scope.add_argument("--dir", action="store_true",
                        help=tr("for a program a service started: accept its whole directory for that service"))
@@ -1335,13 +1447,15 @@ def build_parser() -> argparse.ArgumentParser:
     fsub = p_fleet.add_subparsers(dest="faction", required=True)
     p_fe = fsub.add_parser("enroll", help=tr("enroll this host in the central console"))
     p_fe.add_argument("--console", required=True, metavar="URL", help=tr("URL of the fleet console"))
-    p_fe.add_argument("--token", required=True, metavar="TOKEN", help=tr("enrollment token"))
+    p_fe.add_argument("--token-stdin", dest="token_stdin", action="store_true",
+                      help=tr("read the enrollment token from standard input (without it, it is asked, not shown)"))
     fsub.add_parser("status", help=tr("enrollment status"))
     fsub.add_parser("sync", help=tr("send heartbeat + incidents to the console"))
     p_lic = sub.add_parser("license", help=tr("activate / view / release the license"))
     lsub = p_lic.add_subparsers(dest="laction", required=True)
     p_la = lsub.add_parser("activate", help=tr("activate a Pro/Business license on this server"))
-    p_la.add_argument("key", help=tr("the key you bought (Polar)"))
+    p_la.add_argument("--key-stdin", dest="key_stdin", action="store_true",
+                      help=tr("read the key you bought (Polar) from standard input (without it, it is asked, not shown)"))
     lsub.add_parser("status", help=tr("show status and effective tier"))
     lsub.add_parser("deactivate", help=tr("release the local activation (when reinstalling the "
                                           "server)"))
@@ -1379,9 +1493,26 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
+def _thread_died(died) -> None:
+    from arx.modules import vitals
+    vitals.thread_died(died)
+
+
+def _streams_never_break() -> None:
+    """Un nombre de fichero que no es UTF-8 (un str con sustitutos) escrito en la terminal o en el journal no tumba al
+    que avisa: lo que no se puede codificar sale escapado (fsname.shown es lo que lo enseña bien)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _streams_never_break()
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
+    threading.excepthook = _thread_died   # y ninguno termina por un error sin que se cuente
     p = build_parser()
     args = p.parse_args(argv)
     if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana
@@ -1402,7 +1533,7 @@ def main(argv: list[str] | None = None) -> int:
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,
                 "account": cmd_account, "pause": cmd_pause, "resume": cmd_resume, "confirm": cmd_confirm,
-                "authorize-upgrade": cmd_authorize_upgrade}
+                "authorize-upgrade": cmd_authorize_upgrade, "uninstall": cmd_uninstall}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.
@@ -1417,6 +1548,12 @@ def main(argv: list[str] | None = None) -> int:
     from arx import config
     try:
         return handlers[args.cmd](args) or 0
+    except config.InForceNotSavable:
+        # un fallo de Arx (una orden que iba a escribir lo que está en vigor, no el fichero): se dice, sin traza, y
+        # config.json queda como estaba (se niega antes de escribir nada)
+        print(tr("⚠ Arx did not write config.json: this command was about to save the configuration in force instead "
+                 "of the file. Nothing changed. Please report it (arx doctor shows the version)."), file=sys.stderr)
+        return 1
     except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
         print("⛔ " + str(e))
         return 1

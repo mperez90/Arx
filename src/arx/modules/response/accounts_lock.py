@@ -10,7 +10,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 
-from arx import config, runcmd, statefile
+from arx import config, memo, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, statsig, vitals
 from arx.redact import printable
@@ -218,27 +218,9 @@ def _shadow_state(user: str) -> tuple[bool, str] | None:
     return None if fields is None else (fields[1].startswith("!"), fields[7])
 
 
-def _can_log_in(user: str) -> bool:
-    """¿Esta cuenta puede entrar hoy, con contraseña o con llave SSH?"""
-    import pwd
-
-    fields = _shadow_entry(user)
-    if fields is None:
-        return False
-    if fields[7].isdigit() and int(fields[7]) <= int(time.time() // 86400):
-        return False
-    if fields[1] and fields[1][0] not in "!*":
-        return True
-    try:
-        keys = os.path.join(pwd.getpwnam(user).pw_dir, ".ssh", "authorized_keys")
-        return os.path.getsize(keys) > 0
-    except (KeyError, OSError):
-        return False
-
-
 _ADMIN_SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
 _ADMIN_MAX_AGE_S = 600
-_admin_cache: dict = {}
+_admin_cache = memo.Memo(ttl=_ADMIN_MAX_AGE_S, retry=2.0, retry_max=60.0, size=8)   # por la firma de las fuentes
 
 
 def _admin_signature() -> tuple:
@@ -254,17 +236,28 @@ def _admin_signature() -> tuple:
     return tuple(out)
 
 
+def _admin_census() -> tuple[frozenset, frozenset] | None:
+    """(las que administran, las que no se pudo saber), recordado mientras passwd, group y sudoers no cambien (10 min
+    como mucho) y solo si se supo de todas: en el señuelo (rc9) eran ~5 `sudo -l -U` por minuto, uno por cuenta y por
+    cada señal de una intrusión. Un sudo que no contesta no deja a nadie como «no administra»: se vuelve a preguntar al
+    poco. None: no se pudo saber nada."""
+    def ask():
+        got = _admin_accounts_now()
+        unsure = frozenset(getattr(got, "unsure", ()) or ())
+        res = (frozenset(got), unsure)
+        return memo.Partial(res) if unsure else res
+    return _admin_cache.get(_admin_signature(), ask, None)
+
+
 def _admin_accounts() -> set[str]:
-    """Cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers. Se recuerda mientras passwd, group
-    y sudoers no cambien (10 min como mucho): en el señuelo (rc9) eran ~5 `sudo -l -U` por minuto, uno por cuenta y
-    por cada señal de una intrusión."""
-    sig, now = _admin_signature(), time.monotonic()
-    hit = _admin_cache.get("v")
-    if hit and hit[0] == sig and 0 <= now - hit[1] < _ADMIN_MAX_AGE_S:
-        return set(hit[2])
-    admins = _admin_accounts_now()
-    _admin_cache["v"] = (sig, now, frozenset(admins))
-    return admins
+    """Las cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers. Las que no se pudo saber
+    cuentan como si administraran (se exige más). Sin saber nada, lanza (como quien pregunta a sudo y no contesta)."""
+    census = _admin_census()
+    if census is None:
+        raise OSError("the accounts with administration could not be read")
+    out = admins.Census(census[0] | census[1])
+    out.unsure = census[1]
+    return out
 
 
 def _admin_accounts_now() -> set[str]:
@@ -273,14 +266,72 @@ def _admin_accounts_now() -> set[str]:
     return admins.admin_names()
 
 
-def _leaves_no_admin(user: str) -> bool:
-    """¿Bloquear esta cuenta dejaría el servidor sin nadie que pueda administrarlo?
+_LOCKOUT_HINT: dict = {}   # cuenta → {"since", "fresh"}: lo que pide quien va a quitarle el acceso (_lock_account)
+_LOCKOUT: dict = {}        # cuenta → las demás cuentas comprobadas la última vez (para el aviso)
+_REFUSED_LAST: dict = {}   # cuenta → cuándo se dejó sin bloquear por ser la última que puede entrar
 
-    Una defensa que te deja fuera de tu propio servidor es peor que ninguna: pase lo que pase,
-    siempre queda otra puerta. Sin poder comprobarlo, se asume que no queda.
+
+def _leaves_no_admin(user: str) -> bool:
+    """¿Quitarle el acceso a esta cuenta dejaría el servidor sin nadie que pueda entrar y administrarlo?
+
+    Una defensa que te deja fuera de tu propio servidor es peor que ninguna. Lo decide doors (rc4, puertas: lo que
+    sshd, PAM, shadow y sudo hacen de verdad con cada cuenta): solo cuenta lo que es una puerta seguro y que ya estaba
+    en la base aceptada antes del incidente; lo dudoso no cuenta. Sin poder comprobarlo, se asume que no queda.
     """
-    admins = _admin_accounts()
-    return user in admins and not any(_can_log_in(a) for a in admins - {user})
+    hint = _LOCKOUT_HINT.pop(user, None) or {}
+    try:
+        names = _admin_accounts()
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._leaves_no_admin", _err)
+        return True
+    if user not in names:
+        return False
+    # de respaldo solo cuenta una cuenta que se SABE que administra: una dudosa nunca deja bloquear a la última segura
+    known = set(names) - set(getattr(names, "unsure", ()) or ())
+    from arx.modules import doors
+    since = hint.get("since") or time.time()
+    try:
+        others = doors.admins_with_door(exclude={user}, since=since, fresh=bool(hint.get("fresh")), names=known,
+                                        **doors.context(since))
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._leaves_no_admin", _err)
+        return True
+    _LOCKOUT[user] = others
+    return not any(o["state"] == doors.YES for o in others)
+
+
+def _since_of(finding: dict | None) -> float:
+    """El comienzo del incidente de un hallazgo (la primera vez que se vio), o ahora."""
+    for k in ("since", "first_seen", "at"):
+        v = (finding or {}).get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v)
+        if isinstance(v, str) and v:
+            try:
+                dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            return dt.timestamp()
+    return time.time()
+
+
+def refused_last_admin(user: str, within_s: float = 300.0) -> bool:
+    """¿Se acaba de dejar sin bloquear por ser la última cuenta que puede entrar?"""
+    t = _REFUSED_LAST.get(user)
+    return t is not None and 0 <= time.time() - t < within_s
+
+
+def lockout_text(user: str) -> str:
+    """Por qué no se bloqueó: sería la última que puede entrar; quién queda como puerta y por qué las demás no cuentan."""
+    from arx.modules import doors
+    others = _LOCKOUT.get(user) or []
+    lines = [tr("'{user}' would be the last one who can get in and administer: locking it would leave you out of the "
+                "server. Not locked", user=user)]
+    lines += ["  · " + ln for ln in doors.explain(others)]
+    if not any(o["state"] == doors.YES for o in others):
+        lines.append("  " + tr("Nobody else can get in: only through your provider's console"))
+    lines.append("  (" + tr(doors.FIREWALL_NOTE) + ")")
+    return "\n".join(lines)
 
 
 def _session_only_reason(user: str) -> str | None:
@@ -314,7 +365,8 @@ def _session_plan(reason: str) -> dict:
             "action": tr("block the origin IP and close that session (the account itself is not locked)")}
 
 
-def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[bool, str]:
+def _lock_account(user: str, finding: dict, allow_uid0: bool = False,
+                  accept_lockout: bool = False) -> tuple[bool, str]:
     """Bloquea los accesos NUEVOS de una cuenta y devuelve (bloqueada, explicación).
 
     `usermod -L` solo bloquea la contraseña: una llave SSH sigue entrando (comprobado con
@@ -354,9 +406,15 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     if state is None:
         return False, tr("could not read the state of '{user}' in /etc/shadow: not locked",
                          user=user)
-    if _leaves_no_admin(user):
-        return False, (tr("'{user}' is the last admin account with access: locking it would lock "
-                          "you out of the server. Not locked", user=user))
+    if accept_lockout:   # una persona lo aceptó con su cuenta (arx authorize … --accept-lockout)
+        _base.record({"kind": "lockout_accepted", "sev": "high", "detail": tr("'{user}' is locked although it could be "
+                                                                         "the last one who can get in: a person "
+                                                                         "accepted it", user=user)})
+    else:
+        _LOCKOUT_HINT[user] = {"since": _since_of(finding), "fresh": True}   # sin caché antes de quitar un acceso
+        if _leaves_no_admin(user):
+            _REFUSED_LAST[user] = time.time()
+            return False, lockout_text(user)
     was_locked, expire = state
     if prior:   # Arx la bloqueó y alguien la abrió por fuera de `arx unlock` (o es otra cuenta con el mismo nombre):
         # se vuelve a cerrar y se conserva el estado de ANTES del primer bloqueo, que es lo que `unlock` restaura

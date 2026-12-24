@@ -23,7 +23,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import consensus, ed25519, jury, sealbox, tpmseal  # noqa: E402
-from arx.modules import canaries, canaryecho as ce  # noqa: E402
+from arx.modules import canaries, canaryecho as ce, canaryops  # noqa: E402
 
 ZONE = "example-echo.net"
 URL = "https://w.example"
@@ -39,6 +39,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        cli = mock.patch.dict(canaryops._cli, {"on": False})   # aquí se es el guardián, no una orden de otra prueba
+        cli.start()
+        self.addCleanup(cli.stop)
         for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
             old = os.environ.get(k)
             os.environ[k] = os.path.join(self.tmp, sub)
@@ -685,12 +688,12 @@ class Keys(Base):
 
     def test_t1_plain_key_with_a_tpm_is_reported(self):
         self.plant()
-        ce._tpm_memo["at"] = 0.0
+        ce._tpm_memo.forget()
         with self._tpm():
             tpmseal._state["available"] = None
             kinds = [f["fp_key"] for f in ce.findings(now=self.now)]
         tpmseal._state["available"] = None
-        ce._tpm_memo["at"] = 0.0
+        ce._tpm_memo.forget()
         self.assertIn("canary_echo_key|plain_with_tpm", kinds)
         self.assertFalse(tpmseal._state["available"])   # un «no» no se recuerda como «no»: se vuelve a mirar
 
@@ -926,7 +929,6 @@ class Final(Base):
 
     def setUp(self):
         super().setUp()
-        from arx.modules import canaryops
         self.ops = canaryops
         self.addCleanup(canaryops._reset_for_tests)
         self.plant()

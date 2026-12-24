@@ -83,7 +83,7 @@ def decide(yes: bool, current: dict | None = None) -> dict:
 
 def set_consent(yes: bool) -> dict:
     with config.locked("telemetry"):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg["telemetry"] = decide(yes, cfg.get("telemetry"))
         config.save_config(cfg)
     if not yes:

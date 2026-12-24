@@ -104,11 +104,13 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx canaries echo` shows whether the echo works. A nightly backup that reads the canary key alerts: exclude
     `canary.keys` from it, or mark the backup program with `sudo arx canaries known-reader <program>`.
 13. **Backups and antivirus**: the accounts' code secrets move from `/etc/arx/secrets.json` to
-    `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsync,
-    clamscan, AIDE…) raises one alert a day (high for a program of a signed package, critical for any other, a Python
-    tool such as borg included): exclude that file. Backups do not need it; after restoring on
-    another server, the accounts enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
-    `arx/secrets.json`.
+    `/var/lib/arx/gate-totp.json`, which only the gate opens, like the keys Arx signs with. A tool that walks
+    `/var/lib` (restic, borg, rsnapshot, clamscan, AIDE…) raises a high alert the first time, with the exact line that
+    excludes those files from it: exclude them (or, for the codes, accept the program with `arx accept`; until then,
+    one reminder a week). A program of no package is critical once, and again only if it changes. For `rsync`, `tar`,
+    `cp` and the like, what counts is the script that runs them; bare, they are critical each day. Backups do not need
+    those files; after restoring on another server, the accounts enroll their code again. If `/etc` is kept in a
+    repository (etckeeper), exclude `arx/secrets.json`.
 14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
     of the log seal's key only when all its witnesses announce they know it, so a server updated first keeps working
     and switches on its own later; `arx witness add` warns if you pair an older witness.
@@ -145,7 +147,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   guess); older hashes are upgraded on the next valid login.
 - **The codes' secrets are the gate's alone.** The key each account's authenticator app uses moves from
   `/etc/arx/secrets.json` to the gate's own file, `/var/lib/arx/gate-totp.json`. With self-protection on and the bpf
-  LSM, the kernel refuses to open it to every other process, and each attempt is a critical alert; that guard is
+  LSM, the kernel refuses to open it to every other process, and Arx tells you which program tried (a Python or Perl
+  tool is known by its script and its package, not by the interpreter); that guard is
   pinned in the kernel, so it stays while the gate restarts, and a gate that comes back gets the secrets from the
   guard, which checks it first. The gate's memory never goes to swap, and where there is a TPM2 the file is encrypted
   with a key the TPM seals. A new key goes through `secrets.json` only until the gate takes it. Going back to a
@@ -161,11 +164,16 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   restart vouches for it (`sudo arx protect trust`), proving a credential the guard saw then; the witness compares the
   accounts, the configuration and the record of used codes across restarts.
 - **Who is Arx, for its own protection.** Being in Arx's cgroup no longer makes a process Arx. Arx is the process
-  systemd started with the unit (a child of PID 1, born when the unit started, running Arx's program); if systemd
-  names another main process (a forged `MAINPID=`), that is a critical alert and the real guard keeps its protection.
+  systemd started with the unit (a child of PID 1, born when the unit started) that runs Arx's program and nothing
+  else, checked against the packages of Arx and of Python; if systemd names another main process (a forged
+  `MAINPID=`), that is a critical alert and the real guard keeps its protection. A setting that changes what the unit
+  runs takes that away, and the alert names it; limits, priorities, restarts or a proxy do not.
   What Arx launches is protected but cannot signal or trace the guard or the gate. Processes that are not Arx inside
   Arx's cgroups (a fork bomb that would use up its tasks) are killed by the gate, and a command or drop-in added to
-  Arx's units is an alert.
+  Arx's units is an alert. The same identity decides what only Arx may do: read the kernel's memory to check its text,
+  load the programs that need it, ask the kernel for Arx's own objects, open its baits without an event, and keep its
+  channels (Telegram, the AI, the Arx network) open while an address they share is blocked, which applies to the
+  sockets the guard itself opened.
 - **Removing Arx needs a permit even if the accounts file is gone.** Deleting `accounts.json` and one line of the
   configuration made Arx believe it had no accounts, and `apt remove arx` went through. Whether the server is governed
   by accounts is now what the gate holds, and the 15-minute permit of `arx authorize-upgrade` lives in the gate's
@@ -439,6 +447,18 @@ every Arx.
   domain or the network); and one that talks over a single long connection is read from the kernel's `tcp_info` every
   minute (TCP) or from its QUIC flow. A beacon is a command-and-control step in that account's story, high only towards
   a bare IP or a bad reputation, never contained on its own.
+- **Every outgoing connection has someone looking at it.** Either the behavior profile of its service, which the kernel
+  compares at the first packet, or the watchers of regular, long and persistent connections, which only leave out what a
+  profile is really comparing at that moment: services still being observed and `systemctl --user` units are looked at
+  like an account. Behavior profiles (network, programs, DNS, libraries) follow the real path of the cgroup, so the
+  instances of a template (`postgresql@15-main` on Debian and Ubuntu) and services in a slice of their own have theirs,
+  and the instances of a template share what they learn.
+- **A destination talked to at every hour, and a day's worth of data.** Two medium alerts that act on nothing: whoever
+  keeps talking to an unusual destination day and night, with no rhythm needed, and whoever sends to a destination in 24
+  hours far more than on its highest day. What a server already did is learned for a week, one alert covers each
+  service, and accepting a transfer accepts its size.
+- **Each account has its own room in what Arx notes.** The kernel limits what it writes down per account, per service and
+  for the whole server, so a flood from one does not hide the connections of the others, and Arx says who it was.
 - **Implants with an ordinary rhythm.** A command that arrives and a shell started right after by the program that
   received it is reported (`c2_command`), towards a bare IP, over a lasting connection or to a new destination.
 - **The DNS answers seen from boot.** A small process of its own (`arx-dnsearly.service`) starts before the network
@@ -486,6 +506,10 @@ every Arx.
   line, BLS entries and grubenv (`init=`, `apparmor=0`, `systemd.debug_shell` are critical), `/etc/fstab` and git
   configuration that runs something. What a package manager wrote with the exact content it recorded is adopted
   silently. `arx verify-disk` reports them too.
+- **The modules every Python loads**: Arx works out where each Python of the server looks for modules, without running
+  it, and tells what is new or changed there and no package installed. A `pip install` that Arx saw run is one medium
+  alert for the whole installation; a loose file, bytecode that is not of its source, or packages that say pip installed
+  them when no pip ran, are high. Changing the owner or the date of what was already there says nothing.
 
 ## The kernel cover: escalation, memory and wipers
 
@@ -549,6 +573,18 @@ every Arx.
   from the next reboot), what stops working here (hibernation, kdump, tuned's processor tuning, tools that use
   `/dev/mem`, I/O ports or PCI registers, unsigned modules; never applied while one is loaded, and a high alert if one
   is installed for the next boot) and how to undo it (`arx proposals revert` and a reboot).
+- **Kexec only with your window.** With self-protection on, a kernel for kexec is refused to everyone without a window
+  of an Arx account: sessions, services, systemd-run units and containers. `sudo arx protect modules unlock --minutes
+  10`, then `sudo systemctl kexec`. Normal reboots and soft-reboots need nothing. The window is good for the session that
+  opens it, and a kexec kernel still loaded when it closes is unloaded (`--keep-kexec` keeps it).
+- **Your distribution's kdump keeps working.** Arx recognizes the crash kernel its service loads by its packages
+  and by the initramfs its own tool generated, and every load or unload of a crash kernel is recorded with its unit,
+  program and files. After changing kdump's configuration, `sudo arx protect modules unlock --kdump` accepts it.
+- **Modules the kernel loads on demand.** When the running kernel lacks your distribution's fix for a known flaw that is
+  reached through a module this server does not use (AF_ALG, IPsec ESP, RxRPC, the ebtables snat target), `arx proposals`
+  offers not to load it (`modblock:…`), with what stops working; `arx undo` takes it back, and once the kernel is updated
+  it says so. If an account other than root makes the kernel load a module never seen on this server, the alert says who,
+  with which program and through what, and via which service when one asked on its behalf.
 - Smaller fixes: a file capability exemption can no longer be inherited by another file with the same inode number on
   btrfs, and it is in place from the first boot; transient units are counted with those of whoever asked for them; an
   administrator's root `strace` no longer removes an SSH session's protection; `systemctl stop '<pattern>'` is expanded
@@ -692,12 +728,17 @@ every Arx.
 - `arx recon` reports the effective `PasswordAuthentication` and `PermitRootLogin`; root with a key only (the OpenSSH
   default) is low, not high.
 - The snap takes its version from the code.
+- A device enrolled with `arx remote` that connects from a network for the first time: Arx tells you once, with its name
+  and the command that removes it.
 
 ## Breaking changes
 
 - A local model over plain http on another machine is refused until `ai.local_insecure_http: true` (step 9 above).
 - With the bpf LSM, `kernel.guard` is `enforce` by default: the kernel refuses what "The kernel cover" lists to
   services and sessions that do not administer (step 10 above).
+- With self-protection on and the bpf LSM, restarting through kexec needs a window (`sudo arx protect modules unlock`),
+  also for a service that loads the kernel on its own; so does loading a different crash kernel after boot.
+- `sudo arx protect modules unlock` opens the window for the session that runs it: load from that same session.
 - A scan with only SYN evidence blocks only new connections from that address, not everything, and never towards the
   host's public ports.
 - A Landlock confinement proposed from now on also limits reads: the homes it was not seen using are out of reach.

@@ -64,6 +64,41 @@ def _mark_busy() -> None:
     _busy["until"] = _time.monotonic() + BUSY_TTL_S
 
 
+# gate-vuelve (5): desde cuándo espera este proceso al TPM (un comando en curso, o abriendo el dispositivo): el gate no
+# cuenta ese tiempo en su plazo de READY (un TPM lento tarda segundos por comando) y se lo dice a systemd
+_waits: dict = {"n": 0, "since": None}
+_waits_lock = threading.Lock()
+
+
+def _wait_begin() -> None:
+    import time as _time
+    with _waits_lock:
+        if _waits["n"] == 0:
+            _waits["since"] = _time.monotonic()
+        _waits["n"] += 1
+
+
+def _wait_end() -> None:
+    with _waits_lock:
+        _waits["n"] = max(0, _waits["n"] - 1)
+        if _waits["n"] == 0:
+            _waits["since"] = None
+
+
+def waiting_since() -> float | None:
+    """Desde cuándo (reloj monotónico) este proceso espera al TPM; None si no lo espera."""
+    return _waits["since"]
+
+
+@contextlib.contextmanager
+def waiting():
+    _wait_begin()
+    try:
+        yield
+    finally:
+        _wait_end()
+
+
 class SealUnavailable(ValueError):
     """Cuarta revisión de L3 (A1): el TPM no pudo AHORA (ocupado, en autoprueba, sin memoria, sin respuesta, el
     dispositivo no está): hay que reintentar; nada se da por perdido ni se rota."""
@@ -399,26 +434,34 @@ class _Tpm:
         import errno
         import time as _time
         delay, waited = RETRY_FIRST_S, 0.0
-        while True:
-            try:
-                self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
-                return self
-            except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
-                if e.errno != errno.EBUSY or waited >= retry_budget():
-                    raise
-            _time.sleep(delay)
-            waited += delay
-            delay = min(delay * 2, 1.0)
+        _wait_begin()
+        try:
+            while True:
+                try:
+                    self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+                    return self
+                except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
+                    if e.errno != errno.EBUSY or waited >= retry_budget():
+                        raise
+                _time.sleep(delay)
+                waited += delay
+                delay = min(delay * 2, 1.0)
+        except BaseException:
+            _wait_end()
+            raise
 
     def __exit__(self, *exc):
-        for h in reversed(self.loaded):
-            try:
-                self.flush(h)
-            except (OSError, TPMError):
-                pass
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+        try:
+            for h in reversed(self.loaded):
+                try:
+                    self.flush(h)
+                except (OSError, TPMError):
+                    pass
+            if self.fd >= 0:
+                os.close(self.fd)
+                self.fd = -1
+        finally:
+            _wait_end()
 
     def _raw(self, cmd: bytes) -> bytes:
         os.write(self.fd, cmd)
@@ -574,18 +617,8 @@ def _auth_value(create: bool) -> bytes | None:
             return None
     except OSError as e:   # el LSM lo niega (no somos Arx todavía para el gate) o no se puede leer: pasajero
         raise SealUnavailable(f"cannot read the TPM authorization value ({e})"[:200]) from None
-    v = secrets.token_bytes(32)
-    tmp = p.with_name(f".{AUTH_FILE}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(v)
-    try:
-        os.link(tmp, p)        # sin pisar uno que otro proceso acabe de crear
-    except FileExistsError:
-        os.unlink(tmp)
-        return _auth_value(create=False)
-    os.unlink(tmp)
-    return v
+    from arx import config
+    return config.secret_once(p, text=False)   # sin pisar uno que otro proceso acabe de crear
 
 
 def _stream(key: bytes, n: int) -> bytes:
@@ -660,6 +693,7 @@ def _unseal_tpm(name: str, body: bytes, auth: bytes | None = None) -> bytes:
 
 
 # ── el contador monotónico en la NVRAM del TPM (TPM 2.0, parte 3), en Python puro ──────────────────────────────────
+CC_NV_UNDEFINE = 0x00000122
 CC_NV_DEFINE = 0x0000012A
 CC_NV_INCREMENT = 0x00000134
 CC_NV_READ = 0x0000014E
@@ -687,7 +721,7 @@ class NVCounter:
         self._lock = threading.Lock()
 
     def _raw(self, cmd: bytes) -> bytes:
-        with self._lock:
+        with self._lock, waiting():
             fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
             try:
                 os.write(fd, cmd)
@@ -749,6 +783,17 @@ class NVCounter:
         if size != 8:
             raise TPMError(-1, "unexpected NV size")
         return struct.unpack(">Q", out[6:14])[0]
+
+    def undefine(self) -> bool:
+        """Lo quita (TPM2_NV_UndefineSpace, con la autorización del propietario). False si no estaba. El TPM recuerda el
+        mayor valor que tuvo un contador: el que se cree después nace por encima de él."""
+        body = struct.pack(">II", TPM_RH_OWNER, self.index) + _pw_auth()
+        rc, _ = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_UNDEFINE, body))
+        if rc & 0xFF == RC_HANDLE:
+            return False
+        if rc != 0:
+            raise TPMError(rc, "NV_UndefineSpace")
+        return True
 
     def ensure(self) -> int:
         """Lo crea si no existe (y lo deja en 1); devuelve su valor."""
@@ -866,14 +911,8 @@ def _state_key(name: str, create: bool) -> tuple[bytes | None, str]:
         return None, "unavailable"
     # U5: una llave nueva nace «sin estrenar» (state_key_commit la pasa a la suya al escribirse el estado); la que
     # sustituye a una que ya no abre (lost), en su sitio: la de antes ya era un rastro
-    dest = p if lost else _new_key_path(name)
-    tmp = dest.with_name(dest.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(blob)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, dest)
+    from arx import config
+    config.write_file(p if lost else _new_key_path(name), blob)
     if not lost:
         _fresh[name] = True
     got = (key, sealed_kind(blob) or "plain")
@@ -932,6 +971,20 @@ def state_commit(obj: dict) -> None:
 
 def _nv_raw() -> NVCounter:
     return NVCounter(device=TEST_DEVICE) if TEST_DEVICE else NVCounter()
+
+
+def nv_remove() -> bool | None:
+    """Quita el contador de Arx (al desinstalarlo con `arx uninstall`, lo último). True si se quitó, False si no estaba,
+    None sin TPM. Lanza TPMError u OSError si el TPM no lo quita."""
+    if not available():
+        return None
+    c = _nv["counter"] or _nv_raw()
+    if not c.device:
+        return None
+    try:
+        return c.undefine()
+    finally:
+        _nv.update(counter=None, why=None, at=0.0)
 
 
 def _nv_seen() -> int | None:
