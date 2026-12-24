@@ -3813,7 +3813,8 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
    En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
    kexec hasta el próximo arranque, donde nada lo usa.
 3. **Los programas de Arx no se pueden tomar.** Un tercer programa niega a todo lo que no es Arx un descriptor de los
-   programas, mapas o enlaces BPF de Arx por su id, el paso que haría falta para soltarlos o vaciar sus mapas.
+   programas, mapas o enlaces BPF de Arx por su id, el paso que haría falta para soltarlos o vaciar sus mapas. El núcleo
+   contesta que no existen, así que `bpftool prog list` los salta y enseña todos los demás; queda apuntado como información.
 
 Medido en Debian 13 y Rocky 9: el `modprobe` de una sesión, negado; el de un servicio y el del propio núcleo,
 permitidos; la ventana y el modo de solo observar, como se dice; otro proceso pidiendo los ids de Arx, negado. Con «solo

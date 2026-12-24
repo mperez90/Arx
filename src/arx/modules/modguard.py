@@ -58,6 +58,8 @@ HOOK_ARGS = {"read": ("id", "file"), "load": ("id",), "bpf": ("cmd", "attr"), "r
 PTRACE_MODE_ATTACH = 2
 BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
 OBJ_PROG, OBJ_MAP, OBJ_LINK = 1, 2, 3
+BPF_NEXT_ID = ((11, OBJ_PROG), (12, OBJ_MAP), (31, OBJ_LINK))        # pedir el siguiente: así se recorren
+ENOENT = 2
 BPF_MAP_TYPE_LRU_HASH = 9
 HELPER_CURRENT_TASK_BTF = 158
 HELPER_PROBE_READ_KERNEL_STR = 115
@@ -643,6 +645,8 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
             "lmore", b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
             *same, ("ja", "ltell"),
             "lmixed", b.st_dw(0, L_MIXED, 1),
+            # lo que se negó por la memoria del núcleo no lo tapa otra carga del mismo proceso que sí se dejó
+            b.ldx_dw(1, 0, 48), ("jne_imm", 1, 6, "lnewer"), ("jne_imm", 7, 6, "ltell"), "lnewer",
             b.ldx_dw(1, 10, LV + L_FORM), ("jeq_imm", 1, 0, "llast"), b.ldx_dw(1, 0, L_FORM), ("jeq_imm", 1, 0, "ltell"),
             "llast",
             *[x for i in (*range(8, L_MIXED, 8), L_KINDS, L_FORM) for x in (b.ldx_dw(1, 10, LV + i), b.stx_dw(0, 1, i))],
@@ -680,20 +684,50 @@ def _kmem_branch(off: dict, state_fd: int, win_fd: int | None) -> list:
             "kmno"]
 
 
-def _hold_branch(ids_fd: int, procs_fd: int, hold_fd: int) -> list:
+def _walk_branch(off: dict, walk_fd: int) -> list:
+    """Pedir el id siguiente a uno: se apunta desde cuál y de qué clase, y se deja (`_listing`)."""
+    return ["walk",
+            *[x for cmd, cls in BPF_NEXT_ID for x in (b.mov_imm(4, cls), ("jeq_imm", 2, cmd, "walked"))],
+            "walked",
+            b.ldx_dw(3, 6, 8 * off["arg"]["attr"]), ("jeq_imm", 3, 0, "allow"),
+            b.ldx_w(3, 3, 0), b.stx_w(10, 3, -24), b.stx_w(10, 4, -20),         # attr->start_id
+            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
+            b.ld_map_fd(1, walk_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
+            b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            ("ja", "allow")]
+
+
+def _listing(walk_fd: int | None, tag: str) -> list:
+    """r7 = 1 << 32 si este id lo pide quien recorre la lista (acaba de pedir el siguiente a uno menor, de la misma
+    clase: bpftool, perf), o 1 si lo pide suelto. Cada «siguiente» vale para un id. r9 = el id; [r10-16], la clase;
+    [r10-8], el proceso."""
+    if walk_fd is None:
+        return [b.mov_imm(7, 1)]
+    return [b.mov_imm(7, 1),
+            b.ld_map_fd(1, walk_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, tag + "one"),
+            b.ldx_w(1, 0, 4), b.ldx_w(2, 10, -16), ("jne_reg", 1, 2, tag + "one"),
+            b.st_w(0, 4, 0),
+            b.ldx_w(1, 0, 0), ("jgt_reg", 9, 1, tag + "next"), ("ja", tag + "one"),
+            tag + "next", kbrake_lsh(7, 32),
+            tag + "one"]
+
+
+def _hold_branch(ids_fd: int, procs_fd: int, hold_fd: int, walk_fd: int | None = None) -> list:
     """0.1.2 (gatepin, revisión Z2): mientras Arx crea sus objetos BPF, la clave (clase, 0) en `ids` cubre a todos los
     de esa clase: pedir uno por su id, solo Arx (un mapa recién creado tiene id antes de que Arx lo apunte). Lo negado
-    así se apunta en `hold` con el id pedido: Arx lo da por intento solo si el id era suyo (hold_attempts). [r10-16] es
-    la clase; [r10-12], el id pedido."""
+    así se apunta en `hold` con el id pedido y si fue suelto (1) o recorriendo la lista (2): Arx lo dice solo si el id
+    era suyo (hold_attempts). Se niega con EPERM: puede ser el mapa de otro, y ese sí existe. [r10-16] es la clase;
+    [r10-12], el id pedido."""
     return [
-        b.ldx_w(9, 10, -12),
         b.st_w(10, -12, 0),
         b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
         b.ld_map_fd(1, procs_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         ("jne_imm", 0, 0, "allow"),                              # Arx
-        b.stx_w(10, 9, -24), b.st_w(10, -20, 1),
+        *_listing(walk_fd, "hold"),
+        b.mov_reg(1, 7), b.rsh_imm(1, 32), b.add_imm(1, 1), b.stx_w(10, 1, -20), b.stx_w(10, 9, -24),
         b.ld_map_fd(1, hold_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
         ("ja", "deny"),
@@ -702,9 +736,11 @@ def _hold_branch(ids_fd: int, procs_fd: int, hold_fd: int) -> list:
 
 def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd: int | None = None,
                 maps: dict | None = None, loads_fd: int | None = None, seq_fd: int | None = None,
-                hold_fd: int | None = None, win_fd: int | None = None) -> bytes:
-    """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. Con los mapas de cargas (0.1.2),
-    también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también lo que Arx está creando (_hold_branch)."""
+                hold_fd: int | None = None, win_fd: int | None = None, walk_fd: int | None = None) -> bytes:
+    """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. A los demás se les contesta que no
+    existe (ENOENT): quien recorre la lista (bpftool, perf) pasa al siguiente y ve los suyos; con EPERM paraba en el
+    primero de Arx. Con los mapas de cargas (0.1.2), también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también
+    lo que Arx está creando (_hold_branch). Con `walk_fd`, lo negado se cuenta aparte si es de una lista (_listing)."""
     loads = None not in (state_fd, maps, loads_fd, seq_fd)
     return b.assemble([
         b.mov_reg(6, 1),
@@ -713,7 +749,9 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         ("jeq_imm", 2, BPF_PROG_GET_FD_BY_ID, "byid"),
         ("jeq_imm", 2, BPF_MAP_GET_FD_BY_ID, "byid"),
         ("jeq_imm", 2, BPF_LINK_GET_FD_BY_ID, "byid"),
+        *([("jeq_imm", 2, cmd, "walk") for cmd, _cls in BPF_NEXT_ID] if walk_fd is not None else []),
         ("ja", "allow"),
+        *(_walk_branch(off, walk_fd) if walk_fd is not None else []),
         "byid",
         # la clave es (clase, id): programas, mapas y enlaces se numeran cada uno por su cuenta
         b.mov_imm(4, OBJ_PROG), ("jeq_imm", 2, BPF_PROG_GET_FD_BY_ID, "typed"),
@@ -724,25 +762,27 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.ldx_dw(3, 6, 8 * off["arg"]["attr"]),
         ("jeq_imm", 3, 0, "allow"),
         b.ldx_w(3, 3, 0),                                        # attr->prog_id / map_id / link_id
-        b.stx_w(10, 3, -12),
+        b.stx_w(10, 3, -12), b.mov_reg(9, 3),
         b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
-        *([("jne_imm", 0, 0, "arxobj"), *_hold_branch(ids_fd, procs_fd, hold_fd), "arxobj"] if hold_fd is not None
+        *([("jne_imm", 0, 0, "arxobj"), *_hold_branch(ids_fd, procs_fd, hold_fd, walk_fd), "arxobj"] if hold_fd is not None
           else [("jeq_imm", 0, 0, "allow")]),
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
         b.ld_map_fd(1, procs_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         ("jne_imm", 0, 0, "allow"),                              # Arx
+        *_listing(walk_fd, "obj"),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "first"),
-        b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
-        ("ja", "deny"),
+        b.atomic_add_dw(0, 7, 0),
+        ("ja", "gone"),
         "first",
-        b.st_dw(10, -24, 1),
+        b.stx_dw(10, 7, -24),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        *([("ja", "deny"), *_load_branch(off, state_fd, maps, loads_fd, seq_fd, win_fd)] if loads else []),
-        "deny",
-        b.mov_imm(0, -b.EPERM),
+        "gone",
+        b.mov_imm(0, -ENOENT),
         b.exit_(),
+        *(_load_branch(off, state_fd, maps, loads_fd, seq_fd, win_fd) if loads else []),
+        *(["deny", b.mov_imm(0, -b.EPERM), b.exit_()] if loads or hold_fd is not None else []),
         "allow",
         b.mov_imm(0, 0),
         b.exit_()])
@@ -895,6 +935,8 @@ class ModGuard:
             self.seq_fd = self._map(4, 8, 1, b"arx_mod_seq", b.BPF_MAP_TYPE_ARRAY)
             # 0.1.2 (Z2): lo negado mientras Arx creaba sus objetos (tgid → id pedido, veces)
             self.hold_fd = self._map(4, 8, MAX_LOG, b"arx_mod_hold", BPF_MAP_TYPE_LRU_HASH)
+            # tgid → el último id desde el que pidió el siguiente, y de qué clase (_listing)
+            self.walk_fd = self._map(4, 8, MAX_LOG, b"arx_mod_walk", BPF_MAP_TYPE_LRU_HASH)
             # 0.1.2: de qué sesión es la ventana abierta; el kexec del kdump que kdumpid comprobó, y qué ejecutable es
             self.win_fd = self._map(8, 8, MAX_WINDOWS, b"arx_mod_win")
             self.kdump_fd = self._map(16, KDUMP_VALUE, MAX_KDUMP, b"arx_mod_kdump")
@@ -912,7 +954,7 @@ class ModGuard:
                     if self.maps is None:
                         raise b.BpfError(0, "sin mapas de sesión")
                     args = (self.ids_fd, self.procs_fd, self.denied_fd, self.state_fd, self.maps.fds_dict(),
-                            self.loads_fd, self.seq_fd, self.hold_fd, self.win_fd)
+                            self.loads_fd, self.seq_fd, self.hold_fd, self.win_fd, self.walk_fd)
                     try:
                         fd, _log = b.prog_load(bpf_program(self.off, *args), self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     except b.BpfError as e:
@@ -924,7 +966,7 @@ class ModGuard:
                     self.bpf_loads = True
                 except b.BpfError:   # sin lo de las cargas (un núcleo sin bpf_get_current_task_btf): lo de siempre
                     fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
-                                                       hold_fd=self.hold_fd),
+                                                       hold_fd=self.hold_fd, walk_fd=self.walk_fd),
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
@@ -1203,8 +1245,8 @@ class ModGuard:
             b.map_delete(self.hold_fd, k)
             mid, n = struct.unpack("<II", v[:8])
             if mid in mine:
-                out.append({"pid": struct.unpack("<I", k)[0], "n": int(n) or 1, "kind": "arx_bpf",
-                            "decision": "denied", "uid": None, "comm": None})
+                out.append({"pid": struct.unpack("<I", k)[0], "n": 1, "kind": "arx_bpf",
+                            "decision": "listed" if n == 2 else "denied", "uid": None, "comm": None})
         return out
 
     @property
@@ -1238,7 +1280,9 @@ class ModGuard:
                         **({"window": "other"} if d == "denied" and self.unlock_until_ns > time.monotonic_ns() else {}),
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
         for tgid, new in b.drain_counts(self.denied_fd, self.seen_denied, MAX_LOG).items():
-            out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
+            for decision, n in (("denied", new & 0xFFFFFFFF), ("listed", new >> 32)):       # _listing
+                if n:
+                    out.append({"pid": tgid, "n": n, "kind": "arx_bpf", "decision": decision, "uid": None, "comm": None})
         if self.bpf_loads:
             out += self.loads()
         return out
@@ -1401,6 +1445,14 @@ def findings(events: list[dict]) -> list[dict]:
                                   "removes it"),
                         "target": {"pid": e.get("pid"), "exe": e.get("exe")},
                         "fp_key": f"self_tamper|pin|{e.get('exe')}"})
+            continue
+        if e.get("kind") == "arx_bpf" and d == "listed":
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("{who} listed this server's BPF programs, maps or links; the list leaves out Arx's "
+                                     "({n} time(s))", who=who, n=e.get("n")),
+                        "why": tr("bpftool and perf go through the whole list; only Arx gets a descriptor of its own programs"),
+                        "target": {"pid": e.get("pid"), "exe": e.get("exe")},
+                        "fp_key": f"self_tamper|bpf_list|{e.get('exe')}|{int(float(e.get('at') or 0)) // 86400}"})
             continue
         if e.get("kind") == "arx_bpf":
             out.append({"sev": "crit", "kind": "self_tamper",

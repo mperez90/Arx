@@ -3549,6 +3549,10 @@ ES = {
         'módulo cuya firma no se pudo comprobar: {p}',
     "the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps by its id ({n} time(s))":
         'el kernel paró a {who} cuando pidió por su id uno de los programas o mapas BPF de Arx ({n} vez/veces)',
+    "{who} listed this server's BPF programs, maps or links; the list leaves out Arx's ({n} time(s))":
+        "{who} listó los programas, mapas o enlaces BPF de este servidor; los de Arx no salen ({n} vez/veces)",
+    "bpftool and perf go through the whole list; only Arx gets a descriptor of its own programs":
+        "bpftool y perf recorren la lista entera; un descriptor de los programas de Arx solo lo consigue Arx",
     "nothing outside Arx takes a descriptor of Arx's own programs":
         "nada fuera de Arx pide un descriptor de los programas de Arx",
     'the kernel refused {who} loading {what} from an interactive session without your word':

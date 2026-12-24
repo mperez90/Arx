@@ -8,6 +8,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import errno  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
@@ -150,13 +151,17 @@ LOADS, DENIED, IDS, PROCS = 50, 51, 52, 53
 BOFF = {**OFF, "arg": {"bpf": 0, "attr": 1}}
 
 
+def program():
+    return m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, None, 7)
+
+
 def load(prog_type, **kw):
     """(¿negada?, decisión) de una carga de ese tipo de programa."""
     ker = Kernel(**kw)
     ker.put(0xA000, 4, prog_type)
     ker.put(0xA004, 4, 12)
     ker.ask(m.BPF_PROG_LOAD, 0).ask(0xA000, 1)
-    rc = ker.run(m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, None, 7))
+    rc = ker.run(program())
     (v,) = ker.tables[LOADS].values()
     return rc != 0, m.LOAD_DECIDED[struct.unpack_from("<Q", v, 48)[0]]
 
@@ -186,6 +191,112 @@ class Loading(unittest.TestCase):
     def test_its_own_window(self):
         self.assertEqual(load(KPROBE, until=NOW + 1, own=(ADMIN, 7), **WHO["administra"]), (False, "window"))
         self.assertEqual(load(KPROBE, until=NOW + 1, own=(ADMIN, 6), **WHO["administra"]), (True, "locked"))
+
+
+    def test_what_was_refused_stays_told(self):
+        """Un proceso que pide un kprobe y después carga otra cosa que sí puede: se sigue diciendo lo negado."""
+        for order in ((KPROBE, XDP), (XDP, KPROBE), (XDP, KPROBE, XDP, TC)):
+            ker = Kernel(**WHO["administra"])
+            for t in order:
+                ker.put(0xA000, 4, t)
+                ker.put(0xA004, 4, 12)
+                ker.ask(m.BPF_PROG_LOAD, 0).ask(0xA000, 1).run(program())
+            (v,) = ker.tables[LOADS].values()
+            self.assertEqual((struct.unpack_from("<Q", v)[0], m.LOAD_DECIDED[struct.unpack_from("<Q", v, 48)[0]],
+                              struct.unpack_from("<I", v, 40)[0]), (len(order), "locked", KPROBE), order)
+
+
+HOLD, WALK = 54, 55
+NEXT = {m.OBJ_PROG: 11, m.OBJ_MAP: 12, m.OBJ_LINK: 31}
+BY_ID = {m.OBJ_PROG: m.BPF_PROG_GET_FD_BY_ID, m.OBJ_MAP: m.BPF_MAP_GET_FD_BY_ID, m.OBJ_LINK: m.BPF_LINK_GET_FD_BY_ID}
+SELF = struct.pack("<I", 77)
+
+
+class Asking(unittest.TestCase):
+    """Los objetos BPF de Arx, pedidos por su id."""
+
+    def setUp(self):
+        self.ker = Kernel(**WHO["administra"])
+        self.ker.sizes.update({HOLD: (4, 8), WALK: (4, 8)})
+        self.ker.tables[IDS] = {struct.pack("<II", cls, i): b"\1\0\0\0" for cls in BY_ID for i in (5, 6)}
+        self.ker.tables[PROCS] = {}
+
+    def bpf(self, cmd, value):
+        self.ker.put(0xA000, 4, value)
+        self.ker.ask(cmd, 0).ask(0xA000, 1)
+        return self.ker.run(m.bpf_program(BOFF, IDS, PROCS, DENIED, 3, MAPS, LOADS, 6, HOLD, 7, WALK))
+
+    def counted(self):
+        n = struct.unpack("<Q", self.ker.tables.get(DENIED, {}).get(SELF, b"\0" * 8))[0]
+        return n & 0xFFFFFFFF, n >> 32
+
+    def test_the_list_goes_on_past_them(self):
+        """Lo que hacen bpftool y perf: el siguiente, su descriptor, y si no existe, otra vez el siguiente."""
+        for i, cls in enumerate(BY_ID, 1):
+            seen, cur = [], 0
+            for nxt in (3, 5, 6, 9):
+                self.assertEqual(self.bpf(NEXT[cls], cur), 0)
+                rc, cur = self.bpf(BY_ID[cls], nxt), nxt
+                self.assertIn(rc, (0, -errno.ENOENT))
+                seen += [nxt] if rc == 0 else []
+            self.assertEqual(seen, [3, 9])
+            self.assertEqual(self.counted(), (0, 2 * i))
+
+    def test_one_asked_for_alone_is_told_apart(self):
+        for n, cls in enumerate(BY_ID, 1):
+            self.assertEqual(self.bpf(BY_ID[cls], 5), -errno.ENOENT)
+            self.assertEqual(self.counted(), (n, 0))
+
+    def test_each_next_is_good_for_one(self):
+        self.bpf(NEXT[m.OBJ_MAP], 0)
+        self.bpf(BY_ID[m.OBJ_MAP], 5)
+        self.assertEqual(self.counted(), (0, 1))
+        self.bpf(BY_ID[m.OBJ_MAP], 5)
+        self.assertEqual(self.counted(), (1, 1))
+        self.bpf(BY_ID[m.OBJ_MAP], 6)
+        self.assertEqual(self.counted(), (2, 1))
+        self.bpf(NEXT[m.OBJ_MAP], 5)
+        self.bpf(BY_ID[m.OBJ_MAP], 5)
+        self.assertEqual(self.counted(), (3, 1), "el siguiente a 5 no es 5")
+        self.bpf(NEXT[m.OBJ_PROG], 0)
+        self.bpf(BY_ID[m.OBJ_MAP], 5)
+        self.assertEqual(self.counted(), (4, 1), "de otra clase")
+
+    def test_arx_gets_its_own(self):
+        self.ker.tables[PROCS] = {SELF: b"\1\0\0\0"}
+        for cls in BY_ID:
+            self.assertEqual(self.bpf(BY_ID[cls], 5), 0)
+        self.assertEqual(self.counted(), (0, 0))
+
+    def test_while_arx_creates_maps(self):
+        """Aún no se sabe de quién es: no se dice que no existe."""
+        self.ker.tables[IDS][struct.pack("<II", m.OBJ_MAP, 0)] = b"\1\0\0\0"
+        self.assertEqual(self.bpf(BY_ID[m.OBJ_MAP], 9), -errno.EPERM)
+        self.assertEqual(self.ker.tables[HOLD][SELF], struct.pack("<II", 9, 1))
+        self.bpf(NEXT[m.OBJ_MAP], 6)
+        self.assertEqual(self.bpf(BY_ID[m.OBJ_MAP], 9), -errno.EPERM)
+        self.assertEqual(self.ker.tables[HOLD][SELF], struct.pack("<II", 9, 2))
+        self.assertEqual(self.bpf(BY_ID[m.OBJ_MAP], 5), -errno.ENOENT, "este sí se sabe")
+        self.assertEqual(self.bpf(BY_ID[m.OBJ_PROG], 9), 0)
+
+    def test_what_is_said(self):
+        mg = m.ModGuard.__new__(m.ModGuard)
+        mg.log_fd, mg.denied_fd, mg.hold_fd, mg.seen_denied = LOADS, DENIED, HOLD, {}
+        mg.bpf_loads = mg.requests_on = False
+        mg.ids = {(m.OBJ_MAP, 5)}
+        store = {DENIED: {SELF: struct.pack("<Q", 2 | 60 << 32), struct.pack("<I", 78): struct.pack("<Q", 7 << 32)},
+                 HOLD: {SELF: struct.pack("<II", 5, 1), struct.pack("<I", 78): struct.pack("<II", 5, 2)}, LOADS: {}}
+        with mock.patch.object(b, "map_items", lambda fd, ks, vs, limit=0: dict(store[fd])), \
+                mock.patch.object(b, "map_delete", lambda fd, k: store[fd].pop(k, None) is not None):
+            got = mg.attempts()
+            held = mg.hold_attempts()
+        self.assertEqual([(a["pid"], a["decision"], a["n"]) for a in got],
+                         [(77, "denied", 2), (77, "listed", 60), (78, "listed", 7)])
+        self.assertEqual([(a["pid"], a["decision"], a["n"]) for a in held], [(77, "denied", 1), (78, "listed", 1)])
+        fs = m.findings([{**a, "action": "kernel_code", "exe": "/usr/sbin/bpftool"} for a in got])
+        self.assertEqual([f["sev"] for f in fs], ["crit", "info", "info"])
+        self.assertIn("los de Arx no salen (60 vez/veces)", fs[1]["detail"])
+        self.assertNotEqual(fs[0]["fp_key"], fs[1]["fp_key"])
 
 
 class Told(unittest.TestCase):

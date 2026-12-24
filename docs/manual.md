@@ -3756,7 +3756,8 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
    all until the next reboot, where nothing uses it.
 3. **Arx's own programs can't be taken.** A third program refuses anything that is not Arx a descriptor of Arx's BPF
-   programs, maps or links by their id, the step needed to detach them or empty their maps.
+   programs, maps or links by their id, the step needed to detach them or empty their maps. The kernel answers that they
+   don't exist, so `bpftool prog list` skips them and shows all the others; it is noted as information.
 
 Measured on Debian 13 and Rocky 9: a session's `modprobe` refused, a service's and the kernel's own allowed, the window
 and observe mode as described, another process asking for Arx's ids refused. With «only signed» on, Docker was

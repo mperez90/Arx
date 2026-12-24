@@ -89,6 +89,10 @@ class Run:
     def put(self, at, size, value):
         for i, x in enumerate((value & ((1 << 8 * size) - 1)).to_bytes(size, "little")):
             self.mem[at + i] = x
+        base = at - at % 4096
+        if base in self.where:                       # el valor de un mapa: lo escrito se queda en él
+            fd, key = self.where[base]
+            self.tables[fd][key] = self.raw(base, len(self.tables[fd][key]))
 
     def get(self, at, size):
         return int.from_bytes(self.raw(at, size), "little")
@@ -167,8 +171,7 @@ class Run:
             elif op in (0x7A, 0x62):
                 self.put(r[d] + off, 8 if op == 0x7A else 4, imm)
             elif op == 0xDB:
-                fd, key = self.where[r[d]]
-                self.tables[fd][key] = struct.pack("<Q", struct.unpack("<Q", self.tables[fd][key])[0] + r[s])
+                self.put(r[d] + off, 8, self.get(r[d] + off, 8) + r[s])
             elif op == 0x18:
                 r[d], pc = ("map", imm), pc + 1
             elif op in (0x05, 0x15, 0x55, 0x1D, 0x5D, 0x2D):

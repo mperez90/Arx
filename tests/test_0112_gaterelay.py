@@ -1392,7 +1392,7 @@ class ModuleGuardWhileArxCreates(unittest.TestCase):
 
     def test_as_always_without_the_hold(self):
         self.assertEqual(self.run_prog(self.OTHER, 77)[0], "allow")                  # un mapa que no es de Arx
-        self.assertEqual(self.run_prog(self.OTHER, 77, arx_ids=(77,))[0], "deny")     # uno de Arx
+        self.assertEqual(self.run_prog(self.OTHER, 77, arx_ids=(77,))[0], "exit -2")  # uno de Arx: ENOENT
         self.assertEqual(self.run_prog(self.ARX, 77, arx_ids=(77,))[0], "allow")
 
     def test_while_arx_creates_no_map_by_id_for_outsiders(self):
