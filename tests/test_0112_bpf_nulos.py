@@ -11,6 +11,17 @@ de cambiar. Esta prueba exige a TODOS los programas de Arx, en todas sus variant
 que cada carga de uno de esos campos se compare con 0 antes de usarla: un análisis de flujo, como el del verificador,
 que sigue el puntero por copias y por la pila. Los desplazamientos de esos campos son centinelas para reconocer sus
 cargas; los demás, los de siempre.
+
+Un programa nuevo (o una variante nueva de uno que ya está):
+  1. Su constructor, en sweep() de tests/test_0112_bpf_alcance.py: una línea run("qué", lambda: constructor(...)) por
+     variante (con AnyOff(extra) como desplazamientos, para que lleven los centinelas, y AnyFds() como mapas). Si falta,
+     falla test_every_program_is_in_the_sweep, que busca en src/arx/modules cada función que llama a assemble.
+  2. Si lee uno de los campos de KERNEL_FIELDS con un nombre de desplazamiento nuevo (como «vma_file» o «sock_sk» en
+     kshield), ese nombre en NULLABLE; si el desplazamiento pasa antes por una variable, en VIA_VARIABLE. Si falta, falla
+     test_every_name_of_such_a_field_is_watched.
+  3. Lo que diga esta prueba se arregla en el programa: tras cargar el campo, ("jeq_imm", reg, 0, <etiqueta de salida>)
+     antes de leer de él, sumarle o compararlo (cada carga, aunque otra del mismo campo ya se mirara).
+  4. Si el núcleo añade un campo a sus listas (BTF_TYPE_SAFE_*_OR_NULL de kernel/bpf/verifier.c), a KERNEL_FIELDS.
 Corre con:  python -m unittest discover -s tests
 """
 import os
