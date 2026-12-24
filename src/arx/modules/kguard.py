@@ -1394,10 +1394,11 @@ class KernelCover:
         return vb.set(trees, budget, window_s, accept=accept, budgets=budgets, actor_budgets=actor_budgets, names=names,
                       roots=roots, pool_caps=pool_caps)
 
-    def valuable_seed_live(self) -> int:
-        """ktrees-map: lo proyectado con escritura antes de que el freno lo viera, de /proc/*/maps (kshield.seed_live)."""
+    def valuable_seed_live(self, **kw) -> dict:
+        """ktrees-map: lo proyectado con escritura antes de que el freno lo viera, de /proc/*/maps (kshield.seed_live,
+        por vueltas: `budget_s`, `max_pids`)."""
         vb = getattr(self, "valuable", None)
-        return vb.seed_live() if vb is not None and hasattr(vb, "seed_live") else {}
+        return vb.seed_live(**kw) if vb is not None and hasattr(vb, "seed_live") else {}
 
     def valuable_live_counts(self) -> dict:
         vb = getattr(self, "valuable", None)

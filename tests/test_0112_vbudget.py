@@ -198,34 +198,106 @@ class LiveReserve(unittest.TestCase):
             k._valuable_learn(kc)
         self.assertEqual(vbudget.peak(k._vlearn.state["trees"][T]["tops"]["1000"]), 600)
 
-    def test_the_keeper_seeds_what_was_mapped_before(self):
+    def test_the_pass_has_its_own_thread_and_the_tick_does_not_wait_for_it(self):
+        """Revisión de ab40f6a (3): la pasada de /proc no va en el hilo que lee el núcleo y da los turnos del gate
+        (arx-kcover): _valuable_tick arranca su hilo (una vez) y solo recoge lo que dejó."""
         from arx.modules import selfprotect
         kc, calls = Keeper.kc(Keeper())
         k = Keeper.keeper(Keeper(), kc)
-        seeded = []
-        kc.valuable_seed_live = lambda: seeded.append(1) or 0
+        k.kc = kc
+        seeded, started = [], []
+        kc.valuable_seed_live = lambda **kw: seeded.append(kw) or {"done": True}
         kc.valuable_attempts = lambda: []
         k._valuable_learn = lambda kc_: None
-        selfprotect.Keeper._valuable_tick(k, kc)
-        selfprotect.Keeper._valuable_tick(k, kc)                      # cada LIVE_SEED_S, no en cada vuelta
-        self.assertEqual(seeded, [1])
+
+        class T:
+            def __init__(self, target, name, daemon):
+                started.append((target, name, daemon))
+
+            def start(self):
+                pass
+        with mock.patch.object(selfprotect.threading, "Thread", T):
+            selfprotect.Keeper._valuable_tick(k, kc)
+            selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual([(n, d) for _t, n, d in started], [("arx-vlive", True)])
+        self.assertEqual(started[0][0], k._vlive_loop)
+        self.assertEqual(seeded, [])
+
+    def test_a_round_says_how_long_to_wait(self):
+        from arx.modules import kshield, selfprotect
+        kc, calls = Keeper.kc(Keeper())
+        k = Keeper.keeper(Keeper(), kc)
+        k.kc = kc
+        got = []
+        kc.valuable_seed_live = lambda **kw: got.append(kw) or {"done": False}
+        self.assertEqual(k._vlive_round(), selfprotect.LIVE_ROUND_PAUSE_S)        # a medias: sigue enseguida
+        self.assertEqual(got, [{"budget_s": kshield.LIVE_ROUND_S, "max_pids": kshield.LIVE_ROUND_PIDS}])
+        self.assertEqual(k.__dict__.get("_vlive_reports") or [], [])
+        kc.valuable_seed_live = lambda **kw: {"done": True, "over": [1]}
+        for _ in range(selfprotect.LIVE_REPORTS_KEPT + 2):
+            self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)           # entera: la siguiente, a su hora
+        self.assertEqual(len(k._vlive_reports), selfprotect.LIVE_REPORTS_KEPT)    # (nadie los recogió: los últimos)
+        kc.valuable_seed_live = lambda **kw: {}
+        self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)               # sin freno: nada que hacer
+
+        def boom(**kw):
+            raise OSError(9, "x")
+        kc.valuable_seed_live = boom
+        with mock.patch.object(selfprotect.vitals, "swallowed") as sw:
+            self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)
+        self.assertEqual(sw.call_args[0][0], "selfprotect.Keeper._vlive_round")
+        k.kc = None
+        self.assertEqual(k._vlive_round(), selfprotect.LIVE_SEED_S)
+
+    def test_the_kernel_cover_passes_the_round_on(self):
+        from arx.modules import kguard
+        kc = kguard.KernelCover.__new__(kguard.KernelCover)
+        got = []
+        kc.valuable = types.SimpleNamespace(seed_live=lambda **kw: got.append(kw) or {"done": True})
+        self.assertEqual(kc.valuable_seed_live(budget_s=0.25, max_pids=9), {"done": True})
+        self.assertEqual(got, [{"budget_s": 0.25, "max_pids": 9}])
+        kc.valuable = None
+        self.assertEqual(kc.valuable_seed_live(budget_s=1), {})
+
+    def test_the_loop_waits_what_the_round_says(self):
+        from arx.modules import selfprotect
+        k = Keeper.keeper(Keeper(), Keeper.kc(Keeper())[0])
+        waits = iter([0.25, 30.0])
+        slept = []
+        k._vlive_round = lambda: next(waits)
+
+        def sleep(s):
+            slept.append(s)
+            if len(slept) == 2:
+                raise StopIteration
+        with mock.patch.object(selfprotect.time, "sleep", sleep), self.assertRaises(StopIteration):
+            selfprotect.Keeper._vlive_loop(k)
+        self.assertEqual(slept, [0.25, 30.0])
 
     def test_the_pass_says_what_is_over_full_or_strange(self):
         from arx.modules import gate, selfprotect
         kc, calls = Keeper.kc(Keeper())
         k = Keeper.keeper(Keeper(), kc)
-        kc.valuable_seed_live = lambda: {"over": [{"tree": T, "account": 1000, "uid": 1000, "n": 5, "budget": 2}],
-                                         "full": [{"tree": T, "reserve": 4, "accounts": [
-                                             {"account": 2001, "uid": 2001, "above": 3, "n": 3}]}],
-                                         "strangers": [{"tree": T, "uid": 4242, "n": 200}]}
+        k.kc = kc
+        k.vlive_thread = object()                                                # (ya corre)
+        kc.valuable_seed_live = lambda **kw: {"done": True,
+                                              "over": [{"tree": T, "account": 1000, "uid": 1000, "n": 5, "budget": 2}],
+                                              "full": [{"tree": T, "reserve": 4, "accounts": [
+                                                  {"account": 2001, "uid": 2001, "above": 3, "n": 3}]}],
+                                              "strangers": [{"tree": T, "uid": 4242, "n": 200}]}
         kc.valuable_attempts = lambda: []
         k._valuable_learn = lambda kc_: None
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(k.events, [])                                           # aún no hubo pasada
+        k._vlive_round()
         selfprotect.Keeper._valuable_tick(k, kc)
         acts = sorted(e["action"] for e in k.events)
         self.assertEqual(acts, ["valuable_live_over", "valuable_live_stranger", "valuable_reserve_full"])
         kinds = {f["kind"]: f["sev"] for f in gate.findings(k.events)}
         self.assertEqual(kinds, {"valuable_live_over": "high", "valuable_reserve_full": "high",
                                  "valuable_live_stranger": "med"})
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(len(k.events), 3)                                       # cada informe, una vez
 
 
 class NewTrees(unittest.TestCase):
@@ -349,7 +421,8 @@ class Keeper(unittest.TestCase):
         from arx.modules import selfprotect
         k = types.SimpleNamespace(lock=threading.Lock(), events=[], windows=[], kc=kc)
         for name in ("_vlearner", "_vlearn_seal", "_valuable_learn", "_valuable_sync", "_valuable_window_closed",
-                     "_valuable_windows", "_event", "_vt_resume_load", "_window_session_ended"):
+                     "_valuable_windows", "_event", "_vt_resume_load", "_window_session_ended", "_vlive_start",
+                     "_vlive_loop", "_vlive_round"):
             setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
         k._vlearn = learner()
         k._vt_resume = {}

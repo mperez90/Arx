@@ -930,6 +930,10 @@ VT_ACTORS_MAX = 4096              # los presupuestos aprendidos (por cuenta y á
 VT_STOP_MAX = 1024                # los procesos detenidos que se recuerdan (por proceso y árbol)
 VT_LIVE_MAX = 262144              # ktrees-map: las proyecciones vivas que se siguen (hash sin prealojar, sin echar)
 VT_HOSTUID_MAX = 65536
+VT_CTR_MAX = 65536                # contenedores con hueco (vctr); el hueco, estable mientras viva algo suyo
+LIVE_ROUND_S = 0.25               # la pasada de /proc: trabajo de cada vuelta; la siguiente sigue donde quedó
+LIVE_ROUND_PIDS = 512             # y procesos de cada vuelta, como mucho
+LIVE_PW_TTL_S = 600.0             # lo que dijo NSS de un uid (getpwall, getpwuid), recordado
 VT_LIVE_CNT_MAX = 16384           # sus cuentas, por (cuenta, árbol) y por árbol (las de su reserva común)
 VT_POOL = 0xFFFFFFFD              # la «cuenta» de la reserva común de un árbol: las cuentas sin presupuesto aprendido
 VT_LK, VT_LV = -408, -384         # la clave de vlive [-408, -384) (cuenta|árbol, ino, generación) y su valor (16)
@@ -1119,6 +1123,16 @@ def _host_uids() -> set:
         return {p.pw_uid for p in pwd.getpwall()}
     except OSError:
         return set()
+
+
+def _uid_resolves(uid: int) -> bool:
+    """¿NSS da una cuenta para ese uid? Con sssd o LDAP sin enumerar (lo normal), getpwall no la da y getpwuid sí."""
+    import pwd
+    try:
+        pwd.getpwuid(int(uid))
+        return True
+    except (KeyError, OverflowError, ValueError, OSError):
+        return False
 
 
 def _ns_ino(proc: str, pid) -> int | None:
@@ -1740,9 +1754,9 @@ def _vt_live(off: dict, fds: dict) -> list:
     viva de esa cuenta en ese árbol (vlive: {cuenta|árbol, ino, generación} → {address_space, de la reserva}). Una llamada
     en curso (una preadv sobre muchas) solo escribe en lo concedido. Las vivas de una cuenta no pasan de su presupuesto
     (VT_BUD). Sin presupuesto aprendido, VT_LIVE_G le son suyas (si su uid existe en el host, vhostuid, o, si no, por su
-    contenedor conocido, vctr: uno para el contenedor entero); lo que pase de eso sale de la reserva del árbol (vtlcap).
-    Con la reserva llena, se niega solo a la cuenta que el gate marcó como la que más lleva (vliveflag: VT_LF_TOP); a la
-    marcada «por encima» (lo sembrado le sobraba: VT_LF_OVER), su siguiente nueva. Las cuentas (vlivecnt) solo suben: en
+    contenedor conocido, vctr: uno para el contenedor entero); lo que pase de eso sale de la reserva del árbol (vtlcap),
+    que es un techo: llena, lo que saldría de ella se niega a todas las cuentas (lo suyo no lo pierde ninguna por lo que
+    haga otra). A la marcada «por encima» (lo sembrado le sobraba: VT_LF_OVER), su siguiente nueva. Las cuentas (vlivecnt) solo suben: en
     el tope se recorren las vivas (bpf_for_each_map_elem: las muertas, fuera) y se cuentan de verdad. El mapa lleno: se
     barre y paga quien más lleva; si aun así no cabe, no. Con la ventana de una cuenta, nada. Las claves: [VT_LK + 8] ino
     y [VT_LK + 16] generación (de antes), [VT_LV] el address_space; [-40] cuenta|árbol."""
@@ -1788,13 +1802,11 @@ def _vt_live(off: dict, fds: dict) -> list:
         "lv_inbud",
         b.ldx_dw(1, 10, VT_LV + 8), ("jeq_imm", 1, 0, "lv_add"),                    # aprendida: lo suyo
         b.ldx_dw(1, 10, VT_LG), ("jgt_reg", 1, 6, "lv_mine"),                       # dentro de su mínimo
-        # de la reserva: llena, solo se niega a la marcada como la que más lleva
+        # de la reserva: llena (contada de verdad), no, a ninguna cuenta; lo suyo (VT_LIVE_G) no lo toca nadie
         *_vt_live_cnt(fds, VT_LPK, "lvp"), b.mov_reg(9, 6),
         b.st_w(10, -4, 0), b.ldx_w(1, 10, -40), b.stx_w(10, 1, -4),
         b.ld_map_fd(1, fds["vtlcap"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "lv_add"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "lv_add"), ("jgt_reg", 1, 9, "lv_add"),
-        b.ld_map_fd(1, fds["vliveflag"]), b.mov_reg(2, 10), b.add_imm(2, VT_LCK), b.call(b.HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "lv_add"), b.ldx_dw(1, 0, 0), b.and_imm(1, VT_LF_TOP), ("jeq_imm", 1, 0, "lv_add"),
         *_vt_live_scan(fds, 0, "lvt"), b.ldx_dw(9, 10, VT_LCTX + 24), *_vt_live_put(fds, VT_LPK, 9),
         b.st_w(10, -4, 0), b.ldx_w(1, 10, -40), b.stx_w(10, 1, -4),
         b.ld_map_fd(1, fds["vtlcap"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
@@ -2367,15 +2379,15 @@ def valuable_live_over_finding(e: dict) -> dict:
 
 def valuable_reserve_full_finding(e: dict) -> dict:
     """Alto: la reserva común de un árbol (lo que pasa del mínimo de cada cuenta sin presupuesto aprendido) está llena:
-    solo a la que más lleva se le niega la siguiente; las cuentas, por lo que llevan."""
+    lo que saldría de ella se niega a todas (su mínimo, no); las cuentas, por lo que llevan, la que más primero."""
     tree = str(e.get("tree") or "?")
     accts = e.get("accounts") or []
     listing = ", ".join(f"{_live_who({**a, 'user': _user_name(a.get('uid'))})}: {a.get('above')}" for a in accts[:8])
     return {"sev": "high", "kind": "valuable_reserve_full", "set": "valuable_reserve_full", "item": tree,
             "detail": tr("the shared reserve of {tree} ({reserve} mappings) is full; above their minimum: {listing}",
                          tree=tree, reserve=e.get("reserve"), listing=listing),
-            "why": tr("only the account holding most gets its next mapping refused; if it is a load of yours, set this "
-                      "tree's budget (it asks for your Arx account):  {cmd}", cmd=tree_budget_command(
+            "why": tr("past their minimum, new mappings there are refused to every account until some are undone; if it "
+                      "is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}", cmd=tree_budget_command(
                           tree, suggested_budget(sum(int(a.get("n") or 0) for a in accts), e.get("reserve")))),
             "target": {"tree": tree, "accounts": accts[:16]},
             "fp_key": f"valuable_reserve_full|{tree}|{int(time.time()) // 3600}"}
@@ -2472,7 +2484,8 @@ class ValuableBrake:
             self.vtlcap = self._map(4, 8, VT_TREES_MAX + 1, b"arx_vt_lcap", b.BPF_MAP_TYPE_ARRAY)
             self.vhostuid = self._map(4, 4, VT_HOSTUID_MAX, b"arx_vt_hostuid", b.BPF_MAP_TYPE_HASH,
                                       BPF_F_NO_PREALLOC)                              # los uid del host (G)
-            self.vctr = self._map(8, 4, 1024, b"arx_vt_ctr")                         # cgroup de un contenedor → hueco
+            self.vctr = self._map(8, 4, VT_CTR_MAX, b"arx_vt_ctr", b.BPF_MAP_TYPE_HASH,
+                                  BPF_F_NO_PREALLOC)                                  # cgroup de un contenedor → hueco
             self.vliveflag = self._map(8, 8, VT_LIVE_CNT_MAX, b"arx_vt_lflag")       # la que más lleva; por encima
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
@@ -2759,85 +2772,170 @@ class ValuableBrake:
             self.pool_caps = {t: int(n) for t, n in (pool_caps or {}).items() if t in self.trees}
         return self.trees
 
-    def seed_live(self, proc: str = "/proc", limit: int = 2 << 20) -> dict:
-        """ktrees-map, la pasada del gate (cada LIVE_SEED_S): de /proc/*/maps, lo proyectado compartido y con escritura
-        de cada fichero de un árbol, por cuenta: la del uid (o la del dueño de su espacio de usuarios), la de su
-        contenedor si el uid no es del host, o la aprendida. Es la cuenta exacta:
+    def seed_live(self, proc: str = "/proc", limit: int = 2 << 20, budget_s: float | None = None,
+                  max_pids: int | None = None) -> dict:
+        """ktrees-map, la pasada del gate (cada LIVE_SEED_S, en su propio hilo): de /proc/*/maps, lo proyectado compartido
+        y con escritura de cada fichero de un árbol, por cuenta: la del uid (o la del dueño de su espacio de usuarios),
+        la de su contenedor si el uid no es del host, o la aprendida. Es la cuenta exacta:
           · lo que el núcleo no vio hacerse (proyectado antes de arrancar el gate o de que el árbol se vigilara, o fuera y
             movido dentro) va a vlive sin address_space, hasta el presupuesto de su cuenta; lo que le sobra no entra y la
             cuenta queda «por encima» (VT_LF_OVER: su siguiente nueva se niega, y aviso);
-          · con la reserva de un árbol llena, la que más lleva por encima de su mínimo queda marcada (VT_LF_TOP: solo a
-            ella se le niega, y aviso con todas, ordenadas);
+          · con la reserva de un árbol llena, la que más lleva por encima de su mínimo queda marcada (VT_LF_TOP: con el
+            mapa lleno paga ella) y aviso con todas, ordenadas;
           · un uid que no es del host ni de un contenedor conocido que pasa de VT_LIVE_G: aviso.
-        Pone también los uid del host (vhostuid) y los contenedores (vctr). Devuelve {"seeded", "over", "full",
-        "strangers"} para los avisos."""
-        out: dict = {"seeded": 0, "over": [], "full": [], "strangers": []}
+        Pone también los uid del host (vhostuid: los de getpwall y los que NSS resuelve con getpwuid, como los de sssd o
+        LDAP sin enumerar) y los contenedores (vctr: cada uno con su hueco, el mismo de una pasada a otra mientras quede
+        algo vivo suyo).
+        Por vueltas: cada llamada hace como mucho `budget_s` segundos o `max_pids` procesos (al menos uno) y la siguiente
+        sigue donde quedó; sin topes, la pasada entera. Lo que pasa del presupuesto de una cuenta solo se cuenta (sin abrir
+        el fichero ni guardar su clave). Si los árboles o los presupuestos cambian a mitad, empieza de nuevo. Devuelve
+        {"done", "seeded", "over", "full", "strangers"}: lo de los avisos, con done=True al acabar una pasada."""
+        out: dict = {"done": False, "seeded": 0, "over": [], "full": [], "strangers": []}
         if getattr(self, "vlive", None) is None or not getattr(self, "trees", None):
-            return out
-        trees = sorted(self.trees.items(), key=lambda ti: -len(ti[0]))
-        learned = {(t, uid) for t, uid in (getattr(self, "actor_budgets", None) or {})}
-        hosts = _host_uids()
-        ctrs: dict[int, int] = {}          # cgroup del contenedor → su hueco
-        found: dict[bytes, int] = {}       # clave de vlive → de la reserva (1) o no
-        per: dict[tuple, dict] = {}        # (árbol, cuenta) → {"n", "pool", "g", "uid"}
-        gens: dict[str, int] = {}
-        init_ns = _ns_ino(proc, 1)
+            self._live_cycle = None
+            return {**out, "done": True}
+        cy = self.__dict__.get("_live_cycle")
+        if cy is None or cy["proc"] != proc or cy["fp"] != self._live_fingerprint():
+            cy = self._live_begin(proc)
+            if cy is None:
+                return {**out, "done": True}
+        t0, n = time.monotonic(), 0
+        while cy["i"] < len(cy["pids"]):
+            pid = cy["pids"][cy["i"]]
+            cy["i"] += 1
+            n += 1
+            self._live_pid(cy, proc, pid, limit)
+            if cy["i"] < len(cy["pids"]) and ((max_pids is not None and n >= max_pids)
+                                              or (budget_s is not None and time.monotonic() - t0 >= budget_s)):
+                return out
+        self._live_cycle = None
+        if cy["fp"] != self._live_fingerprint():
+            return out   # cambiaron a mitad: la siguiente empieza de nuevo
+        return self._live_commit(cy, out)
+
+    def _live_fingerprint(self) -> tuple:
+        """Lo que la pasada toma del freno: si cambia a mitad, lo contado ya no vale."""
+        return (tuple(sorted((getattr(self, "trees", None) or {}).items())), getattr(self, "budget", None),
+                tuple(sorted((getattr(self, "budgets", None) or {}).items())),
+                tuple(sorted((getattr(self, "actor_budgets", None) or {}).items())),
+                tuple(sorted((getattr(self, "pool_caps", None) or {}).items())))
+
+    def _live_hosts(self) -> set:
+        """Los uid de getpwall, recordados LIVE_PW_TTL_S (con LDAP que enumera, pedirlos cuesta)."""
+        got = self.__dict__.get("_pw_all")
+        now = time.monotonic()
+        if got is None or now - got[1] >= LIVE_PW_TTL_S:
+            got = self._pw_all = (_host_uids(), now)
+        return got[0]
+
+    def _live_is_host(self, cy: dict, uid: int) -> bool:
+        """¿Es una cuenta del host? Las de getpwall, y las que resuelve getpwuid (recordado LIVE_PW_TTL_S por uid)."""
+        if uid in cy["hosts"]:
+            return True
+        if uid in cy["strange"]:
+            return False
+        cache = self.__dict__.setdefault("_pw_uid", {})
+        now = time.monotonic()
+        got = cache.get(uid)
+        if got is None or now - got[1] >= LIVE_PW_TTL_S:
+            if len(cache) >= VT_HOSTUID_MAX:
+                cache.clear()
+            got = cache[uid] = (_uid_resolves(uid), now)
+        (cy["hosts"] if got[0] else cy["strange"]).add(uid)
+        return got[0]
+
+    def _live_slot(self, cg: int) -> int | None:
+        """El hueco del contenedor de ese cgroup: el que ya tenía, o el primero libre."""
+        slots = self.__dict__.setdefault("_ctr_slots", {})
+        if cg in slots:
+            return slots[cg]
+        used = set(slots.values())
+        free = next((i for i in range(1, VT_CTR_MAX) if i not in used), None)
+        if free is not None:
+            slots[cg] = free
+        return free
+
+    def _live_begin(self, proc: str) -> dict | None:
         try:
-            pids = [p for p in os.listdir(proc) if p.isdigit()]
+            pids = sorted((p for p in os.listdir(proc) if p.isdigit()), key=int)
         except OSError:
-            return out
-        for pid in pids:
-            try:
-                with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
-                    uid = next(int(ln.split()[1]) for ln in f.read(8192).split("\n") if ln.startswith("Uid:"))
-                with open(f"{proc}/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
-                    text = f.read(limit)
-            except (OSError, StopIteration, ValueError, IndexError):
+            return None
+        cy = {"proc": proc, "fp": self._live_fingerprint(), "pids": pids, "i": 0, "ids": dict(self.trees),
+              "trees": sorted(self.trees.items(), key=lambda ti: -len(ti[0])),
+              "learned": {(t, uid) for t, uid in (getattr(self, "actor_budgets", None) or {})},
+              "hosts": set(self._live_hosts()), "strange": set(), "ctrs": set(), "found": {}, "per": {}, "gens": {},
+              "counted": 0, "init_ns": _ns_ino(proc, 1)}
+        self._live_cycle = cy
+        return cy
+
+    def _live_pid(self, cy: dict, proc: str, pid: str, limit: int) -> None:
+        """Un proceso de la pasada: su cuenta y, si es de un contenedor, su hueco; lo suyo proyectado en los árboles."""
+        try:
+            with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
+                uid = next(int(ln.split()[1]) for ln in f.read(8192).split("\n") if ln.startswith("Uid:"))
+        except (OSError, StopIteration, ValueError, IndexError):
+            return
+        who = _userns_owner(proc, pid, uid, cy["init_ns"])
+        host = self._live_is_host(cy, who)
+        ctr = None
+        if not host:   # (los contenedores, todos: el que aún no proyectó nada también tiene su mínimo)
+            cg = _container_cgroup(proc, pid)
+            if cg is not None and self._live_slot(cg) is not None:
+                ctr = cg
+                cy["ctrs"].add(cg)
+        try:
+            with open(f"{proc}/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+                text = f.read(limit)
+        except OSError:
+            return
+        for parts in (ln.split(None, 5) for ln in text.split("\n")):
+            if not (len(parts) == 6 and len(parts[1]) >= 4 and parts[1][1] == "w" and parts[1][3] == "s"
+                    and parts[5].startswith("/") and not parts[5].endswith(" (deleted)")):
                 continue
-            lines = [ln.split(None, 5) for ln in text.split("\n")]
-            lines = [x for x in lines if len(x) == 6 and len(x[1]) >= 4 and x[1][1] == "w" and x[1][3] == "s"
-                     and x[5].startswith("/") and not x[5].endswith(" (deleted)")]
-            if not lines:
+            hit = next(((t, i) for t, i in cy["trees"] if parts[5].startswith(t.rstrip("/") + "/")), None)
+            if hit is None:
                 continue
-            who = _userns_owner(proc, pid, uid, init_ns)
-            ctr = None
-            if who not in hosts:
-                ctr = _container_cgroup(proc, pid)
-                if ctr is not None:
-                    ctrs.setdefault(ctr, len(ctrs) + 1)
-            for parts in lines:
-                hit = next(((t, i) for t, i in trees if parts[5].startswith(t.rstrip("/") + "/")), None)
-                if hit is None:
-                    continue
-                t, tid = hit
-                if (t, who) in learned:
-                    acct, g, pool = who, 0, 0
-                elif who in hosts:
-                    acct, g, pool = who, VT_LIVE_G, 1
-                elif ctr is not None:
-                    acct, g, pool = VT_WHO_CTR | ctrs[ctr], VT_LIVE_G, 1
-                else:
-                    acct, g, pool = who, 0, 1
-                if parts[5] not in gens:
-                    gens[parts[5]] = _generation(parts[5])
-                key = struct.pack("<QQII", ((acct & 0xFFFFFFFF) << 32) | tid, int(parts[4]), gens[parts[5]], 0)
-                if key in found:
-                    continue
-                st = per.setdefault((t, acct), {"n": 0, "above": 0, "g": g, "uid": who, "pool": pool})
-                st["n"] += 1
-                found[key] = pool and st["n"] > g
-        # cada cuenta, hasta su presupuesto: lo que sobra no entra y la deja «por encima»
+            t, tid = hit
+            if (t, who) in cy["learned"]:
+                acct, g, pool = who, 0, 0
+            elif host:
+                acct, g, pool = who, VT_LIVE_G, 1
+            elif ctr is not None:
+                acct, g, pool = VT_WHO_CTR | self._ctr_slots[ctr], VT_LIVE_G, 1
+            else:
+                acct, g, pool = who, 0, 1
+            st = cy["per"].get((t, acct))
+            if st is None:
+                st = cy["per"][(t, acct)] = {"n": 0, "above": 0, "g": g, "uid": who, "pool": pool, "seen": set(),
+                                             "cap": self._budget_of(t, who) or self.budget}
+            ident = (parts[3], parts[4])   # el dispositivo y el inodo, como los da maps
+            if ident in st["seen"]:
+                continue
+            if st["n"] >= st["cap"] and cy["counted"] >= VT_LIVE_MAX:
+                continue
+            st["seen"].add(ident)
+            cy["counted"] += 1
+            st["n"] += 1
+            if st["n"] > st["cap"]:
+                continue                   # pasado su presupuesto: contado, sin abrir el fichero ni guardar la clave
+            if parts[5] not in cy["gens"]:
+                cy["gens"][parts[5]] = _generation(parts[5])
+            key = struct.pack("<QQII", ((acct & 0xFFFFFFFF) << 32) | tid, int(parts[4]), cy["gens"][parts[5]], 0)
+            cy["found"].setdefault(key, bool(pool and st["n"] > g))
+
+    def _live_commit(self, cy: dict, out: dict) -> dict:
+        """Lo de una pasada entera, a los mapas: lo sembrado, las marcas, los uid del host, los huecos y las cuentas."""
+        ids, per, found = cy["ids"], cy["per"], cy["found"]
         flags: dict[bytes, int] = {}
-        budget_of = self._budget_of
-        for (t, acct), st in per.items():
-            cap = budget_of(t, st["uid"]) or self.budget
+        for (t, acct), st in per.items():   # cada cuenta, hasta su presupuesto: lo que sobra la deja «por encima»
+            cap = st["cap"]
             st["above"] = max(0, min(st["n"], cap) - st["g"]) if st["pool"] else 0
             if st["n"] > cap:
-                flags[struct.pack("<Q", ((acct & 0xFFFFFFFF) << 32) | self.trees[t])] = VT_LF_OVER
+                flags[struct.pack("<Q", ((acct & 0xFFFFFFFF) << 32) | ids[t])] = VT_LF_OVER
                 out["over"].append({"tree": t, "account": acct, "uid": st["uid"], "n": st["n"], "budget": cap})
             elif not st["g"] and st["pool"] and st["n"] > VT_LIVE_G:
                 out["strangers"].append({"tree": t, "uid": st["uid"], "n": st["n"]})
-        for t, tid in self.trees.items():   # la reserva de cada árbol: llena, se marca a la que más lleva
+        for t, tid in ids.items():   # la reserva de cada árbol: llena, se marca a la que más lleva (y paga el mapa lleno)
             cap = int((getattr(self, "pool_caps", None) or {}).get(t) or 0)
             holders = sorted(((st["above"], acct, st) for (tt, acct), st in per.items() if tt == t and st["above"]),
                              key=lambda x: -x[0])
@@ -2847,43 +2945,43 @@ class ValuableBrake:
                 flags[k] = flags.get(k, 0) | VT_LF_TOP
                 out["full"].append({"tree": t, "reserve": cap, "accounts": [
                     {"account": acct, "uid": st["uid"], "above": above, "n": st["n"]} for above, acct, st in holders]})
-        # lo sembrado: hasta el presupuesto de cada cuenta (las claves sobrantes, fuera)
-        counted: dict[tuple, int] = {}
-        keep: dict[bytes, int] = {}
-        for k, pool in found.items():
-            who_tree = struct.unpack_from("<Q", k)[0]
-            t = next(t for t, i in self.trees.items() if i == (who_tree & 0xFFFFFFFF))
-            st = per[(t, who_tree >> 32)] if (t, who_tree >> 32) in per else None
-            c = counted.get((t, who_tree >> 32), 0)
-            if st is not None and c >= (budget_of(t, st["uid"]) or self.budget):
-                continue
-            counted[(t, who_tree >> 32)] = c + 1
-            keep[k] = pool
         items = b.map_items(self.vlive, 24, 16, limit=VT_LIVE_MAX)
-        for k, v in items.items():
-            if struct.unpack_from("<Q", v)[0] == 0 and k not in keep:
+        final = dict(items)
+        for k, v in items.items():   # lo sembrado que ya no se ve, fuera
+            if struct.unpack_from("<Q", v)[0] == 0 and k not in found:
                 b.map_delete(self.vlive, k)
-        for k, pool in keep.items():
+                final.pop(k, None)
+        for k, pool in found.items():
             if k not in items:
                 try:
                     b.map_update(self.vlive, k, struct.pack("<QQ", 0, int(pool)))
-                    out["seeded"] += 1
                 except OSError:
                     break   # lleno: lo que no entra, lo niega el núcleo al proyectar
-        self._put_all(self.vliveflag, 8, 8, VT_LIVE_CNT_MAX, {k: struct.pack("<Q", v) for k, v in flags.items()})
-        self._put_all(self.vhostuid, 4, 4, VT_HOSTUID_MAX, {struct.pack("<I", u): struct.pack("<I", 1)
-                                                            for u in sorted(hosts)[:VT_HOSTUID_MAX]})
-        self._put_all(self.vctr, 8, 4, 1024, {struct.pack("<Q", cg): struct.pack("<I", slot)
-                                              for cg, slot in list(ctrs.items())[:1024]})
+                final[k] = struct.pack("<QQ", 0, int(pool))
+                out["seeded"] += 1
         counts: dict[bytes, int] = {}
-        for k, v in b.map_items(self.vlive, 24, 16, limit=VT_LIVE_MAX).items():
+        live_slots: set = set()
+        for k, v in final.items():
             who_tree = struct.unpack_from("<Q", k)[0]
-            counts[struct.pack("<Q", who_tree)] = counts.get(struct.pack("<Q", who_tree), 0) + 1
+            ck = struct.pack("<Q", who_tree)
+            counts[ck] = counts.get(ck, 0) + 1
             if struct.unpack_from("<Q", v, 8)[0]:
                 pk = struct.pack("<Q", (VT_POOL << 32) | (who_tree & 0xFFFFFFFF))
                 counts[pk] = counts.get(pk, 0) + 1
+            if (who_tree >> 32) & VT_WHO_CTR == VT_WHO_CTR:
+                live_slots.add((who_tree >> 32) & ~VT_WHO_CTR & 0xFFFFFFFF)
+        slots = self.__dict__.setdefault("_ctr_slots", {})
+        for cg, slot in list(slots.items()):   # un hueco se suelta cuando ni su contenedor ni nada vivo suyo quedan
+            if cg not in cy["ctrs"] and slot not in live_slots:
+                del slots[cg]
+        self._put_all(self.vliveflag, 8, 8, VT_LIVE_CNT_MAX, {k: struct.pack("<Q", v) for k, v in flags.items()})
+        self._put_all(self.vhostuid, 4, 4, VT_HOSTUID_MAX, {struct.pack("<I", u): struct.pack("<I", 1)
+                                                            for u in sorted(cy["hosts"])[:VT_HOSTUID_MAX]})
+        self._put_all(self.vctr, 8, 4, VT_CTR_MAX, {struct.pack("<Q", cg): struct.pack("<I", slot)
+                                                    for cg, slot in slots.items()})
         self._put_all(self.vlivecnt, 8, 8, VT_LIVE_CNT_MAX, {k: struct.pack("<Q", n) for k, n in counts.items()},
                       zero=True)
+        out["done"] = True
         return out
 
     @staticmethod

@@ -9860,9 +9860,9 @@ ES = {
         "tu cuenta de Arx):  {cmd}",
     "the shared reserve of {tree} ({reserve} mappings) is full; above their minimum: {listing}":
         "la reserva común de {tree} ({reserve} proyecciones) está llena; por encima de su mínimo: {listing}",
-    "only the account holding most gets its next mapping refused; if it is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}":
-        "solo a la cuenta que más lleva se le niega la siguiente; si es una carga tuya, fija el presupuesto de este árbol "
-        "(pide tu cuenta de Arx):  {cmd}",
+    "past their minimum, new mappings there are refused to every account until some are undone; if it is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}":
+        "pasado su mínimo, las proyecciones nuevas ahí se niegan a todas las cuentas hasta que se deshagan algunas; si es "
+        "una carga tuya, fija el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}",
     "uid {uid}, which is not an account of this server nor of a known container, has {n} files of {tree} mapped shared and writable":
         "el uid {uid}, que no es una cuenta de este servidor ni de un contenedor conocido, tiene {n} ficheros de {tree} "
         "proyectados compartidos y con escritura",

@@ -5394,23 +5394,54 @@ class Keeper:
                     self._event("valuable_window_used", tree=tree, n=int(n), account=w.get("account"),
                                 loginuid=w.get("loginuid"), since=w.get("since"))
 
+    def _vlive_start(self) -> None:
+        """ktrees-map: la pasada de /proc/*/maps (kshield.seed_live) en su propio hilo, arx-vlive: lo que cueste no para
+        al hilo que lee el núcleo y da los turnos del gate (arx-kcover)."""
+        if getattr(self, "vlive_thread", None) is None:
+            self.vlive_thread = threading.Thread(target=self._vlive_loop, name="arx-vlive", daemon=True)
+            self.vlive_thread.start()
+
+    def _vlive_loop(self) -> None:
+        while True:
+            time.sleep(self._vlive_round())
+
+    def _vlive_round(self) -> float:
+        """Una vuelta de la pasada: como mucho LIVE_ROUND_S de trabajo (y LIVE_ROUND_PIDS procesos). A medias, la
+        siguiente sigue donde quedó tras LIVE_ROUND_PAUSE_S; entera, deja su informe para los avisos (los recoge
+        _valuable_tick) y la siguiente empieza a los LIVE_SEED_S. Devuelve cuánto esperar."""
+        from arx.modules import kshield
+        kc = getattr(self, "kc", None)
+        if kc is None or not hasattr(kc, "valuable_seed_live"):
+            return LIVE_SEED_S
+        try:
+            rep = kc.valuable_seed_live(budget_s=kshield.LIVE_ROUND_S, max_pids=kshield.LIVE_ROUND_PIDS)
+        except Exception as _err:  # noqa: BLE001 - este hilo nunca tumba el gate
+            vitals.swallowed("selfprotect.Keeper._vlive_round", _err)
+            return LIVE_SEED_S
+        if not rep:
+            return LIVE_SEED_S
+        if not rep.get("done"):
+            return LIVE_ROUND_PAUSE_S
+        with self.lock:
+            q = self.__dict__.setdefault("_vlive_reports", [])
+            q.append(rep)
+            del q[:-LIVE_REPORTS_KEPT]
+        return LIVE_SEED_S
+
     def _valuable_tick(self, kc) -> None:
         try:
             self._valuable_learn(kc)
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
-        mono = time.monotonic()
-        if hasattr(kc, "valuable_seed_live") and mono - self.__dict__.get("_vlive_seed", -LIVE_SEED_S) >= LIVE_SEED_S:
-            self._vlive_seed = mono   # ktrees-map: lo proyectado antes de que el freno lo viera, y lo que ya no está
-            try:
-                rep = kc.valuable_seed_live() or {}
-            except Exception as _err:  # noqa: BLE001
-                vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
-                rep = {}
-            for kind, key in (("valuable_live_over", "over"), ("valuable_reserve_full", "full"),
-                              ("valuable_live_stranger", "strangers")):
-                for item in rep.get(key) or []:
-                    self._event(kind, **item, **({"user": _user(item["uid"])} if "uid" in item else {}))
+        if hasattr(kc, "valuable_seed_live"):
+            self._vlive_start()   # ktrees-map: lo proyectado antes de que el freno lo viera (la pasada va en su hilo)
+            with self.lock:
+                reps, self._vlive_reports = self.__dict__.get("_vlive_reports") or [], []
+            for rep in reps:
+                for kind, key in (("valuable_live_over", "over"), ("valuable_reserve_full", "full"),
+                                  ("valuable_live_stranger", "strangers")):
+                    for item in rep.get(key) or []:
+                        self._event(kind, **item, **({"user": _user(item["uid"])} if "uid" in item else {}))
         try:
             got = kc.valuable_attempts()
             dirs = kc.valuable_dir_attempts() if hasattr(kc, "valuable_dir_attempts") else []
@@ -9173,6 +9204,8 @@ WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con 
 LEARN_READ_S = 10.0        # cada cuánto se leen las ventanas acabadas de los árboles que aprenden
 LIVE_SAMPLE_S = 60.0       # ktrees-map: cada cuánto lo proyectado a la vez entra en lo que se aprende
 LIVE_SEED_S = 30.0         # y cada cuánto se miran en /proc/*/maps las proyecciones que el núcleo no vio hacerse
+LIVE_ROUND_PAUSE_S = 0.25  # entre una vuelta y la siguiente de una pasada a medias (cede la CPU)
+LIVE_REPORTS_KEPT = 4      # los informes de pasadas enteras que esperan a _valuable_tick
 STOPPED_STATE = "valuable-stopped.json"   # lo que el freno detuvo y el gate reanuda al acabar su ventana
 LOGIND_SESSIONS = "/run/systemd/sessions"
 
