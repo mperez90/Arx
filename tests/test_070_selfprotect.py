@@ -335,7 +335,7 @@ class GateSocket(Base):
         closed = []
         k = selfprotect.Keeper(self.cfg)
         k.sg = type("SG", (), {"close": lambda me: closed.append(1), "protect": lambda me, p: None,
-                               "protect_files": lambda me, f, keep=False: None, "allow_systemd": lambda me, b: None,
+                               "protect_files": lambda me, f, keep=False, core=(): None, "allow_systemd": lambda me, b: None,
                                "attempts": lambda me: []})()
         with mock.patch.object(selfprotect, "arx_procs", lambda root=None: {}), \
                 mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: []):

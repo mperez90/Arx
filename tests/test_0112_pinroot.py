@@ -427,7 +427,7 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {8: "3c7720cc95189d26"}   # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y l_tree_free)
+    PRINTS = {8: "c1da93770af0038a"}   # 6 sysctlguard; 7 pinroot; 8 los árboles de Arx (sus mapas y l_tree_free)
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
            "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23}
@@ -980,7 +980,7 @@ class WhatTheRelayCgroupGets(unittest.TestCase):
     cgroup, no leer los secretos; de pid 1 (systemd aplicando otra vez lo de su unidad), informativo."""
 
     def test_the_gate_remembers_them_when_it_adopts(self):
-        with mock.patch.object(selfprotect.os, "stat", lambda p: os.stat_result((0, 0, 77) + (0,) * 7)), \
+        with mock.patch.object(selfprotect, "_cg_stat", lambda p, ns=True: os.stat_result((0, 0, 77) + (0,) * 7)), \
                 mock.patch.object(bpflsm, "kernel_dev", lambda d: d * 10):
             self.assertEqual(selfprotect._cgroup_inodes({(770, 5, 0), (770, 6, 1), (9, 7, 0)}), {5, 6})
 

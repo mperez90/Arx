@@ -131,6 +131,9 @@ MAY_FOLLOW = {
     ("modules/fusefence.py", "resolve"): "la raíz y la carpeta de donde se parte, con O_PATH, y su montaje antes que nada",
     ("modules/fusefence.py", "safe_stat"): "por safe_open; el os.stat, solo donde no existe O_PATH",
     ("modules/exeid.py", "_shipped"): "O_PATH, y de ahí solo su montaje: no pregunta",
+    ("modules/zonewalk.py", "open_root"): "la raíz de un contenedor, con O_PATH, y su montaje antes que nada",
+    ("modules/modguard.py", "running_exe"): "O_PATH, y su montaje antes que nada",
+    ("modules/peerid.py", "_sockprotoname"): "O_PATH, y su montaje antes que nada; lo demás, por ese descriptor",
     ("modules/safepath.py", "open_in_root"): "la raíz, con O_PATH; quien la pasa la miró antes (_foreign_fuse)",
 }
 BUILTIN = {m for t in (list, dict, set, str) for m in dir(t)}     # x.append(…) no es el append de ningún módulo
@@ -202,12 +205,14 @@ def _assigned(fn, consts: dict) -> dict:
 def magic_calls(trees: dict[str, ast.AST]) -> list[tuple[str, str, int, str]]:
     """(módulo, función, línea, llamada) de cada llamada al sistema de ficheros que sigue un enlace de otro proceso, con
     la ruta construida ahí, en una variable de la función o en quien la llama."""
-    calls, sinks = [], {}
+    calls, sinks, own = [], {}, set()       # own: (módulo, función) de cada una
     for rel, tree in trees.items():
         consts = {t.id: [n.value] for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
                   if isinstance(t, ast.Name)}
         fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
         inner = {id(x): fn for fn in fns for x in ast.walk(fn)}     # la más interna
+        methods = {id(fn) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for fn in c.body}
+        own |= {(rel, fn.name) for fn in fns if id(fn) not in methods}
         for fn in fns:
             env = _assigned(fn, consts)
             calls += [(rel, fn, env, n) for n in ast.walk(fn) if isinstance(n, ast.Call) and inner[id(n)] is fn]
@@ -231,27 +236,29 @@ def magic_calls(trees: dict[str, ast.AST]) -> list[tuple[str, str, int, str]]:
             return None
         return params.index(arg.id) - (params[:1] == ["self"])
 
-    def reached(n):
+    def reached(n, rel):
+        """Lo que sigue quien se llama aquí: con el nombre a secas y una función así en este módulo, es esa y no la de otro."""
         name = (_name(n.func) or "").rsplit(".", 1)[-1]
-        return [(n.args[i], call, where) for i, call, *where in (() if name in BUILTIN else sinks.get(name, ()))
-                if 0 <= i < len(n.args)]
+        here = rel if isinstance(n.func, ast.Name) and (rel, name) in own else None
+        return [(n.args[i], call, where) for home, i, call, *where in (() if name in BUILTIN else sinks.get(name, ()))
+                if 0 <= i < len(n.args) and here in (None, home)]
     bad = []
     for rel, fn, env, n in calls:
         call = follows(n)
         if call is not None and n.args:
             if (i := param(fn, env, n.args[0])) is not None:
-                sinks.setdefault(fn.name, set()).add((i, call, rel, fn.name))
+                sinks.setdefault(fn.name, set()).add((rel, i, call, rel, fn.name))
             if magic(n.args[0], env, call):
                 bad.append((rel, fn.name, n.lineno, call))
     size = -1
     while size != sum(map(len, sinks.values())):     # el que pasa su parámetro a otro que acaba siguiéndolo, también
         size = sum(map(len, sinks.values()))
-        for _rel, fn, env, n in calls:
-            for arg, call, where in reached(n):
+        for rel, fn, env, n in calls:
+            for arg, call, where in reached(n, rel):
                 if (i := param(fn, env, arg)) is not None:
-                    sinks.setdefault(fn.name, set()).add((i, call, *where))
+                    sinks.setdefault(fn.name, set()).add((rel, i, call, *where))
     for rel, fn, env, n in calls:
-        for arg, call, where in reached(n):
+        for arg, call, where in reached(n, rel):
             if magic(arg, env, call):
                 bad.append((*where, n.lineno, f"{call} (desde {rel} {fn.name})"))
     return sorted(set(bad))
@@ -293,14 +300,20 @@ def reads(path):
     with open(path) as f: return f
 def through(path, n): return reads(path)
 def caller(pid): return through(f"/proc/{pid}/root/etc/passwd", 1)
+def other(pid): return mod.helper(f"/proc/{pid}/exe")
+def helper(path): return os.readlink(path)
+def mine(pid): return helper(f"/proc/{pid}/exe")
 def below(pid): os.lstat(f"/proc/{pid}/root/etc")
 def fine(pid):
     os.readlink(f"/proc/{pid}/exe"); os.readlink(f"/proc/{pid}/fd/{pid}"); os.lstat(f"/proc/{pid}/root")
     open(f"/proc/{pid}/status"); os.listdir(f"/proc/{pid}/fd"); os.stat(f"/proc/{pid}/ns/mnt"); os.stat("/proc/1/root/")
     reads(f"/proc/{pid}/cmdline")
 """
-        self.assertEqual([fn for _r, fn, _l, _c in magic_calls({"x.py": ast.parse(code)})],
-                         ["below", "chosen", "direct", "in_parts", "listed", "looped", "named", "reads"])
+        there = "def helper(path): return os.stat(path)"          # el que se llama como el de aquí, y no es ese
+        self.assertEqual([(fn, how.partition(" (")[2]) for _r, fn, _l, how in
+                          magic_calls({"x.py": ast.parse(code), "y.py": ast.parse(there)})],
+                         [(n, "") for n in ("below", "chosen", "direct", "in_parts", "listed", "looped", "named")]
+                         + [("reads", "desde x.py caller)"), ("helper", "desde x.py other)")])
 
 
 class OnlyThroughTheWorkerTests(unittest.TestCase):

@@ -100,12 +100,13 @@ def psi() -> dict[str, float] | None:
 
 def _leaves() -> list[str]:
     """Los cgroups hoja (o de profundidad 3): lo que de verdad corre, no sus padres. Acotado a CGROUP_SCAN_MAX."""
+    from arx.modules import selfprotect
     out, seen = [], 0
     stack = [("", 0)]
     while stack and seen < CGROUP_SCAN_MAX:
         rel, depth = stack.pop()
-        try:
-            kids = [e.name for e in os.scandir(os.path.join(CGROUP_ROOT, rel)) if e.is_dir(follow_symlinks=False)]
+        try:   # desde la copia del árbol: un cgroup tapado por un montaje sigue contando
+            kids = [n for n, isdir in selfprotect._cg_list(os.path.join(CGROUP_ROOT, rel)) if isdir]
         except OSError:
             continue
         seen += 1
@@ -120,11 +121,10 @@ def _unreclaimable(rel: str) -> int | None:
     """La memoria que se atribuye es la que no se puede devolver sin swap: memory.current menos la caché de ficheros
     que no es tmpfs y menos el slab recuperable. Queda la anónima, tmpfs y lo del núcleo (tuberías, sockets con el búfer
     lleno, slab sin recuperar, tablas de páginas); la caché de leer ficheros, no. Sin memory.stat, memory.current."""
+    from arx.modules import selfprotect
     try:
-        with open(os.path.join(CGROUP_ROOT, rel, "memory.stat"), newline="\n") as f:
-            text = f.read()
-        with open(os.path.join(CGROUP_ROOT, rel, "memory.current"), newline="\n") as f:
-            current = int(f.read().strip())
+        text = selfprotect._cg_text(os.path.join(CGROUP_ROOT, rel, "memory.stat"), 1 << 16)
+        current = int(selfprotect._cg_text(os.path.join(CGROUP_ROOT, rel, "memory.current")).strip())
     except (OSError, ValueError):
         return None
     vals = {}
@@ -146,9 +146,9 @@ def _read_stat(rel: str, kind: str) -> int | None:
     (anónima + tmpfs; sin memory.stat, en uso)."""
     if kind == "memory" and (v := _unreclaimable(rel)) is not None:
         return v
+    from arx.modules import selfprotect
     try:
-        with open(os.path.join(CGROUP_ROOT, rel, _STAT_FILES[kind]), newline="\n") as f:
-            text = f.read()
+        text = selfprotect._cg_text(os.path.join(CGROUP_ROOT, rel, _STAT_FILES[kind]), 1 << 16)
     except OSError:
         return None
     try:
