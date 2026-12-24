@@ -20,7 +20,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import accounts, config, ed25519, obstime, sshsig, totp  # noqa: E402
-from arx.modules import gate, selfprotect  # noqa: E402
+from arx.modules import bpflsm, gate, selfprotect  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 KEY = "una frase larga de verdad"
@@ -137,7 +137,9 @@ class _Gate(unittest.TestCase):
         prepared = mock.patch.dict(selfprotect._PREPARED, {}, clear=True)
         prepared.start()
         self.addCleanup(prepared.stop)
-        for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
+        # ni lo que haya fijado en el bpffs de esta máquina (otra prueba como root, un Arx instalado)
+        for p in (mock.patch.object(bpflsm, "PIN_ROOT", os.path.join(self.tmp, "bpf")),
+                  mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
                   mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
                   mock.patch.object(accounts, "_now", lambda: self.now + self.wall),
                   mock.patch.object(obstime, "_readings", lambda: (self.now + self.wall, self.now - born, "arranque")),

@@ -39,6 +39,10 @@ def run(args: argparse.Namespace) -> int:
         for f, why, n in results:
             print(tr("  ✓ {f}: {n} rule(s)", f=printable(f), n=n) if why is None
                   else tr("  ✗ {f}: {why}", f=printable(f), why=printable(why)))
+            inc = _includes_of(f) if why is None else []
+            if inc:   # remate 2: el programa yara corre sin ver otros ficheros: lo incluido va dentro del guardado
+                print(tr("    its include files were copied inside it (arx scan does not read them from disk): {list}",
+                         list=printable(", ".join(inc[:5]) + (" …" if len(inc) > 5 else ""))))
         extra = tr(" The yara program is installed: arx scan uses it.") if runcmd.tool("yara") else ""
         print(tr("{ok} file(s) imported, {bad} rejected.", ok=sum(1 for r in results if r[1] is None),
                  bad=sum(1 for r in results if r[1] is not None)) + extra)
@@ -54,8 +58,20 @@ def run(args: argparse.Namespace) -> int:
     for f in fs:
         try:
             with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
-                names = [r.name for r in yara.parse(fh.read())]
+                text = fh.read()
+            names = [r.name for r in yara.parse(text)]
+            if yara.includes(text):   # guardado por una versión de antes: sus include no están dentro
+                names.append(tr("(uses include: import it again)"))
         except (OSError, yara.YaraError) as e:
             names = [f"({e})"]
         print(f"  {printable(os.path.basename(f))}: {printable(', '.join(names))}")
     return 0
+
+
+def _includes_of(path: str) -> list[str]:
+    from arx.modules import yara
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
+            return yara.includes(fh.read(yara.MAX_RULES_BYTES))
+    except OSError:
+        return []

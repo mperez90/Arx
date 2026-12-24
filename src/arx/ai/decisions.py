@@ -17,6 +17,8 @@ from arx import redact
 from arx import config
 
 REVERTED_TTL_DAYS = 90
+RELEASED_TTL_H = 24         # lo que iba en una contención que soltaste entera
+RELEASED_PROCS = 256
 MAX_ENTRIES = 2000
 _lock = threading.Lock()
 
@@ -37,6 +39,7 @@ def _load() -> dict:
     data = config.read_json(_path(), {}) or {}
     data.setdefault("reverted", {})
     data.setdefault("learned", {})
+    data.setdefault("released", {})
     return data
 
 
@@ -89,11 +92,62 @@ def still_reverted(bfp: str | None, sev: str | None, now: datetime | None = None
     return e
 
 
+def record_released(members: list[dict], by: str, now: datetime | None = None) -> int:
+    """Lo que reunía una contención que soltaste entera (la de un actor, su congelación). Soltarla no dice que cada cosa
+    fuera normal: se recuerda un día, por actor y comportamiento, y con sus procesos (`procs`)."""
+    now = now or _now()
+    n = 0
+    with _lock:
+        data = _load()
+        rel = data["released"]
+        for k in [k for k, e in rel.items() if _over(e, now)]:
+            rel.pop(k)
+        for m in members:
+            if not isinstance(m.get("bfp"), str) or not m["bfp"]:
+                continue
+            k = f"{m.get('who') or '?'}|{m['bfp']}"
+            procs = [list(p) for p in dict.fromkeys(tuple(p) for p in [*((rel.get(k) or {}).get("procs") or []),
+                                                                       *(m.get("procs") or [])])]
+            rel[k] = {"at": _iso(now), "expires": _iso(now + timedelta(hours=RELEASED_TTL_H)),
+                      **({"at_o": o} if (o := _obs_at(now)) else {}), "by": redact.cut(by, 40), "kind": m.get("kind"),
+                      "sev": m.get("sev"), "detail": redact.cut(m.get("detail") or "", 300), "procs": procs[-RELEASED_PROCS:]}
+            n += 1
+        for old in sorted(rel, key=lambda k: rel[k].get("at", ""))[:max(0, len(rel) - MAX_ENTRIES)]:
+            rel.pop(old)
+        config.write_json(_path(), data)
+    return n
+
+
+def _over(e: dict, now: datetime) -> bool:
+    try:
+        return _expired(e, now)
+    except (KeyError, ValueError, TypeError):
+        return True
+
+
+def released(who: str, bfp: str | None, sev: str | None = None, procs=(), exact: bool = False,
+             now: datetime | None = None) -> dict | None:
+    """¿Soltaste hoy esto mismo, de ese actor, con todo lo suyo? `exact`: solo si son los mismos procesos (los que se
+    sepan); uno nuevo es otra vez. Nunca si ahora es más grave."""
+    from arx import notify
+    e = _load()["released"].get(f"{who}|{bfp}") if isinstance(bfp, str) and bfp else None
+    if not e or _over(e, now or _now()):
+        return None
+    if notify.SEV_RANK.get(sev, 9) < notify.SEV_RANK.get(e.get("sev"), 9):
+        return None
+    if exact and not {tuple(p) for p in procs} <= {tuple(p) for p in e.get("procs") or []}:
+        return None
+    return e
+
+
 def forget(bfp: str) -> bool:
     with _lock:
         data = _load()
-        if data["reverted"].pop(bfp, None) is None:
+        mine = [k for k in data["released"] if k.rpartition("|")[2] == bfp]
+        if data["reverted"].pop(bfp, None) is None and not mine:
             return False
+        for k in mine:
+            data["released"].pop(k)
         config.write_json(_path(), data)
     return True
 
@@ -104,6 +158,12 @@ def listed(now: datetime | None = None) -> list[dict]:
         if reverted(bfp, now):
             out.append({"bfp": bfp, **e})
     return out
+
+
+def released_list(now: datetime | None = None) -> list[dict]:
+    rel = {k: e for k, e in _load()["released"].items() if not _over(e, now or _now())}
+    return [{"who": k.rpartition("|")[0], "bfp": k.rpartition("|")[2], **e}
+            for k, e in sorted(rel.items(), key=lambda kv: kv[1].get("at", ""), reverse=True)]
 
 
 # ── E6 · excepciones aprendidas ──────────────────────────────────────────────
@@ -119,6 +179,7 @@ NEVER_LEARN = frozenset({
     "mac_weakened", "firewall_reset", "audit_blind", "sensitive_read", "firewall_weakened", "sysctl_weakened",
     "table_emptied", "nft_table_changed",
     "canary_echo", "canary_echo_hijack", "canary_echo_flooded", "canary_key_read",   # 0.1.2 · canarios: nunca normal
+    "bot_token_shared",
 })
 # Anclas que el atacante no fabrica: el contenido (hash) de lo que corre o se toca, la imagen, la llave, el origen o
 # el destino de red.

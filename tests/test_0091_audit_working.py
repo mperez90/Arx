@@ -53,7 +53,7 @@ class AuditWorkingTests(unittest.TestCase):
         self.assertEqual(status(0, "enabled 1\npid 812\n"), "ok")
         self.assertEqual(status(0, "enabled 1\npid 0\n"), "no-daemon")  # aún no arrancó: no se desactiva nada
         self.assertEqual(status(255, ""), "unreachable")
-        self.assertEqual(status(0, "enabled 0\npid 0\n"), "unreachable")
+        self.assertEqual(status(0, "enabled 0\npid 0\n"), "off")   # apagada (auditd no arrancó): no se desactiva
 
     def test_audit_disabled_in_the_kernel_is_not(self):
         self.assertFalse(self._call(run=lambda *a, **k: R(0, "enabled 0\n")))

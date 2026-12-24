@@ -93,8 +93,12 @@ class Brake(unittest.TestCase):
         self.assertFalse(r.breaker_tripped(NOW, "high", f))
 
     def test_the_old_log_format_still_counts(self):
-        config.write_json(r._actions_path(), [NOW.isoformat(timespec="seconds")] * r.CLASS_LIMIT["other"])
+        """Sin decir de quién era cada una, cuentan en el techo del servidor y en el cupo de nadie."""
+        old = [NOW.isoformat(timespec="seconds")]
+        config.write_json(r._actions_path(), old * r.CLASS_LIMIT["other"])
         self.assertEqual(len(r.recent_actions(NOW)), r.CLASS_LIMIT["other"])
+        self.assertFalse(r.breaker_tripped(NOW, "high", {"kind": "canary", "target": {"path": "/root/.aws"}}))
+        config.write_json(r._actions_path(), old * r.MAX_TIER1_PER_HOUR)
         self.assertTrue(r.breaker_tripped(NOW, "high", {"kind": "canary", "target": {"path": "/root/.aws"}}))
         self.assertFalse(r.breaker_tripped(NOW, "high", scan("203.0.113.9")))
 

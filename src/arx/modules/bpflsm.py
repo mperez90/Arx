@@ -9,7 +9,8 @@ Cómo, sin libbpf ni clang (solo ctypes):
   · BTF del núcleo (/sys/kernel/btf/vmlinux): un parser mínimo da el id del gancho y los desplazamientos de
     `linux_binprm.file`, `file.f_inode`, `inode.i_sb`, `inode.i_ino` y `super_block.s_magic` de ESTE núcleo;
   · el programa (~35 instrucciones, ensambladas aquí): si el fichero está en un tmpfs y el cgroup de quien ejecuta
-    está en el mapa `protect`, cuenta en `denied` (por cgroup: veces e inodo) y devuelve -EPERM; si no, 0. El
+    está en el mapa `protect`, cuenta en `denied` (por cgroup: veces e inodo) y en `denied_by` (por cgroup y cuenta:
+    además, de quién es el fichero) y devuelve -EPERM; si no, 0. El
     verificador del núcleo comprueba cada carga contra los tipos de BTF;
   · se carga y se engancha con bpf(2) (BPF_PROG_LOAD de tipo LSM y BPF_RAW_TRACEPOINT_OPEN). El enlace vive mientras
     viva el descriptor de `arx-gate`: si el proceso muere, el núcleo lo suelta y todo queda ABIERTO (sin pin en bpffs).
@@ -60,6 +61,7 @@ HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP =
 HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_CURRENT_TASK_BTF = 158
+HELPER_PROBE_READ_KERNEL_STR = 115
 UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
@@ -73,6 +75,8 @@ GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
 # (programa → mapas, por id); el conjunto solo da un descriptor de ese mapa al gate o al guardián registrados (o, para
 # leer, con el conjunto vacante). La política y el latido, por id, solo Arx (modguard)
 GATE_PINS = ("g_link",)
+BY_MAP = b"arx_denied_by"  # lo negado, por (cgroup, cuenta). El de un gate anterior a la 0.1.2 no lo tiene: no se sabe la cuenta
+GATE_DENIED = ("g_denied", "g_denied_by")
 IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
 
@@ -180,7 +184,7 @@ def offsets(btf: BTF) -> dict | None:
     para distinguir sus subvolúmenes en btrfs, lo de btrfs_inode (`btrfs`)."""
     out = {"hook": btf.find(BTF.KIND_FUNC, HOOK),
            "file": btf.member("linux_binprm", "file"), "f_inode": btf.member("file", "f_inode"),
-           "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
+           "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"), "i_uid": btf.member("inode", "i_uid"),
            "s_magic": btf.member("super_block", "s_magic"), "s_dev": btf.member("super_block", "s_dev")}
     if not all(v is not None for v in out.values()):
         return None
@@ -332,6 +336,27 @@ def _beat_ok(hb_fd: int | None) -> list:
             ("jgt_reg", 0, 2, "allow")]
 
 
+def _denied_by(off: dict, by_fd: int | None) -> list:
+    """Cuenta lo negado por (cgroup, cuenta que ejecuta): {veces, inodo, dueño del fichero}. r6 = ctx; r7 = inodo; la clave
+    del cgroup, en [r10-8]. Gasta r0-r5, r9 y [r10-80, r10-40)."""
+    if by_fd is None:
+        return []
+    return [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ("jeq_imm", 2, 0, "deny"),
+            ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "deny"),
+            ldx_w(9, 2, off["i_uid"]),
+            ldx_dw(1, 10, -8), stx_dw(10, 1, -56),
+            call(HELPER_UID_GID),
+            stx_w(10, 0, -48), st_w(10, -44, 0),   # la cuenta (el uid real) son los 32 bits de abajo
+            ld_map_fd(1, by_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "new_by"),
+            mov_imm(1, 1), atomic_add_dw(0, 1, 0), stx_dw(0, 7, 8), stx_dw(0, 9, 16),
+            ("ja", "deny"),
+            "new_by",
+            st_dw(10, -80, 1), stx_dw(10, 7, -72), stx_dw(10, 9, -64),
+            ld_map_fd(1, by_fd), mov_reg(2, 10), add_imm(2, -56), mov_reg(3, 10), add_imm(3, -80),
+            mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE)]
+
+
 ZONE_DEPTH = 32           # desenrollado (sin bucles acotados): los directorios que se suben buscando la raíz de una zona
 ZONE_LOOP_DEPTH = 1024    # con un bucle acotado: más de los que caben en una ruta normal (PATH_MAX); más, dentro y aviso
 ZONE_LOOP_LEAST = 128     # el bucle más corto que se pide antes de desenrollarlo
@@ -410,7 +435,7 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | N
 
 def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None,
             zroots_fd: int | None = None, zsub_fd: int | None = None, zdeep_fd: int | None = None,
-            loop: int = ZONE_LOOP_DEPTH) -> bytes:
+             loop: int = ZONE_LOOP_DEPTH, by_fd: int | None = None) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -477,7 +502,7 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
         mov_imm(1, 1),
         atomic_add_dw(0, 1, 0),                # veces += 1
         stx_dw(0, 7, 8),                       # último inodo
-        ("ja", "deny"),
+        ("ja", "who"),
         "new",
         st_dw(10, -24, 1),                     # {veces: 1, inodo}
         stx_dw(10, 7, -16),
@@ -486,6 +511,8 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
         mov_reg(3, 10), add_imm(3, -24),
         mov_imm(4, BPF_ANY),
         call(HELPER_MAP_UPDATE),
+        "who",
+        *_denied_by(off, by_fd),
         "deny",
         mov_imm(0, -EPERM),
         exit_(),
@@ -1064,12 +1091,14 @@ class Enforcer:
         # conjunto (c0dbcc0: un programa BPF escribía a través de un descriptor de solo lectura). `denied` lo escribe
         self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect", flags=BPF_F_RDONLY_PROG)
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
+        self.by_fd = -1
         self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones", flags=BPF_F_RDONLY_PROG)
         self.hb_fd = self.zroots_fd = self.zsub_fd = self.zdeep_fd = -1
         self.walk_mode = None                     # "loop" (bucle acotado) o "unrolled" (desenrollado)
         self.walk_depth = 0                       # los niveles que sube
         self.mono_offset_ns = timens_monotonic_offset_ns()
         try:
+            self.by_fd = map_create(16, 24, MAX_DENIED, BY_MAP)
             self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY, flags=BPF_F_RDONLY_PROG)
             if self.off.get("walk") is not None:   # las zonas de la raíz, por su carpeta (sin marcas por directorio)
                 self.zroots_fd = map_create(16, 8, ZONE_ROOTS_MAX, b"arx_zroots", flags=BPF_F_RDONLY_PROG)
@@ -1079,18 +1108,18 @@ class Enforcer:
             self.prog_fd, self.log = self._load()
             self.link_fd = attach(self.prog_fd)
         except BaseException:
-            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd, self.zroots_fd, self.zsub_fd,
-                       self.zdeep_fd, getattr(self, "prog_fd", -1)):
+            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.by_fd, self.hb_fd, self.zroots_fd,
+                       self.zsub_fd, self.zdeep_fd, getattr(self, "prog_fd", -1)):
                 if fd >= 0:
                     os.close(fd)
             raise
         self.pinned: str | None = None            # el conjunto protegido donde quedó fijado (gatepin)
         self.protected: dict[int, str] = {}       # cgroup id → unidad
         self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
+        self.owed: dict[int, tuple[int, int]] = {}   # cgroup id → (negaciones de las que aún no se sabe la cuenta, su inodo)
         self.root_devs: set[int] = set()          # los discos con raíces de zona (zroots)
         self.roots: dict[str, bytes] = {}         # ruta → (ino, s_dev, subvolumen) de cada raíz de zona en el núcleo
         self.roots_out: dict[str, str] = {}       # ruta → por qué no va al núcleo (la cubren las marcas de fanotify)
-        self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
 
     def _load(self):
         """El programa con la subida en un bucle acotado, el más hondo que acepte el verificador de este núcleo; si no
@@ -1099,16 +1128,16 @@ class Enforcer:
                 self.zroots_fd if self.zroots_fd >= 0 else None, self.zsub_fd if self.zsub_fd >= 0 else None,
                 self.zdeep_fd if self.zdeep_fd >= 0 else None)
         if self.zroots_fd < 0:
-            return prog_load(program(*args), self.off["hook"])
+            return prog_load(program(*args, by_fd=self.by_fd), self.off["hook"])
         for depth in zone_depths(self.off, args[6]):
             try:
-                got = prog_load(program(*args, loop=depth), self.off["hook"])
+                got = prog_load(program(*args, loop=depth, by_fd=self.by_fd), self.off["hook"])
             except BpfError as e:
                 self.loop_why = str(e)[:200]
                 continue
             self.walk_mode, self.walk_depth = "loop", depth
             return got
-        got = prog_load(program(*args, loop=0), self.off["hook"])
+        got = prog_load(program(*args, loop=0, by_fd=self.by_fd), self.off["hook"])
         self.walk_mode, self.walk_depth = "unrolled", ZONE_DEPTH
         return got
 
@@ -1200,20 +1229,11 @@ class Enforcer:
             self.protected[cg] = unit
 
     def denials(self) -> list[dict]:
-        """Lo denegado desde la última vez: [{cgroup, unit, n, ino}]. Cada entrada se consume al leerla (leer y borrar
-        en una llamada): en el mapa queda solo lo que nadie ha contado, que es lo que lee el gate siguiente si este
+        """Lo denegado desde la última vez: [{cgroup, unit, n, ino, uid, owner}]. Cada entrada se consume al leerla (leer y
+        borrar en una llamada): en el mapa queda solo lo que nadie ha contado, que es lo que lee el gate siguiente si este
         muere (revisión de gatepin, U1)."""
-        out = []
-        for k in list(map_items(self.denied_fd, 8, 16)):
-            try:
-                v = map_take(self.denied_fd, k, 16)
-            except OSError:
-                continue
-            cg = struct.unpack("<Q", k)[0]
-            n, ino = struct.unpack("<QQ", v[:16])
-            if n > 0:
-                out.append({"cgroup": cg, "unit": self.protected.get(cg), "n": n, "ino": ino})
-        return out
+        return [{**d, "unit": self.protected.get(d["cgroup"])}
+                for d in take_denials(self.denied_fd, self.by_fd, self.owed)]
 
     def beat(self) -> None:
         """El latido del gate, en el reloj de bpf_ktime_get_ns (CLOCK_MONOTONIC del espacio de tiempo inicial: dentro de
@@ -1228,7 +1248,8 @@ class Enforcer:
         pueden pedir por id, y el programa del conjunto (que sigue con el gate muerto, a diferencia de modguard) solo
         guarda lo que está en «ids» (V1). Lo negado con IDS_ANY_FD; la política, las zonas y el latido, para escribir
         solo el registrado (para leer no sirve de nada: BPF_F_RDONLY_PROG)."""
-        out = {"g_denied": map_info(self.denied_fd)["id"], "g_protect": map_info(self.protect_fd)["id"],
+        out = {"g_denied": map_info(self.denied_fd)["id"], "g_denied_by": map_info(self.by_fd)["id"],
+               "g_protect": map_info(self.protect_fd)["id"],
                "g_zones": map_info(self.zones_fd)["id"], "g_hb": map_info(self.hb_fd)["id"]}
         if self.walking:
             out.update(g_zroots=map_info(self.zroots_fd)["id"], g_zsub=map_info(self.zsub_fd)["id"],
@@ -1252,8 +1273,8 @@ class Enforcer:
     def close(self) -> None:
         """Suelta los descriptores. Sin fijar, el enlace se suelta y el núcleo deja de preguntar al programa; fijado en
         el conjunto, sigue decidiendo mientras dure el latido o hasta que se quite el conjunto."""
-        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd", "zroots_fd", "zsub_fd",
-                     "zdeep_fd"):
+        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "by_fd", "zones_fd", "hb_fd", "zroots_fd",
+                     "zsub_fd", "zdeep_fd"):
             fd = getattr(self, name, -1)
             if fd >= 0:
                 try:
@@ -1361,6 +1382,18 @@ def self_offsets(btf: BTF) -> dict | None:
     names = kbrake.func_params(btf, "bpf_lsm_sb_remount") or []
     out["sb_remount"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_sb_remount")
     out["sb_remount_arg"] = names.index("sb") if "sb" in names else None
+    # cgvista4: un montaje NUEVO del superbloque de cgroup2 del sistema (mount -t cgroup2, fsopen + FSCONFIG_CMD_CREATE)
+    # aplica sus opciones en get_tree, antes de ningún gancho que lo pueda negar; vfs_get_tree llama a sb_set_mnt_opts
+    # justo después, por los dos caminos. Y sb_mount ve el tipo: un montaje nuevo de cgroup2 por mount(2) se niega antes.
+    names = kbrake.func_params(btf, "bpf_lsm_sb_set_mnt_opts") or []
+    out["sb_set_mnt_opts"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_sb_set_mnt_opts")
+    out["sb_set_mnt_opts_arg"] = names.index("sb") if "sb" in names else None
+    names = kbrake.func_params(btf, "bpf_lsm_sb_mount") or []
+    out["mount_type_arg"] = names.index("type") if "type" in names else None
+    cgns, inum = btf.member("nsproxy", "cgroup_ns"), btf.member("cgroup_namespace", "ns")
+    nsc = btf.member("ns_common", "inum")
+    out["cgroup_ns"] = cgns
+    out["cgns_inum"] = None if inum is None or nsc is None else inum + nsc
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -1828,6 +1861,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # eso no se toca.
 MOUNT_HOOKS = {"mount": ("bpf_lsm_sb_mount", "path"), "move_mount": ("bpf_lsm_move_mount", "to_path")}
 MOUNT_MARK = 248           # 248 = montar sobre el árbol de cgroups de Arx (249 es MAPW_MARK)
+CGOPTS_MARK = 246          # 246 = montar o volver a montar cgroup2 (las opciones de todo el sistema); 247 es EXEW_MARK
 MAX_MNTNS = 16
 MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 
@@ -1938,8 +1972,33 @@ def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
     ])
 
 
+CG2_EVENT_AT, CG2_EVENT_SIZE = -136, 32      # el registro del ringbuf urgente, en la pila [-136, -104)
+CG2_HOOK_MOUNT, CG2_HOOK_REMOUNT = 1, 2
+
+
+def _cg2_event(ring: tuple[int, int] | None, hook: int) -> list:
+    """cgvista4: al ringbuf urgente del gate, {tipo KIND_CG2_OPTIONS, tgid, gancho, 0, comm[16]}: el gate mira las
+    opciones en el acto (y las repone si cambiaron). Sin ringbuf, nada: queda su repaso. Usa r0-r5."""
+    if ring is None:
+        return []
+    from arx.modules import bpfring
+    at = CG2_EVENT_AT
+    return [
+        st_w(10, at, bpfring.KIND_CG2_OPTIONS),
+        call(HELPER_PID_TGID),
+        rsh_imm(0, 32),
+        stx_w(10, 0, at + 4),
+        st_w(10, at + 8, hook),
+        st_w(10, at + 12, 0),
+        mov_reg(1, 10), add_imm(1, at + 16),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        *bpfring.emit(ring[0], ring[1], at, CG2_EVENT_SIZE),
+    ]
+
+
 def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, arg: int,
-                    dev: int | None = None) -> bytes:
+                    dev: int | None = None, ring: tuple[int, int] | None = None) -> bytes:
     """rev-cgvista3 (3b): sb_remount(sb, …) del superbloque de cgroup2 (mount -o remount, o fspick + RECONFIGURE): sus
     opciones son de todo el sistema (nsdelegate, memory_recursiveprot…). Con el papel de los topes de encima: pid 1
     pasa siempre (systemd las pone al arrancar), Arx también (repone las suyas) y lo demás con la ventana. r8 = 1 (la
@@ -1951,10 +2010,129 @@ def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ar
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(3, 2, off["s_magic"]),
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
-        *([ldx_w(3, 2, off["s_dev"]), ("jne_imm", 3, dev, "allow")] if dev is not None else []),
+        *([ldx_w(3, 2, off["s_dev"]), ("jne32_imm", 3, dev, "allow")] if dev is not None else []),
+        *_cg2_event(ring, CG2_HOOK_REMOUNT),   # antes de que cambien: el gate vuelve a mirar en seguida
         mov_imm(8, 1),
         st_w(10, -8, ROLE_SLICE_LIMITS),
-        mov_imm(7, MOUNT_MARK),
+        mov_imm(7, CGOPTS_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
+def cg2opts_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, arg: int, dev: int,
+                    ring: tuple[int, int] | None = None) -> bytes:
+    """cgvista4: sb_set_mnt_opts(sb, …) con el superbloque de cgroup2 del sistema (su s_dev): alguien lo montó otra vez
+    (mount(2) o fsopen + FSCONFIG_CMD_CREATE) y get_tree ya aplicó sus opciones a todo el sistema. A quien no es pid 1
+    ni Arx (ni tiene la ventana) se le niega el montaje mismo (falla y no se queda con él); el gate repone las opciones.
+    Un cgroup2 de otro espacio de cgroups (un contenedor) es otro superbloque. r8 = 1, r7 = CGOPTS_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8 * arg),                 # struct super_block *
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_w(3, 2, off["s_dev"]),
+        ("jne32_imm", 3, dev, "allow"),
+        *_cg2_event(ring, CG2_HOOK_MOUNT),     # ya cambiaron (get_tree): el gate las repone en el acto
+        mov_imm(8, 1),
+        st_w(10, -8, ROLE_SLICE_LIMITS),
+        mov_imm(7, CGOPTS_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
+def cg2watch_program(off: dict, arg: int, dev: int, ring: tuple[int, int], hook: int) -> bytes:
+    """cgvista4, el del guardián: el mismo aviso que el gate (KIND_CG2_OPTIONS, al ringbuf urgente del guardián) cuando
+    se monta o se vuelve a montar el superbloque de cgroup2 del sistema (su s_dev), sin decidir nada: deja pasar
+    siempre. Con él, el guardián repone las opciones en el acto."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8 * arg),                 # struct super_block *
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_w(3, 2, off["s_dev"]),
+        ("jne32_imm", 3, dev, "allow"),
+        *_cg2_event(ring, hook),
+        "allow",
+        mov_imm(0, 0),
+        exit_(),
+    ])
+
+
+class Cg2Watch:
+    """cgvista4, en el guardián: los dos avisos de cgroup2 (sb_set_mnt_opts: un montaje nuevo; sb_remount: uno vuelto a
+    montar) a su ringbuf urgente. Solo avisan; lo que se niega lo niega el gate. `hooks`: los que quedaron puestos."""
+
+    def __init__(self, ring: tuple[int, int], btf_path: str = BTF_PATH):
+        from arx import cgroupfs
+        with open(btf_path, "rb") as f:
+            self.off = self_offsets(BTF(f.read()))
+        if self.off is None:
+            raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
+        dev = cgroupfs.cgroup2_dev()
+        self.fds: list[int] = []
+        self.hooks: list[str] = []
+        if dev is None:
+            return
+        for name, arg, hook in (("sb_set_mnt_opts", "sb_set_mnt_opts_arg", CG2_HOOK_MOUNT),
+                                ("sb_remount", "sb_remount_arg", CG2_HOOK_REMOUNT)):
+            if self.off.get(name) is None or self.off.get(arg) is None:
+                continue
+            try:
+                fd, _log = prog_load(cg2watch_program(self.off, self.off[arg], dev, ring, hook), self.off[name],
+                                     b"arx_cg2_watch")
+                self.fds.append(fd)
+                self.fds.append(attach(fd))
+                self.hooks.append(name)
+            except BpfError:
+                continue
+
+    def close(self) -> None:
+        for fd in reversed(self.fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds, self.hooks = [], []
+
+
+INIT_CGROUP_NS = 0xEFFFFFFB
+CGROUP2_NAME = (0x6F726763, 0x00327075)   # «cgroup2\0» en dos palabras de 32 bits (little-endian)
+MS_MOVE = 0x2000
+
+
+def newcg2_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, type_arg: int, flags_arg: int) -> bytes:
+    """cgvista4: sb_mount(dev, path, type, flags, data) de un montaje NUEVO de tipo «cgroup2» desde el espacio de cgroups
+    inicial: se niega antes de get_tree (las opciones no llegan a cambiar) a quien no es pid 1 ni Arx. Desde otro
+    espacio de cgroups (un contenedor con el suyo) es otro superbloque: pasa. Un remontaje, un bind, un move o un
+    cambio de propagación no montan nada nuevo. `type` es la copia del núcleo (copy_mount_string)."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(4, 6, 8 * flags_arg),
+        and_imm(4, MS_REMOUNT | MS_BIND | MS_MOVE | MS_PROPAGATION),
+        ("jne_imm", 4, 0, "allow"),
+        ldx_dw(3, 6, 8 * type_arg),
+        ("jeq_imm", 3, 0, "allow"),
+        st_dw(10, -16, 0),
+        mov_reg(1, 10), add_imm(1, -16),
+        mov_imm(2, 8),
+        call(HELPER_PROBE_READ_KERNEL_STR),
+        ldx_w(1, 10, -16),
+        ("jne_imm", 1, CGROUP2_NAME[0], "allow"),
+        ldx_w(1, 10, -12),
+        ("jne_imm", 1, CGROUP2_NAME[1], "allow"),
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(1, 1, off["cgroup_ns"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["cgns_inum"]),
+        ("jne32_imm", 1, INIT_CGROUP_NS, "allow"),   # los 32 bits de abajo (el imm se extendería con signo)
+        mov_imm(8, 1),
+        st_w(10, -8, ROLE_SLICE_LIMITS),
+        mov_imm(7, CGOPTS_MARK),
         *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
 
@@ -2548,7 +2726,9 @@ class SelfGuard:
     """Carga los dos programas (en arx-gate), mantiene quién es Arx, la ventana de la palabra y el permiso de systemd,
     y lee los intentos."""
 
-    def __init__(self, btf_path: str = BTF_PATH):
+    def __init__(self, btf_path: str = BTF_PATH, ring: tuple[int, int] | None = None):
+        """`ring`: (fd, fd de los perdidos) del ringbuf urgente del gate (bpfring.urgent), para lo que tiene que saber en
+        el acto (cgvista4: las opciones de cgroup2)."""
         with open(btf_path, "rb") as f:
             self.off = self_offsets(BTF(f.read()))
         if self.off is None:
@@ -2640,11 +2820,36 @@ class SelfGuard:
                         self.mounts_guarded.append(key)
                     except BpfError:
                         continue
+            self.cg2opts_guarded: list[str] = []
+            cg2dev = cgroupfs.cgroup2_dev()
+            if cg2dev is not None and self.off.get("sb_set_mnt_opts") is not None \
+                    and self.off.get("sb_set_mnt_opts_arg") is not None:
+                try:   # cgvista4: si este núcleo no lo admite, sigue el repaso del gate (las opciones)
+                    fd, _log = prog_load(cg2opts_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                         self.off["sb_set_mnt_opts_arg"], cg2dev, ring),
+                                         self.off["sb_set_mnt_opts"], b"arx_self_cg2op")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.cg2opts_guarded.append("sb_set_mnt_opts")
+                except BpfError:
+                    pass
+            if self.off.get("mount") is not None and self.off.get("mount_type_arg") is not None \
+                    and self.off.get("mount_flags_arg") is not None \
+                    and all(self.off.get(k) is not None for k in ("nsproxy", "cgroup_ns", "cgns_inum")):
+                try:
+                    fd, _log = prog_load(newcg2_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                        self.off["mount_type_arg"], self.off["mount_flags_arg"]),
+                                         self.off["mount"], b"arx_self_cg2mn")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.cg2opts_guarded.append("sb_mount")
+                except BpfError:
+                    pass
             self.remount_guarded = False
             if self.off.get("sb_remount") is not None and self.off.get("sb_remount_arg") is not None:
                 try:   # rev-cgvista3 (3b): si este núcleo no lo admite, sigue lo demás (y el repaso de las opciones)
                     fd, _log = prog_load(remount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
-                                                         self.off["sb_remount_arg"], cgroupfs.cgroup2_dev()),
+                                                         self.off["sb_remount_arg"], cg2dev, ring),
                                          self.off["sb_remount"],
                                          b"arx_self_remnt")
                     self.fds.append(fd)
@@ -3304,34 +3509,66 @@ def _gate_denied_fd(path: str) -> int | None:
 BEAT_RELEASED = 1 << 63
 
 
-def take_denials(fd: int) -> list[dict]:
-    """Lo negado con el backend fijado, consumido (cada entrada se lee y se borra en una llamada): [{cgroup, n, ino}].
-    Pide un descriptor para escribir (el relevo, registrado)."""
-    out = []
-    for k in list(map_items(fd, 8, 16)):
+def _taken(fd: int, key_size: int, value_size: int):
+    for k in list(map_items(fd, key_size, value_size)):
         try:
-            v = map_take(fd, k, 16)
+            yield k, map_take(fd, k, value_size)
         except OSError:
             continue
+
+
+def _denial_rows(denied, by, owed: dict | None = None) -> list[dict]:
+    """Los dos mapas, juntos: una fila por (cgroup, cuenta) y, de lo que solo está en el primero, una sin cuenta. `owed`: lo que
+    la vez anterior aún no se sabía de quién era (el programa escribe un mapa y después el otro, y se leen en marcha)."""
+    out, left, inos = [], {}, {}
+    for k, v in denied:
         n, ino = struct.unpack("<QQ", v[:16])
-        if n > 0:
-            out.append({"cgroup": struct.unpack("<Q", k)[0], "n": int(n), "ino": int(ino)})
+        if n:
+            cg = struct.unpack("<Q", k)[0]
+            left[cg], inos[cg] = left.get(cg, 0) + int(n), int(ino)
+    for k, v in by:
+        cg, uid = struct.unpack("<QI", k[:12])
+        n, ino, owner = struct.unpack("<QQQ", v[:24])
+        if n:
+            left[cg] = left.get(cg, 0) - int(n)
+            out.append({"cgroup": cg, "n": int(n), "ino": int(ino), "uid": int(uid), "owner": int(owner)})
+    before = owed if owed is not None else {}
+    for cg in {*left, *before}:
+        now = before.get(cg, (0, 0))[0] + left.get(cg, 0)
+        lost = now if owed is None else min(now, before.get(cg, (0, 0))[0])
+        if lost > 0:
+            out.append({"cgroup": cg, "n": lost, "ino": inos.get(cg) or before.get(cg, (0, 0))[1], "uid": None, "owner": None})
+            now -= lost
+        if owed is not None:
+            if now:
+                owed[cg] = (now, inos.get(cg) or before.get(cg, (0, 0))[1])
+            else:
+                owed.pop(cg, None)
     return out
+
+
+def take_denials(fd: int, by_fd: int | None = None, owed: dict | None = None) -> list[dict]:
+    """Lo negado en el núcleo, consumido (cada entrada se lee y se borra en una llamada): [{cgroup, n, ino, uid, owner}]; sin
+    el mapa de cuentas, `uid` y `owner` son None. Pide descriptores para escribir (el gate, o el relevo registrado)."""
+    return _denial_rows(_taken(fd, 8, 16), _taken(by_fd, 16, 24) if by_fd is not None and by_fd >= 0 else (), owed)
 
 
 def stale_denials(path: str) -> tuple[list[dict], int | None]:
     """Lo que negó el núcleo con el backend que fijó otro gate y nadie contó (el gate vivo consume cada entrada al
-    leerla): ([{cgroup, n, ino}], id del mapa). Se llega desde el enlace fijado; ([], None) si no hay o no se pudo."""
+    leerla): ([{cgroup, n, ino, uid, owner}], id del mapa). Se llega desde el enlace fijado; ([], None) si no hay o no se
+    pudo."""
     fd = _gate_denied_fd(path)
     if fd is None:
         return [], None
+    by = None
     try:
+        by = gate_map_fd(path, BY_MAP)
         mid = map_info(fd)["id"]
-        out = [{"cgroup": struct.unpack("<Q", k)[0], "n": struct.unpack("<QQ", v)[0],
-                "ino": struct.unpack("<QQ", v)[1]} for k, v in map_items(fd, 8, 16).items()]
-        return [d for d in out if d["n"] > 0], mid
+        return _denial_rows(map_items(fd, 8, 16).items(), map_items(by, 16, 24).items() if by is not None else ()), mid
     finally:
-        os.close(fd)
+        for x in (fd, by):
+            if x is not None:
+                os.close(x)
 
 
 def drop_gate_pins(path: str, names=GATE_PINS) -> None:
@@ -3728,7 +3965,7 @@ class SecretGuard:
         done = []
         try:
             for name, mid in ids.items():
-                value = IDS_ANY_FD if name == "g_denied" else 1
+                value = IDS_ANY_FD if name in GATE_DENIED else 1
                 map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", value))
                 done.append(name)
                 self.ids[name] = int(mid)
