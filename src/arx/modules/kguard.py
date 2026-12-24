@@ -738,9 +738,11 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
     return dev
 
 
-def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
+def fcap_keys(paths, getxattr=None, mountinfo: str | None = None, seen: dict | None = None) -> set[bytes]:
     """Las claves del mapa `fcaps`, comprobadas aquí (en el gate) y no creídas: ruta absoluta, fichero regular de root
-    que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo."""
+    que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo. `seen` ({ruta: (cómo
+    estaba, su clave)}, de quien pregunta cada segundo): el que sigue igual, con su mismo ctime, no se comprueba otra vez; los
+    atributos y los permisos no cambian sin él."""
     getxattr = getxattr or getattr(os, "getxattr", None)
     out = set()
     if getxattr is None:
@@ -750,6 +752,10 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
             continue
         try:
             st = os.stat(p)
+            same = statsig.sig(st)           # recién cambiado no es igual a nada: se comprueba hasta que se asienta
+            if seen is not None and p in seen and seen[p][0] == same:
+                out.add(seen[p][1])
+                continue
             if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
                 continue
             if not fcap_setid(getxattr(p, "security.capability")):
@@ -759,6 +765,10 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
         key = _ks.exe_key_of(p, mountinfo)   # L1-7: (inodo, s_dev, ctime), la misma que calcula el núcleo
         if key is not None:
             out.add(key)
+            if seen is not None:
+                if len(seen) > 2 * FCAPS_MAX:
+                    seen.clear()
+                seen[p] = (same, key)
     return out
 
 

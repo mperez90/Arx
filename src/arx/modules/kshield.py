@@ -4290,9 +4290,20 @@ class ShieldMaps:
         paths = getattr(self, "_runtime_paths", None)
         if not paths:
             return False
-        from arx.modules import kguard
+        from arx.modules import kguard, statsig
+        seen = []
+        for p in paths:
+            try:
+                seen.append((p, statsig.sig(os.stat(p))))
+            except OSError:
+                seen.append((p, None))
+        want = getattr(self, "_rt_sig", None)
+        if getattr(self, "_rt_same", None) == (seen, want):
+            return False                     # nada cambió desde que se vio que eran los mismos
         mountinfo = kguard.own_mountinfo() if mountinfo is None else mountinfo
-        return tuple((p, exe_key_of(p, mountinfo)) for p in paths) != getattr(self, "_rt_sig", None)
+        got = tuple((p, exe_key_of(p, mountinfo)) for p in paths) != want
+        self._rt_same = None if got else (seen, want)
+        return got
 
     def learn_runtime(self, path: str) -> bool:
         """Un runtime que se reejecutó desde su copia sellada (self_clone): por su ruta y su clave, para que el gate lo

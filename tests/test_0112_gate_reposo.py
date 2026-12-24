@@ -10,14 +10,16 @@ import ast  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, bpflsm, gate, kbrake, kguard, kshield, pkgseal, rootcheck, rpmdb, selfprotect, vitals  # noqa: E402
+from arx.modules import arxprog, bpflsm, gate, kbrake, kguard, kshield, pkgseal, rootcheck, rpmdb, selfprotect, statsig, vitals  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
 GUARD, GATE = "arx.service", "arx-gate.service"
@@ -297,6 +299,77 @@ class WhatTheGateReadsAgain(unittest.TestCase):
         self.assertEqual({struct.unpack("<QIIq", k)[1] for k in kept["exempt"]}, {kguard.kernel_dev(0, 45)})
         self.assertEqual(kept["hashes"], set(tools[:2]))
 
+    def test_a_program_that_did_not_change_is_not_checked_again(self):
+        true = os.path.realpath("/usr/bin/true" if os.path.exists("/usr/bin/true") else "/bin/true")
+        asked, setid = [], struct.pack("<IIIII", 0x02000001, 1 << 7, 0, 0, 0)
+        far = os.stat(true).st_ctime_ns + 10 ** 12
+
+        def keys(seen, now=far):
+            with mock.patch.object(statsig, "_clock", lambda: now), mock.patch.object(kguard, "own_mountinfo", return_value=""), \
+                    mock.patch.object(kshield, "exe_key_of", lambda p, mountinfo=None: b"k" * 24), \
+                    mock.patch.object(kguard, "FCAPS_MAX", 2):
+                return kguard.fcap_keys([true, "/no/such"], getxattr=lambda p, name: asked.append(p) or setid, seen=seen)
+        seen: dict = {}
+        self.assertEqual([keys(seen), keys(seen), len(asked)], [{b"k" * 24}, {b"k" * 24}, 1])
+        seen[true] = (("other",), b"old")                                # cambió: se comprueba otra vez
+        self.assertEqual([keys(seen), len(asked)], [{b"k" * 24}, 2])
+        seen.clear()
+        recent = os.stat(true).st_ctime_ns + 1                            # y mientras no se asienta, siempre
+        self.assertEqual([keys(seen, recent), keys(seen, recent), len(asked)], [{b"k" * 24}, {b"k" * 24}, 4])
+        self.assertEqual([keys(None), keys(None), len(asked)], [{b"k" * 24}, {b"k" * 24}, 6])
+        seen.update({f"/{i}": (None, b"") for i in range(5)})
+        keys(seen)
+        self.assertEqual(list(seen), [true])                             # y no crece
+
+    def test_the_one_that_covers_the_kernel_remembers_them(self):
+        k, told, turns_ = selfprotect.Keeper.__new__(selfprotect.Keeper), [], [set(), set()]
+        k.lock, k.events, k.accounts, k.mg, k.kc, k.fcap_paths = threading.Lock(), [], None, None, None, ["/x"]
+        k._sync_kcover = k._lineage_tick = k._peek_readers = lambda: None
+        k.maps = mock.Mock()
+
+        class Watch:
+            def wait(self, timeout):
+                if not turns_:
+                    raise SystemExit
+                k._kc_at["accounts"] = -1e9
+                return turns_.pop()
+        k._kc_at = {"accounts": 0.0, "mounted": time.monotonic()}
+        with mock.patch.object(kguard, "SliceWatch", Watch), mock.patch.object(selfprotect.time, "sleep", lambda s: None), \
+                mock.patch.object(kguard, "fcap_keys", lambda paths, seen=None: told.append((paths, seen)) or set()), \
+                self.assertRaises(SystemExit):
+            k._kc_loop()
+        self.assertEqual([p for p, _ in told], [["/x"]] * 2)
+        self.assertIsNotNone(told[0][1])
+        self.assertIs(told[0][1], told[1][1])
+
+    def test_a_runtime_that_did_not_change_is_not_checked_again(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        runc = os.path.join(d, "runc")
+        with open(runc, "wb") as f:
+            f.write(b"x")
+        sh, asked, key = kshield.ShieldMaps.__new__(kshield.ShieldMaps), [], [b"a"]
+        sh._runtime_paths, sh._rt_sig = [runc, runc + "-no"], ((runc, b"a"), (runc + "-no", b"a"))
+        with mock.patch.object(statsig, "_clock", lambda: os.stat(d).st_ctime_ns + 10 ** 13), \
+                mock.patch.object(kguard, "own_mountinfo", return_value=""), \
+                mock.patch.object(kshield, "exe_key_of", lambda p, mountinfo=None: asked.append(p) or key[0]):
+            self.assertEqual([sh.stale(), sh.stale(), len(asked)], [False, False, 2])
+            key[0] = b"b"
+            with open(runc, "ab") as f:
+                f.write(b"y")
+            self.assertEqual([sh.stale(), sh.stale(), len(asked)], [True, True, 6])      # hasta que alguien lo pone al día
+            sh._rt_sig = ((runc, b"b"), (runc + "-no", b"b"))
+            self.assertEqual([sh.stale(), sh.stale(), len(asked)], [False, False, 8])
+            sh._rt_sig = ((runc, b"c"),)                                                # lo que se guardó cambió: se mira
+            self.assertTrue(sh.stale())
+            sh._rt_sig = ((runc, b"b"), (runc + "-no", b"b"))
+            sh.stale()
+            with open(runc + "-no", "wb"):
+                pass
+            before = len(asked)
+            sh.stale()
+            self.assertGreater(len(asked), before)                                      # y uno que no estaba, también
+
     def test_the_mounts_are_read_in_order_and_once(self):
         text = "1 0 0:31 / / rw - x x rw\n2 1 0:x / /srv rw - x x rw\n3 1 0:40 / /srv/mis\\040datos rw - x x rw\n" \
                "4 1 0:41 / /srv/mis\\040datos rw - x x rw\n"
@@ -340,11 +413,12 @@ ROUNDS = {
     "arx-gate-apart": (gate, "_settle_loop", ("SETTLE_AGAIN_S",), gate.SETTLE_AGAIN_S),
     "arx-kbrake": (kbrake, "_links_loop", ("LINKS_EVERY_S",), kbrake.LINKS_EVERY_S),
     "arx-gate-writer": (gate, "_run", ("WRITER_IDLE_S",), gate.WRITER_IDLE_S),
+    "arx-gate-vigil": (gate, "threads_vigil", ("VIGIL_EVERY_S",), gate.VIGIL_EVERY_S),
 }
 # Los que esperan a que alguien llame, los de una sola vez y los que no son del gate.
 NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-canary",
-             "arx-gatewake", "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
-ROUNDS_PER_MIN = 750
+             "arx-gatewake", "arx-kdump-accept", "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
+ROUNDS_PER_MIN = 870
 
 
 class HowOftenTheGateWakes(unittest.TestCase):

@@ -6865,7 +6865,7 @@ class Keeper:
                         # O7: al terminar una transacción de dpkg/rpm, el inodo nuevo de cada fcap entra ya, no a los
                         # 60-90 s del barrido del guardián. L1-7: cada segundo (la clave lleva el ctime: un chmod o un
                         # enlace de root la cambia y, comprobada otra vez la capacidad, vuelve a valer al momento)
-                        maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+                        maps.set_fcaps(kguard.fcap_keys(self.fcap_paths, seen=self.__dict__.setdefault("_fcap_seen", {})))
                     # revisión de L1 (#3): las excepciones de kshield, al momento si cambió la base de paquetes o se
                     # actualizó un runtime conocido (antes, hasta 30 s sin poder arrancar contenedores)
                     shield = getattr(kc, "shield", None) if kc is not None else None
