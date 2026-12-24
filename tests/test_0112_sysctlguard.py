@@ -421,6 +421,8 @@ class Fake(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(ftguard.set_unblock, None)
+        self.addCleanup(ftguard._failed.clear)
+        self.addCleanup(ftguard._log.clear)
         self.tried: list = []
         self.g = sysctlguard.SysctlGuard(root=lambda: self.root)
 
