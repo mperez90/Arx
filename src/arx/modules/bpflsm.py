@@ -209,6 +209,10 @@ def add_imm(dst, imm):
     return insn(0x07, dst, 0, 0, imm)
 
 
+def add_reg(dst, src):
+    return insn(0x0F, dst, src)
+
+
 def ldx_dw(dst, src, off):
     return insn(0x79, dst, src, off)
 
@@ -540,6 +544,10 @@ BPF_MAP_TYPE_LPM_TRIE = 11
 # actualización del mapa, sin sustituir programas
 TREE_MAX_ROOTS, TREE_ROOT_SIZE = 16, 16
 TREE_ROOT, TREE_UNITS, TREE_TMP = 1, 2, 3          # un árbol de Arx; un directorio de unidades; el temporal de un árbol
+# el directorio de estado, otra vez y después de los demás: lo que no tiene copia sellada vive directamente en él (la
+# subida por los árboles no lo mira: ya casó con su TREE_ROOT)
+TREE_STATE = 4
+TREE_STORE_SUFFIX = b".tpmkey"                    # lo de `store` que se reconoce por cómo acaba (las llaves del TPM)
 # left: LEFT_AT = la hora (ktime) a la que murió el gate registrado (l_tree_free); LEFT_PERMIT ≠ 0: se fue con permiso
 # (lo escribe él antes de irse); LEFT_WINDOW: hasta cuándo (ktime) está abierta la ventana de una cuenta
 LEFT_AT, LEFT_PERMIT, LEFT_WINDOW = 0, 1, 2
@@ -1315,11 +1323,12 @@ SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "ren
              "create": "bpf_lsm_inode_create", "link": "bpf_lsm_inode_link", "renin": "bpf_lsm_inode_rename",
              "mount": "bpf_lsm_sb_mount", "mvmount": "bpf_lsm_move_mount", "free": "bpf_lsm_task_free",
              # los árboles de Arx (sus programas se añaden con claves tree_<x>); la muerte del gate
-             "tree_free": "bpf_lsm_task_free", "tree_unlink": "bpf_lsm_inode_unlink", "tree_rmdir": "bpf_lsm_inode_rmdir"}
+             "tree_free": "bpf_lsm_task_free", "tree_unlink": "bpf_lsm_inode_unlink", "tree_rmdir": "bpf_lsm_inode_rmdir",
+             "tree_rename": "bpf_lsm_inode_rename"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
              "l_ioctl32", "l_rmdir", "l_mkdir", "l_symlink", "l_create", "l_link", "l_renin", "l_mount", "l_mvmount",
-             "l_free", "l_tree_free", "l_tree_unlink", "l_tree_rmdir")
+             "l_free", "l_tree_free", "l_tree_unlink", "l_tree_rmdir", "l_tree_rename")
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
@@ -1341,7 +1350,7 @@ ROLE_RELAY = 5
 # no da el reto y no atiende cuentas; sin los de pinroot, el conjunto no guarda dónde vive, como hasta el esquema 5)
 SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32",
                       "rmdir", "mkdir", "symlink", "create", "link", "renin", "mount", "mvmount", "free",
-                      "tree_free", "tree_unlink", "tree_rmdir")   # los de los árboles: todos opcionales
+                      "tree_free", "tree_unlink", "tree_rmdir", "tree_rename")   # los de los árboles: opcionales
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -2307,33 +2316,37 @@ def _tree_roots_ptr(m: dict, none: str) -> list:
             ("jeq_imm", 0, 0, none), mov_reg(8, 0)]
 
 
-def _tree_walk(off: dict, start_reg: int, protected: str, out: str) -> list:
+def _tree_walk(off: dict, start_reg: int, protected: str, out: str, tmp: str | None = None, tag: str = "tw",
+               units_self: str | None = None) -> list:
     """Desde el dentry de `start_reg`, sube por d_parent hasta TREE_DEPTH niveles buscando una raíz de las de r8 (por
     inodo y, si casa, por dispositivo): TREE_ROOT → `protected`; TREE_TMP → `protected` si es el propio temporal y `out`
     si se llega desde dentro (lo que se borra ahí solo puede ser un temporal); TREE_UNITS → `out` si es el propio
     directorio, y si no, `protected` solo si el nombre de lo que está directamente dentro empieza por «arx». Sin raíz,
     `out`: fuera de los árboles, sin negar nada. Todo puntero que el núcleo da por anulable (d_inode, i_sb, d_parent, el
-    nombre) se comprueba antes de usarse. Usa r0-r5 y r9, [r10-120, r10-96)."""
+    nombre) se comprueba antes de usarse. `tmp`: adónde va lo de dentro de un temporal (si no, a `out`); `tag`: el
+    prefijo de sus etiquetas (dos subidas en un programa); `units_self`: adónde va el propio directorio de unidades (si
+    no, a `out`). Usa r0-r5 y r9, [r10-120, r10-96)."""
+    tmp, units_self = tmp or out, units_self or out
     code = [mov_reg(9, start_reg), st_dw(10, _TREE_PREV, 0)]
     for lv in range(TREE_DEPTH):
-        up = f"tw_up{lv}"
+        up = f"{tag}_up{lv}"
         code += [ldx_dw(1, 9, off["d_inode"]), ("jeq_imm", 1, 0, up),
                  ldx_dw(2, 1, off["i_ino"]),
                  ldx_dw(3, 1, off["i_sb"]), ("jeq_imm", 3, 0, up), ldx_w(3, 3, off["s_dev"])]
         for k in range(TREE_MAX_ROOTS):
-            b, nxt = TREE_ROOT_SIZE * k, f"tw_n{lv}_{k}"
+            b, nxt = TREE_ROOT_SIZE * k, f"{tag}_n{lv}_{k}"
             code += [ldx_dw(4, 8, b), ("jeq_imm", 4, 0, up),          # las raíces van seguidas: un 0, ya no hay más
                      ("jne_reg", 4, 2, nxt),
                      ldx_w(4, 8, b + 8), ("jne_reg", 4, 3, nxt),
                      ldx_w(4, 8, b + 12),
                      ("jeq_imm", 4, TREE_ROOT, protected),
-                     ("jeq_imm", 4, TREE_TMP, protected if lv == 0 else out),
-                     ("jeq_imm", 4, TREE_UNITS, out if lv == 0 else "tw_unit"),
+                     ("jeq_imm", 4, TREE_TMP, protected if lv == 0 else tmp),
+                     ("jeq_imm", 4, TREE_UNITS, units_self if lv == 0 else f"{tag}_unit"),
                      nxt]
         code += [up, ldx_dw(1, 9, off["d_parent"]), ("jeq_imm", 1, 0, out), ("jeq_reg", 1, 9, out),
                  stx_dw(10, 9, _TREE_PREV), mov_reg(9, 1)]
     return code + [("ja", out),
-                   "tw_unit",
+                   f"{tag}_unit",
                    ldx_dw(3, 10, _TREE_PREV), ("jeq_imm", 3, 0, out),
                    add_imm(3, off["d_name"] + off["qstr_name"]),
                    mov_reg(1, 10), add_imm(1, _TREE_NAMEP), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
@@ -2372,6 +2385,95 @@ def tree_unlink_program(off: dict, m: dict) -> bytes:
     ])
 
 
+RENAME_EXCHANGE = 2
+_TREE_SRC = -128             # de dónde sale lo que se mueve: 0 fuera, 1 un temporal, 2 de un árbol
+_TREE_STORE = -168           # la clave de `store`: {prefixlen u32, name[32]}, en [r10-168, r10-132)
+_TREE_TAIL = -176            # la longitud del nombre (qstr.len), y después sus 8 últimos bytes en _TREE_NAME4
+
+
+def _tree_class_a(off: dict, m: dict, dentry_reg: int, yes: str, no: str) -> list:
+    """¿Lo que nombra el dentry de `dentry_reg`, en el directorio de r1 (un inode), es de lo que no tiene copia sellada
+    (clase a: directamente en el directorio de estado, TREE_STATE, y con un nombre de `store` por su principio o con
+    TREE_STORE_SUFFIX al final)? A `yes` si lo es o si no se puede leer (ya se está dentro de un árbol: la duda
+    protege); a `no` si no. Usa r0-r5 y [r10-176, r10-104)."""
+    size = TREE_NAME_MAX // 2
+    code = [("jeq_imm", 1, 0, yes), ldx_dw(2, 1, off["i_ino"]),
+            ldx_dw(3, 1, off["i_sb"]), ("jeq_imm", 3, 0, yes), ldx_w(3, 3, off["s_dev"])]
+    for k in range(TREE_MAX_ROOTS):
+        b, nxt = TREE_ROOT_SIZE * k, f"ca_n{k}"
+        code += [ldx_dw(4, 8, b), ("jeq_imm", 4, 0, no),
+                 ("jne_reg", 4, 2, nxt), ldx_w(4, 8, b + 8), ("jne_reg", 4, 3, nxt),
+                 ldx_w(4, 8, b + 12), ("jeq_imm", 4, TREE_STATE, "ca_state"),
+                 nxt]
+    suffix = int.from_bytes(TREE_STORE_SUFFIX, "little")
+    return code + [
+        ("ja", no),
+        "ca_state",
+        mov_reg(3, dentry_reg), add_imm(3, off["d_name"] + off["qstr_name"]),
+        mov_reg(1, 10), add_imm(1, _TREE_NAMEP), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
+        ("jne_imm", 0, 0, yes),
+        ldx_dw(3, 10, _TREE_NAMEP), ("jeq_imm", 3, 0, yes),
+        *[st_dw(10, _TREE_STORE + i, 0) for i in range(0, 4 + size + 4, 8)],
+        st_w(10, _TREE_STORE, size * 8),
+        mov_reg(1, 10), add_imm(1, _TREE_STORE + 4), mov_imm(2, size), call(HELPER_PROBE_READ_KERNEL_STR),
+        ("jgt_imm", 0, size, yes),                                   # un error (negativo): como si lo fuera
+        ld_map_fd(1, m["store"]), mov_reg(2, 10), add_imm(2, _TREE_STORE), call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, yes),
+        # por cómo acaba: los 8 últimos bytes del nombre (qstr.len, justo antes del puntero al nombre)
+        st_dw(10, _TREE_TAIL, 0),
+        mov_reg(3, dentry_reg), add_imm(3, off["d_name"] + off["qstr_name"] - 4),
+        mov_reg(1, 10), add_imm(1, _TREE_TAIL), mov_imm(2, 4), call(HELPER_PROBE_READ_KERNEL),
+        ("jne_imm", 0, 0, yes),
+        ldx_w(1, 10, _TREE_TAIL), ("jgt_imm", 1, len(TREE_STORE_SUFFIX), "ca_tail"), ("ja", no),
+        "ca_tail",
+        ldx_dw(3, 10, _TREE_NAMEP), add_reg(3, 1), add_imm(3, -8),
+        st_dw(10, _TREE_NAME4, 0),
+        mov_reg(1, 10), add_imm(1, _TREE_NAME4), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
+        ("jne_imm", 0, 0, yes),
+        ldx_dw(1, 10, _TREE_NAME4), rsh_imm(1, 8 * (8 - len(TREE_STORE_SUFFIX))),
+        insn(0x18, 2, 0, 0, _s32(suffix & 0xFFFFFFFF)), insn(0, 0, 0, 0, _s32(suffix >> 32)),
+        ("jeq_reg", 1, 2, yes),
+        ("ja", no)]
+
+
+def tree_rename_program(off: dict, m: dict) -> bytes:
+    """inode_rename (old_dir, old_dentry, new_dir, new_dentry, flags): en los árboles de Arx solo se reemplaza con un
+    temporal de su .arx-tmp, y nunca lo que no tiene copia sellada (clase a: `store`). Mover lo que está (dentro del
+    mismo árbol o fuera), meter algo de fuera, entrar en un .arx-tmp o un intercambio (RENAME_EXCHANGE) con algo de un
+    árbol: solo quien pasa siempre (_tree_trusted). Fuera de los árboles, nada."""
+    return assemble([
+        mov_reg(6, 1),
+        *_tree_roots_ptr(m, "allow"),
+        st_dw(10, _TREE_SRC, 0),
+        ldx_dw(7, 6, 8), ("jeq_imm", 7, 0, "tr_dst"),             # lo que se mueve
+        *_tree_walk(off, 7, "tr_src_prot", "tr_dst", tmp="tr_src_tmp", tag="ts", units_self="tr_src_prot"),
+        "tr_src_tmp", st_dw(10, _TREE_SRC, 1), ("ja", "tr_dst"),
+        "tr_src_prot", st_dw(10, _TREE_SRC, 2),
+        "tr_dst",
+        ldx_dw(7, 6, 24), ("jeq_imm", 7, 0, "tr_dst_out"),         # adónde (negativo si no existe: su padre vale)
+        *_tree_walk(off, 7, "tr_dst_prot", "tr_dst_out", tmp="tr_dst_tmp", tag="td", units_self="tree_prot"),
+        "tr_dst_out",                                                 # adónde, fuera: lo de un árbol sale de él
+        ldx_dw(1, 10, _TREE_SRC), ("jeq_imm", 1, 2, "tree_prot"), ("ja", "allow"),
+        "tr_dst_tmp",                                                 # a un .arx-tmp no entra nada de fuera
+        ldx_dw(1, 10, _TREE_SRC), ("jeq_imm", 1, 1, "allow"), ("ja", "tree_prot"),
+        "tr_dst_prot",
+        ldx_dw(1, 6, 32), and_imm(1, RENAME_EXCHANGE), ("jne_imm", 1, 0, "tree_prot"),
+        ldx_dw(1, 10, _TREE_SRC), ("jne_imm", 1, 1, "tree_prot"),   # solo un temporal reemplaza
+        ldx_dw(1, 6, 16),                                             # el directorio de destino
+        *_tree_class_a(off, m, 7, "tree_prot", "allow"),
+        "tree_prot",
+        *_tree_gate_down(m, "tree_deny", "allow"),
+        *_tree_trusted(off, m, "allow"),
+        "tree_deny",
+        call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, -16),
+        mov_imm(8, 0), ldx_dw(1, 6, 8), ("jeq_imm", 1, 0, "tree_target"), ldx_dw(1, 1, off["d_inode"]),
+        ("jeq_imm", 1, 0, "tree_target"), ldx_dw(8, 1, off["i_ino"]),
+        "tree_target",
+        mov_imm(7, TREE_MARK),
+        *_sec_tail(m["tries"]),
+    ])
+
+
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
@@ -2395,7 +2497,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("free", "l_free", sec_free_program, b"arx_sec_free"),
                 ("tree_free", "l_tree_free", sec_tree_free_program, b"arx_tree_free"),
                 ("tree_unlink", "l_tree_unlink", tree_unlink_program, b"arx_tree_unlink"),
-                ("tree_rmdir", "l_tree_rmdir", tree_unlink_program, b"arx_tree_rmdir"))
+                ("tree_rmdir", "l_tree_rmdir", tree_unlink_program, b"arx_tree_rmdir"),
+                ("tree_rename", "l_tree_rename", tree_rename_program, b"arx_tree_rename"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""

@@ -28,7 +28,8 @@ DEV, OTHER_DEV = 0x803, 0x804
 
 
 def _run_with_and(vm, code, ctx):
-    """TreeVM con «and» con inmediato (0x57) y la cuenta de instrucciones ejecutadas."""
+    """TreeVM con «and» con inmediato (0x57), suma de registros, inmediatos de 64 bits y la cuenta de instrucciones
+    ejecutadas."""
     from test_0112_pinroot import _step
     r = [0] * 11
     r[1], r[10] = ctx, 0x7FFF0000
@@ -41,6 +42,14 @@ def _run_with_and(vm, code, ctx):
         if op == 0x57:
             r[dst] &= imm & vm.M64
             pc += 1
+            continue
+        if op == 0x0F:
+            r[dst] = (r[dst] + r[src]) & vm.M64
+            pc += 1
+            continue
+        if op == 0x18 and src == 0:                         # un inmediato de 64 bits
+            r[dst] = (imm & 0xFFFFFFFF) | ((insns[pc + 1][3] & 0xFFFFFFFF) << 32)
+            pc += 2
             continue
         if op in (0x56, 0x16):
             pc += 1
@@ -71,10 +80,11 @@ def _run_with_and(vm, code, ctx):
 
 class _Tree(_Task):
     """Un sistema de ficheros en la memoria del núcleo de mentira: dentries con su inodo, su padre y su nombre."""
+    VMCLASS = TreeVM
 
     def kernel(self, pid, tables, now=1000 * SEC, chain=()):
         task, leader = 0x6000, 0x7000
-        vm = TreeVM(MAPS, tables, KEYS, pid, task=[task], now=now)
+        vm = self.VMCLASS(MAPS, tables, KEYS, pid, task=[task], now=now)
         vm.put(task + OFF["group_leader"], 8, leader)
         vm.put(leader + OFF["tgid"], 4, pid)
         vm.put(leader + OFF["start"], 8, self.TICKS * bpflsm.NSEC_PER_TICK + 7)
@@ -105,6 +115,7 @@ class _Tree(_Task):
         for i, c in enumerate(name.encode() + b"\0"):
             vm.mem[nm + i] = c
         vm.put(d + OFF["d_name"] + OFF["qstr_name"], 8, nm)
+        vm.put(d + OFF["d_name"] + OFF["qstr_name"] - 4, 4, len(name.encode()))   # qstr.len
         vm.put(d + OFF["d_inode"], 8, ino)
         vm.put(d + OFF["d_parent"], 8, parent if parent is not None else d)   # la raíz: su padre es ella
         vm.put(ino + OFF["i_ino"], 8, len(self.inodes) + 100)

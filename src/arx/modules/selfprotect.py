@@ -606,14 +606,16 @@ TREE_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas de
 
 def tree_roots() -> list[tuple[int, int, int]]:
     """Las raíces que guardan los programas de los árboles de Arx, como (inodo, dispositivo del núcleo, clase): los árboles
-    de Arx (/etc/arx, el directorio de estado, /usr/lib/arx), los directorios de unidades de systemd y el temporal de
-    cada árbol (<raíz>/.arx-tmp). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
+    de Arx (/etc/arx, el directorio de estado, /usr/lib/arx), los directorios de unidades de systemd, el temporal de
+    cada árbol (<raíz>/.arx-tmp) y, al final, el directorio de estado otra vez como TREE_STATE (donde vive lo que no
+    tiene copia sellada). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
     from arx.modules import bpflsm
     trees = [str(config.config_dir()), str(config.state_dir()), "/usr/lib/arx"]
     units = ["/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.control", "/run/systemd/system.control"]
     out: list[tuple[int, int, int]] = []
     for kind, paths in ((bpflsm.TREE_ROOT, trees), (bpflsm.TREE_UNITS, units),
-                        (bpflsm.TREE_TMP, [os.path.join(t, ".arx-tmp") for t in trees])):
+                        (bpflsm.TREE_TMP, [os.path.join(t, ".arx-tmp") for t in trees]),
+                        (bpflsm.TREE_STATE, [str(config.state_dir())])):
         for p in paths:
             try:
                 fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
@@ -625,6 +627,14 @@ def tree_roots() -> list[tuple[int, int, int]]:
             finally:
                 os.close(fd)
     return out
+
+
+def tree_store() -> dict:
+    """Lo de `store`: los nombres, por su principio, de lo que no tiene copia sellada en el directorio de estado (lo del
+    gate y el registro: treeops.STORE_PREFIXES). Lo que se reconoce por cómo acaba (TREE_STORE_SUFFIX) lo mira el
+    programa."""
+    from arx.modules import treeops
+    return {(p, True): 1 for p in treeops.STORE_PREFIXES}
 
 
 def _arx_sets(sets) -> list:
@@ -3717,6 +3727,8 @@ class Keeper:
                 sec.window_until(want)
                 put["window"], put["until"] = want, until
             sec.allow_expire(time.monotonic_ns())
+            if "store" in fds and not put.get("store"):
+                put["store"] = sec.set_store(tree_store())
             roots = tree_roots()
             if roots != put.get("roots") and sec.set_roots(roots):
                 put["roots"] = roots
