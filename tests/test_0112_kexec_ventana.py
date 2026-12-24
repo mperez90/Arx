@@ -645,7 +645,7 @@ class Told(unittest.TestCase):
             return m.findings([self.ev(kind="kdump", unit="kdump.service", why_not=code, what=what)])[0]
         for code, sev, word, accept in (("initrd", "crit", "/boot/i.img", True), ("conf", "high", "/etc/kdump.conf", True),
                                         ("turn", "high", "ya se había cargado", False), ("pending", "info", "la firma de la distribución", False),
-                                        ("unsigned", "high", "kexec-tools", False), ("cmdline", "high", "init=/x", False)):
+                                        ("unsigned", "high", "kexec-tools", True), ("cmdline", "high", "init=/x", False)):
             f = told(code, word if "/" in word or "-" in word else "")
             self.assertEqual(f["sev"], sev)
             self.assertIn(word, f["detail"])

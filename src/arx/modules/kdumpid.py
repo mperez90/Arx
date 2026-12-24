@@ -2,7 +2,7 @@
 
 Con la autoprotección puesta, un kernel para kexec pide la ventana de una cuenta a todos. El kernel de volcado que el
 kdump de la distribución carga al arrancar pasa sin ella si Arx lo reconoce. Después, en el mismo arranque, pasa ese
-mismo, y otro cuando la distribución actualiza sus paquetes (`Watch._again`). Lo que se comprueba, con `kexec` esperando en su primera lectura (un grupo de fanotify de permiso propio, en su propio hilo):
+mismo, y otro cuando la distribución trae una versión más nueva de sus paquetes (`Watch._again`). Lo que se comprueba, con `kexec` esperando en su primera lectura (un grupo de fanotify de permiso propio, en su propio hilo):
 
   · quién: el kexec de su paquete, intacto, sin nadie enganchado y sin nada en memoria que no sea de un paquete; bajo el
     proceso que PID 1 lanzó para la unidad de kdump (MainPID o ControlPID), con cada eslabón de un paquete, la unidad de
@@ -26,6 +26,7 @@ from __future__ import annotations
 import collections
 import ctypes
 import fcntl
+import functools
 import hashlib
 import os
 import re
@@ -55,6 +56,8 @@ PACKAGERS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum")
 SHELLS = ("sh", "bash", "dash", "ksh", "zsh", "busybox")
 SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/lib/dracut")
 BAD_ENV = re.compile(r"^(LD_[A-Z_]+|BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|PERL5(LIB|OPT)|PYTHON[A-Z]+)=")
+# de dónde toma sus partes quien genera el initramfs; él las exporta a los suyos, así que solo cuentan en quien lo lanza
+PARTS_ENV = re.compile(r"^(dracut[a-z_]*|DRACUT_[A-Z_]+|(MKINITRAMFS|CONF)DIR)=")
 # los argumentos de kexec que se conocen: los que van solos y los que llevan valor
 FLAGS = {"-p", "--load-panic", "-s", "--kexec-file-syscall", "-c", "--kexec-syscall", "-a", "--kexec-syscall-auto",
          "-d", "--debug", "--args-linux", "--reuse-cmdline", "--elf32-core-headers", "--elf64-core-headers", "--noefi",
@@ -75,8 +78,9 @@ HOLD_S = 20.0               # lo que espera, como mucho, el kexec que se comprue
 WHO_S = 2.0                 # y quien abre un initramfs, a que se apunte quién es
 ALLOW_S = 10.0              # lo que dura su identidad en el núcleo
 PROVE_S = 1800.0            # lo que se espera a saber si los paquetes nuevos de kdump son los de la distribución
+NOTE_S = 60.0               # recién empezado a mirar
 REFUSED_S = 120.0
-KNOWN_MAX, CONF_MAX, CHAIN_MAX, WRITERS_MAX = 32, 400, 24, 256
+KNOWN_MAX, CONF_MAX, CHAIN_MAX, WRITERS_MAX, EDITIONS_MAX = 32, 400, 24, 256, 4
 HASH_MAX = 1 << 30
 INITRD_NAME = re.compile(r"\.?initr(d|amfs)", re.I)       # al principio de su nombre
 
@@ -145,6 +149,7 @@ def _link(pid: int) -> dict | None:
     return {"pid": pid, "ppid": st[0], "start": st[1], "exe": exe, "id": ident, "argv": argv, "ns": ns,
             "script": script_of(exe, argv, cwd), "ses": opwrites.audit_ids(pid),
             "env": next((x.split("=", 1)[0] for x in env if BAD_ENV.match(x)), None),
+            "parts": next((x.split("=", 1)[0] for x in env if PARTS_ENV.match(x)), None),
             "path": [d for d in path.split(":") if d.rstrip("/") not in SYSTEM_PATH]}
 
 
@@ -252,33 +257,79 @@ def packaged(paths) -> dict[str, bool]:
     return out
 
 
+def ids_of(pkgs) -> dict[str, str]:
+    """{paquete: «versión huella»}: qué hay instalado ahora de cada uno, con la huella de su manifiesto. En rpm, nada:
+    `packaged` solo da por bueno lo que describe una cabecera con la firma comprobada."""
+    from arx.modules import aptchain, pkgdb, pkgseal
+    if pkgdb.backend() == "rpm":
+        return {}
+    out = {}
+    for pkg in pkgs:
+        st = pkgseal._status_for(pkg) or {}
+        data = aptchain.installed_md5sums(st["name"], st["arch"])[0] if st else None
+        out[pkg] = f"{st.get('version') or '?'} {pkgseal._digest(data) or '?'}"
+    return out
+
+
+def owners_of(paths) -> set[str]:
+    from arx.modules import pkgdb, provenance
+    try:
+        return {p for p in pkgdb.owners(list(dict.fromkeys(paths))).values() if p}
+    except provenance.NoAnswer:
+        return set()
+
+
+def trust(ids: dict[str, str], accepted: dict[str, str]) -> tuple[list[str], list[str]]:
+    """(los que no son ni de la distribución ni aceptados, los que aún no se saben) de esos paquetes tal como están
+    instalados. Vale lo que Arx comprobó con la firma, lo que ya estaba cuando llegó y lo que aceptó una cuenta."""
+    from arx.modules import pkgseal
+    bad, unknown = [], []
+    for pkg, now in sorted(ids.items()):
+        if accepted.get(pkg) == now:
+            continue
+        rec, valid = pkgseal._judged(pkg)
+        rec = rec or {}
+        wrong = rec.get("bad") or {}
+        if not valid or (wrong and wrong.get("md5") in (None, now.rpartition(" ")[2])):
+            bad.append(pkg)
+        elif f"{rec.get('ver')} {rec.get('md5') or '?'}" != now or rec.get("lvl") in (None, "pending"):
+            unknown.append(pkg)
+        elif rec["lvl"] not in ("signed", "launchpad", "tofu", "accepted"):
+            bad.append(pkg)
+    return bad, unknown
+
+
 def edition() -> dict[str, str] | None:
     """{paquete: versión} de lo que carga el kernel de volcado (la unidad, kexec y los programas de kdump), según la base
     de paquetes. None si no se sabe, o con una transacción a medias."""
-    from arx.modules import pkgdb, pkgseal, provenance, rpmtrust
+    from arx.modules import pkgdb, pkgseal, pkgver, rpmtrust
     rpm = pkgdb.backend() == "rpm"
     if not rpm and pkgseal.dpkg_busy():
         return None
-    files = [os.path.join(d, u) for d in UNIT_DIRS[:2] for u in UNITS] + list(KEXECS) + list(PROGRAMS)
-    try:
-        owners = pkgdb.owners([p for p in files if os.path.exists(p)])
-    except provenance.NoAnswer:
-        return None
     out = {}
-    for pkg in {p for p in owners.values() if p}:
-        out[pkg] = " ".join(sorted(h.evr() for h in rpmtrust._headers(pkg))) if rpm else \
-            (pkgseal._status_for(pkg) or {}).get("version")
+    for pkg in owners_of(p for p in loader_files() if os.path.exists(p)):
+        got = [h.evr() for h in rpmtrust._headers(pkg)] if rpm else [(pkgseal._status_for(pkg) or {}).get("version")]
+        out[pkg] = max(got, key=functools.cmp_to_key(pkgver.rpm_cmp), default=None) if rpm else got[0]
     return out if out and all(out.values()) else None
 
 
-def signed(pkgs) -> bool | None:
-    """¿Lo instalado de todos esos paquetes es lo que firmó la distribución? En rpm, por la firma de su cabecera; en dpkg,
-    por lo que verificó pkgseal. None si de alguno aún no se sabe."""
+def loader_files() -> list[str]:
+    return [os.path.join(d, u) for d in UNIT_DIRS[:2] for u in UNITS] + list(KEXECS) + list(PROGRAMS)
+
+
+def newer(now: dict[str, str], was: dict[str, str]) -> bool:
+    """¿Una edición más nueva que otra? Ninguno de sus paquetes más viejo, y alguno más nuevo (o que no estaba)."""
+    from arx.modules import pkgdb, pkgver
+    got = [pkgver.compare(pkgdb.backend(), v, was[p]) if p in was else 1 for p, v in now.items()]
+    return min(got) >= 0 and max(got) > 0
+
+
+def signed(pkgs) -> bool:
+    """¿La versión instalada de todos esos paquetes es la que firmó la distribución?"""
     from arx.modules import pkgdb, pkgseal, provenance
     if pkgdb.backend() == "rpm":
         return all(provenance.signed_origin(p, installed_only=True)[0] for p in pkgs)
-    got = [pkgseal.origin(p) for p in pkgs]
-    return False if set(got) - {"signed", "launchpad", None} else None if None in got else True
+    return all(pkgseal.origin(p) in ("signed", "launchpad") for p in pkgs)
 
 
 def _half(*parts) -> bytes:
@@ -436,7 +487,9 @@ class Watch:
         self.snap: dict | None = None                     # la configuración al abrirse la ventana
         self.ready = threading.Event()                    # ya reconoce al de kdump, también al que estaba en marcha
         self.threads: list[threading.Thread] = []
-        self.waiting: dict | None = None                  # los paquetes nuevos de kdump, hasta comprobar su firma
+        self.waiting: dict | None = None                  # los paquetes nuevos que corre kdump, hasta comprobar su firma
+        self.refused_pkgs: set[str] = set()               # los que no eran de la distribución: --kdump los acepta también
+        self.began = time.monotonic()
         self.why: str | None = None
 
     # ── el grupo ──
@@ -660,6 +713,7 @@ class Watch:
                 self.refresh_exes()
                 self._adopt_first()
                 self._note_edition()
+                self._settle_known()
                 self._follow()
                 if not self.ready.is_set():
                     self._already()
@@ -756,6 +810,7 @@ class Watch:
             time.sleep(0.05)
         from arx.modules import modguard
         if modguard.crash_kernel()[0]:
+            self._remember(plan["ed"])
             self.gate.kdump_done(plan["mark"])
         if plan["unleased"] and [digest(fd) for fd in plan["fds"]] != plan["digests"]:
             self.gate.kdump_event("self_kdump_swapped", unit=plan["unit"], kernel=plan["kernel"], initrd=plan["initrd"])
@@ -810,56 +865,100 @@ class Watch:
         if not kernel_intact(kernel, release):
             raise Refused("kernel_changed", kernel)
         sha = digest(fds[1])
-        if sha is None or sha not in (box.get("known") or {}):
+        entry = (box.get("known") or {}).get(sha) if sha else None
+        if entry is None:
             raise Refused("initrd", initrd)
+        if not window:
+            self._proved(unit, pid, ids_of(owners_of([p for p, good in ok.items() if good] + [frag, kernel])), box,
+                         entry.get("pkgs"))
         ed, core = edition(), digest(fds[0])
         mark = _half(core, sha, digest(want["dtb"]) if want["dtb"] else "", want["cmdline"]) + edition_id(ed)
         if core is None:
             raise Refused("kernel_changed", kernel)
         if again:
-            self._again(unit, pid, mark, ed)
+            mark = self._again(unit, pid, mark, ed, box)
         if (_stat(pid) or (0, None))[1] != start or _tracer(pid) != 0:
             raise Refused("traced")
         return {"unit": unit, "exe": links[0]["exe"], "kernel": kernel, "initrd": initrd, "fds": fds,
                 "ids": [_file_id(fd) for fd in fds], "window": bool(window) or again, "unleased": unleased,
-                "digests": [core, sha] if unleased else [], "mark": mark}
+                "digests": [core, sha] if unleased else [], "mark": mark, "ed": ed}
 
-    def _again(self, unit: str, pid: int, mark: bytes, ed: dict | None) -> None:
+    def _proved(self, unit: str, pid: int, ids: dict, box: dict, fixed: dict | None = None) -> None:
+        """Lo que corre ese kexec es de la distribución, o lo aceptó una cuenta. Lo recién instalado, que Arx aún comprueba,
+        queda en `waiting`, y `_follow` reinicia el servicio cuando se sabe. `fixed`: los de cuando se generó el
+        initramfs."""
+        for some in (ids, fixed or {}):
+            bad, unknown = trust(some, box.get("pkgs") or {})
+            if bad:
+                self.refused_pkgs.update(bad)
+                raise Refused("unsigned", " ".join(bad))
+            if unknown:
+                self._wait(unit, pid, ids, fixed)
+
+    def _wait(self, unit: str, pid: int, pkgs, fixed: dict | None = None):
+        self.waiting = {"unit": unit, "pid": pid, "at": time.monotonic(), "pkgs": sorted(pkgs), "fixed": dict(fixed or {})}
+        raise Refused("pending")
+
+    def _again(self, unit: str, pid: int, mark: bytes, ed: dict | None, box: dict) -> bytes:
         """Otra carga en el mismo arranque, sin ventana. Pasa si es la misma (al reiniciar su servicio), o si la
-        distribución actualizó los paquetes de kdump: otra versión que la de la última carga y su firma comprobada. Lo que
-        aún se comprueba queda en `waiting`, y `_follow` reinicia el servicio cuando se sabe."""
+        distribución actualizó los paquetes de kdump: una versión más nueva que la de la última carga y con su firma
+        comprobada. Devuelve lo que hay que apuntar de ella."""
         last = self.gate.kdump_mark()
         if last and last[:16] == mark[:16]:
-            return
-        if not last or last[16:] == bytes(16) or (ed is not None and last[16:] == mark[16:]):
+            return mark if ed is not None else mark[:16] + last[16:]
+        was = (box.get("eds") or {}).get(last[16:].hex()) if last else None
+        if not was or (ed is not None and not newer(ed, was)):
             raise Refused("turn")
-        good = signed(ed) if ed is not None else None
-        if good is None:
-            self.waiting = {"unit": unit, "pid": pid, "at": time.monotonic()}
-            raise Refused("pending")
-        if not good:
+        if ed is None:
+            self._wait(unit, pid, was)
+        if not signed(ed):
             raise Refused("unsigned", " ".join(sorted(ed)))
+        return mark
 
     def _follow(self) -> None:
-        """Los paquetes de kdump recién actualizados, hasta saber si son los de la distribución."""
-        wait = self.waiting
-        if wait is None:
+        """Los paquetes recién instalados que corre kdump, hasta saber si son los de la distribución."""
+        wait, box = self.waiting, self.gate.kdump_box()
+        if wait is None or not box:
             return
-        ed = edition()
-        good = signed(ed) if ed is not None else None
-        if good is None and time.monotonic() - wait["at"] < PROVE_S:
+        ed, (bad, unknown) = edition(), trust(ids_of(wait["pkgs"]), box.get("pkgs") or {})
+        old = trust(wait["fixed"], box.get("pkgs") or {})
+        bad, unknown = bad + old[0], unknown + old[1]
+        if (ed is None or (unknown and not bad)) and time.monotonic() - wait["at"] < PROVE_S:
             return
         self.waiting = None
-        if good:
-            self.gate.kdump_restart(wait["unit"])
+        if ed is None or bad or unknown:
+            self.gate.kdump_unproven(wait["unit"], wait["pid"], " ".join(bad or unknown or wait["pkgs"]))
         else:
-            self.gate.kdump_unproven(wait["unit"], wait["pid"], " ".join(sorted(ed or ())))
+            self.gate.kdump_restart(wait["unit"])
+
+    def _remember(self, ed: dict | None) -> None:
+        """Las versiones con las que cargó, para saber si las siguientes son más nuevas (en el ancla solo cabe su huella)."""
+        box = self.gate.kdump_box()
+        if not ed or not isinstance(box, dict) or not box or edition_id(ed).hex() in (box.get("eds") or {}):
+            return
+        eds = list((box.get("eds") or {}).items())[1 - EDITIONS_MAX:]
+        self.gate.kdump_save({**box, "eds": dict([*eds, (edition_id(ed).hex(), dict(ed))])})
 
     def _note_edition(self) -> None:
-        """La versión de lo que cargó cuando no se pudo saber (antes de que el gate mirase, o con dpkg a medias)."""
+        """La versión de lo que cargó antes de que el gate mirase; solo recién empezado a mirar."""
         last = self.gate.kdump_mark()
-        if last and last[16:] == bytes(16) and (ed := edition()):
+        if last and last[16:] == bytes(16) and time.monotonic() - self.began < NOTE_S and (ed := edition()):
+            self._remember(ed)
             self.gate.kdump_done(last[:16] + edition_id(ed))
+
+    def _settle_known(self) -> None:
+        """Los initramfs que generó la herramienta con paquetes sin comprobar aún: avalados cuando se sabe, o fuera."""
+        box = self.gate.kdump_box()
+        have = (box or {}).get("known") or {}
+        if not any(e.get("pkgs") for e in have.values()):
+            return
+        out = {}
+        for sha, e in have.items():
+            bad, unknown = trust(e.get("pkgs") or {}, box.get("pkgs") or {})
+            if not bad:
+                out[sha] = e if unknown else {k: v for k, v in e.items() if k != "pkgs"}
+        if out != have:
+            self.gate.kdump_save({**box, "known": out})
 
     @staticmethod
     def _text(path: str | None) -> str:
@@ -928,15 +1027,19 @@ class Watch:
             self._seal(conf=mine, how="window")
         return {p: d for p, d in news.items() if p not in mine}
 
-    def _seal(self, conf: dict | None = None, known: dict | None = None, how: str = "tool", tell: bool = True) -> None:
+    def _seal(self, conf: dict | None = None, known: dict | None = None, how: str = "tool", tell: bool = True,
+              pkgs: dict | None = None, pending: dict | None = None) -> None:
+        """`pkgs`: paquetes que se aceptan como están. `pending`: los que aún se comprueban de quien generó `known`."""
         box = self.gate.kdump_box()
         box = dict(box) if isinstance(box, dict) else {"v": 1}
         now = int(time.time())
         have = dict(box.get("known") or {})
         for sha, path in (known or {}).items():
-            have[sha] = {"at": now, "how": how, "path": path}
+            have[sha] = {"at": now, "how": how, "path": path, **({"pkgs": pending} if pending else {})}
         box["known"] = dict(sorted(have.items(), key=lambda kv: kv[1]["at"])[-KNOWN_MAX:])
         box["conf"] = {p: d for p, d in {**(box.get("conf") or {}), **(conf or {})}.items() if os.path.lexists(p)}
+        if pkgs:
+            box["pkgs"] = dict([*(box.get("pkgs") or {}).items(), *pkgs.items()][-KNOWN_MAX:])
         self.gate.kdump_save(box)
         if tell:
             self.gate.kdump_event("self_kdump_sealed", how=how, files=sorted([*(conf or {}), *(known or {}).values()])[:8])
@@ -963,16 +1066,18 @@ class Watch:
             self.accept("first")
 
     def accept(self, how: str = "account") -> list[str]:
-        """Avala el initramfs y la configuración de kdump que hay ahora."""
+        """Avala el initramfs, la configuración y los paquetes de kdump que hay ahora."""
         conf, known = unproven(conf_files(None, True)), self.current_initrds()
-        self._seal(conf, known, how)
+        here = [p for p in (*loader_files(), "/bin/sh", f"/boot/vmlinuz-{os.uname().release}") if os.path.exists(p)]
+        self._seal(conf, known, how, pkgs=ids_of(owners_of(here) | self.refused_pkgs))
+        self.refused_pkgs = set()
         return sorted([*conf, *known.values()])
 
     def _written(self, job: dict) -> None:
         """Alguien terminó de escribir un initramfs: si fue la herramienta de la distribución, su huella queda avalada."""
         links = job.get("chain") or chain(job["pid"])
         try:
-            self.generated(links, self._box(time.monotonic() + HOLD_S))
+            pending = self.generated(links, self._box(time.monotonic() + HOLD_S))
         except Refused as r:
             self.last_written = (r.code, r.what)
             return
@@ -982,32 +1087,49 @@ class Watch:
                 return                  # alguien lo tiene abierto para escribir: cuenta lo que deje al terminar
             sha = digest(fd)
             if sha and self.writes.get(job["ino"]) == job["nth"]:
-                self._seal(known={sha: os.readlink(f"/proc/self/fd/{fd}")}, tell=False)
+                self._seal(known={sha: os.readlink(f"/proc/self/fd/{fd}")}, tell=False, pending=pending)
                 self.last_written = ("sealed", sha)
         finally:
             os.close(fd)
 
-    def generated(self, links: list[dict], box: dict) -> None:
-        """¿Lo escribió la herramienta de la distribución, sin nada cambiado, y lanzada por quien puede? Refused si no."""
+    def generated(self, links: list[dict], box: dict) -> dict[str, str]:
+        """¿Lo escribió la herramienta de la distribución, sin nada cambiado, y lanzada por quien puede? Refused si no.
+        Devuelve los paquetes suyos que Arx aún comprueba."""
         at = next((i for i, ln in enumerate(links) if os.path.basename(ln["script"] or "") in TOOLS), None)
         if at is None:
             raise Refused("script")
         window = self.gate.kdump_window()
         conf = self._conf_ok(None, box, window, generators=True)
-        ours = links[:at + 1]
-        for path, good in packaged([x for ln in ours for x in (ln["exe"], ln["script"]) if x]).items():
+        ours, by = links[:at + 1], []
+        opt = next((a for a in ours[-1]["argv"][1:] if a.startswith("-") and a not in ("-f", "--force", "--norc")), None)
+        if opt:
+            raise Refused("option", opt[:80])          # lo que mkdumprd pasa tal cual a dracut
+        its = bool(window) and ours[-1]["ses"] == tuple(window[1:3])       # sin sesión, None: no es la de nadie
+        if not its:
+            by = next((fs for ln in links[at + 1:] if ln["script"] != "" and
+                       os.path.basename((fs := [ln["exe"], ln["script"]] if ln["script"] else [ln["exe"]])[-1]) in PACKAGERS
+                       and all(packaged(fs).values())), [])
+            if not by:                                 # su unidad: toda la cadena, y la orden que dice
+                ours = links
+                if not exec_matches(links[-1]["argv"], self._text(self._unit_of(links)[1])):
+                    raise Refused("unitfile", " ".join(links[-1]["argv"])[:120])
+        used = [x for ln in ours for x in (ln["exe"], ln["script"]) if x]
+        for path, good in packaged(used).items():
             if not good and path not in conf:
                 raise Refused("script", path)
         for ln in ours:
             if ln["env"] or ln["path"] or ln["script"] == "" or ln["ns"] != os.stat("/proc/1/ns/mnt").st_ino:
                 raise Refused("env", ln["env"] or ln["exe"])
-        for ln in links[at + 1:]:
-            files = [ln["exe"], ln["script"]] if ln["script"] else [ln["exe"]]
-            if ln["script"] != "" and os.path.basename(files[-1]) in PACKAGERS and all(packaged(files).values()):
-                return
-        if window and ours[-1]["ses"] == tuple(window[1:3]):       # sin sesión, None: no es la de nadie
-            return
-        self._unit_of(links)
+        parts = next((ln["parts"] for ln in ours[at:] if ln["parts"]), None)
+        if parts:
+            raise Refused("env", parts)
+        if its:
+            return {}
+        ids = ids_of(owners_of([p for p in used if p not in conf] + by))
+        bad, unknown = trust(ids, box.get("pkgs") or {})
+        if bad:
+            raise Refused("unsigned", " ".join(bad))
+        return {p: ids[p] for p in unknown}
 
 
 def lease(fd: int) -> bool | None:

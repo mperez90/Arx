@@ -3643,8 +3643,8 @@ ES = {
     "Arx is not looking at it yet": "Arx aún no lo está mirando",
     "loaded in this boot; changing it takes a window": "cargado en este arranque; cambiarlo pide una ventana",
     "loads by itself when it is the distribution's": "se carga solo si es el de la distribución",
-    "with unlock: accept the crash initramfs and the kdump configuration there are now":
-        "con unlock: aceptar el initramfs de volcado y la configuración de kdump que hay ahora",
+    "with unlock: accept the crash initramfs, the kdump configuration and its packages as they are now":
+        "con unlock: aceptar el initramfs de volcado, la configuración de kdump y sus paquetes como están ahora",
     "with unlock: a kernel loaded for kexec stays loaded when the window closes":
         "con unlock: un núcleo cargado para kexec sigue cargado al cerrarse la ventana",
     " (it was not opened from a session of this server: no session can load anything with it)":
@@ -3659,10 +3659,12 @@ ES = {
     "this kernel's BTF lacks what it needs": "al BTF de este núcleo le falta lo que necesita",
     "the crash kernel of this boot had already been loaded; changing it takes a window":
         "el núcleo de volcado de este arranque ya se había cargado; cambiarlo pide una ventana",
-    "its packages have just changed; Arx checks them against the distribution's signature and then restarts its service":
-        "sus paquetes acaban de cambiar; Arx los comprueba con la firma de la distribución y después reinicia su servicio",
-    "Arx could not verify these packages against the distribution's signature: {what}":
-        "Arx no ha podido comprobar estos paquetes con la firma de la distribución: {what}",
+    "it runs packages that have just changed; Arx checks them against the distribution's signature and then restarts its "
+    "service":
+        "corre con paquetes que acaban de cambiar; Arx los comprueba con la firma de la distribución y después reinicia su "
+        "servicio",
+    "these packages are neither the ones the distribution signed nor accepted: {what}":
+        "estos paquetes no son los que firmó la distribución ni están aceptados: {what}",
     "the crash kernel (kdump) was unloaded and its service loaded it again":
         "el núcleo de volcado (kdump) se descargó y su servicio lo cargó de nuevo",
     "Arx could not finish checking it in time": "a Arx no le dio tiempo a comprobarlo",

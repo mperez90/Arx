@@ -2435,7 +2435,8 @@ KEXEC_LEFT_S = 900.0        # pasado esto, lo que dijo el gate de un kernel que 
 KDUMP_READY_S = 5.0         # lo que se espera, en cada arranque del servidor, a poder reconocer a su kdump
 KDUMP_BOOT_S = 600.0        # y sin un conjunto fijado donde apuntarlo, solo si el servidor acaba de arrancar
 CRASH_GONE_S = 5.0          # lo que se espera, con el kernel de volcado descargado, a que se cargue otra vez
-KDUMP_RELOAD_S = 300.0      # y con su servicio arrancando, que puede estar generando el initramfs
+KDUMP_RELOAD_S = 300.0      # y con su servicio arrancando (genera el initramfs) o sus paquetes comprobándose
+_KDUMP_LOCK = threading.Lock()
 
 
 class Backoff:
@@ -5945,15 +5946,20 @@ class Keeper:
             return None
         return got[0] if got else self.__dict__.get("kdump_last")
 
-    def kdump_done(self, mark: bytes = bytes(32)) -> None:
-        """Ya cargó el suyo: la vez de este arranque queda gastada, y qué cargó, también para el gate siguiente."""
+    def kdump_done(self, mark: bytes | None = None) -> None:
+        """Ya cargó el suyo: la vez de este arranque queda gastada, y qué cargó, también para el gate siguiente. Sin `mark`
+        (no se vio qué era), lo que ya esté apuntado se queda."""
         from arx.modules import bpflsm
-        self.kdump_spent, self.kdump_last = time.time(), mark
-        try:
-            if self.sec is not None:
-                self.sec.anchor_put(bpflsm.ANCHOR_KDUMP, 0, 0, self.kdump_spent, mark, only=True)
-        except OSError as e:
-            vitals.swallowed("selfprotect.Keeper.kdump_done", e)
+        with _KDUMP_LOCK:
+            self.kdump_spent = time.time()
+            if mark is None and self.kdump_mark() is not None:
+                return
+            self.kdump_last = mark or bytes(32)
+            try:
+                if self.sec is not None:
+                    self.sec.anchor_put(bpflsm.ANCHOR_KDUMP, 0, 0, self.kdump_spent, self.kdump_last, only=True)
+            except OSError as e:
+                vitals.swallowed("selfprotect.Keeper.kdump_done", e)
 
     def kdump_restart(self, unit: str) -> None:
         """Sus paquetes nuevos son los de la distribución: que su servicio cargue ya el kernel de volcado."""
@@ -6105,11 +6111,11 @@ class Keeper:
         from arx.modules import kdumpid
         if event.get("pid") is not None and event.get("unit") not in ("", *kdumpid.UNITS):
             return False
+        if waited >= KDUMP_RELOAD_S:
+            return False
         kd = self.__dict__.get("kd")
         if kd is not None and kd.waiting is not None:
             return True
-        if waited >= KDUMP_RELOAD_S:
-            return False
         got = sdbus.show_many(kdumpid.UNITS, ("ActiveState",)) or {}
         return any((v or {}).get("ActiveState") in ("activating", "deactivating", "reloading") for v in got.values())
 
@@ -12317,8 +12323,8 @@ def register(sub) -> None:
     pm.add_argument("action", nargs="?", default="status", choices=["status", "unlock", "lock", "signed", "guard"])
     pm.add_argument("value", nargs="?", help=tr("signed: auto|on|off · guard: enforce|observe|off"))
     pm.add_argument("--minutes", type=int, default=10)
-    pm.add_argument("--kdump", action="store_true", help=tr("with unlock: accept the crash initramfs and the kdump "
-                                                            "configuration there are now"))
+    pm.add_argument("--kdump", action="store_true", help=tr("with unlock: accept the crash initramfs, the kdump "
+                                                            "configuration and its packages as they are now"))
     pm.add_argument("--keep-kexec", action="store_true", help=tr("with unlock: a kernel loaded for kexec stays loaded "
                                                                  "when the window closes"))
     pu =s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))

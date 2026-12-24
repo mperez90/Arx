@@ -1318,9 +1318,9 @@ def kdump_why(code: str | None, what: str = "") -> str | None:
     """Por qué no se dio por bueno el kdump de la distribución (los códigos de kdumpid)."""
     texts = {
         "turn": tr("the crash kernel of this boot had already been loaded; changing it takes a window"),
-        "pending": tr("its packages have just changed; Arx checks them against the distribution's signature and then "
-                      "restarts its service"),
-        "unsigned": tr("Arx could not verify these packages against the distribution's signature: {what}", what=what),
+        "pending": tr("it runs packages that have just changed; Arx checks them against the distribution's signature and "
+                      "then restarts its service"),
+        "unsigned": tr("these packages are neither the ones the distribution signed nor accepted: {what}", what=what),
         "late": tr("Arx could not finish checking it in time"),
         "gone": tr("it ended before Arx finished checking it"),
         "traced": tr("another process was attached to it"),
@@ -1390,7 +1390,7 @@ def _kexec_finding(e: dict, who: str) -> dict:
             tr("there is none loaded now: if the server panics it will not save a dump")
         changed = e.get("why_not") in ("initrd", "kernel_changed")
         accept = tr(". If that change is yours, add --kdump to accept the files there are now") \
-            if e.get("why_not") in ("initrd", "conf", "state") else ""
+            if e.get("why_not") in ("initrd", "conf", "state", "unsigned") else ""
         return {"sev": "crit" if changed else "info" if e.get("why_not") == "pending" else "high",
                 "kind": "kernel_code_denied", "target": target,
                 "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}", who=who,

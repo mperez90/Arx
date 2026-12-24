@@ -34,7 +34,7 @@ EXE = (8, 77)
 
 def link(pid, ppid, exe, argv, script=None, **kw):
     return {"pid": pid, "ppid": ppid, "start": pid * 10, "exe": exe, "id": EXE if exe.endswith("kexec") else (8, pid),
-            "argv": argv, "script": script, "ns": 1, "ses": None, "env": None, "path": [], **kw}
+            "argv": argv, "script": script, "ns": 1, "ses": None, "env": None, "parts": None, "path": [], **kw}
 
 
 def boot_chain(**kexec):
@@ -96,6 +96,42 @@ class Case(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         return p
+
+
+class Dpkg:
+    """Lo instalado en un servidor dpkg y lo que Arx selló de ello (pkgseal). Cada fichero es de un paquete con su nombre,
+    salvo los de `files`."""
+
+    def __init__(self, case, files=()):
+        from arx.modules import aptchain, pkgdb, pkgseal
+        self.files, self.have, self.recs, self.valid, self.busy = dict(files), {}, {}, True, None
+        case.patch(pkgdb, "backend", lambda: "dpkg")
+        case.patch(pkgdb, "owners", lambda paths: {p: self.owner(p) for p in paths})
+        case.patch(pkgseal, "dpkg_busy", lambda: self.busy)
+        case.patch(pkgseal, "_judged", lambda p: (self.recs.get(p) if self.valid else None, self.valid))
+        case.patch(pkgseal, "_status_for", lambda p: {"name": p, "arch": "amd64", "version": self.have[p][0]}
+                   if self.have.get(p, ("",))[0] else None)
+        case.patch(aptchain, "installed_md5sums", lambda name, arch: (self.have[name][1], ""))
+
+    def owner(self, path):
+        pkg = self.files.get(path, os.path.basename(path))
+        if pkg and pkg not in self.have:
+            self.install(pkg, "1", "signed")
+        return pkg
+
+    def install(self, pkg, version, lvl=None, data=None):
+        """Lo que deja dpkg, y con `lvl` lo que Arx dice después (sin él, aún no lo ha mirado)."""
+        self.have[pkg] = (version, data or f"{pkg} {version}".encode())
+        if lvl:
+            self.judge(pkg, lvl)
+
+    def judge(self, pkg, lvl, **bad):
+        from arx.modules import pkgseal
+        version, data = self.have[pkg]
+        self.recs[pkg] = {"ver": version, "md5": pkgseal._digest(data), "lvl": lvl, **({"bad": bad} if bad else {})}
+
+    def now(self, pkg):
+        return kd.ids_of([pkg])[pkg]
 
 
 class Command(Case):
@@ -169,6 +205,25 @@ class Command(Case):
             self.assertEqual(kd.script_of(exe, argv, "/w"), want, argv)
 
 
+class Link(Case):
+    def test_its_environment(self):
+        from arx.modules import opwrites
+        self.patch(kd, "_stat", lambda pid: (1, 5))
+        self.patch(kd, "_exe_id", lambda pid: EXE)
+        self.patch(kd.os, "readlink", lambda p: "/usr/bin/dash" if p.endswith("exe") else "/")
+        self.patch(kd.os, "stat", lambda p: mock.Mock(st_ino=1))
+        self.patch(opwrites, "audit_ids", lambda pid: None)
+        for env, want in (("PATH=/usr/bin:/opt/x\0HOME=/", (None, None, ["/opt/x"])),
+                          ("LANG=C\0LD_AUDIT=/x", ("LD_AUDIT", None, [])), ("BASH_ENV=/x", ("BASH_ENV", None, [])),
+                          ("dracutbasedir=/x", (None, "dracutbasedir", [])), ("CONFDIR=/x", (None, "CONFDIR", [])),
+                          ("MY_CONFDIR=/x\0NOTE=dracutbasedir=/x", (None, None, []))):
+            env += "\0PATH=/usr/sbin:/usr/bin/\0" if "PATH" not in env else "\0"
+            self.patch(kd, "_raw", lambda p, n=0, env=env: env.encode() if p.endswith("environ") else b"/bin/sh\0/a\0")
+            got = kd._link(9)
+            self.assertEqual((got["env"], got["parts"], got["path"]), want, env)
+            self.assertEqual((got["script"], got["argv"], got["ns"]), ("/a", ["/bin/sh", "/a"], 1))
+
+
 class Judged(Case):
     """Todo lo que tiene que cumplir el kexec que espera."""
 
@@ -205,6 +260,10 @@ class Judged(Case):
         self.patch(kd.Watch, "_text", staticmethod(lambda p: self.texts.get(p, "")))
         self.patch(sdbus, "show", lambda unit, props, **k: self.units.get(unit))
         self.patch(b, "kernel_dev_of", lambda fd, dev=None: 5)
+        self.dpkg = Dpkg(self, {**dict.fromkeys(("/usr/sbin/kexec", "/usr/bin/kexec"), "kexec-tools"), INIT: "kdump-tools",
+                                TOOL: "kdump-tools", FRAG: "kdump-tools", KERNEL: "linux-image"})
+        self.patch(kd, "loader_files", lambda: ["/usr/sbin/kexec", FRAG])
+        self.patch(kd.os.path, "exists", lambda p, _e=os.path.exists: p in ("/usr/sbin/kexec", FRAG) or _e(p))
 
     def judge(self):
         leases: list = []
@@ -252,62 +311,181 @@ class Judged(Case):
         self.assertTrue(self.judge()["window"])
         self.assertIsNone(self.w.waiting)
 
-    def test_another_one_needs_the_distributions_new_packages(self):
-        """Otra versión que la de la última carga, y comprobada con la firma de la distribución."""
-        ed, sig = {"kdump-tools": "1", "kexec-tools": "1"}, [True]
-        self.patch(kd, "edition", lambda: ed)
-        self.patch(kd, "signed", lambda pkgs: sig[0])
-        first = self.judge()["mark"]
-        self.gate.mark, self.gate.turn = first, False
-        self.initrd.write_bytes(b"the new one")
+    def again(self, data=b"the new one"):
+        """El servicio carga otro initramfs, generado por la herramienta, después de haber cargado ya."""
+        if self.gate.turn:
+            got = self.judge()
+            self.w._remember(got["ed"])
+            self.gate.mark, self.gate.turn = got["mark"], False
+        self.initrd.write_bytes(data)
         self.gate.box["known"][kd.digest(str(self.initrd))] = {"at": 2}
+
+    def test_another_one_needs_the_distributions_new_packages(self):
+        """Una versión más nueva que la de la última carga, y comprobada con la firma de la distribución."""
+        self.dpkg.install("kexec-tools", "2.0.20", "signed")
+        self.again()
+        first = self.gate.mark
         self.refused("turn")                                                 # los mismos paquetes
-        ed = {"kdump-tools": "2", "kexec-tools": "1"}
+        self.dpkg.install("kexec-tools", "2.0.9", "signed")                  # uno anterior, también firmado
+        self.refused("turn")
+        self.dpkg.install("kexec-tools", "2.0.21", "signed")
         got = self.judge()
         self.assertTrue(got["window"])
         self.assertNotEqual((got["mark"][:16], got["mark"][16:]), (first[:16], first[16:]))
         self.assertIsNone(self.w.waiting)
-        sig[0] = False
-        self.refused("unsigned", "kdump-tools kexec-tools")
-        self.assertIsNone(self.w.waiting)
-        for ed, sig[0] in ((ed, None), (None, True)):                        # sin comprobar aún; dpkg a medias
-            self.w.waiting = None
-            self.refused("pending")
-            self.assertEqual((self.w.waiting["unit"], self.w.waiting["pid"]), (UNIT, 30))
-        for self.gate.mark in (None, first[:16] + bytes(16)):                # no se sabe con qué se cargó
+        for lvl in ("tofu", "accepted"):                                     # vale para cargar, no para otra más
+            self.dpkg.install("kexec-tools", "2.0.21", lvl)
+            self.refused("unsigned", "kexec-tools")
+        self.dpkg.busy = "updates"                                           # dpkg a medias: aún no se sabe
+        self.refused("pending")
+        self.assertEqual((self.w.waiting["unit"], self.w.waiting["pid"], self.w.waiting["pkgs"]),
+                         (UNIT, 30, ["kdump-tools", "kexec-tools"]))
+        for self.gate.mark in (None, first[:16] + bytes(16), first[:16] + b"x" * 16):    # no se sabe con qué se cargó
             self.w.waiting = None
             self.refused("turn")
             self.assertIsNone(self.w.waiting)
 
-    def following(self, ed, good, ago=0.0):
-        self.gate.restarted, self.gate.unproven = [], []
-        self.w.waiting = {"unit": UNIT, "pid": 30, "at": time.monotonic() - ago}
-        with mock.patch.object(kd, "edition", lambda: ed), mock.patch.object(kd, "signed", lambda pkgs: good):
-            self.w._follow()
-            self.w._follow()                                                 # una sola vez
+    def test_what_it_runs_is_the_distributions(self):
+        """También al arrancar y también si es lo mismo de antes: cada programa, biblioteca y fichero que usa."""
+        for turn in (True, False):
+            self.gate.turn = turn
+            for pkg in ("kexec-tools", "kdump-tools", "libc.so.6", "dash", "linux-image"):
+                with self.subTest(pkg=pkg, turn=turn):
+                    was = self.dpkg.have[pkg][0] if pkg in self.dpkg.have else "1"
+                    self.dpkg.install(pkg, was, "signed")
+                    self.gate.mark = self.judge()["mark"] if turn else self.gate.mark
+                    self.dpkg.install(pkg, "9")                              # aún sin mirar, con dpkg a medias o no
+                    for self.dpkg.busy in (None, "lock"):
+                        self.w.waiting = None
+                        self.refused("pending")
+                        self.assertIn(pkg, self.w.waiting["pkgs"])
+                    self.dpkg.busy = self.w.waiting = None
+                    self.dpkg.install(pkg, was, data=b"another manifest")    # dice ser la misma versión
+                    self.refused("pending")
+                    self.dpkg.judge(pkg, "signed", kind="tamper", md5=self.dpkg.now(pkg).split()[1])
+                    self.w.waiting = None
+                    for lvl in ("local", "mismatch"):
+                        self.dpkg.install(pkg, "9", lvl)
+                        self.refused("unsigned", pkg)
+                    self.assertIsNone(self.w.waiting)
+                    self.gate.window = ("ana", 1000, 7)                      # en su ventana, lo que quiera cargar
+                    self.judge()
+                    self.gate.window = None
+                    self.dpkg.install(pkg, was, "signed")
+        self.dpkg.valid = False                                              # un sello reescrito no dice nada
+        self.refused("unsigned")
+
+    def test_an_account_accepts_a_package_of_ones_own(self):
+        self.dpkg.install("kexec-tools", "9", "local")
+        self.dpkg.install("libc.so.6", "9", "local")
+        self.refused("unsigned", "kexec-tools libc.so.6")
+        with mock.patch.object(kd.Watch, "current_initrds", lambda w: {}):
+            self.w.accept()
+        self.judge()
+        self.assertEqual(self.w.refused_pkgs, set())
+        self.dpkg.install("libc.so.6", "10", "local")                        # ese, no el siguiente
+        self.refused("unsigned", "libc.so.6")
+
+    def test_an_initramfs_made_with_packages_not_checked_yet(self):
+        sha = kd.digest(str(self.initrd))
+        self.dpkg.install("dracut", "2")
+        made = {"dracut": self.dpkg.now("dracut")}
+        self.gate.box["known"][sha] = {"at": 1, "pkgs": made}
+        self.refused("pending")
+        self.assertEqual(self.w.waiting["fixed"], made)
+        self.w._settle_known()
+        self.assertEqual(self.gate.box["known"][sha], {"at": 1, "pkgs": made})
+        self.dpkg.judge("dracut", "signed")
+        self.judge()
+        self.w._settle_known()
+        self.assertEqual(self.gate.box["known"][sha], {"at": 1})
+        self.gate.box["known"][sha] = {"at": 1, "pkgs": made}
+        self.dpkg.judge("dracut", "local")
+        self.refused("unsigned", "dracut")
+        self.w._settle_known()
+        self.assertEqual(self.gate.box["known"], {})
+        self.refused("initrd")
+
+    def test_a_date_or_a_package_of_ones_own_is_not_an_update(self):
+        unit = self.d / UNIT
+        unit.write_text("[Unit]\n")
+        self.dpkg.files[str(unit)] = "kdump-tools"
+        self.patch(kd, "loader_files", lambda: ["/usr/sbin/kexec", str(unit)])
+        self.again()
+        for when in (0, time.time(), time.time() + 86400):
+            os.utime(unit, (when, when))
+            self.refused("turn")
+        unit.write_text("[Unit]\n")
+        self.refused("turn")
+        for lvl in ("local", "mismatch"):                    # suyo, o que dice ser el de la distribución
+            self.dpkg.install("kdump-tools", "9.9", lvl)
+            self.refused("unsigned", "kdump-tools")
+        self.assertIsNone(self.w.waiting)
+        self.dpkg.install("kdump-tools", "9.10")             # sin juzgar aún
+        self.refused("pending")
+        self.dpkg.judge("kdump-tools", "signed")
+        self.assertTrue(self.judge()["window"])
+
+    def following(self, ago=0.0, fixed=None, busy=None):
+        self.gate.restarted, self.gate.unproven, self.dpkg.busy = [], [], busy
+        self.w.waiting = {"unit": UNIT, "pid": 30, "at": time.monotonic() - ago, "pkgs": ["kdump-tools", "kexec-tools"],
+                          "fixed": fixed or {}}
+        self.w._follow()
+        self.w._follow()                                     # una sola vez
         return self.gate.restarted, self.gate.unproven, self.w.waiting is None
 
     def test_its_service_restarts_when_the_packages_are_known(self):
-        new = {"kexec-tools": "2", "kdump-tools": "2"}
-        self.assertEqual(self.following(new, True), ([UNIT], [], True))
-        self.assertEqual(self.following(new, None), ([], [], False))
-        self.assertEqual(self.following(None, True), ([], [], False))
-        told = [(UNIT, 30, "kdump-tools kexec-tools")]
-        self.assertEqual(self.following(new, False), ([], told, True))
-        self.assertEqual(self.following(new, None, kd.PROVE_S + 1), ([], told, True))
-        self.assertEqual(self.following(None, True, kd.PROVE_S + 1), ([], [(UNIT, 30, "")], True))
+        self.dpkg.install("kdump-tools", "2", "signed")
+        self.dpkg.install("kexec-tools", "2", "signed")
+        self.assertEqual(self.following(), ([UNIT], [], True))
+        self.assertEqual(self.following(busy="lock"), ([], [], False))
+        self.assertEqual(self.following(busy="lock", ago=kd.PROVE_S + 1), ([], [(UNIT, 30, "kdump-tools kexec-tools")], True))
+        self.dpkg.install("dracut", "2")
+        made = {"dracut": self.dpkg.now("dracut")}
+        self.assertEqual(self.following(fixed=made), ([], [], False))
+        self.assertEqual(self.following(fixed=made, ago=kd.PROVE_S + 1), ([], [(UNIT, 30, "dracut")], True))
+        self.dpkg.judge("dracut", "local")
+        self.assertEqual(self.following(fixed=made), ([], [(UNIT, 30, "dracut")], True))
+        self.dpkg.install("kexec-tools", "3")
+        self.assertEqual(self.following(), ([], [], False))
+        told = [(UNIT, 30, "kexec-tools")]
+        self.assertEqual(self.following(ago=kd.PROVE_S + 1), ([], told, True))
+        self.dpkg.judge("kexec-tools", "local")
+        self.assertEqual(self.following(), ([], told, True))
+        self.gate.box["pkgs"] = {"kexec-tools": self.dpkg.now("kexec-tools")}
+        self.assertEqual(self.following(), ([UNIT], [], True))
+        self.gate.box = None                                 # el estado sin comprobar aún
+        self.assertEqual(self.following(), ([], [], False))
 
     def test_with_which_version_it_was_loaded(self):
-        ed = {"kexec-tools": "2"}
-        self.patch(kd, "edition", lambda: ed)
+        ed = {"kexec-tools": "1", "kdump-tools": "1"}
+        for p in ("/usr/sbin/kexec", FRAG):
+            self.dpkg.owner(p)
         for mark, want in ((None, None), (bytes(32), bytes(16) + kd.edition_id(ed)), (b"c" * 16 + bytes(16),
                            b"c" * 16 + kd.edition_id(ed)), (b"c" * 32, b"c" * 32)):
             self.gate.mark = mark
             self.w._note_edition()
             self.assertEqual(self.gate.mark, want)
-        ed, self.gate.mark = None, bytes(32)
-        self.w._note_edition()
-        self.assertEqual((self.gate.mark, self.gate.done), (bytes(32), 2))
+        self.assertEqual(self.gate.box["eds"], {kd.edition_id(ed).hex(): ed})
+        for began, busy in ((self.w.began - kd.NOTE_S - 1, None), (self.w.began, "lock")):     # más tarde ya no se sabe
+            self.w.began, self.dpkg.busy, self.gate.mark = began, busy, bytes(32)
+            self.w._note_edition()
+            self.assertEqual((self.gate.mark, self.gate.done), (bytes(32), 2))
+
+    def test_the_same_one_while_dpkg_works_keeps_its_version(self):
+        self.gate.mark, self.gate.turn, self.dpkg.busy = self.judge()["mark"], False, "lock"
+        self.assertEqual(self.judge()["mark"], self.gate.mark)
+
+    def test_the_versions_it_remembers(self):
+        for n in range(kd.EDITIONS_MAX + 2):
+            self.w._remember({"kexec-tools": str(n)})
+            self.w._remember({"kexec-tools": str(n)})
+        self.assertEqual([e["kexec-tools"] for e in self.gate.box["eds"].values()],
+                         [str(n) for n in range(2, kd.EDITIONS_MAX + 2)])
+        for box in (None, False, {}):
+            self.gate.box = box
+            self.w._remember({"kexec-tools": "1"})
+            self.assertIs(self.gate.box, box)
 
     def test_who_runs_it(self):
         for seen in ([99, 0], [0, 99]):                                     # al empezar a mirarlo, o al terminar
@@ -462,11 +640,15 @@ class Generated(Case):
         self.patch(kd.os, "stat", lambda p, _s=os.stat, **k: mock.Mock(st_ino=1) if str(p) == "/proc/1/ns/mnt"
                    else _s(p, **k))
         self.patch(kd.Watch, "_unit_of", staticmethod(self.unit_of))
+        self.patch(kd.Watch, "_text", staticmethod(lambda p: {
+            "/kdump.service": "ExecStart=/usr/bin/kdumpctl start\nExecReload=/usr/bin/kdumpctl reload\n"}[p]))
+        self.dpkg = Dpkg(self)
 
     @staticmethod
     def unit_of(links):
         if links[-1]["exe"] != "/usr/bin/bash" or links[-1]["script"] != "/usr/bin/kdumpctl":
             raise kd.Refused("unit", links[-1]["exe"])
+        return "kdump.service", "/kdump.service"
 
     def by_unit(self):
         return [link(5, 4, "/usr/bin/cp", ["cp", "a", "b"]),
@@ -504,7 +686,7 @@ class Generated(Case):
         self.assertEqual(self.ok([link(5, 1, "/usr/bin/cp", ["cp", "a", "b"])]), "script")
 
     def test_with_nothing_changed(self):
-        for path in ("/usr/bin/cp", "/usr/bin/dracut", "/usr/sbin/mkdumprd"):
+        for path in ("/usr/bin/cp", "/usr/bin/dracut", "/usr/sbin/mkdumprd", "/usr/bin/kdumpctl"):
             self.unpacked = {path}
             self.assertEqual(self.ok(self.by_unit()), "script")
         self.unpacked = {"/usr/bin/dpkg"}
@@ -516,10 +698,37 @@ class Generated(Case):
             links = self.by_unit()
             links[1].update(bad)
             self.assertEqual(self.ok(links), "env")
+        for i, bad, why in ((3, {"parts": "dracutbasedir"}, "env"), (2, {"parts": "dracutbasedir"}, "env"),
+                            (0, {"parts": "dracutbasedir"}, True), (3, {"env": "LD_AUDIT"}, "env"), (3, {"ns": 2}, "env"),
+                            (3, {"argv": ["/bin/bash", "/usr/bin/kdumpctl", "rebuild"]}, "unitfile"),
+                            (2, {"argv": ["/bin/bash", "/usr/sbin/mkdumprd", "--include", "/a", "/b"]}, "option")):
+            links = self.by_unit()
+            links[i].update(bad)
+            self.assertEqual(self.ok(links), why)
+        links = self.by_unit()
+        links[2]["argv"] = ["/bin/bash", "/usr/sbin/mkdumprd", "-f", "/boot/initramfs-6kdump.img", "6"]
+        self.assertIs(self.ok(links), True)
         self.changed = {"/usr/lib/dracut/modules.d/99x/run.sh": "d"}
         self.assertEqual(self.ok(self.by_unit()), "conf")
         self.gate.box["conf"] = dict(self.changed)
         self.assertIs(self.ok(self.by_unit()), True)
+
+    def test_with_the_distributions_packages(self):
+        self.assertEqual(self.w.generated(self.by_dpkg(), self.gate.box), {})
+        for links, pkgs in ((self.by_unit(), ("cp", "dracut", "kdumpctl")), (self.by_dpkg(), ("gzip", "dash", "dpkg"))):
+            for pkg in pkgs:
+                self.dpkg.install(pkg, "2")
+                self.assertEqual(self.w.generated(links, self.gate.box), {pkg: self.dpkg.now(pkg)})
+                self.dpkg.judge(pkg, "local")
+                self.assertEqual(self.ok(links), "unsigned")
+                self.gate.box["pkgs"] = {pkg: self.dpkg.now(pkg)}
+                self.assertIs(self.ok(links), True)
+                self.gate.box["pkgs"] = {}
+                self.dpkg.judge(pkg, "signed")
+        self.dpkg.install("dracut", "3", "local")
+        self.gate.window = ("ana", 1000, 7)                                        # el de la ventana, con lo suyo
+        self.assertEqual(self.w.generated(self.by_hand(), self.gate.box), {})
+        self.assertEqual(self.ok(self.by_unit()), "unsigned")
 
     def written(self, nth=1, links=None, lease=True):
         p = self.d / "initrd.img-x"
@@ -550,6 +759,12 @@ class Generated(Case):
 
     def test_its_digest_is_sealed(self):
         self.assertTrue(self.written())
+
+    def test_what_is_still_being_checked_goes_with_it(self):
+        self.dpkg.install("dracut", "2")
+        self.assertTrue(self.written())
+        entry, = self.gate.box["known"].values()
+        self.assertEqual(entry["pkgs"], {"dracut": self.dpkg.now("dracut")})
 
     def test_not_if_someone_else_wrote_after(self):
         self.assertFalse(self.written(nth=0))
@@ -594,6 +809,7 @@ class Generated(Case):
         self.w._adopt_first()
         self.assertEqual(self.gate.box["known"]["sha"]["path"], "/boot/i")
         self.assertEqual(self.gate.events[0]["how"], "first")
+        self.assertIn("sh", self.gate.box["pkgs"])
         self.w._adopt_first()
         self.assertEqual(len(self.gate.events), 1)
         for box in (None, False):                                       # sin poder comprobar el estado, no se avala nada
@@ -769,8 +985,12 @@ class Keeper(Case):
         k = self.keeper()
         k.kdump_done(b"c" * 32)
         self.assertEqual(k.kdump_mark(), b"c" * 32)                         # sin conjunto, lo que recuerda
-        k.kdump_done()
-        self.assertEqual(k.kdump_mark(), bytes(32))
+        k.kdump_done()                                                      # sin ver qué era: lo apuntado se queda
+        self.assertEqual(k.kdump_mark(), b"c" * 32)
+        for sec in (None, self.secrets()):
+            k = self.keeper(sec=sec)
+            k.kdump_done()
+            self.assertEqual(k.kdump_mark(), bytes(32))
         broken = mock.Mock(anchors=mock.Mock(side_effect=OSError(1, "x")))
         self.assertIsNone(self.keeper(sec=broken, kdump_last=b"c" * 32).kdump_mark())
 
@@ -942,7 +1162,10 @@ class Keeper(Case):
         for seen in ({"pid": 40, "unit": None, "session_uid": 1000}, {"pid": 40, "unit": "cron.service"}):
             for kd_ in (None, mock.Mock(waiting={"unit": UNIT})):
                 self.assertEqual(len(self.gone(busy, seen=seen, unit="activating", kd_=kd_)), 1)
-        self.assertEqual(self.gone(busy, seen=who, kd_=mock.Mock(waiting={"unit": UNIT}), step=9999.0), [])
+        for seen in (who, None):
+            waits = mock.Mock(waiting={"unit": UNIT})
+            self.assertEqual(self.gone(busy, seen=seen, kd_=waits), [])
+            self.assertEqual(len(self.gone(busy, seen=seen, kd_=waits, step=selfprotect.KDUMP_RELOAD_S)), 1)
         self.assertEqual(len(self.gone(busy, seen=who, kd_=mock.Mock(waiting=None))), 1)
 
     def test_what_the_gate_adds_to_what_the_kernel_saw(self):
@@ -1141,37 +1364,29 @@ class Packages(Case):
 
     def setUp(self):
         super().setUp()
-        from arx.modules import pkgdb, pkgseal
-        self.backend, self.busy = "dpkg", None
-        self.unit = self.d / UNIT
-        self.unit.write_text("[Unit]\n")
-        self.status = {"kdump-tools": "1.10", "kexec-tools": "2.0"}
-        self.origins = {"kdump-tools": "signed", "kexec-tools": "launchpad"}
-        self.owned = {str(self.unit): "kdump-tools", "/usr/sbin/kexec": "kexec-tools"}
-        self.patch(kd, "UNIT_DIRS", (str(self.d),))
-        self.patch(kd.os.path, "exists", lambda p: p in self.owned)
-        self.patch(pkgdb, "backend", lambda: self.backend)
-        self.patch(pkgdb, "owners", lambda paths: {p: self.owned.get(p) for p in paths})
-        self.patch(pkgseal, "dpkg_busy", lambda: self.busy)
-        self.patch(pkgseal, "_status_for", lambda p: {"version": self.status[p]} if p in self.status else None)
-        self.patch(pkgseal, "origin", lambda p: self.origins.get(p))
+        self.dpkg = Dpkg(self, {"/usr/sbin/kexec": "kexec-tools", FRAG: "kdump-tools", "/usr/bin/kdumpctl": None})
+        self.patch(kd.os.path, "exists", lambda p: p in self.dpkg.files)
+        self.patch(kd, "UNIT_DIRS", (os.path.dirname(FRAG),))
 
     def test_dpkg(self):
         from arx.modules import pkgdb, provenance
-        self.assertEqual(kd.edition(), self.status)
-        self.busy = "updates"
+        self.assertEqual(kd.edition(), {"kdump-tools": "1", "kexec-tools": "1"})
+        self.dpkg.busy = "updates"
         self.assertIsNone(kd.edition())                       # a medias, el estado puede decir aún la versión de antes
-        self.busy = None
-        del self.status["kexec-tools"]
+        self.dpkg.busy = None
+        self.dpkg.have["kexec-tools"] = (None, b"")
         self.assertIsNone(kd.edition())
         self.patch(pkgdb, "owners", mock.Mock(side_effect=provenance.NoAnswer("x")))
         self.assertIsNone(kd.edition())
 
     def test_rpm(self):
-        from arx.modules import provenance, rpmtrust
-        self.backend, self.busy = "rpm", "lock"
-        self.patch(rpmtrust, "_headers", lambda p: [mock.Mock(evr=lambda v=v: v) for v in ("2-1", "1-1")])
-        self.assertEqual(kd.edition(), {"kdump-tools": "1-1 2-1", "kexec-tools": "1-1 2-1"})
+        from arx.modules import pkgdb, provenance, rpmtrust
+        self.dpkg.busy = "lock"
+        self.patch(pkgdb, "backend", lambda: "rpm")
+        self.patch(rpmtrust, "_headers", lambda p: [mock.Mock(evr=lambda v=v: v) for v in ("2-9", "2-10", "1-1")])
+        self.assertEqual(kd.edition(), {"kdump-tools": "2-10", "kexec-tools": "2-10"})
+        self.assertEqual(kd.ids_of(["kexec-tools"]), {})
+        self.assertTrue(kd.newer({"a": "2-10"}, {"a": "2-9"}))
         asked = []
         for good in (True, False):
             self.patch(provenance, "signed_origin", lambda p, installed_only=False, good=good: asked.append(
@@ -1180,36 +1395,17 @@ class Packages(Case):
         self.assertEqual(asked[:2], [("a", True), ("b", True)])
 
     def test_signed(self):
-        self.assertIs(kd.signed(self.status), True)
-        for origin, want in ((None, None), ("local", False), ("mismatch", False)):
-            self.origins["kexec-tools"] = origin
-            self.assertIs(kd.signed(self.status), want)
-        self.origins["kdump-tools"] = None
-        self.assertIs(kd.signed(self.status), False)
+        from arx.modules import pkgseal
+        for origin, want in (("signed", True), ("launchpad", True), (None, False), ("local", False), ("mismatch", False)):
+            self.patch(pkgseal, "origin", lambda p, origin=origin: origin if p == "a" else "signed")
+            self.assertIs(kd.signed(["a", "b"]), want)
 
-    def test_a_date_or_a_package_of_ones_own_is_not_an_update(self):
-        w = kd.Watch(Gate())
-        w.gate.mark = b"c" * 16 + kd.edition_id(kd.edition())
-
-        def again():
-            ed = kd.edition()
-            with self.assertRaises(kd.Refused) as r:
-                w._again(UNIT, 30, b"n" * 16 + kd.edition_id(ed), ed)
-            return r.exception.code
-        for when in (0, time.time(), time.time() + 86400):
-            os.utime(self.unit, (when, when))
-            self.assertEqual(again(), "turn")
-        self.unit.write_text("[Unit]\n")
-        self.assertEqual(again(), "turn")
-        self.status["kdump-tools"] = "9.9"                    # con otra versión: suya, o que dice ser la de la distribución
-        for origin in ("local", "mismatch"):
-            self.origins["kdump-tools"] = origin
-            self.assertEqual(again(), "unsigned")
-        self.assertIsNone(w.waiting)
-        self.origins["kdump-tools"] = None                    # sin juzgar aún
-        self.assertEqual(again(), "pending")
-        self.origins["kdump-tools"] = "signed"
-        w._again(UNIT, 30, b"n" * 16 + kd.edition_id(kd.edition()), kd.edition())
+    def test_newer(self):
+        for now, was, want in (({"a": "2"}, {"a": "1"}, True), ({"a": "1"}, {"a": "1"}, False),
+                               ({"a": "1:1"}, {"a": "9"}, True), ({"a": "2~rc1"}, {"a": "2"}, False),
+                               ({"a": "2", "b": "1"}, {"a": "1", "b": "2"}, False),
+                               ({"a": "1", "b": "1"}, {"a": "1"}, True), ({"a": "1"}, {"a": "1", "b": "1"}, False)):
+            self.assertIs(kd.newer(now, was), want, (now, was))
 
 
 class Files(Case):

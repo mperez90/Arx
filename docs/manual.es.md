@@ -3779,15 +3779,15 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
    `sudo systemctl kexec`. Un reinicio normal y `systemctl soft-reboot` no piden nada. Si al cerrarse la ventana queda
    cargado un núcleo para kexec que no estaba antes, Arx lo descarga y te lo dice; con `--keep-kexec` lo deja.
 
-   **El kdump de tu distribución sigue funcionando.** Arx reconoce al arrancar el núcleo de volcado que carga su servicio:
-   por el programa, la unidad y el núcleo de sus paquetes, y por el initramfs que generó su propia herramienta. Lo deja
-   cargar y lo anota con la unidad, el programa y los ficheros. En el mismo arranque puede cargar otra vez ese mismo, si
-   reinicias su servicio, y el que traiga una actualización de sus paquetes: Arx comprueba la firma de la distribución y,
-   si hace falta, reinicia él el servicio. Para cargar uno distinto, abre la ventana y después
-   `sudo systemctl restart kdump` (familia RHEL) o `kdump-tools` (Debian, Ubuntu). Si cambiaste su configuración o
-   generaste tú el initramfs fuera de una ventana, dalos por buenos al abrirla:
-   `sudo arx protect modules unlock --kdump`. Si no lo deja cargar, el aviso dice por qué, y
-   `sudo arx protect modules` dice en qué estado está.
+   **El kdump de tu distribución sigue funcionando.** Arx reconoce al arrancar el núcleo de volcado que carga su
+   servicio: por el programa, la unidad y el núcleo de sus paquetes, y por el initramfs que generó su propia
+   herramienta. Lo deja cargar y lo anota con la unidad, el programa y los ficheros. En el mismo arranque puede cargar
+   otra vez ese mismo, si reinicias su servicio, y el que traiga una actualización de sus paquetes: Arx comprueba la
+   firma de la distribución y, si hace falta, reinicia él el servicio. Para cargar uno distinto, abre la ventana y
+   después `sudo systemctl restart kdump` (familia RHEL) o `kdump-tools` (Debian, Ubuntu). Si cambiaste su
+   configuración, generaste tú el initramfs fuera de una ventana, o usas un kexec o un núcleo que no firma tu
+   distribución, dalos por buenos al abrirla: `sudo arx protect modules unlock --kdump`. Si no lo deja cargar, el aviso
+   dice por qué, y `sudo arx protect modules` dice en qué estado está.
 
    En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
    kexec hasta el próximo arranque, donde nada lo usa.
