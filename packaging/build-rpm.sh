@@ -119,7 +119,7 @@ install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50
 # versión, ahora. La quita el %post
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
 # la versión que había, para la línea del script post (el rpm no se la pasa)
-[ -x /usr/bin/arx ] && /usr/bin/arx --version 2>/dev/null | sed -n 's/^Arx //p' > /run/arx/pkg-old-version 2>/dev/null || :
+{ mkdir -p /run/arx && /usr/bin/arx --version | sed -n 's/^Arx //p' > /run/arx/pkg-old-version; } 2>/dev/null || :
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
@@ -342,8 +342,12 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
       /etc/audit/rules.d/50-arx.rules
     rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
     rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \\
-      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
-    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
+      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf /etc/systemd/system/arx.slice.d/60-arx-limits.conf \\
+      /etc/systemd/system/arx-maintenance.slice.d/60-arx-limits.conf /etc/systemd/system/arx.service.d/60-arx-proxy.conf
+    systemctl disable --now arx-learn.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/arx-learn.timer /etc/systemd/system/arx-learn.service
+    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \\
+      /etc/systemd/system/arx.slice.d /etc/systemd/system/arx-maintenance.slice.d 2>/dev/null || true
     rm -f /var/lib/arx/dns_early.json
     systemctl daemon-reload 2>/dev/null || true
   fi

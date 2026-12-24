@@ -1797,6 +1797,14 @@ def uninstall() -> int:
             os.unlink(selfprotect.dropin_limits(unit))
         except OSError:
             pass
+    # y los de sus slices, y el drop-in de su proxy: sin ellos, sus directorios vacíos tampoco quedan
+    for path in (PROXY_DROPIN, *(os.path.join(f"{s}.d", selfprotect.LIMITS_DROPIN_NAME)
+                                 for s in (SLICE_PATH, MAINTENANCE_SLICE_PATH))):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    remove_auto_timer()   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
     for d in (*DROPIN_DIRS, *(() if keep_gate else (gate.UNIT_PATH + ".d",))):   # sin sus drop-ins, sus directorios
         try:                                                                       # vacíos tampoco quedan
             os.rmdir(d)

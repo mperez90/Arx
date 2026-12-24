@@ -294,7 +294,9 @@ rm -f /run/arx/package-transaction
 # 0.1.2: en una actualización de un Arx ya configurado, una línea (de qué versión a cuál) y lo que quede pendiente;
 # la guía de instalación, solo cuando aún no está configurado
 NEW=$(/usr/bin/arx --version 2>/dev/null | sed -n 's/^Arx //p')
-if [ -n "${2:-}" ] && [ -f /etc/arx/config.json ]; then
+if [ "$1" = abort-upgrade ] && [ -n "${2:-}" ]; then
+  echo "Arx stays at ${NEW:-?}: the change to $2 was undone."
+elif [ "$1" = configure ] && [ -n "${2:-}" ] && [ -f /etc/arx/config.json ]; then
   echo "Arx $2 -> ${NEW:-?}: updated."
   [ -f /etc/systemd/system/arx.service ] || echo "  pending: the 24/7 defense is not installed:  sudo arx service install"
 else
@@ -381,8 +383,12 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /etc/audit/rules.d/50-arx.rules
       rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
       rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \
-        /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
-      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
+        /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf /etc/systemd/system/arx.slice.d/60-arx-limits.conf \
+        /etc/systemd/system/arx-maintenance.slice.d/60-arx-limits.conf /etc/systemd/system/arx.service.d/60-arx-proxy.conf
+      systemctl disable --now arx-learn.timer 2>/dev/null || true
+      rm -f /etc/systemd/system/arx-learn.timer /etc/systemd/system/arx-learn.service
+      rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \
+        /etc/systemd/system/arx.slice.d /etc/systemd/system/arx-maintenance.slice.d 2>/dev/null || true
       rm -f /var/lib/arx/dns_early.json
       systemctl daemon-reload 2>/dev/null || true
     fi

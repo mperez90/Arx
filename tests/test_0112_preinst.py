@@ -659,14 +659,34 @@ class TheDebRemoval(_Scripts):
 
     def test_the_fallback_removes_them_once_stopped(self):
         self.put("uninstall.rc", "1")
-        r, _calls = self.run_script(deb_script("prerm"), "remove")
+        left = ("etc/systemd/system/arx.slice.d/60-arx-limits.conf",
+                "etc/systemd/system/arx-maintenance.slice.d/60-arx-limits.conf",
+                "etc/systemd/system/arx.service.d/60-arx-proxy.conf",
+                "etc/systemd/system/arx-learn.timer", "etc/systemd/system/arx-learn.service")
+        for rel in left:
+            os.makedirs(os.path.dirname(os.path.join(self.d, rel)), exist_ok=True)
+            with open(os.path.join(self.d, rel), "w") as f:
+                f.write("[Unit]\n")
+        r, calls = self.run_script(deb_script("prerm"), "remove")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.exists("etc/systemd/system/arx.service"))
+        for rel in left:                                   # nada que apunte después a un programa que ya no está
+            self.assertFalse(self.exists(rel), rel)
+        for rel in ("etc/systemd/system/arx.slice.d", "etc/systemd/system/arx-maintenance.slice.d"):
+            self.assertFalse(self.exists(rel), rel)
+        self.assertIn("disable --now arx-learn.timer", calls)
 
 
 class TheRpmUpgrade(_Scripts):
     def pre(self):
         return self.run_script(rpm_scriptlet("pre", "post"), "2")
+
+    def test_the_version_before_is_kept_even_without_run_arx(self):
+        if os.path.isdir(os.path.join(self.d, "run", "arx")):
+            os.rmdir(os.path.join(self.d, "run", "arx"))
+        r, _calls = self.pre()
+        self.assertNotIn("pkg-old-version", r.stderr)
+        self.assertTrue(self.exists("run/arx/pkg-old-version"))
 
     def test_what_arx_will_refuse_is_not_asked_and_nothing_changes(self):
         self.put("verdict.rc", "3")
@@ -746,6 +766,14 @@ class WhatThePackageSaysAtTheEnd(_Scripts):
 
     def postinst(self, *args):
         return self.run_script(deb_script("postinst"), *args)
+
+    def test_an_undone_change_does_not_say_updated(self):
+        os.makedirs(os.path.join(self.d, "etc", "arx"), exist_ok=True)
+        with open(os.path.join(self.d, "etc", "arx", "config.json"), "w") as f:
+            f.write("{}")
+        r, _calls = self.postinst("abort-upgrade", "0.1.1.1")
+        self.assertNotIn("updated", r.stdout)
+        self.assertIn("Arx stays at 0.1.3: the change to 0.1.1.1 was undone.", r.stdout)
 
     def test_an_upgrade_of_a_configured_arx_says_one_line(self):
         with open(os.path.join(self.d, "etc/arx/config.json"), "w") as f:
