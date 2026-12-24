@@ -388,6 +388,7 @@ class OrderlyRestart(StateDir):
         from arx import sdbus
         from arx.modules import selfprotect
         with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
                 mock.patch.object(sdbus, "show_many", lambda units, props: {"arx.service": {"ControlPID": "4242"}}):
             self.assertTrue(selfprotect._stop_post_of_guard(4242))
             self.assertFalse(selfprotect._stop_post_of_guard(999))          # otro proceso del mismo cgroup

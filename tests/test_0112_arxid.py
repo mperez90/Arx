@@ -440,6 +440,7 @@ class TheGuardianIntroducesItself(unittest.TestCase):
         sent, clock = [], [0.0]
         answers = iter(answers)
         with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx.service" if inside else "/x"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: sent.append(req) or next(answers)), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(selfprotect.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
