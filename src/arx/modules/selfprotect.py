@@ -11586,7 +11586,8 @@ def package_manager(proc: str = "/proc") -> int | None:
             names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
         if not names & set(PKG_TOOLS):
             continue
-        if any(re.search(r"(?:^|[/_\s])arx(?:[_.\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
+        # «arx:amd64»: apt le da a dpkg el paquete con su arquitectura (--remove, --purge)
+        if any(re.search(r"(?:^|[/_\s])arx(?:[_.:\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
             return int(p)
     return None
 

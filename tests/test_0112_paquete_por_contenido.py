@@ -69,5 +69,21 @@ class APackageIsKnownByWhatItSaysInside(unittest.TestCase):
         self.assertFalse(selfprotect.arx_package_file(p))
 
 
+class APackageManagerNamesArxsPackage(unittest.TestCase):
+    def manager(self, *argv):
+        proc = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, proc, True)
+        os.makedirs(os.path.join(proc, "42", "fd"))
+        with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
+            f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+        return selfprotect.package_manager(proc)
+
+    def test_with_its_architecture_as_apt_gives_it_to_dpkg(self):
+        for name in ("arx", "arx:amd64", "arx:all"):
+            self.assertEqual(self.manager("/usr/bin/dpkg", "--status-fd", "23", "--purge", name), 42, name)
+        for name in ("arxtools:amd64", "libarx:amd64", "notarx"):
+            self.assertIsNone(self.manager("/usr/bin/dpkg", "--status-fd", "23", "--purge", name), name)
+
+
 if __name__ == "__main__":
     unittest.main()
