@@ -2510,6 +2510,15 @@ def config_after_places(load=None, fallback=None):
 CREDENTIAL_KEYS = ("auth_word", "accounts_since")
 
 
+_config_before: dict = {"v": None}   # config.json justo antes de la última escritura de este proceso
+
+
+def config_before() -> dict | None:
+    """config.json tal como estaba justo antes de que este proceso lo escribiera la última vez (save_config)."""
+    v = _config_before["v"]
+    return dict(v) if isinstance(v, dict) else None
+
+
 def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
@@ -2523,6 +2532,7 @@ def save_config(d: dict) -> None:
         return not selfprotect.config_suspicious(read_json(path, {}), d)
     with write_lock_or("config", hardens):   # escribir y anunciarlo al gate (el observador de write_json), en orden
         before = read_json(path, {}) if path.exists() else {}
+        _config_before["v"] = before if isinstance(before, dict) else {}   # para anunciar qué cambió en las listas
         write_json(path, d)
         if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
             _copy_backup(path)

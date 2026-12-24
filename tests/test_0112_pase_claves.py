@@ -115,11 +115,13 @@ class TheOfficialSave(_Told):
 
 
 class TheTable(unittest.TestCase):
-    def test_longest_first(self):
-        self.assertEqual(selfprotect.op_keys("protect-off"), ("protect.",))
-        self.assertEqual(selfprotect.op_keys("protect-unlock"), ())
-        self.assertEqual(selfprotect.op_keys("ai-key-set-openai"), selfprotect.OP_KEYS["ai-key-set"])
-        self.assertIsNone(selfprotect.op_keys("networkish"))
+    def test_each_suborder_exactly(self):
+        self.assertEqual(selfprotect.op_keys("protect-off"), ("protect.enabled",))
+        self.assertIsNone(selfprotect.op_keys("protect-unlock"))
+        self.assertEqual(selfprotect.op_keys("ai-key-set-openai"), selfprotect.OP_KEYS["ai-key-set-"])
+        self.assertIsNone(selfprotect.op_keys("gate"))                  # ninguna entrada «madre»
+        self.assertIsNone(selfprotect.op_keys("gate-observe-x"))         # una exacta no vale con algo detrás
+        self.assertIsNone(selfprotect.op_keys("witness-nuevo"))          # una suborden sin entrada no avala nada
 
     def test_a_key_and_what_hangs_from_it(self):
         self.assertTrue(selfprotect._covered("network.participate", ("network",)))
@@ -133,13 +135,94 @@ class TheTable(unittest.TestCase):
         new = {"ip_response": "off", "network": {"participate": True}}
         self.assertEqual(selfprotect.config_outside_op("network-join", old, new), ["ip_response"])
         self.assertEqual(selfprotect.config_outside_op("setup", old, new), [])
-        self.assertEqual(sorted(selfprotect.config_outside_op("nada", old, new)), ["ip_response",
-                                                                                  "network.participate"])
+        self.assertEqual(selfprotect.config_outside_op("nada", old, new), ["ip_response", "network.participate"])
+
+    def test_a_suborder_does_not_vouch_the_other_keys_of_its_command(self):
+        """P1: arx gate observe (maintain) no avala una regla de gate.allow puesta a mano; witness deadman, un testigo."""
+        old = {"gate": {"mode": "prevent", "allow": [{"path": "/opt/x"}]}, "witness": {"targets": [{"url": "a"}]}}
+        new = {"gate": {"mode": "observe", "allow": [{"path": "/opt/x"}, {"path": "/tmp/*"}]},
+               "witness": {"targets": [{"url": "a"}, {"url": "c"}], "deadman_url": "https://ok.example"}}
+        self.assertIn("gate.allow", selfprotect.config_outside_op("gate-observe", old, new))
+        self.assertNotIn("gate.mode", selfprotect.config_outside_op("gate-observe", old, new))
+        self.assertIn("witness.targets", selfprotect.config_outside_op("witness-deadman", old, new))
+
+
+class AListTakesOnlyWhatTheCommandSaidItChanges(unittest.TestCase):
+    OLD = {"witness": {"targets": [{"url": "a"}]}}
+
+    def test_what_was_added_by_the_command(self):
+        new = {"witness": {"targets": [{"url": "a"}, {"url": "b"}]}}
+        ch = {"lists": {"witness.targets": {"add": [{"url": "b"}], "remove": []}}}
+        self.assertEqual(selfprotect.config_outside_op("witness-add", self.OLD, new, ch), [])
+
+    def test_without_saying_it_a_list_is_not_taken(self):
+        new = {"witness": {"targets": [{"url": "a"}, {"url": "b"}]}}
+        self.assertEqual(selfprotect.config_outside_op("witness-add", self.OLD, new), ["witness.targets"])
+
+    def test_what_was_on_disk_by_hand_is_extra(self):
+        """P2: el testigo B puesto a mano antes no entra con el pase de «witness add A»."""
+        new = {"witness": {"targets": [{"url": "a"}, {"url": "c"}, {"url": "b"}]}}
+        ch = {"lists": {"witness.targets": {"add": [{"url": "b"}], "remove": []}}}
+        got = selfprotect.config_outside_extra("witness-add", self.OLD, new, ch)
+        self.assertEqual(got, {"witness.targets": [{"url": "c"}]})
+
+    def test_removing_and_reordering(self):
+        new = {"witness": {"targets": []}}
+        ch = {"lists": {"witness.targets": {"add": [], "remove": [{"url": "a"}]}}}
+        self.assertEqual(selfprotect.config_outside_op("witness-remove", self.OLD, new, ch), [])
+        old = {"fallback_order": ["kimi", "openai"]}
+        new = {"fallback_order": ["openai", "kimi"]}
+        ch = {"lists": {"fallback_order": {"add": [], "remove": [], "order": ["openai", "kimi"]}}}
+        self.assertEqual(selfprotect.config_outside_op("ai-key-set-openai", old, new, ch), [])
+
+    def test_the_command_says_what_it_changed_from_what_it_found(self):
+        before = {"witness": {"targets": [{"url": "b"}]}}                  # lo que había (b, a mano)
+        after = {"witness": {"targets": [{"url": "b"}, {"url": "a"}]}}
+        self.assertEqual(accounts.list_changes(before, after),
+                         {"witness.targets": {"add": [{"url": "a"}], "remove": []}})
+        self.assertEqual(accounts.list_changes(after, before),
+                         {"witness.targets": {"add": [], "remove": [{"url": "a"}]}})
+        self.assertEqual(accounts.list_changes({"o": [1, 2]}, {"o": [2, 1]}),
+                         {"o": {"add": [], "remove": [], "order": [2, 1]}})
+        self.assertEqual(accounts.list_changes(before, before), {})
+
+
+class AListWithAHandMadeItem(_Told):
+    B = {"url": "https://atacante.example", "pin": "c"}
+    A = {"url": "https://oficial.example", "pin": "b"}
+
+    def test_the_command_is_refused_and_says_what_is_extra(self):
+        self.by_hand(witness={"targets": [self.B]})                       # a mano, sin pase
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="witness add"))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.by_hand(witness={"targets": [self.B, self.A]})
+        r = accounts.last_announced("config") or {}
+        self.assertEqual((r.get("extra") or {}).get("witness.targets"), [self.B])
+        self.assertNotIn("witness", config.load_config())                 # ni A ni B: la orden no se toma
+        self.assertIn("atacante.example", err.getvalue())
+        self.assertIn("arx protect adopt", err.getvalue())
+
+    def test_without_it_the_command_is_taken(self):
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="witness add"))
+        self.by_hand(witness={"targets": [self.A]})
+        self.assertEqual(config.load_config()["witness"]["targets"], [self.A])
+
+    def test_official_save_puts_it_back_and_says_why(self):
+        self.by_hand(witness={"targets": [self.B]})
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="witness add"))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            ok, _why = config_cli.official_save({**config.load_config_disk(), "witness": {"targets": [self.B, self.A]}},
+                                                "witness add", asked=True)
+        self.assertFalse(ok)
+        self.assertEqual(config.load_config_disk()["witness"]["targets"], [self.B])   # lo de antes, tal cual
+        self.assertIn("atacante.example", err.getvalue())
 
 
 # ── la guardiana: cada acción de pase del código está en la tabla ─────────────────────────────────────────────────
 AUTH = {"authorize": 1, "authorize_creds": 1, "official_save": 1}
-# acciones que se arman en tiempo de ejecución, con la forma que tienen
+# acciones que se arman en tiempo de ejecución, con lo fijo que tienen (como una f-string)
 DYNAMIC = {"modules/selfprotect.py:limits_cmd": "protect limits"}
 
 
@@ -178,7 +261,8 @@ def _static(node, fn):
 
 def _actions():
     """{acción: [sitios]} de cada llamada a authorize, authorize_creds, official_save y sus envoltorios (por módulo: una
-    función que pasa su parámetro como acción, con su valor por omisión); y los sitios que no se pueden leer."""
+    función que pasa su parámetro como acción, con su valor por omisión cuando una llamada no la da); y los sitios que
+    no se pueden leer."""
     found, unread = {}, []
     for path in sorted(glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True)):
         rel = os.path.relpath(path, SRC)
@@ -200,7 +284,7 @@ def _actions():
                         i = params.index(arg.id)
                         off = len(params) - len(fn.args.defaults)
                         d = fn.args.defaults[i - off] if i >= off else None
-                        wrappers[fn.name] = (i, d.value if isinstance(d, ast.Constant) else None)
+                        wrappers[fn.name] = (i, d.value if isinstance(d, ast.Constant) else None, arg.id)
         for fn in fns:
             if fn.name in AUTH:
                 continue
@@ -213,13 +297,12 @@ def _actions():
                 if name in AUTH and isinstance(n.func, ast.Name) and name in local_defs:
                     continue                                   # una función local con ese nombre, no la de las cuentas
                 if name in AUTH:
-                    idx, default = AUTH[name], None
+                    idx, default, kw = AUTH[name], None, "action"
                 elif name in wrappers and isinstance(n.func, ast.Name):
-                    idx, default = wrappers[name]
+                    idx, default, kw = wrappers[name]
                 else:
                     continue
-                arg = n.args[idx] if len(n.args) > idx else next((k.value for k in n.keywords if k.arg == "action"),
-                                                                   None)
+                arg = n.args[idx] if len(n.args) > idx else next((k.value for k in n.keywords if k.arg == kw), None)
                 site = f"{rel}:{fn.name}"
                 if arg is None:
                     vals = [default] if default else None
@@ -228,17 +311,46 @@ def _actions():
                 else:
                     vals = _static(arg, fn)
                 if vals is None and site in DYNAMIC:
-                    vals = [DYNAMIC[site]]
+                    vals = [_Prefix(DYNAMIC[site])]
                 if vals is None:
                     unread.append(f"{site}: {ast.unparse(arg) if arg is not None else name + '()'}")
                     continue
                 for v in vals:
                     op = _slug(v)
                     found.setdefault(_Prefix(op) if isinstance(v, _Prefix) else op, []).append(site)
-        for name, (_i, d) in wrappers.items():
-            if d:
-                found.setdefault(_slug(d), []).append(f"{rel}:{name} (por omisión)")
     return found, unread
+
+
+def _parser_nodes():
+    """{slug de la ruta: [lo que cuelga: subórdenes, o los valores de su primer argumento con opciones]} del parser."""
+    import argparse
+
+    from arx import cli
+    out = {}
+
+    def walk(p, path):
+        subs = [a for a in p._actions if isinstance(a, argparse._SubParsersAction)]
+        kids = []
+        for sp in subs:
+            for name, child in sp.choices.items():
+                kids.append(name)
+                walk(child, path + [name])
+        if not subs:
+            kids = [str(c) for a in p._actions if not a.option_strings and a.choices for c in a.choices][:16]
+        out[_slug(" ".join(path))] = kids
+    walk(cli.build_parser(), [])
+    return out
+
+
+def _concrete(op: str, nodes: dict) -> list[str]:
+    """Las subórdenes de verdad que puede ser una acción: la fija, tal cual; la de una f-string, cada cosa que cuelga
+    de ella en el parser (o, sin eso, la suborden con un argumento)."""
+    if not isinstance(op, _Prefix):
+        return [op]
+    kids = nodes.get(op)
+    if kids:
+        return [_slug(f"{op} {k}") for k in kids]
+    return [op + "-x"]
 
 
 def _declared(op: str) -> bool:
@@ -246,32 +358,40 @@ def _declared(op: str) -> bool:
         return True
     if op == "config-set" or op.startswith("config-set-"):
         return True
-    return selfprotect.op_keys(op) is not None
+    return selfprotect.op_keys(op) is not None or any(selfprotect._op_match(op, o) for o in selfprotect.NO_CONFIG_OPS)
 
 
 class EveryPassActionIsDeclared(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.found, cls.unread = _actions()
+        cls.nodes = _parser_nodes()
+
     def test_each_one_with_its_keys(self):
-        found, unread = _actions()
-        self.assertEqual(unread, [], "una acción de pase que no se puede leer: escríbela entera o añádela a DYNAMIC")
-        missing = {op: sites for op, sites in found.items() if not _declared(op)}
-        self.assertEqual(missing, {}, "declara en selfprotect.OP_KEYS lo que puede cambiar su pase (() si nada)")
+        self.assertEqual(self.unread, [], "una acción de pase que no se puede leer: escríbela entera o añádela a DYNAMIC")
+        missing = {c: sites for op, sites in self.found.items() for c in _concrete(op, self.nodes) if not _declared(c)}
+        self.assertEqual(missing, {}, "declara cada suborden en selfprotect.OP_KEYS (sus claves exactas) o en "
+                                      "NO_CONFIG_OPS")
+
+    def test_no_entry_covers_the_suborders_of_another(self):
+        """Sin entradas «madre»: ninguna entrada exacta es una orden con subórdenes en el parser."""
+        inner = {op for op, kids in self.nodes.items() if kids and op and any(
+            _slug(f"{op} {k}") in self.nodes for k in kids)}
+        self.assertEqual(sorted(o for o in selfprotect.OP_KEYS if o.rstrip("-") in inner), [])
 
     def test_the_table_has_nothing_that_no_command_uses(self):
-        found, _unread = _actions()
         used = set()
-        for op in found:
-            for o in sorted(selfprotect.OP_KEYS, key=len, reverse=True):
-                if op == o or op.startswith(o + "-"):
+        concrete = {c for op in self.found for c in _concrete(op, self.nodes)}
+        for c in concrete:
+            for o in selfprotect.OP_KEYS:
+                if selfprotect._op_match(c, o):
                     used.add(o)
-                    break
-            if isinstance(op, _Prefix):                        # «protect {cmd}»: también protect-off, protect-modules…
-                used |= {o for o in selfprotect.OP_KEYS if o.startswith(op + "-")}
         self.assertEqual(sorted(set(selfprotect.OP_KEYS) - used), [])
 
     def test_the_guard_sees_the_wrappers(self):
-        found, _unread = _actions()
-        for op in ("ai-settings", "gate", "witness", "canaries-trust", "network-sync", "console", "export-add"):
-            self.assertIn(op, found)
+        for op in ("ai-level", "gate-allow", "witness-remove", "canaries-trust", "network-sync", "console-actions",
+                   "export-add"):
+            self.assertIn(op, self.found)
 
     def test_whole_file_only_for_setup_and_adopt(self):
         self.assertEqual(selfprotect.WHOLE_CONFIG_OPS, ("setup", "protect-adopt"))
