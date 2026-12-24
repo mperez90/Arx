@@ -11307,4 +11307,6 @@ ES = {
         "reinicia cuando puedas: el conjunto que se crea entonces tiene sitio para todas",
     "⚠ needrestart: its configuration for Arx's units could not be written ({e})":
         "⚠ needrestart: no se pudo escribir su configuración para las unidades de Arx ({e})",
+    " and {n} more":
+        " y {n} más",
 }

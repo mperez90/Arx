@@ -476,7 +476,18 @@ def _preserved(want: set | None = None) -> bytes:
             data = fh.read(openpgp.MAX_KEYRING + 1)
     except OSError:
         return b""
-    return openpgp.decisive(data[:openpgp.MAX_KEYRING], want)
+    # rev-firmas2 (2.ª): con la copia igual que la pasada anterior, ninguna cuenta criptográfica otra vez
+    key = (hashlib.sha256(data).digest(), tuple(sorted(want)) if want is not None else None)
+    with _lock:
+        if _decisive_mem.get("key") == key:
+            return _decisive_mem["out"]
+    out = openpgp.decisive(data[:openpgp.MAX_KEYRING], want)
+    with _lock:
+        _decisive_mem.update(key=key, out=out)
+    return out
+
+
+_decisive_mem: dict = {}
 
 
 def _keep_keys(files: list[str], extra: list[bytes] | None = None, want: set | None = None) -> None:
@@ -500,9 +511,20 @@ def _keep_keys(files: list[str], extra: list[bytes] | None = None, want: set | N
         p = config.state_dir() / "pkgseal-keys.gpg"
         kept = _preserved(want)
         data = kept
+        # rev-firmas2 (2.ª): por llave y por fichero, un grupo del disco que con lo conservado pasara de los topes de
+        # _cert (como en merge_certs) no entra: la copia nunca lleva más de MAX_SIGS_PER_CERT + MAX_REVOCATIONS firmas
+        # por llave, y lo que añada alguien no deja la llave fijada sin valer
+        have = {fpr: g for fpr, g in openpgp.key_groups(kept)}
         for b in blobs:
-            norm = openpgp.normalized(b, want, limit=openpgp.MAX_KEYRING - len(data))
-            data += norm
+            for fpr, g in openpgp.key_groups(b, want):
+                trial = (have.get(fpr) or g[:1]) + g[1:]
+                if openpgp._over_caps(trial):
+                    continue
+                enc = openpgp.encode_group(g)
+                if len(data) + len(enc) > openpgp.MAX_KEYRING:
+                    continue
+                data += enc
+                have[fpr] = trial
         digest = hashlib.sha256(data).hexdigest()
         try:   # lo mismo que ya hay: ni se reescribe (cada pasada lo cambiaba de inodo y el gate tenía que mirarlo)
             with open(p, "rb") as fh:
@@ -1955,7 +1977,9 @@ def findings(known=None) -> list[dict]:
         out.append({"sev": "med", "kind": "pkg_index_unsupported", "set": "pkg_trust", "item": item,
                     "detail": tr("the index of {repo} is signed with {what}, a format Arx does not accept: Arx does "
                                  "not check against it what that repository installs{pkgs}", repo=u.get("repo") or prefix,
-                                 what=what, pkgs=(" (" + ", ".join(names[:8]) + ")" if names else "")),
+                                 what=what, pkgs=(" (" + ", ".join(names[:8])
+                                                  + (tr(" and {n} more", n=len(names) - 8) if len(names) > 8 else "")
+                                                  + ")" if names else "")),
                     "why": tr("Arx accepts index signatures in the current OpenPGP format (v4 or v6, with SHA-2). Use "
                               "a release of that repository signed that way (pkgs.k8s.io: a Kubernetes release stream "
                               "that is still supported), or accept it with your account: arx accept"),

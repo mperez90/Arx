@@ -1241,7 +1241,10 @@ def _stale_kubelet(pid: str, proc: str, path: str) -> str | None:
         return None
     key = ("seen", _kubelet_ident(pid, proc), prev[0])
     if key not in _kubelet_stale:   # /proc/<pid>/exe abre el fichero que ya no está
-        _kubelet_stale[key] = _file_digest(f"{proc}/{pid}/exe", "md5") == prev[0]
+        got = _file_digest(f"{proc}/{pid}/exe", "md5")
+        if got is None:
+            return None             # no se pudo leer: se vuelve a mirar la próxima vez
+        _kubelet_stale[key] = got == prev[0]
     if not _kubelet_stale[key]:
         return None
     _kubelet_stale[str(pid)] = (prev[1], path)

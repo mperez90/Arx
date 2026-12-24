@@ -229,6 +229,32 @@ class TheCopyIsBuiltInOrder(unittest.TestCase):
         sub = {s.key.fpr: s for s in openpgp.merge_certs([copy])[0].subkeys}[self.k.sub_fpr]
         self.assertIsNotNone(sub.revoked_at, "lo que decide, dentro aunque el disco no quepa")
 
+    def test_the_signing_subkey_stays_without_the_disk(self):
+        """La subllave sin revocar, con su unión que verifica, también va en lo conservado."""
+        self.keep(self.k.keyring())
+        kept = pkgseal._preserved({self.k.fpr})
+        subs = openpgp.merge_certs([kept])[0].subkeys
+        self.assertEqual([s.key.fpr for s in subs], [self.k.sub_fpr])
+
+    def test_a_disk_group_over_the_caps_does_not_enter(self):
+        """Con lo conservado, un grupo del disco que pase de los topes de _cert no entra en la copia (la llave fijada
+        sigue valiendo)."""
+        self.keep(self.k.keyring())
+        many = b"".join(_pkt(2, self.k._sig("sha256", b"x %d" % i, 0x13, _sub(27, b"\x03"), created=1_650_000_000 + i))
+                        for i in range(openpgp.MAX_SIGS_PER_CERT + 5))
+        copy = self.keep(self.k.keyring() + many)
+        self.assertIsNotNone(openpgp.merge_certs([copy], want={self.k.fpr})[0:1] or None)
+        self.assertLess(sum(1 for t, _b in openpgp.packets(copy) if t == 2), openpgp.MAX_SIGS_PER_CERT)
+
+    def test_the_same_copy_is_not_looked_at_twice(self):
+        self.keep(self.k.keyring())
+        n = []
+        real = openpgp.decisive
+        with mock.patch.object(openpgp, "decisive", lambda data, want=None: n.append(1) or real(data, want)):
+            pkgseal._preserved({self.k.fpr})
+            pkgseal._preserved({self.k.fpr})
+        self.assertLessEqual(len(n), 1)
+
     def test_the_same_signature_counts_in_each_place(self):
         g = [(6, b"P"), (14, b"A"), (2, b"\x04\x18S"), (14, b"B"), (2, b"\x04\x18S"), (14, b"A"), (2, b"\x04\x18S"),
              (2, b"\x04\x20R"), (13, b"u"), (2, b"\x04\x20R")]
@@ -388,6 +414,12 @@ class AKubeletThatRunsTheReplacedBinary(unittest.TestCase):
                 self.assertTrue(vitals._real_kubelet("4242", self.proc))
         self.assertEqual(len(n), 1)
         self.assertEqual(len([x for x in vitals.take_findings() if x["kind"] == "kubelet_stale"]), 1)
+
+    def test_a_digest_that_could_not_be_read_is_tried_again(self):
+        with self.prev(hashlib.md5(self.old).hexdigest()), mock.patch.object(vitals, "_file_digest", lambda p, a: None):
+            self.assertFalse(vitals._real_kubelet("4242", self.proc))
+        with self.prev(hashlib.md5(self.old).hexdigest()):
+            self.assertTrue(vitals._real_kubelet("4242", self.proc))
 
     def test_a_reused_pid_is_another_process(self):
         with open(os.path.join(self.proc, "4242", "stat"), "w") as f:

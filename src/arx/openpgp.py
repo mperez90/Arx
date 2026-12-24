@@ -1041,7 +1041,9 @@ def decisive(data: bytes, want: set | None = None) -> bytes:
         for (tag, ubody), (_sig, sbody) in sorted(uids.items(), key=lambda kv: kv[1][0].created)[-KEEP_UIDS_MAX:]:
             out += [encode_packet(tag, ubody), encode_packet(2, sbody)]
         for sbody, st in subs.items():
-            if st["revs"]:
+            if st["revs"] or st["bind"] is not None:
+                # rev-firmas2 (2.ª): también la subllave sin revocar con su unión más nueva que verifica (con la que
+                # firma): sin el llavero del disco, la copia sigue comprobando. Nadie la añade sin la llave privada
                 out.append(encode_packet(14, sbody))
                 if st["bind"] is not None:
                     out.append(encode_packet(2, st["bind"][1]))
@@ -1049,28 +1051,46 @@ def decisive(data: bytes, want: set | None = None) -> bytes:
     return b"".join(out)
 
 
-def normalized(data: bytes, want: set | None = None, limit: int = MAX_KEYRING) -> bytes:
-    """rev-firmas2: un llavero del disco antes de entrar en la copia de Arx: solo los grupos de las llaves `want`, solo
-    paquetes de llave (primaria, identidades, subllaves, firmas) y enteros (uno cortado al final, y lo de después, fuera),
-    en el formato nuevo, hasta `limit`."""
+def key_groups(data: bytes, want: set | None = None) -> list[tuple[str, list]]:
+    """rev-firmas2: los grupos de un llavero (binario), [(huella, [(etiqueta, cuerpo)…])], solo de las llaves `want`, solo
+    paquetes de llave (primaria, identidades, subllaves, firmas) y enteros (uno cortado al final, y lo de después,
+    fuera)."""
     wanted = {w.upper() for w in want} if want is not None else None
-    out, size, keep = [], 0, False
+    out: list[tuple[str, list]] = []
+    keep = False
     try:
         for tag, body in packets(data):
             if tag == 6:
                 try:
-                    keep = wanted is None or _pubkey(body, strict=False).fpr in wanted
+                    fpr = _pubkey(body, strict=False).fpr
                 except Error:
                     keep = False
-            if not keep or tag not in KEEP_TAGS:
-                continue
-            pkt = encode_packet(tag, body)
-            if size + len(pkt) > limit:
-                break
-            out.append(pkt)
-            size += len(pkt)
+                    continue
+                keep = wanted is None or fpr in wanted
+                if keep:
+                    out.append((fpr, [(tag, body)]))
+            elif keep and tag in KEEP_TAGS and len(out[-1][1]) < 4096:
+                out[-1][1].append((tag, body))
     except Error:
         pass
+    return out
+
+
+def encode_group(group: list) -> bytes:
+    return b"".join(encode_packet(t, b) for t, b in group)
+
+
+def normalized(data: bytes, want: set | None = None, limit: int = MAX_KEYRING) -> bytes:
+    """rev-firmas2: un llavero del disco antes de entrar en la copia de Arx (key_groups), en el formato nuevo, hasta
+    `limit`."""
+    out, size = [], 0
+    for _fpr, g in key_groups(data, want):
+        for t, b in g:
+            pkt = encode_packet(t, b)
+            if size + len(pkt) > limit:
+                return b"".join(out)
+            out.append(pkt)
+            size += len(pkt)
     return b"".join(out)
 
 
