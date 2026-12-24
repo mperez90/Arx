@@ -94,8 +94,53 @@ def _dirs() -> list:
     return out
 
 
+UNFINISHED_MARK = "uninstall-unfinished"   # en el directorio de estado: mientras dura el borrado, cuenta como huella
+
+
+def _is_trace(name: str) -> bool:
+    """¿Es un fichero que dice que aquí hubo Arx con cuentas o un gate (accounts.governed_traces, _gate_was_here)?"""
+    return name in ("accounts.json", "config.json", "accounts-summary.json") or name.startswith(("incidents", "gate-")) \
+        or name.endswith((".tpmkey", ".tpmkey.new"))
+
+
+def _trace_rank(path: str) -> tuple:
+    """Lo que no es huella, primero; de las huellas, la configuración y las cuentas, lo último."""
+    name = os.path.basename(path)
+    if not _is_trace(name):
+        return (0, path)
+    last = ("incidents", "gate-", ".tpmkey", "accounts-summary.json", "config.json", "accounts.json")
+    return (1, next((i for i, k in enumerate(last) if name.startswith(k) or name.endswith(k) or name == k), 0), path)
+
+
 def _state(ctx: dict) -> str | None:
-    for d in ctx.get("dirs") or []:
+    """La configuración, las cuentas, los secretos y el estado, borrados en un orden que un corte deja siempre una
+    huella: primero una marca que cuenta como huella, luego lo que no lo es, luego las huellas y la marca, lo último."""
+    dirs = [d for d in ctx.get("dirs") or [] if os.path.isdir(d)]
+    if not dirs:
+        return None
+    from arx import config
+    mark = os.path.join(str(config.state_dir()), UNFINISHED_MARK)
+    try:
+        fd = os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, f"{ctx.get('by')} {time.time():.0f}\n".encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return tr("{d} could not be deleted ({e})", d=os.path.dirname(mark), e=e.strerror or type(e).__name__)
+    files = []
+    for d in dirs:
+        for root, _subdirs, names in os.walk(d):
+            files += [os.path.join(root, n) for n in names if os.path.join(root, n) != mark]
+    for f in [*sorted(files, key=_trace_rank), mark]:
+        try:
+            os.unlink(f)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return tr("{d} could not be deleted ({e})", d=f, e=e.strerror or type(e).__name__)
+    for d in dirs:
         try:
             shutil.rmtree(d)
         except FileNotFoundError:

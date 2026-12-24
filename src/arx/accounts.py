@@ -885,6 +885,9 @@ def governed_traces(cfg: dict | None = None, scope: str = "install") -> list[str
     Vacío: una instalación nueva de verdad."""
     c = cfg if cfg is not None else (config.load_config() or {})
     out = []
+    from arx.modules import uninstall
+    if os.path.exists(config.state_dir() / uninstall.UNFINISHED_MARK):
+        out.append("uninstall_unfinished")
     if load()["accounts"]:
         out.append("accounts")
     if c.get("accounts_since"):
@@ -962,6 +965,7 @@ TRACE_TEXT = {
     "tpm_unknown": N_("the TPM, which does not answer now (try again in a minute)"),
     "pinned_sets": N_("sets pinned in bpffs by an earlier Arx"),
     "previous_install": N_("the sealed log says there was an earlier installation of Arx"),
+    "uninstall_unfinished": N_("an uninstall of Arx that did not finish (sudo arx uninstall)"),
 }
 
 
