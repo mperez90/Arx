@@ -278,14 +278,24 @@ class TheSystemsEgressIsTheGates(unittest.TestCase):
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None), mock.patch("builtins.print"):
             self.assertEqual(self.selfnet.sealed_egress(), set())
 
-    def test_a_gate_without_its_previous_state_does_not_seed(self):
+    def test_a_gate_without_its_sealed_state_takes_them_unconfirmed_and_says_it_loudly(self):
+        from arx import accounts
         for seal in selfprotect.STRICT_AT_START:
             self.k.auth, self.k.auth_seal = {}, seal
             got = self.k._egress_seed()
-            self.assertEqual((got["ok"], got["why"]), (False, "no_reference"), seal)
-            self.assertNotIn("egress_seeded", self.k.auth)
-        self.k.auth_seal = "ok"
-        self.assertTrue(self.k._egress_seed()["ok"])
+            self.assertTrue(got["egress_seeded"]["unconfirmed"], seal)
+            self.assertEqual(self.k.egress_trusted(), [], seal)           # sin confirmar: no son intocables
+        self.recorded.clear()
+        self.k.auth = {}
+        self.assertEqual(self.sealed(), set())
+        self.assertEqual([(r["kind"], r["sev"]) for r in self.recorded], [("egress_unconfirmed", "high")])
+        with mock.patch.object(selfprotect, "ask_gate", self.ask):
+            self.assertIn("arx accept --egress-seen", self.selfnet.seeded_text())
+        self.k._grant = self.grant(accounts._slug("accept egress seen"))
+        self.assertTrue(self.k._egress_accept({"seen": True, "grant": "t"}, 4242)["ok"])   # una cuenta la confirma
+        self.assertEqual(self.k.egress_trusted(), ["deb.debian.org", "proxy.corp.example"])
+        self.k.auth, self.k.auth_seal = {}, "ok"
+        self.assertFalse(self.k._egress_seed()["egress_seeded"]["unconfirmed"])
 
     def test_only_the_guardian_asks_the_gate_for_the_seeding(self):
         k = selfprotect.Keeper({})

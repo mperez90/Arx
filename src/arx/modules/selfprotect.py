@@ -6691,21 +6691,24 @@ class Keeper:
     def egress_trusted(self) -> list[str]:
         """M1: los servidores de salida que declara el sistema (espejos de paquetes, su proxy) que Arx nunca corta: los
         de la siembra única y los que aceptó una cuenta, en el estado sellado del gate. Nunca de un fichero sin aval."""
-        seeded = (self.auth.get("egress_seeded") or {}).get("hosts") or []
-        return sorted({h for h in (*seeded, *(self.auth.get("egress_hosts") or [])) if isinstance(h, str)})
+        seeded = self.auth.get("egress_seeded") or {}
+        # los de una siembra sin confirmar (la de un gate que arrancó sin su estado sellado) no cuentan hasta que una
+        # cuenta la confirma (accept egress seen)
+        hosts = [] if seeded.get("unconfirmed") else (seeded.get("hosts") or [])
+        return sorted({h for h in (*hosts, *(self.auth.get("egress_hosts") or [])) if isinstance(h, str)})
 
     def _egress_seed(self) -> dict:
         """M1: una vez, los que declara el sistema ahora (los que había al actualizar a esta versión), leídos aquí por el
         gate. La pide el guardián; se anota en el estado sellado y se dice (el guardián, en el registro y en arx status
         hasta que una cuenta la dé por vista)."""
         from arx.modules import selfnet
-        if not isinstance(self.auth.get("egress_seeded"), dict) and getattr(self, "auth_seal", None) in STRICT_AT_START:
-            # sin referencia (el estado del gate borrado, falsificado, de antes o de otra instalación): no se siembra
-            # «lo de ahora», que pudo poner cualquiera; solo lo que acepte una cuenta (accept egress HOST)
-            return {"ok": False, "why": "no_reference", "egress_hosts": self.egress_trusted()}
         if not isinstance(self.auth.get("egress_seeded"), dict):
+            # sin referencia (el estado del gate borrado, falsificado, de antes o de otra instalación), «lo de ahora»
+            # pudo ponerlo cualquiera: se toma SIN CONFIRMAR (no es intocable) y se dice alto, hasta que una cuenta lo
+            # confirme (accept egress seen) o acepte cada uno (accept egress HOST)
+            unconfirmed = getattr(self, "auth_seal", None) in STRICT_AT_START
             self.auth["egress_seeded"] = {"at": time.time(), "hosts": sorted(selfnet.system_egress_hosts()),
-                                          "seen": None}
+                                          "seen": None, "unconfirmed": unconfirmed}
             self._persist_auth(now=True)
             self._event("egress_seeded", hosts=self.auth["egress_seeded"]["hosts"])
             return {"ok": True, "new": True, "egress_seeded": self.auth["egress_seeded"],
@@ -6730,6 +6733,7 @@ class Keeper:
             if not isinstance(seeded, dict):
                 return {"ok": False, "why": "nothing"}
             seeded["seen"] = {"at": time.time(), "by": g["account"]}
+            seeded["unconfirmed"] = False        # vista por una cuenta: la siembra vale
         else:
             if host not in selfnet.system_egress_hosts():
                 return {"ok": False, "why": "not_declared"}

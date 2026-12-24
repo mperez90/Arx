@@ -8341,10 +8341,17 @@ ES = {
         "este guardián ya conocía siguen entre los destinos que Arx nunca corta",
     "Arx took as its own the package mirrors and proxies the system declared when it was updated: {hosts}":
         "Arx tomó como suyos los espejos de paquetes y proxies que declaraba el sistema al actualizarse: {hosts}",
-    "▸ selfnet: Arx's gate started without its previous state: the package mirrors and proxies the system declares are "
-    "not among the destinations Arx never cuts until an account accepts them (arx accept)":
-        "▸ selfnet: el gate de Arx arrancó sin su estado de antes: los espejos de paquetes y proxies que declara el "
-        "sistema no están entre los destinos que Arx nunca corta hasta que una cuenta los acepte (arx accept)",
+    "Arx's gate started without its sealed state: the package mirrors and proxies the system declares now are "
+    "unconfirmed, and Arx may cut them, until an account confirms them (arx accept --egress-seen): {hosts}":
+        "el gate de Arx arrancó sin su estado sellado: los espejos de paquetes y proxies que declara ahora el sistema "
+        "quedan sin confirmar, y Arx puede cortarlos, hasta que una cuenta los confirme (arx accept --egress-seen): "
+        "{hosts}",
+    "  ⚠ egress       unconfirmed (Arx's gate started without its sealed state), and Arx may cut them: {hosts}. If "
+    "they are yours:  arx accept --egress-seen":
+        "  ⚠ salida       sin confirmar (el gate de Arx arrancó sin su estado sellado), y Arx puede cortarlos: {hosts}. "
+        "Si son tuyos:  arx accept --egress-seen",
+    "without its sealed state Arx cannot know they were there before: anyone with root may have put them":
+        "sin su estado sellado Arx no puede saber si ya estaban: pudo ponerlos cualquiera con root",
     "Arx's gate did not take it ({why}): nothing was changed":
         "el gate de Arx no lo tomó ({why}): no se cambió nada",
     "no answer":

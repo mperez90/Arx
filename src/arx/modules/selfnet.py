@@ -248,15 +248,11 @@ def sealed_egress() -> set[str]:
     if isinstance(st, dict) and isinstance(st.get("egress_hosts"), list):
         if st.get("egress_seeded") is None:
             r = selfprotect.ask_gate({"op": "egress_seed"}, timeout=5.0)
-            if isinstance(r, dict) and r.get("why") == "no_reference" and not _egress_known.get("no_ref_told"):
-                _egress_known["no_ref_told"] = True
-                print(tr("▸ selfnet: Arx's gate started without its previous state: the package mirrors and proxies "
-                         "the system declares are not among the destinations Arx never cuts until an account accepts "
-                         "them (arx accept)"), flush=True)
             if isinstance(r, dict) and r.get("ok"):
                 st = {**st, "egress_hosts": r.get("egress_hosts") or [], "egress_seeded": r.get("egress_seeded")}
                 if r.get("new"):
-                    _say_seeded((r.get("egress_seeded") or {}).get("hosts") or [])
+                    _say_seeded((r.get("egress_seeded") or {}).get("hosts") or [],
+                                bool((r.get("egress_seeded") or {}).get("unconfirmed")))
                     from arx.modules import baseline
                     baseline.seed_egress()   # y la base los aprende, para que uno nuevo sea un desvío
         _egress_known.update(hosts={h for h in st["egress_hosts"] if isinstance(h, str)}, silent_told=False)
@@ -295,14 +291,24 @@ def seeded_text() -> str | None:
     seeded = st.get("egress_seeded") if isinstance(st, dict) else None
     if not isinstance(seeded, dict) or seeded.get("seen") or not seeded.get("hosts"):
         return None
+    if seeded.get("unconfirmed"):
+        return tr("  ⚠ egress       unconfirmed (Arx's gate started without its sealed state), and Arx may cut them: "
+                  "{hosts}. If they are yours:  arx accept --egress-seen", hosts=", ".join(seeded["hosts"]))
     return tr("  ⓘ egress       Arx took as its own the package mirrors and proxies the system declared when it was "
               "updated: {hosts}. If they are yours:  arx accept --egress-seen", hosts=", ".join(seeded["hosts"]))
 
 
-def _say_seeded(hosts: list) -> None:
-    """La siembra única, dicha: en el registro sellado (info) y, hasta que una cuenta la dé por vista, en arx status."""
+def _say_seeded(hosts: list, unconfirmed: bool = False) -> None:
+    """La siembra única, dicha: en el registro sellado (info) y, hasta que una cuenta la dé por vista, en arx status. Sin
+    confirmar (el gate arrancó sin su estado sellado), alto: no son intocables hasta que una cuenta la confirme."""
     from arx.modules import response
     shown = ", ".join(hosts) or tr("none")
+    if unconfirmed:
+        response.record({"kind": "egress_unconfirmed", "sev": "high", "hosts": list(hosts),
+                         "detail": tr("Arx's gate started without its sealed state: the package mirrors and proxies the "
+                                      "system declares now are unconfirmed, and Arx may cut them, until an account "
+                                      "confirms them (arx accept --egress-seen): {hosts}", hosts=shown)})
+        return
     response.record({"kind": "egress_seeded", "sev": "info", "hosts": list(hosts),
                      "detail": tr("Arx took as its own the package mirrors and proxies the system declared when it "
                                   "was updated: {hosts}", hosts=shown)})

@@ -67,6 +67,10 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
     "processes": (1, N_("suspend the process (SIGSTOP) for analysis"), True,
                   N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
+    # M1: la siembra de un gate que arrancó sin su estado sellado: sin confirmar, no intocable, alto
+    "egress_unconfirmed": (0, N_("log it; look at them, and if they are all yours:  arx accept --egress-seen"), True,
+                           N_("without its sealed state Arx cannot know they were there before: anyone with root may "
+                              "have put them")),
     # M1: la siembra única de los servidores de salida del sistema, al actualizar: se dice, nadie la aceptó
     "egress_seeded": (0, N_("log it; look at them, and if they are all yours:  arx accept --egress-seen"), True,
                       N_("they were in the system's files when Arx was updated: Arx took them once, without an account "
