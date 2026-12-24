@@ -297,11 +297,13 @@ class Handover:
 
     def lock_wait(self, budget: float = HANDOVER_LOCK_S) -> bool:
         end = time.monotonic() + budget
-        while not self.lock():
+        for _ in range(max(1, int(budget / 0.1)) + 1):   # también por vueltas: un reloj que no avanza no lo alarga
+            if self.lock():
+                return True
             if time.monotonic() >= end:
                 return False
             time.sleep(0.1)
-        return True
+        return False
 
     def close(self) -> None:
         s, self.sock = self.sock, None
