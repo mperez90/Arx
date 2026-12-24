@@ -1504,7 +1504,7 @@ class KernelCover:
             self.continued = True
             return
         try:
-            if armed_at:
+            if armed_at or getattr(lin, "reused", False):   # también lo que dejó un gate que se fue con credforge en pausa
                 lin.disarm()
             lin.arm()
             self.armed = True

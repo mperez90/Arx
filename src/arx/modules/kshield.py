@@ -3093,6 +3093,7 @@ def seed_containers(lin: "Lineage", proc: str = "/proc") -> int:
 # ── revisión de L1 (punto 5b): el root que ya había al armar credforge ─────────
 ELEVATION_LOGGERS = ("pkexec", "doas", "sudo", "sudo-rs", "su", "run0")   # los que ejecutan en el sitio y lo apuntan
 UNEXPLAINED_MAX = 32
+SETTLE_S = 0.05             # entre leer las identidades de /proc y volver a mirar las que se escribieron (Lineage.reconcile)
 
 
 def _proc_ids(pid: int, proc: str = "/proc") -> tuple | None:
@@ -3108,6 +3109,30 @@ def _proc_ids(pid: int, proc: str = "/proc") -> tuple | None:
     except (OSError, ValueError, IndexError):
         return None
     return (uids, ppid) if uids and ppid is not None else None
+
+
+def _numbers(path: str) -> list[int]:
+    try:
+        return [int(n) for n in os.listdir(path) if n.isdigit()]
+    except OSError:
+        return []
+
+
+def _thread_uids(proc: str, pid: int, tid: int) -> tuple | None:
+    got = _proc_ids(tid, f"{proc}/{pid}/task")
+    return got[0] if got is not None else None
+
+
+def _identity_value(uids: tuple) -> bytes:
+    """Lo que apuntan los rastreadores en `credexp` (_cred_val): ¿alguno de los cuatro uid es 0?, y el efectivo."""
+    return struct.pack("<II", int(0 in uids), uids[1])
+
+
+def _exe_of(proc: str, pid: int) -> str:
+    try:
+        return os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        return "?"
 
 
 def _setuid_root_file(path: str) -> bool:
@@ -3417,6 +3442,51 @@ class Lineage:
         b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", self.load_ns))
         self.continuous = True
         return self.load_ns
+
+    def pause(self) -> bool:
+        """credforge deja de juzgar y el fork de apuntar, sin borrar nada. True si estaba armado."""
+        armed = bool(self.armed_ns())
+        if armed:
+            b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", 0))
+        return armed
+
+    def reconcile(self, proc: str = "/proc") -> list[dict]:
+        """En pausa, con los rastreadores contestando otra vez: la identidad legítima de cada hilo pasa a ser la que tiene,
+        lo de los hilos que ya no están se borra y los contenedores nuevos reciben su marca. Después, arm(). Devuelve
+        [{pid, exe, uids}] de los procesos con un hilo que no era root y ahora lo es, sin que su ejecutable sea un set-uid
+        de root."""
+        kept, raised, wrote = set(), {}, []
+        for pid in _numbers(proc):
+            for tid in _numbers(f"{proc}/{pid}/task"):
+                key, uids = struct.pack("<I", tid), _thread_uids(proc, pid, tid)
+                if uids is None:
+                    continue
+                kept.add(key)
+                was, now = self._identity(key), _identity_value(uids)
+                if was == now:
+                    continue
+                if was is not None and 0 in uids and not was[0] & 1 and pid not in raised and \
+                        not _setuid_root_file(f"{proc}/{pid}/exe"):
+                    raised[pid] = {"pid": pid, "exe": _exe_of(proc, pid), "uids": list(uids)}
+                b.map_update(self.credexp_fd, key, now)
+                wrote.append((key, pid, tid))
+        if wrote:
+            time.sleep(SETTLE_S)      # un setuid que se aplicaba mientras se leía: el rastreador y /proc ya dicen lo mismo
+        for key, pid, tid in wrote:
+            uids = _thread_uids(proc, pid, tid)
+            if uids is not None and self._identity(key) != _identity_value(uids):
+                b.map_update(self.credexp_fd, key, _identity_value(uids))
+        for key in b.map_items(self.credexp_fd, 4, 8, limit=CREDEXP_MAX_CAP):
+            if key not in kept:
+                b.map_delete(self.credexp_fd, key)
+        seed_containers(self, proc)
+        return list(raised.values())[:UNEXPLAINED_MAX]
+
+    def _identity(self, key: bytes) -> bytes | None:
+        try:
+            return b._elem(b.BPF_MAP_LOOKUP_ELEM, self.credexp_fd, key, b"\0" * 8)
+        except (b.BpfError, OSError):
+            return None
 
     def disarm(self) -> None:
         """Sin rastreadores (la cobertura del núcleo se cierra o se recarga): credforge se apaga y las identidades se

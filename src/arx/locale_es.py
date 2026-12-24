@@ -11901,6 +11901,26 @@ ES = {
     "Arx's kernel programs need it at 1; if a file of /etc/sysctl.d sets it, take that line out":
         "los programas de Arx en el núcleo lo necesitan en 1; si lo pone un fichero de /etc/sysctl.d, quita esa línea",
     "no kernel program of Arx is used here": "aquí Arx no usa ningún programa del núcleo",
+    # gapcheck: lo que se mira cuando vuelven a contestar
+    "▸ gate: its kernel programs answer again and the check is done; it starts again with new maps":
+        "▸ gate: sus programas del núcleo contestan otra vez y el repaso ya está hecho; arranca de nuevo con mapas nuevos",
+    "Arx's kernel programs answer again, and Arx checked the server: {parts}":
+        "los programas de Arx en el núcleo contestan otra vez, y Arx revisó el servidor: {parts}",
+    "{n} process(es) that are not Arx's have its kernel objects open: {list}":
+        "{n} proceso(s) que no son de Arx tienen abiertos sus objetos del núcleo: {list}",
+    "{n} process(es) became root meanwhile and nothing explains it: {list}":
+        "{n} proceso(s) pasaron a root mientras tanto y nada lo explica: {list}",
+    "part of the check could not finish (sudo journalctl -u arx-gate)":
+        "una parte del repaso no pudo terminar (sudo journalctl -u arx-gate)",
+    "the open window was closed": "se cerró la ventana abierta",
+    "the gate starts again with new maps": "el gate arranca de nuevo con mapas nuevos",
+    "nothing else changed": "nada más cambió",
+    "look at those processes; if you do not recognize one, restart the server, renew each account's second factor (sudo arx "
+    "account recover <name>) and change the passwords and keys this server keeps":
+        "mira esos procesos; si no reconoces alguno, reinicia el servidor, renueva el segundo factor de cada cuenta (sudo arx "
+        "account recover <nombre>) y cambia las contraseñas y las llaves que guarda este servidor",
+    "for a day, what is new on the server is notified instead of learned":
+        "durante un día, lo nuevo del servidor se avisa en vez de aprenderse",
     "⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them":
         "⚠ gate: los programas de Arx en el núcleo no contestaron al comprobarlos; se les sigue preguntando",
     "its programs do not answer when the gate checks them":

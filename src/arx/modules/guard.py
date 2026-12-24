@@ -982,6 +982,9 @@ def _adopt_kernel_exempt(f: dict) -> bool:
 def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
     pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
+    from arx.modules import gapcheck
+    if gapcheck.noted(findings):   # los programas del núcleo dejaron de contestar hace menos de un día: nada se aprende solo
+        return findings
     kept = []
     learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     for f in findings:
@@ -2415,6 +2418,14 @@ def _needs_full(woken: list[str], last_full: float) -> bool:
     return bool(heavy)
 
 
+def _scope(woken: list[str], last_full: float, last_suid: float) -> tuple[bool, bool]:
+    """(¿este barrido va entero?, ¿y mira también los set-uid?). Los dos, sin esperar a que les toque, tras un tramo en el que
+    los programas del núcleo no contestaron (gapcheck)."""
+    from arx.modules import gapcheck
+    full = gapcheck.take("files") or _needs_full(woken, last_full)
+    return full, full and (gapcheck.take("suid") or time.monotonic() - last_suid >= SUID_EVERY_S)
+
+
 def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
     empezó el anterior; MIN_GAP_BUSY_S si los adelantos ya gastaron su presupuesto). Un evento llegado DURANTE el barrido
@@ -3605,11 +3616,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: remote.tell_new_networks(cfg_now), None)
             from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
             _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
-            full = _needs_full(woken, last_full)
+            full, include_suid = _scope(woken, last_full, last_suid)
             if full:
                 last_full = time.monotonic()
-            include_suid = full and time.monotonic() - last_suid >= SUID_EVERY_S  # solo cuenta si de verdad se mira
-            if include_suid:
+            if include_suid:      # solo cuenta si de verdad se mira
                 last_suid = time.monotonic()
             if not once:
                 _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo

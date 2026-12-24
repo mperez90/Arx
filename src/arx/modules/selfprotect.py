@@ -3293,7 +3293,9 @@ class Keeper:
         elif self.accts.get("accounts"):
             self._persist_if_changed()   # U1/U4: lo de este arranque, sellado para el siguiente
         self.sg = None
-        self.runs = ftguard.Runs()             # ¿corren los programas de Arx? (check_runs)
+        from arx.modules import gapcheck
+        self.gap = gapcheck.GapCheck(self)     # lo que se hace cuando no contestaron
+        self.runs = ftguard.Runs(self.gap.before, self.gap.after)   # ¿corren los programas de Arx? (check_runs)
         self.to_say: list[str] = []            # lo que se dirá cuando se haya comprobado (_announce)
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -4871,22 +4873,28 @@ class Keeper:
             return
         self._restart_for_view(str(d or config.place_paths()[0]))
 
-    def _restart_for_view(self, path: str, said: bool = True) -> None:
-        """Volver a arrancar con un espacio de montajes nuevo (systemd lo hace con lo de ahora), como mucho una vez cada
-        VIEW_RESTART_S. `said`: con su aviso (el directorio se borró y se volvió a crear); sin él, un montaje que volvió
-        después de que arrancara, que no es nada que avisar."""
+    def _restart_turn(self, name: str, every: float) -> bool:
+        """¿Puede el gate volver a arrancar por esto (`name`, un fichero en /run)? Como mucho una vez cada `every` s."""
         rd = config.run_dir()
-        stamp = os.path.join(str(rd) if rd is not None else SOCK_DIR, "gate-view-restart")
+        stamp = os.path.join(str(rd) if rd is not None else SOCK_DIR, name)
         try:
             last = os.stat(stamp).st_mtime
         except OSError:
             last = 0.0
-        if time.time() - last < VIEW_RESTART_S:
-            return
+        if time.time() - last < every:
+            return False
         with contextlib.suppress(OSError):
             os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
             with open(stamp, "w", encoding="ascii") as f:
                 f.write(str(int(time.time())))
+        return True
+
+    def _restart_for_view(self, path: str, said: bool = True) -> None:
+        """Volver a arrancar con un espacio de montajes nuevo (systemd lo hace con lo de ahora), como mucho una vez cada
+        VIEW_RESTART_S. `said`: con su aviso (el directorio se borró y se volvió a crear); sin él, un montaje que volvió
+        después de que arrancara, que no es nada que avisar."""
+        if not self._restart_turn("gate-view-restart", VIEW_RESTART_S):
+            return
         if said:
             self._event("self_state_view", path=path)
             print("  ⚠ " + tr("Arx's gate: {path} was deleted while it ran; it starts again", path=path), flush=True)
@@ -5721,6 +5729,8 @@ class Keeper:
             # revisión de L1 (#11): clavado en bpffs, un reinicio o una actualización del gate no deja hueco
             with self.creating():
                 self.lin = kshield.Lineage(store=kshield.PinStore())
+            if self.lin.reused and getattr(getattr(self, "fg", None), "found_off", False):
+                self.lin.continuous = False   # no se sabe si sus rastreadores lo siguieron todo: credforge empieza de nuevo
             self.retry["lineage"].ok()
             self.lin_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.lin.why.items()) or None
             self._lin_at = {"prune": time.monotonic()}
@@ -6932,6 +6942,10 @@ class Keeper:
             self._say()
         elif was is not False and self.runs.ok is False:
             print(tr("⚠ gate: Arx's kernel programs did not answer when checked; it keeps asking them"), flush=True)
+        if self.gap.restart() and not self.restart_needed:
+            print(tr("▸ gate: its kernel programs answer again and the check is done; it starts again with new maps"),
+                  flush=True)
+            self.restart_needed = True
 
     def _nobody_to_ask(self) -> bool:
         """¿Aquí no hay quien compruebe que los programas corren? Sin autoprotección en el núcleo (y ya se sabe por qué), o

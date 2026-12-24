@@ -285,6 +285,7 @@ class InTheKeeper(unittest.TestCase):
         self.k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         self.k.sg, self.k.runs, self.k.lock, self.k.events = None, ftguard.Runs(), contextlib.nullcontext(), []
         self.k.sec = self.k.mg = self.k.kc = None
+        self.k.gap = types.SimpleNamespace(restart=lambda: False)
         self.ok = True
 
     def said(self, fn):

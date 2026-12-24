@@ -110,6 +110,7 @@ class Guard:
         self.cg = None                        # el gate: el programa que los mantiene (sysctlguard.SysctlGuard)
         self.early: list[dict] = []           # sus eventos de antes de la primera vuelta
         self.on = False                       # sin programas de Arx en este núcleo, no toca nada
+        self.found_off = False                # ¿había alguno sin poner cuando arrancó el gate?
         self.now: dict[str, dict] = {}        # clave → {value, ok, why}
         self._said: dict[str, dict] = {}      # clave → lo último que se contó
 
@@ -117,6 +118,8 @@ class Guard:
         """Al arrancar, antes de cargar nada: primero el del compilador, después el de las funciones. True si los dos
         están puestos (o este núcleo no los usa)."""
         self.on = bool(wanted) and bpflsm.available()[0]
+        self.found_off = self.on and any(now not in good and why != "missing" for good, (now, why) in
+                                         ((good, procsys.probe(key)) for key, good in SWITCHES.items()))
         self._look("start")
         return self.ok()
 
@@ -181,9 +184,11 @@ def _boot() -> float:
 class Runs:
     """¿Corren los programas de Arx? Se le pregunta a uno (`check` → bool, bpflsm.SelfGuard.check). Lo que pase sale como
     evento del gate con su tramo: desde la última vez que contestó hasta la primera que vuelve a hacerlo, en segundos
-    desde el arranque (CLOCK_BOOTTIME)."""
+    desde el arranque (CLOCK_BOOTTIME). `before` se llama en cuanto no contesta, antes de reponer nada, y `after` cuando
+    vuelve a contestar (gapcheck)."""
 
-    def __init__(self):
+    def __init__(self, before=None, after=None):
+        self.before, self.after = before, after
         self.ok: bool | None = None           # None: aún no se ha preguntado
         self.good_at: float | None = None     # la última vez que contestó
         self.gaps = 0                         # cuántas veces dejó de hacerlo
@@ -206,6 +211,8 @@ class Runs:
             return True
         if self.ok is not False:
             self.gaps += 1
+        if self.before is not None:
+            self.before()
         for key in SWITCHES:
             with contextlib.suppress(SwitchOff):       # lo que no se pueda poner lo cuenta su propio evento
                 switch_on(key, "check")
@@ -234,6 +241,8 @@ class Runs:
         longest = max((g for g in (gap, old["longest"]) if g is not None), default=None)
         self._back = {"at": time.time(), "what": "quiet", "ok": True, "from": old.get("from", self.good_at), "to": now,
                       "n": old["n"] + 1, "longest": longest}
+        if self.after is not None:
+            self.after()
 
     def drain(self) -> list[dict]:
         """Los eventos nuevos. Los tramos que ya terminaron, juntando los de un minuto."""
@@ -355,10 +364,14 @@ def _quiet_finding(e: dict) -> dict:
 
 def findings(events: list[dict]) -> list[dict]:
     """Los hallazgos de los eventos `kernel_switch` del gate."""
+    from arx.modules import gapcheck
     out = []
     for e in events:
         if e.get("what") == "quiet":
             out.append(_quiet_finding(e))
+            continue
+        if e.get("what") == "checked":
+            out.append(gapcheck.finding(e))
             continue
         if e.get("what") in ("evicted", "lost"):
             out.append(_program_finding(e))
