@@ -109,6 +109,10 @@ arx_leave_for_downgrade() {
     : > /run/arx/planned-stop
     if ! arx_stop_unit arx-dnsearly.service; then
       rm -f /run/arx/planned-stop
+      # it refused and is still in its cgroup with the unit «failed»: a new instance takes over from it (its lock),
+      # with no second watch and no gap, and the unit is coherent again
+      systemctl reset-failed arx-dnsearly.service 2>/dev/null || true
+      systemctl start arx-dnsearly.service 2>/dev/null || true
       arx_refuse_downgrade "arx: Arx's DNS watch did not stop for the downgrade to $arx_to_v: nothing was replaced"
       return 1
     fi
