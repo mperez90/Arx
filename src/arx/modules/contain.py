@@ -35,6 +35,7 @@ import re
 import time
 
 from arx import config, runcmd
+from arx import i18n
 from arx.i18n import N_, tr
 from arx.redact import printable
 
@@ -1150,7 +1151,7 @@ def _settle_cut(name: str, it: dict, by: str) -> tuple[bool | None, str]:
         q = _quarantined(exp["path"])
         if q:
             msg = quarantine.restore_quarantined(q) or ""
-            return msg.startswith(tr("restored")), msg
+            return i18n.starts(msg, "restored"), msg
         return None, tr("{path} is not in its place and Arx does not find it in the vault: look at arx undo",
                         path=exp["path"])
     if kind in ("sudo_cache", "kill", "window"):
@@ -1195,7 +1196,7 @@ def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
                 ok = not blocking.revert_failed(msg)
             elif u.startswith("quarantine:"):
                 msg = quarantine.restore_quarantined(u.split(":", 1)[1]) or ""
-                ok = msg.startswith(tr("restored"))
+                ok = i18n.starts(msg, "restored")
                 if ok and it["id"].startswith("sudoers:") and runcmd.tool("visudo") and not _run(["visudo", "-c"])[0]:
                     # sudo would not parse with it back (something it named is gone): to the vault again, said
                     path = it["id"].split(":", 1)[1]

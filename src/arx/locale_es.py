@@ -12218,7 +12218,7 @@ ES = {
     "Report after sealing: {sentence} (see it:  arx report)":
         "Informe tras sellar: {sentence} (verlo:  arx report)",
     "the package database could not be read: the files were not compared":
-        "no se pudo leer la base de paquetes: los ficheros no se compararon",
+        "la base de paquetes no se pudo leer: los ficheros no se compararon",
     "account {name} ({level}): {signals}":
         "cuenta {name} ({level}): {signals}",
     "the check could not run":
@@ -12370,7 +12370,7 @@ ES = {
     "these set-uid programs belong to packages Arx sealed on first use and has not yet verified against the signed repository; arx report checks them now: {paths}":
         "estos programas set-uid son de paquetes que Arx selló en el primer uso y aún no ha verificado contra el repositorio firmado; arx report los comprueba ahora: {paths}",
     "the signed repository could not be reached to check these set-uid programs; they are checked again on the next package pass: {paths}":
-        "no se pudo consultar el repositorio firmado para comprobar estos programas set-uid; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
+        "el repositorio firmado no se pudo consultar para comprobar estos programas set-uid; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
     "its line in {file} measures {mb} MiB, far above anything normal":
         "su línea en {file} mide {mb} MiB, muy por encima de lo normal",
     "checking these set-uid programs against the signed repository took too long now; they are checked again on the next package pass: {paths}":
@@ -12813,7 +12813,7 @@ ES = {
     "no login session was running the package manager":
         "ninguna sesión ejecutaba el gestor de paquetes",
     "the process could not be pinned while it was read":
-        "no se pudo sujetar el proceso mientras se leía",
+        "el proceso no se pudo sujetar mientras se leía",
     "before Arx was installed":
         "antes de instalar Arx",
     "no audit record of who wrote it":
@@ -13468,7 +13468,7 @@ ES = {
     "it has no session now: nothing to freeze":
         "no tiene ninguna sesión ahora: nada que congelar",
     "its lock could not be checked: look at it (arx undo)":
-        "no se pudo comprobar su bloqueo: míralo (arx undo)",
+        "su bloqueo no se pudo comprobar: míralo (arx undo)",
     "it had not been locked":
         "no se había bloqueado",
     "its address had not been blocked":
@@ -13512,7 +13512,7 @@ ES = {
     "the version of {pkg} it installed came from a security repository: going back is never proposed":
         "la versión de {pkg} que instaló vino de un repositorio de seguridad: volver atrás nunca se propone",
     "the copy of how it is now could not be kept: not done":
-        "no se pudo guardar la copia de cómo está ahora: no se hace",
+        "la copia de cómo está ahora no se pudo guardar: no se hace",
     "nobody who administers can get in now (accepted with --accept-lockout)":
         "ahora no puede entrar nadie que administre (aceptado con --accept-lockout)",
     "its intention is still pending: look at arx undo":

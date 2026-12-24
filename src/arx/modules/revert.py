@@ -21,6 +21,7 @@ import time
 from datetime import datetime
 
 from arx import config, runcmd
+from arx import i18n
 from arx.i18n import N_, tr
 from arx.redact import printable
 
@@ -1084,7 +1085,7 @@ def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
                 ok = not blocking.revert_failed(msg)
             elif u.startswith("quarantine:"):
                 msg = quarantine.restore_quarantined(u.split(":", 1)[1]) or ""
-                ok = msg.startswith(tr("restored"))
+                ok = i18n.starts(msg, "restored")
             else:
                 ok, msg = blocking.unblock(u, by=by, exact=True)
             out.append((it["id"], ok, msg))

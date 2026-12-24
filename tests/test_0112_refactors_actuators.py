@@ -115,7 +115,8 @@ class TheProperties(unittest.TestCase):
 
     def test_each_property_names_the_same_tools(self):
         self.assertEqual(self.by("persistent"), {"usermod", "confine", "ufw", "ufw_ip", "ufw_limit", "pkg_rollback",
-                                                 "gpasswd", "linger", "gpasswd_back", "pkg_revert", "account_entry"})
+                                                 "gpasswd", "linger", "gpasswd_back", "pkg_revert", "account_entry",
+                                                 "file_restore", "key_line", "unit_state", "port_stop"})
         self.assertEqual(self.by("liftable"), {"nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net",
                                                "nft_sshslow", "nft_sshslownet", "ufw_limit"})
         self.assertEqual(self.by("self_expiring"), set(response._NFT_ELEMENT))
