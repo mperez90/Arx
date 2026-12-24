@@ -227,8 +227,8 @@ jobs:
   # fanotify, la unidad del gate); lo que sí, en una VM Debian 13 con KVM (scripts/ci-root-vm.sh): el núcleo de Ubuntu
   # no trae bpf en lsm= y el runner no se reinicia. Con /usr/bin/python3 (de root, en un directorio del sistema), no el
   # de setup-python. Si se salta algo que no está en .github/skips/root.txt, falla.
+  # Sin esperar al trabajo test: lo que dice uno no tapa lo que diría el otro (son pruebas distintas)
   root:
-    needs: test
     if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -251,7 +251,7 @@ jobs:
           for i in "${ids[@]}"; do k+=(-k "$i"); done
           cat /sys/kernel/security/lsm
           echo
-          sudo env ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
+          sudo env ARX_TESTS_AS_ROOT=1 ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
             /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
       - name: As root in a Debian 13 VM (bpf in lsm=)
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}

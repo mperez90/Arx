@@ -9,6 +9,8 @@ os.environ["ARX_LANG"] = "es"
 
 import ast  # noqa: E402
 import glob  # noqa: E402
+import itertools  # noqa: E402
+import tempfile  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
@@ -20,36 +22,174 @@ from arx.modules import selfprotect  # noqa: E402
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 
 
-def _written_keys() -> dict:
-    """{clave: [dónde]} de lo que se escribe en el objeto que luego va a config.save_config, y las claves de gate.* que
-    escribe arx gate (gate_cli._set)."""
-    found: dict = {}
-    for path in sorted(glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True)):
-        rel = os.path.relpath(path, SRC)
+def _const_values(node, fn, consts, depth=0):
+    if depth > 6:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.IfExp):
+        a, b = _const_values(node.body, fn, consts, depth + 1), _const_values(node.orelse, fn, consts, depth + 1)
+        return a + b if a is not None and b is not None else None
+    if isinstance(node, ast.Name):
+        if node.id in consts:
+            return [consts[node.id]]
+        vals = []
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets):
+                got = _const_values(n.value, fn, consts, depth + 1)
+                if got is None:
+                    return None
+                vals += got
+            elif isinstance(n, (ast.For, ast.comprehension)) and isinstance(n.target, ast.Name) \
+                    and n.target.id == node.id:
+                if not isinstance(n.iter, (ast.Tuple, ast.List)):
+                    return None
+                for e in n.iter.elts:
+                    got = _const_values(e, fn, consts, depth + 1)
+                    if got is None:
+                        return None
+                    vals += got
+        return vals or None
+    return None
+
+
+def _chain(node, fn, consts):
+    """(nombre base, [[valores posibles de cada clave]]) de `c["a"]["b"]`, `c.setdefault("a", {})`, `c.get("a")`…"""
+    keys = []
+    while True:
+        if isinstance(node, ast.Subscript):
+            vals = _const_values(node.slice, fn, consts)
+            keys.insert(0, vals if vals is not None else ["?"])
+            node = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr in ("setdefault", "get") and node.args:
+            vals = _const_values(node.args[0], fn, consts)
+            keys.insert(0, vals if vals is not None else ["?"])
+            node = node.func.value
+        elif isinstance(node, ast.BoolOp) and node.values:   # c.get("a") or {}
+            node = node.values[0]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" and node.args:
+            node = node.args[0]   # dict(c.get("a") or {})
+        elif isinstance(node, ast.Name):
+            return node.id, keys
+        else:
+            return None, keys
+
+
+def _join(prefix, keys):
+    if not keys:
+        return [prefix] if prefix else []
+    return [".".join(([prefix] if prefix else []) + list(p)) for p in itertools.product(*keys)]
+
+
+def written_keys(src_root):
+    found = {}
+    for path in sorted(glob.glob(os.path.join(src_root, "**", "*.py"), recursive=True)):
+        rel = os.path.relpath(path, src_root)
         with open(path, encoding="utf-8") as f:
             tree = ast.parse(f.read())
+        consts = {n.targets[0].id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                  and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+                  and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)}
         for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
-            names = {c.args[0].id for c in ast.walk(fn) if isinstance(c, ast.Call)
-                     and getattr(c.func, "attr", getattr(c.func, "id", "")) == "save_config"
-                     and c.args and isinstance(c.args[0], ast.Name)}
+            where = f"{rel}:{fn.name}"
+            roots = {}
+
+            def add(key, where=where):
+                found.setdefault(key, []).append(where)
+
+            def literal(d, prefix, roots=roots, fn=fn, consts=consts, add=add):
+                for k, v in zip(d.keys, d.values):
+                    if k is None:
+                        base, keys = _chain(v, fn, consts)
+                        if base:
+                            for p in _join(prefix, keys) or [prefix]:
+                                roots.setdefault(base, p)
+                        continue
+                    for kv in _const_values(k, fn, consts) or ["?"]:
+                        key = f"{prefix}.{kv}" if prefix else kv
+                        add(key)
+                        if isinstance(v, ast.Dict):
+                            literal(v, key)
+                        else:
+                            base, keys = _chain(v, fn, consts)
+                            if base and not keys:
+                                roots.setdefault(base, key)
+            for c in ast.walk(fn):
+                if isinstance(c, ast.Call) and getattr(c.func, "attr", getattr(c.func, "id", "")) == "save_config" \
+                        and c.args:
+                    a0 = c.args[0]
+                    if isinstance(a0, ast.Name):
+                        roots.setdefault(a0.id, "")
+                    elif isinstance(a0, ast.Dict):
+                        literal(a0, "")
+            changed = True
+            while changed:
+                changed = False
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                        base, keys = _chain(n.value, fn, consts)
+                        name = n.targets[0].id
+                        if base in roots and keys and name not in roots:
+                            roots[name] = _join(roots[base], keys)[0]
+                            changed = True
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call) and rel.endswith("gate_cli.py") and getattr(node.func, "id", "") == "_set":
                     for kw in node.keywords:
-                        found.setdefault(f"gate.{kw.arg}", []).append(f"{rel}:{fn.name}")
-                if not isinstance(node, ast.Assign):
-                    continue
-                for t in node.targets:
-                    if not (isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant)
-                            and isinstance(t.slice.value, str)):
+                        add(f"gate.{kw.arg}")
+                targets = []
+                if isinstance(node, (ast.Assign, ast.Delete)):
+                    targets = node.targets
+                elif isinstance(node, ast.AugAssign):
+                    targets = [node.target]
+                for t in targets:
+                    if rel.endswith("gate_cli.py") and fn.name == "_set":
+                        continue   # sus claves son las de cada llamada a _set (arriba)
+                    if isinstance(t, ast.Subscript):
+                        base, keys = _chain(t, fn, consts)
+                        if base in roots:
+                            for k in _join(roots[base], keys):
+                                add(k)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                        and not (rel.endswith("gate_cli.py") and fn.name == "_set"):
+                    meth = node.func.attr
+                    base, keys = _chain(node.func.value, fn, consts)
+                    if base not in roots or meth not in ("update", "pop", "setdefault", "clear", "popitem"):
                         continue
-                    base = t.value
-                    if isinstance(base, ast.Call) and getattr(base.func, "attr", "") == "setdefault" \
-                            and isinstance(base.func.value, ast.Name) and base.func.value.id in names \
-                            and base.args and isinstance(base.args[0], ast.Constant):
-                        found.setdefault(f"{base.args[0].value}.{t.slice.value}", []).append(f"{rel}:{fn.name}")
-                    elif isinstance(base, ast.Name) and base.id in names:
-                        found.setdefault(t.slice.value, []).append(f"{rel}:{fn.name}")
+                    pre = _join(roots[base], keys)
+                    for prefix in pre or [roots[base]]:
+                        if meth == "update":
+                            for a in node.args:
+                                if isinstance(a, ast.Dict):
+                                    literal(a, prefix)
+                                else:
+                                    add(f"{prefix}.?" if prefix else "?")
+                            for kw in node.keywords:
+                                if kw.arg:
+                                    add(f"{prefix}.{kw.arg}" if prefix else kw.arg)
+                        elif meth == "setdefault" and node.args and (len(node.args) < 2 or isinstance(
+                                node.args[1], (ast.Dict, ast.List, ast.Tuple, ast.Set))):
+                            continue   # crear el contenedor no cambia nada; lo que se escriba dentro, sí, y se ve
+                        elif meth in ("pop", "setdefault") and node.args:
+                            for kv in _const_values(node.args[0], fn, consts) or ["?"]:
+                                add(f"{prefix}.{kv}" if prefix else kv)
+                        elif meth in ("clear", "popitem"):
+                            add(f"{prefix}.?" if prefix else "?")
     return found
+
+
+def _written_keys(src_root: str = SRC) -> dict:
+    """{clave: [dónde]} de lo que una función escribe en el objeto que luego va a config.save_config: subíndices (también
+    anidados y con la clave en una variable que se resuelve por constantes), `{**c, "k": v}`, update, pop, setdefault de
+    un valor y del; y las claves de gate.* que escribe arx gate (gate_cli._set). «?»: una clave que no se resuelve."""
+    return written_keys(src_root)
+
+
+def _classified(key: str, schema: dict) -> bool:
+    """Una clave (o una de las que la contienen: «intel» clasifica «intel.abuseipdb.report») con su clase."""
+    parts = key.split(".")
+    return any(".".join(parts[:i]) in selfprotect.CONFIG_KEYS or ".".join(parts[:i]) in schema
+               for i in range(1, len(parts) + 1))
 
 
 class EveryKeyAnOfficialCommandWritesIsClassified(unittest.TestCase):
@@ -60,8 +200,69 @@ class EveryKeyAnOfficialCommandWritesIsClassified(unittest.TestCase):
         self.assertGreater(len(found), 10)
         self.assertIn("gate.mode", found)
         self.assertIn("gate.since", found)
-        loose = {k: v for k, v in found.items() if k not in selfprotect.CONFIG_KEYS and k not in schema}
+        loose = {k: sorted(set(v)) for k, v in found.items() if not _classified(k, schema)}
         self.assertEqual(loose, {}, "clasifícalas en selfprotect.CONFIG_KEYS (y, si endurecen, en _free_change)")
+
+    def test_the_guardian_sees_each_way_of_writing(self):
+        """La guardiana ve `{**c, …}`, los subíndices anidados, las claves en variable, update, pop, del y lo que se
+        escribe en un alias (`a = c.setdefault("x", {})`)."""
+        src = """
+from arx import config
+KEY = "konst"
+def f(cfg, flag):
+    config.save_config({**cfg, "lit": 1, "nest": {"inner": 2}})
+def g():
+    cfg = config.load_config_disk()
+    cfg["a"]["b"] = 1
+    k = "uno" if flag else "dos"
+    cfg["var"][k] = 2
+    cfg[KEY] = 3
+    cfg.update({"upd": 4}, )
+    cfg.update(kw=5)
+    cfg.pop("gone", None)
+    del cfg["deleted"]
+    box = cfg.setdefault("alias", {})
+    box["inside"] = 6
+    cfg.setdefault("made", [])
+    cfg["dyn"][unknown()] = 7
+    config.save_config(cfg)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "m.py"), "w", encoding="utf-8") as f:
+                f.write(src)
+            got = set(_written_keys(d))
+        for key in ("lit", "nest", "nest.inner", "a.b", "var.uno", "var.dos", "konst", "upd", "kw", "gone",
+                    "deleted", "alias.inside", "dyn.?"):
+            self.assertIn(key, got)
+        self.assertNotIn("made", got)    # crear el contenedor no cambia nada
+        self.assertNotIn("alias", got)
+
+    def test_every_key_a_real_setup_writes_is_classified(self):
+        """La guardiana parte de lo que escribe un `arx setup` de verdad (desatendido, en un directorio aparte), y del
+        config.json que escribió el de 0.1.1.1 (tests/data): ninguna clave sin su clase."""
+        import json
+        from unittest import mock
+        from _core_fixture import _isolate
+        from arx import config
+        from arx.modules import config_cli, setup
+        _isolate(self)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "respuestas.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"lang": "es", "admin_name": "ana", "admin_key": "una frase larga para la prueba",
+                       "openai_key": "sk-" + "x" * 40, "webhook_url": "https://hook.example/x"}, f)
+        os.chmod(path, 0o600)
+        with mock.patch("sys.stdin"), mock.patch("builtins.print"):
+            self.assertEqual(setup.run(answers=path), 0)
+        schema = config_cli._schema()
+        with open(os.path.join(os.path.dirname(__file__), "data", "config-0.1.1.1-setup.json"), encoding="utf-8") as f:
+            old = json.load(f)
+        for name, cfg in (("setup", config.load_config_disk()), ("setup 0.1.1.1", old)):
+            keys = selfprotect._flat(cfg)
+            self.assertGreater(len(keys), 10, name)
+            loose = sorted(k for k in keys if not _classified(k, schema))
+            self.assertEqual(loose, [], f"{name}: clasifícalas en selfprotect.CONFIG_KEYS")
 
     def test_the_classes_are_known(self):
         self.assertLessEqual(set(selfprotect.CONFIG_KEYS.values()), {"rule", "account"})
@@ -73,6 +274,34 @@ def free(key, old, new, present=True):
 
 def iso(dt):
     return dt.isoformat(timespec="seconds")
+
+
+class TheBudgetOfAValuableTree(unittest.TestCase):
+    """kernel.valuable.trees: sin cuenta solo se baja el presupuesto propio de un árbol que ya lo tenía."""
+
+    def sus(self, old, new):
+        def cfg(trees):
+            return {"kernel": {"valuable": {"trees": trees}}} if trees is not None else {}
+        return selfprotect.config_suspicious(cfg(old), cfg(new))
+
+    def test_only_a_lower_budget_is_free(self):
+        a, b = {"path": "/srv/a", "budget": 500}, "/srv/b"
+        self.assertEqual(self.sus([a, b], [{**a, "budget": 100}, b]), [])
+        self.assertEqual(self.sus([a, b], [a, b]), [])
+        for new in ([{**a, "budget": 501}, b], ["/srv/a", b], [a, {"path": "/srv/b", "budget": 9}], [a], [b, a],
+                    [a, b, "/srv/c"], [{**a, "budget": 0}, b], [{**a, "budget": True}, b], [{**a, "budget": "100"}, b],
+                    [{"path": "/srv/x", "budget": 100}, b], [{**a, "budget": 100, "otra": 1}, b], None, "/srv/a"):
+            self.assertEqual(self.sus([a, b], new), ["kernel.valuable.trees"], new)
+        self.assertEqual(self.sus(None, [a]), ["kernel.valuable.trees"])
+
+    def test_the_command_names_the_key_of_its_change(self):
+        from arx import accounts
+        op = accounts._slug("config set kernel.valuable.trees[/srv/a].budget 900")
+        old = {"kernel": {"valuable": {"trees": [{"path": "/srv/a", "budget": 500}]}}, "channels": {"loosen": "key"}}
+        new = {"kernel": {"valuable": {"trees": [{"path": "/srv/a", "budget": 900}]}}, "channels": {"loosen": "key"}}
+        self.assertEqual(selfprotect.config_outside_op(op, old, new), [])
+        new["channels"]["loosen"] = "code"
+        self.assertEqual(selfprotect.config_outside_op(op, old, new), ["channels.loosen"])
 
 
 class TheKeysOfTheGate(unittest.TestCase):
@@ -154,12 +383,12 @@ class WhatTheGateCommandsLeaveWithTheGateStopped(_Gate):
         from arx import config
         self.start()
         self.k.close()
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         change(cfg.setdefault("gate", {}))
         config.write_json(config.config_path(), cfg)          # a mano, con el gate parado
         self.start()
         tampered = [e for e in self.k.events if e["action"] == "self_state_tampered"]
-        return (self.k.config_in_force(config.load_config()).get("gate") or {}), tampered
+        return (self.k.config_in_force(config.load_config_disk()).get("gate") or {}), tampered
 
     def test_gate_on_and_prevent_are_taken(self):
         now = datetime.now(timezone.utc)

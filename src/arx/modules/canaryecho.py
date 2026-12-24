@@ -1580,7 +1580,7 @@ def known_reader(exe: str) -> bool:
     configuración (`canaries.known_readers`), como `trust`: lo escribe la CLI con cuenta (X1)."""
     if not isinstance(exe, str) or not exe.startswith("/") or len(exe) > 4096 or "\n" in exe:
         return False
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     if not isinstance(cfg.get("canaries"), dict):
         cfg["canaries"] = {}
     lst = [x for x in cfg["canaries"].get("known_readers") or [] if isinstance(x, str)]
@@ -1907,7 +1907,7 @@ def trust(item: str) -> bool:
     s = str(item).strip()
     if not (re.fullmatch(r"(?i)as[0-9]{1,10}", s) or _trust_net(s) is not None):
         return False
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     if not isinstance(cfg.get("canaries"), dict):
         cfg["canaries"] = {}
     c = cfg["canaries"]

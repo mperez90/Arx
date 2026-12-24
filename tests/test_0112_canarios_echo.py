@@ -23,7 +23,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import consensus, ed25519, jury, sealbox, tpmseal  # noqa: E402
-from arx.modules import canaries, canaryecho as ce  # noqa: E402
+from arx.modules import canaries, canaryecho as ce, canaryops  # noqa: E402
 
 ZONE = "example-echo.net"
 URL = "https://w.example"
@@ -39,6 +39,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        cli = mock.patch.dict(canaryops._cli, {"on": False})   # aquí se es el guardián, no una orden de otra prueba
+        cli.start()
+        self.addCleanup(cli.stop)
         for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
             old = os.environ.get(k)
             os.environ[k] = os.path.join(self.tmp, sub)
@@ -926,7 +929,6 @@ class Final(Base):
 
     def setUp(self):
         super().setUp()
-        from arx.modules import canaryops
         self.ops = canaryops
         self.addCleanup(canaryops._reset_for_tests)
         self.plant()

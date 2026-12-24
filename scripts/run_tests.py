@@ -27,7 +27,7 @@ procesos hijos) a ese fichero. Por la terminal solo sale «pruebas privadas: N, 
 pública + privada contra la suite entera. Lo privado es lo que la suite entera tiene y la pública no (también las
 variantes que una prueba pública genera de clases privadas). En este modo se admiten -v, -f y -k.
 
-Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
+Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v; varios -p: los ficheros de cualquiera de ellos]
       ARX_TESTS_KEEP_TMP=1 deja el directorio para mirar qué quedó.
       ARX_PRIVATE_TESTS=<dir>        las privadas de ese directorio (si no tiene tests/, falla)
       ARX_PRIVATE_TESTS=off          solo la suite pública, aunque exista ../arx-pruebas
@@ -40,6 +40,7 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
 from __future__ import annotations
 
 import atexit
+import fnmatch
 import functools
 import json
 import os
@@ -182,6 +183,30 @@ def _say_leftovers(base: str | None = None) -> list[str]:
     return lines
 
 
+def file_patterns(argv: list[str]) -> tuple[list[str], list[str]]:
+    """(los -p, lo demás). unittest se queda solo con el último -p; aquí valen todos: los ficheros de cualquiera de ellos."""
+    wanted, rest, it = [], [], iter(argv)
+    for a in it:
+        if a in ("-p", "--pattern"):
+            wanted.append(next(it, ""))
+        elif a.startswith("--pattern="):
+            wanted.append(a.partition("=")[2])
+        elif a.startswith("-p"):
+            wanted.append(a[2:])
+        else:
+            rest.append(a)
+    return wanted, rest
+
+
+class _Files(unittest.TestLoader):
+    def __init__(self, wanted: list[str]):
+        super().__init__()
+        self.wanted = wanted
+
+    def _match_path(self, path, full_path, pattern):
+        return any(fnmatch.fnmatch(path, p) for p in self.wanted or [pattern])
+
+
 def _inner(argv: list[str]) -> int:
     # lo primero que se registra sale lo último: después de lo que las pruebas borran al salir (sus atexit)
     atexit.register(_say_leftovers)
@@ -190,8 +215,9 @@ def _inner(argv: list[str]) -> int:
     if argv[:1] == ["--start"]:
         start, argv, public = argv[1], argv[2:], False
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if "-v" in argv else 1)
-    prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *[a for a in argv if a != "-v"]],
-                         testRunner=runner, exit=False)
+    wanted, argv = file_patterns([a for a in argv if a != "-v"])
+    prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *argv],
+                         testRunner=runner, testLoader=_Files(wanted), exit=False)
     if not prog.result.wasSuccessful():
         return 1
     # con lo privado dentro, sus saltos no son de ninguna lista pública
