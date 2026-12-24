@@ -24,7 +24,7 @@ from arx.modules import dnsearly, gate, guard, response, safepath, selfprotect, 
 EXE = "/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz"
 MAIN = {"UNIT_PATH": "arx.service", "EARLY_UNIT_PATH": "arx-firewall.service", "DOWN_UNIT_PATH": "arx-down.service",
         "REVIVE_UNIT_PATH": "arx-revive.service", "REVIVE_TIMER_PATH": "arx-revive.timer",
-        "MAINTENANCE_SLICE_PATH": "arx-maintenance.slice", "AUTO_SERVICE_PATH": "arx-learn.service",
+        "SLICE_PATH": "arx.slice", "MAINTENANCE_SLICE_PATH": "arx-maintenance.slice", "AUTO_SERVICE_PATH": "arx-learn.service",
         "AUTO_TIMER_PATH": "arx-learn.timer"}
 
 
@@ -52,7 +52,7 @@ class Units(unittest.TestCase):
             self.addCleanup(p.__exit__, None, None, None)
         self.addCleanup(config._note_written)
         self.enforce = True
-        self.texts = {**service._unit_texts(EXE, True), service.MAINTENANCE_SLICE_PATH: service.maintenance_slice_text()}
+        self.texts = {**service._slice_texts(), **service._unit_texts(EXE, True)}
         self.assertEqual(service.place_units(self.texts), (list(self.texts), []))
 
     def systemctl(self, *a, **kw):

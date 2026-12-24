@@ -14,6 +14,7 @@ Mientras no cambie la generación de nftables, es una petición netlink de unas 
 """
 from __future__ import annotations
 
+import calendar
 import collections
 import os
 import re
@@ -32,6 +33,7 @@ POLL_ALONE_S = 2.0             # sin los avisos del núcleo
 BUSY, BUSY_S, BUSY_GAP_S = 20, 60.0, 2.0   # tantas reposiciones en ese tiempo: a partir de ahí, con una pausa entre una y otra
 STALE_S = 60.0
 CAUSE_S = 60.0
+ENDED_S = 10.0                 # lo que pudo tardar en verse (y en reponerse) lo que cambió una orden que ya terminó
 AUTHOR_S = 0.25                # quién confirmó un cambio llega después de los avisos del cambio: hasta unas decenas de ms
 CAUSE_WAIT_S = 0.6             # y quien pregunta por la causa puede haberlo visto antes que el vigía
 RELOADS = 6                    # cambios de una recarga normal del firewall en un barrido (`restart` para y arranca: dos)
@@ -305,12 +307,34 @@ def _as_installed(unit: str, exes: set[str]) -> bool:
         return False
 
 
-def _ran_by(pids: set[int]) -> str | None:
-    """El servicio del firewall que lanzó alguno de esos procesos, según systemd (guarda el pid de cada orden de una unidad
-    aunque ya haya terminado)."""
+_EXEC = re.compile(r"start_time=\[([^\]]*)\] ; stop_time=\[([^\]]*)\] ; pid=(\d+)")
+_STAMP = re.compile(r"(?:[A-Z][a-z]{2} )?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC")
+
+
+def _stamp(text: str) -> float | None:
+    m = _STAMP.fullmatch(text.strip())
+    try:
+        return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) if m else None
+    except ValueError:
+        return None
+
+
+def _was_it(line: str, seen: dict[int, float]) -> bool:
+    """¿Corría esa orden de la unidad cuando se vio el cambio de ese pid? systemd recuerda el pid de cada orden, y el número lo
+    puede llevar después otro proceso: vale si empezó antes y no había terminado, o acababa de hacerlo."""
+    for start, stop, pid in _EXEC.findall(line):
+        at, began, ended = seen.get(int(pid)), _stamp(start), _stamp(stop)
+        if at is not None and began is not None and began <= at and \
+                (stop.strip() == "n/a" or ended is not None and at < ended + 1 + ENDED_S):
+            return True
+    return False
+
+
+def _ran_by(seen: dict[int, float]) -> str | None:
+    """El servicio del firewall que lanzó alguno de esos procesos, según systemd. `seen`: {pid: cuándo se vio su cambio}."""
     try:
         r = runcmd.run(["systemctl", "show", "-p", "Id,ExecStart,ExecReload,ExecStop", *sorted(FIREWALL_UNITS)],
-                       capture_output=True, text=True, timeout=10)
+                       capture_output=True, text=True, timeout=10, env={"TZ": "UTC", "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
     unit, mine = None, False   # un bloque por unidad, separados por una línea vacía; dentro, el orden lo elige systemd
@@ -319,7 +343,7 @@ def _ran_by(pids: set[int]) -> str | None:
         if name == "Id":
             unit = value.strip()
         elif name:
-            mine = mine or any(int(p) in pids for p in re.findall(r"\bpid=(\d+)", value) if int(p))
+            mine = mine or _was_it(value, seen)
         elif mine:
             return unit
     return None
@@ -330,7 +354,9 @@ def _culprits(events: list[dict], ran_by=None) -> tuple[list[str], str | None]:
     who = [w for e in events for w in e["who"] if w.get("name")]
     seen = [w for w in who if w.get("cgroup")]
     unit = next((w["unit"] for w in seen if w["cgroup"] == f"system.slice/{w.get('unit')}" and w["unit"] in FIREWALL_UNITS), None)
-    blind = {w["pid"] for w in who if not w.get("cgroup")}
+    blind: dict[int, float] = {}
+    for e in events:
+        blind.update({w["pid"]: max(e["at"], blind.get(w["pid"], 0.0)) for w in e["who"] if w.get("name") and not w.get("cgroup")})
     unit = unit or ((ran_by or _ran_by)(blind) if blind else None)
     if unit and all(w["cgroup"] == f"system.slice/{unit}" for w in seen) and _as_installed(unit, {w["exe"] for w in who if w.get("exe")}):
         return [unit], unit   # él y nadie más
@@ -349,7 +375,7 @@ def cause(ran_by=None, now: float | None = None) -> str | None:
     at, end = time.time() if now is None else now, time.monotonic() + (CAUSE_WAIT_S if _state["mode"] == "on" else 0)
     while True:
         unit, told = _told
-        new = [{"who": who} for t, who in list(_lately) if t > told and 0 <= at - t <= CAUSE_S or t > at]
+        new = [{"at": t, "who": who} for t, who in list(_lately) if t > told and 0 <= at - t <= CAUSE_S or t > at]
         if _events or new:
             return _culprits(list(_events) or new, ran_by)[1]
         if 0 <= at - told <= CAUSE_S or time.monotonic() >= end:

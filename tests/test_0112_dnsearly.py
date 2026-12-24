@@ -473,7 +473,7 @@ class Protection(unittest.TestCase):
         roles = selfprotect._arx_cgfiles(root)
         ino = os.stat(os.path.join(root, "arx-dnsearly.service", "cgroup.kill")).st_ino
         self.assertEqual(roles[ino], 3)
-        self.assertIn(("arx-dnsearly.service", os.stat(os.path.join(root, "arx-dnsearly.service")).st_ino),
+        self.assertIn(("arx-dnsearly.service", root, os.stat(os.path.join(root, "arx-dnsearly.service")).st_ino),
                       selfprotect._cgfiles_key(root))
 
     def test_its_drop_in_comes_and_goes_with_the_guards(self):

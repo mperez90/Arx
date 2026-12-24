@@ -34,10 +34,12 @@ class WhichServices(unittest.TestCase):
         with self.tree(WEB, PG15 + "/sub", APP, "a.slice/a-b.slice/a-b-c.slice/hondo.service",
                        "user.slice/user-1000.slice/user@1000.service/app.slice/x.service", "machine.slice/caja.service",
                        "kubepods.slice/kubepods-besteffort.slice/y.service", "arxconfine.slice/z.service",
+                       "arx.slice/arx.service", "arx.slice/arx-maintenance.slice/x.service",
                        "system.slice/docker-abc.scope/w.service"):
             self.assertEqual(profile.running_services(), sorted([WEB, PG15, APP, "a.slice/a-b.slice/a-b-c.slice/hondo.service"]))
             self.assertIn(PG15, profile._live_cgroups().values())
             self.assertIn("user.slice/user-1000.slice", profile._live_cgroups().values())      # el nivel 2, de todo
+            self.assertIn("arx.slice/arx.service", profile._live_cgroups().values())
 
     def test_what_has_no_profile(self):
         no = ["system.slice/system-getty.slice/getty@tty1.service", "system.slice/system-modprobe.slice/modprobe@drm.service",
@@ -447,7 +449,8 @@ class Programs(unittest.TestCase):
             return profile._exec_events({ev["unit"]: s} if s else {}, now, {}, {})
 
     def test_the_path_of_a_service_of_any_system_slice(self):
-        for cg, unit in ((APP, APP), (PG15 + "/x", PG15), (WEB, WEB), ("web.slice/app.service", "web.slice/app.service")):
+        for cg, unit in ((APP, APP), (PG15 + "/x", PG15), (WEB, WEB), ("web.slice/app.service", "web.slice/app.service"),
+                         ("arx.slice/arx.service", "arx.slice/arx.service"), ("lxc/x/" + PG15, "lxc/x/" + PG15)):
             self.assertEqual(execwatch._SERVICE_RE.match(cg).group(1), unit)
         for cg in ("user.slice/user-1000.slice/user@1000.service/app.slice/x.service", "machine.slice/x.service",
                    "kubepods.slice/kubepods-burstable.slice/x.service", "system.slice/docker-abc.scope/x.service",
