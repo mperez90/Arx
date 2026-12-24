@@ -824,6 +824,14 @@ class WhenAStepFails(_Scripts):
         self.assertIn("refreshing Arx's units after the upgrade failed", r.stderr)
         self.assertIn("No space left on device", r.stderr)          # el motivo, en la salida de apt
 
+    def test_the_rpm_says_it_too(self):
+        self.put("refresh.rc", "1")
+        self.put("refresh.msg", "OSError: [Errno 28] No space left on device")
+        r, _calls = self.run_script(rpm_scriptlet("post", "preun"), "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("refreshing Arx's units after the upgrade failed", r.stderr)
+        self.assertIn("No space left on device", r.stderr)          # el motivo, en la salida de dnf
+
     def test_no_hook_of_the_packages_throws_its_output_away(self):
         for name in ("build-deb.sh", "build-rpm.sh"):
             with open(os.path.join(ROOT, "packaging", name), encoding="utf-8") as f:

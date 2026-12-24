@@ -15,3 +15,10 @@ def units_stopped():
             mock.patch.object(selfprotect, "_cgroup_members", lambda unit, root=None: []), \
             mock.patch.object(selfprotect, "_unit_procs", lambda unit: False):
         yield
+
+
+def stopped_for(test) -> None:
+    """units_stopped for the whole test (from its setUp)."""
+    cm = units_stopped()
+    cm.__enter__()
+    test.addCleanup(cm.__exit__, None, None, None)

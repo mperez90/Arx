@@ -292,6 +292,8 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         for p in stubs:
             p.start()
             self.addCleanup(p.stop)
+        from _stopped import stopped_for
+        stopped_for(self)      # systemd contesta al show: sus unidades, paradas y sin nadie en su cgroup
         self.cg = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.cg, True)
         p = mock.patch.object(service, "CGROUP_FS", self.cg)
