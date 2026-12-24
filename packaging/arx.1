@@ -165,6 +165,10 @@ Every setting from the console, checked against its type and limits. Changing on
 value only hardens; each change goes to the sealed log. What has its own command (model keys, accounts, alerts, AI
 levels, self\-protection, the Arx network) is shown with it.
 .TP
+.BI "block " ip
+Block one address now, for 60 minutes. No account needed: it hardens. Never this server's own addresses, the one you are
+connected from, or one marked out\-of\-bounds.
+.TP
 .BR "unblock " [ \fIip\fP | \fIid\fP ]
 List temporary blocks, or lift one now (an account).
 .TP

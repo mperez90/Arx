@@ -287,6 +287,32 @@ class Reconcile(Base):
         self.assertEqual([[u["unit"] for u in b["revert"]["units"]] for b in response._load_blocks()],
                          [["a.service"]])
 
+    def test_what_a_block_already_carries_is_not_adopted_twice(self):
+        """Arx cayó entre apuntar lo hecho en su bloqueo y retirar la nota: la misma contención no acaba en dos."""
+        self.patch(response, "_cgroup_in_set", lambda set_name, path: True)
+        self.patch(response, "_unit_pinned", lambda unit: False)
+        a, b = ({"unit": f"{x}.service", "path": f"system.slice/{x}.service", "set": "confined2"} for x in "ab")
+        response._save_blocks([{"fp": "f1", "detail": "x", "expires_at": None,
+                                "revert": {"tool": "confine", "exe": "/opt/x", "units": [dict(a)], "scopes": []}}])
+        self.intent({"tool": "confine", "exe": "/opt/x", "units": [dict(a)], "scopes": [], "stopped": []})
+        self.assertEqual(response.reconcile_intents(), [])
+        self.assertEqual(response._load_intents(), [])
+        self.assertEqual(len(response._load_blocks()), 1)
+        # y si solo una parte estaba apuntada, se adopta lo que falta, una vez aunque haya dos notas
+        for _ in range(2):
+            self.intent({"tool": "confine", "exe": "/opt/x", "units": [dict(a), dict(b)], "scopes": [], "stopped": []})
+        self.assertEqual([e["what"] for e in response.reconcile_intents()], ["adopted"])
+        self.assertEqual([[u["unit"] for u in x["revert"]["units"]] for x in response._load_blocks()],
+                         [["a.service"], ["b.service"]])
+
+    def test_a_stopped_process_a_block_already_carries_is_not_adopted_twice(self):
+        self.patch(response, "_held_alive", lambda b: [(p, True) for p in b["revert"]["pids"]])
+        response._save_blocks([{"fp": "f1", "detail": "x", "expires_at": None,
+                                "revert": {"tool": "sigstop", "exe": "/opt/x", "pids": [4242]}}])
+        self.intent({"tool": "sigstop", "exe": "/opt/x", "pids": [4242, 4243], "pid_only": True})
+        self.assertEqual([e["what"] for e in response.reconcile_intents()], ["adopted"])
+        self.assertEqual([b["revert"]["pids"] for b in response._load_blocks()], [[4242], [4243]])
+
     def test_a_frozen_container_and_a_cpu_limit_are_checked(self):
         frozen = {"system.slice/docker-abc.scope": True, "system.slice/docker-def.scope": False}
         self.patch(response, "_cgroup_frozen", lambda path: frozen.get(path, False))
