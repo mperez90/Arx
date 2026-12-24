@@ -37,6 +37,7 @@ import struct
 import threading
 import time
 
+from arx import fswalk
 from arx.modules import bpflsm as b, fanfd, vitals
 
 UNITS = ("kdump.service", "kdump-tools.service")
@@ -222,7 +223,7 @@ def _walk(paths) -> list[str]:
     for p in paths:
         if os.path.isdir(p):
             got = []
-            for base, dirs, names in os.walk(p):
+            for base, dirs, names in fswalk.tree(p):
                 dirs.sort()
                 got += [os.path.join(base, n) for n in sorted(names)]
                 if len(got) >= 40 * CONF_MAX:
@@ -549,7 +550,7 @@ class Watch:
 
     def _mark(self, path: str, how: int, extra: int) -> bool:
         return self.libc.fanotify_mark(self.fd, FAN_MARK_ADD | how, FAN_OPEN_PERM | FAN_CLOSE_WRITE | extra, -100,
-                                       os.path.realpath(path).encode()) == 0
+                                       os.fsencode(os.path.realpath(path))) == 0
 
     def stop(self) -> None:
         self.stop_ev.set()

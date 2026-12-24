@@ -1155,12 +1155,14 @@ def _btrfs_devs(mountinfo: str | None = None) -> set:
 
 def pod_levels(root: str = "/sys/fs/cgroup") -> dict:
     """{id de cgroup: nivel}: los cgroups de nivel 2 que agrupan pods de Kubernetes (las clases de QoS, con el driver de
-    systemd o con cgroupfs): lo que cuenta en ellos es el pod (nivel 3), no la clase entera."""
+    systemd o con cgroupfs): lo que cuenta en ellos es el pod (nivel 3), no la clase entera. Lo pide el gate para el
+    núcleo: desde la raíz abierta del árbol (selfprotect._cg_stat)."""
+    from arx.modules import selfprotect
     out = {}
     for rel in ("kubepods.slice/kubepods-burstable.slice", "kubepods.slice/kubepods-besteffort.slice",
                 "kubepods/burstable", "kubepods/besteffort"):
         try:
-            out[os.stat(os.path.join(root, rel)).st_ino] = 3
+            out[selfprotect._cg_stat(os.path.join(root, rel), ns=False).st_ino] = 3
         except OSError:
             continue
     return out
@@ -1170,11 +1172,11 @@ def deep_levels(root: str = "/sys/fs/cgroup") -> dict:
     """{id de cgroup de nivel 2: nivel}: los que agrupan servicios o pods, para que cuente el de debajo. Un servicio dentro
     de un slice de nivel 2 (las instancias de una plantilla, system.slice/system-x.slice/x@1.service, o Slice=: como lo
     reconoce el gate, unitpath) y los pods de Kubernetes (pod_levels)."""
-    from arx.modules import unitpath
+    from arx.modules import selfprotect, unitpath
     out = {}
     for path, _unit in unitpath.running(root, (3,)):
         try:
-            out[os.stat(os.path.join(root, path.rsplit("/", 1)[0])).st_ino] = 3
+            out[selfprotect._cg_stat(os.path.join(root, path.rsplit("/", 1)[0]), ns=False).st_ino] = 3
         except OSError:
             continue
     out.update(pod_levels(root))

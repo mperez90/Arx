@@ -424,7 +424,7 @@ class _SweepBase(_Base):
                   mock.patch.object(selfprotect, "_comm", lambda pid: self.comm.get(pid)),
                   mock.patch.object(selfprotect, "_kill", self.killed.append),
                   mock.patch.object(selfprotect, "_cgroup_kill", lambda d: self.cgkill.append(d) or True),
-                  mock.patch.object(selfprotect.os, "rmdir", self.removed.append)):
+                  mock.patch.object(selfprotect, "_cg_rmdir", self.removed.append)):
             p.start()
             self.addCleanup(p.stop)
         self.k = selfprotect.Keeper({"protect": {"enabled": True}})

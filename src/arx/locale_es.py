@@ -4501,6 +4501,8 @@ ES = {
         '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
     'the file system does not answer':
         'el sistema de ficheros no contesta',
+    "it has no layers of its own: its files are on the server's disk":
+        'no tiene capas propias: sus ficheros están en el disco del servidor',
     'served by a program (FUSE) or over the network: the gate does not go in':
         'la sirve un programa (FUSE) o la red: el gate no entra',
     '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
@@ -5908,6 +5910,26 @@ ES = {
         'no se encontró su montaje',
     'no backend':
         'sin manera de guardar versiones',
+    "Arx's guardian cannot open the cgroup tree of this server ({why}): what it reads from it (containers, service profiles, hidden processes, maintenance, pressure, confinements) is not looked at by its path":
+        "el guardián de Arx no puede abrir el árbol de cgroups de este servidor ({why}): lo que lee de él (contenedores, perfiles de servicios, procesos escondidos, mantenimiento, presión, confinamientos) no se mira por su ruta",
+    "it is read from a copy of the tree checked to be cgroup2 and PID 1's, never by its path. Look at:  findmnt -R /sys/fs/cgroup":
+        "se lee de una copia del árbol comprobada (cgroup2 y la de PID 1), nunca por su ruta. Mira:  findmnt -R /sys/fs/cgroup",
+    'the cgroup tree could not be opened ({why}): processes are not compared with their cgroups':
+        'no se pudo abrir el árbol de cgroups ({why}): los procesos no se comparan con sus cgroups',
+    'hidden processes are found by comparing /proc with the cgroups, read from a checked copy of the tree, never by its path':
+        'los procesos escondidos se encuentran comparando /proc con los cgroups, leídos de una copia comprobada del árbol, nunca por su ruta',
+    'the maintenance scope {scope} could not be looked at ({why}): it is stopped whole':
+        'no se pudo mirar el scope de mantenimiento {scope} ({why}): se para entero',
+    'what is left in it is read from a checked copy of the cgroup tree, never by its path':
+        'lo que queda en él se lee de una copia comprobada del árbol de cgroups, nunca por su ruta',
+    'the cgroup tree could not be opened ({why}): {unit} is not slowed down':
+        'no se pudo abrir el árbol de cgroups ({why}): {unit} no se frena',
+    'without a checked copy of the cgroup tree, hidden processes are not looked for':
+        'sin una copia comprobada del árbol de cgroups, no se buscan procesos escondidos',
+    "{n} file(s) of the cgroup of Arx's relay could not be put in its set: they are not guarded":
+        "{n} fichero(s) del cgroup del relevo de Arx no se pudieron meter en su conjunto: no están guardados",
+    'they are found in a checked copy of the cgroup tree, never by its path. Look at:  journalctl -u arx-gate-relay':
+        'se buscan en una copia comprobada del árbol de cgroups, nunca por su ruta. Mira:  journalctl -u arx-gate-relay',
     'nothing fits the copies budget ({gb} GB)':
         'nada cabe en el presupuesto de copias ({gb} GB)',
     '{n} file(s) left out (budget, size or count)':
@@ -10971,6 +10993,22 @@ ES = {
     "/sys/fs/cgroup":
         "algo montado encima del árbol de cgroups, o falta el directorio de una unidad de Arx en marcha. Mira:  "
         "findmnt -R /sys/fs/cgroup",
+    "Arx's gate does not see the cgroup of {what} in the cgroup tree: it cannot protect it in the kernel":
+        "el gate de Arx no ve el cgroup de {what} en el árbol de cgroups: no puede protegerlo en el núcleo",
+    "the gate reads its own cgroup and the guardian's from the root of cgroup2, and they are running. Something mounted "
+    "over the tree or a changed tree. Look at:  findmnt -R /sys/fs/cgroup":
+        "el gate lee su propio cgroup y el del guardián desde la raíz de cgroup2, y están en marcha. Algo montado encima "
+        "del árbol, o un árbol cambiado. Mira:  findmnt -R /sys/fs/cgroup",
+    "Arx's gate runs in a cgroup namespace of its own: it does not see the cgroup tree of the system nor protect "
+    "Arx's cgroups in it":
+        "el gate de Arx corre en un espacio de cgroups propio: no ve el árbol de cgroups del sistema ni protege en él "
+        "los cgroups de Arx",
+    "its unit does not ask for it; a drop-in can (ProtectControlGroups=private, PrivatePIDs=). Look at:  systemctl cat "
+    "arx-gate":
+        "su unidad no lo pide; un drop-in puede (ProtectControlGroups=private, PrivatePIDs=). Mira:  systemctl cat "
+        "arx-gate",
+    "in a cgroup namespace (a container): Arx's own cgroup view does not apply":
+        "en un espacio de cgroups (un contenedor): la vista de los cgroups de Arx no aplica",
     "nothing guards them in the kernel now":
         "el núcleo no los guarda ahora",
     "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "
@@ -12557,6 +12595,12 @@ ES = {
         "atender las órdenes y al guardián",
     "letting go of an answer that got stuck":
         "soltar una respuesta que se quedó atascada",
+    "looking after its marks":
+        "repasar sus marcas",
+    "The gate goes on deciding with the marks it had, and starts that thread again on its own. A server short of memory, of "
+    "open files or of processor does this; if it was not, look at who touched the gate at that time":
+        "El gate sigue decidiendo con las marcas que tenía, y arranca otra vez ese hilo él solo. Le pasa a un servidor sin "
+        "memoria, sin ficheros abiertos libres o sin procesador; si no era eso, mira quién tocó el gate a esa hora",
     "Arx's gate stopped {what} from {at} to {until}":
         "el gate de Arx dejó de {what} desde las {at} hasta las {until}",
     "Arx's gate has not been {what} since {at}":
@@ -12946,6 +12990,40 @@ ES = {
         'borrar la configuración, las cuentas, el estado y el contador del TPM de Arx (con el permiso de  arx authorize-upgrade --remove ), antes de quitar el paquete',
     'All of them get in again with their codes when you come back to this version.':
         'Todas vuelven a entrar con sus códigos cuando vuelvas a esta versión.',
+    "the system's cgroup2 options changed ({found} instead of {was}): Arx's guardian put them back":
+        "las opciones de cgroup2 de todo el sistema cambiaron ({found} en vez de {was}): el guardián de Arx las repuso",
+    "the system's cgroup2 options changed ({found} instead of {was}) and Arx's guardian could not put them back: {err}":
+        "las opciones de cgroup2 de todo el sistema cambiaron ({found} en vez de {was}) y el guardián de Arx no pudo "
+        "reponerlas: {err}",
+    "those options are the whole system's (nsdelegate, memory_recursiveprot…); mounting cgroup2 again changes them. "
+    "Look at:  findmnt -no OPTIONS /sys/fs/cgroup":
+        "esas opciones son de todo el sistema (nsdelegate, memory_recursiveprot…); montar cgroup2 otra vez las cambia. "
+        "Mira:  findmnt -no OPTIONS /sys/fs/cgroup",
+    "of systemd (PID 1)":
+        "de systemd (PID 1)",
+    "of Arx's gate":
+        "del gate de Arx",
+    "of Arx's guardian":
+        "del guardián de Arx",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, became read-only: Arx made it writable again":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, pasó a solo lectura: Arx lo volvió a dejar "
+        "de escritura",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, became read-only and Arx could not make it writable "
+    "again: {err}":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, pasó a solo lectura y Arx no pudo volver a "
+        "dejarlo de escritura: {err}",
+    "systemd manages the services' cgroups through it, and Arx contains through it. Look at:  findmnt -t cgroup2 -o "
+    "TARGET,OPTIONS -N {pid}":
+        "por ahí lleva systemd los cgroups de los servicios, y por ahí contiene Arx. Mira:  findmnt -t cgroup2 -o "
+        "TARGET,OPTIONS -N {pid}",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, was unmounted: systemd and Arx lose the services' "
+    "cgroups there until it is back":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, se desmontó: systemd y Arx pierden ahí los "
+        "cgroups de los servicios hasta que vuelva",
+    "nothing legitimate unmounts it while the system runs; restarting the server mounts it again. Look at:  findmnt -t "
+    "cgroup2 -o TARGET,OPTIONS -N {pid}":
+        "nada legítimo lo desmonta con el sistema en marcha; reiniciar el servidor lo vuelve a montar. Mira:  findmnt -t "
+        "cgroup2 -o TARGET,OPTIONS -N {pid}",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
     "it stays out of it until the next reboot":
         "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "
@@ -13039,4 +13117,8 @@ ES = {
         'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
     "a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace func+N, or a library without symbols): Arx treats it as rewritten code. If it is your tracing, stop it or place it at the start of the function, then restart smbd; if nobody here traces smbd, investigate":
         "un uprobe registrado en {at} de {path} ({n} en total) no está al inicio de una función (bpftrace func+N, o una biblioteca sin símbolos): Arx lo trata como código reescrito. Si es tu trazado, páralo o ponlo al inicio de la función y reinicia smbd; si aquí nadie traza smbd, investiga",
+    "▸ {what}: another Arx {what} (pid {pid}) is still running and doing its work: this one waits for it to leave and then takes over":
+        "▸ {what}: otro Arx {what} (pid {pid}) sigue en marcha y haciendo su trabajo: este espera a que se vaya y entonces sigue él",
+    "▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over":
+        "▸ {what}: el otro Arx {what} (pid {pid}) se fue: sigue este",
 }
