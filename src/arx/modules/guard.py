@@ -193,6 +193,13 @@ def _own_artifacts() -> tuple[dict[str, str], set[str]]:
     for d in service.DROPIN_DIRS:
         skip.update(glob.glob(f"{d}/*"))
     own = dict(integrity.own_artifacts())
+    # 0.1.2: los drop-ins de la autoprotección (RefuseManualStop=yes) con su texto exacto: los vuelve a poner el
+    # postinst de una actualización o el cierre de una ventana, y no son «una unidad o un drop-in nuevo»; con otro texto,
+    # sí se dice
+    import hashlib as _hashlib
+    from arx.modules import selfprotect as _selfprotect
+    for _path, _text in _selfprotect.dropins().items():
+        own.setdefault(_path, _hashlib.sha256(_text.encode()).hexdigest())
     # también las unidades de Arx selladas aparte (arx-gate, el temporizador de learn --auto): Rocky 9, el enlace de
     # `systemctl enable arx-gate` salía como integridad alta
     names = {os.path.basename(p): p for p in (*service._units(), *self_units)
@@ -3078,6 +3085,7 @@ def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
         _quietly(lambda: notify.send(tr("♻ {host}: {detail}", host=socket.gethostname(), detail=detail), cfg,
                                      budget_s=20.0), None)
     _quietly(persist_watch_status, None)
+    _quietly(lambda: service.goodbye("memory"), None)   # el último latido lo da él (el ExecStopPost ya no corre Arx)
     (exit_now or selfprotect.exit_now)(0)
 
 
@@ -3269,6 +3277,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # parado antes con el sistema parándose y de vuelta en el mismo arranque: ese apagado no ocurrió (crítico, con
         # aviso; en su hilo, para no esperar a los canales)
         _shutdown_check_soon()
+    if service and hangguard.in_service():
+        # 0.1.2: una parada que el guardián anterior no dijo (su ExecStopPost la dejó anotada), en crítico
+        from arx.modules import service as _service
+        _quietly(_service.report_unsaid, None)
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -3439,7 +3451,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _protect_cfg[0] = cfg
         from arx.modules import hangguard as _hangguard
         _unit = "arx.service" if _hangguard.in_service() else None   # también con cgroup v1
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
+        # 0.1.2: al irse, el guardián dice él lo que antes decía su ExecStopPost (service.goodbye)
+        from arx.modules import service as _svcmod
+        _goodbye = (lambda why: _svcmod.goodbye(why)) if _unit else None
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit, on_leave=_goodbye).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3464,7 +3479,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit).install(), None)
+            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit, on_leave=_goodbye).install(), None)
         if hangguard.in_service() and threading.current_thread() is threading.main_thread():
             _quietly(_ignore_stray_signals, None)
     if pending:

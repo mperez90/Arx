@@ -324,6 +324,8 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
         for p in stubs:
             p.start()
             self.addCleanup(p.stop)
+        from _stopped import stopped_for
+        stopped_for(self)      # systemd contesta al show: sus unidades, paradas y sin nadie en su cgroup
         self.cg = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.cg, True)
         p = mock.patch.object(service, "CGROUP_FS", self.cg)
@@ -346,6 +348,21 @@ class TheServiceLeavesNothingOfArx(unittest.TestCase):
     def run_it(self):
         with redirect_stdout(io.StringIO()):
             return service.uninstall()
+
+    def test_nor_its_proxy_its_slice_limits_or_its_learn_timer(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proxy = os.path.join(d, "arx.service.d", "60-arx-proxy.conf")
+        sl = os.path.join(d, "arx.slice")
+        limits = os.path.join(sl + ".d", "60-arx-limits.conf")
+        for p in (proxy, limits):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "w").close()
+        with mock.patch.object(service, "PROXY_DROPIN", proxy), mock.patch.object(service, "SLICE_PATH", sl):
+            self.assertEqual(self.run_it(), 0)
+        self.assertFalse(os.path.exists(proxy))
+        self.assertFalse(os.path.exists(limits))
+        self.assertIn(("disable", "--now", "arx-learn.timer"), self.calls)   # no apunta a un programa que ya no está
 
     def test_nothing_of_arx_is_left(self):
         from arx.modules import gate

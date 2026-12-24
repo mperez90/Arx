@@ -846,7 +846,9 @@ class Signer:
             return "started"
         if beat.get("boot_id") != _boot_id():
             return "boot"
-        allowed = {SERVICE: ("starting", "running"), STOP: ("stopped",), CLI: ("running", "stopped")}[role]
+        # 0.1.2: el guardián da él su último latido al irse (service.goodbye); el ExecStopPost de una unidad de antes,
+        # todavía con su rol
+        allowed = {SERVICE: ("starting", "running", "stopped"), STOP: ("stopped",), CLI: ("running", "stopped")}[role]
         if beat.get("state") not in allowed:
             return "state"
         if role == CLI and beat.get("state") == "stopped" and beat.get("why") != "witness_removed":

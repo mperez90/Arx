@@ -2186,8 +2186,10 @@ class N4OneReadOfThePackage(unittest.TestCase):
         from arx.modules import upgrade_permit as up
         proc = os.path.join(self.tmp, "proc")
         os.makedirs(os.path.join(proc, "42", "fd"))
+        from test_0112_lim_confianza_manifiestos import make_deb
         deb = os.path.join(self.tmp, "arx_9.9.9_all.deb")
-        open(deb, "wb").close()
+        with open(deb, "wb") as f:                           # un paquete que por dentro es arx
+            f.write(make_deb("arx", "9.9.9", "all", {}))
         with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
             f.write(b"\0".join([b"/tmp/dpkg", b"--unpack", deb.encode()]) + b"\0")
         fake_dpkg = os.path.join(self.tmp, "dpkg")

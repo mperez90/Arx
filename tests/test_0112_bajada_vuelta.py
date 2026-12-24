@@ -281,10 +281,8 @@ class TheOlderVersionsPreinstAsksTheInstalledArx(_RoundTrip):
         from arx.modules import upgrade_permit as up
         self.up = up
         self.absent = True
-        self.mark = os.path.join(self.tmp, "downgrade-refused")
         for p in (mock.patch.object(up, "_say", lambda *a, **k: None),
                   mock.patch.object(up, "_record", lambda *a, **k: None),
-                  mock.patch.object(up, "REFUSED_MARK", self.mark),
                   mock.patch.object(selfprotect, "gate_absent", lambda: self.absent)):
             p.start()
             self.addCleanup(p.stop)
@@ -353,10 +351,12 @@ class TheOlderVersionsPreinstAsksTheInstalledArx(_RoundTrip):
                                        "until": time.time() + 600, "used_at": None, "gate": True}
         self.absent = False
         self.assertTrue(self.ask_preinst()[0])                      # el gate vivo, con el permiso
-        Path(self.mark).write_text(f"{MANAGER} {BORN}\n")          # el prerm: el gate no se fue
+        self.k.refused_downgrade = lambda: [MANAGER, BORN]          # el prerm: el gate no se fue, y lo anotó
         self.assertFalse(self.ask_preinst()[0])
-        Path(self.mark).write_text(f"{MANAGER} 1\n")               # el de otra transacción no cuenta
+        self.k.refused_downgrade = lambda: [MANAGER, 1]             # el de otra transacción no cuenta
         self.assertTrue(self.ask_preinst()[0])
+        Path(os.path.join(self.tmp, "downgrade-refused")).write_text(f"{MANAGER} {BORN}\n")
+        self.assertTrue(self.ask_preinst()[0])                      # un fichero suelto no niega nada
 
 
 # La unidad del gate de 0.1.1.1 (la que su refresh-maintenance escribió y selló en la bajada), con el ExecStart del lab

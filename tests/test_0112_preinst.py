@@ -74,7 +74,7 @@ class TheStopVerdict(unittest.TestCase):
             self.assertIn("transacción", self.pol.package_verdict())
             self.assertNotIn("nombre del fichero", self.pol.package_verdict())
             with mock.patch.dict(os.environ, {"DPKG_MAINTSCRIPT_NAME": "preinst"}):
-                self.assertIn("arx_<versión>", self.pol.package_verdict())   # desde un paquete con otro nombre
+                self.assertIn("por dentro diga que es arx", self.pol.package_verdict())   # desde un paquete
             self.window = True
             self.assertIsNone(self.pol.package_verdict())
         self.assertEqual(self.seen, [])
@@ -124,7 +124,7 @@ class TheCheckForThePackage(unittest.TestCase):
 class AUnitThatReallyStopped(unittest.TestCase):
     def gone(self, show, members=(), procs=False):
         with mock.patch.object(sdbus, "show", lambda unit, props: show), \
-                mock.patch.object(selfprotect, "_cgroup_members", lambda unit: list(members)), \
+                mock.patch.object(selfprotect, "_cgroup_members", lambda unit, root=None: list(members)), \
                 mock.patch.object(selfprotect, "_unit_procs", lambda unit: procs):
             return selfprotect.unit_gone("arx.service")
 
@@ -136,6 +136,36 @@ class AUnitThatReallyStopped(unittest.TestCase):
         self.assertFalse(self.gone({"ActiveState": "inactive", "MainPID": "4242"}))
         for st in ("active", "activating", "reloading", "deactivating"):
             self.assertFalse(self.gone({"ActiveState": st, "MainPID": "0"}), st)
+
+    def test_both_slices_and_the_cgroups_below_count(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        root = os.path.join(d, "cg")
+        unit_dirs = {"arx.slice": os.path.join(root, "arx.slice", "arx.service"),
+                     "system.slice": os.path.join(root, "system.slice", "arx.service")}
+        for u in unit_dirs.values():
+            os.makedirs(os.path.join(u, "inner"))
+            for x in (root, os.path.dirname(u), u, os.path.join(u, "inner")):
+                open(os.path.join(x, "cgroup.controllers"), "w").close()
+            for x, n in ((u, 1), (os.path.join(u, "inner"), 0)):
+                with open(os.path.join(x, "cgroup.stat"), "w") as f:
+                    f.write(f"nr_descendants {n}\nnr_dying_descendants 0\n")
+                open(os.path.join(x, "cgroup.procs"), "w").close()
+
+        def gone():
+            with mock.patch.object(sdbus, "show", lambda unit, props: {"ActiveState": "inactive", "MainPID": "0"}), \
+                    mock.patch.object(selfprotect, "CGROUP", os.path.join(root, "arx.slice")), \
+                    mock.patch.object(selfprotect, "LEGACY_CGROUP", os.path.join(root, "system.slice")), \
+                    mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: None), \
+                    mock.patch.object(selfprotect, "_unit_procs", lambda unit: False):
+                return selfprotect.unit_gone("arx.service")
+        self.assertTrue(gone())
+        for where, u in unit_dirs.items():
+            with open(os.path.join(u, "inner", "cgroup.procs"), "w") as f:
+                f.write("4242\n")
+            self.assertFalse(gone(), where)        # parada, systemd ya no dice en cuál estuvo: se miran los dos
+            open(os.path.join(u, "inner", "cgroup.procs"), "w").close()
+        self.assertTrue(gone())
 
     def test_what_cannot_be_read_is_not_stopped(self):
         self.assertFalse(self.gone(None))
@@ -247,9 +277,12 @@ exit 0
 echo "arx $*" >> "$FAKE/calls"
 case "$*" in
   "authorize-upgrade --help") cat "$FAKE/arx.help" 2>/dev/null; exit 0 ;;
+  "--version") echo "Arx 0.1.3"; exit 0 ;;
   "authorize-upgrade --check stop") [ -f "$FAKE/verdict.msg" ] && cat "$FAKE/verdict.msg" >&2
     exit "$(cat "$FAKE/verdict.rc" 2>/dev/null || echo 0)" ;;
   "service uninstall") exit "$(cat "$FAKE/uninstall.rc" 2>/dev/null || echo 0)" ;;
+  "service refresh-maintenance") [ -f "$FAKE/refresh.msg" ] && cat "$FAKE/refresh.msg" >&2
+    exit "$(cat "$FAKE/refresh.rc" 2>/dev/null || echo 0)" ;;
   "authorize-upgrade --check upgrade"*) exit "$(cat "$FAKE/arx.check.rc" 2>/dev/null || echo 0)" ;;
 esac
 exit 0
@@ -626,14 +659,34 @@ class TheDebRemoval(_Scripts):
 
     def test_the_fallback_removes_them_once_stopped(self):
         self.put("uninstall.rc", "1")
-        r, _calls = self.run_script(deb_script("prerm"), "remove")
+        left = ("etc/systemd/system/arx.slice.d/60-arx-limits.conf",
+                "etc/systemd/system/arx-maintenance.slice.d/60-arx-limits.conf",
+                "etc/systemd/system/arx.service.d/60-arx-proxy.conf",
+                "etc/systemd/system/arx-learn.timer", "etc/systemd/system/arx-learn.service")
+        for rel in left:
+            os.makedirs(os.path.dirname(os.path.join(self.d, rel)), exist_ok=True)
+            with open(os.path.join(self.d, rel), "w") as f:
+                f.write("[Unit]\n")
+        r, calls = self.run_script(deb_script("prerm"), "remove")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.exists("etc/systemd/system/arx.service"))
+        for rel in left:                                   # nada que apunte después a un programa que ya no está
+            self.assertFalse(self.exists(rel), rel)
+        for rel in ("etc/systemd/system/arx.slice.d", "etc/systemd/system/arx-maintenance.slice.d"):
+            self.assertFalse(self.exists(rel), rel)
+        self.assertIn("disable --now arx-learn.timer", calls)
 
 
 class TheRpmUpgrade(_Scripts):
     def pre(self):
         return self.run_script(rpm_scriptlet("pre", "post"), "2")
+
+    def test_the_version_before_is_kept_even_without_run_arx(self):
+        if os.path.isdir(os.path.join(self.d, "run", "arx")):
+            os.rmdir(os.path.join(self.d, "run", "arx"))
+        r, _calls = self.pre()
+        self.assertNotIn("pkg-old-version", r.stderr)
+        self.assertTrue(self.exists("run/arx/pkg-old-version"))
 
     def test_what_arx_will_refuse_is_not_asked_and_nothing_changes(self):
         self.put("verdict.rc", "3")
@@ -705,3 +758,115 @@ class TheSharedHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WhatThePackageSaysAtTheEnd(_Scripts):
+    """After an upgrade of a configured Arx: one line, from which version to which, and what is left to do; the guide to
+    put it on guard, only when it is not configured yet (accounts, not the authorization word). The same in the .rpm."""
+
+    def postinst(self, *args):
+        return self.run_script(deb_script("postinst"), *args)
+
+    def test_an_undone_change_does_not_say_updated(self):
+        os.makedirs(os.path.join(self.d, "etc", "arx"), exist_ok=True)
+        with open(os.path.join(self.d, "etc", "arx", "config.json"), "w") as f:
+            f.write("{}")
+        r, _calls = self.postinst("abort-upgrade", "0.1.1.1")
+        self.assertNotIn("updated", r.stdout)
+        self.assertIn("Arx stays at 0.1.3: the change to 0.1.1.1 was undone.", r.stdout)
+        for args in (("abort-remove",), ("abort-remove", "in-favour", "otro", "1.0"),
+                     ("abort-deconfigure", "in-favour", "otro", "1.0")):
+            r, _calls = self.postinst(*args)
+            self.assertNotIn("updated", r.stdout, args)           # solo configure dice de qué versión a cuál
+
+    def test_an_upgrade_of_a_configured_arx_says_one_line(self):
+        with open(os.path.join(self.d, "etc/arx/config.json"), "w") as f:
+            f.write("{}\n")
+        r, _calls = self.postinst("configure", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Arx 0.1.2 -> 0.1.3: updated.", r.stdout)
+        self.assertNotIn("To put it on guard", r.stdout)
+        self.assertNotIn("pending", r.stdout)
+
+    def test_what_is_left_to_do_is_said(self):
+        with open(os.path.join(self.d, "etc/arx/config.json"), "w") as f:
+            f.write("{}\n")
+        os.unlink(os.path.join(self.d, "etc/systemd/system/arx.service"))
+        r, _calls = self.postinst("configure", "0.1.2")
+        self.assertIn("pending: the 24/7 defense is not installed:  sudo arx service install", r.stdout)
+
+    def test_a_new_install_shows_the_guide_with_the_account(self):
+        r, _calls = self.postinst("configure", "")
+        self.assertIn("To put it on guard", r.stdout)
+        self.assertIn("your account (passphrase and authenticator app)", r.stdout)
+        self.assertNotIn("authorization word", r.stdout)
+
+    def test_the_rpm_says_the_same(self):
+        with open(os.path.join(ROOT, "packaging", "build-rpm.sh"), encoding="utf-8") as f:
+            rpm = f.read()
+        post = rpm.split("\n%post\n", 1)[1].split("\n%preun\n", 1)[0]
+        self.assertIn('if [ "\\$1" -ge 2 ] && [ -f /etc/arx/config.json ]; then', post)
+        self.assertIn("-> $VERSION: updated.", post)
+        self.assertIn("pending: the 24/7 defense is not installed:  sudo arx service install", post)
+        self.assertIn("your account (passphrase and authenticator app)", post)
+        self.assertNotIn("authorization word", post)
+        self.assertIn("/run/arx/pkg-old-version", rpm.split("\n%pre\n", 1)[1].split("\n%post\n", 1)[0])
+
+
+class WhenAStepFails(_Scripts):
+    """The scripts of an upgrade with each step failing in turn: at the end the self-protection drop-ins are in place,
+    or the output (what apt or dnf show) says why not. Never in silence."""
+
+    def preinst(self):
+        return self.run_script(deb_script("preinst"), "upgrade", "0.1.2")
+
+    def dropins_in_place(self):
+        return os.path.exists(self.dropin) and os.path.exists(self.gdropin)
+
+    def test_everything_goes_well(self):
+        r, _calls = self.preinst()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r, _calls = self.run_script(deb_script("postinst"), "configure", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.dropins_in_place())
+        self.assertNotIn("failed", r.stderr)
+
+    def test_the_unpack_fails_and_dpkg_aborts(self):
+        self.assertEqual(self.preinst()[0].returncode, 0)
+        r, _calls = self.run_script(deb_script("postrm"), "abort-upgrade", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.dropins_in_place())
+        self.assertEqual(self.state("arx.service"), "active")
+
+    def test_the_stop_fails(self):
+        self.put("arx.service.refuse", "")
+        self.alive_in_cgroup("arx.service")
+        r, _calls = self.preinst()
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(self.dropins_in_place())
+        self.assertIn("keeps running", r.stderr)
+
+    def test_the_disk_is_full_when_the_units_are_refreshed(self):
+        self.assertEqual(self.preinst()[0].returncode, 0)
+        self.put("refresh.rc", "1")
+        self.put("refresh.msg", "OSError: [Errno 28] No space left on device")
+        r, _calls = self.run_script(deb_script("postinst"), "configure", "0.1.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.dropins_in_place())                    # el preinst no los quitó
+        self.assertIn("refreshing Arx's units after the upgrade failed", r.stderr)
+        self.assertIn("No space left on device", r.stderr)          # el motivo, en la salida de apt
+
+    def test_the_rpm_says_it_too(self):
+        self.put("refresh.rc", "1")
+        self.put("refresh.msg", "OSError: [Errno 28] No space left on device")
+        r, _calls = self.run_script(rpm_scriptlet("post", "preun"), "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("refreshing Arx's units after the upgrade failed", r.stderr)
+        self.assertIn("No space left on device", r.stderr)          # el motivo, en la salida de dnf
+
+    def test_no_hook_of_the_packages_throws_its_output_away(self):
+        for name in ("build-deb.sh", "build-rpm.sh"):
+            with open(os.path.join(ROOT, "packaging", name), encoding="utf-8") as f:
+                text = f.read()
+            self.assertNotIn("refresh-maintenance >/dev/null 2>&1 || true", text, name)
+

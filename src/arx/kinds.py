@@ -67,6 +67,14 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
     "processes": (1, N_("suspend the process (SIGSTOP) for analysis"), True,
                   N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
+    # M1: la siembra única de los servidores de salida del sistema, al actualizar: se dice, nadie la aceptó
+    "egress_seeded": (0, N_("log it; look at them, and if they are all yours:  arx accept --egress-seen"), True,
+                      N_("they were in the system's files when Arx was updated: Arx took them once, without an account "
+                         "accepting them")),
+    # un espejo de paquetes o un proxy nuevo que declara el sistema: Arx no lo toma por uno de sus destinos hasta aceptarlo
+    "egress_hosts": (0, N_("log it; if it is yours, accept it and Arx never cuts it:  arx accept"),
+                     True, N_("the system declares it in a file root writes without an account: Arx does not take it "
+                              "as one of its own destinations until you accept it")),
     "login_users": (2, N_("lock all access for the account and close its sessions (it does not "
                           "unlock on its own)"), False,
                     N_("a new connected account may be a legitimate admin → needs your word or the "

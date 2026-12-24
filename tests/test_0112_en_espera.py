@@ -34,6 +34,7 @@ class AnotherOneStillDoesTheWork(unittest.TestCase):
         self.assertEqual(notes.count("WATCHDOG=1"), 3)
         self.assertEqual(len(execs), 1)
         self.assertEqual(execs[0][0], sys.executable)
+        self.assertEqual(execs[0][1], list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv]))
 
     def test_a_pid_taken_by_another_process_counts_as_gone(self):
         notes, execs = self.run_standby([(1, 77), (1, 78)])
