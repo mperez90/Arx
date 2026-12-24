@@ -35,18 +35,24 @@ GUARD, ROOT, DEV, NOW = 500, 4242, 0x1B, 5_000_000_000
 B = bpflsm
 
 
-def _vm(pid, window=0):
+def _vm(pid, window=0, ns=B.INIT_CGROUP_NS):
+    """La tarea en 0x6000, en el espacio de cgroups `ns` (el inicial, si no se dice)."""
     tables = {"protect": {struct.pack("<I", GUARD): struct.pack("<I", B.ROLE_GUARD)},
               "state": {struct.pack("<I", 0): struct.pack("<QQ", window, 0)}}
     vm = ByteVM(MAPS, tables, KEYS, pid, task=[0x6000])
+    vm.put(0x6000 + OFF["nsproxy"], 8, 0x6100)
+    vm.put(0x6100 + OFF["cgroup_ns"], 8, 0x6200)
+    vm.put(0x6200 + OFF["cgns_inum"], 4, ns)
+    base = vm.helper
+    vm.helper = lambda n, r: 0x6000 if n == B.HELPER_CURRENT_TASK_BTF else base(n, r)
     return vm, tables
 
 
 class TheNewMountAfterGetTree(unittest.TestCase):
     """sb_set_mnt_opts con el superbloque de cgroup2 del sistema."""
 
-    def kernel(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, sb=True, window=0, arg=0):
-        vm, tables = _vm(pid, window)
+    def kernel(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, sb=True, window=0, arg=0, ns=B.INIT_CGROUP_NS):
+        vm, tables = _vm(pid, window, ns)
         base = vm.helper
         vm.helper = lambda n, r: NOW if n == B.HELPER_KTIME else base(n, r)
         ctx, block = 0x1000, 0x4000
@@ -66,6 +72,13 @@ class TheNewMountAfterGetTree(unittest.TestCase):
         self.assertEqual(self.kernel(1)[0], "allow")             # systemd al arrancar
         self.assertEqual(self.kernel(GUARD)[0], "allow")
         self.assertEqual(self.kernel(ROOT, window=NOW + 1)[0], "allow")
+
+    def test_from_another_cgroup_namespace(self):
+        """systemd-nspawn tras su unshare, un contenedor con su espacio: el mismo superbloque, pero sus opciones no
+        cambian desde ahí (apply_cgroup_root_flags solo en init_cgroup_ns)."""
+        got, tables = self.kernel(ROOT, ns=4026532111)
+        self.assertEqual(got, "allow")
+        self.assertEqual(tables.get("tries", {}), {})
 
     def test_other_superblocks(self):
         self.assertEqual(self.kernel(ROOT, magic=0xEF53)[0], "allow")
@@ -245,8 +258,8 @@ class TheKernelTellsTheGate(unittest.TestCase):
     """Con el ringbuf urgente, sb_set_mnt_opts y sb_remount del cgroup2 del sistema lo dicen al gate en el acto:
     {KIND_CG2_OPTIONS, tgid, gancho, 0, comm}. Lleno, se cuenta en el mapa de perdidos."""
 
-    def kernel(self, prog, pid, full=False, magic=B.CGROUP2_MAGIC):
-        vm, tables = _vm(pid)
+    def kernel(self, prog, pid, full=False, magic=B.CGROUP2_MAGIC, ns=B.INIT_CGROUP_NS):
+        vm, tables = _vm(pid, ns=ns)
         vm.maps = {**MAPS, "lost": LOST}
         vm.keysize = {**KEYS, "lost": 4}
         tables["lost"] = {struct.pack("<I", 0): struct.pack("<Q", 0)}
@@ -278,6 +291,11 @@ class TheKernelTellsTheGate(unittest.TestCase):
             self.assertEqual((got, len(sent)), ("allow", 1), pid)
         got, sent, _vm_ = self.kernel(B.remount_program, 1)
         self.assertEqual((got, struct.unpack_from("<I", sent[0], 8)[0]), ("allow", B.CG2_HOOK_REMOUNT))
+
+    def test_not_from_another_cgroup_namespace(self):
+        for prog in (B.cg2opts_program, B.remount_program):
+            got, sent, _vm_ = self.kernel(prog, ROOT, ns=4026532111)
+            self.assertEqual((got, sent), ("allow", []), prog.__name__)
 
     def test_not_for_other_filesystems(self):
         for prog in (B.cg2opts_program, B.remount_program):
@@ -386,6 +404,24 @@ class TheGateOnlyNotes(unittest.TestCase):
         with mock.patch.object(selfprotect, "guard_running", lambda: True):
             self.flush()
         self.assertEqual(sorted((e["by"]["pid"], e["n"]) for e in self.seen(k)), [(4242, 500), (4243, 1)])
+
+    def test_the_gate_notes_the_options_of_this_boot_when_it_loads(self):
+        """Si el gate llega antes que el guardián, la base de este arranque es la suya (si nadie la apuntó aún)."""
+        k = selfprotect.Keeper({})
+        seen = []
+        with mock.patch.object(bpflsm, "SelfGuard", lambda ring=None: mock.Mock()), \
+                mock.patch.object(k, "_urgent", lambda: None), \
+                mock.patch.object(selfprotect, "cg_kind", lambda: None), \
+                mock.patch.object(selfprotect, "_cg2_base", seen.append):
+            k._load_guard()
+        self.assertEqual(seen, [["nsdelegate"]])
+        seen.clear()
+        with mock.patch.object(bpflsm, "SelfGuard", lambda ring=None: mock.Mock()), \
+                mock.patch.object(k, "_urgent", lambda: None), \
+                mock.patch.object(selfprotect, "cg_kind", lambda: "ns"), \
+                mock.patch.object(selfprotect, "_cg2_base", seen.append):
+            k._load_guard()
+        self.assertEqual(seen, [], "en un contenedor, no")
 
     def test_not_systemd_nor_arx_nor_short_records(self):
         k = selfprotect.Keeper({})
@@ -564,8 +600,8 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
 class TheGuardiansWatch(unittest.TestCase):
     """bpflsm.Cg2Watch: el mismo aviso, del superbloque de cgroup2 del sistema, sin decidir nada."""
 
-    def run_watch(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV):
-        vm, tables = _vm(pid)
+    def run_watch(self, pid, magic=B.CGROUP2_MAGIC, dev=DEV, ns=B.INIT_CGROUP_NS):
+        vm, tables = _vm(pid, ns=ns)
         vm.maps = {**MAPS, "lost": LOST}
         vm.keysize = {**KEYS, "lost": 4}
         tables["lost"] = {struct.pack("<I", 0): struct.pack("<Q", 0)}
@@ -587,6 +623,7 @@ class TheGuardiansWatch(unittest.TestCase):
                                                                       B.CG2_HOOK_MOUNT))
 
     def test_only_the_systems_cgroup2(self):
+        self.assertEqual(self.run_watch(ROOT, ns=4026532111), ("allow", []))     # desde otro espacio no cambian
         self.assertEqual(self.run_watch(ROOT, magic=0xEF53), ("allow", []))
         self.assertEqual(self.run_watch(ROOT, dev=DEV + 1), ("allow", []))
 

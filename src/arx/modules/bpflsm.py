@@ -1976,6 +1976,25 @@ CG2_EVENT_AT, CG2_EVENT_SIZE = -136, 32      # el registro del ringbuf urgente, 
 CG2_HOOK_MOUNT, CG2_HOOK_REMOUNT = 1, 2
 
 
+def _from_init_cgns(off: dict, label: str = "allow") -> list:
+    """Si quien lo hace no está en el espacio de cgroups inicial, a `label`: desde otro (un contenedor, systemd-nspawn
+    tras su unshare) un montaje de cgroup2 comparte el superbloque del sistema, pero sus opciones no cambian
+    (apply_cgroup_root_flags solo actúa en init_cgroup_ns). Sin los desplazamientos (nsproxy, cgroup_ns, cgns_inum),
+    nada: como antes. Usa r0 y r1."""
+    if any(off.get(k) is None for k in ("nsproxy", "cgroup_ns", "cgns_inum")):
+        return []
+    return [
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, label),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, label),
+        ldx_dw(1, 1, off["cgroup_ns"]),
+        ("jeq_imm", 1, 0, label),
+        ldx_w(1, 1, off["cgns_inum"]),
+        ("jne32_imm", 1, INIT_CGROUP_NS, label),   # los 32 bits de abajo (el imm se extendería con signo)
+    ]
+
+
 def _cg2_event(ring: tuple[int, int] | None, hook: int) -> list:
     """cgvista4: al ringbuf urgente del gate, {tipo KIND_CG2_OPTIONS, tgid, gancho, 0, comm[16]}: el gate mira las
     opciones en el acto (y las repone si cambiaron). Sin ringbuf, nada: queda su repaso. Usa r0-r5."""
@@ -2011,6 +2030,7 @@ def remount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ar
         ldx_dw(3, 2, off["s_magic"]),
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
         *([ldx_w(3, 2, off["s_dev"]), ("jne32_imm", 3, dev, "allow")] if dev is not None else []),
+        *_from_init_cgns(off),                 # desde otro espacio de cgroups no cambian
         *_cg2_event(ring, CG2_HOOK_REMOUNT),   # antes de que cambien: el gate vuelve a mirar en seguida
         mov_imm(8, 1),
         st_w(10, -8, ROLE_SLICE_LIMITS),
@@ -2033,7 +2053,8 @@ def cg2opts_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, ar
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
         ldx_w(3, 2, off["s_dev"]),
         ("jne32_imm", 3, dev, "allow"),
-        *_cg2_event(ring, CG2_HOOK_MOUNT),     # ya cambiaron (get_tree): el gate las repone en el acto
+        *_from_init_cgns(off),                 # desde otro espacio de cgroups, el mismo superbloque sin cambiarlas
+        *_cg2_event(ring, CG2_HOOK_MOUNT),     # ya cambiaron (get_tree): el guardián las repone en el acto
         mov_imm(8, 1),
         st_w(10, -8, ROLE_SLICE_LIMITS),
         mov_imm(7, CGOPTS_MARK),
@@ -2053,6 +2074,7 @@ def cg2watch_program(off: dict, arg: int, dev: int, ring: tuple[int, int], hook:
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
         ldx_w(3, 2, off["s_dev"]),
         ("jne32_imm", 3, dev, "allow"),
+        *_from_init_cgns(off),
         *_cg2_event(ring, hook),
         "allow",
         mov_imm(0, 0),
@@ -2122,14 +2144,7 @@ def newcg2_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, typ
         ("jne_imm", 1, CGROUP2_NAME[0], "allow"),
         ldx_w(1, 10, -12),
         ("jne_imm", 1, CGROUP2_NAME[1], "allow"),
-        call(HELPER_CURRENT_TASK_BTF),
-        ("jeq_imm", 0, 0, "allow"),
-        ldx_dw(1, 0, off["nsproxy"]),
-        ("jeq_imm", 1, 0, "allow"),
-        ldx_dw(1, 1, off["cgroup_ns"]),
-        ("jeq_imm", 1, 0, "allow"),
-        ldx_w(1, 1, off["cgns_inum"]),
-        ("jne32_imm", 1, INIT_CGROUP_NS, "allow"),   # los 32 bits de abajo (el imm se extendería con signo)
+        *_from_init_cgns(off),
         mov_imm(8, 1),
         st_w(10, -8, ROLE_SLICE_LIMITS),
         mov_imm(7, CGOPTS_MARK),

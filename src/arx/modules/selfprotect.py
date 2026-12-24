@@ -5526,12 +5526,19 @@ class Keeper:
                                     "changed": changed})
 
     def _load_guard(self) -> None:
-        """Carga SelfGuard con el ringbuf urgente del gate (cgvista4: sus avisos de cgroup2, a la cadena)."""
+        """Carga SelfGuard con el ringbuf urgente del gate (cgvista4: sus avisos de cgroup2, a la cadena) y apunta las
+        opciones de cgroup2 de este arranque si no las apuntó nadie (el gate puede llegar antes que el guardián)."""
         from arx.modules import bpflsm
         with self.creating():   # el ringbuf también: su id, entre los de Arx (su página del lector es de escritura)
             ring = self._urgent()
             self.sg = bpflsm.SelfGuard(ring=(ring.fd, ring.lost_fd) if ring is not None else None)
         self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
+        try:   # las opciones de cgroup2 de este arranque, si nadie las apuntó aún: las repone el guardián contra ellas
+            from arx import cgroupfs
+            if cg_kind() is None:
+                _cg2_base(cgroupfs.cgroup2_options())
+        except Exception as _err:  # noqa: BLE001 - sin apuntarlas, las apunta el guardián al arrancar
+            vitals.swallowed("selfprotect._load_guard", _err)
 
     def _urgent(self):
         """cgvista4: el ringbuf urgente del gate (bpfring) y, la primera vez y cada vez que se vuelve a cargar

@@ -79,9 +79,25 @@ class OnTheRealKernel(unittest.TestCase):
         cls.start = options()
         say("núcleo", os.uname().release, "· opciones de cgroup2:", ",".join(cls.start),
             "· ganchos:", getattr(cls.sg, "cg2opts_guarded", None), "remount", getattr(cls.sg, "remount_guarded", None))
+        # el guardián, como en marcha: su base (la de este arranque) y su propio aviso del núcleo
+        cls.said = []
+        cls.patches = [mock.patch.object(selfprotect.vitals, "report", cls.said.append),
+                       mock.patch.object(selfprotect.config, "run_dir",
+                                         lambda d=__import__("pathlib").Path(tempfile.mkdtemp()): d)]
+        for p in cls.patches:
+            p.start()
+        selfprotect._cgopts.update(opts=None, told=None, at=None)
+        selfprotect._cgwatch.update(watch=None, why=None)
+        cls.watch_why = selfprotect.guardian_cg_watch()
+        say("aviso del guardián:", cls.watch_why or "puesto", selfprotect._cgwatch.get("watch") and
+            selfprotect._cgwatch["watch"].hooks)
 
     @classmethod
     def tearDownClass(cls):
+        if selfprotect._cgwatch.get("watch") is not None:
+            selfprotect._cgwatch["watch"].close()
+        for p in cls.patches:
+            p.stop()
         cls.stop.set()
         cls.sg.close()
         bpfring.close()
@@ -91,6 +107,13 @@ class OnTheRealKernel(unittest.TestCase):
     def setUp(self):
         self.sg.attempts()                             # lo de antes, fuera
         self.addCleanup(self.back)
+
+    def settled(self, s: float = 5.0) -> list[str]:
+        """Las opciones cuando el guardián haya podido reponerlas (o a los `s` segundos)."""
+        end = time.monotonic() + s
+        while options() != self.start and time.monotonic() < end:
+            time.sleep(0.05)
+        return options()
 
     def back(self):
         if options() != self.start:
@@ -129,7 +152,7 @@ class OnTheRealKernel(unittest.TestCase):
         run("systemctl", "status", "--no-pager", "systemd-remount-fs")
         say("systemd-remount-fs:", "bien" if r.returncode == 0 else f"acabó en {r.returncode}", "· negado:",
             self.denied())
-        self.assertEqual(options(), self.start)
+        self.assertEqual(self.settled(), self.start)
 
     def test_a_new_mount_from_outside_does_not_stay(self):
         d = tempfile.mkdtemp()
@@ -147,34 +170,25 @@ class OnTheRealKernel(unittest.TestCase):
             "sys.exit(0 if r == 0 else 100 + ctypes.get_errno())\n")
         r = run("systemd-run", "--wait", "--pipe", "-q", sys.executable, "-I", "-c", probe)
         self.assertNotEqual(r.returncode, 0, "fsopen + FSCONFIG_CMD_CREATE desde fuera de Arx")
-        self.assertEqual(options(), self.start)
+        # por fsopen, get_tree aplica las opciones antes de cualquier gancho que pueda negar: las repone el guardián
+        say("tras fsopen, al momento:", ",".join(options()) or "—")
+        self.assertEqual(self.settled(), self.start)
         say("negado (marca", bpflsm.CGOPTS_MARK, "):", [a for a in self.denied() if a.get("sig") == bpflsm.CGOPTS_MARK])
 
     def test_the_guardian_puts_them_back(self):
         """Con la ventana abierta se cambian (un remontaje que quita una); el guardián, con su aviso, las repone."""
+        self.assertIsNone(self.watch_why)
         drop = next((o for o in self.start if o != "nsdelegate"), None) or "nsdelegate"
         other = [o for o in self.start if o != drop]
-        selfprotect._cgopts.update(opts=None, told=None, at=None)
-        selfprotect._cgwatch.update(watch=None, why=None)
-        self.addCleanup(lambda: (selfprotect._cgwatch.get("watch") or mock.Mock()).close())
-        said = []
-        with mock.patch.object(selfprotect.vitals, "report", said.append), \
-                mock.patch.object(selfprotect.config, "run_dir", lambda: __import__("pathlib").Path(tempfile.mkdtemp())):
-            why = selfprotect.guardian_cg_watch()
-            say("aviso del guardián:", why or "puesto", selfprotect._cgwatch.get("watch") and
-                selfprotect._cgwatch["watch"].hooks)
-            self.assertIsNone(why)
-            self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
-            try:
-                r = run("mount", "-o", "remount," + ",".join(other or ["rw"]), "none", CG)
-            finally:
-                self.sg.unlock(0)
-            self.assertEqual(r.returncode, 0)
-            end = time.monotonic() + 5
-            while options() != self.start and time.monotonic() < end:
-                time.sleep(0.05)
-        say("repuestas:", options() == self.start, "· dicho:", [s.get("detail") for s in said])
-        self.assertEqual(options(), self.start)
+        self.sg.unlock(time.monotonic_ns() + 10_000_000_000)
+        try:
+            r = run("mount", "-o", "remount," + ",".join(other or ["rw"]), "none", CG)
+        finally:
+            self.sg.unlock(0)
+        self.assertEqual(r.returncode, 0)
+        got = self.settled()
+        say("repuestas:", got == self.start, "· dicho:", [s.get("detail") for s in self.said][-2:])
+        self.assertEqual(got, self.start)
 
     def test_cgnames_starts_its_watch(self):
         from arx.modules import cgnames
@@ -192,8 +206,8 @@ class OnTheRealKernel(unittest.TestCase):
                 "sh", "-c", "mkdir -p /m && mount -t cgroup2 none /m && echo montado || echo no", timeout=300)
         self.assertEqual(r.returncode, 0)
         say("contenedor --privileged con su espacio de cgroups:", r.stdout.strip())
-        self.assertIn("montado", r.stdout, "en su propio espacio de cgroups es otro superbloque: pasa")
-        self.assertEqual(options(), self.start)
+        self.assertIn("montado", r.stdout, "desde su propio espacio de cgroups sus opciones no cambian: pasa")
+        self.assertEqual(self.settled(), self.start)
 
     def test_a_systemd_nspawn_machine_boots(self):
         if not (shutil.which("systemd-nspawn") and shutil.which("docker")):
@@ -224,7 +238,7 @@ class OnTheRealKernel(unittest.TestCase):
             machine.kill()
         say("systemd-nspawn --boot:", "arrancó" if up else "no llegó a arrancar", "· negado:", self.denied())
         self.assertTrue(up)
-        self.assertEqual(options(), self.start)
+        self.assertEqual(self.settled(), self.start)
 
 
 if __name__ == "__main__":
