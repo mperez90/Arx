@@ -335,10 +335,12 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     """Verificación de 0c8abc4, punto 2 (en curso): los cinco programas del conjunto fijado se ensamblan con los
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
-           "map_id": 9, "tgid": 10, "i_generation": 11,
+           "map_id": 9, "tgid": 10, "i_generation": 11, "p_type": 12, "p_len": 13, "p_aux": 14, "p_insns": 15, "a_id": 16,
+           "a_dst": 17,
            # pinroot
-           "s_magic": 12, "d_name": 13, "qstr_name": 14, "p_dentry": 15, "d_parent": 16, "pid": 17}
-    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "lead": 9, "gone": 10}
+           "s_magic": 18, "d_name": 19, "qstr_name": 20, "p_dentry": 21, "d_parent": 22, "pid": 23}
+    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "lead": 11,
+            "gone": 12}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
@@ -349,6 +351,7 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
                  "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
                  "ioctl32": bpflsm.SECRET_MARK,   # (los ioctl de 32 bits, con la regla de file_ioctl)
+                 "bpf": bpflsm.CGBPF_MARK, "prog": bpflsm.CGBPF_MARK,
                  # pinroot: quitar el directorio y montar encima, como quitar lo de dentro; crear un nombre de conjunto,
                  # su marca; lo de task_free no niega nada (solo apunta)
                  "rmdir": bpflsm.PIN_MARK, "mount": bpflsm.PIN_MARK, "mvmount": bpflsm.PIN_MARK,
@@ -866,8 +869,8 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
-                                                       "lead"})                                           # pinroot
-        self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG), {"tries", "gone"},
+                                                       "knobs", "lead"})                                  # pinroot
+        self.assertEqual(set(bpflsm.SEC_MAP_SPECS) - set(bpflsm.SEC_RDONLY_PROG), {"tries", "judged", "gone"},
                          "los que escriben sus programas")
         self.assertEqual(bpflsm.SEC_ANY_FD, ("gone",), "y de esos, el que decide: ni para leer sin estar registrado")
 

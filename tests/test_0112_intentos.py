@@ -278,7 +278,7 @@ class ASetOfTheSchemaBefore(unittest.TestCase):
     def adopted(self, schema):
         g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"occupied": 7, "tries": 8}, {}, False)
         g.schema, done = schema, []
-        with mock.patch.object(g, "ensure_maps", lambda: done.append("maps")), \
+        with mock.patch.object(g, "_new_maps", lambda: done.append("maps")), \
                 mock.patch.object(g, "mend", lambda links, btf_path=None: done.append(sorted(links))), \
                 mock.patch.object(bpflsm, "map_update", lambda fd, k, v: done.append((fd, struct.unpack("<I", v)[0]))):
             self.assertTrue(g.upgrade_programs())

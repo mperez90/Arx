@@ -77,6 +77,8 @@ class ByteVM:
                 r[dst] = (r[dst] << r[src]) & self.M64
             elif op == 0x4F:
                 r[dst] |= r[src]
+            elif op == 0x1F:
+                r[dst] = (r[dst] - r[src]) & self.M64
             elif op == 0x37:
                 r[dst] //= imm
             elif op in (0x79, 0x61):
@@ -101,6 +103,9 @@ class ByteVM:
                     pc += off
             elif op == 0x2D:
                 if r[dst] > r[src]:
+                    pc += off
+            elif op == 0x45:
+                if r[dst] & imm & self.M64:
                     pc += off
             elif op == 0x25:
                 if r[dst] > (imm & self.M64):
@@ -2485,9 +2490,11 @@ class RevGatepin8(unittest.TestCase):
                                                            for h, l, _b, _n in bpflsm.SEC_PROGRAMS]):
             g.files = {(8, 77, 0)}
             self.assertTrue(g.upgrade_programs())
-        # pinroot: un conjunto de antes recibe `lead` y `gone` (sus ids en «ids» antes de fijarlos) antes de los programas
-        self.assertEqual(sorted(os.path.basename(p) for p in pinned if os.path.basename(p) in ("lead", "gone")),
-                         ["gone", "lead"])
+        # pinroot y sysctl: un conjunto de antes recibe los mapas de los esquemas que le faltan (sus ids en «ids» antes
+        # de fijarlos, con IDS_ANY_FD para `gone`) antes de los programas
+        names = sorted(os.path.basename(p).split(".")[0] for p in pinned
+                       if os.path.basename(p).split(".")[0] in ("lead", "gone", "knobs", "judged"))
+        self.assertEqual(names, ["gone", "judged", "knobs", "lead"])
         self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["gone"])])[0], bpflsm.IDS_ANY_FD)
         self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["lead"])])[0], 1)
         self.assertLess(order.index(("upd", 6)), order.index("attach"))

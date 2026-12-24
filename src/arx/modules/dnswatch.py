@@ -441,7 +441,7 @@ def rules_text(paths: list[str], flush: bool = True) -> str:
     lines = [f"flush chain inet arx {CHAIN}"] if flush else []
     for path in paths:
         unit = path.rsplit("/", 1)[-1]
-        lines.append(f'add rule inet arx {CHAIN} socket cgroupv2 level 2 "{path}" '
+        lines.append(f'add rule inet arx {CHAIN} socket cgroupv2 level {path.count("/") + 1} "{path}" '
                      f'log prefix "{PREFIX}{unit}" group {GROUP}')
     return "\n".join(lines) + "\n"
 

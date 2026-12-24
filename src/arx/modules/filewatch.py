@@ -86,7 +86,7 @@ def _mark(libc, fd: int) -> None:
     for path in sensitive_files():  # un fichero reescrito (passwd) es otro inodo: se vuelve a marcar
         ctypes.set_errno(0)
         rc = libc.fanotify_mark(fd, FAN_MARK_ADD, FAN_OPEN_PERM if PERMISSION else FAN_OPEN, AT_FDCWD,
-                                path.encode())
+                                os.fsencode(path))
         if rc == 0:
             marked.append(path)
         else:

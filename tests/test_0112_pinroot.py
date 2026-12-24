@@ -292,7 +292,7 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
 
     def guard(self, room):
         g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-90", {"ids": 6, "who": 3, "occupied": 7}, {}, False)
-        g.schema = 4
+        g.schema = bpflsm.SYSCTL_SCHEMA            # le faltan los de pinroot: `lead` y `gone`
         self.room, self.calls, self.next = room, [], 40
 
         def create(ks, vs, n, kname, flags=0):
@@ -310,7 +310,8 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         return g, [mock.patch.object(bpflsm, "map_create", create),
                    mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 500 + fd}),
                    mock.patch.object(bpflsm, "map_update", update),
-                   mock.patch.object(bpflsm, "obj_pin", lambda fd, path: self.calls.append(("pin", path))),
+                   mock.patch.object(bpflsm, "replace_pin", lambda fd, path: self.calls.append(("pin", path))),
+                   mock.patch.object(bpflsm, "map_delete", lambda fd, k: self.calls.append(("unlist", fd))),
                    mock.patch.object(bpflsm.os, "close", lambda fd: self.calls.append(("close", fd))),
                    mock.patch.object(bpflsm.SecretGuard, "set_lead", lambda g: self.calls.append(("lead",)))]
 
@@ -342,7 +343,7 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertNotIn(("lead",), self.calls, "sin `gone`, `lead` no se pone a contar")
         self.room, self.calls = 1, []
         g2, ps2 = self.guard(room=1)
-        g2.fds, g2.ids = g.fds, g.ids
+        g2.fds, g2.ids, g2._made_maps = g.fds, g.ids, g._made_maps
         self.run_ensure(g2, ps2)
         self.assertEqual([c for c in self.calls if c[0] == "create"], [("create", b"arx_sec_gone")], "solo lo que faltaba")
         self.assertEqual(self.calls[-1], ("lead",))
@@ -387,10 +388,10 @@ class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
     conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
     esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
-    PRINTS = {6: "c153d3f9e8bfdb11"}
+    PRINTS = {7: "e52dd18a5bb6e328"}   # 6 es el de sysctlguard (la release)
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
-           "p_dentry": 16, "d_parent": 17}
+           "p_dentry": 16, "d_parent": 17, "p_type": 18, "p_len": 19, "p_insns": 20, "p_aux": 21, "a_id": 22, "a_dst": 23}
 
     def fingerprint(self):
         import hashlib

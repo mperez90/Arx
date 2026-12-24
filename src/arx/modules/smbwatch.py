@@ -121,11 +121,12 @@ def ports() -> tuple[int, ...]:
 
 
 def _is_smbd(pid: int) -> bool:
-    from arx.modules import sensors
+    from arx.modules import exeid, sensors
     try:
-        return os.readlink(f"/proc/{pid}/exe") in sensors.SMBD_EXES
+        exe = os.readlink(f"/proc/{pid}/exe")
     except OSError:
         return False
+    return exe in sensors.SMBD_EXES and not exeid.another(pid, exe)
 
 
 def conf_ports(text: str) -> list[int]:
