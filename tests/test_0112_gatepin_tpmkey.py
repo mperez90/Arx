@@ -285,9 +285,10 @@ class TheOriginsComeFromWhoKnowsThem(_Gate):
         self.addCleanup(lambda: provenance._told.update(saved))
         self._forget()
         marks = {k: list(v) for k, v in self.REC["marks"].items()}
-        p = mock.patch.object(provenance, "_pkg_mark", lambda pkg: marks.get(pkg))
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(provenance, "_pkg_mark", lambda pkg: marks.get(pkg)),
+                  mock.patch.object(bpflsm, "PIN_ROOT", os.path.dirname(self.SET))):     # su conjunto es de mentira
+            p.start()
+            self.addCleanup(p.stop)
 
     @staticmethod
     def _forget():

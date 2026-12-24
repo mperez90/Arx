@@ -339,7 +339,8 @@ def _denied_by(off: dict, by_fd: int | None) -> list:
     del cgroup, en [r10-8]. Gasta r0-r5, r9 y [r10-80, r10-40)."""
     if by_fd is None:
         return []
-    return [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ldx_dw(2, 2, off["f_inode"]),
+    return [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ("jeq_imm", 2, 0, "deny"),
+            ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "deny"),
             ldx_w(9, 2, off["i_uid"]),
             ldx_dw(1, 10, -8), stx_dw(10, 1, -56),
             call(HELPER_UID_GID),
