@@ -2494,20 +2494,24 @@ class RevGatepin8(unittest.TestCase):
             self.assertTrue(g.upgrade_programs())
         # pinroot y sysctl: un conjunto de antes recibe los mapas de los esquemas que le faltan (sus ids en «ids» antes
         # de fijarlos, con IDS_ANY_FD para `gone`) antes de los programas
-        names = sorted(os.path.basename(p).split(".")[0] for p in pinned
-                       if os.path.basename(p).split(".")[0] in ("lead", "gone", "knobs", "judged"))
+        bare = [os.path.basename(p)[:-len(bpflsm.MEND_SUFFIX)] if p.endswith(bpflsm.MEND_SUFFIX) else os.path.basename(p)
+                for p in pinned]
+        names = sorted(n for n in bare if n in ("lead", "gone", "knobs", "judged"))
         self.assertEqual(names, ["gone", "judged", "knobs", "lead"])
         self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["gone"])])[0], bpflsm.IDS_ANY_FD)
         self.assertEqual(struct.unpack("<I", k.m[6][struct.pack("<I", g.ids["lead"])])[0], 1)
         self.assertLess(order.index(("upd", 6)), order.index("attach"))
         self.assertEqual(g.schema, bpflsm.SET_SCHEMA)
         self.assertEqual(struct.unpack("<I", k.m[7][struct.pack("<I", 0)])[0], bpflsm.SET_SCHEMA)
-        first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace")
-        self.assertTrue(all(o == "attach" for o in order[:first_replace] if not (isinstance(o, tuple) and o[0] == "upd")),
-                        "todos enganchados antes de sustituir")   # (las escrituras de ensure_maps van antes, pinroot)
+        # los enlaces: los mapas nuevos también se fijan con un nombre temporal y un renombrado (replace_pin), antes
+        first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace" and
+                             o[1].startswith("l_"))
+        self.assertTrue(all(o == "attach" for o in order[:first_replace]
+                            if not (isinstance(o, tuple) and (o[0] == "upd" or not o[1].startswith("l_")))),
+                        "todos enganchados antes de sustituir")   # (los mapas nuevos van antes: pinroot y sysctl)
         # n4 (rev-gatepin9): los nueve, no uno: ningún enlace se sustituye hasta que todos los nuevos están enganchados
         self.assertEqual(order[:first_replace].count("attach"), len(bpflsm.SEC_PROGRAMS))
-        replaced = [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace"]
+        replaced = [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace" and o[1].startswith("l_")]
         self.assertEqual(sorted(replaced), sorted(link for _h, link, _b, _n in bpflsm.SEC_PROGRAMS))
         self.assertTrue(all("." not in os.path.basename(p) for p in pinned), "H0: bpffs niega los nombres con punto")
         # el esquema sube después de la última sustitución
