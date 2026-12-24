@@ -559,7 +559,7 @@ def unit_from_cgroup(path: str, root: str | None = None) -> tuple[str, str] | No
     else:
         rel = path
     parts = rel.split("/")
-    if not parts or parts[0] != "system.slice":
+    if not parts or parts[0] not in ("system.slice", "arx.slice"):
         return None  # un servicio de usuario, una sesión o un contenedor no son servicios del sistema
     for i, comp in enumerate(parts):
         if comp.endswith(".service"):

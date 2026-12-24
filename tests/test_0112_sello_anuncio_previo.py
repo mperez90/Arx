@@ -490,7 +490,7 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
         with mock.patch.object(selfprotect, "is_service", lambda pid: next(seen)), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", soon):
             self.assertTrue(selfprotect.is_service_now(4242))
@@ -502,14 +502,14 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
         with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (777, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", soon):
             self.assertFalse(selfprotect.is_service_now(4242))
         with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/user.slice/session-1.scope"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", soon):
             self.assertFalse(selfprotect.is_service_now(4242))
@@ -564,7 +564,7 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
         with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", lambda: None):
             t = threading.Thread(target=sweep, daemon=True)
