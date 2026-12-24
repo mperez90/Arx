@@ -12995,4 +12995,8 @@ ES = {
         'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
     "a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace func+N, or a library without symbols): Arx treats it as rewritten code. If it is your tracing, stop it or place it at the start of the function, then restart smbd; if nobody here traces smbd, investigate":
         "un uprobe registrado en {at} de {path} ({n} en total) no está al inicio de una función (bpftrace func+N, o una biblioteca sin símbolos): Arx lo trata como código reescrito. Si es tu trazado, páralo o ponlo al inicio de la función y reinicia smbd; si aquí nadie traza smbd, investiga",
+    "read {files}, which only Arx's gate opens":
+        "leer {files}, que solo abre el gate de Arx",
+    "only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with":
+        "solo el gate de Arx abre los secretos de los códigos de las cuentas y las llaves con las que firma Arx",
 }

@@ -1236,6 +1236,66 @@ def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None =
                       "does; every second counts")}
 
 
+# FP (podman sin root): el almacén de capas del motor de contenedores sin root, por quién lo borra y por lo que es
+CONTAINER_ENGINES = ("podman", "buildah")
+STORE_MARKS = ("storage.lock", "overlay-layers", "vfs-layers", "overlay-images", "vfs-images")
+
+
+def _engine_stores(uid: int) -> list[str]:
+    """Dónde guarda sus contenedores y sus capas el motor sin root de esa cuenta (containers/storage): el directorio de
+    datos (~/.local/share/containers, con su caché) y el graphroot que diga su storage.conf, si son suyos y tienen la
+    forma de ese almacén (su storage.lock o sus capas). [] si no hay ninguno."""
+    import pwd
+    try:
+        home = pwd.getpwuid(uid).pw_dir
+    except (KeyError, OverflowError, TypeError):
+        return []
+    if not home.startswith("/"):
+        return []
+    data = os.path.join(home, ".local", "share", "containers")
+    roots = [(data, os.path.join(data, "storage"))]
+    conf = os.path.join(home, ".config", "containers", "storage.conf")
+    try:
+        with open(conf, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 16)
+    except OSError:
+        text = ""
+    for line in textlines(text):
+        m = re.match(r"\s*(?:rootless_storage_path|graphroot)\s*=\s*[\"']([^\"']+)[\"']", line)
+        if m:
+            g = m.group(1).replace("$HOME", home).replace("${HOME}", home)
+            if g.startswith("/"):
+                roots.append((g, g))
+    out = []
+    for top, graph in roots:
+        try:
+            if os.lstat(top).st_uid != uid or not any(os.path.exists(os.path.join(graph, x)) for x in STORE_MARKS):
+                continue
+        except OSError:
+            continue
+        out.append(top)
+    return out
+
+
+def engine_store_cleanup(info: dict, dirs: list[str]) -> bool:
+    """FP (podman sin root): ¿es el motor de contenedores de su paquete (podman, también su «container cleanup», o
+    buildah), de una cuenta sin root, borrando solo dentro de su propio almacén de capas y contenedores? Por las dos
+    cosas: el mismo directorio borrado por otro programa sigue juzgándose, y lo que ese motor borre fuera, también."""
+    exe = str(info.get("exe") or "")
+    uid = info.get("uid")
+    if os.path.basename(exe) not in CONTAINER_ENGINES or not isinstance(uid, int) or uid == 0 or not dirs:
+        return False
+    stores = _engine_stores(uid)
+    if not stores or not all(any(d == s_ or d.startswith(s_ + "/") for s_ in stores) for d in dirs):
+        return False
+    from arx.modules import secretreads
+    try:
+        return bool(secretreads._signed(exe))   # de un paquete de un repositorio firmado, y como lo instaló
+    except Exception as _err:  # noqa: BLE001 - el gestor de paquetes no contesta: no se exime
+        vitals.swallowed("ransomware.engine_store_cleanup", _err)
+        return False
+
+
 class Watch:
     def __init__(self, roots: list[str], wake=None, enforce=None):
         self.roots = roots
@@ -1466,6 +1526,13 @@ class Watch:
         # de basura lo tapaba); lo que además cifra lo juzga también la vía del cifrado, con otra huella
         n = max(0, self.deletes.slow_net(via) if slow else self.deletes.net(via)) or (SLOW_MIN if slow else DELETE_MIN)
         info = proc(pid)
+        if not info.get("exe"):   # FP (podman sin root): ya salió; su nombre, el de su exec (procring)
+            seen = procring.name_of(pid)
+            if seen:
+                info = {**info, "exe": seen["exe"], **({"uid": seen["uid"]} if isinstance(seen.get("uid"), int) else {}),
+                        **{k: seen[k] for k in ("ppid", "start") if k not in info}, "gone": True}
+        if engine_store_cleanup(info, dirs):
+            return None   # el motor de contenedores sin root, de su paquete, limpiando su propio almacén de capas
         uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
         shared = shared_trees(self.roots)
         owners = set()

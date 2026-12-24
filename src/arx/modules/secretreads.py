@@ -815,7 +815,20 @@ def _note(who: dict, at: float, n: int) -> str:
                           )[:max(0, len(d) - KEEP)]:
             d.pop(old)
         config.write_json(config.state_dir() / STORE, {"readers": d}, soft=True)
+    # el recordatorio es del programa: lo primero que se le vio, quisiera lo que quisiera leer
+    prog = _program(who["id"])
+    for k, r in d.items():
+        f = r.get("first")
+        if _program(k) == prog and isinstance(f, list) and len(f) == 2 and f[0] == first[0] and \
+                _num(f[1], first[1]) < first[1]:
+            first = f
     return f"{first[0][:6]}{int(first[1]) // 86400}.{int(now[1] - first[1]) // REMIND_S}"
+
+
+def _program(item: str) -> str:
+    """El programa de un elemento, sin el fichero que quiso leer (lo que va en el aviso: uno por programa)."""
+    head, _, last = str(item).rpartition("|")
+    return head if head and last in (CODES_FILE, KEY_FILE) else str(item)
 
 
 def accepted() -> set[str]:
@@ -838,13 +851,12 @@ def summary_line() -> str:
 
 
 def guarded_files() -> list[str]:
-    """Los ficheros que el núcleo solo deja abrir al gate, los que hay aquí (statefile sabe cuáles son)."""
+    """Los ficheros que el núcleo solo deja abrir al gate: los de la misma lista con que el gate los guarda (statefile,
+    kernel_guarded), estén ya o no (uno que se cree mañana también va en la exclusión). Los de un nombre con parte
+    variable, con «*»."""
     from arx import statefile
     base = config.state_dir()
-    try:
-        names = sorted(n for n in os.listdir(base) if statefile._guarded_name(n) and not n.startswith("."))
-    except OSError:
-        names = []
+    names = sorted({e.name.replace("{}", "*") for e in statefile._ENTRIES if e.kernel_guarded})
     return [str(base / n) for n in names or [CODES_FILE]]
 
 
@@ -879,6 +891,49 @@ def _match(path: str) -> str:
     return name if name.startswith((CODES_FILE, KEY_FILE)) else f"{os.path.basename(os.path.dirname(path))}/{name}"
 
 
+def findings(events: list[dict]) -> list[dict]:
+    """Los avisos de una tanda de intentos (FP, copias: borg, restic, rsnapshot recorren /var/lib/arx y tropiezan con
+    todos): uno por programa, con todos los ficheros que quiso leer y cuántas veces; el elemento que se acepta, el de
+    los códigos si lo hay."""
+    out, groups = [], {}
+    for e in events:
+        f = _finding(e)
+        if not f:
+            continue
+        m = f.pop("_merge", None)
+        if f["fp_key"] not in groups:
+            groups[f["fp_key"]] = (f, [])
+            out.append(f)
+        else:
+            kept = groups[f["fp_key"]][0]
+            for k in ("set", "item"):              # lo que se acepta (los códigos) no se pierde al juntar
+                if k in f and k not in kept:
+                    kept[k] = f[k]
+        if m:
+            groups[f["fp_key"]][1].append(m)
+    for f, ms in groups.values():
+        files = list(dict.fromkeys(str(m["file"]) for m in ms))
+        if len(files) < 2:
+            continue
+        m0, n, listed = ms[0], sum(int(m["n"]) for m in ms), ", ".join(files)
+        f.setdefault("target", {})["files"] = files
+        if m0["form"] == "read":
+            f["detail"] = tr("the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads "
+                             "({n} time(s))", tool=m0["tool"], path=m0["path"], pid=m0["pid"], file=listed, n=n)
+            keys = next((m["why_keys"] for m in ms if not m["codes"] and m.get("why_keys")), None)
+            if keys:                               # con una llave de Arx no vale aceptarlo: solo excluirlas
+                f["why"] = keys
+        else:
+            f["detail"] = tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
+                             comm=m0["comm"], pid=m0["pid"], uid=m0["uid"],
+                             what=tr("read {files}, which only Arx's gate opens",
+                                     files=", ".join(os.path.basename(x) for x in files)), n=n)
+            f["why"] = tr("only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with") + \
+                f["why"][f["why"].find(". "):] if ". " in f["why"] else \
+                tr("only Arx's gate opens the secrets of the accounts' codes and the keys Arx signs with")
+    return out
+
+
 def exclusion(tool: str | None, files: list[str]) -> str:
     """La línea exacta para que esa herramienta se salte esos ficheros (y dónde va); la lista de ficheros si no se sabe."""
     form, where = (_ARGS[tool], None) if tool in _ARGS else _LINES.get(tool or "", (None, None))
@@ -888,7 +943,7 @@ def exclusion(tool: str | None, files: list[str]) -> str:
     for p in files:
         name = _match(p)
         above, _, last = name.rpartition("/")
-        one.append(form.format(path=p, name=name, re=re.escape(p).replace(r"\-", "-"),
+        one.append(form.format(path=p, name=name, re=re.escape(p).replace(r"\-", "-").replace(r"\*", ".*"),
                                deep=f"'**/{name}'" if above else name, wild=f"{above[:-1]}?/{last}" if above else name))
     if where is None:
         return (" && " if tool == "kopia" else " ").join(one)
@@ -919,6 +974,14 @@ def _in_time(now: float | None = None) -> bool:
 
 def finding(e: dict) -> dict | None:
     """El aviso de un intento de leer lo que solo lee el gate; None si alguien con cuenta aceptó ese programa."""
+    f = _finding(e)
+    if f:
+        f.pop("_merge", None)
+    return f
+
+
+def _finding(e: dict) -> dict | None:
+    """finding, con lo que hace falta para juntar los de un mismo programa (`_merge`, lo quita findings)."""
     key = None if e.get("codes") else _which_key(e)
     if "codes" not in e:                   # de un gate anterior: la marca y el inodo dicen qué fichero es
         e = {**e, "codes": e.get("sig") == MARKS[0] and key is None}
@@ -941,21 +1004,24 @@ def finding(e: dict) -> dict | None:
     signs = not codes and key != KEY_FILE
     if who["id"] and who["pkg"]:
         name = who["tool"] or os.path.basename(who["path"])
+        head = (tr("{tool} (package {pkg}) walks /var/lib to back it up or scan it, and backups never carry those "
+                   "files (after restoring on another server, the accounts enrol their codes again). To exclude "
+                   "them:  {line}", tool=name, pkg=who["pkg"], line=exclusion(who["tool"], files))
+                if who["tool"] else
+                tr("{tool} is a program of the package {pkg}. If it walks /var/lib, exclude from it:  {line}",
+                   tool=name, pkg=who["pkg"], line=exclusion(None, files)))
+        keys_why = head + "  · " + tr("Until it is excluded, a reminder a week: a key of Arx is not accepted for any "
+                                      "program. If {tool} is not yours, treat it as an attempt", tool=name)
         return {"sev": "high", "kind": "self_secrets_read", **take,
                 "detail": tr("the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads "
                              "({n} time(s))", tool=name, path=who["path"], pid=e.get("sender"), file=what, n=n),
-                "why": (tr("{tool} (package {pkg}) walks /var/lib to back it up or scan it, and backups never carry those "
-                           "files (after restoring on another server, the accounts enrol their codes again). To exclude "
-                           "them:  {line}", tool=name, pkg=who["pkg"], line=exclusion(who["tool"], files))
-                        if who["tool"] else
-                        tr("{tool} is a program of the package {pkg}. If it walks /var/lib, exclude from it:  {line}",
-                           tool=name, pkg=who["pkg"], line=exclusion(None, files)))
-                + "  · " + (tr("Or accept it (arx accept): the kernel keeps refusing it and Arx stops telling you while "
-                               "the program and its package do not change. Until then, a reminder a week. If {tool} is "
-                               "not yours, treat it as an attempt", tool=name) if codes else
-                            tr("Until it is excluded, a reminder a week: a key of Arx is not accepted for any program. If "
-                               "{tool} is not yours, treat it as an attempt", tool=name)),
-                "target": target, "fp_key": f"self_secrets_read|{who['id']}|{when}"}
+                "why": head + "  · " + tr("Or accept it (arx accept): the kernel keeps refusing it and Arx stops telling "
+                                          "you while the program and its package do not change. Until then, a reminder a "
+                                          "week. If {tool} is not yours, treat it as an attempt", tool=name)
+                if codes else keys_why,
+                "target": target, "fp_key": f"self_secrets_read|{_program(who['id'])}|{when}",
+                "_merge": {"form": "read", "tool": name, "path": who["path"], "pid": e.get("sender"), "file": what,
+                           "n": n, "codes": codes, "why_keys": keys_why}}
     if who.get("hand"):
         name = who["tool"] or os.path.basename(who["path"])
         return {"sev": "high", "kind": "self_secrets_read",
@@ -973,7 +1039,9 @@ def finding(e: dict) -> dict | None:
                               "and chmod +x), or from a script that is run that way: the kernel then says which one it is")
                            if codes else "")),
                 "target": target,
-                "fp_key": f"self_secrets_read|hand|{who['path']}|{e.get('kexe')}|{e.get('uid')}|{int(at) // 86400}"}
+                "fp_key": f"self_secrets_read|hand|{who['path']}|{e.get('kexe')}|{e.get('uid')}|{int(at) // 86400}",
+                "_merge": {"form": "read", "tool": name, "path": who["path"], "pid": e.get("sender"), "file": what,
+                           "n": n, "codes": codes}}
     out = {"sev": "crit", "kind": "self_tamper", **take,
            "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
                         comm=e.get("comm") or "?", pid=e.get("sender"),
@@ -986,10 +1054,14 @@ def finding(e: dict) -> dict | None:
            tr("only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)") if signs else
            tr("only Arx reads the key of what it seals in the TPM"),
            "target": target,
-           "fp_key": (f"self_tamper|reader|{who['id']}" if who["id"] else
+           # uno por programa (FP, copias): lo que quiso leer va todo en el mismo aviso (findings)
+           "fp_key": (f"self_tamper|reader|{_program(who['id'])}" if who["id"] else
                       # por la clave del ejecutable que vio el núcleo: el nombre lo pone cada proceso
-                      f"self_tamper|kernel|{e.get('kexe') or e.get('exe') or e.get('comm')}|{e.get('uid')}|{e.get('sig')}|"
-                      f"{int(at) // 86400}") + (f"|{key or 'signs'}" if signs else "")}
+                      f"self_tamper|kernel|{e.get('kexe') or e.get('exe') or e.get('comm')}|{e.get('uid')}|"
+                      f"{int(at) // 86400}"),
+           "_merge": {"form": "stop", "comm": e.get("comm") or "?", "pid": e.get("sender"),
+                      "uid": e.get("uid") if e.get("uid") is not None else "?",
+                      "file": what if codes or key else tr("a key of Arx"), "n": n, "codes": codes}}
     if who["id"]:
         line = exclusion(who["tool"], files)
         out["why"] += ". " + (tr("It was {path}, which is not as a signed package installed it. If it is yours, exclude "

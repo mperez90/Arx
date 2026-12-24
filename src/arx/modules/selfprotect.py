@@ -13540,7 +13540,7 @@ def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
     from arx.modules import secretreads
-    out = []
+    out, secret_reads = [], []
     for e in events:
         a = e.get("action")
         if a == "self_denied" and e.get("soft"):
@@ -13622,8 +13622,7 @@ def findings(events: list[dict]) -> list[dict]:
             # una copia de seguridad o un antivirus que recorre /var/lib tropieza con lo que solo lee el gate (los códigos
             # de las cuentas y las llaves de Arx: gatesign): qué programa es, qué fichero y cuándo se vuelve a decir, en
             # secretreads. El núcleo lo niega igual
-            if f := secretreads.finding(e):
-                out.append(f)
+            secret_reads.append(e)   # FP (copias): uno por programa, con todo lo que quiso leer (al final)
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
             # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
             # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar arx.slice congela a Arx) y systemd
@@ -14335,6 +14334,7 @@ def findings(events: list[dict]) -> list[dict]:
                                      t=until) if e.get("account") else
                         tr("Arx's self-protection opened with your word until {t} UTC", t=until),
                         "fp_key": f"self_unlocked|{int(float(e.get('at') or 0))}"})
+    out += secretreads.findings(secret_reads)
     return out
 
 
