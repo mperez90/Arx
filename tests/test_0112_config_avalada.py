@@ -28,10 +28,13 @@ DISK_READERS = {
     "config:load_config": "la propia lectura en vigor parte del disco",
     "config:config_after_places": "lo último leído del disco, para un directorio retenido; lo en vigor va encima",
     "accounts:init_superadmin": "edita: el alta del superadmin escribe accounts_since y require_key",
+    "accounts:reclaim": "edita: la vuelta del superadmin escribe accounts_since",
     "console.cli:_actions": "edita config.json",
     "export.cli:_add": "edita config.json", "export.cli:_rm": "edita config.json",
     "modules.canaryecho:known_reader": "edita config.json", "modules.canaryecho:trust": "edita config.json",
     "modules.config_cli:change": "arx config: edita config.json",
+    "modules.config_cli:tree_budget": "arx config tree-budget: edita config.json",
+    "modules.config_cli:official_save": "el fichero de antes, que se vuelve a poner si el gate no toma el cambio",
     "modules.gate:accept_habit": "edita config.json", "modules.gate_cli:_set": "arx gate: edita config.json",
     "modules.intel_cli:_set": "edita config.json", "modules.intel_cli:_crowdsec": "edita config.json",
     "modules.peers:cli": "edita config.json", "modules.ransomcanary:set_enabled": "edita config.json",
@@ -325,14 +328,34 @@ def contextlib_quiet():
 
 # quien guarda una configuración que le llega por parámetro, y por qué es la del disco
 PARAM_SAVERS = {
-    "ai.cli:level": "ai.cli.run le pasa load_config_disk()",
-    "ai.cli:shadow": "ai.cli.run le pasa load_config_disk()",
-    "ai.cli:key_remove": "ai.cli.run le pasa load_config_disk()",
+    "modules.config_cli:official_save": "sus llamadores parten de load_config_disk() (setup, de lo que enseñó de él)",
     "modules.selfprotect:modules_cmd": "selfprotect.run le pasa load_config_disk()",
 }
 
 
 class OneReadingGuard(unittest.TestCase):
+    def is_in_force(self, value) -> bool:
+        """¿Es lo de load_config(), también con «or {}», condicional o copiado (dict, copy, deepcopy)?"""
+        if isinstance(value, ast.BoolOp):
+            return any(self.is_in_force(v) for v in value.values)
+        if isinstance(value, ast.IfExp):
+            return self.is_in_force(value.body) or self.is_in_force(value.orelse)
+        if isinstance(value, ast.Dict):
+            return any(k is None and self.is_in_force(v) for k, v in zip(value.keys, value.values))
+        if isinstance(value, ast.Call):
+            name = ast.unparse(value.func)
+            return name.endswith(".load_config") or name == "load_config" or \
+                (name.split(".")[-1] in ("dict", "copy", "deepcopy") and any(self.is_in_force(a) for a in value.args))
+        return False
+
+    def test_each_way_of_holding_what_is_in_force_is_seen(self):
+        for src in ("config.load_config()", "config.load_config() or {}", "dict(config.load_config() or {})",
+                    "copy.deepcopy(config.load_config())", "{**config.load_config(), 'a': 1}",
+                    "config.load_config() if x else {}"):
+            self.assertTrue(self.is_in_force(ast.parse(src, mode="eval").body), src)
+        for src in ("config.load_config_disk() or {}", "(config.load_config() or {}).get('lang')", "{}"):
+            self.assertFalse(self.is_in_force(ast.parse(src, mode="eval").body), src)
+
     def test_who_reads_the_file_as_it_is(self):
         seen = set()
         for path in sorted(glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True)):
@@ -346,8 +369,7 @@ class OneReadingGuard(unittest.TestCase):
                 if any(c.endswith("load_config_disk") for c in calls):
                     seen.add(f"{mod}:{fn.name}")
                 # lo que se guarda no puede venir de lo en vigor: ni la llamada misma ni un nombre que la recibió
-                in_force = {t.id for n in ast.walk(fn) if isinstance(n, ast.Assign)
-                            and isinstance(n.value, ast.Call) and ast.unparse(n.value.func).endswith(".load_config")
+                in_force = {t.id for n in ast.walk(fn) if isinstance(n, ast.Assign) and self.is_in_force(n.value)
                             for t in n.targets if isinstance(t, ast.Name)}
                 for n in ast.walk(fn):
                     if isinstance(n, ast.Call) and ast.unparse(n.func).endswith("save_config") and n.args:

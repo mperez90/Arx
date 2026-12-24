@@ -691,7 +691,7 @@ def end_process(finding: dict) -> tuple[bool, str]:
     exe = str(t.get("exe") or "")
     births = t.get("births") if isinstance(t.get("births"), dict) else {}
     pids = [p for p in (t.get("pids") or ([t["pid"]] if isinstance(t.get("pid"), int) else []))
-            if isinstance(p, int) and p > 1 and not response._is_own_process(p)]
+            if isinstance(p, int) and p > 1 and not response._spared(p)]
     # 0.1.2: por su identidad, y sus procesos, no el programa: un intérprete no protege (revisión S4)
     if response.protected_daemon(exe, pids[0] if pids else None):
         return False, tr("nothing to end (protected or already gone)")

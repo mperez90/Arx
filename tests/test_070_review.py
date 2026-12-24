@@ -486,6 +486,9 @@ class SetupOffer(Tmp):
         """rc14: un fichero de respuestas es para una primera instalación (con su superadmin); para repetirla, como
         quien reinstala conservando la configuración, se quitan las cuentas."""
         (config.config_dir() / "accounts.json").unlink(missing_ok=True)
+        for name in os.listdir(config.state_dir()):   # y su registro, que dice que hubo cuentas (alta12)
+            if name.startswith("incidents.jsonl"):
+                os.unlink(config.state_dir() / name)
         cfg = config.load_config_disk() or {}
         if cfg.pop("accounts_since", None):   # una instalación nueva que conserva el resto de la configuración
             config.save_config(cfg)

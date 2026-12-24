@@ -69,7 +69,8 @@ class OnlyANewInstallTurnsItOn(_Fresh):
     def test_recreating_lost_accounts_is_not_a_new_install(self):
         config.save_config({"accounts_since": "2026-11-01T00:00:00Z"})
         self.assertTrue(accounts.lost())
-        self.init(require_key_if_new=True)
+        with mock.patch.object(accounts, "start_installed_gate", lambda wait_s=15.0: False):
+            self.init(require_key_if_new=True, start_over=True)   # alta12: empezar de nuevo, a la vista
         self.assertFalse(accounts.require_key())
 
     def test_a_choice_made_before_the_first_account_is_kept(self):

@@ -324,7 +324,8 @@ def run(args: argparse.Namespace) -> int:
                  "prevent to deny again)", n=st["avalanche"].get("count")))
     if st.get("zones"):
         print(tr("  zones          {z}", z=", ".join(printable(z) for z in st["zones"])))
-        print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))
+        for line in gate.cover_lines(st.get("cover") or {}, st.get("dir_marks", 0)):
+            print(line)
     b = st.get("backend") or {}
     if b.get("name") == "bpf-lsm" or s["backend"] == "bpf-lsm":
         print(tr("  backend        bpf-lsm (experimental): {v}", v=tr("in the kernel, {n} cgroups (services and accounts), {d} denied",

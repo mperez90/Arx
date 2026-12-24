@@ -1748,6 +1748,7 @@ RUN_OVERLAY_NAMES = frozenset({
     "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
     "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
     "webroots.json", "witness_state.json", "deferred-alerts.json", "notify_status.json", "telemetry.json",
+    "secret-readers.json",
     "ai_usage.json",   # 0.1.2 · límites (L4-2): la cuenta del modelo, compartida con la CLI también con el disco lleno
 })
 RUN_OVERLAY_PREFIXES = ("sensor-window-", "tier1_actions-")
@@ -2567,6 +2568,19 @@ def hash_word(word: str) -> dict:
     salt = secrets.token_bytes(16)
     h = hashlib.scrypt(word.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
     return {"algo": "scrypt", "n": 2**14, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
+
+
+def read_secret(prompt: str, from_stdin: bool = False) -> str:
+    """0.1.2: un secreto que escribe la persona (un código de emparejamiento, un token, una clave de licencia) nunca va
+    en la línea de órdenes, que ve cualquiera en /proc/<pid>/cmdline y que auditd guarda: la primera línea de la
+    entrada estándar (`from_stdin`, o sin terminal) o, en la terminal, escrito como «***»."""
+    import sys
+    if from_stdin and sys.stdin is not None:
+        try:
+            return sys.stdin.readline().strip()
+        except (EOFError, OSError):
+            return ""
+    return read_masked(prompt)
 
 
 def read_masked(prompt: str) -> str:

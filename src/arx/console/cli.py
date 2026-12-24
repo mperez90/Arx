@@ -10,7 +10,7 @@ En el host de la consola (uno aparte, o el menos expuesto):
   arx console passkey [--list | --remove N]      un código de alta para añadir una passkey desde el navegador (0.1.2)
   arx console password                           la clave de la consola: con el código, la otra forma de entrar (0.1.2)
 En cada servidor protegido:
-  arx witness add URL --pin … --code …          emparejar (la consola se reconoce sola)
+  arx witness add URL --pin …                    emparejar: pide el código (la consola se reconoce sola)
   arx console actions on|off [--url URL]         aceptar acciones de esa consola (con tu palabra)
   arx console status                             consolas, si aceptan acciones, último latido
 """

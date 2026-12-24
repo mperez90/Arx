@@ -28,7 +28,7 @@ class InstallRestartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             paths = {n: str(Path(d) / n) for n in ("UNIT_PATH", "EARLY_UNIT_PATH", "DOWN_UNIT_PATH",
                                                    "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH",
-                                                   "MAINTENANCE_SLICE_PATH")}
+                                                   "MAINTENANCE_SLICE_PATH", "SLICE_PATH")}
             with mock.patch.multiple(service, **paths), \
                     mock.patch.object(service, "_prereqs_ok", return_value=True), \
                     mock.patch.object(service, "_systemd_available", return_value=True), \
