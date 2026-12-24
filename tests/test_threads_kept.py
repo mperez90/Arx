@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 SRC = Path(__file__).resolve().parent.parent / "src" / "arx"
-sys.path.insert(0, str(SRC.parent))
 
 from arx.modules import cgnames, execfanwatch, ransomware, vitals  # noqa: E402
 
