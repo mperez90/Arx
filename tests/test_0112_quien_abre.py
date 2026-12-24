@@ -338,9 +338,9 @@ class TheGateLooks(unittest.TestCase):
             self.assertEqual(k._key_names, {60: "node.key", 62: "logchain.key", 61: "node.key"})
             for i in range(200, 200 + selfprotect.KEY_NAMES + 5):
                 now["logchain.key"] = i
-                k._files_changed()
+                k._files_changed()                     # la que no cambia no se olvida
+                self.assertEqual({k._key_names.get(x) for x in now.values()}, set(now))
         self.assertEqual(len(k._key_names), selfprotect.KEY_NAMES)
-        self.assertEqual({k._key_names.get(i) for i in now.values()}, set(now))     # la que no cambia no se olvida
         k.rl = Log(rec(70, cls=readerlog.OWN_KEY))
         k._key_names = {INO: "logchain.key"}
         out = k._who_tried([{"sender": 70, "sig": 253, "n": 2, "target": INO, "uid": 0}])
