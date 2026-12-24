@@ -32,7 +32,7 @@ class Machine(unittest.TestCase):
         self.stat = {1: (0, 1), 100: (1, 50), 200: (1, 60), 110: (100, 500), 111: (110, 600), 300: (1, 700),
                      310: (300, 710)}
         self.mains = {GUARD: 100, GATE: 200}
-        self.cgroup, self.looks = {}, set()
+        self.cgroup, self.looks, self.placed = {}, set(), {}      # …y el cgroup en que systemd tiene cada unidad
         self.now, self.systemd = 75.0, {}                # segundos desde el arranque; el proceso que nombra systemd
         for name, new in (("_stat", lambda pid: self.stat.get(pid)),
                           ("_boot_clock", lambda: self.now), ("_clk_tck", lambda: 10),
@@ -40,7 +40,7 @@ class Machine(unittest.TestCase):
                           ("_main_pid", lambda unit, now=None: self.mains.get(unit)),
                           ("_identity_units", lambda: (GUARD, GATE)),
                           ("_proc_cgroup", lambda pid: self.cgroup.get(pid)),
-                          ("_unit_cgroup", lambda unit: f"/system.slice/{unit}"),
+                          ("systemd_unit_cgroup", lambda unit: self.placed.get(unit)),
                           ("_looks_like_arx", lambda pid, unit: pid in self.looks)):
             p = mock.patch.object(selfprotect, name, new)
             p.start()
@@ -72,6 +72,17 @@ class WhoIsArx(Machine):
             self.stat[i] = (i + 1, 5000 - i)
         self.assertFalse(selfprotect.is_arx(1000))
 
+    def test_a_unit_that_systemd_still_has_in_system_slice(self):
+        """Instalada antes de su propio slice y aún sin volver a arrancar: vale mientras systemd la tenga ahí."""
+        self.cgroup, self.looks = {300: f"/system.slice/{GUARD}"}, {300}
+        del self.mains[GUARD]
+        self.assertFalse(selfprotect.maybe_arx(300))
+        self.placed[GUARD] = f"/system.slice/{GUARD}"
+        self.assertTrue(selfprotect.maybe_arx(300))
+        self.assertEqual(selfprotect._untie(GUARD, [100, 300], 100), [100, 300])
+        self.placed[GUARD] = f"/arx.slice/{GUARD}"
+        self.assertFalse(selfprotect.maybe_arx(300))
+
     def test_with_nobody_verified_nobody_is(self):
         self.mains.clear()
         self.assertFalse(any(selfprotect.is_arx(p) for p in self.stat))
@@ -79,7 +90,7 @@ class WhoIsArx(Machine):
     def test_a_service_knows_what_it_launched_with_its_unit_in_doubt(self):
         me = os.getpid()
         self.stat.update({me: (1, 80), 120: (me, 90), 121: (120, 95)})
-        self.cgroup[me] = f"/system.slice/{GUARD}"
+        self.cgroup[me] = f"/arx.slice/{GUARD}"
         self.assertTrue(selfprotect.is_arx(120) is False, "hay un proceso principal comprobado, y es otro")
         del self.mains[GUARD]
         self.assertEqual([selfprotect.is_arx(p) for p in (me, 120, 121, 110)], [True, True, True, False])
@@ -102,7 +113,7 @@ class WhoIsArx(Machine):
         self.assertEqual(len(selfprotect.launched()), selfprotect.LAUNCHED_MAX)
 
     def test_a_service_not_verified_yet_may_be_arx(self):
-        self.cgroup, self.looks = {300: f"/system.slice/{GUARD}", 310: f"/system.slice/{GUARD}"}, {300, 310}
+        self.cgroup, self.looks = {300: f"/arx.slice/{GUARD}", 310: f"/arx.slice/{GUARD}"}, {300, 310}
         self.assertFalse(selfprotect.maybe_arx(300))     # la unidad ya tiene a su proceso principal
         del self.mains[GUARD]
         self.assertTrue(selfprotect.maybe_arx(300))
@@ -152,7 +163,7 @@ class WhoIsArx(Machine):
             self.assertEqual(k._guardian_objects(), set())
 
     def test_between_candidates_the_one_in_the_unit(self):
-        self.cgroup = {300: "/user.slice/x", 100: f"/system.slice/{GUARD}", 310: "/user.slice/x"}
+        self.cgroup = {300: "/user.slice/x", 100: f"/arx.slice/{GUARD}", 310: "/user.slice/x"}
         with mock.patch.object(selfprotect, "_registered", lambda pid, unit: pid == 310):
             self.assertEqual(selfprotect._untie(GUARD, [100, 300], 100), [100])
             self.assertEqual(selfprotect._untie(GUARD, [100, 300], 300), [100, 300])     # el que nombra systemd, sigue
@@ -205,7 +216,7 @@ class TaskUnits(Machine):
 class GateDecides(Machine):
     def test_by_identity_in_its_cgroups(self):
         self.mains[GUARD] = None
-        self.cgroup, self.looks = {300: f"/system.slice/{GUARD}"}, {300}
+        self.cgroup, self.looks = {300: f"/arx.slice/{GUARD}"}, {300}
         self.assertEqual(gate._arx_proc(200, "system.slice/arx-gate.service"), "arx")
         self.assertEqual(gate._arx_proc(300, "system.slice/arx.service"), "maybe")
         self.assertIsNone(gate._arx_proc(310, "system.slice/arx.service"))
@@ -321,11 +332,11 @@ class TheGateKnowsArx(Machine):
 
     def test_the_links_of_the_guardian(self):
         k, taken = self.keeper(), []
-        self.cgroup[100] = f"/system.slice/{GUARD}"
+        self.cgroup[100] = f"/arx.slice/{GUARD}"
         k._own_links = mock.Mock(take=lambda *a: taken.append(a) or k.log.append("take"))
         with mock.patch.object(modguard, "objects_of", lambda pid: {(modguard.OBJ_LINK, 7), (modguard.OBJ_PROG, 8)}):
             k._greet_guardian(100, {"own": {"links": [7, 9], "active": True, "why": None}})
-            self.assertEqual(taken, [([7, 9], f"/sys/fs/cgroup/system.slice/{GUARD}", {7})])
+            self.assertEqual(taken, [([7, 9], f"/sys/fs/cgroup/arx.slice/{GUARD}", {7})])
             self.assertEqual(k.log, ["hold", "take", "ids", "release"])       # sus ids, entre los de Arx
             self.assertEqual(k.own_sockets, {"active": True, "why": None})
             k._greet_guardian(100, {"own": {"links": [], "active": False, "why": "x"}})
@@ -398,8 +409,7 @@ class TheGuardianIntroducesItself(unittest.TestCase):
     def ask(self, answers, inside=True, **kw):
         sent, clock = [], [0.0]
         answers = iter(answers)
-        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service" if inside else "/x"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx.service" if inside else "/x"), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: sent.append(req) or next(answers)), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
                 mock.patch.object(selfprotect.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
