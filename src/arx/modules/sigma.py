@@ -27,7 +27,7 @@ import os
 import re
 import shutil
 
-from arx import config
+from arx import config, fswalk
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
@@ -432,7 +432,7 @@ def load_rules() -> list[Rule]:
 def import_path(path: str) -> list[tuple[str, str | None]]:
     """Valida y copia: [(fichero, None si entró o el motivo si no)]."""
     files = [path] if os.path.isfile(path) else sorted(
-        os.path.join(r, f) for r, _d, fs in os.walk(path) for f in fs if f.endswith((".yml", ".yaml")))
+        os.path.join(r, f) for r, _d, fs in fswalk.tree(path) for f in fs if f.endswith((".yml", ".yaml")))
     out = []
     d = rules_dir()
     d.mkdir(parents=True, exist_ok=True)

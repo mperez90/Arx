@@ -1867,6 +1867,7 @@ resumen:
 | «… no arrancó confinado por Landlock: Arx quitó el confinamiento» (alto) | Dejó el servicio como estaba y lo arrancó, una vez, solo con la auditoría de Landlock del propio núcleo (Linux 6.15+) para ese mismo proceso, en sus dos primeros minutos, y si nunca funcionó bien confinado. Esa propuesta no se vuelve a ofrecer. Nunca por lo que imprime el servicio | Busca `Permission denied` en `journalctl -u <unidad>` y vuelve a proponerlo más adelante |
 | «…, confinado por Landlock, está fallando (…), sin nada que muestre que lo causa Landlock: el confinamiento se queda» (alto) | Nada. Arx nunca quita un confinamiento por su cuenta sin pruebas de que lo causó Landlock: un arranque fallido, un bucle de `Restart=` de salidas rápidas o morir por una señal también pueden ser un intruso que quiere que se quite el confinamiento. Un reinicio automático legítimo tras funcionar bien no avisa | Si de verdad es Landlock: `sudo arx proposals revert landlock:<unidad>` |
 | Cambió un sitio de persistencia nuevo: `~/.ssh/rc` (también de cuentas de sistema con shell, como gitea o postgres), `/etc/ssh/sshrc`, un `.pth` o `sitecustomize.py` de Python (también en virtualenv y conda), un script de `logrotate`, un gancho de NetworkManager/dhclient/dhcpcd/ppp o un `up`/`post-up` de ifupdown, `pam_env` o `environment.d` (`LD_PRELOAD` es crítico), una regla de polkit en `/etc` (`Result.YES` es crítico), la línea de arranque del kernel, las entradas BLS o grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` con otro LSM… son críticos), `/etc/fstab`, un gitconfig que ejecuta algo (`hooksPath`, `pager`, un `credential.helper` o `gpg.program` con ruta propia; lo que incluye también se vigila) | Como cualquier fichero crítico: avisó y pidió tu decisión. Lo que escribieron `apt`, `dnf` o `pip` con el contenido exacto que registró su paquete se adopta en silencio; al actualizar, lo que ya había se adopta y se lista una vez | `sudo arx authorize <id>` lo devuelve a como estaba; `sudo arx accept <id>` si fuiste tú |
+| Código de Python nuevo o cambiado donde los Python de este servidor buscan sus módulos (`sys.path`: `dist-packages`, `site-packages`, la biblioteca estándar y los entornos virtuales de los servicios en marcha) | Lo instalado con `pip` (también `uv`, `pipx`, `poetry`, `conda`…) que casa con lo que apuntó: un aviso por toda la instalación, medio si Arx vio correr al instalador y alto si no. Un fichero suelto o cambiado, o bytecode que no sale de su fuente: alto. Lo que instala o actualiza un paquete del sistema no dice nada, ni un fichero con el mismo contenido aunque cambien su dueño o su fecha. Lo que ya había se da por normal y se lista una vez | `sudo arx accept <id>` si fuiste tú; si no, mira quién lo escribió y bórralo |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
 
 ---
@@ -2378,6 +2379,17 @@ si no, y `arx accept` para un Ansible o una cuenta de CI que lo hace a propósit
 
 Para root o la última cuenta de administración la única respuesta es tu decisión: `sudo arx authorize <id>`
 bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
+
+**Quién cuenta como otra forma de entrar.** Antes de quitarle el acceso a una cuenta, Arx comprueba si alguien más que
+administra puede entrar hoy, tal como sshd, PAM, shadow y sudo funcionan de verdad con cada cuenta (su shell, la
+caducidad de la cuenta y de su contraseña, `AllowUsers` y `DenyUsers`, `PermitRootLogin`, `AuthenticationMethods`, el
+StrictModes de su fichero de llaves, las opciones de cada llave, `PubkeyAcceptedAlgorithms`, las llaves revocadas, la
+pila de PAM, `sudo` y `requiretty`). Solo cuenta lo seguro, y solo lo que ya estaba en la línea base aceptada antes de
+que empezara el incidente: una llave, un grupo o una regla de sudo añadidos después no convierten a nadie en «otra
+forma de entrar». Cuando Arx no bloquea una cuenta por esto, el aviso dice por qué, qué cuentas siguen pudiendo entrar
+y por qué no cuenta cada una de las demás, y da la orden exacta para bloquearla igualmente:
+`sudo arx authorize <id> --accept-lockout` (una cuenta con `decide`, clave y código; si nadie más puede entrar, solo se
+entrará por la consola de tu proveedor).
 
 ### 10.3 Salvaguardas
 

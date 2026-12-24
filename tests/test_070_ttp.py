@@ -86,7 +86,7 @@ class Sensor(unittest.TestCase):
         sensors._cpu_seen.clear()
         self.luid, self.units, self.priv, self.boxed = {}, {}, {}, set()
         for target, name, value in (
-                (sensors, "_verified_exe", lambda exe, now: False),
+                (sensors, "_verified_exe", lambda exe, now, *_who: False),
                 (sensors, "_proc_cgroup", lambda pid: "x"),
                 (sensors, "_in_a_container", lambda cg, pid=None: pid in self.boxed),
                 (sensors, "_unit_of_pid", lambda pid: self.units.get(int(pid))),

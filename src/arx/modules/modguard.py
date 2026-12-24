@@ -32,7 +32,7 @@ import struct
 import subprocess
 import time
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.textio import kernel_set
 from arx.modules import bpflsm as b
@@ -126,7 +126,7 @@ def blockers(release: str | None = None, root: str = "/") -> list[str]:
             break
     third = []
     for d in THIRD_PARTY_DIRS:
-        for dirpath, _dirs, names in os.walk(os.path.join(base, d)):
+        for dirpath, _dirs, names in fswalk.tree(os.path.join(base, d)):
             third += [os.path.join(dirpath, n) for n in names if re.search(r"\.ko(\.(xz|zst|gz))?$", n)]
     for p in sorted(third)[:200]:
         signed = _signed(p)

@@ -1163,8 +1163,9 @@ def _unpackaged_path(path: str, packaged=None) -> bool | None:
 def _foreign_program(pid: int, exe: str, proc: str = "/proc") -> bool | None:
     """Revisión (ronda 3): ¿el dueño del socket corre algo que no es de un paquete? Su programa (borrado, en una ruta
     escribible, de nadie) o, si es un intérprete, su script (o código en la línea de órdenes: -c, -e)."""
+    from arx.modules import exeid
     hit = _unpackaged_path(exe)
-    if hit:
+    if hit or exeid.another(pid, exe, proc):
         return True
     if not _CMD_RE.match(os.path.basename(exe)):
         return hit

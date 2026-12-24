@@ -38,7 +38,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 
@@ -53,6 +53,8 @@ COPIES_MAX_GB = 20
 COPIES_DISK_SHARE = 0.10
 FILE_MAX = 512 << 20
 WALK_MAX = 200_000
+COPY_DIRS_MAX = 200_000         # carpetas por copia: lo que pase, sin recorrer, se cuenta como dejado fuera
+UNCAPPED = 1 << 62              # el árbol de las copias es de Arx: se recorre entero
 THIN_FULL = 80.0
 CMD_TIMEOUT_S = 120
 SAFETY_S = 2.0                 # una versión hecha en los 2 s antes del primer fichero cifrado no cuenta
@@ -197,7 +199,7 @@ def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = N
 
 
 def _rootkey(root: str) -> str:
-    return hashlib.sha256(root.encode()).hexdigest()[:12]
+    return hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
 
 
 def _stamp(now: float) -> str:
@@ -255,8 +257,7 @@ def drop(b: dict, name: str) -> bool:
         return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
     if kind == "copies":
         d = _copies_root() / _rootkey(b["root"]) / name
-        shutil.rmtree(d, ignore_errors=True)
-        return not d.exists()
+        return fswalk.rmtree(d)   # la copia tiene la forma del árbol que copia: sin recursión
     return False
 
 
@@ -319,15 +320,16 @@ def _reflink_or_copy(src_fd: int, dst_fd: int) -> None:
 def _store_bytes(base) -> int:
     """Lo que ocupan ya las copias de esa raíz: cada inodo una vez (las versiones comparten por enlaces duros)."""
     seen, total = set(), 0
-    for dirpath, _dirs, files in os.walk(base):
-        for fn in files:
-            try:
-                st = os.lstat(os.path.join(dirpath, fn))
-            except OSError:
-                continue
-            if (st.st_dev, st.st_ino) not in seen:
-                seen.add((st.st_dev, st.st_ino))
-                total += st.st_size
+    for _d, e in fswalk.walk(base, UNCAPPED):   # el árbol de Arx: entero, o las copias se saldrían del presupuesto
+        if e is None:
+            continue
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) not in seen:
+            seen.add((st.st_dev, st.st_ino))
+            total += st.st_size
     return total
 
 
@@ -373,12 +375,13 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     budget = _disk_budget(base, s["copies_max_gb"])
     used = _store_bytes(base)
     tmp = base / (name + ".part")
-    shutil.rmtree(tmp, ignore_errors=True)
+    fswalk.rmtree(tmp)
     os.makedirs(tmp / "data", mode=0o700)
     index: dict[str, dict] = {}
     new_bytes, seen, skipped = 0, 0, 0
     root = b["root"]
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    left: list = []                 # carpetas que no se recorrieron (tope o ilegibles): la copia no se queda a medias sin decirlo
+    for dirpath, dirnames, filenames in fswalk.tree(root, limit=COPY_DIRS_MAX, unreadable=left, left=left):
         dirnames[:] = [d for d in dirnames if d not in (SNAP_DIR, EVIDENCE_DIR, ".zfs")]
         for fn in filenames:
             seen += 1
@@ -436,7 +439,12 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
         config.say_unwritten(base / name, e)
     if skipped and not index:
         return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
-    return name, (tr("{n} file(s) left out (budget, size or count)", n=skipped) if skipped else None)
+    why = tr("{n} file(s) left out (budget, size or count)", n=skipped) if skipped else None
+    if left:
+        more = tr("{n} folder(s) not walked (too many or unreadable): what is inside them is not in this version",
+                  n=len(left))
+        why = f"{why}; {more}" if why else more
+    return name, why
 
 
 # ── el ciclo ─────────────────────────────────────────────────────────────────

@@ -89,6 +89,11 @@ def _exe(pid: int) -> str | None:
         return None
 
 
+def _another(pid: int, exe: str) -> bool:
+    from arx.modules import exeid
+    return exeid.another(pid, exe)
+
+
 def _argv(pid: int) -> list[str]:
     return _read(f"/proc/{pid}/cmdline", 2048).decode("utf-8", "replace").split("\0")[:6]
 
@@ -103,6 +108,8 @@ def package_manager(pid) -> bool:
     if pid <= 1:
         return False
     exe = _exe(pid) or ""
+    if (exe in MANAGER_EXES or _PYTHON_EXE.match(exe)) and _another(pid, exe):
+        return False
     if exe in MANAGER_EXES:
         return True
     if _PYTHON_EXE.match(exe):
@@ -168,7 +175,7 @@ def observe_exec(pid: int, now: float | None = None) -> None:
                     "parent": (parent["pid"], parent["start"]), "pkg": parent["pkg"], "script": parent["script"],
                     "exe": _exe(pid), "argv": _argv(pid)[:3]}, now)
             return
-        if _exe(ppid) != DPKG:
+        if _exe(ppid) != DPKG or _another(ppid, DPKG):
             # rpm: el padre es rpm o dnf (python con librpm) y el hijo, la shell con el scriptlet temporal
             argv = _argv(pid)
             script = next((a for a in argv[1:3] if _RPM_SCRIPT.match(a)), None)

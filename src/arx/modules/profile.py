@@ -979,7 +979,7 @@ def _host_seed() -> bytes:
 
 def _share(unit: str, what: str) -> float:
     """Un número en [0, 1) que solo sabe este host: HMAC de su secreto con el servicio."""
-    digest = hmac.new(_host_seed(), f"{what}|{unit}".encode(), hashlib.sha256).digest()
+    digest = hmac.new(_host_seed(), os.fsencode(f"{what}|{unit}"), hashlib.sha256).digest()
     return int.from_bytes(digest[:8], "big") / 2**64
 
 
@@ -2274,10 +2274,10 @@ def hot_verdict(ev: dict) -> str | None:
     return None if current and _exec_known(current, ev, set(current.get("execs") or [])) else "webshell"
 
 
-def _verified(exe: str) -> bool:
-    from arx.modules import provenance
+def _verified(exe: str, pid: int | None = None) -> bool:
+    from arx.modules import exeid
     try:
-        return bool(provenance.verify_file(exe).get("verified"))
+        return bool(exeid.verify(pid, exe).get("verified"))
     except Exception:
         return False
 
@@ -2538,7 +2538,7 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
                 if len(s["execs"]) > MAX_EXECS:
                     s["exec_open"] = True
             elif phase == "watch" and not _exec_known(s, ev, known):
-                why = "unexpected" if _LOLBINS.match(os.path.basename(ev["exe"])) or not _verified(ev["exe"]) \
+                why = "unexpected" if _LOLBINS.match(os.path.basename(ev["exe"])) or not _verified(ev["exe"], ev["pid"]) \
                     else "verified"
         # La cola ya tiene cota dura. Un límite de ruido aquí consumía y perdía el resto de la ráfaga:
         # response.handle deduplica por servicio/programa sin borrar ejecutables ni PIDs distintos.

@@ -543,7 +543,7 @@ def score(v: dict) -> int:
 
 def exposed_sources(inventory=None) -> dict[str, list[str]]:
     """{paquete fuente: ["nginx:443", …]} de lo que escucha en la red (por el ejecutable que escucha)."""
-    from arx.modules import pkgdb, recon
+    from arx.modules import exeid, pkgdb, recon
     out: dict[str, list[str]] = {}
     try:
         ports = recon.collect_ports() or []
@@ -558,8 +558,8 @@ def exposed_sources(inventory=None) -> dict[str, list[str]]:
             exe = os.readlink(f"/proc/{m.group(1)}/exe").removesuffix(" (deleted)") if m else ""
         except OSError:
             exe = ""
-        if not exe:
-            continue
+        if not exe or exeid.of(int(m.group(1)), exe) in (exeid.IMAGE, exeid.OTHER):
+            continue                       # el de un contenedor, por ejemplo: no es el paquete de este servidor
         try:
             binary = pkgdb.owner(exe)
         except Exception:  # noqa: BLE001
