@@ -15,7 +15,8 @@ from arx.modules import cgnames, execfanwatch, ransomware, vitals  # noqa: E402
 
 # lo que no puede fallar de una manera que acabe con un hilo (o no lo hace con lo que se le da)
 CALM = frozenset("sleep monotonic time wait is_set clear set len min max round int float bool str type isinstance getpid get append "
-                 "pop popleft discard add update random any sum list dict sorted items values tuple swallowed mark failed fileno".split())
+                 "pop popleft discard add update random any sum list dict sorted items values tuple zip swallowed mark failed fileno "
+                 "getattr suppress release".split())
 SENSORS = {"modules/execwatch.py": "execwatch", "modules/dnswatch.py": "dnswatch", "modules/portwatch.py": "portwatch",
            "modules/netnew.py": "netnew", "modules/tablewatch.py": "tablewatch"}   # `vitals.check_sensors` los relanza
 # otro los vuelve a abrir: (fichero, función del hilo) → el texto que lo hace, y dónde está
@@ -27,7 +28,6 @@ AGAIN = {("modules/filewatch.py", "_listen"): ("modules/guard.py", "_quietly(fil
          ("modules/intel.py", "_work"): ("modules/intel.py", "_worker[0].is_alive()"),
          ("modules/profile.py", "_investigate_work"): ("modules/profile.py", "_investigate_worker[0].is_alive()"),
          ("modules/trust.py", "_work"): ("modules/trust.py", "_worker[0].is_alive()"),
-         ("modules/gate.py", "_run"): ("modules/gate.py", "let_go, writer.check, _look_threads)"),
          ("modules/guard.py", "loop"): ("modules/guard.py", "_memory_restart(cfg, act)")}   # la última vuelta: reinicia el guardián
 
 
@@ -49,6 +49,12 @@ def inside(node):
             todo += [(c, (*up, n)) for c in ast.iter_child_nodes(n)]
 
 
+def suppressed(node: ast.With) -> set[str]:
+    """Lo que coge un `with contextlib.suppress(…)`."""
+    return {getattr(a, "id", "") for i in node.items if isinstance(i.context_expr, ast.Call)
+            and getattr(i.context_expr.func, "attr", "") == "suppress" for a in i.context_expr.args}
+
+
 def loose(loop: ast.While) -> list[str]:
     """Lo que llama un bucle fuera de un `try` que lo coja todo."""
     out = []
@@ -61,6 +67,11 @@ def loose(loop: ast.While) -> list[str]:
                 walk(x, True)
             for x in (*n.handlers, *n.orelse, *n.finalbody):
                 walk(x, safe)
+            return
+        if isinstance(n, ast.With) and (held := suppressed(n)):
+            only_close = all(getattr(c.func, "attr", "") == "close" for x in n.body for c in ast.walk(x) if isinstance(c, ast.Call))
+            for x in n.body:
+                walk(x, safe or "Exception" in held or "OSError" in held and only_close)
             return
         if isinstance(n, ast.Call) and not safe and (name := getattr(n.func, "attr", getattr(n.func, "id", ""))) not in CALM:
             out.append(f"{name}:{n.lineno}")
@@ -122,6 +133,10 @@ class EveryLoop(unittest.TestCase):
         for body, want in (("        work()", ["work:4"]), ("        try:\n            work()\n        except Exception:\n            pass", []),
                            ("        try:\n            work()\n        except OSError:\n            pass", ["work:5"]),
                            ("        try:\n            work()\n        except (ValueError, Exception):\n            after()", ["after:7"]),
+                           ("        with contextlib.suppress(Exception):\n            work()", []),
+                           ("        with contextlib.suppress(OSError):\n            work()", ["work:5"]),
+                           ("        with contextlib.suppress(OSError):\n            c.close()", []),
+                           ("        with contextlib.suppress(ValueError):\n            c.close()", ["close:5"]),
                            ("        time.sleep(1)", [])):
             self.assertEqual(bare_loops(base.format(body)).get("f", []), want, body)
         self.assertEqual(bare_loops("def f():\n    while True:\n        work()\nThread(target=vitals.keep, args=(f,))\n"), {})

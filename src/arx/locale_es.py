@@ -11328,4 +11328,10 @@ ES = {
         "procesador; si no era eso, mira quién tocó el gate a esa hora",
     "⚠ gate: the thread \"{name}\" does nothing useful and did not come back: starting the gate again":
         "⚠ gate: el hilo «{name}» no hace nada útil y no volvió: el gate se arranca otra vez",
+    "Arx's gate started again at {at}: its thread \"{name}\" had stopped working and did not come back":
+        "el gate de Arx se arrancó otra vez a las {at}: su hilo «{name}» había dejado de trabajar y no volvió",
+    "what it guards was open for the moment it takes to start. It does so at most once an hour; if it repeats, look at the memory "
+    "and the open files of the server, and at who touched the gate (arx gate, journalctl -u arx-gate)":
+        "lo que guarda quedó abierto lo que tarda en arrancar. Lo hace como mucho una vez por hora; si se repite, mira la memoria y "
+        "los ficheros abiertos del servidor, y quién tocó el gate (arx gate, journalctl -u arx-gate)",
 }

@@ -2547,7 +2547,7 @@ SESSION_EXEC_GAP_S = 30.0
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
-                b'"action": "brake_denied"', b'"action": "kernel_code"')
+                b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "gate_gave_up"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -3037,7 +3037,8 @@ def _look_threads() -> None:
     """El vigía, en cada vuelta: los hilos esenciales que pasan de su tope (turns) quedan en el estado, para el guardián; y si uno
     sin el que el gate no hace lo suyo tampoco vuelve en otro tanto, el gate deja de latir (`_beats`) y systemd lo arranca otra
     vez. Como mucho una vez cada GIVE_UP_EVERY_S, apuntado antes en su estado: si arrancar de nuevo no lo arregla, un gate que
-    sigue con lo demás vale más que uno que se reinicia sin parar."""
+    sigue con lo demás vale más que uno que se reinicia sin parar. Cada una va al registro encadenado, y la primera se avisa
+    (`findings`): el guardián la lee aunque el gate ya no esté."""
     turns.look()
     name, now = turns.hopeless(), time.monotonic()
     if name is None or _giving_up["done"] or now < _giving_up["next"]:
@@ -3054,6 +3055,7 @@ def _look_threads() -> None:
         row = {"name": name, "at": time.time(), "o": obstime.mark()}
         if not _update_state(lambda st: st.__setitem__("gave_up", row)):
             return
+        _append_events([{"at": row["at"], "action": "gate_gave_up", "thread": name, "error": turns.status().get(name, {}).get("error")}])
     except (OSError, TypeError, ValueError) as err:
         vitals.swallowed("gate._look_threads", err, always=True)
         return
@@ -4303,6 +4305,12 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
             continue
+        if action == "gate_gave_up":        # cada una, al registro encadenado; el aviso es uno por hilo
+            from arx.modules import response
+            f = _gave_up_finding(e)
+            response.record({**f, "sev": "info", "fp_key": f"{f['fp_key']}|{int(float(e.get('at') or 0))}"})
+            groups[(f["fp_key"],)] = f
+            continue
         if action == "self_state_sealed":   # W5: el primer sellado del estado del gate, al registro encadenado
             from arx.modules import response, selfprotect
             if not selfprotect._chain_says_sealed():
@@ -4346,6 +4354,17 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                   **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
                                      if w.get("uid") is not None else {})}}
     return list(groups.values())
+
+
+def _gave_up_finding(e: dict) -> dict:
+    """El gate dejó de latir para que systemd lo arrancara otra vez: un hilo suyo no volvía (_look_threads)."""
+    name, err = str(e.get("thread") or "?")[:20], str(e.get("error") or "")[:60]
+    at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(e.get("at") or 0)))
+    return {"kind": "gate_gave_up", "sev": "high", "item": name, "fp_key": f"gate_gave_up|{name}",
+            "detail": tr("Arx's gate started again at {at}: its thread \"{name}\" had stopped working and did not come back", at=at,
+                         name=name) + (f" ({err})" if err else ""),
+            "why": tr("what it guards was open for the moment it takes to start. It does so at most once an hour; if it repeats, look "
+                      "at the memory and the open files of the server, and at who touched the gate (arx gate, journalctl -u arx-gate)")}
 
 
 def _pending_finding(e: dict, svc: str, path: str) -> dict:
