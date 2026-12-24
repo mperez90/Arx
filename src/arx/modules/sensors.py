@@ -14,6 +14,7 @@ detección por anomalía de la baseline.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import glob
 import hashlib
@@ -461,6 +462,46 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
     return True
 
 
+def arx_audit_keys() -> set:
+    """Las claves de las reglas de auditd de Arx: las suyas de siempre y las que lleve su fichero de reglas (una
+    versión anterior pudo poner otras). Nunca una que no sea de Arx."""
+    keys = set(AUDIT_KEYS) | {CANARYKEY_KEY}
+    try:
+        from arx.modules import landlock
+        keys.add(landlock.TRIAL_KEY)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("sensors.arx_audit_keys", _err)
+    try:
+        with open(ARX_AUDIT_RULES, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        text = ""
+    for line in text.split("\n"):
+        words = line.split()
+        for i, w in enumerate(words[:-1]):
+            if w == "-k" and re.fullmatch(r"arx[_-][a-z0-9_-]{1,40}", words[i + 1]):
+                keys.add(words[i + 1])
+    return keys
+
+
+def remove_loaded_rules() -> int:
+    """Quita del núcleo las reglas de auditd de Arx (por cada clave suya, como `auditctl -D -k`); las de otros se
+    quedan. Sin netlink de auditoría, con auditctl. Devuelve cuántas quitó (por netlink; con auditctl, cuántas claves)."""
+    from arx.modules import auditnl
+    keys = sorted(arx_audit_keys())
+    rules = auditnl.list_rules()
+    if rules is None:
+        tool = runcmd.tool("auditctl")
+        if not tool:
+            return 0
+        n = 0
+        for k in keys:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                n += runcmd.run([tool, "-D", "-k", k], capture_output=True, check=False, timeout=15).returncode == 0
+        return n
+    return sum(auditnl.remove_key(k, rules) for k in keys)
+
+
 def remove_audit_rules_file() -> None:
     from arx.modules import integrity
     try:   # antes de borrar: su desaparición no es un aviso
@@ -597,8 +638,8 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
     first, was_down = w["checked"] is None, w["down_n"] > 0
     restarted = w["ident"] is not None and ident != w["ident"]
     w.update(ident=ident, down_n=0, down_since=None, seen=True)
-    from arx.modules import auditwake
-    removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx: se comprueba ya, no al sondeo
+    from arx.modules import auditmute, auditwake
+    removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx, o puso otras: se comprueba ya, no al sondeo
     off = auditwake.take_audit_off()           # o apagó la auditoría del núcleo (auditctl -e 0)
     if not (first or restarted or was_down or removed or off or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
         return _rules_missing_finding()   # G-N6: si al arrancar no se pudieron cargar, se dice ya, no al sondeo
@@ -610,6 +651,10 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
         added = _load_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
     except (OSError, subprocess.SubprocessError):
         return switched + _rules_missing_finding()
+    try:
+        auditmute.look()
+    except Exception as _err:  # noqa: BLE001 - se mira otra vez en la comprobación siguiente
+        vitals.swallowed("sensors.audit_rules_check_inner", _err)
     if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
         return switched
     if restarted or was_down:
@@ -1174,7 +1219,7 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             sev = privwatch.memory_sev(auid, exe, actor)
             quiet = sev != "crit" and auid is None
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
-                (cg.startswith("system.slice/") and cg.endswith(".service")):
+                (cg.startswith(("system.slice/", "arx.slice/")) and cg.endswith(".service")):
             sev = "high"
         elif login and _PTRACE_DEBUGGERS.match(tname):
             sev = "info"
@@ -2134,14 +2179,18 @@ def access_severity(access: dict, known_keys, known_cas) -> str:
     return "low" if access["fingerprint"] in known_keys else "high"
 
 
-def known_login_finding(item: str, access: dict | None, note: dict | None = None) -> dict:
+def known_login_finding(item: str, access: dict | None, note: dict | None = None,
+                        device: str | None = None) -> dict:
     """El acceso de origen nuevo con una clave (o una CA) que el sellado ya autoriza: se registra y entra en el
     resumen, sin Tier 2 ni alerta. Es un tipo propio (`login_known`): nada de lo que actúa sobre un `login_users`
     —bloquear, preguntar al modelo, marcar los procesos de esa cuenta— lo ve. Mantiene `set`/`item` para que una
-    persona pueda aceptar ese origen como normal."""
+    persona pueda aceptar ese origen como normal. `device`: el equipo de `arx remote` dado de alta con esa llave."""
     user, _, origin = item.partition("@")
     cert = (access or {}).get("cert")
-    if cert:
+    if device and not cert:
+        detail = tr("{user} from {origin} with the key of the arx remote device {name} ({fp})", user=user, origin=origin,
+                    name=device, fp=access["fingerprint"])
+    elif cert:
         detail = tr("{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)",
                     user=user, origin=origin, ca=cert["ca_fingerprint"])
     elif access and access.get("fingerprint"):
@@ -2150,7 +2199,8 @@ def known_login_finding(item: str, access: dict | None, note: dict | None = None
     else:
         detail = tr("{user} from {origin} with a key known since sealing", user=user, origin=origin)
     return {"sev": "low", "kind": "login_known", "detail": detail,
-            "why": tr("the key is one the sealed authorized_keys already trusts: only the origin is new"),
+            "why": tr("the key belongs to a device enrolled with arx remote: only the origin is new") if device else
+            tr("the key is one the sealed authorized_keys already trusts: only the origin is new"),
             "target": {"user": item, **({"access": note} if note else {})}, "set": "login_users", "item": item,
             "fp_key": f"login_known|{item}"}
 
@@ -2213,6 +2263,22 @@ def accepted_logins(since: str = "-30d") -> set[str]:
     if text is None:
         return set()
     return {f"{m.group(1)}@{m.group(2)}" for line in _sshd_entries(text) if (m := AUTH_OK_RE.match(line))}
+
+
+_just: dict = {"at": None, "got": []}
+
+
+def accesses_now(item: str) -> list[dict]:
+    """Los accesos de `cuenta@origen` que sshd acaba de apuntar, para una sesión que `who` ya ve y cuyo registro este
+    barrido leyó justo antes de que entrara. Solo lo que avala el journal (vouched): esto puede rebajar un aviso. Las
+    sesiones de un barrido se miran una detrás de otra: se pregunta una vez por todas."""
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+        return []
+    if _just["at"] is None or not 0 <= time.monotonic() - _just["at"] < 1.0:
+        text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", "-10min", *_SSHD_COMM], timeout=10)
+        _just.update(got=[{**access, "vouched": True} for line in _sshd_entries(text or "")
+                          if vouched(line) and (access := parse_accepted(line))], at=time.monotonic())
+    return [dict(a) for a in _just["got"] if f"{a['user']}@{a['origin']}" == item]
 
 
 def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:
@@ -3477,7 +3543,7 @@ def _revshell_context(pid: int) -> tuple[str, str]:
         name = _proc_exe_name(cur)
         if _SERVER_RE.match(name):
             return tr("launched by {name}", name=name), "crit"
-    if cg.startswith("system.slice/") and cg.endswith(".service"):
+    if cg.startswith(("system.slice/", "arx.slice/")) and cg.endswith(".service"):
         return tr("in service {unit}", unit=cg.rsplit("/", 1)[-1]), "crit"
     if cg.startswith("user.slice/"):
         return tr("in an interactive session"), "high"

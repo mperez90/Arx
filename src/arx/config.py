@@ -1726,6 +1726,7 @@ RUN_OVERLAY_NAMES = frozenset({
     "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
     "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
     "webroots.json", "witness_state.json", "deferred-alerts.json", "notify_status.json", "telemetry.json",
+    "secret-readers.json",
     "ai_usage.json",   # 0.1.2 · límites (L4-2): la cuenta del modelo, compartida con la CLI también con el disco lleno
 })
 RUN_OVERLAY_PREFIXES = ("sensor-window-", "tier1_actions-")
@@ -2120,6 +2121,9 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir. `despite_rest`: también con el disco
     en reposo (lo poco que no puede esperar: el contador de un código de un solo uso)."""
     path = Path(path)
+    if isinstance(data, dict) and IN_FORCE_MARK in data:
+        raise InForceNotSavable(f"config.write_json: {path.name}: this is the configuration in force (load_config); "
+                                "edit what is on disk instead (load_config_disk)")
     unsafe = None
     with _write_lock(str(path)):
         with (rest_exempt() if despite_rest else contextlib.nullcontext()):
@@ -2545,13 +2549,64 @@ def released(name: str = "state"):
 _config_kept: dict = {"v": None}
 
 
+IN_FORCE_MARK = "__arx_en_vigor__"   # en lo que devuelve load_config(): config.json nunca lo lleva (save_config lo niega)
+_in_force: dict = {"hook": None}
+
+
+class InForceNotSavable(ValueError):
+    """Se intentó guardar la configuración EN VIGOR (lo de load_config): se edita lo que hay en el disco
+    (load_config_disk), o lo aflojado a mano y lo que el gate aún no tomó acabarían escritos como si fueran nuevos."""
+_in_force_busy = threading.local()
+
+
+def set_in_force(hook) -> None:
+    """Quién dice lo que está en vigor en este proceso: el gate pone el suyo (lo que tiene avalado); en los demás, por
+    omisión, se le pregunta al gate (selfprotect.client_in_force). None: el de por omisión."""
+    _in_force["hook"] = hook
+
+
+def _default_in_force(raw: dict) -> dict:
+    if not (config_dir() / "accounts.json").exists():
+        return raw                   # sin cuentas: el disco, como siempre
+    from arx.modules import selfprotect
+    return selfprotect.client_in_force(raw)
+
+
 def load_config() -> dict:
-    """config.json. Con otro sistema de ficheros encima del directorio de configuración que este proceso no pudo
-    quitarse de delante (places_held), lo último que leyó de él, no lo de encima."""
+    """La configuración EN VIGOR: con cuentas, lo que el gate tiene avalado más lo que endurece config.json (lo que
+    nadie avaló no manda en ningún proceso); sin cuentas, config.json. Para leer el fichero tal cual (editarlo, el
+    propio gate, setup), load_config_disk."""
+    raw = load_config_disk()
+    if not isinstance(raw, dict) or getattr(_in_force_busy, "v", False):
+        return raw
+    _in_force_busy.v = True
+    try:
+        hook = _in_force["hook"]
+        got = hook(raw) if hook is not None else None
+        if not isinstance(got, dict):        # sin gancho, o el de un gate que ya acabó: lo de por omisión
+            got = _default_in_force(raw)
+    finally:
+        _in_force_busy.v = False
+    got = dict(got if isinstance(got, dict) else raw)
+    if got:
+        got[IN_FORCE_MARK] = True    # sobrevive a dict(), copy, deepcopy y {**x}: save_config lo reconoce
+    return got
+
+
+def load_config_disk() -> dict:
+    """config.json tal cual está en el disco. Con otro sistema de ficheros encima del directorio de configuración que
+    este proceso no pudo quitarse de delante (places_held), lo último que leyó de él, no lo de encima."""
     held = _places.get("held") or []
     if held_path(config_path()) and _config_kept["v"] is not None:
         return dict(_config_kept["v"])
     got = read_json(config_path())
+    if isinstance(got, dict) and IN_FORCE_MARK in got:
+        got = {k: v for k, v in got.items() if k != IN_FORCE_MARK}
+        if not _in_force.get("told_mark"):
+            _in_force["told_mark"] = True
+            import sys as _sys
+            print(tr("⚠ config.json has the key {k}, which Arx keeps for itself: it is ignored", k=IN_FORCE_MARK),
+                  file=_sys.stderr, flush=True)
     if isinstance(got, dict) and not held:
         _config_kept["v"] = dict(got)
     return got
@@ -2588,11 +2643,13 @@ def config_after_places(load=None, fallback=None):
     if held and _config_kept["v"] is not None:
         return dict(_config_kept["v"])
     try:
-        got = (load or load_config)()   # retenido y sin nada leído antes: lo que el cargador haga con lo que no se lee
+        got = (load or load_config_disk)()   # retenido y sin nada leído antes: lo que el cargador haga con lo que no se lee
     except OSError:                     # también HeldUnreadable: sin poder leerla, la última leída o `fallback`
         got = dict(_config_kept["v"]) if _config_kept["v"] is not None else None
-    if isinstance(got, dict) and got and not held:
-        _config_kept["v"] = dict(got)
+    if isinstance(got, dict) and got and not held and IN_FORCE_MARK not in got:
+        _config_kept["v"] = dict(got)   # lo del disco: lo en vigor se pone encima al leerlo (load_config)
+    if load is None and isinstance(got, dict) and got:
+        got = load_config()
     return got or fallback
 
 
@@ -2602,6 +2659,9 @@ CREDENTIAL_KEYS = ("auth_word", "accounts_since")
 def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
+    if isinstance(d, dict) and IN_FORCE_MARK in d:
+        raise InForceNotSavable("config.save_config: this is the configuration in force (load_config); edit what is "
+                                "on disk instead (load_config_disk)")
     path = config_path()
 
     def hardens() -> bool:
@@ -2641,6 +2701,19 @@ def hash_word(word: str) -> dict:
     salt = secrets.token_bytes(16)
     h = hashlib.scrypt(word.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
     return {"algo": "scrypt", "n": 2**14, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
+
+
+def read_secret(prompt: str, from_stdin: bool = False) -> str:
+    """0.1.2: un secreto que escribe la persona (un código de emparejamiento, un token, una clave de licencia) nunca va
+    en la línea de órdenes, que ve cualquiera en /proc/<pid>/cmdline y que auditd guarda: la primera línea de la
+    entrada estándar (`from_stdin`, o sin terminal) o, en la terminal, escrito como «***»."""
+    import sys
+    if from_stdin and sys.stdin is not None:
+        try:
+            return sys.stdin.readline().strip()
+        except (EOFError, OSError):
+            return ""
+    return read_masked(prompt)
 
 
 def read_masked(prompt: str) -> str:

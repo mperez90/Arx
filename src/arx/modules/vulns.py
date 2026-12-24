@@ -897,7 +897,7 @@ def register(sub) -> None:
 
 def run_cli(args) -> int:
     from arx.redact import printable
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     cmd = getattr(args, "vulns_cmd", None) or "list"
     if cmd in ("on", "update"):
         if cmd == "on":

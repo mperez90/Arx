@@ -32,6 +32,7 @@ import sys
 import time
 
 from arx.i18n import tr
+from arx.modules import vitals
 from arx.redact import printable
 from arx.textio import textlines
 from arx.statelock import serialized
@@ -68,7 +69,7 @@ SYS_GETDENTS64 = {"x86_64": 217, "aarch64": 61, "arm64": 61, "riscv64": 61, "ppc
 SYS_BPF = {"x86_64": 321, "aarch64": 280, "arm64": 280, "riscv64": 280, "ppc64le": 361, "s390x": 351}
 
 _state: dict = {"taint": None, "seen_mod_taints": {}, "medium_at": 0.0, "deep_at": 0.0, "deep_next": 0.0,
-                "kallsyms": None, "bpf_seen": {}, "runs": {"light": 0, "medium": 0, "deep": 0}}
+                "kallsyms": None, "bpf_seen": {}, "bpf_told": set(), "runs": {"light": 0, "medium": 0, "deep": 0}}
 
 
 def _read(path: str, limit: int = 1 << 20) -> str:
@@ -490,6 +491,7 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
         seen[i] = info
         bad = helper_names(info["calls"], syms) if syms else []
         if bad:
+            _state["bpf_told"].add(i)
             out.append(_finding(
                 "rootkit_bpf", "crit" if "bpf_probe_write_user" in bad or "bpf_override_return" in bad else "high",
                 tr("a BPF program ({type} «{name}») calls {helpers}", type=info["type"], name=info["name"] or "?",
@@ -499,6 +501,7 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
                 f"bpf|{info['type']}|{info['name']}|{','.join(bad)}", {**info, "helpers": bad}))
     for gone in [k for k in seen if k not in current]:
         seen.pop(gone, None)
+    _state["bpf_told"] &= current
     if held:
         own = own_pids if own_pids is not None else {os.getpid()}
         for prog, pids in sorted(bpf_held().items()):
@@ -853,6 +856,19 @@ def _kcore_mark(boot: str | None = None) -> str | None:
     return boot
 
 
+KCORE_WAITS = 3            # veces seguidas que se espera a que el gate reconozca al guardián antes de darlo por tapado
+KCORE_WAIT_S = 60.0
+
+
+def _known_to_gate() -> bool | None:
+    try:
+        from arx.modules import selfprotect
+        return selfprotect.known_to_gate()
+    except Exception as _err:  # noqa: BLE001 — sin saberlo, se intenta leer igual
+        vitals.swallowed("rootcheck._known_to_gate", _err)
+        return None
+
+
 def _kcore_gone(st: dict, boot: str, why: str) -> list[dict]:
     """La memoria del kernel no se puede leer. Si en este mismo arranque se pudo, algo la está tapando (Singularity
     bloquea /proc/kcore para que no lo lean AVML ni nadie): eso solo ya es un aviso."""
@@ -878,10 +894,18 @@ def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | N
         st["status"] = "no-kallsyms"
         return []
     boot = _read(f"{proc_root}/sys/kernel/random/boot_id", 64).strip()
+    known = _known_to_gate() if kcore == KCORE else None
     try:
         fd = os.open(kcore, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError as e:
+        if known is False and e.errno in (errno.EPERM, errno.EACCES) and st.get("waits", 0) < KCORE_WAITS:
+            # el gate contesta y aún no da a este guardián por comprobado (recién arrancado): su propio núcleo se lo niega.
+            # No es que alguien la tape: se vuelve a mirar en un minuto, y si sigue así, se dice como siempre
+            st["waits"] = st.get("waits", 0) + 1
+            st["status"] = "waiting"
+            return []
         return _kcore_gone(st, boot, str(e))   # sin CAP_SYS_RAWIO, o lockdown=confidentiality… o alguien lo tapa
+    st["waits"] = 0
     out = []
     try:
         segs = kcore_segments(fd)
@@ -1067,6 +1091,9 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         own = {p for p in _pids() if response._is_own_process(p)}
         with section("rootcheck.medium"):
             out += check_processes() + check_bpf(own_pids=own) + check_listeners() + check_born_hidden()
+        from arx.modules import nethooks
+        with section("rootcheck.net_hooks"):
+            nethooks.scan(_state["bpf_told"])
     else:
         with section("rootcheck.bpf"):
             out += check_bpf(held=False)
@@ -1077,6 +1104,12 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         _state["deep_next"] = now + random.uniform(DEEP_MIN_S, DEEP_MAX_S)
         _state["runs"]["deep"] += 1
         out += check_ports() + check_kernel_text() + check_files()
+    elif _state.get("kcore_again") is not None and now >= _state["kcore_again"]:
+        out += check_kernel_text()               # solo esto: el gate aún no reconocía al guardián la vez anterior
+    else:
+        return out
+    waiting = (_state.get("kcore") or {}).get("status") == "waiting"
+    _state["kcore_again"] = now + KCORE_WAIT_S if waiting else None
     return out
 
 

@@ -9,11 +9,15 @@ Después despierta al guardián, que repone lo demás (bloqueos, lo que se anota
     su paquete) es informativa;
   · cualquier otra cosa es un aviso alto, con quién fue si se pudo saber.
 
+Si es otro el que cambia cualquier otra cosa de la tabla (una cadena, una regla, un conjunto), se compara entera en ese momento con lo
+que Arx escribió (`tablestate`).
+
 Los avisos del núcleo pueden perderse o no estar: cada POLL_S se pregunta además si la tabla y la cadena siguen como estaban.
 Mientras no cambie la generación de nftables, es una petición netlink de unas decenas de microsegundos.
 """
 from __future__ import annotations
 
+import calendar
 import collections
 import os
 import re
@@ -32,6 +36,7 @@ POLL_ALONE_S = 2.0             # sin los avisos del núcleo
 BUSY, BUSY_S, BUSY_GAP_S = 20, 60.0, 2.0   # tantas reposiciones en ese tiempo: a partir de ahí, con una pausa entre una y otra
 STALE_S = 60.0
 CAUSE_S = 60.0
+ENDED_S = 10.0                 # lo que pudo tardar en verse (y en reponerse) lo que cambió una orden que ya terminó
 AUTHOR_S = 0.25                # quién confirmó un cambio llega después de los avisos del cambio: hasta unas decenas de ms
 CAUSE_WAIT_S = 0.6             # y quien pregunta por la causa puede haberlo visto antes que el vigía
 RELOADS = 6                    # cambios de una recarga normal del firewall en un barrido (`restart` para y arranca: dos)
@@ -40,6 +45,7 @@ _SUBSYS, _INET = 10, 1
 # elemento (de lo que carga un servicio)
 _TOUCHES: dict = {0: None, 2: None, 3: (cutchain.CHAIN,), 5: None, 6: (cutchain.CHAIN,), 8: (cutchain.CHAIN,), 11: None,
                   14: (*cutchain.LOADED, *cutchain.BARRED)}
+_ABOUT = (0, 2, 3, 5, 6, 8, 9, 11)   # y lo que cambia cómo es la tabla: ella, sus cadenas, sus reglas y sus conjuntos
 _CHAINS = (3, 5)               # en los avisos de cadenas el nombre es el tercer atributo (el segundo es su handle)
 # quien gestiona el firewall del host: su recarga vacía las tablas de todos
 FIREWALL_UNITS = frozenset({"nftables.service", "firewalld.service", "ufw.service", "netfilter-persistent.service",
@@ -49,6 +55,8 @@ _seen: list = [None]           # la marca con la que se vio entera la cadena, si
 _events: collections.deque = collections.deque(maxlen=64)
 _told: list = [None, 0.0]      # el servicio del firewall que fue la última vez, y cuándo se contó
 _lately: collections.deque = collections.deque(maxlen=16)   # (cuándo, quién) de cada cambio en lo de Arx, se repusiera aquí o no
+_changed: collections.deque = collections.deque(maxlen=16)  # y de cada cambio en cualquier otra parte de su tabla que no hizo Arx
+_about = [False]               # se leyó uno de esos, y falta por llegar quién fue
 _thread: list = [None]
 _gen = [0]
 _stop = threading.Event()
@@ -69,21 +77,26 @@ def _names(data: bytes, off: int, end: int, second: int) -> tuple[bytes, bytes]:
     return out.get(1, b""), out.get(second, b"")
 
 
-def touched(data: bytes) -> bool:
-    """¿Toca este bloque de avisos algo de la tabla de Arx que haga falta para cortar: la tabla, la cadena del corte o sus
-    reglas; o quita una cadena, un set o algo de la lista de un servicio?"""
+def _in_arx(data: bytes):
+    """(qué se cambió, la cadena o el set) de lo que toca un bloque de avisos en la tabla de Arx; (None, "") si no se entiende."""
     off = 0
     while off + 20 <= len(data):
         ln, mtype = struct.unpack_from("=IH", data, off)
         if ln < 16 or off + ln > len(data):
-            return True   # un bloque que no se entiende: se mira
+            yield None, ""
+            return
         what = mtype & 0xFF
-        if mtype >> 8 == _SUBSYS and what in _TOUCHES and data[off + 16] == _INET:
+        if mtype >> 8 == _SUBSYS and (what in _TOUCHES or what in _ABOUT) and data[off + 16] == _INET:
             table, name = _names(data, off + 20, off + ln, 3 if what in _CHAINS else 2)
-            if table == b"arx" and (_TOUCHES[what] is None or name.decode("ascii", "replace") in _TOUCHES[what]):
-                return True
+            if table == b"arx":
+                yield what, name.decode("ascii", "replace")
         off += (ln + 3) & ~3
-    return False
+
+
+def touched(data: bytes) -> bool:
+    """¿Toca este bloque de avisos algo de la tabla de Arx que haga falta para cortar: la tabla, la cadena del corte o sus
+    reglas; o quita una cadena, un set o algo de la lista de un servicio?"""
+    return any(what is None or what in _TOUCHES and (_TOUCHES[what] is None or name in _TOUCHES[what]) for what, name in _in_arx(data))
 
 
 def author(pid: int, name: str, proc: str = "/proc") -> dict:
@@ -134,7 +147,7 @@ def _drain(sock, pending: bool = False) -> tuple[bool, list[dict], bool]:
         except BlockingIOError:
             data = b""
         except OSError:   # ENOBUFS: el núcleo tiró avisos. No se sabe qué había en ellos
-            look = pending = True
+            look = pending = _about[0] = True
             continue
         if not data:
             if who:
@@ -142,9 +155,13 @@ def _drain(sock, pending: bool = False) -> tuple[bool, list[dict], bool]:
             return look, who, pending
         if touched(data):
             look = pending = True
-        if pending and (gens := tamper.parse_newgen(data)):
-            pending = False   # los `nft` de Arx no cuentan
-            who += [w for _g, pid, name in gens if pid != os.getpid() and not egress.own((w := author(pid, name)).get("cgroup"))]
+        _about[0] = _about[0] or any(what is None or what in _ABOUT for what, _name in _in_arx(data))
+        if (pending or _about[0]) and (gens := tamper.parse_newgen(data)):
+            by = [w for _g, pid, name in gens if pid != os.getpid() and not egress.own((w := author(pid, name)).get("cgroup"))]
+            if by and _about[0]:
+                _changed.append((time.time(), by))   # los `nft` de Arx no cuentan
+            who += by if pending else ()
+            pending = _about[0] = False
 
 
 def _late(sock) -> tuple[bool, list[dict]]:
@@ -212,23 +229,56 @@ def _check(sock, wait: float) -> tuple[bool, list[dict], bool]:
     return response._table_by_netlink() is False or _seen[0] is not None and cutchain.intact() is False, [], False
 
 
+def lately(now: float | None = None) -> list[dict]:
+    """Quién, que no sea Arx, cambió algo de su tabla en el último minuto: lo último, primero."""
+    now = time.time() if now is None else now
+    return [w for at, who in reversed(_changed) if 0 <= now - at <= CAUSE_S for w in who]
+
+
+def _compare(pause=time.sleep) -> bool:
+    """Otro cambió la tabla de Arx: ¿sigue siendo la que escribió? True si el guardián tiene algo que hacer o que contar."""
+    from arx.modules import response, tablestate
+    from arx.modules.response import nft
+    try:
+        here = response._table_by_netlink()
+        if here is not None and not (here and nft._tracking["ok_until"]):
+            return True   # la vaciaron: es otra tabla, y antes de compararla la monta el guardián (y dice quién fue)
+        return tablestate.check(lately(), pause) is not None
+    except Exception as err:  # noqa: BLE001 - lo mira otra vez el barrido
+        vitals.swallowed("tablewatch._compare", err)
+        return False
+
+
 def _loop(wake, gen: int, sock) -> None:
     recent: collections.deque = collections.deque(maxlen=BUSY)
+    compared = None
     more = [False]   # al preguntar quién fue se leyó otro cambio
 
     def late() -> list[dict]:
         more[0], who = _late(sock)
         return who
+
+    def pause(seconds: float) -> None:
+        """Espera sin dejar de cuidar el corte."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            look, who, pending = _check(sock, left)
+            if look and repair(who, late if pending else None) is not None:
+                wake("table")
     try:
         while not _stop.is_set() and _gen[0] == gen:
             _state["beat"] = time.monotonic()
             look, who, pending = (True, [], False) if more[0] else _check(sock, POLL_S if sock is not None else POLL_ALONE_S)
             more[0] = False
-            if not look or _stop.is_set() or _gen[0] != gen:
+            if _stop.is_set() or _gen[0] != gen:
                 continue
-            if repair(who, late if pending else None) is None:
-                if pending:   # lo repuso otro antes (el barrido): quién fue, para quien pregunte por la causa
-                    late()
+            done = look and repair(who, late if pending else None) is not None
+            if look and pending and not done:   # lo repuso otro antes (el barrido): quién fue, para quien pregunte por la causa
+                late()
+            if _changed and _changed[-1][0] != compared:   # el corte, ya repuesto; ahora, lo demás
+                compared = _changed[-1][0]
+                done = _compare(pause) or done
+            if not done:
                 continue
             wake("table")
             now = time.monotonic()
@@ -305,12 +355,34 @@ def _as_installed(unit: str, exes: set[str]) -> bool:
         return False
 
 
-def _ran_by(pids: set[int]) -> str | None:
-    """El servicio del firewall que lanzó alguno de esos procesos, según systemd (guarda el pid de cada orden de una unidad
-    aunque ya haya terminado)."""
+_EXEC = re.compile(r"start_time=\[([^\]]*)\] ; stop_time=\[([^\]]*)\] ; pid=(\d+)")
+_STAMP = re.compile(r"(?:[A-Z][a-z]{2} )?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC")
+
+
+def _stamp(text: str) -> float | None:
+    m = _STAMP.fullmatch(text.strip())
+    try:
+        return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) if m else None
+    except ValueError:
+        return None
+
+
+def _was_it(line: str, seen: dict[int, float]) -> bool:
+    """¿Corría esa orden de la unidad cuando se vio el cambio de ese pid? systemd recuerda el pid de cada orden, y el número lo
+    puede llevar después otro proceso: vale si empezó antes y no había terminado, o acababa de hacerlo."""
+    for start, stop, pid in _EXEC.findall(line):
+        at, began, ended = seen.get(int(pid)), _stamp(start), _stamp(stop)
+        if at is not None and began is not None and began <= at and \
+                (stop.strip() == "n/a" or ended is not None and at < ended + 1 + ENDED_S):
+            return True
+    return False
+
+
+def _ran_by(seen: dict[int, float]) -> str | None:
+    """El servicio del firewall que lanzó alguno de esos procesos, según systemd. `seen`: {pid: cuándo se vio su cambio}."""
     try:
         r = runcmd.run(["systemctl", "show", "-p", "Id,ExecStart,ExecReload,ExecStop", *sorted(FIREWALL_UNITS)],
-                       capture_output=True, text=True, timeout=10)
+                       capture_output=True, text=True, timeout=10, env={"TZ": "UTC", "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
     unit, mine = None, False   # un bloque por unidad, separados por una línea vacía; dentro, el orden lo elige systemd
@@ -319,7 +391,7 @@ def _ran_by(pids: set[int]) -> str | None:
         if name == "Id":
             unit = value.strip()
         elif name:
-            mine = mine or any(int(p) in pids for p in re.findall(r"\bpid=(\d+)", value) if int(p))
+            mine = mine or _was_it(value, seen)
         elif mine:
             return unit
     return None
@@ -330,7 +402,9 @@ def _culprits(events: list[dict], ran_by=None) -> tuple[list[str], str | None]:
     who = [w for e in events for w in e["who"] if w.get("name")]
     seen = [w for w in who if w.get("cgroup")]
     unit = next((w["unit"] for w in seen if w["cgroup"] == f"system.slice/{w.get('unit')}" and w["unit"] in FIREWALL_UNITS), None)
-    blind = {w["pid"] for w in who if not w.get("cgroup")}
+    blind: dict[int, float] = {}
+    for e in events:
+        blind.update({w["pid"]: max(e["at"], blind.get(w["pid"], 0.0)) for w in e["who"] if w.get("name") and not w.get("cgroup")})
     unit = unit or ((ran_by or _ran_by)(blind) if blind else None)
     if unit and all(w["cgroup"] == f"system.slice/{unit}" for w in seen) and _as_installed(unit, {w["exe"] for w in who if w.get("exe")}):
         return [unit], unit   # él y nadie más
@@ -349,7 +423,7 @@ def cause(ran_by=None, now: float | None = None) -> str | None:
     at, end = time.time() if now is None else now, time.monotonic() + (CAUSE_WAIT_S if _state["mode"] == "on" else 0)
     while True:
         unit, told = _told
-        new = [{"who": who} for t, who in list(_lately) if t > told and 0 <= at - t <= CAUSE_S or t > at]
+        new = [{"at": t, "who": who} for t, who in list(_lately) if t > told and 0 <= at - t <= CAUSE_S or t > at]
         if _events or new:
             return _culprits(list(_events) or new, ran_by)[1]
         if 0 <= at - told <= CAUSE_S or time.monotonic() >= end:

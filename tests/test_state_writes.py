@@ -155,8 +155,9 @@ class Writers(Isolated):
                         with self.failing(call, nth, err):
                             self.assertFalse(config.write_json(Path(self.path), {"v": 2}, soft=True))
                             self.assertEqual(config.read_json(Path(self.path)), {"v": 2})
+                        self.assertEqual(config.flush_overlays(), 1)   # la vuelta siguiente del guardián, sin que nadie lo pida
+                        self.assertEqual((json.loads(self.get()), config.has_overlay(self.path)), ({"v": 2}, False))
                         self.assertTrue(config.write_json(Path(self.path), {"v": 2}, soft=True))
-                        self.assertEqual(json.loads(self.get()), {"v": 2})
 
     def test_what_is_created_is_whole_or_is_not_there(self):
         acts = {"create_once": lambda: config.create_once(self.path, AFTER), "create": lambda: safepath.create(self.path, AFTER, 0o600),

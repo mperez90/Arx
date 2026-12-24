@@ -102,7 +102,7 @@ SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver 
 LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
     "canary", "log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
-    "table_emptied", "cut_late",
+    "table_emptied", "nft_table_changed", "cut_late",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
@@ -119,6 +119,27 @@ LEARNING_KINDS = frozenset({
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
     "canary_key_read"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
+
+
+_own_rule_at = [float("-inf")]
+
+
+def _own_sockets(first: bool = False) -> None:
+    """La exención de los sockets de Arx (ownmark): se engancha al arrancar el servicio, se entrega al gate y, en cada
+    barrido, se vuelve a intentar lo que falte. La regla se repone cuando empieza o deja de valer, y al arrancar: va atada
+    al cgroup de ESTE arranque (su id cambia en cada uno)."""
+    from arx.modules import ownmark, selfnet, selfprotect
+    if not first and not ownmark.ran():
+        return
+    was = ownmark.status()["active"]
+    if not ownmark.attached():
+        with selfprotect.creating_bpf():
+            _quietly(lambda: ownmark.start(selfnet.own_cgroup(), selfnet.OWN_MARK), False)
+    _quietly(lambda: ownmark.settle(selfprotect.hand_own_links), False)
+    now = time.monotonic()
+    if first or ownmark.status()["active"] != was or (ownmark.active() and not was and now - _own_rule_at[0] >= 600):
+        _own_rule_at[0] = now                      # con el programa puesto y la regla rechazada, cada 10 min
+        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
 
 
 def _never_normal(finding: dict) -> bool:
@@ -634,6 +655,14 @@ def _retro_hunt(cfg: dict | None, protect: bool) -> None:
     from arx.modules import intrusion
     for rep in _quietly(lambda: intrusion.retro_hunt(cfg, protect), []) or []:
         print(tr("  ⚠ in this server's history: {summary}", summary=rep.get("summary") or rep.get("user")))
+
+
+def _needrestart_keep() -> list[dict]:
+    """La configuración de needrestart para las unidades de Arx (service.ensure_needrestart), también si needrestart
+    se instala después de Arx. Sin hallazgos: lo que haga falta se pone."""
+    from arx.modules import service
+    service.ensure_needrestart()
+    return []
 
 
 def _quietly(fn, default):
@@ -1217,6 +1246,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
+    out += _quietly(_needrestart_keep, [])                        # needrestart, si llega después: no toca a Arx
     out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
     return out
@@ -1290,21 +1320,21 @@ def _mac(sets: dict, snap: dict) -> list[dict]:
 
 def _tamper(sets: dict, snap: dict) -> list[dict]:
     """A4: el cortafuegos del host, los sysctl que protegen el núcleo y los registros clave."""
-    from arx.modules import tablewatch, tamper
+    from arx.modules import sysctls, tablestate, tablewatch, tamper
     out = _quietly(tamper.firewall, []) + _quietly(tamper.logs, []) + _quietly(tamper.journal, []) + \
-        _quietly(tamper.journald_storage, []) + _quietly(tablewatch.findings, [])
+        _quietly(tamper.journald_storage, []) + _quietly(tablewatch.findings, []) + _quietly(tablestate.findings, [])
     now = (snap.get("sets") or {}).get("sysctl")
     if now is None:
         now = tamper.sysctl_items()
     known = sets.get("sysctl")
     if known is None:   # una base anterior: lo de ahora, una vez, sin aviso
         baseline.adopt_items("sysctl", now)
-        return out
+        return out + _quietly(sysctls.findings, [])
     found, adopt, retire = tamper.sysctl_check(known, now)
     if adopt or retire:
         baseline.update_items("sysctl", adopt, retire)
     _sysctl_checked[0] = True   # este barrido miró los sysctl: lo débil que ya no está, se fue (y si vuelve, avisa)
-    return out + found
+    return out + found + _quietly(lambda: sysctls.findings(known), [])
 
 
 _sysctl_checked = [False]
@@ -1629,6 +1659,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     # se pudo mirar no se da por «ido» (su ámbito sale de `scopes`).
     with sec("sweep.ensure_nft"):
         _quietly(response.ensure_nft_tracking, None)  # la pista de escaneo debe existir ANTES del ataque
+        from arx.modules import tablestate, tablewatch
+        _quietly(lambda: tablestate.check(tablewatch.lately()), None)   # y la tabla, ser la que Arx escribió
     with sec("sweep.snapshot"):
         snap = _quietly(baseline.snapshot, None)
     snap_ok = isinstance(snap, dict)
@@ -1677,6 +1709,10 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     # ¿sigue auditd con las reglas de Arx? Un reinicio de auditd las borra (piloto C: 11 h ciego sin avisar)
     findings += _quietly(lambda: sensors.audit_rules_check(
         lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
+    from arx.modules import auditmute
+    findings += _quietly(lambda: auditmute.findings(sets.get(auditmute.SET), learning), [])   # y las de otros que callan
+    from arx.modules import nethooks
+    findings += _quietly(lambda: nethooks.findings(sets, learning), [])   # lo que actúa antes que el cortafuegos
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
     findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
@@ -1698,6 +1734,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
     _quietly(lambda: response.sync_public_ports(cfg), False)   # 0.1.2 · lim-red (L2-9): lo público pasa un escaneo
     _quietly(response.sync_c2u_peers, False)   # 0.1.2 · lim-red (revisión #13): lo levantado deja de tirarse
+    _quietly(_own_sockets, None)
     if response.save_net_memory(force=False):   # 0.1.2 · lim-red (L2-8): a disco cada pocos minutos
         from arx.modules import netnew as _netnew
         _quietly(_netnew.save_memory, False)
@@ -1803,6 +1840,28 @@ def _how(access: dict, note: dict) -> str:
     return tr("with {method}", method=access.get("method") or "?")
 
 
+def _remote_device(user: str, access: dict | None) -> tuple[str, str] | None:
+    """(id, nombre) del equipo de `arx remote` con cuya llave se entró en la cuenta de `arx remote`; None si no es uno."""
+    import pwd
+
+    from arx.modules import remote
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return None
+    if home != remote.HOME or not (access or {}).get("fingerprint") or access.get("cert"):
+        return None
+    return remote.vouched_devices().get(access["fingerprint"])
+
+
+def _arrived(user: str, access: dict, origin: str) -> None:
+    """Un equipo de `arx remote` entró desde un origen que la base no conoce: `remote.tell_new_networks` dirá si la red es
+    nueva para él."""
+    from arx.modules import remote
+    if who := _remote_device(user, access):
+        remote.arrived(*who, origin)
+
+
 def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identities: dict) -> dict:
     """La severidad de un acceso nuevo (M4). Una clave —o un certificado de una CA— que el `authorized_keys` sellado
     de la cuenta ya autoriza, desde otro origen, es lo normal de un administrador: hallazgo `low` de otro tipo
@@ -1811,7 +1870,8 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
 
     Nunca se rebaja sin prueba: basta UN acceso peor del mismo origen en el barrido para que sea high. Y como un
     acceso con clave conocida es otro hallazgo que el mismo origen sin ella, uno peor que llegue después no se
-    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`)."""
+    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`) y, si no hay
+    nada, se mira qué acaba de apuntar sshd de ella (entró entre la lectura del registro y la de las sesiones)."""
     item = first["item"]
     user, _, origin = item.partition("@")
     accessed = [g["access"] for g in same if "access" in g]
@@ -1821,6 +1881,7 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
             return sensors.known_login_finding(item, None)
         if low_id in stored or high_id in stored:
             return first
+        accessed = sensors.accesses_now(item)
     if user not in identities:
         identities[user] = integrity.ssh_identities(user, base.get("integrity_files") or {})
     keys, cas = identities[user]
@@ -1830,7 +1891,10 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
     note = _access_note(shown, keys, cas) if shown else None
     session = sensors.login_session(user, origin)
     if accessed and all(v == "low" for v in sevs):
-        out = sensors.known_login_finding(item, shown, note)
+        who = _remote_device(user, shown)
+        out = sensors.known_login_finding(item, shown, note, device=who[1] if who else None)
+        for a in {a["fingerprint"]: a for a in accessed}.values():   # cada equipo, desde cada red: se dice una vez
+            _arrived(user, a, origin)
     else:
         out = dict(first)
         out["target"] = dict(first.get("target") or {})
@@ -2530,8 +2594,22 @@ def _daily_report(cfg: dict, now: float | None = None) -> bool:
     return False
 
 
+def _live_cfg(held):
+    """Lo de larga vida: si es una foto de lo en vigor (load_config), lo de ahora (cambia con lo que el gate avala);
+    si no (una configuración dada a mano, las pruebas), esa."""
+    return config.load_config() if isinstance(held, dict) and held.get(config.IN_FORCE_MARK) else held
+
+
 class SlowLayer:
     """Acumula lo nuevo y decide cuándo despertar al LLM y cuándo alertar."""
+
+    @property
+    def cfg(self):
+        return _live_cfg(self._cfg)
+
+    @cfg.setter
+    def cfg(self, value):
+        self._cfg = value
 
     MAX_PENDING = 4    # lotes esperando al modelo: si no caben, se quedan en `queue` y se reintentan en el barrido siguiente
     MAX_QUEUED = 256   # y si ni así caben (el modelo lleva horas sin contestar), lo más viejo avisa SIN modelo: nada se descarta
@@ -2540,7 +2618,7 @@ class SlowLayer:
         """`threaded`: el modelo se consulta en un hilo propio (M5.1): una consulta de 3 minutos no retrasa ningún barrido.
         Los lotes van a una cola acotada, y análisis y veredictos vuelven por otra al hilo que llama a `feed`, donde se
         aplican y se avisa (`response` sigue en un solo hilo). Sin él (`--once`, las pruebas) todo es síncrono."""
-        self.cfg, self.base, self.enforce, self.threaded = cfg, base, enforce, threaded
+        self._cfg, self.base, self.enforce, self.threaded = cfg, base, enforce, threaded
         self.reports: list[dict] = []  # cuentas sobre las que se actuó (o no) en el último lote
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
@@ -3201,9 +3279,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
         from arx.modules import netnew as _netnew, selfnet
+        # quién es socket de Arx lo decide este proceso (ownmark), enganchado antes de marcar el primero y de poner la
+        # exención; y el gate, si está, ya conoce a este guardián antes de lo que solo Arx puede hacer
+        _quietly(lambda: _own_sockets(first=True), None)
         _quietly(selfnet.mark_own_sockets, False)
-        # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
-        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
@@ -3222,7 +3301,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # que hablaba con él por otra cosa, el gate daba por cambiado por otro lo de sus primeros barridos)
         from arx import accounts as _accounts
         _quietly(_accounts.gate_rules, False)
-        from arx.modules import service
+        from arx.modules import service, sysctls
+        _quietly(sysctls.keep, [])     # antes de abrir los sensores: por debajo de sus mínimos, el núcleo no se los da
         _quietly(service.clear_upgrade_mark, False)
         # 03-H8: lo que quedó anotado como intención sin confirmar (el servicio murió entre actuar y registrar), y lo
         # que Arx dejó en el sistema sin registro alguno (revisión 7d: drop-ins, NFTSet=, reglas de ufw «arx»)
@@ -3387,6 +3467,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # (0.1.2 · apagado: por el mismo camino que con ella, desde su hilo y sin interrumpir al principal)
         from arx import obstime
         atexit.register(lambda: _quietly(obstime.save_now, None))
+        from arx.modules import logchain as _logchain   # 0.1.2 (gatesign): lo que esperaba al gate, también al parar
+        atexit.register(lambda: _quietly(lambda: _logchain.leave_queue(response._incidents_path()), 0))
         from arx.modules import privwatch as _privwatch   # revisión A6: lo que escale hasta el siguiente guardián
         atexit.register(lambda: _quietly(_privwatch.save_exit, False))
         import signal as _signal
@@ -3475,6 +3557,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: repokeys.upkeep_due(record=response.record), [])
             _quietly(lambda: _ai_notices(cfg), None)
             _quietly(lambda: _ai_health_notices(cfg_now), None)   # B106: proveedor caído o de vuelta
+            if not once:   # un equipo de arx remote que entra por primera vez desde una red
+                from arx.modules import remote
+                _quietly(lambda: remote.tell_new_networks(cfg_now), None)
             from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
             _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
             full = _needs_full(woken, last_full)

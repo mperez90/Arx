@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import baseline, beacon, cgnames, dnstunnel, egress, egressbook, events, flowwatch, imds  # noqa: E402
-from arx.modules import intrusion, netcover, nftnl, profile  # noqa: E402
+from arx.modules import intrusion, netcover, nftnl, profile, selfprotect  # noqa: E402
 from test_0112_limred_beacon import C2, NOW, feed, jittered, reset  # noqa: E402
 
 DAY = 86400
@@ -79,10 +79,16 @@ class Places(unittest.TestCase):
         self.assertEqual(egress.stable("run-p81-i900.service"), "run-*.service")
         self.assertEqual(egress.stable("runner.service"), "runner.service")
 
-    def test_arx_own_units_only_by_their_whole_path(self):
-        self.assertTrue(egress.own("system.slice/arx.service"))
-        self.assertFalse(egress.own("web.slice/arx.service"))
-        self.assertFalse(egress.own("user.slice/user-1000.slice/user@1000.service/app.slice/arx.service"))
+    def test_arx_is_where_systemd_has_it(self):
+        there = {"arx.service": "/arx.slice/arx.service", "arx-gate.service": "/system.slice/arx-gate.service", "arx-dnsearly.service": ""}
+        with mock.patch.object(selfprotect, "systemd_unit_cgroup", there.get):
+            for path, own in (("arx.slice/arx.service", True), ("arx.slice/arx-gate.service/sub", False), ("system.slice/arx-gate.service/sub", True), ("arx.slice/arx-dnsearly.service", False),
+                              ("system.slice/arx-gate.service", True), ("system.slice/arx.service", False), ("arx.slice/otra.service", False),
+                              ("system.slice/system-x.slice/arx.service", False), ("web.slice/arx.service", False), (WEB, False), (None, False),
+                              ("user.slice/user-1000.slice/user@1000.service/arx.slice/arx.service", False)):
+                self.assertEqual(egress.own(path), own, path)
+        with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: None):       # systemd no contesta: se mira
+            self.assertFalse(egress.own("arx.slice/arx.service"))
 
 
 class WhoWatches(unittest.TestCase):
@@ -184,7 +190,8 @@ class LongConnections(unittest.TestCase):
         self.assertAlmostEqual(asked[0][1], NOW - 8 * 3600, delta=61)     # y se le pregunta por cuándo se abrió
 
     def test_arx_own_service_is_not_looked_at(self):
-        self.assertEqual(self.look("system.slice/arx.service")[0], [])
+        with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
+            self.assertEqual(self.look("arx.slice/arx.service")[0], [])
 
     def test_a_bare_address_of_a_service_is_only_said_when_the_dns_was_watched_since_it_started(self):
         (f,), _l = self.look(WEB, start=NOW - 9 * 3600)            # arrancó hace 9 h, con el DNS a la vista

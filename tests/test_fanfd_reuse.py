@@ -197,6 +197,12 @@ class ReadTests(unittest.TestCase):
                 break
         self.assertEqual(sizes, [3, 3, 1])
 
+    def test_the_queue_is_empty_only_if_another_event_would_have_fit(self):
+        for left, emptied in ((0, False), (100, False), (fanfd.SLACK - 1, False), (fanfd.SLACK, True), (fanfd.READ_MAX, True)):
+            with mock.patch.object(fanfd, "room", lambda: fanfd.READ_MAX), \
+                    mock.patch.object(os, "read", lambda fd, size, left=left: b"x" * (size - left)):
+                self.assertEqual(fanfd.read(7)[1], emptied, left)
+
     def test_every_reader_of_permissions_uses_it(self):
         import ast
         import inspect

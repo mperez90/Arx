@@ -398,7 +398,7 @@ class ConsoleWitness(Base):
         self.assertFalse(st["actions"])                    # apagadas hasta que las activas en el host
         self.assertEqual(self.w.queue_action(aid, "undo", "abc123", "123456"),
                          (False, "actions are off on that server"))
-        config.save_config({**config.load_config(), "console": {"actions_from": [URL]}})
+        config.save_config({**config.load_config_disk(), "console": {"actions_from": [URL]}})
         witness.beat_once()
         ok, qid = self.w.queue_action(aid, "undo", "abc123", "123456")
         self.assertTrue(ok)
@@ -427,7 +427,7 @@ class ConsoleWitness(Base):
     def test_actions_in_any_batch_are_run(self):
         """Revisión: las acciones que llegaban en el 2º lote (o sin resumen) se perdían."""
         aid = self.pair()
-        config.save_config({**config.load_config(), "console": {"actions_from": [URL]}})
+        config.save_config({**config.load_config_disk(), "console": {"actions_from": [URL]}})
         witness.beat_once()
         self.w.queue_action(aid, "block", "203.0.113.5", "")
         blocked = []
@@ -564,7 +564,7 @@ class Relay(Base):
 class Cli(Base):
     def test_actions_on_needs_the_word_and_creates_a_code(self):
         self.pair()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg["auth_word"] = config.hash_word("palabra-larga-1") if hasattr(config, "hash_word") else cfg.get("auth_word")
         if not cfg.get("auth_word"):
             self.skipTest("sin hash de palabra en esta versión")

@@ -20,7 +20,7 @@ from _nft_kernel import Kernel  # noqa: E402
 
 from arx import config  # noqa: E402
 from arx.ai import decisions  # noqa: E402
-from arx.modules import cutchain, execfanwatch, guard, intrusion, nftnl, nftrules, profile, provenance, tablewatch  # noqa: E402
+from arx.modules import cutchain, execfanwatch, guard, intrusion, nftnl, nftrules, profile, provenance, tablestate, tablewatch  # noqa: E402
 from arx.modules.response import confinement, nft  # noqa: E402
 
 WEB, DB = "system.slice/nginx.service", "system.slice/db.service"
@@ -315,8 +315,10 @@ class Notices(unittest.TestCase):
         """Lo que confirma Arx, él o un `nft` suyo, no es de nadie más; lo que viene en el mismo bloque, sí."""
         sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("arx", "cut")) + commit(os.getpid(), "python3") + commit(50, "nft"),
                                                      commit(51, "nft"), OSError(errno.ENOBUFS, ""), commit(52, "nft"), BlockingIOError]))
-        cgroups = {50: "system.slice/arx.service", 51: "system.slice/arx-gate.service", 52: "user.slice/user-0.slice/session-1.scope"}
-        with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name, "cgroup": cgroups[pid]}):
+        cgroups = {50: "arx.slice/arx.service", 51: "arx.slice/arx-gate.service", 52: "user.slice/user-0.slice/session-1.scope"}
+        from arx.modules import selfprotect
+        with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name, "cgroup": cgroups[pid]}), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
             look, who, pending = tablewatch._drain(sock)
         self.assertEqual((look, [w["pid"] for w in who], pending), (True, [52], False))
         sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("otra", "cut")) + commit(52, "nft"), BlockingIOError]))
@@ -352,6 +354,111 @@ class Notices(unittest.TestCase):
                 self.assertEqual([w["pid"] for _at, ws in tablewatch._lately for w in ws], want[1])
 
 
+class Compared(unittest.TestCase):
+    """Si otro cambia cómo es la tabla de Arx, se compara entera."""
+
+    def setUp(self):
+        self.here, self.compared, self.result = True, [], None
+        for d in (tablewatch._changed, tablewatch._lately):
+            d.clear()
+            self.addCleanup(d.clear)
+        tablewatch._about[0] = False
+        self.addCleanup(tablewatch._about.__setitem__, 0, False)
+        self.addCleanup(tablewatch._stop.clear)
+        tablewatch._stop.clear()
+
+        def check(who, pause=None):
+            self.compared.append([w["pid"] for w in who])
+            return self.result
+        for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here), mock.patch.dict(nft._tracking, ok_until=9e9),
+                  mock.patch.object(tablestate, "check", check), mock.patch.object(tablewatch, "repair", lambda *a: None),
+                  mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name,
+                                                                             "cgroup": "system.slice/arx.service" if pid == 7 else "user.slice"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def drain(self, *blocks):
+        return tablewatch._drain(mock.Mock(recv=mock.Mock(side_effect=[*blocks, BlockingIOError])))
+
+    def test_which_changes_count(self):
+        for block, want in ((message(NEWRULE, *names("arx", "output")), True), (message(DELRULE, *names("arx", "input")), True),
+                            (message(NEWCHAIN, *chain("arx", "x")), True), (message(NEWSET, *names("arx", "block_ipv4")), True),
+                            (message(NEWTABLE, *names("arx")), True), (message(NEWELEM, *names("arx", "seen4")), False),
+                            (message(DELELEM, *names("arx", "seen4")), False), (message(NEWRULE, *names("otra", "input")), False),
+                            (message(NEWRULE, *names("arx", "input"), family=2), False), (OSError(errno.ENOBUFS, ""), True)):
+            tablewatch._changed.clear()
+            self.drain(block, commit(9, "nft"))
+            self.assertEqual([w["pid"] for _at, who in tablewatch._changed for w in who], [9] * want, block)
+            self.assertFalse(tablewatch._about[0])
+
+    def test_arx_s_own_changes_do_not(self):
+        self.drain(message(NEWRULE, *names("arx", "input")) + commit(7, "nft"), message(NEWRULE, *names("arx", "input")) + commit(os.getpid(), "python3"))
+        self.assertEqual((list(tablewatch._changed), tablewatch._about), ([], [False]))
+        self.drain(message(NEWRULE, *names("arx", "input")))                                    # quién fue, en el aviso siguiente
+        self.drain(commit(9, "nft"))
+        self.assertEqual([w["pid"] for w in tablewatch.lately()], [9])
+
+    def test_the_last_ones_first_and_only_of_a_minute(self):
+        tablewatch._changed.extend([(1000.0, [{"pid": 1}]), (1050.0, [{"pid": 2}, {"pid": 3}])])
+        self.assertEqual([w["pid"] for w in tablewatch.lately(1055.0)], [2, 3, 1])
+        self.assertEqual([w["pid"] for w in tablewatch.lately(1000.0 + tablewatch.CAUSE_S + 1)], [2, 3])
+        self.assertEqual(tablewatch.lately(999.0), [])
+
+    def test_another_table_is_first_set_up_by_the_guard(self):
+        for here, ok, looks, want in ((True, 9e9, 1, False), (True, 0.0, 0, True), (False, 9e9, 0, True), (None, 0.0, 1, False)):
+            self.here, self.compared[:] = here, []
+            nft._tracking["ok_until"] = ok
+            self.assertEqual((tablewatch._compare(), len(self.compared)), (want, looks), (here, ok))
+        nft._tracking["ok_until"], self.here, self.result = 9e9, True, {"found": ()}
+        self.assertTrue(tablewatch._compare())
+        with mock.patch.object(tablestate, "check", side_effect=ValueError), mock.patch.object(tablewatch.vitals, "swallowed") as told:
+            self.assertFalse(tablewatch._compare())
+        told.assert_called_once()
+
+    def loop(self, *steps):
+        """Una vuelta por cada paso (lo que cambió alguien antes de ella)."""
+        steps, woken = list(steps), []
+        tablewatch._stop.clear()
+
+        def check(sock, wait):
+            if not steps:
+                tablewatch._stop.set()
+                return False, [], False
+            if (pid := steps.pop(0)) is not None:
+                tablewatch._changed.append((time.time(), [{"pid": pid}]))
+            return False, [], False
+        with mock.patch.object(tablewatch, "_check", check):
+            tablewatch._loop(woken.append, tablewatch._gen[0], None)
+        return woken
+
+    def test_each_change_is_compared_once(self):
+        self.assertEqual(self.loop(None, 9, None, None, 10), [])
+        self.assertEqual(self.compared, [[9], [10, 9]])
+        self.result = {"found": ()}
+        self.assertEqual(self.loop(11, None), ["table"])
+
+    def test_the_cut_is_looked_after_meanwhile(self):
+        order = []
+
+        def check(who, pause):
+            order.append("mira")
+            pause(0.05)
+            order.append("escribe")
+            return None
+        looks = [(False, [], False), (True, [], False), (False, [], False)]
+
+        def wait(sock, left):
+            time.sleep(0.02)
+            if order[-1:] == ["escribe"]:
+                tablewatch._stop.set()
+            return looks.pop(0) if looks else (False, [], False)
+        tablewatch._changed.append((time.time(), [{"pid": 9}]))
+        with mock.patch.object(tablestate, "check", check), mock.patch.object(tablewatch, "_check", wait), \
+                mock.patch.object(tablewatch, "repair", lambda *a: order.append("repone") or {"ms": 1}):
+            tablewatch._loop(order.append, tablewatch._gen[0], None)
+        self.assertEqual(order, ["mira", "repone", "table", "escribe"])
+
+
 class Repairs(unittest.TestCase):
     def setUp(self):
         self.here, self.chain, self.loose, self.back, self.mark = True, "whole", [], True, "v1"
@@ -366,7 +473,9 @@ class Repairs(unittest.TestCase):
         self.addCleanup(tablewatch._seen.__setitem__, 0, None)
         self.addCleanup(tablewatch._events.clear)
         self.addCleanup(tablewatch._told.__setitem__, slice(None), [None, 0.0])
-        for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here),
+        self.addCleanup(tablewatch._changed.clear)
+        self.addCleanup(tablewatch._about.__setitem__, 0, False)
+        for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here), mock.patch.object(tablewatch, "_compare", lambda *a: False),
                   mock.patch.object(profile, "enforced_now", lambda *a: self.want),
                   mock.patch.object(profile, "_cgroup_exists", lambda path: path != "gone"),
                   mock.patch.object(profile, "opened_outside", lambda paths, *a: []),
@@ -472,7 +581,7 @@ class Repairs(unittest.TestCase):
 
     def test_a_reload_of_the_host_firewall_is_only_information(self):
         unit = {"pid": 9, "name": "nft", "unit": "nftables.service", "cgroup": "system.slice/nftables.service"}
-        for f in (self.told([unit]), self.told([{"pid": 9, "name": "nft"}], ran_by=lambda pids: "firewalld.service" if pids == {9} else None)):
+        for f in (self.told([unit]), self.told([{"pid": 9, "name": "nft"}], ran_by=lambda seen: "firewalld.service" if set(seen) == {9} else None)):
             self.assertEqual(f["sev"], "info")
             self.assertIsNone(intrusion.signal_of({**f, "sev": "high"}))
         self.assertEqual(self.told([unit], times=2)["sev"], "info")                            # `restart`: para y arranca
@@ -547,15 +656,36 @@ class Repairs(unittest.TestCase):
             self.assertEqual(self.told([{**unit, "cgroup": cg}])["sev"], "high", cg)
 
     def test_which_unit_ran_it_according_to_systemd(self):
-        fw = ["Id=firewalld.service", "ExecStart={ path=/usr/sbin/firewalld ; pid=77 ; code=(null) }"]
-        nf = ["Id=nftables.service", "ExecStart={ path=/usr/sbin/nft ; pid=812 ; code=exited }", "ExecReload={ path=/usr/sbin/nft ; pid=0 }"]
+        at = 1782281100.0                                                                    # 2026-06-24 06:05:00 UTC
+
+        def ran(pid, start, stop):
+            return f"{{ path=/usr/sbin/nft ; argv[]=/usr/sbin/nft -f x ; ignore_errors=no ; start_time=[{start}] ; stop_time=[{stop}] ; pid={pid} ; code=exited ; status=0 }}"
+        began, ended = "Wed 2026-06-24 06:04:58 UTC", "Wed 2026-06-24 06:04:59 UTC"
+        fw = ["Id=firewalld.service", "ExecStart=" + ran(77, "Mon 2026-06-22 01:00:00 UTC", "n/a")]
+        nf = ["Id=nftables.service", "ExecStart=" + ran(500, "Mon 2026-06-22 01:00:00 UTC", "Mon 2026-06-22 01:00:01 UTC"),
+              "ExecReload=" + ran(812, began, ended), "ExecStop=" + ran(0, "n/a", "n/a")]
         for turn in (1, -1):   # systemd da `Id` lo primero o lo último, según la versión
             out = "\n".join(["Id=ufw.service", "", *fw[::turn], "", *nf[::turn]])
-            with mock.patch.object(tablewatch.runcmd, "run", lambda *a, out=out, **k: mock.Mock(stdout=out)):
-                self.assertEqual(tablewatch._ran_by({812}), "nftables.service")
-                self.assertEqual(tablewatch._ran_by({5, 77}), "firewalld.service")
-                self.assertIsNone(tablewatch._ran_by({5}))
-                self.assertIsNone(tablewatch._ran_by({0}))
+            with mock.patch.object(tablewatch.runcmd, "run", lambda *a, out=out, env=None, **k: mock.Mock(stdout=out if env["TZ"] == "UTC" else "")):
+                self.assertEqual(tablewatch._ran_by({812: at}), "nftables.service")
+                self.assertEqual(tablewatch._ran_by({5: at, 77: at}), "firewalld.service")
+                for other in ({5: at}, {0: at}, {500: at}, {812: at - 10}, {812: at + tablewatch.ENDED_S}, {}):   # su número, en otro momento
+                    self.assertIsNone(tablewatch._ran_by(other), other)
+        for start, stop, want in ((began, ended, True), (began, "n/a", True), ("n/a", "n/a", False), (began, "", False), (began, "ayer", False),
+                                  ("Wed 2026-06-24 06:05:01 UTC", "n/a", False), (began.replace("UTC", "CEST"), "n/a", False),
+                                  (began.replace("06-24", "13-24"), "n/a", False), (began[4:], ended[4:], True)):
+            self.assertIs(tablewatch._was_it(ran(812, start, stop), {812: at}), want, (start, stop))
+
+    def test_each_one_goes_with_the_time_of_its_change(self):
+        asked = []
+        for at in (160.0, 100.0):
+            tablewatch._events.append({"at": at, "table": True, "who": [{"pid": 9, "name": "nft"}, {"pid": 8, "name": "x", "cgroup": "y"}, {"pid": 7, "name": ""}],
+                                       "services": [], "left": [], "ms": 1})
+        tablewatch.findings(lambda seen: asked.append(seen))
+        tablewatch._told[:] = [None, 0.0]
+        tablewatch._lately.append((time.time() - 1, [{"pid": 9, "name": "nft"}]))
+        tablewatch.cause(lambda seen: asked.append({p: round(time.time() - t) for p, t in seen.items()}))
+        self.assertEqual(asked, [{9: 160.0}, {9: 1}])
 
     def test_who_already_ended_has_the_unit_of_its_exec(self):
         ident = {"unit": "system.slice/nftables.service", "uid": 0, "start": 5}

@@ -83,16 +83,32 @@ def _x_path():
 
 
 def x25519_secret() -> bytes:
-    """La llave X25519 del nodo (para que le envuelvan muestras): se crea una vez (0600) y no sale del host."""
+    """La llave X25519 del nodo (para que le envuelvan muestras): se crea una vez (0600) y no sale del host. Si la tiene el
+    gate, solo la lee él."""
+    from arx.modules import gatesign
+    gatesign.only_here()
     return config.secret_once(_x_path())
 
 
 def identity() -> dict:
-    from arx import ed25519
-    sec = consensus.node_secret()
+    """The node's identity: its public keys. 0.1.2 (gatesign): the node key is not read here (the gate signs:
+    consensus.node_seal), and with the keys in the gate neither is the X25519 one (it opens the wraps: _unwrap);
+    `secret` and, then, `x_secret` are None."""
+    from arx.modules import gatesign
+    if gatesign.held():
+        return {"secret": None, "node": consensus.node_public(), "x_secret": None,
+                "x25519": gatesign.pubs()[gatesign.X25519]}
     xs = x25519_secret()
-    return {"secret": sec, "node": ed25519.public_key(sec).hex(), "x_secret": xs,
+    return {"secret": None, "node": consensus.node_public(), "x_secret": xs,
             "x25519": sealbox.x25519(xs, sealbox.BASE).hex()}
+
+
+def _unwrap(ident: dict, wrap: dict, net: str, case_id: str, sha: str) -> bytes:
+    """The content key of a sample wrapped for this node: here with its X25519 key, or by the gate that holds it."""
+    if ident.get("x_secret"):
+        return sealbox.unwrap_key(wrap, ident["x_secret"], net, case_id, sha, ident["node"])
+    from arx.modules import gatesign
+    return gatesign.unwrap_key(wrap, net, case_id, sha)
 
 
 # ── transporte ───────────────────────────────────────────────────────────────
@@ -151,7 +167,8 @@ def _http_get(url: str, timeout: int = TIMEOUT_S) -> bytes:
 
 def _send(s: dict, ident: dict, path: str, obj: dict, post=None) -> tuple[int, dict]:
     """Un sobre firmado al Worker: {node, payload, sig}."""
-    body = {"node": ident["node"], **consensus.seal(obj, ident["secret"])}
+    body = {"node": ident["node"], **(consensus.seal(obj, ident["secret"]) if ident.get("secret")
+                                      else consensus.node_seal(obj))}
     return (post or _http_post)(f"{s['worker']}/{path}", body)
 
 
@@ -210,7 +227,7 @@ def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None 
     if s["participate"]:   # 0.1.2 · lim-confianza (L3-3): el compromiso de las series que ve este host (beaconstats)
         try:
             from arx.modules import beacon
-            root = beacon.obs_commit(ident["secret"], int(now))
+            root = beacon.obs_commit(ident.get("secret"), int(now))
         except Exception:  # noqa: BLE001 - el latido sale igual sin compromiso
             root = None
         if root:
@@ -385,10 +402,13 @@ def local_knowledge(ip: str, now: float | None = None) -> dict:
         blocks = list(response._load_blocks()) + list(config.read_json(response._permanent_path(), []) or [])
     except Exception:  # noqa: BLE001
         blocks = []
+    # lo que alguien decidió bloquear (una persona, o la IA que opera) no es algo que este host viera: su huella lo dice,
+    # también en los permanentes. Lo que esa dirección hiciera aquí ya cuenta por sus incidentes
+    decided = {response.fingerprint({"fp_key": f"{who}|{ip}"}) for who in ("operator_block", "ai_block")}
     for b in blocks:
         rv = b.get("revert") if isinstance(b, dict) and isinstance(b.get("revert"), dict) else {}
-        if b.get("kind") not in BLOCK_KINDS:   # nunca los de las vacunas (circular)
-            continue
+        if not isinstance(b, dict) or b.get("kind") not in BLOCK_KINDS or b.get("fp") in decided:
+            continue   # nunca los de las vacunas (circular)
         # solo esa IP exacta: un bloqueo de red (/24) confirmaría a los vecinos inocentes de esa red, y los que
         # atacaron ya tienen su bloqueo exacto y sus incidentes (revisión de la pista Q, HZ#5)
         if str(rv.get("ip") or "") == ip:
@@ -463,7 +483,7 @@ def review(cfg: dict | None, panel: dict, ident: dict, post=None, now: float | N
         if sha not in announced or not isinstance(smp.get("wrap"), dict) or len(sandbox_out) >= jury.MAX_SAMPLES:
             continue
         try:
-            key = sealbox.unwrap_key(smp["wrap"], ident["x_secret"], s["net"], panel["case_id"], sha, ident["node"])
+            key = _unwrap(ident, smp["wrap"], s["net"], panel["case_id"], sha)
             data = sealbox.decrypt_sample(key, base64.b64decode(str(smp.get("blob")), validate=True), s["net"],
                                           panel["case_id"], sha)
         except ValueError:
@@ -937,7 +957,7 @@ def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
 def cli(args: list[str]) -> int:
     """arx network [status|join|leave|sync|reviews|preview <ref>]"""
     cmd = args[0] if args else "status"
-    cfg = config.load_config() or {}
+    cfg = config.load_config() or {}   # para decidir (status, sync: lo en vigor); para editar, el fichero
     if cmd == "status":
         print(status_text(cfg, stats(cfg)))
         return 0
@@ -945,8 +965,14 @@ def cli(args: list[str]) -> int:
         if os.geteuid() != 0:
             print(tr("Needs root (sudo)."))
             return 1
-        cfg.setdefault("network", {})["participate"] = cmd == "join"
-        config.save_config(cfg)
+        disk = config.load_config_disk() or {}
+        disk.setdefault("network", {})["participate"] = cmd == "join"
+        from arx.modules import config_cli
+        ok, why = config_cli.official_save(disk, f"network {cmd}")
+        if not ok:
+            print("⛔ " + why)
+            return 1
+        cfg = config.load_config() or {}
         if cmd == "join":
             from arx.ai import peerreview
             print(tr("Joined the Arx network as reporter and juror.") if peerreview.ai_ready(cfg) else
@@ -959,6 +985,16 @@ def cli(args: list[str]) -> int:
         if os.geteuid() != 0:
             print(tr("Needs root (sudo)."))
             return 1
+        from arx.modules import gatesign
+        if gatesign.held():
+            # 0.1.2 (gatesign): la llave de red la tiene el gate; firma por esta orden con el permiso de una cuenta
+            from arx import accounts
+            creds = accounts.authorize_creds("configure", "network sync")
+            if creds is None:
+                print(tr("The guardian syncs with the Arx network on its own cycle; a sync now needs an account with "
+                         "«configure»."))
+                return 1
+            gatesign.set_auth(creds.gate)
         if _running.is_set():
             return 0
         _running.set()

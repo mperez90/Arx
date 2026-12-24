@@ -198,7 +198,7 @@ def _loop(watch: _Watch) -> None:
                 if poll.poll(WAIT_MS):
                     watch.handle(os.read(watch.fd, 64 * 1024))
             except Exception as err:  # noqa: BLE001 - se cuenta y se sigue; mientras, los nombres se leen al preguntar
-                vitals.swallowed("cgnames._loop", err, always=True)
+                vitals.counted("cgnames._loop", err)
                 lost = True
                 _stop.wait(AGAIN_S)
     finally:

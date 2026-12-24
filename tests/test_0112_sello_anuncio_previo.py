@@ -490,26 +490,39 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
         with mock.patch.object(selfprotect, "is_service", lambda pid: next(seen)), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", soon):
             self.assertTrue(selfprotect.is_service_now(4242))
         self.assertEqual(woke, [1])
         self.assertNotIn("arx.service", selfprotect._unresolved)
 
+    def test_it_is_asked_again_when_the_last_answer_is_from_before_it_started(self):
+        for where in ("/arx.slice/arx.service", "/system.slice/arx.service"):
+            cache, woke, soon = self.gate_cache()
+            cache["data"]["arx.service"] = {"ActiveState": "inactive", "ControlGroup": ""}
+            selfprotect._fresh["at"] = float("-inf")
+            with self.subTest(where), mock.patch.object(selfprotect, "is_service", lambda pid: bool(woke)), \
+                    mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
+                    mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: where), \
+                    mock.patch.object(selfprotect, "_unit_cache", cache), \
+                    mock.patch.object(selfprotect, "refresh_soon", soon):
+                self.assertTrue(selfprotect.is_service_now(4242))
+                self.assertEqual(woke, [1])
+
     def test_someone_else_is_not_worth_asking_systemd(self):
         cache, woke, soon = self.gate_cache()
         with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (777, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", soon):
             self.assertFalse(selfprotect.is_service_now(4242))
         with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/user.slice/session-1.scope"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", soon):
             self.assertFalse(selfprotect.is_service_now(4242))
@@ -564,7 +577,7 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
         with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
-                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_unit_cache", cache), \
                 mock.patch.object(selfprotect, "refresh_soon", lambda: None):
             t = threading.Thread(target=sweep, daemon=True)

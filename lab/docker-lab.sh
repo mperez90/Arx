@@ -76,8 +76,13 @@ step "tarpit (Core): con política 'tarpit' se ESTRANGULA la IP en vez de bloque
 docker exec "$ATT" nmap -sS -p 9000-9020 --max-retries 1 victim >/dev/null 2>&1 || true
 docker exec "$VIC" python3 /src/lab/driver.py net-tarpit "$ATTACKER_IP" || FAILED=1
 # El efecto se mide desde el atacante: que exista la regla no prueba que estrangule.
-SEEN=$(docker exec "$ATT" nmap -sS -p 9001-9012 -T4 --max-retries 0 victim | grep -cE "^[0-9]+/tcp +open" || true)
-if [ "$SEEN" -le 4 ]; then
+# testigo: nmap sale bien y ve abierto el puerto de control (22, el sshd público de la víctima, fuera del tarpit)
+SCAN=$(docker exec "$ATT" nmap -sS -p 22,9001-9012 -T4 --max-retries 0 victim) || SCAN=""
+SEEN=$(grep -cE "^90(0[1-9]|1[0-2])/tcp +open" <<<"$SCAN" || true)
+if ! grep -qE "^22/tcp +open" <<<"$SCAN"; then
+  echo "[FAIL] tarpit: el escáner no corrió o no ve abierto el puerto de control 22"
+  FAILED=1
+elif [ "$SEEN" -le 4 ]; then
   echo "[PASS] tarpit: el escáner ve $SEEN de 12 puertos abiertos"
 else
   echo "[FAIL] tarpit: el escáner sigue viendo $SEEN de 12 puertos abiertos"

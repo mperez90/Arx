@@ -79,7 +79,7 @@ def _hardening_free() -> bool:
 
 def _set(**values) -> dict:
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         g = cfg.setdefault("gate", {})
         for k, v in values.items():
             if v is None:
@@ -123,7 +123,26 @@ def _observed_habits(days: int = 30) -> dict[tuple, int]:
 
 
 def _restart_gate() -> None:
-    from arx.modules import gate, selfprotect
+    from arx import accounts
+    from arx.modules import gate, selfprotect, vitals
+    held = selfprotect.gate_holds_accounts()
+    if isinstance(held, tuple) and held[0] == "ahead":
+        # una orden que activaba una cuenta murió tras validar su código y antes de escribirlo: el gate la tiene activa
+        # y sellada; accounts.json se pone al día ahora y el gate se reinicia sin perder nada
+        print(tr("  Arx's gate already holds active an account that accounts.json still shows pending (its code was "
+                 "checked; the command that activated it did not finish): the file is brought up to date and the gate "
+                 "is restarted."))
+        for name in sorted(held[1]):        # solo las que el gate tiene activas (otra pendiente nueva, no)
+            try:
+                accounts._activate_if_pending(name)
+            except (accounts.BaseRefused, OSError) as _err:   # el fichero, otra vez: lo que el gate tiene no se pierde
+                vitals.swallowed("gate_cli._restart_gate", _err)
+    elif not held:
+        # lo último que se escribió de las cuentas (una activación, un alta) aún no está en lo que el gate tiene
+        # sellado: reiniciarlo ahora lo perdería. No se reinicia: el cambio de modo lo toma en su repaso
+        print(tr("  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now "
+                 "(it takes the new mode within 15 s; a new backend, the next time it starts)."))
+        return
     if gate.install_unit():
         gate.systemctl("daemon-reload")
         gate.systemctl("enable", "arx-gate.service")
@@ -137,6 +156,11 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import gate, guard
     cmd = getattr(args, "gate_cmd", None) or "status"
     if cmd == "run":
+        from arx.modules import sysctls, vitals
+        try:
+            sysctls.keep()   # antes de abrir sus grupos: con un límite por debajo de lo que necesita, el núcleo no se los da
+        except Exception as err:  # noqa: BLE001 - el gate arranca igual
+            vitals.swallowed("gate_cli.run", err)
         return gate.run_service()
     if cmd == "relay":
         from arx.modules import gaterelay
@@ -305,7 +329,8 @@ def run(args: argparse.Namespace) -> int:
                  "prevent to deny again)", n=st["avalanche"].get("count")))
     if st.get("zones"):
         print(tr("  zones          {z}", z=", ".join(printable(z) for z in st["zones"])))
-        print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))
+        for line in gate.cover_lines(st.get("cover") or {}, st.get("dir_marks", 0)):
+            print(line)
     b = st.get("backend") or {}
     if b.get("name") == "bpf-lsm" or s["backend"] == "bpf-lsm":
         print(tr("  backend        bpf-lsm (experimental): {v}", v=tr("in the kernel, {n} cgroups (services and accounts), {d} denied",

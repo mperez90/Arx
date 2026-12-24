@@ -16,7 +16,7 @@ from test_0112_egreso import WEB, eyes, subject  # noqa: E402
 from test_0112_limred_beacon import C2, NOW, reset  # noqa: E402
 
 DAY, GB, MB = 86400, 1 << 30, 1 << 20
-CG = {7: WEB, 8: "system.slice/restic.service", 9: "user.slice/user-1001.slice", 10: "system.slice/arx.service"}
+CG = {7: WEB, 8: "system.slice/restic.service", 9: "user.slice/user-1001.slice", 10: "arx.slice/arx.service"}
 S3 = "52.95.110.1"
 
 
@@ -220,7 +220,9 @@ class Days(unittest.TestCase):
         self.assertEqual(self.day(11, {(0, 8, S3): (30 * GB, range(2, 4))}, subjects=subs), [])
 
     def test_arx_own_traffic_is_not_counted(self):
-        self.assertEqual(self.day(0, {(0, 10, C2): (30 * GB, range(24))}), [])
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
+            self.assertEqual(self.day(0, {(0, 10, C2): (30 * GB, range(24))}), [])
         self.assertEqual(egressbook.part("days"), {})
 
     def test_the_measure_keeps_when_each_threshold_was_crossed(self):

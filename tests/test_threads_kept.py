@@ -15,7 +15,7 @@ from arx.modules import cgnames, execfanwatch, ransomware, vitals  # noqa: E402
 
 # lo que no puede fallar de una manera que acabe con un hilo (o no lo hace con lo que se le da)
 CALM = frozenset("sleep monotonic time wait is_set clear set len min max round int float bool str type isinstance getpid get append "
-                 "pop popleft discard add update random any sum list dict sorted items values tuple zip swallowed mark failed fileno "
+                 "pop popleft discard add update random any sum list dict sorted items values tuple zip swallowed counted mark failed fileno "
                  "getattr suppress release".split())
 SENSORS = {"modules/execwatch.py": "execwatch", "modules/dnswatch.py": "dnswatch", "modules/portwatch.py": "portwatch",
            "modules/netnew.py": "netnew", "modules/tablewatch.py": "tablewatch"}   # `vitals.check_sensors` los relanza
@@ -145,6 +145,19 @@ class EveryLoop(unittest.TestCase):
         self.assertEqual(bare_loops(two.format("pass", "f") + two.format("work()", "f").replace("def a", "def b")), {"f": ["work:9"]})
         self.assertEqual(bare_loops("def f():\n    try:\n        while True:\n            work()\n    except Exception:\n        pass\nThread(target=f)\n"),
                          {"f": ["work:4"]})
+
+
+class Handed(unittest.TestCase):
+    def test_what_is_kept_is_given_and_not_already_done(self):
+        """`vitals.keep` recibe la función: con unos paréntesis de más, ya habría corrido (y sin quien la cuide)."""
+        n = 0
+        for path in sorted(SRC.rglob("*.py")):
+            for c in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(c, ast.Call) and any(k.arg == "target" and getattr(k.value, "attr", "") == "keep" for k in c.keywords):
+                    args = next(k.value for k in c.keywords if k.arg == "args")
+                    self.assertIsInstance(args.elts[0], (ast.Name, ast.Attribute), f"{path.name}:{c.lineno}")
+                    n += 1
+        self.assertGreater(n, 1)
 
 
 class Kept(unittest.TestCase):

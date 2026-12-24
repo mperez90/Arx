@@ -424,11 +424,16 @@ arx --version
 
 ## 5. First run: setup, recon, learn, guard
 
-Arx's life cycle is four steps:
+`arx setup` is the only step you have to run. If you answer yes to its last question, «Start protecting now?», it checks
+the server, installs the service, and from then on the service guards and learns by itself and seals the baseline when it
+is mature. The rest of this section explains each part, for when you want to look at it or do it by hand:
 
 ```
 setup  →  recon  →  learn  →  guard
 ```
+
+With the service on guard, do not also run `arx learn` or `arx guard` in a terminal: `sudo arx status` shows what it sees
+and how the learning goes, and `sudo arx doctor` whether everything works.
 
 ### 5.1 `arx setup`: configuration, question by question
 
@@ -464,9 +469,9 @@ Language / Idioma (en/es) [en]:
 ```
 
 For each provider you want, paste its API key; Enter skips it. After a key, Arx asks which model to
-use, with a default (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3`). The order is the fallback order:
+use, with a default (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3.1-pro`). The order is the fallback order:
 if the first does not answer, Arx asks the next. Keys are saved in `/etc/arx/secrets.json` (0600,
-root only). If you skip them all, Arx says `⚠ No providers` and defends exactly the same: findings
+root only). If you skip them all, Arx defends exactly the same, and says so: findings
 are not explained in plain language, and decisions that would use the model wait for you.
 
 Keys can also come from the environment instead of the file: `ARX_OPENAI_API_KEY`,
@@ -495,6 +500,11 @@ This step creates the first one, the **superadmin**: the person responsible for 
 4. **The 12 recovery words.** Arx shows them once, numbered, and then asks for two of them at random to
    check you wrote them down. Keep them on paper, off the server. With them (and root on this server)
    you can get back in if you lose your phone or your computer.
+5. **The first key.** On a new install, what is critical (changing the configuration, managing accounts, opening
+   self-protection, removing or downgrading Arx) asks for the signature of a **key** as well: a FIDO2 hardware key or an
+   SSH key file with a passphrase. Setup reminds you at the end; enroll it right then with
+   `sudo arx account key add` (section 7.12). Until the superadmin has one, those changes wait. To go without keys,
+   answer an unattended install with `"require_key": false`.
 
 Setup cannot finish without the superadmin. On a server that already has accounts, this step only says
 who the superadmin is. On a server installed before 0.1.0 that still uses the authorization word, the
@@ -568,9 +578,10 @@ by step for someone who has never used Telegram.
 ```
 7) Automatic response  (the unequivocal is always contained; this is about what is only new)
    On a scan: block (cut the IP) or tarpit (throttle it: useful if the IP may be shared) [block]:
-   If the model confirms unknown access as a threat, Arx can lock that account and
-   close its sessions without waiting for you, and alerts you with the full context. It never touches root,
-   system accounts or the last admin account.
+   An account is judged by what it does after logging in. An intrusion the rules confirm is contained
+   at once, with or without a model. The AI operator may also lock an account whose session
+   behaves like an intruder, within its autonomy levels. Never root, system accounts or the
+   last admin account; always with an Unlock button.
    Allow it? (y/n) [y]:
 ```
 
@@ -596,6 +607,26 @@ by step for someone who has never used Telegram.
    Join? (y/n) [n]:
 ```
 
+With a model configured, it also asks whether to join the Arx network (section 11.4.1), default no.
+
+**Step 9: known vulnerabilities** (default yes). Every day Arx compares what is installed with public lists; nothing
+about this server is sent to them. With a model configured it offers a first security review now: it reads, proposes
+fixes and changes nothing.
+
+```
+9) Known vulnerabilities  (public lists: OSV for your distribution, CISA KEV, EPSS; nothing about this server is sent to them)
+   Check every day what is installed here? (y/n) [y]:
+   Security review of this server with your model now? It reads the vulnerabilities, what is exposed and what leaks, and proposes fixes; it changes nothing (y/n) [y]:
+```
+
+**Step 10: protection from now on** (as root, on a server with systemd). With yes, Arx first checks that the server is not
+already compromised (section 5.1.1) and then installs the service, which guards and learns at the same time.
+
+```
+10) Protection from now on  (first a check that this server is not already compromised; then Arx guards it and learns it at the same time, and seals the baseline by itself)
+   Start protecting now? (y/n) [y]:
+```
+
 At the end:
 
 ```
@@ -603,8 +634,14 @@ At the end:
     /etc/arx/config.json  (0600)
     /etc/arx/secrets.json  (0600)
 
-Next step:  arx recon
+Arx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse shell, brute force) is contained already, while it learns what is normal here. See it:  arx status
+
+One thing left: ana's first key. The configuration, the accounts and opening self-protection ask for its signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key add
 ```
+
+If you answered no to step 10, it says how to install the service instead (`sudo arx service install`). If the service was
+already on guard, it says that what you changed applies when it restarts, with the order to do it (with self-protection
+on, `sudo arx protect unlock` goes first).
 
 Show the current configuration, with secrets redacted:
 
@@ -1010,13 +1047,17 @@ or your code. While anything waits, `arx status` says so and Arx reminds you onc
 firewall does not give the channel back: Arx puts it back. Brute-force sources are different: their blocks still expire
 (an address changes hands), and grow if they come back.
 
-### 7.5 `arx unblock`: lift a block early
+### 7.5 `arx block` and `arx unblock`: block an address now, or lift a block early
 
 ```bash
+sudo arx block <ip>            # block one address now (60 minutes; no account needed: it hardens)
 sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
 sudo arx unblock <network>     # lift the brake on a whole network (such as 2001:db8:1:2::/64)
 ```
+
+`arx block` is the same action as the **Block the source** button of an alert, with the same safeguards: it never blocks
+this server's own addresses, the one you are connected from, or one you marked out-of-bounds.
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
 source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours, then 7 days (the
@@ -1374,7 +1415,7 @@ The keys:
 | `pkgseal.snapshot` | true / false | false | check package versions no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), which then see which versions this server runs |
 | `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
 | `protect.tpm_strict` | true / false | false | the kernel denies the TPM to whatever is neither Arx nor a known TPM user; off, it is alerted (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver): those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged and verified against its signed repository (on apt systems, once someone with an account accepts the pkgs.k8s.io key; on dnf systems, once someone with an account accepts the key dnf imported from pkgs.k8s.io), that says it uses cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver), for a unit of Arx installed before `arx.slice` that still runs in `system.slice` until it starts again: those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged and verified against its signed repository (on apt systems, once someone with an account accepts the pkgs.k8s.io key; on dnf systems, once someone with an account accepts the key dnf imported from pkgs.k8s.io), that says it uses cgroupfs |
 | `public_ports` | port, port… | — | public ports: a scan never cuts new connections to them (the ones many networks reach are found by themselves) |
 | `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
@@ -1495,7 +1536,7 @@ asks, in addition, for an account with the `accounts` permission).
 
 **Where the codes' secrets live.** The key each account's authenticator app uses lives with the gate, in
 `/var/lib/arx/gate-totp.json` (0600), which only the gate writes. With self-protection on and the kernel's bpf LSM,
-the kernel refuses to open that file to every other process, and each attempt is a critical alert. That guard is
+the kernel refuses to open that file to every other process, and Arx tells you who tried. That guard is
 pinned in bpffs (`/sys/fs/bpf/arx-sec-…`) and stays when the gate stops. A gate that comes back gets the secrets from
 the guardian, which checks it first. Both units run with `python3 -I -S` and without `LD_PRELOAD` or `PYTHON*` in
 their environment. The gate's memory is locked (it never goes to swap), and where the server has a TPM2 the file is
@@ -1513,11 +1554,24 @@ takes it, and then Arx removes it from there. For what is critical, a key (`arx 
 code. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), your account's permit leaves that account's
 secret in `/etc/arx/secrets.json` right before the downgrade, and stores its key so that version can check it: with it
 you sign in to that version, and from there you enroll the other accounts again. If `/etc` is kept in a repository
-(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync,
-clamscan, AIDE…) runs into that file: Arx alerts once a day, and excluding it is enough. The alert is high if its
-executable is the one of a signed package, unchanged; if it is not, or if the tool is a Python or Perl program (borg, for
-example: what runs is the interpreter), it is critical and says how to exclude it too. Backups do not carry those
-secrets, and after restoring on another server the accounts enroll their code again.
+(etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsnapshot,
+clamscan, AIDE…) runs into that file. The kernel always refuses it; the alert depends on which program it is, and a
+Python, Perl or shell program is its script and the package that installed it, not the interpreter:
+
+- **From a signed package, unchanged**: one high alert the first time, with the exact line that excludes Arx's files
+  from that tool (`--exclude …` in restic or borg, `exclude` in `rsnapshot.conf`…). Until you exclude it or accept it,
+  one reminder a week.
+- **From no package, or changed** (a script of yours, a Java agent by its `.jar`…): critical once, and again only if the
+  program changes.
+- **A command that copies or reads whatever it is told** (`cat`, `cp`, `rsync`, `tar`, `rclone`…): what counts is the
+  script that runs it, with that command. Bare, with no script behind it, it is critical each day and cannot be accepted:
+  put it in a script owned by root.
+- **Accepted** (`sudo arx accept <id>`): the kernel keeps refusing it and Arx stops telling you while the program, its
+  package and what it loads do not change. `arx doctor` counts the attempts. What can be accepted are the attempts on the
+  secrets of the codes; Arx's own keys (`tpm-auth.key`, which opens what it seals in the TPM, and the ones it signs
+  with: `witness.key`, `node.key`, `node.x25519`, `logchain.key`, `logchain.sign`), never: exclude them.
+
+Backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
 
 What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
 that one process and for that one action (with a key, the action that was signed). The gate does not leave while
@@ -2585,15 +2639,51 @@ to classify. Docker inside a container: its own runc is exempt by its inode only
 in the writable layer of its overlay); a changed one is not exempt and `arx status` says so.
 
 **Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
-brake whoever empties them: each account may delete, rename or truncate at most `budget` files per `window_s` seconds
-inside each tree; beyond that it gets EPERM until the window passes, and a high alert says who and where. Only what
-destroys counts: files with data not written in the last 10 minutes (temporary and new files do not), and a verified
-package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
+brake whoever empties them: each account may delete, rename, truncate or write at most its budget of files per
+`window_s` seconds inside each tree (each file once per window, when it is written); beyond that it gets EPERM until
+the window passes, and a high alert says who and where, how far it got and the exact command to set that tree's
+budget. A session with an Arx account window open (`sudo arx protect unlock`) is not braked: what it changes is still
+counted, and when the window closes a low alert says how many files it touched in each tree. A folder (or a hard link of a file) from inside a tree leaves
+it only from the session
+that opened a window with an Arx account (`sudo arx protect unlock`): it counts as one and is reported; otherwise the
+move gets EPERM and an alert says how to do it. Moving a folder elsewhere inside the same tree counts as one, and a
+folder created in the last 10 minutes (an unpacked archive, for example) moves freely. Only what destroys counts: files with data not created in the last 10
+minutes, also the one a rename replaces (temporary and new files do not, also those made with `O_TMPFILE`), and a
+verified package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree.
+
+Writing through a shared memory mapping counts too, also one made earlier. Past the budget, the process that writes
+is stopped (SIGSTOP), and Arx resumes it when the window ends; until then only a session with an Arx account window
+open can resume it (from then on it is no longer held), and if it keeps writing once stopped, or is being debugged, it
+is ended. A high alert says which process (its pid and since when it runs), the command to raise that tree's budget
+and how to resume it. Requests
+that swap or move blocks between two files (`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`,
+`F2FS_IOC_MOVE_RANGE`…) count in an account of their own on a disk with a tree. Deleting a btrfs subvolume inside a
+tree, from a folder above one, or by its id on a disk with a tree needs a window, and so does a bcachefs one on a disk
+with a tree. Through the kernel's NFS server, the account each client presents counts on its own, apart from the local
+account with the same number. A tree that is a btrfs subvolume is that subvolume, not the rest of the disk. The tree's
+folder and the folders above it are not renamed without a window either. A tree is the folder its path led to (by the
+name you gave it, also through a link): if the path stops leading to it (renamed, replaced, a link changed, something
+mounted on top, a disk that is not seen mounted), Arx keeps protecting both, across restarts, and a medium alert says
+so. Only `sudo arx protect tree-accept <tree>` (an account with configure) makes it take what is at the path now, and
+letting the old folder go is always reported.
+
+**The budget learns.** A tree you add without a `budget` of its own spends its first 7 days of watching (the time Arx
+is running; a restart carries on, and changing the clock does not shorten or lengthen it) learning, while Arx keeps
+each account's peak per window. Then each account it saw stays at twice its peak, never below `budget` (the one for
+every account it did not see), and it never rises by itself again. A window that jumps far above what that account did
+before is not learned from and is a medium alert, and one far above `budget` is a high alert with the command to
+accept it: it may be an encryptor. The trees you already had when you updated keep `budget`. A tree added inside or above one that already learned (or the same folder by another path)
+starts from what that one learned. What was learned is kept sealed and in the chained log: a changed or deleted file
+does not raise a budget or restart the learning. `arx doctor` says where each tree is (learning, day n of 7; fixed;
+the general budget). A tree's own budget always rules: `sudo arx config tree-budget /var/lib/kafka 2000` (or `auto` to
+go back to the
+learned one; raising it asks for your Arx account). With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
 dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
 
 ```json
-"kernel": {"valuable": {"trees": ["/srv/share", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+"kernel": {"valuable": {"trees": ["/srv/share", "/var/lib/kafka", {"path": "/var/backups", "budget": 800}],
+            "budget": 200, "window_s": 60, "snapshots": true}}
 ```
 
 An SSH agent is recognised by who listens on its socket (a verified ssh-agent, gpg-agent or sshd), whatever its path.
@@ -3052,7 +3142,7 @@ sudo arx doctor --network      # also checks that the improvement collector is r
 
 It checks the version, the 24/7 service and the age of its last sweep, the process and
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
-was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
+was not changed, whether Arx's own connections go ahead of its blocks (`own_sockets`), the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
 the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
 such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
@@ -3114,9 +3204,9 @@ sudo arx witness verify <server>             # check its copy of that server's l
 On each server to protect:
 
 ```bash
-sudo arx witness add https://witness:8445 --pin <sha256> --code <code>   # pair (printed by `pair`)
+sudo arx witness add https://witness:8445 --pin <sha256> --key <key>   # pair (account): asks for the code `pair` printed (or --code-stdin)
 sudo arx witness status                      # witnesses, last beat accepted, how much log was sent
-sudo arx witness test                        # a beat now
+sudo arx witness test                        # a beat now (account)
 sudo arx witness pause 30m --reason "kernel upgrade"   # you are going to stop Arx (account; at most 24 h)
 sudo arx witness pause --end
 sudo arx witness deadman https://hc-ping.com/<uuid>     # optional: a dead-man URL called on each healthy beat
@@ -3128,6 +3218,14 @@ number that only grows (nothing can be replayed), the boot id, when the guard la
 and the head of the sealed incident log. The **new lines of the log travel with it**, and anything high or
 critical leaves in seconds, not at the next minute. When Arx stops, its last beat says why: a restart, a
 shutdown, your declared pause, its uninstall, or a stop nobody announced.
+
+The keys Arx signs with (the beat, the Arx network and the sealed incident log) live with **Arx's gate**
+(`arx-gate.service`): with self-protection on, the kernel lets only the gate open them, and the gate signs what the
+guard, the last beat of a stop and the commands above ask for, each with its account permission. When Arx is
+removed with a removal permit (`arx authorize-upgrade --remove`), the last beat carries that permit, signed by the
+gate: the witness reports the uninstall with the account that allowed it, and an uninstall without one as critical.
+The witness has its own key (`--key`, printed by `arx witness pair`): if the same server is installed again and
+paired with it, the witness tells it, signed, what it saw of the previous Arx.
 
 The witness alerts through its own Arx channels (Telegram or webhook of that host; always in its journal) when a
 server **goes silent** for 3 minutes (stopped, frozen, cut off, down), when **Arx stops** without being a
@@ -3274,7 +3372,7 @@ events), and that answers allow or deny.
 
 What it denies (prevent mode only): a **service, a container or an account without administration running a file
 from a writable place** (the world-writable tmpfs: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` when it is a tmpfs;
-and `/tmp` and `/var/tmp` on the root filesystem, marked directory by directory), unless you allowed it; in a
+and `/tmp` and `/var/tmp` on the root filesystem, at any depth), unless you allowed it; in a
 container whose image you marked as immutable, **anything the image did not bring**; and a **known malicious hash**
 anywhere it watches. An account without administration is one that is not root, not in `sudo`, `wheel` or `admin`
 and gets nothing from sudoers: an employee's account, an application's shell account, the account a bot guessed the
@@ -3306,8 +3404,9 @@ started with the service (`arx service install`, and on upgrade); exec preventio
 **In the kernel (experimental): `arx gate backend bpf-lsm`.** In prevent mode, the main rule (a service, or an account
 without administration, running a file from a tmpfs) is decided by the kernel itself, in its LSM hook, with a small eBPF program Arx assembles for that
 kernel (from its BTF): nothing waits for the gate process. It needs the `bpf` LSM active: Debian 13 and RHEL 9 (Rocky, Alma) have it; on Ubuntu add
-it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers tmpfs only (`/tmp` and
-`/var/tmp` on disk, containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
+it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers the tmpfs and also `/tmp` and
+`/var/tmp` on disk (and the folders you added), by their folder: a directory just created inside them is covered from
+its first instant (containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
 to fanotify (an account with its own allows, `--user`, too); with allows that have neither a service nor an account,
 it does not start. `arx gate` says whether it loaded, how many cgroups it protects and what it denied; a denial is
 the same high finding, marked "denied in the kernel".
@@ -3478,7 +3577,7 @@ sudo arx console passkey                     # a one-time code to add a passkey 
 sudo arx console password                    # the console key: with the 6-digit code, the other way in
 ```
 
-On each server: `sudo arx witness add https://console:8445 --pin <sha256> --code <code>` (it is recognised as a
+On each server: `sudo arx witness add https://console:8445 --pin <sha256>`, typing the code when asked (it is recognised as a
 console by itself). Then open the screen from your computer through an SSH tunnel:
 
 ```bash
@@ -3564,8 +3663,9 @@ sudo arx protect off             # turn it off (account)
 
 With self-protection on, the limits of Arx's units (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) are the ones
 they declare, or the ones an account accepted with `arx protect limits`: systemd only applies other values with the
-window of an account, a drop-in Arx did not put is removed, and a limit on the slice above (system.slice) lower than
-what Arx needs is put back. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
+window of an account, and a drop-in Arx did not put is removed. Arx's units run in their own top-level slice,
+`arx.slice`: what is done to `system.slice` (a `set-property`, kubelet's reserve, a freeze) does not reach them, and a
+limit put on `arx.slice` itself is taken off. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
 has a floor below which they are not accepted (what it needs to do its work, and never below what it uses now).
 
 An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
@@ -3600,11 +3700,18 @@ Measured on a cloud server (Debian 13, as root): `kill -9`, `kill -STOP` and `pk
 `/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
 
 **Who is Arx.** For the gate, Arx is the process systemd started with the unit (a child of PID 1, born when the unit
-started, running Arx's program); if systemd names another main process, that is a critical alert and the real guard
-keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights and raises a
-critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate within two
-seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource settings)
-is an alert.
+started) that runs Arx's program and nothing else: the system's Python, the file Arx's package installed, the unit's
+exact command, and code from the system's folders. If systemd names another main process, that is a critical alert and
+the real guard keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights
+and raises a critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate
+within two seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource
+settings) is an alert.
+
+A setting that does not change what the unit runs (limits, priorities, order, restarts, more isolation, or a proxy:
+`Environment=HTTPS_PROXY=…`, and the same for `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`) is that alert and nothing more:
+the process is still Arx. With any other setting or variable, the gate does not take that process as Arx, and the
+alert names the setting and its file. An interpreter registered with the kernel (binfmt_misc) for a program that starts
+Arx is a high alert, with the command that removes it.
 
 Without the `bpf` LSM, `arx protect` says so and how to turn it on; the first two walls and the alerts remain.
 
@@ -3756,6 +3863,8 @@ opening a shell on it. What you send is never run by a shell: it is only compare
 
 - `sudo arx remote init` creates a system account, `arx-admin`, with no password and no usable shell. Its
   `authorized_keys` belongs to root, so the account cannot change its own keys.
+- The first time an enrolled device connects from a network, Arx tells you once through your channels, with its name, the
+  network and the command that removes it (`sudo arx remote remove <id>`).
 - Each enrolled device gets one line there with `restrict` (no port forwarding, agent, X11 or user rc) and a **forced
   command**. Whatever the device asks, SSH runs `sudo -n /usr/bin/arx remote serve --device <id>`, and Arx reads the
   request (`SSH_ORIGINAL_COMMAND`) as data, split into words.
@@ -3856,7 +3965,7 @@ Core is free and needs no key. Pro and Business open after Core's testing phase.
 
 ```bash
 sudo arx license status                # tier, key (redacted), expiry, last check
-sudo arx license activate <KEY>        # activate a Pro/Business key on this server
+sudo arx license activate              # activate a Pro/Business key on this server (asks for it; or --key-stdin)
 sudo arx license deactivate            # release the activation (before reinstalling the server)
 ```
 
@@ -3866,7 +3975,7 @@ and, at worst, falls back to Core: the defense never stops.
 **Fleet (Business):**
 
 ```bash
-sudo arx fleet enroll --console <URL> --token <TOKEN>
+sudo arx fleet enroll --console <URL>   # asks for the token (or --token-stdin)
 sudo arx fleet status
 sudo arx fleet sync            # heartbeat and incidents now
 ```
@@ -3922,13 +4031,30 @@ sudo arx proposals           # undo any applied change: arx proposals revert <id
 Then:
 
 ```bash
-sudo apt remove arx          # removes the program, keeps /etc/arx and /var/lib/arx
-sudo apt purge arx           # also deletes the configuration and state (evidence and vault)
+sudo apt remove arx          # removes the program, keeps /etc/arx, /var/lib/arx and the TPM counter
+sudo apt purge arx           # also deletes the configuration, accounts, state (evidence and vault) and counter
 ```
 
-Removing gives the network back to everything Arx confined and takes its units, drop-ins and
-nftables table with it. Its auditd rules disappear on reboot. auditd itself stays installed; remove
-it with `sudo apt autoremove` if nothing else needs it. Your Telegram bot keeps existing; delete it in
+On RHEL, Rocky, Alma, Fedora and Amazon Linux, `dnf remove arx` keeps them too. To delete them there, or
+before removing the package anywhere:
+
+```bash
+sudo arx authorize-upgrade --remove   # with accounts: the permit
+sudo arx uninstall                    # then the package:  sudo dnf remove arx  (or apt purge arx)
+```
+
+`arx uninstall` (and `apt purge arx`, which runs it first) goes in this order: it checks the permit, writes
+«Arx uninstalled by <account>» at the end of the sealed log and tells the witness and your channels, stops
+the services, deletes `/etc/arx` and `/var/lib/arx`, removes Arx's pinned sets from bpffs and, last, deletes
+its counter in the TPM. With the counter gone and nothing of Arx left, installing it again is a new
+installation. While the counter is there, a new installation asks for the 12 words of an account (or
+`--start-over`, said on every channel).
+
+Removing gives the network back to everything Arx confined and takes its units, drop-ins (and their
+directories) and nftables table with it. Its auditd rules go from the kernel too, by their Arx keys (the
+rules of other programs stay), and from `/etc/audit/rules.d`. None of its units is left failed, and its
+slices stop once they are empty. auditd itself stays installed; remove it with `sudo apt autoremove` if
+nothing else needs it. Your Telegram bot keeps existing; delete it in
 BotFather with `/deletebot` if you no longer need it.
 
 ---
@@ -4065,7 +4191,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
 | `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
-| `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `--json` | every setting from the console (section 7.11) |
+| `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
 | `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | decoys (with external echo); ransomware baits |
@@ -4079,12 +4205,12 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
-| `arx license` | `activate <KEY>`, `status`, `deactivate` | license |
-| `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --code <code> [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
+| `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | license |
+| `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | fleet console (Business) |
+| `arx witness` | `add <URL> --pin <sha256> --key <key> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | self-protection: nobody stops Arx without an account (section 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |

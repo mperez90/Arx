@@ -349,7 +349,7 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
     if kind in ("suid_new", "sgid_new", "file_caps_new", "uid0_account", "sensitive_denied",
                 "ptrace_attach", "kernel_module_new", "kernel_module_hidden"):
         return PRIVESC, sev
-    if kind == "table_emptied":   # la recarga del propio firewall del host no es de ninguna cuenta
+    if kind in ("table_emptied", "nft_table_changed"):   # la recarga del propio firewall del host no es de ninguna cuenta
         return None if t.get("unit") else (EVASION, sev)
     if kind in _EVASION_KINDS:
         return EVASION, sev
@@ -362,6 +362,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
             return PERSIST, (sev if sev >= 4 or not own else min(sev, 2))
         if group in _PRIVESC_GROUPS:
             return PRIVESC, sev
+        if group == "sysctl_conf":
+            return EVASION, sev
     return None
 
 

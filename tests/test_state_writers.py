@@ -32,8 +32,10 @@ APPROVED = {
     "console/auth:Auth._locked": LOCK, "modules/doctor:_dpkg_busy": LOCK, "modules/response/decide:_reserve_fp": LOCK,
     "modules/witness_server:_flock": LOCK,
     # el registro y sus llaves
-    "modules/logchain:_write_key": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
-    "modules/logchain:_write_sign": "como la llave del registro",
+    "modules/logchain:_key_file_open": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
+    "modules/logchain:_key_file_new": "abre la llave que sustituye para borrarla después; la nueva la pone keyfiles.Apart",
+    "modules/keyfiles:Apart.__enter__": "una llave que el núcleo guarda desde que está vacía: O_EXCL, y quien la usa la sincroniza",
+    "modules/gatesign:_drop_orphans": "una llave a medias de antes: se pone a ceros y se borra",
     "modules/logchain:append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
     "modules/logchain:_rotate": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/logchain:_compact_one": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
@@ -58,7 +60,7 @@ APPROVED = {
     "state_migrate:migrate_one": "antes de que el cargador pueda leer: temporal, fsync, rename y fsync del directorio",
     "modules/canaries:_write_local": BAIT, "modules/canaryecho:write_decoy": BAIT, "modules/ransomcanary:place": BAIT,
     "modules/repokeys:upkeep": TEMP, "modules/trust:check_install_scripts": TEMP, "modules/upgrade_permit:Snap.__init__": TEMP,
-    "modules/verifydisk:rpm_check": TEMP, "modules/smbprobe:seccomp_ok": TEMP,
+    "modules/verifydisk:rpm_check": TEMP, "modules/smbprobe:seccomp_test": TEMP,
     "modules/upgrade_permit:_detached": DEVICE, "tpmseal:_Tpm.__enter__": DEVICE, "tpmseal:NVCounter._raw": DEVICE,
 }
 WRITE_FLAGS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC")

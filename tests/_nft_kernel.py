@@ -1,5 +1,6 @@
 """Un nf_tables de mentira para las pruebas: carga los guiones de `nft` que escribe Arx y contesta por netlink como el núcleo
-(tablas, cadenas, reglas, generación). Cada regla es una expresión con su texto dentro: dos reglas son iguales si lo es su texto.
+(tablas, cadenas, reglas, conjuntos, generación). Cada regla es una expresión con su texto dentro (dos reglas son iguales si lo es su
+texto), y otra con lo que decide.
 Un guion entra entero o no entra."""
 import copy
 import errno
@@ -49,6 +50,7 @@ class Kernel:
                 return self.tables.pop(table, None) is not None
             t = self.tables.setdefault(table, {"flags": 0, "chains": {}, "sets": {}})
             t["flags"] = 1 if "dormant" in line else 0
+            t["owner"] = 0
             return True
         t = self.tables.get(table)
         if t is None:
@@ -57,7 +59,28 @@ class Kernel:
             return self.chain(t["chains"], verb, name, more)
         if what == "rule":
             return self.rule(t["chains"].get(name), verb, more)
-        return True   # sets, contadores y elementos: aquí no hacen falta
+        if what == "set":
+            return self.set(t["sets"], verb, name, more)
+        if what == "element":
+            if name not in t["sets"]:
+                return False
+            t["sets"][name]["elements"] += [x.strip() for x in more.strip("{} ").split(",") if x.strip()]
+        return True   # los contadores aquí no hacen falta
+
+    @staticmethod
+    def set(sets: dict, verb: str, name: str, more: str) -> bool:
+        if verb != "add":
+            if verb == "delete" or name not in sets:
+                return sets.pop(name, None) is not None
+            sets[name]["elements"].clear()
+            return True
+        kind, flags = re.search(r"\btype(?:of)? ([^;]+);", more), re.search(r"\bflags ([^;]+);", more)
+        size, timeout = re.search(r"\bsize (\d+);", more), re.search(r"\btimeout (\d+)([mhd]);", more)
+        spec = {"flags": sum({"interval": 4, "timeout": 16, "dynamic": 32}[f.strip()] for f in (flags.group(1).split(",") if flags else ())),
+                "key": kind.group(1), "size": int(size.group(1)) if size else 0,
+                "timeout": int(timeout.group(1)) * {"m": 60, "h": 3600, "d": 86400}[timeout.group(2)] * 1000 if timeout else 0}
+        old = sets.setdefault(name, {**spec, "elements": []})
+        return {k: v for k, v in old.items() if k != "elements"} == spec
 
     @staticmethod
     def chain(chains: dict, verb: str, name: str, more: str) -> bool:
@@ -91,7 +114,16 @@ class Kernel:
         if t is None:
             return errno.ENOENT
         if msg == dnsearly.NFT_MSG_GETTABLE:
-            return [(dnsearly.NFT_MSG_NEWTABLE, attr(1, asked[0].encode() + b"\0") + attr(2, struct.pack("!I", t["flags"])))]
+            owner = attr(7, struct.pack("!I", t["owner"])) if t["owner"] else b""
+            return [(dnsearly.NFT_MSG_NEWTABLE, attr(1, asked[0].encode() + b"\0") +
+                     attr(2, struct.pack("!I", t["flags"] | (2 if t["owner"] else 0))) + owner)]
+        if msg == nftrules.GETSET:
+            return [(nftrules.NEWSET, attr(1, asked[0].encode() + b"\0") + attr(2, name.encode() + b"\0") +
+                     attr(3, struct.pack("!I", x["flags"])) + attr(5, struct.pack("!I", len(x["key"]))) +
+                     attr(9 | 0x8000, (attr(1, struct.pack("!I", x["size"])) if x["size"] else b"") + attr(2, x["key"].encode())) +
+                     (attr(11, struct.pack("!Q", x["timeout"])) if x["timeout"] else b"")) for name, x in t["sets"].items()]
+        if msg == dnsearly.NFT_MSG_GETRULE and len(asked) == 1:
+            return [(dnsearly.NFT_MSG_NEWRULE, self.packed(*r, name)) for name, c in t["chains"].items() for r in c["rules"]]
         chain = t["chains"].get(asked[1])
         if chain is None:
             return errno.ENOENT
@@ -105,10 +137,23 @@ class Kernel:
         return [(dnsearly.NFT_MSG_NEWRULE, self.packed(*r)) for r in chain["rules"]]
 
     @staticmethod
-    def packed(handle: int, does: str, mark: str) -> bytes:
-        expr = attr(1, attr(1, b"text\0") + attr(2 | 0x8000, attr(1, does.encode())))
+    def packed(handle: int, does: str, mark: str, chain: str = "") -> bytes:
+        def expr(name: bytes, data: bytes) -> bytes:
+            return attr(1, attr(1, name + b"\0") + attr(2 | 0x8000, data))
+        exprs = expr(b"text", attr(1, does.encode()))
+        last = re.search(r"\b(accept|return|(?:jump|goto) \w+)$", does)
+        if last:
+            what, _, to = last.group(1).partition(" ")
+            code = struct.pack("!i", {"accept": 1, "return": -5, "jump": -3, "goto": -4}[what])
+            verdict = attr(1, code) + (attr(2, to.encode() + b"\0") if to else b"")
+            exprs += expr(b"immediate", attr(1, b"\0\0\0\0") + attr(2 | 0x8000, attr(2 | 0x8000, verdict)))
+        for word, name, data in ((" vmap ", b"lookup", attr(3, b"\0\0\0\0")), ("queue", b"queue", b""), ("notrack", b"notrack", b""),
+                                 (" saddr set ", b"payload", attr(5, b"\0\0\0\1")), ("meta mark set", b"meta", attr(3, b"\0\0\0\1")),
+                                 ("meta nftrace set", b"meta", attr(2, b"\0\0\0\x0c") + attr(3, b"\0\0\0\1"))):
+            exprs += expr(name, data) if word in f" {does} " else b""
         user = bytes((0, len(mark) + 1)) + mark.encode() + b"\0" if mark else b""
-        return attr(3, struct.pack("!Q", handle)) + attr(4 | 0x8000, expr) + (attr(7, user) if user else b"")
+        return (attr(2, chain.encode() + b"\0") if chain else b"") + attr(3, struct.pack("!Q", handle)) + attr(4 | 0x8000, exprs) + \
+            (attr(7, user) if user else b"")
 
     # ── tocar
     def rules(self, chain: str, table: str = "arx") -> list:

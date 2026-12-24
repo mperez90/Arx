@@ -283,6 +283,29 @@ class Rotation(Isolated):
         details = [json.loads(x).get("detail") for f in [*logchain.rotated_files(log), log] for x in Path(f).read_bytes().splitlines()]
         self.assertEqual([d for d in details if str(d).startswith("cosa ")], [f"cosa {i:03d}" for i in range(18)])
 
+    def test_if_the_old_log_is_back_after_a_cut_it_goes_on_from_there(self):
+        """El nombre nuevo no llegó al disco y el corte devuelve el registro de antes, entero: no es una manipulación."""
+        log = config.state_dir() / "incidents.jsonl"
+        self.enter(mock.patch.multiple(logchain, ROTATE_BYTES=1500, ROTATE_MIN_BYTES=600, ROTATE_KEEP=12))
+        real = config._fsync_dir
+
+        def sync(d):
+            if Path(d) == log.parent and logchain.rotated_files(log):
+                raise OSError(errno.EIO, "")
+            return real(d)
+        with mock.patch.object(config, "_fsync_dir", sync):
+            n = 0
+            while not logchain.rotated_files(log):
+                response.record({"kind": "incident", "sev": "low", "detail": f"cosa {n:03d}"})
+                n += 1
+        os.replace(logchain.rotated_files(log)[0], log)      # el corte: el nombre vuelve a ser el del registro de antes
+        for i in range(2):
+            response.record({"kind": "incident", "sev": "low", "detail": f"tras el corte {i}"})
+        rep = logchain.verify(log, history=True)
+        self.assertTrue(rep["ok"], rep["problems"])
+        details = [json.loads(x).get("detail") for x in log.read_bytes().splitlines()]
+        self.assertEqual([d for d in details if str(d).startswith("tras")], ["tras el corte 0", "tras el corte 1"])
+
 
 class GateState(_cuentas_fake._Gate):
     def test_what_the_gate_wrote_is_not_taken_for_someone_else_s(self):

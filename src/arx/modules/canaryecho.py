@@ -983,8 +983,12 @@ def collect_tickets(ident: dict, net: str, url: str | None = None, post=None, no
     st0 = load()
     if not isinstance(st0.get("ticket_pk"), dict) or not st0.get("ticket_pending"):
         return 0   # nada pedido: ni una petición
-    req = {"node": ident["node"], **consensus.seal({"ctx": "arx-req-v1", "net": net, "path": "/canary/v1/mytickets",
-                                                    "at": int(now), "node": ident["node"]}, ident["secret"])}
+    obj = {"ctx": "arx-req-v1", "net": net, "path": "/canary/v1/mytickets", "at": int(now), "node": ident["node"]}
+    try:
+        sealed = consensus.seal(obj, ident["secret"]) if ident.get("secret") else consensus.node_seal(obj)
+    except Exception:  # noqa: BLE001 - 0.1.2 (gatesign): sin firma del gate, en la vuelta siguiente
+        return 0
+    req = {"node": ident["node"], **sealed}
     try:
         status, resp = (post or _post)((url or ECHO_URL).rstrip("/") + "/canary/v1/mytickets", req)
     except (urllib.error.URLError, OSError, ValueError, TimeoutError):
@@ -1562,7 +1566,7 @@ def known_reader(exe: str) -> bool:
     configuración (`canaries.known_readers`), como `trust`: lo escribe la CLI con cuenta (X1)."""
     if not isinstance(exe, str) or not exe.startswith("/") or len(exe) > 4096 or "\n" in exe:
         return False
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     if not isinstance(cfg.get("canaries"), dict):
         cfg["canaries"] = {}
     lst = [x for x in cfg["canaries"].get("known_readers") or [] if isinstance(x, str)]
@@ -1890,7 +1894,7 @@ def trust(item: str) -> bool:
     s = str(item).strip()
     if not (re.fullmatch(r"(?i)as[0-9]{1,10}", s) or _trust_net(s) is not None):
         return False
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     if not isinstance(cfg.get("canaries"), dict):
         cfg["canaries"] = {}
     c = cfg["canaries"]

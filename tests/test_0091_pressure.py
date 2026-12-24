@@ -158,11 +158,17 @@ class ThrottleableTests(unittest.TestCase):
 
     def test_services_arx_root_and_admins_never(self):
         with mock.patch.object(pressure, "is_admin", lambda uid: uid in (0, 1000)):
-            for cg in ("system.slice/nginx.service", "system.slice/arx.service", "system.slice/arx-maint-7.scope",
+            for cg in ("system.slice/nginx.service", "system.slice/arx.service",
                        "system.slice/arx-maintenance.slice/x.scope", "init.scope", "", "/user.slice/x.scope",
                        "user.slice/../system.slice/sshd.service", "user.slice/user-0.slice/session-1.scope",
                        "user.slice/user-1000.slice"):
                 self.assertFalse(pressure.throttleable(cg), cg)
+
+    def test_a_scope_is_a_scope_whatever_its_name(self):
+        """Lo de mantenimiento de Arx corre en arx.slice; en system.slice, un ámbito pasajero lo es se llame como se llame."""
+        with mock.patch.object(pressure, "is_admin", lambda uid: uid in (0, 1000)):
+            self.assertFalse(pressure.throttleable("arx.slice/arx-maintenance.slice/arx-maint-1-2-3.scope"))
+            self.assertTrue(pressure.throttleable("system.slice/arx-maint-7.scope"))
 
     def test_root_is_an_admin(self):
         self.assertTrue(pressure.is_admin(0))
