@@ -1596,7 +1596,8 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
         self.addCleanup(self.fake.close)
         self.rec = {"name": "arx-sec-77", "ids": {"who": 5, "files": 6}, "boot": "b1"}
         for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
-                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 31337),
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 31337), \
+                  mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True),
                   mock.patch.object(selfprotect, "_relay_main", lambda: 31337),
                   mock.patch.object(selfprotect, "_boot_id", lambda: "b1"),
                   mock.patch.object(bpflsm, "pin_root", lambda: "/sys/fs/bpf")):
@@ -1742,7 +1743,8 @@ class R2TheChallenge(unittest.TestCase):
         self.sock = os.path.join(self.tmp, "gate-relay.sock")
         for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
                   mock.patch.object(selfprotect, "_totp_path", lambda: self.totp),
-                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 5150)):
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 5150), \
+                  mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -1945,6 +1947,7 @@ class N1ReservedSlots(unittest.TestCase):
 
     def test_the_guardian_still_gets_an_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4321), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()
@@ -1958,10 +1961,12 @@ class N1ReservedSlots(unittest.TestCase):
         class C:
             pass
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 5150), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: pid == 5150 and path == SET):
             self.assertEqual(k._priority_peer(C()), "relay")
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 6000), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             self.assertIsNone(k._priority_peer(C()), "el principal de la unidad del relevo no basta")
@@ -1970,6 +1975,7 @@ class N1ReservedSlots(unittest.TestCase):
 
     def test_anyone_else_gets_no_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 9999), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()

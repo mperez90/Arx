@@ -41,7 +41,6 @@ OF_A_PROCESS = {
     ("modules/vitals.py", "kubelet_package_file"): "una ruta; del proceso responde _real_kubelet",
 }
 CHANGED_BY_PATH = {
-    ("modules/canaryecho.py", "_write_keyring"): "el estado de Arx",
     ("modules/canaryecho.py", "_reset_for_clone"): "el estado de Arx",
     ("modules/response/quarantine.py", "_make_room"): "el almacén de la cuarentena, solo de root",
     ("modules/response/quarantine.py", "_keep"): "el almacén de la cuarentena, solo de root",
