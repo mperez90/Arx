@@ -4,9 +4,12 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx.modules import pkgdb, provenance  # noqa: E402
 import _settled  # noqa: E402

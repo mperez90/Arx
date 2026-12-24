@@ -29,7 +29,7 @@ import sys
 import time
 from pathlib import Path
 
-from arx import config, redact, runcmd
+from arx import config, memo, redact, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
@@ -3688,26 +3688,27 @@ def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
         rate = None
     cache[cg] = rate
     return rate
-_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo, cómo estaba el fichero)
+_verified_cache = memo.Memo(ttl=3600.0, retry=5.0, retry_max=300.0)   # (ruta, cómo está el fichero) → verificado
 
 
-def _verified_exe(exe: str, now: float, pid: int | None = None, proc_root: str = "/proc") -> bool:
-    """¿Es el de un paquete firmado, sin cambios? Con el pid, lo que corre ese proceso y no solo lo que hay en su ruta."""
-    from arx.modules import exeid
+def _verified_exe(exe: str, now: float | None = None, pid: int | None = None, proc_root: str = "/proc") -> bool | None:
+    """¿Es el de un paquete firmado, sin cambios? Con el pid, lo que corre ese proceso y no solo lo que hay en su ruta.
+    Recordado por la ruta Y cómo está el fichero (otro binario en la misma ruta se vuelve a mirar). None si ahora no se
+    puede saber (sin base de paquetes, un error): no se recuerda, y quien lo usa no decide con eso (espera al barrido
+    siguiente)."""
+    from arx.modules import exeid, fusefence
     if exeid.another(pid, exe, proc_root):
         return False
-    from arx.modules import fusefence, provenance
     st = fusefence.safe_stat(exe)
-    sig = statsig.settling(st) if st else None
-    hit = _verified_cache.get(exe)
-    if hit and now - hit[1] < 3600 and hit[2] == sig:
-        return hit[0]
-    try:
-        ok = bool(provenance.verify_file(exe).get("verified"))
-    except Exception:
-        ok = False
-    _verified_cache[exe] = (ok, now, sig)
-    return ok
+    if st is None:
+        return None
+
+    def check():
+        from arx.modules import provenance
+        if not provenance.available():
+            return memo.UNKNOWN
+        return bool(provenance.verify_file(exe).get("verified"))
+    return _verified_cache.get((exe, *statsig.settling(st)), check, None)
 
 
 _SSH_BINARIES = ("/usr/bin/ssh", "/bin/ssh", "/usr/local/bin/ssh", "/usr/bin/dbclient", "/usr/sbin/dbclient")
@@ -3837,7 +3838,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
             cmd = " ".join(argv)
             seen["exe"] = exe
             if _MINER_ARGS.search(cmd) or (_MINER_WORDS.search(cmd) and not response.shared_exe(exe)
-                                           and not _verified_exe(exe, now, pid, proc_root)):
+                                           and _verified_exe(exe, now, pid, proc_root) is False):
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
@@ -3874,7 +3875,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
         if seen["marked"]:
             hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
         elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid), pid) \
-                and not _verified_exe(exe, now, pid, proc_root):
+                and _verified_exe(exe, now, pid, proc_root) is False:
             hits.setdefault(exe, {"pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not "
                                                                       "from any package"),
                                   "rate": rate, "heuristic": True})["pids"].append(pid)

@@ -1865,6 +1865,16 @@ ES = {
         "No hay ubicaciones válidas donde plantar. Usa: arx canaries plant --in <DIR>",
     "✓ All canaries intact.":
         "✓ Todos los señuelos intactos.",
+    "✓ {k} of {n} canaries intact.":
+        '✓ {k} de {n} señuelos intactos.',
+    "No canaries planted: nothing to check (arx canaries plant)":
+        'No hay señuelos plantados: nada que comprobar (arx canaries plant)',
+    "No canary could be checked by this command.":
+        'Esta orden no pudo comprobar ningún señuelo.',
+    "  {n} echo bait(s): this command does not open their records; the guard checks them in its sweep (arx canaries echo)":
+        '  {n} cebo(s) de eco: esta orden no abre sus registros; los comprueba el guardián en su barrido (arx canaries echo)',
+    "  ⚠ {n} echo bait(s) cannot be checked: their key is not on this server":
+        '  ⚠ {n} cebo(s) de eco no se pueden comprobar: su llave no está en este servidor',
     "canary RECREATED: {path}":
         "señuelo RECREADO: {path}",
     "the bait file was replaced (different inode)":
@@ -3589,6 +3599,14 @@ ES = {
         ' «Solo firmados» sigue puesto hasta el próximo arranque.',
     "▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word, nobody takes Arx's programs":
         '▸ gate: guardián de módulos en el kernel (bpf-lsm): ningún código en el kernel desde una sesión sin tu palabra, nadie se lleva los programas de Arx',
+    "▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word":
+        '▸ gate: guardián de módulos en el kernel (bpf-lsm): ningún código en el kernel desde una sesión sin tu palabra',
+    "▸ gate: module guard in the kernel (bpf-lsm), in observe: kernel code from a session is recorded{ids}":
+        '▸ gate: guardián de módulos en el kernel (bpf-lsm), en observar: el código en el kernel desde una sesión se apunta{ids}',
+    ", nobody takes Arx's programs":
+        ', nadie se lleva los programas de Arx',
+    "▸ gate: module guard loaded (bpf-lsm); its state in the kernel could not be read":
+        '▸ gate: guardián de módulos cargado (bpf-lsm); no se pudo leer su estado en el kernel',
     '    would stop loading: {x}':
         '    dejaría de cargar: {x}',
     '✓ Only signed kernel modules from now on (until the next boot it cannot be undone; Arx applies it again at every boot).':
@@ -3597,8 +3615,18 @@ ES = {
         '⚠ gate: el guardián de módulos no pudo cargarse ({e})',
     'yes: a module built outside the distribution is refused':
         'sí: un módulo compilado fuera de la distribución se rechaza',
-    "{m}: no kernel code from a session without your word; Arx's programs cannot be taken":
-        '{m}: ningún código en el kernel desde una sesión sin tu palabra; los programas de Arx no se pueden tomar',
+    "; Arx's programs cannot be taken":
+        '; los programas de Arx no se pueden tomar',
+    "enforce: no kernel code from a session without your word{ids}":
+        'impedir: ningún código en el kernel desde una sesión sin tu palabra{ids}',
+    "observe: kernel code from a session is recorded{ids}":
+        'observar: el código en el kernel desde una sesión se apunta{ids}',
+    " (enforce configured: the gate has not applied it yet)":
+        ' (impedir en la configuración: el gate aún no lo ha aplicado)',
+    "{m} configured: the gate did not say what the kernel has":
+        '{m} en la configuración: el gate no dijo lo que tiene el kernel',
+    "⚠ Module guard: enforce is in the configuration, but Arx's gate has not put it in the kernel yet: sudo arx protect modules status":
+        '⚠ Guardián de módulos: impedir está en la configuración, pero el gate de Arx aún no lo ha puesto en el kernel: sudo arx protect modules status',
     'not available on this kernel':
         'no disponible en este kernel',
     'no ({m})':
@@ -5587,6 +5615,14 @@ ES = {
         "Arx: {path} espera a que el gate de Arx diga qué topes aceptó una cuenta; se juzga entonces",
     'refused (drop-in)':
         'se niega (drop-in)',
+    "unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop":
+        "no se sabe: systemd no contestó (el drop-in está escrito):  systemctl show arx -p RefuseManualStop",
+    "allowed: systemd does not have the drop-in in force:  systemctl cat arx":
+        "permitido: systemd no tiene en vigor el drop-in:  systemctl cat arx",
+    "⚠ Self-protection on, but systemd does not have `systemctl stop` refused in force for {units}: look at  systemctl cat {unit}":
+        "⚠ Autoprotección puesta, pero systemd no tiene en vigor que se niegue `systemctl stop` en {units}: mira  systemctl cat {unit}",
+    "⚠ Self-protection on, but systemd did not say whether it refuses `systemctl stop` for {units}: look at  systemctl show {unit} -p RefuseManualStop":
+        "⚠ Autoprotección puesta, pero systemd no dijo si niega `systemctl stop` en {units}: mira  systemctl show {unit} -p RefuseManualStop",
     'allowed':
         'permitido',
     'bpf-lsm: nobody outside Arx can kill or trace it':
@@ -9309,6 +9345,43 @@ ES = {
     "there to pass for another distribution)":
         "un servidor tiene las de su propia distribución; las demás quedan por mirar (una fuente añadida a mano, o "
         "llaves puestas ahí para pasar por otra distribución)",
+    "packages       {n} not checked against their .deb yet: neither the mirror nor apt gave it ({why}): {pkgs}":
+        "paquetes       {n} sin comprobar todavía contra su .deb: ni el espejo ni apt lo dieron ({why}): {pkgs}",
+    "package index  {repo}: signed in a format Arx does not accept ({why}); what it installs is not checked against it":
+        "índice         {repo}: firmado en un formato que Arx no admite ({why}); lo que instala no se comprueba "
+        "con él",
+    "the pinned package key {fpr} ({files}) is revoked{removed}: Arx verifies nothing new with it; the {n} packages "
+    "verified with it before keep their verification":
+        "la llave de paquetes fijada {fpr} ({files}) está revocada{removed}: Arx no verifica nada nuevo con ella; los "
+        "{n} paquetes verificados antes con ella conservan su verificación",
+    " (and the keyring on disk no longer carries the revocation)":
+        " (y el llavero del disco ya no trae la revocación)",
+    "whoever publishes that repository revoked it. Install its new key and accept it with your account; if it was "
+    "revoked because it was compromised, reinstall what it verified from the repository signed with the new key":
+        "la revocó quien publica ese repositorio. Instala su llave nueva y acéptala con tu cuenta; si se revocó porque "
+        "se vio comprometida, vuelve a instalar lo que verificó desde el repositorio firmado con la llave nueva",
+    "kubelet (pid {pid}) still runs the program of its previous version ({prev}), replaced by the update: restart it "
+    "so it runs the installed one":
+        "kubelet (pid {pid}) sigue con el programa de su versión anterior ({prev}), sustituido por la actualización: "
+        "reinícialo para que use el instalado",
+    "until it restarts, the kubelet that runs is not the one installed:  systemctl restart kubelet":
+        "hasta que se reinicie, el kubelet que corre no es el instalado:  systemctl restart kubelet",
+    "OpenPGP v3 signatures":
+        "firmas OpenPGP v3",
+    "signatures with {h}":
+        "firmas con {h}",
+    "{a} signatures":
+        "firmas {a}",
+    "the index of {repo} is signed with {what}, a format Arx does not accept: Arx does not check against it what that "
+    "repository installs{pkgs}":
+        "el índice de {repo} está firmado con {what}, un formato que Arx no admite: Arx no comprueba con él lo que "
+        "instala ese repositorio{pkgs}",
+    "Arx accepts index signatures in the current OpenPGP format (v4 or v6, with SHA-2). Use a release of that "
+    "repository signed that way (pkgs.k8s.io: a Kubernetes release stream that is still supported), or accept it with "
+    "your account: arx accept":
+        "Arx admite firmas de índices en el formato actual de OpenPGP (v4 o v6, con SHA-2). Usa una versión de ese "
+        "repositorio firmada así (pkgs.k8s.io: una rama de Kubernetes que siga con soporte) o acéptalo con tu cuenta: "
+        "arx accept",
     "package key    {fpr} waits for its package to be verified ({files}); until then Arx does not use it":
         "llave de paquete {fpr} espera a que su paquete se verifique ({files}); hasta entonces Arx no la usa",
     "its package has not been verified against a signed index yet; Arx does not use it to verify anything until then, "
@@ -12200,6 +12273,7 @@ ES = {
         "reinicia cuando puedas: el conjunto que se crea entonces tiene sitio para todas",
     "⚠ needrestart: its configuration for Arx's units could not be written ({e})":
         "⚠ needrestart: no se pudo escribir su configuración para las unidades de Arx ({e})",
+        " y {n} más",
     # 0.1.2 (secmem): los secretos que escribe la persona, por la entrada estándar o sin eco
     "read the one-time pairing code from standard input (without it, it is asked, not shown)":
         "lee el código de emparejamiento de un solo uso de la entrada estándar (sin esto, se pide sin mostrarlo)",

@@ -14,8 +14,11 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+import sys  # noqa: E402
 
-from arx.modules import doors
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from arx.modules import doors  # noqa: E402
 
 FIX = Path(__file__).parent / "fixtures" / "doors"
 NOW = 1_800_000_000.0

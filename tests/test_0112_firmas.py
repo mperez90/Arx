@@ -177,11 +177,11 @@ class LegacyKey:
         digest = hashlib.new(hname, data + head + b"\x04\xff" + struct.pack(">I", len(head))).digest()
         return head + struct.pack(">H", len(unhashed)) + unhashed + digest[:2] + _mpi(_rsa(hname, digest))
 
-    def keyring(self, revoke=False):
+    def keyring(self, revoke=False, revoke_hash=None, revoke_sub=None):
         uid = b"Prueba de autofirma SHA-1 <p@test.invalid>"
         out = _pkt(6, self.body)
         if revoke:
-            out += _pkt(2, self._sig(self.self_hash, self.blob, 0x20, _sub(29, b"\x00")))
+            out += _pkt(2, self._sig(revoke_hash or self.self_hash, self.blob, 0x20, _sub(29, b"\x00")))
         out += _pkt(13, uid) + _pkt(2, self._sig(self.self_hash, self.blob + b"\xb4" + struct.pack(">I", len(uid)) + uid,
                                                  0x13, _sub(27, b"\x03")))
         if self.sub:
@@ -193,6 +193,8 @@ class LegacyKey:
                 unhashed = bytes([255]) + struct.pack(">I", len(back) + 1) + bytes([32]) + back
             out += _pkt(14, self.sub_body) + _pkt(2, self._sig(bind_hash, both, 0x18, _sub(27, bytes([flags])), unhashed,
                                                                created=created + 1))
+            if revoke_sub:
+                out += _pkt(2, self._sig(revoke_sub, both, 0x28, _sub(29, b"\x00"), created=created + 5))
         return out
 
     def pin(self, sub=True, wrong=False):
@@ -248,6 +250,18 @@ class LegacySelfSigned(unittest.TestCase):
         self.assertEqual(len(certs), 1)
         self.assertIsNotNone(certs[0].revoked_at)
         self.assertIsNone(openpgp.verify_bytes(v4(k, self.data, created=WHEN)[0], self.data, certs))
+
+    def test_a_sha1_revocation_counts_on_any_key(self):
+        """rev-firmas (H2): una revocación solo quita confianza: con SHA-1 cuenta también sin fijar nada."""
+        k = LegacyKey(self_hash="sha256")
+        certs = openpgp.read_keyring(k.keyring(revoke=True, revoke_hash="sha1"))
+        self.assertEqual(len(certs), 1)
+        self.assertIsNotNone(certs[0].revoked_at)
+        self.assertIsNone(openpgp.verify_bytes(v4(k, b"x")[0], b"x", certs))
+        k2 = LegacyKey(self_hash="sha256", sub=(1_600_000_100, 0x0C, "sha256", None))
+        subs = openpgp.read_keyring(k2.keyring(revoke_sub="sha1"))[0].subkeys
+        self.assertIsNotNone(subs[0].revoked_at)
+        self.assertIsNone(openpgp.read_keyring(k2.keyring())[0].subkeys[0].revoked_at)
 
     def test_a_subkey_counts_only_pinned_too(self):
         k = LegacyKey(sub=(1_600_000_100, 0x0C, "sha1", None))
@@ -428,10 +442,11 @@ class KubeletUpgrade(unittest.TestCase):
         self.assertIn('self.slice_seal = vitals._slice_writer.get("seal") if _cgfiles_mode[0] == "auto" else None',
                       src)
 
-    def watch(self, marks, steps, tpm=False, owners=None):
+    def watch(self, marks, steps, tpm=False, owners=None, gen=None):
         from arx.modules import pkgdb, provenance, selfprotect, tpmusers
         stop, rounds, calls = threading.Event(), [0], []
         self.looked = []
+        gen = gen if gen is not None else ["g"]
 
         def sleep(_s):
             rounds[0] += 1
@@ -443,7 +458,7 @@ class KubeletUpgrade(unittest.TestCase):
         def no(*_a, **_k):
             raise AssertionError("sin TPM, nada del TPM")
         with mock.patch.object(provenance, "_pkg_mark", lambda pkg: self.looked.append(pkg) or marks.get(pkg)), \
-                mock.patch.object(pkgdb, "generation", lambda: "g"), \
+                mock.patch.object(pkgdb, "generation", lambda: gen[0]), \
                 mock.patch.object(tpmusers, "owner_pkgs", owners or no), \
                 mock.patch.object(tpmusers, "exe_stats", (lambda: {}) if tpm else no), \
                 mock.patch.object(selfprotect, "_sock_print", (lambda: None) if tpm else no), \
@@ -457,11 +472,20 @@ class KubeletUpgrade(unittest.TestCase):
         return calls
 
     def test_the_watch_seals_a_new_kubelet_without_tpm(self):
-        marks = {"kubelet": ["kubelet", 1, 1, 1]}
+        marks, gen = {"kubelet": ["kubelet", 1, 1, 1]}, ["g1"]
 
         def dpkg():
             marks["kubelet"] = ["kubelet", 2, 2, 2]
-        self.assertEqual(self.watch(marks, {3: dpkg}), [("seal", False)])
+            gen[0] = "g2"   # dpkg cambió su base
+        self.assertEqual(self.watch(marks, {3: dpkg}, gen=gen), [("seal", False)])
+        self.assertEqual(self.looked, ["kubelet", "kubelet"], "al empezar y al cambiar la base, no cada segundo")
+
+    def test_kubelet_is_looked_at_when_dpkg_changes_its_base(self):
+        marks = {"kubelet": ["kubelet", 1, 1, 1]}
+
+        def touched():
+            marks["kubelet"] = ["kubelet", 2, 2, 2]   # sin que cambie la base de dpkg: no se mira
+        self.assertEqual(self.watch(marks, {3: touched}), [])
 
     def test_without_kubelet_nothing_is_watched(self):
         marks = {"kubelet": None}
@@ -471,12 +495,27 @@ class KubeletUpgrade(unittest.TestCase):
         self.assertEqual(self.watch(marks, {3: other}), [])
         self.assertEqual(self.looked, ["kubelet"], "sin kubelet, se mira al recalcular, no cada segundo")
 
+    def test_the_first_install_of_kubelet(self):
+        """rev-firmas2: kubelet que se instala (no estaba): su primera versión, sellada en cuanto dpkg termina."""
+        marks, gen = {"kubelet": None}, ["g1"]
+
+        def installed():
+            marks["kubelet"] = ["kubelet", 1, 1, 1]
+            gen[0] = "g2"
+        self.assertEqual(self.watch(marks, {3: installed}, gen=gen), [("seal", False)])
+        self.assertEqual(self.looked, ["kubelet", "kubelet"])
+
     def test_with_tpm_kubelet_too(self):
         marks = {"systemd": ["systemd", 1, 1, 1], "kubelet": ["kubelet", 1, 1, 1]}
 
         def dpkg():
             marks["kubelet"] = ["kubelet", 2, 2, 2]
-        calls = self.watch(marks, {3: dpkg}, tpm=True, owners=lambda: ["systemd"])
+        gen = ["g1"]
+
+        def dpkg2():
+            dpkg()
+            gen[0] = "g2"
+        calls = self.watch(marks, {3: dpkg2}, tpm=True, owners=lambda: ["systemd"], gen=gen)
         self.assertIn(("seal", True), calls)
 
     def test_the_seal_without_tpm_says_nothing_to_the_gate(self):

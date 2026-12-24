@@ -5,6 +5,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ast  # noqa: E402
 import contextlib  # noqa: E402
 import importlib  # noqa: E402
 import importlib.util  # noqa: E402
@@ -193,6 +194,41 @@ class TheLists(unittest.TestCase):
             got = re.findall(r"(?m)^([^ #]*)  # " + re.escape(why) + "$", text)
             want = [i for i, w in self.lists["test.txt"].items() if w == why]
             self.assertEqual(sorted(got), sorted(want), why)
+
+
+class EachFileRunsAlone(unittest.TestCase):
+    """Cada fichero de pruebas que usa arx dice dónde está el código (él mismo o el módulo de apoyo que importa): así
+    se puede pasar solo, sin depender de que otro fichero de la suite haya puesto antes la ruta."""
+
+    @staticmethod
+    def _imports(tree) -> set:
+        out = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                out.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                out.add(node.module.split(".")[0])
+        return out
+
+    @staticmethod
+    def _sets_the_path(tree) -> bool:
+        """Al cargar el fichero (no dentro de una prueba) se pone en sys.path un directorio «src», escrito ahí o en una
+        constante del fichero."""
+        code = [ast.unparse(n) for n in tree.body if isinstance(n, (ast.Expr, ast.Assign, ast.For))]
+        src = [m.group(1) for text in code if (m := re.match(r"(\w+) = .*'src'\)$", text))]
+        where = "|".join(["'src'", *(rf"\b{name}\b" for name in src)])
+        return any(re.search(r"sys\.path(\.insert|\.append|\[:0\])", text) and re.search(where, text) for text in code)
+
+    def test_a_file_that_uses_arx_says_where_it_is(self):
+        trees = {name[:-3]: ast.parse(read(os.path.join("tests", name)))
+                 for name in os.listdir(TESTS) if name.endswith(".py")}
+        ready = {mod for mod, tree in trees.items() if self._sets_the_path(tree)}
+        self.assertGreater(len(ready), 100)
+        for mod, tree in sorted(trees.items()):
+            used = self._imports(tree)
+            if mod.startswith("test_") and "arx" in used:
+                with self.subTest(fichero=mod):
+                    self.assertTrue(mod in ready or used & ready, "falta sys.path.insert(…, \"src\") antes de importar arx")
 
 
 if __name__ == "__main__":

@@ -193,7 +193,8 @@ class FanotifyKernel(unittest.TestCase):
         os.chmod(tmp, 0o755)
         config.write_json(webroots._state_path(), {root: {"dirs": {root: None, os.path.join(root, "up"): None},
                                                           "files": {os.path.join(root, "index.php"): nobody}}})
-        webrce._roots_cache.update(at=time.monotonic(), roots=[root])
+        webrce._roots_cache.put(None, [root])
+        self.addCleanup(webrce._roots_cache.forget)
         webrce._events.clear()
         self.assertTrue(webrce.start())
         webrce.mark_new()

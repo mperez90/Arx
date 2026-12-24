@@ -1162,9 +1162,8 @@ class SshSocketPortsFromSystemd(unittest.TestCase):
     def setUp(self):
         from arx.modules.response import policy
         self.policy = policy
-        saved = dict(policy._ssh_socket_cache)
-        self.addCleanup(lambda: policy._ssh_socket_cache.update(saved))
-        policy._ssh_socket_cache.update(at=None)
+        policy._ssh_socket_cache.forget()
+        self.addCleanup(policy._ssh_socket_cache.forget)
 
     def test_listen_by_dbus_without_systemctl(self):
         from arx import sdbus

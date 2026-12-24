@@ -572,8 +572,8 @@ class SshdReadLikeSshd(EffectiveSshPort):
 
     def test_the_port_of_ssh_socket(self):
         out = "Listen=[::]:2022 (Stream)\nListen=0.0.0.0:2023 (Stream)\nListen=/run/x.sock (Stream)\n\nListen=\n"
-        response._ssh_socket_cache.update(at=None)
-        self.addCleanup(response._ssh_socket_cache.update, at=None)
+        response._ssh_socket_cache.forget()
+        self.addCleanup(response._ssh_socket_cache.forget)
         with mock.patch.object(response.recon, "_run", lambda argv, **k: out if argv[:2] == ["systemctl", "show"]
                                else None):
             self.assertEqual(_SOCKET(), {2022, 2023})
