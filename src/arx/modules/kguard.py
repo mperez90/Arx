@@ -1831,6 +1831,9 @@ def should_stop(ev: dict) -> bool:
         return False
     if ev.get("self_clone"):
         return False   # revisión de L1 (#3): un runtime que se reejecuta desde su copia sellada (se aprende)
+    if ev.get("reason") == "LOCKDOWN_HIBERNATION":
+        return False   # 0.1.2: lo pregunta systemd-logind (CanHibernate) y lo pide systemd-sleep, por encargo de quien
+        # lo ordenó: basta con la negativa, y un logind parado deja las sesiones nuevas esperando
     if ev.get("denied") and hook == "credforge" and _ks.protected_daemon(ev.get("pid")):
         # 0.1.2 · lim-kernel: el núcleo ya negó; a sshd, journald o systemd no se les para nunca (un falso positivo
         # en la cuenta de credenciales no puede dejar a nadie sin entrar al servidor)

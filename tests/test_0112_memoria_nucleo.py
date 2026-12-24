@@ -331,6 +331,23 @@ class Told(unittest.TestCase):
             self.assertEqual(f["sev"], sev)
             self.assertIn("unlock --minutes 10  y luego systemctl hibernate", f["why"])
 
+    def test_who_asks_to_hibernate_is_not_stopped(self):
+        """Lo negado se queda en negado: systemd-logind lo pregunta para cualquiera, y parado no abre sesiones."""
+        ev = {"hook": "memdev", "pid": 3999902, "denied": True, "locked": True, "class": "service", "mode": "full",
+              "exe": "/usr/lib/systemd/systemd-logind", "comm": "systemd-logind", "birth_ns": 0}
+        for cls in ("service", "nonadmin", "admin", "unknown"):
+            self.assertFalse(k.should_stop({**ev, "class": cls, "reason": "LOCKDOWN_HIBERNATION"}), cls)
+        for reason in ("LOCKDOWN_KCORE", "LOCKDOWN_DEV_MEM"):       # lo que lee la memoria, como siempre
+            self.assertTrue(k.should_stop({**ev, "reason": reason}), reason)
+        with mock.patch.object(k, "_birth", return_value=7), \
+                mock.patch.object(k, "_exe", return_value=ev["exe"]), \
+                mock.patch.object(k, "_comm", return_value=ev["comm"]), \
+                mock.patch.object(k, "_arx", return_value=False), \
+                mock.patch("arx.modules.procsig.send", return_value=True) as send:
+            self.assertNotIn("stopped", k.act({**ev, "reason": "LOCKDOWN_HIBERNATION"}))
+            send.assert_not_called()
+            self.assertTrue(k.act({**ev, "reason": "LOCKDOWN_KCORE"})["stopped"])
+
     def test_a_program(self):
         def told(**kw):
             with mock.patch("arx.modules.kcover.inspect_bpf_soon"):
