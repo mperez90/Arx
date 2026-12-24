@@ -172,6 +172,13 @@ def _own_artifacts() -> tuple[dict[str, str], set[str]]:
     for d in service.DROPIN_DIRS:
         skip.update(glob.glob(f"{d}/*"))
     own = dict(integrity.own_artifacts())
+    # 0.1.2: los drop-ins de la autoprotección (RefuseManualStop=yes) con su texto exacto: los vuelve a poner el
+    # postinst de una actualización o el cierre de una ventana, y no son «una unidad o un drop-in nuevo»; con otro texto,
+    # sí se dice
+    import hashlib as _hashlib
+    from arx.modules import selfprotect as _selfprotect
+    for _path, _text in _selfprotect.dropins().items():
+        own.setdefault(_path, _hashlib.sha256(_text.encode()).hexdigest())
     # también las unidades de Arx selladas aparte (arx-gate, el temporizador de learn --auto): Rocky 9, el enlace de
     # `systemctl enable arx-gate` salía como integridad alta
     names = {os.path.basename(p): p for p in (*service._units(), *self_units)
