@@ -1570,8 +1570,7 @@ class Gate:
             # (la ruta la busca el hilo que escribe, con plazo: este es el que contesta a fanotify)
             self.queue.append({"at": time.time(), "action": "zone_deep", "ino": d["ino"], "n": d["n"],
                                "uid": d.get("uid"), "dev": d.get("dev"), "tops": list(self.tops),
-                               "depth": _bl.ZONE_LOOP_DEPTH if getattr(self.bpf, "walk_mode", None) != "unrolled"
-                               else _bl.ZONE_DEPTH})
+                               "depth": getattr(self.bpf, "walk_depth", 0) or _bl.ZONE_DEPTH})
             self.written.set()
         if self.mode != "prevent":       # una avalancha lo devolvió a observar: el núcleo deja de negar ya
             self.bpf_sync()
@@ -2771,7 +2770,9 @@ def cover_lines(c: dict, marks: int = 0) -> list[str]:
     out = []
     kernel = [t for t in (c.get("kernel_roots") or [])]
     if c.get("kernel") and kernel:
-        out.append(tr("  root zones     in the kernel, by their folder: {z}", z=", ".join(printable(t) for t in kernel)))
+        out.append(tr("  root zones     in the kernel, by their folder: {z}", z=", ".join(printable(t) for t in kernel))
+                   + (" · " + tr("it looks {n} folders up; a program deeper than that counts as inside, and it is said",
+                                 n=c["levels"]) if c.get("levels") else ""))
     rest = [t for t in (c.get("tops") or []) if t not in kernel]
     if rest or not c:
         out.append(tr("  directories    {n} marked one by one (at most {cap})", n=c.get("marks", marks),
@@ -3535,6 +3536,7 @@ def _save_status(g: Gate) -> None:
                       "why": getattr(g, "brake_why", None) or getattr(getattr(g, "brake", None), "attach_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
                       "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
+                      "incomplete": dict((getattr(getattr(g, "brake", None), "off", None) or {}).get("incomplete") or {}),
                       "denied": getattr(g, "brake_denied", 0)},
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
@@ -3546,6 +3548,7 @@ def _save_status(g: Gate) -> None:
             "programs_sealed": sorted(str(v) for v in bpflsm.sealed_now().values()),
             # zonas: /tmp y /var/tmp de la raíz (y las añadidas), en el núcleo por su carpeta o por marcas de fanotify
             "cover": {"kernel": bool(g.bpf is not None and getattr(g.bpf, "walking", False)),
+                      "levels": int(getattr(g.bpf, "walk_depth", 0) or 0) if g.bpf is not None else 0,
                       "kernel_roots": sorted(getattr(g.bpf, "roots", None) or {}) if g.bpf is not None else [],
                       "kernel_out": dict(getattr(g, "bpf_roots_out", None) or {}), "tops": list(g.tops),
                       "rounds": getattr(getattr(g, "rounds", None), "state", ""),

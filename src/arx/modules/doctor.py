@@ -1242,13 +1242,17 @@ def check_kshield(c: dict) -> dict:
     brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
     note = (" · " + tr("kernel brake: this kernel's BTF does not name {args}; it uses their usual place",
                        args=", ".join(str(a) for a in brake["assumed"][:4]))) if brake.get("assumed") else ""
+    lack = [tr("kernel brake: this kernel has the {h} hook but not what Arx reads from it ({what})", h=h, what=str(w)[:120])
+            for h, w in sorted((brake.get("incomplete") or {}).items())]
+    note += "".join(" · " + x for x in lack)
+    level, fix = (WARN, tr("send this report (arx doctor --json)")) if lack else (OK, "")
     st = selfprotect.ask_gate({"op": "status"}) or {}
     if not st:
-        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)") + note)
+        return _check("kshield", level, tr("not checked: the gate does not answer (see the service check)") + note, fix)
     if st.get("kcover") is None and not st.get("kcover_failed"):
         # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
         why = st.get("kcover_why") or tr("the gate did not load it")
-        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]) + note)
+        return _check("kshield", level, tr("kernel shield not active: {why}", why=str(why)[:200]) + note, fix)
     rep = kcover.shield_report(st)
     parts = kcover.shield_parts(rep)
     count = tr("{n} programs loaded", n=rep["loaded"]) + note
@@ -1260,7 +1264,7 @@ def check_kshield(c: dict) -> dict:
         return _check("kshield", WARN, count + " · " + "; ".join(parts),
                       tr("what did not load leaves that limit open on this server; send this report "
                          "(arx doctor --json) and look at: sudo arx protect modules status"))
-    return _check("kshield", OK, count)
+    return _check("kshield", level, count, fix)
 
 
 def check_kernel_switches(c: dict) -> dict:
