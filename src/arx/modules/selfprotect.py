@@ -1809,7 +1809,8 @@ def other_guard(timeout: float = GATE_PROBE_S) -> int | None:
     arranque), en el cgroup de arx.service, con el programa de Arx, y que no es este. None si no lo hay o no se sabe."""
     try:
         st = ask_gate({"op": "status"}, timeout=timeout)
-    except Exception:  # noqa: BLE001 - sin gate que conteste no se sabe: se arranca como siempre
+    except Exception as _err:  # noqa: BLE001 - sin gate que conteste no se sabe: se arranca como siempre
+        vitals.swallowed("selfprotect.other_guard", _err)
         return None
     g = st.get("guard") if isinstance(st, dict) else None
     if not isinstance(g, dict) or not isinstance(g.get("pid"), int) or g["pid"] == os.getpid():
