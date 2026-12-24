@@ -967,6 +967,7 @@ class RootBeforeArming(unittest.TestCase):
         from arx.modules import gate
         text = gate.unit_text("/usr/bin/arx")
         self.assertIn("Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service", text)
+        self.assertIn("\nBefore=kdump.service kdump-tools.service\n", text)       # y que el kernel de volcado
         self.assertNotIn("Requires=", text)                               # solo orden: si no arranca, ellos sí
 
 
@@ -1102,7 +1103,7 @@ class SecondVerification(unittest.TestCase):
             f.write("/usr/bin/other\n")
         got = kshield._dpkg_owners(["/usr/sbin/runc", "/usr/local/bin/runc"], info=info)
         self.assertEqual(got, {"/usr/sbin/runc": "runc"})
-        kshield._verified_cache.update(key=None)
+        kshield._verified_memo.forget()
         with mock.patch.object(pkgdb, "backend", return_value="dpkg"), \
                 mock.patch.object(pkgdb, "generation", return_value="g1"), \
                 mock.patch.object(kshield, "_dpkg_owners", return_value={"/usr/sbin/runc": "runc",

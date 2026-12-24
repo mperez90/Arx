@@ -21,28 +21,36 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx.modules import bpfgrant, bpflsm, kbrake, kcover, kexec, kguard, modguard, privwatch, procid, selfprotect, sensors  # noqa: E402
 from test_0112_gaterelay import ByteVM  # noqa: E402
 
-NAMES = ("ids", "procs", "denied", "state", "loads", "seq", "asked", "marked", "nonadmins", "admins", "sessions", "slices")
+NAMES = ("ids", "procs", "denied", "state", "loads", "seq", "asked", "marked", "nonadmins", "admins", "sessions", "slices",
+         "win")
 FD = {n: 20 + i for i, n in enumerate(NAMES)}
 KEYS = {"ids": 8, "procs": 16, "denied": 4, "state": 4, "loads": 8, "seq": 4, "asked": 8, "marked": 4, "nonadmins": 4,
-        "admins": 4, "sessions": 8, "slices": 4}
+        "admins": 4, "sessions": 8, "slices": 4, "win": 8}
 VALUES = {"loads": modguard.LOADS_VALUE}
-OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 64, "group_leader": 72, "start": 16}
+OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 64, "sessionid": 68, "group_leader": 72, "start": 16}
 MAPS = {n: FD[n] for n in ("marked", "nonadmins", "admins", "sessions", "slices")}
 ADMIN, BOB = 1000, 1001
 CTX, ATTR, TASK, LEADER = 0x1000, 0x2000, 0x3000, 0x4000
 TICKS = 4321             # cuándo empezó el líder del proceso que corre
 CGROUP_SKB, KPROBE = 8, 2
+NOW, SESSION = 1000, 7   # el reloj del núcleo y la sesión de auditoría de quien corre
+
+
+def state(window=0, enforce=1, flags=modguard.BPF_F_ENFORCE):
+    """Lo que ModGuard.set deja en el mapa de estado."""
+    return {struct.pack("<I", 0): struct.pack("<QQQQQ", window, enforce, 5, flags, 0)}
 
 
 class Machine(ByteVM):
     """ByteVM con las instrucciones y las ayudas que además usa la rama de las cargas."""
     M64 = ByteVM.M64
 
-    def __init__(self, tables, pid, loginuid, cgroup=77):
+    def __init__(self, tables, pid, loginuid, cgroup=77, session=SESSION):
         super().__init__(FD, tables, KEYS, pid)
         self.cgroup = cgroup
         self.found = []                          # lo que se encontró en un mapa, que se cambia en su sitio
         self.put(TASK + OFF["loginuid"], 4, loginuid)
+        self.put(TASK + OFF["sessionid"], 4, session)
         self.put(TASK + OFF["group_leader"], 8, LEADER)
         self.put(LEADER + OFF["start"], 8, TICKS * bpflsm.NSEC_PER_TICK)
 
@@ -108,7 +116,7 @@ class Machine(ByteVM):
         if n == bpflsm.HELPER_ANCESTOR_CGROUP:
             return self.cgroup
         if n == bpflsm.HELPER_KTIME:
-            return 1000
+            return NOW
         if n == bpflsm.HELPER_MAP_UPDATE:
             name = self._name(r[1])
             key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS[name]))
@@ -132,15 +140,15 @@ class GrantedLoads(unittest.TestCase):
     """Los dos programas ejecutados: el gancho `bpf` (la petición) y el de la carga concedida."""
 
     def setUp(self):
-        self.tables = {"state": {u32(0): struct.pack("<QQQQ", 0, 1, 5, modguard.BPF_F_ENFORCE)},
+        self.tables = {"state": state(),
                        "nonadmins": {u32(BOB): u32(1)}, "admins": {u32(ADMIN): struct.pack("<Q", 77)},
                        "seq": {u32(0): b"\0" * 8}}
 
     def grant(self, asks=False, asked=True):
         return {"arg": 1, "asks": asks, "asked_fd": FD["asked"] if asks and asked else None}
 
-    def machine(self, loginuid, pid=300, ptype=KPROBE, insns=40):
-        vm = Machine(self.tables, pid, loginuid)
+    def machine(self, loginuid, pid=300, ptype=KPROBE, insns=40, session=SESSION):
+        vm = Machine(self.tables, pid, loginuid, session=session)
         vm.put(CTX, 8, modguard.BPF_PROG_LOAD)
         vm.put(CTX + 8, 8, ATTR)
         vm.put(ATTR, 4, ptype)
@@ -150,16 +158,16 @@ class GrantedLoads(unittest.TestCase):
     def request(self, g, *a, **kw):
         """El gancho `bpf`, con las cargas decididas en el otro."""
         code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"],
-                                    grant=g)
+                                    win_fd=FD["win"], grant=g)
         return self.machine(*a, **kw).run(code, CTX)
 
     def granted(self, g, *a, **kw):
-        code = bpfgrant.program(OFF, g, FD["state"], MAPS, FD["loads"], FD["seq"])
+        code = bpfgrant.program(OFF, g, FD["state"], MAPS, FD["loads"], FD["seq"], FD["win"])
         return self.machine(*a, **kw).run(code, CTX)
 
     def records(self):
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
-        mg.loads_fd = FD["loads"]
+        mg.loads_fd, mg.requests_on = FD["loads"], False
         store = self.tables.get("loads", {})
 
         def items(fd, ks, vs, limit=0):
@@ -214,7 +222,7 @@ class GrantedLoads(unittest.TestCase):
                 self.assertEqual([e["decision"] for e in self.records()], [decision])
 
     def test_only_watching_records_without_refusing(self):
-        self.tables["state"] = {u32(0): struct.pack("<QQQQ", 0, 0, 5, 0)}
+        self.tables["state"] = state(enforce=0, flags=0)
         self.assertEqual(self.granted(self.grant(), BOB), "allow")
         self.assertEqual([e["decision"] for e in self.records()], ["observed"])
 
@@ -234,6 +242,30 @@ class GrantedLoads(unittest.TestCase):
         vm.put = lambda a, size, v: (added.append((size, v)) if a >= 0x900000 and size == 8 else None, put(a, size, v))
         vm.run(bpfgrant.program(OFF, self.grant(), FD["state"], MAPS, FD["loads"], FD["seq"]), CTX)
         self.assertIn((8, 1), added)
+
+    def test_an_open_window_is_only_of_the_session_that_opened_it(self):
+        """Por los dos ganchos de la carga concedida y por el de la petición, cuando decide él."""
+        def by_request(**who):
+            code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"],
+                                        win_fd=FD["win"])
+            return self.machine(BOB, **who).run(code, CTX)
+
+        def by_grant(asks):
+            def run(**who):
+                self.assertEqual(self.request(self.grant(asks), BOB, **who), "allow")
+                return self.granted(self.grant(asks), BOB, **who)
+            return run
+        its = struct.pack("<II", BOB, SESSION)
+        for name, run in (("bpf_prog_load", by_grant(False)), ("bpf_prog_alloc_security", by_grant(True)), ("bpf", by_request)):
+            for case, until, win, session, want in (
+                    ("la suya", NOW + 1, {its: NOW + 1}, SESSION, ("allow", "window")),
+                    ("otra sesión de la misma cuenta", NOW + 1, {its: NOW + 1}, SESSION + 1, ("deny", "denied")),
+                    ("la de otra cuenta", NOW + 1, {struct.pack("<II", ADMIN, SESSION): NOW + 1}, SESSION, ("deny", "denied")),
+                    ("la abrió quien no es una sesión", NOW + 1, {}, SESSION, ("deny", "denied")),
+                    ("la suya, que ya pasó", NOW + 1, {its: NOW}, SESSION, ("deny", "denied"))):
+                with self.subTest(hook=name, case=case):
+                    self.tables.update(state=state(window=until), win={k: struct.pack("<Q", v) for k, v in win.items()})
+                    self.assertEqual((run(session=session), [e["decision"] for e in self.records()]), (want[0], [want[1]]))
 
     def test_without_that_hook_the_request_decides_as_before(self):
         code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"])
@@ -268,12 +300,15 @@ class Attaching(unittest.TestCase):
         self.log, self.fds, self.closed, self.maps = [], iter(range(100, 200)), [], {}
         left = [refusals]
 
+        self.code = {}
+
         def load(code, btf_id, name=b"", **_kw):
             if name in refuse and left[0] > 0:
                 left[0] -= 1
                 raise bpflsm.BpfError(22, "no")
             fd = next(self.fds)
             self.log.append(("load", name, fd))
+            self.code[name] = code
             return fd, ""
 
         def attach(fd):
@@ -327,6 +362,13 @@ class Attaching(unittest.TestCase):
         self.assertEqual(self.programs, [None])
         self.assertTrue(mg.bpf_loads)
         self.assertEqual(len(self.closed), 1)                    # el mapa que ya no usa nadie
+
+    def test_whichever_decides_looks_at_whose_window_it_is(self):
+        for asks, refuse, decides in ((True, (), b"arx_mod_grant"), (False, (), b"arx_mod_grant"),
+                                      (True, (b"arx_mod_grant",), b"arx_mod_bpf")):
+            with self.subTest(asks=asks, decides=decides):
+                mg = self.build(asks=asks, refuse=refuse)
+                self.assertIn(bpflsm.ld_map_fd(1, mg.win_fd), self.code[decides])
 
     def test_the_loads_are_still_read_if_only_the_request_program_is_refused(self):
         mg = self.build(refuse=(b"arx_mod_bpf",), refusals=2)

@@ -84,8 +84,10 @@ def _asked_what(off: dict, asked_fd: int | None) -> list:
             "asked"]
 
 
-def program(off: dict, grant: dict, state_fd: int, maps: dict, loads_fd: int, seq_fd: int) -> bytes:
-    """El programa del gancho: apunta la carga y niega la de la sesión de quien no administra."""
+def program(off: dict, grant: dict, state_fd: int, maps: dict, loads_fd: int, seq_fd: int,
+            win_fd: int | None = None) -> bytes:
+    """El programa del gancho: apunta la carga y niega la de la sesión de quien no administra, salvo que la ventana la haya
+    abierto ella misma (`win_fd`, modguard._own_window)."""
     from arx.modules import modguard
     if grant["asks"]:
         what = _asked_what(off, grant.get("asked_fd"))
@@ -93,7 +95,8 @@ def program(off: dict, grant: dict, state_fd: int, maps: dict, loads_fd: int, se
         what = [b.ldx_dw(3, 6, 8 * grant["arg"]), b.mov_imm(4, 0), ("jeq_imm", 3, 0, "asked"), *_attr_what(), "asked"]
     return b.assemble([
         b.mov_reg(6, 1),
-        *modguard._load_branch(off, state_fd, maps, loads_fd, seq_fd, what=what, arg=None if grant["asks"] else grant["arg"]),
+        *modguard._load_branch(off, state_fd, maps, loads_fd, seq_fd, what=what, arg=None if grant["asks"] else grant["arg"],
+                                win_fd=win_fd),
         "deny",
         b.mov_imm(0, -b.EPERM),
         b.exit_(),

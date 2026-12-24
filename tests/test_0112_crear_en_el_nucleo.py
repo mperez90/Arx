@@ -220,7 +220,7 @@ class WhatTheGuardianLoads(unittest.TestCase):
 
     def test_who_opens_a_web_log(self):
         with mock.patch.dict(webopen._state, {"mode": None}):
-            self.assertEqual(self.order(webopen), ["[", "map", "map", "prog", "link", "]"])
+            self.assertEqual(self.order(webopen), ["[", "map", "map", "map", "prog", "link", "]"])
 
 
 if __name__ == "__main__":

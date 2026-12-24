@@ -2323,7 +2323,7 @@ class ProbesAreNotAttempts(unittest.TestCase):
         import subprocess
         with mock.patch.object(selfprotect, "_set_name_ok", lambda p: True), \
                 mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=1)), \
-                mock.patch.object(selfprotect, "_probe_cache", {}), \
+                mock.patch.object(selfprotect, "_probe_cache", selfprotect.memo.Memo(ttl=60.0)), \
                 mock.patch.object(selfprotect, "_probe_pids", []), \
                 mock.patch.object(selfprotect, "_guarded_idents", lambda: []), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda *a, **kw: subprocess.CompletedProcess(
@@ -2616,7 +2616,7 @@ class RevGatepin8(unittest.TestCase):
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)
-        guard.generation = lambda: 3
+        guard.generation, guard.anchors = lambda: 3, dict
 
         def set_files(files, gen=None):         # como SecretGuard: con la generación de antes de calcular la lista
             self.assertEqual(gen, 3)
@@ -2624,6 +2624,7 @@ class RevGatepin8(unittest.TestCase):
             return True
         guard.set_files = set_files
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: None), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \

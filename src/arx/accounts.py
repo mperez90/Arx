@@ -1887,6 +1887,8 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
             and (got := config.written_content(selfprotect._watched_path(file))) is not None:
         req["content"] = base_view("remote", got) if file == "remote" else got     # V4: lo escrito (X1: lo que decide)
         sent.append(selfprotect._watched_path(file))
+        if file == "config" and (ch := list_changes(config.config_before(), got)):
+            req["change"] = {"lists": ch}   # pase-claves: lo que esta orden añade y quita en cada lista
     else:
         # revisión global (M2): la huella de lo que este proceso escribió (config.write_json la recuerda); el gate solo
         # lo adopta si el fichero sigue siendo eso
@@ -2144,8 +2146,62 @@ def _on_write(path) -> None:
         try:
             if path.parent in (config.config_dir(), config.state_dir()):
                 _ANNOUNCED[key] = announce(key)
+                _tell_held(key, _ANNOUNCED[key])
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass
+
+
+def _without(items: list, drop: list) -> list:
+    out = list(items)
+    for x in drop:
+        if x in out:
+            out.remove(x)
+    return out
+
+
+def list_changes(before, after) -> dict:
+    """{clave plana: {"add": […], "remove": […](, "order": la lista)}} de cada lista de config.json que esta orden
+    cambió: lo que hay después y no antes, y al revés (lo que ya había, puesto a mano o no, no es de la orden)."""
+    from arx.modules import selfprotect
+    if not isinstance(after, dict):
+        return {}
+    a, b = selfprotect._flat(before if isinstance(before, dict) else {}), selfprotect._flat(after)
+    out = {}
+    for k in sorted(set(a) | set(b)):
+        old, new = a.get(k), b.get(k)
+        if not (isinstance(old, list) or isinstance(new, list)) or old == new:
+            continue
+        old_l, new_l = (old if isinstance(old, list) else []), (new if isinstance(new, list) else [])
+        add, remove = _without(new_l, old_l), _without(old_l, new_l)
+        ch = {"add": add, "remove": remove}
+        if _without(old_l, remove) + add != new_l:
+            ch["order"] = new_l
+        out[k] = ch
+    return out
+
+
+_TOLD_HELD: set = set()
+
+
+def _tell_held(key: str, reply: dict | None) -> None:
+    """Lo que el pase de esta orden no cubre se queda fuera (lo del disco que nadie avaló): se dice en claro, una vez
+    por clave y proceso, con cómo aceptarlo o quitarlo. Solo a una persona (con su pase), no al guardián."""
+    extra = (reply or {}).get("extra") if isinstance((reply or {}).get("extra"), dict) else {}
+    held = [str(k) for k in ((reply or {}).get("held") or []) if str(k) not in _TOLD_HELD and str(k) not in extra]
+    if key != "config" or not _GATE.get("grant"):
+        return
+    for k, items in extra.items():
+        # una lista que esta orden cambió y que en el disco tiene además lo que nadie avaló: la orden no se toma
+        print(tr("⛔ {key} in config.json also has what no account vouched: {items}. This command did not change it: "
+                 "vouch that apart (with the permission it asks for:  sudo arx protect adopt) or remove it, and run "
+                 "the command again.", key=k, items="; ".join(str(x)[:120] for x in (items or [])[:4])),
+              file=sys.stderr)
+    if not held:
+        return
+    _TOLD_HELD.update(held)
+    print(tr("⚠ config.json also has changes that no account vouched in {keys}: this command does not vouch them, so "
+             "they stay out. To accept them:  sudo arx protect adopt  · or put them back as they were.",
+             keys=", ".join(held[:8]) + ("…" if len(held) > 8 else "")), file=sys.stderr)
 
 
 @contextlib.contextmanager

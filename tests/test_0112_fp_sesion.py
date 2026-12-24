@@ -121,7 +121,7 @@ def load(off=OFF, enforce=True, nonadmin=True, before=None, via="bpf", **who):
     had = {struct.pack("<II", 4242, struct.unpack_from("<Q", before, 48)[0]): before} if before else {}
     tables = {"loads": dict(had), "nonadmins": {struct.pack("<I", UID): b"\1\0\0\0"} if nonadmin else {},
               "slices": {struct.pack("<I", UID): struct.pack("<Q", SESSION)},
-              "state": {struct.pack("<I", 0): struct.pack("<QQQQ", 0, 0, 0, modguard.BPF_F_ENFORCE if enforce else 0)}}
+              "state": {struct.pack("<I", 0): struct.pack("<QQQQQ", 0, 0, 0, modguard.BPF_F_ENFORCE if enforce else 0, 0)}}
     grant = VIAS[via]
     asked = modguard.bpf_program(off, 3, 4, 5, 6, FDS, 7, 8, grant=grant)
     ctx = 0x1000
@@ -387,7 +387,7 @@ class TheSessionManager(unittest.TestCase):
     def drain(self, **who):
         _got, v = load(**who)
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
-        mg.loads_fd, mg.seq_fd = 7, None
+        mg.loads_fd, mg.seq_fd, mg.requests_on = 7, None, False
         store = {struct.pack("<II", 4242, struct.unpack_from("<Q", v, 48)[0]): v}
         with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
                 mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: store.pop(k)):
@@ -426,7 +426,7 @@ class TheSessionManager(unittest.TestCase):
             v = bytearray(load()[1])
             struct.pack_into("<Q", v, 48, dec)
             mg = modguard.ModGuard.__new__(modguard.ModGuard)
-            mg.loads_fd = 7
+            mg.loads_fd, mg.requests_on = 7, False
             with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: {struct.pack("<II", 1, dec): bytes(v)}), \
                     mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: bytes(v)):
                 self.assertNotIn("manager", mg.loads()[0], dec)

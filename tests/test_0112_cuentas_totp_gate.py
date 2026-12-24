@@ -371,12 +371,13 @@ def struct_pack(fmt, *a):
 
 
 class FakeSet:
-    """Un conjunto fijado de mentira (lo que haría el núcleo, sin el núcleo)."""
+    """Un conjunto fijado de mentira (lo que haría el núcleo, sin el núcleo). Las anclas, con lo de verdad: sin su mapa."""
     made: list = []
+    anchor_put, anchors = bpflsm.SecretGuard.anchor_put, bpflsm.SecretGuard.anchors
 
     def __init__(self, path="/sys/fs/bpf/arx-sec-1", pinned=True):
         self.path = path if pinned else None
-        self.files, self.who, self.ids = set(), set(), {"who": 11}
+        self.files, self.who, self.ids, self.fds = set(), set(), {"who": 11}, {}
         self.unpinned = self.closed = False
         self.vacated = None
 
@@ -518,9 +519,11 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.held_and_scrubbed()
         self.sets = ["/sys/fs/bpf/arx-sec-1"]
         self.start()
-        self.k._sync_secrets()
+        with mock.patch.object(bpflsm, "obj_get", side_effect=PermissionError(1, "x")):      # sin poder leer sus anclas
+            self.k._sync_secrets()
         self.assertEqual(self.discarded, ["/sys/fs/bpf/arx-sec-1"])
         self.assertEqual(self.created[0].files, {selfprotect._totp_ident()})
+        self.assertFalse(self.k.kdump_turn())
 
     def test_how_the_gate_leaves(self):
         self.start()

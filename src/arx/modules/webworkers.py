@@ -36,6 +36,7 @@ import stat
 import threading
 import time
 
+from arx import memo
 from arx.modules import statsig, vitals
 from arx.textio import textlines
 
@@ -48,6 +49,7 @@ ARRIVED_MAX, ARRIVED_EACH = 4000, 1000   # directorios que llegaron ya hechos, y
 ARRIVED_LATE_NS = 60_000_000_000         # un aviso que tarda más que esto no dice cuándo llegó
 FAMILY_MAX = 8192         # procesos de una sesión o de un servidor web de los que se sigue de quién son
 FAMILY_KEEP_S = 120.0     # y cuánto se recuerdan después de terminar
+PROVE_AGAIN_S = 3600.0    # si el gestor de paquetes no contesta por un programa, cuánto se tarda como mucho en volver a preguntar
 ENDED_SLACK_S = 10.0      # lo que puede tardar en atenderse el aviso de lo que escribió uno que ya terminó
 CONF_FILES_MAX = 4000
 CONF_DEPTH = 6
@@ -186,7 +188,7 @@ _arrived = Shares(ARRIVED_MAX, ARRIVED_EACH)   # (dispositivo, inodo) de un dire
 def reset() -> None:
     with _lock:
         _state.update(at=None, live=_EMPTY, declared=frozenset(), declared_at=None, track=False)
-        for memory in (_notes, _arrived, _family, _recent, _sessions, _judged, _sshd, _names):
+        for memory in (_notes, _arrived, _family, _recent, _sessions, _judged, _sshd, _names, _proofs):
             memory.clear()
 
 
@@ -435,7 +437,8 @@ def _own_names() -> frozenset:
     k = (name, statsig.settling_at(HOSTS), statsig.settling_at(RESOLV))
     if _names.get("sig") != k:
         own, out = recon.local_ips(), {"localhost", name}
-        for line in textlines(read_conf(HOSTS)):
+        hosts, resolv = read_conf(HOSTS), read_conf(RESOLV)
+        for line in textlines(hosts):
             words = line.partition("#")[0].split()
             try:
                 ip = ipaddress.ip_address(words[0].partition("%")[0]) if words else None
@@ -443,12 +446,25 @@ def _own_names() -> frozenset:
                 continue
             if ip is not None and (ip.is_loopback or str(ip) in own):
                 out |= {w.rstrip(".").lower() for w in words[1:]}
-        for line in textlines(read_conf(RESOLV)):
+        for line in textlines(resolv):
             words = line.split()
             if words and words[0] in ("domain", "search"):
                 out |= {f"{name}.{d.strip('.').lower()}" for d in words[1:]}
-        _names.update(sig=k, names=frozenset(out - {""}))
+        names = frozenset(out - {""})
+        if not all(text or _empty(path) for text, path in ((hosts, HOSTS), (resolv, RESOLV))):
+            return names                         # alguno no se pudo leer: vale para ahora, no se recuerda
+        _names.update(sig=k, names=names)
     return _names["names"]
+
+
+def _empty(path: str) -> bool:
+    """¿No tiene nada que leer? (no está, o está vacío)"""
+    try:
+        return os.stat(path).st_size == 0
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def _logged_in(pid: int) -> bool:
@@ -472,9 +488,12 @@ def _from_sshd(pid: int, cgroup: str, chain: list[tuple[int, str]]) -> str | Non
             continue
         k = (p, procid.started_at(p))
         if k not in _sshd:
+            its = procid.protected(None, p, verify_package=False) in procid.SSHD_FAMILY
+            if not its and (k[1] is None or procid.running_exe(p) is None):
+                continue                         # terminó o no se pudo leer: eso no se recuerda
             if len(_sshd) >= 256:
                 _sshd.clear()
-            _sshd[k] = procid.protected(None, p, verify_package=False) in procid.SSHD_FAMILY
+            _sshd[k] = its
         if _sshd[k]:   # en su unidad, la unidad lo acredita; sin unidades, además su paquete
             return "session" if cgroup else _vouched(p, None)
     return None
@@ -491,6 +510,7 @@ def _file_server(pid: int, cgroup: str) -> str | None:
 _sessions: dict[str, tuple] = {}   # ficha de logind → (firma, ¿entró alguien?)
 _sshd: dict[tuple, bool] = {}      # (pid, nacimiento) → ¿es el sshd del sistema?
 _judged: dict[tuple, bool | None] = {}   # (ruta, dispositivo, inodo, ctime) → ¿es de su paquete, intacto? (None: por comprobar)
+_proofs = memo.Memo(ttl=PROVE_AGAIN_S, retry=PROVE_AGAIN_S / 60, retry_max=PROVE_AGAIN_S, size=256)   # eso mismo, a quien lo sabe
 _names: dict = {}
 
 
@@ -519,8 +539,10 @@ def _prove() -> None:
             same = (st.st_dev, st.st_ino, st.st_ctime_ns) == k[1:]
         except OSError:
             same = False
-        if same:   # uno que ya se sustituyó (una actualización) no se puede comprobar: queda como estaba
-            _judged[k] = procid.package_state(k[0]) not in ("foreign", "modified")
+        # uno que ya se sustituyó (una actualización), o por el que el gestor de paquetes no contesta, queda como estaba
+        said = _proofs.get(k, lambda path=k[0]: procid.package_state(path) or memo.UNKNOWN) if same else None
+        if said is not None:
+            _judged[k] = said not in ("foreign", "modified")
 
 
 # ── de quién es cada proceso, desde que nace ─────────────────────────────────

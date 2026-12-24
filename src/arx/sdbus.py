@@ -877,6 +877,11 @@ def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)
 
 
+def restart_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
+    """Reinicia una unidad (RestartUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
+    return isinstance(_call(*MANAGER, "RestartUnit", "ss", [unit, mode], "o", path=path), str)
+
+
 def sysinit_active(path: str = PRIVATE) -> bool | None:
     """¿Está sysinit.target en marcha? Solo entonces arrancar un servicio con las dependencias por defecto (también por
     activación de D-Bus, p. ej. timedatectl → systemd-timedated) no arrastra nada más. Tras un apagado cancelado después

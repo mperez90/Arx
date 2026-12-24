@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 
-from arx import config, fsname
+from arx import config, fsname, memo
 from arx.i18n import tr
 from arx.modules import safepath, statsig, webwalk, webworkers
 from arx.textio import textlines
@@ -362,7 +362,7 @@ def slow_laps(now: float | None = None) -> list[tuple[str, int]]:
     return out
 
 
-_roots_seen: dict = {"at": None, "roots": []}
+_roots_seen = memo.Memo(ttl=ROOTS_TTL_S, retry=5.0, retry_max=ROOTS_TTL_S, size=1, stale=True)
 _turn = [""]              # la raíz por la que empieza el barrido siguiente
 _lost: dict[str, list] = {}   # raíz → avisos perdidos que se contaban al empezar la vuelta anterior y esta
 _kept: dict = {"sig": None, "state": None}   # lo último que se leyó o se guardó del estado
@@ -371,11 +371,8 @@ _waiting: dict[str, tuple] = {}   # script con firma del que no se sabe aún qui
 
 
 def _roots_now() -> list[str]:
-    import time
-    now = time.monotonic()
-    if _roots_seen["at"] is None or not 0 <= now - _roots_seen["at"] < ROOTS_TTL_S:
-        _roots_seen.update(at=now, roots=roots())
-    return list(_roots_seen["roots"])
+    """Las raíces web para el barrido. Si al renovarlas no se pueden leer, siguen las de antes y se reintenta al poco."""
+    return list(_roots_seen.get(None, roots, []))
 
 
 def _file_clock() -> int:

@@ -1228,11 +1228,24 @@ def _container_drift(sets: dict) -> list[dict]:
     return out
 
 
+_modules_waiting: set[str] = set()
+
+
+def _who_first(found: list[dict]) -> list[dict]:
+    """0.1.2 (kdoors): un módulo nuevo de la distribución (leve) espera un barrido: si lo hizo cargar una cuenta, el gate
+    lo cuenta entre tanto con quién y por qué vía, y no sale dos veces. Lo de fuera del árbol o escondido, ya."""
+    low = {f["item"] for f in found if f.get("sev") == "low" and f.get("item")}
+    out = [f for f in found if f.get("item") not in low or f["item"] in _modules_waiting]
+    _modules_waiting.clear()
+    _modules_waiting.update(low)
+    return out
+
+
 def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     """Los detectores que añadió 0.1.0 (fase 1), cada uno por su cuenta: uno roto no deja a los demás sin ver."""
     out: list[dict] = []
     out += _quietly(lambda: _fileless(sets), [])                 # W3: memfd y ejecutables borrados
-    out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
+    out += _quietly(lambda: _who_first(_kernel_modules(sets)), [])   # W6: módulos nuevos, fuera de árbol o escondidos
     out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
     out += _quietly(lambda: modguard.sweep(config.load_config()), [])   # rc10: solo módulos firmados, rechazos
     ssh_learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base) or \
@@ -3082,6 +3095,7 @@ def _vitals_tick() -> None:
     _quietly(vitals.check_writes, None)   # M5: lo que no se pudo escribir por otra cosa que el disco lleno
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
+    _quietly(vitals.check_kubelet, None)   # rev-firmas (H3): un kubelet que sigue con el binario de antes
     from arx.modules import selfprotect
     _quietly(selfprotect.poll_stop, None)   # R7b: un SIGTERM apuntado sin el hilo que decide, decidido aquí
     for rec in vitals.take_records():

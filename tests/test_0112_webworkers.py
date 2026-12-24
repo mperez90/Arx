@@ -51,7 +51,7 @@ class Base(unittest.TestCase):
         self.patch(webworkers, "LOGIND_SESSIONS", self.sessions)
         self.patch(webworkers, "_SESSIONS_OWNER", ME)
         webroots._turn[0] = ""
-        webroots._roots_seen["at"] = None
+        webroots._roots_seen.clear()
         self.root = self.d + "/sitio"
         os.makedirs(self.root + "/wp-content/uploads")
 
@@ -281,6 +281,12 @@ class WhoWrites(Base):
         mine = ("web1", "web1.casa.es", "Web1.Casa.es.", "tienda.es", "web1.interna.es", "localhost", "::1", "fe80::1%lo")
         self.assertEqual([webworkers._this_host(h) for h in mine[:-1]], [True] * 7)
         self.assertEqual([webworkers._this_host(h) for h in ("otro.es", "web1.otra.es", "203.0.113.9", "y")], [False] * 4)
+        real, fail = webworkers.read_conf, [webworkers.HOSTS]
+        webworkers._names.clear()
+        self.patch(webworkers, "read_conf", lambda p: "" if p in fail else real(p))
+        self.assertEqual([webworkers._this_host(h) for h in ("web1", "tienda.es")], [True, False])
+        fail.clear()                                 # no se pudo leer, y no se recuerda: a la siguiente ya se sabe
+        self.assertTrue(webworkers._this_host("tienda.es"))
 
     def test_this_server_by_the_address_the_network_gives_it(self):
         self.patch(recon, "local_ips", lambda: {"10.0.0.5"})
@@ -330,6 +336,40 @@ class WhoWrites(Base):
         self.assertEqual(self.writer(unit, sftp, sshd={4244}, logged=False), "other")         # nadie ha entrado aún
         self.assertEqual(self.writer(unit, sftp, sshd={4244}, uid=1001), "other")             # lo arrancó una cuenta
         self.assertEqual(self.writer("system.slice/otra.service", sftp, sshd={4244}), "other")
+
+    def test_the_sshd_that_could_not_be_read_is_looked_at_again(self):
+        chain, exe, its = [(4243, "sshd")], [None], [None]
+        for obj, name, value in ((webworkers, "_uid", lambda pid: 0), (webworkers, "_logged_in", lambda pid: True),
+                                 (procid, "started_at", lambda pid: 1.0), (procid, "running_exe", lambda pid: exe[0]),
+                                 (procid, "protected", lambda e, pid=None, **k: its[0])):
+            self.patch(obj, name, value)
+
+        def said():
+            return webworkers._from_sshd(4242, "system.slice/ssh.service", chain)
+        self.assertEqual((said(), webworkers._sshd), (None, {}))
+        exe[0], its[0] = "/usr/sbin/sshd", "sshd"
+        self.assertEqual((said(), webworkers._sshd), ("session", {(4243, 1.0): True}))
+        webworkers._sshd.clear()
+        its[0] = None                                # se leyó, y no es él: eso sí se recuerda
+        self.assertEqual((said(), webworkers._sshd), (None, {(4243, 1.0): False}))
+
+    def test_what_the_package_manager_did_not_answer_is_asked_again(self):
+        path = self.write("vsftpd")
+        st = os.stat(path)
+        k = (path, st.st_dev, st.st_ino, st.st_ctime_ns)
+        now, answers = [100.0], [None, None, "modified"]
+        self.patch(webworkers._proofs, "clock", lambda: now[0])
+        self.patch(procid, "package_state", lambda path: answers.pop(0))
+        webworkers._judged[k] = None
+        webworkers._prove()
+        webworkers._prove()                          # aún no toca
+        self.assertEqual((webworkers._judged[k], len(answers)), (None, 2))
+        now[0] += webworkers.PROVE_AGAIN_S
+        webworkers._prove()
+        self.assertEqual((webworkers._judged[k], len(answers)), (None, 1))
+        now[0] += webworkers.PROVE_AGAIN_S
+        webworkers._prove()
+        self.assertEqual((webworkers._judged[k], answers), (False, []))
 
     def test_the_server_of_files_is_the_one_its_package_put_there(self):
         unit, exe = "system.slice/vsftpd.service", "/usr/sbin/vsftpd"
@@ -1158,6 +1198,23 @@ class ManySites(Base):
         self.patch(webroots, "NEW_PER_SWEEP_MAX", 0)
         path = self.write("wp-content/uploads/y.php")
         self.assertEqual([f["target"]["path"] for f in webroots.scan([self.root], {ME})], [path])
+
+
+    def test_the_roots_known_stay_if_they_cannot_be_read_again(self):
+        now, got = [100.0], [[self.root], OSError("no se puede leer"), [self.root, self.d]]
+
+        def read():
+            x = got.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return x
+        self.patch(webroots, "roots", read)
+        self.patch(webroots._roots_seen, "clock", lambda: now[0])
+        self.assertEqual(webroots._roots_now(), [self.root])
+        now[0] += webroots.ROOTS_TTL_S
+        self.assertEqual((webroots._roots_now(), webroots._roots_now(), len(got)), ([self.root], [self.root], 1))
+        now[0] += 5
+        self.assertEqual(webroots._roots_now(), [self.root, self.d])
 
 
 if __name__ == "__main__":
