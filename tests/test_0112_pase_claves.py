@@ -118,7 +118,9 @@ class TheTable(unittest.TestCase):
     def test_each_suborder_exactly(self):
         self.assertEqual(selfprotect.op_keys("protect-off"), ("protect.enabled",))
         self.assertIsNone(selfprotect.op_keys("protect-unlock"))
-        self.assertEqual(selfprotect.op_keys("ai-key-set-openai"), selfprotect.OP_KEYS["ai-key-set-"])
+        self.assertEqual(selfprotect.op_keys("ai-key-set-openai"),
+                         ("providers.openai", "fallback_order", "ai.models.*.openai"))   # solo lo de ese proveedor
+        self.assertEqual(selfprotect.op_keys("ai-key-set-"), ())                         # sin proveedor, nada
         self.assertIsNone(selfprotect.op_keys("gate"))                  # ninguna entrada «madre»
         self.assertIsNone(selfprotect.op_keys("gate-observe-x"))         # una exacta no vale con algo detrás
         self.assertIsNone(selfprotect.op_keys("witness-nuevo"))          # una suborden sin entrada no avala nada
@@ -148,6 +150,34 @@ class TheTable(unittest.TestCase):
         self.assertIn("gate.allow", selfprotect.config_outside_op("gate-observe", old, new))
         self.assertNotIn("gate.mode", selfprotect.config_outside_op("gate-observe", old, new))
         self.assertIn("witness.targets", selfprotect.config_outside_op("witness-deadman", old, new))
+
+
+class AProviderPassCoversOnlyThatProvider(unittest.TestCase):
+    """`ai key set kimi` no avala un providers.openai ni un modelo de openai puestos a mano antes."""
+    OLD = {"providers": {"kimi": "k1"}, "fallback_order": ["kimi"], "ai": {"models": {"triage": {"kimi": "k1"}}}}
+
+    def _out(self, op, new):
+        ch = {"lists": accounts.list_changes(self.OLD, new)}
+        return selfprotect.config_outside_op(op, self.OLD, new, ch)
+
+    def test_its_own_provider(self):
+        new = {"providers": {"kimi": "k2"}, "fallback_order": ["kimi"], "ai": {"models": {"triage": {"kimi": "k2"}}}}
+        self.assertEqual(self._out("ai-key-set-kimi", new), [])
+
+    def test_another_provider_put_by_hand_is_held(self):
+        new = {"providers": {"kimi": "k2", "openai": "gpt"}, "fallback_order": ["kimi"],
+               "ai": {"models": {"triage": {"kimi": "k2", "openai": "gpt"}}}}
+        self.assertEqual(self._out("ai-key-set-kimi", new), ["ai.models.triage.openai", "providers.openai"])
+
+    def test_and_in_the_order_only_what_the_command_added(self):
+        new = {**self.OLD, "providers": {"kimi": "k1", "openai": "gpt"}, "fallback_order": ["kimi", "openai"]}
+        self.assertEqual(self._out("ai-key-set-openai", new), [])
+        self.assertEqual(selfprotect.config_outside_op("ai-key-set-openai", self.OLD, new), ["fallback_order"])
+
+    def test_the_star_is_one_level(self):
+        self.assertTrue(selfprotect._covered("ai.models.triage.kimi", ("ai.models.*.kimi",)))
+        self.assertFalse(selfprotect._covered("ai.models.triage.openai", ("ai.models.*.kimi",)))
+        self.assertFalse(selfprotect._covered("ai.models.kimi", ("ai.models.*.kimi",)))
 
 
 class AListTakesOnlyWhatTheCommandSaidItChanges(unittest.TestCase):

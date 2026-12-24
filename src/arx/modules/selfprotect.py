@@ -978,7 +978,7 @@ WHOLE_CONFIG_OPS = ("setup", "protect-adopt")
 # clave que es una lista, además, la orden anuncia qué añade y qué quita (accounts.announce) y el gate solo lo toma si
 # el valor nuevo es lo avalado ± eso. `config set <clave> …` cubre esa clave sola. La guardiana de las pruebas recorre
 # el parser y las acciones de pase y exige que cada suborden esté aquí o en NO_CONFIG_OPS.
-_AI_KEYS = ("providers", "fallback_order", "ai.models")
+_AI_KEYS = ("providers.{arg}", "fallback_order", "ai.models.*.{arg}")   # {arg}: el proveedor de la suborden
 OP_KEYS = {
     "protect-off": ("protect.enabled",),
     "protect-modules-guard": ("modules.guard",), "protect-modules-signed": ("modules.signed_only",),
@@ -1024,16 +1024,31 @@ def _op_match(op: str, o: str) -> bool:
 
 def op_keys(op: str) -> tuple | None:
     """Lo que cubre el pase de esa suborden (la entrada exacta, o la de su forma con argumento; la más larga que case,
-    de OP_KEYS o de NO_CONFIG_OPS: «accept egress …» no es «accept <huella>»); None si no está o no escribe config."""
+    de OP_KEYS o de NO_CONFIG_OPS: «accept egress …» no es «accept <huella>»); None si no está o no escribe config. En
+    una entrada con argumento, «{arg}» es el de la suborden: «ai key set kimi» cubre providers.kimi, no otro."""
     op = str(op or "")
     for o in sorted({*OP_KEYS, *NO_CONFIG_OPS}, key=len, reverse=True):
         if _op_match(op, o):
-            return OP_KEYS.get(o) if o in OP_KEYS else None
+            if o not in OP_KEYS:
+                return None
+            arg = op[len(o):] if o.endswith("-") else ""
+            keys = OP_KEYS[o]
+            if any("{arg}" in k for k in keys) and not re.fullmatch(r"[a-z0-9_]+", arg):
+                return ()                     # sin un argumento que sea un nombre: nada
+            return tuple(k.replace("{arg}", arg) for k in keys)
     return None
 
 
 def _covered(key: str, own) -> bool:
-    return any(key == p or key.startswith(p if p.endswith(".") else p + ".") for p in own)
+    """¿La clave plana es una de las cubiertas o cuelga de ella? «*» vale por un nivel («ai.models.*.kimi»)."""
+    parts = key.split(".")
+    for p in own:
+        pat = p.rstrip(".").split(".")
+        if p.endswith(".") and len(parts) <= len(pat):
+            continue                          # «x.»: solo lo de debajo
+        if len(parts) >= len(pat) and all(a == "*" or a == b for a, b in zip(pat, parts)):
+            return True
+    return False
 
 
 def _without(items: list, drop) -> list:
