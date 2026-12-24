@@ -6800,6 +6800,7 @@ class Keeper:
                 self.retry["kdump"].failed()
         self._kdump_exes(self.mg, set(kd.exes.values()) if kd is not None else set())
         self._crash_kernel_gone()
+        self._kernel_before()
         self._window_kernel()
 
     def _crash_kernel_gone(self) -> None:
@@ -6887,6 +6888,19 @@ class Keeper:
         if a.get("window") == "other" and not self.__dict__.get("mod_window"):
             out["window"] = "none"
         return out
+
+    def _kernel_before(self) -> None:
+        """Una vez, al empezar a mirar: un kernel para kexec que ya estaba cargado se dice (lo que se carga después pasa
+        por el núcleo, con quien lo hizo)."""
+        from arx.modules import modguard
+        if self.__dict__.get("kexec_looked"):
+            return
+        there = modguard._first_line(modguard.KEXEC_LOADED) == "1" and not self.__dict__.get("kexec_open")
+        if there and shutting_down() is not False:
+            return                          # el que carga el propio apagado; si se cancela, se mira entonces
+        self.kexec_looked = True
+        if there:
+            self._event("self_kexec_left", before=True)
 
     def _window_kernel(self) -> None:
         """Al cerrarse la ventana de módulos: un kernel para kexec cargado en ella no se queda preparado (lo descarga el
@@ -12534,6 +12548,11 @@ def _kdump_event_finding(e: dict) -> dict:
                 "why": tr("what runs if the server panics may not be what Arx checked. Load it again:  arx protect modules "
                           "unlock --minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)"),
                 "fp_key": f"kernel_code_kdump|swapped|{at}"}
+    if e.get("before"):
+        return {"sev": "high", "kind": "kernel_code_load", "target": {},
+                "detail": tr("a kernel for kexec was already loaded when Arx's gate started: Arx did not see who loaded it"),
+                "why": tr("systemctl kexec would restart the server with it; to drop it:  kexec -u"),
+                "fp_key": f"kernel_code_window|before|{at}"}
     if e.get("keep"):
         return {"sev": "med", "kind": "kernel_code_load", "target": {},
                 "detail": tr("the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)"),

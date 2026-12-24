@@ -1424,6 +1424,33 @@ class Keeper(Case):
         k._window_kernel()
         self.assertTrue(k.kexec_open)
 
+    def test_one_that_was_there_when_the_gate_started(self):
+        def look(k, loaded, down=False):
+            with mock.patch.object(m, "_first_line", lambda p: loaded if p == m.KEXEC_LOADED else "0"), \
+                    mock.patch.object(selfprotect, "shutting_down", lambda: down):
+                k._kernel_before()
+            return [(e["action"], e.get("before")) for e in k.events]
+        told = [("self_kexec_left", True)]
+        k = self.keeper()
+        self.assertEqual((look(k, "1"), look(k, "1")), (told, told))                # una vez
+        k = self.keeper()
+        self.assertEqual((look(k, "0"), look(k, "1")), ([], []))                    # el de después lo cuenta el núcleo
+        for down in (True, None):
+            k = self.keeper()
+            self.assertEqual((look(k, "1", down), look(k, "1")), ([], told))        # si el apagado se cancela, entonces
+        self.assertEqual(look(self.keeper(kexec_open=True), "1"), [])               # en su ventana: _window_kernel
+        f, ran = self.left(before=True, still="1")
+        self.assertEqual((ran, f["sev"], f["kind"]), (False, "high", "kernel_code_load"))
+        self.assertIn("ya había un núcleo para kexec cargado", f["detail"])
+        self.assertIn("kexec -u", f["why"])
+
+    def test_it_is_looked_at_with_the_rest(self):
+        k = self.keeper(mg=mock.Mock(kdump_ready=False, exe_keys=set()), retry={"kdump": selfprotect.Backoff()})
+        with mock.patch.object(m, "_first_line", lambda p: "1" if p == m.KEXEC_LOADED else "0"), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: False):
+            k._sync_kdump("enforce", True)
+        self.assertEqual([e["action"] for e in k.events], ["self_kexec_left"])
+
     def left(self, unload=True, still="0", at=None, window=0, **kw):
         ran = []
         with mock.patch.object(kd, "unload_kexec", lambda: ran.append(1) or unload), \

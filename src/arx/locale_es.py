@@ -3767,6 +3767,8 @@ ES = {
         "unlock --minutes 10  y después systemctl restart kdump (kdump-tools en Debian y Ubuntu)",
     "the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)":
         "la ventana se cerró y un núcleo para kexec sigue cargado, como pediste (--keep-kexec)",
+    "a kernel for kexec was already loaded when Arx's gate started: Arx did not see who loaded it":
+        "ya había un núcleo para kexec cargado cuando arrancó el gate de Arx: Arx no vio quién lo cargó",
     "systemctl kexec restarts the server with it; to drop it:  kexec -u":
         "systemctl kexec reinicia el servidor con él; para descargarlo:  kexec -u",
     "the window closed with a kernel for kexec still loaded: Arx unloaded it":
