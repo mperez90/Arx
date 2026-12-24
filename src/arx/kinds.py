@@ -382,7 +382,7 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked", "adopted_while_maturing", "arx_uninstalled", "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

@@ -942,7 +942,10 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
                         **({"wkey": wkey} if wkey else {}),
                         **({"console": True} if resp.get("console") is True else {})})
         w["targets"] = targets
-        config.save_config(cfg)
+        from arx.modules import config_cli
+        ok, why = config_cli.official_save(cfg, "witness add", asked=True)   # la cuenta la pidió witness_cli
+    if not ok:
+        return {"ok": False, "error": why}
     a = body["anchor"]
     try:
         size = os.stat(_log_path()).st_size
@@ -993,7 +996,10 @@ def remove(which: str) -> bool:
         if not gone:
             return False
         cfg.setdefault("witness", {})["targets"] = keep
-        config.save_config(cfg)
+        from arx.modules import config_cli
+        ok, _why = config_cli.official_save(cfg, "witness remove", asked=True)   # la cuenta la pidió witness_cli
+    if not ok:
+        return False
     sec = _signing_key()
     for t in gone:
         try:

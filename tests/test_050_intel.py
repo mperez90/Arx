@@ -213,7 +213,10 @@ class Cli(Base):
 
     def test_key_then_report_needs_the_warning_and_the_word(self):
         config.save_config({"auth_word": config.hash_word("palabra")})
-        rc, out = self.run_cli("intel", "abuseipdb", "--key-stdin", stdin=KEY + "\n")
+        rc, out = self.run_cli("intel", "abuseipdb", "--key-stdin", stdin=KEY + "\n", word="mal")
+        self.assertEqual(rc, 1)
+        self.assertNotIn(intel.SECRET, config.load_secrets())          # rechazado: la clave tampoco se guarda
+        rc, out = self.run_cli("intel", "abuseipdb", "--key-stdin", stdin=KEY + "\n", word="palabra")
         self.assertEqual(rc, 0, out)
         self.assertEqual(config.load_secrets()[intel.SECRET], KEY)
         self.assertNotIn(KEY, config.config_path().read_text())
@@ -225,14 +228,18 @@ class Cli(Base):
         rc, out = self.run_cli("intel", "abuseipdb", "--report", "on", word="palabra")
         self.assertEqual(rc, 0, out)
         self.assertTrue(intel.settings()["report"])
-        rc, _ = self.run_cli("intel", "abuseipdb", "--report", "off")
+        rc, _ = self.run_cli("intel", "abuseipdb", "--report", "off", word="palabra")
         self.assertFalse(intel.settings()["report"])
 
     def test_bad_key_and_off(self):
         rc, out = self.run_cli("intel", "abuseipdb", "--key-stdin", stdin="short\n")
         self.assertEqual(rc, 1)
         self.with_key()
-        rc, _ = self.run_cli("intel", "abuseipdb", "--off")
+        config.save_config({"auth_word": config.hash_word("palabra"), "intel": {"abuseipdb": {"report": True}}})
+        rc, _ = self.run_cli("intel", "abuseipdb", "--off", word="mal")
+        self.assertEqual(rc, 1)
+        self.assertIn(intel.SECRET, config.load_secrets())             # rechazado: nada se olvida
+        rc, _ = self.run_cli("intel", "abuseipdb", "--off", word="palabra")
         self.assertEqual(rc, 0)
         self.assertNotIn(intel.SECRET, config.load_secrets())
         rc, out = self.run_cli("intel")

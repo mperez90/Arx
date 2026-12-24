@@ -977,7 +977,11 @@ def cli(args: list[str]) -> int:
             return 1
         disk = config.load_config_disk() or {}
         disk.setdefault("network", {})["participate"] = cmd == "join"
-        config.save_config(disk)
+        from arx.modules import config_cli
+        ok, why = config_cli.official_save(disk, f"network {cmd}")
+        if not ok:
+            print("⛔ " + why)
+            return 1
         cfg = config.load_config() or {}
         if cmd == "join":
             from arx.ai import peerreview
