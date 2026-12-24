@@ -1864,6 +1864,99 @@ def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
 _identity_seen: dict = {}
 
 
+# gate-vuelve (3): el gate que se paró con la ventana de una cuenta vuelve cuando la ventana se cierra
+WINDOW_STOP_FILE = "gate-window-stop.json"
+
+
+def _window_stop_path():
+    d = config.run_dir()
+    return None if d is None else d / WINDOW_STOP_FILE
+
+
+def mark_window_stop(account, until: float, b_until: float) -> bool:
+    """El gate, al irse con la ventana: a quién era, hasta cuándo (en hora y en el reloj del arranque, que no salta) y de
+    qué arranque. Lo leen el gate que vuelve, el guardián y arx-revive."""
+    p = _window_stop_path()
+    if p is None:
+        return False
+    try:
+        config.write_file(p, json.dumps({"account": account, "until": float(until), "b_until": float(b_until),
+                                         "boot": _boot_id()}))
+        return True
+    except (OSError, TypeError, ValueError) as _err:
+        vitals.swallowed("selfprotect.mark_window_stop", _err)
+        return False
+
+
+def window_stop() -> dict | None:
+    """La marca de un gate parado con la ventana, si es de este arranque (si no, se borra)."""
+    p = _window_stop_path()
+    if p is None:
+        return None
+    try:
+        st = os.lstat(p)
+        if st.st_mode & 0o170000 != 0o100000 or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+            return None
+        got = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(got, dict) or got.get("boot") != _boot_id() or \
+            not isinstance(got.get("b_until"), (int, float)) or isinstance(got.get("b_until"), bool):
+        clear_window_stop()
+        return None
+    return got
+
+
+def window_stop_due(mark: dict | None = None) -> bool:
+    """¿Se cerró ya la ventana con la que se paró el gate?"""
+    from arx.modules import opwrites
+    mark = window_stop() if mark is None else mark
+    return bool(mark) and opwrites.boot_now() >= float(mark["b_until"])
+
+
+def clear_window_stop() -> None:
+    p = _window_stop_path()
+    if p is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(p)
+
+
+def window_stop_event(keeper) -> dict:
+    """El gate se va con la ventana de una cuenta: la marca y su evento («gate parado con la ventana de X»)."""
+    from arx.modules import opwrites
+    now, nb = time.time(), opwrites.boot_now()
+    live = [w for w in (getattr(keeper, "windows", None) or [])
+            if isinstance(w, dict) and float(w.get("b_until") or 0) > nb]
+    w = live[-1] if live else None
+    until = float(w["until"]) if w else float(getattr(keeper, "unlocked_until", 0.0) or now)
+    b_until = float(w["b_until"]) if w and isinstance(w.get("b_until"), (int, float)) else nb + max(0.0, until - now)
+    account = (w or {}).get("account")
+    mark_window_stop(account, until, b_until)
+    return {"at": now, "action": "self_gate_window_stop", "account": account, "until": until}
+
+
+def window_return_event() -> dict | None:
+    """El gate que arranca: si se paró con la ventana, la marca ya no vale, y se dice si volvió al cerrarse o antes."""
+    mark = window_stop()
+    if mark is None:
+        return None
+    due = window_stop_due(mark)
+    clear_window_stop()
+    return {"at": time.time(), "action": "self_gate_window_back", "account": mark.get("account"),
+            "until": mark.get("until"), "closed": due}
+
+
+def window_return(start=None) -> bool:
+    """El guardián, en cada barrido: el gate parado con una ventana que ya se cerró, de vuelta. True si lo pidió."""
+    from arx import sdbus
+    if not window_stop_due():
+        return False
+    state = (_systemd_show("arx-gate.service", ("ActiveState",)) or {}).get("ActiveState")
+    if state not in ("inactive", "failed"):
+        return False
+    return bool((start or sdbus.start_unit)("arx-gate.service"))
+
+
 def self_identity_findings(env=None) -> list[dict]:
     """En cada barrido del guardián que corre como servicio (N1, N2): ¿systemd dice que el proceso principal de
     arx.service es él? ¿sigue en su cgroup? Si no, crítico (una vez por valor)."""
@@ -1901,6 +1994,8 @@ def self_identity_findings(env=None) -> list[dict]:
                         "fp_key": f"self_tamper|cgroup|{cg}"})
     else:
         _identity_seen.pop("cgroup", None)
+    with contextlib.suppress(Exception):
+        window_return()                   # gate-vuelve (3): la ventana con la que se paró el gate se cerró
     return out
 
 
@@ -11083,6 +11178,22 @@ def findings(events: list[dict]) -> list[dict]:
                                      "it", why=e.get("why") or "?"),
                         "why": tr("only Arx creates those sets; look at who made it:  ls -l /sys/fs/bpf"),
                         "fp_key": f"self_tamper|set_not_arx|{e.get('path')}"})
+        elif a == "self_gate_window_stop":   # gate-vuelve (3)
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("Arx's gate was stopped with the window of {account}: it comes back when the "
+                                     "window closes ({t} UTC)", account=e.get("account") or "?",
+                                     t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
+                        "why": tr("an account's window lets Arx be stopped for that while; to stop it for good:  "
+                                  "arx protect off"),
+                        "fp_key": f"self_tamper|window_stop|{int(float(e.get('at') or 0))}"})
+        elif a == "self_gate_window_back":   # gate-vuelve (3)
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("Arx's gate came back when the window of {account} closed",
+                                     account=e.get("account") or "?") if e.get("closed") else
+                        tr("Arx's gate was started again before the window of {account} closed",
+                           account=e.get("account") or "?"),
+                        "why": tr("a stop with an account's window lasts as long as the window"),
+                        "fp_key": f"self_tamper|window_back|{int(float(e.get('at') or 0))}"})
         elif a == "self_set_orphan":   # lab14 / rev-gatepin8 (G3): lo que dejó un Arx anterior sin fichero de secretos
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("a set left by a previous Arx whose processes are gone ({sets}): there is no secrets "

@@ -1,6 +1,18 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "Arx's gate was stopped with the window of {account}: it comes back when the window closes ({t} UTC)":
+        "el gate de Arx se paró con la ventana de {account}: vuelve cuando se cierre ({t} UTC)",
+    "an account's window lets Arx be stopped for that while; to stop it for good:  arx protect off":
+        "la ventana de una cuenta deja parar a Arx durante ese rato; para pararlo del todo:  arx protect off",
+    "Arx's gate came back when the window of {account} closed":
+        "el gate de Arx volvió al cerrarse la ventana de {account}",
+    "Arx's gate was started again before the window of {account} closed":
+        "el gate de Arx se volvió a arrancar antes de que se cerrara la ventana de {account}",
+    "a stop with an account's window lasts as long as the window":
+        "una parada con la ventana de una cuenta dura lo que dura la ventana",
+    "whether arx-revive has to start Arx again (systemd runs it)":
+        "si arx-revive tiene que volver a arrancar Arx (lo lanza systemd)",
     "during a shutdown, systemd tried {n} time(s) to freeze, kill or limit Arx through its cgroup; the kernel held it, "
     "and Arx stays until the end":
         "durante un apagado, systemd intentó {n} vez/veces congelar, matar o limitar a Arx por su cgroup; el núcleo lo "

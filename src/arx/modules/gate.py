@@ -3401,6 +3401,10 @@ def run_service(cfg: dict | None = None) -> int:
     other = selfprotect.other_gate()
     if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo
         return _gate_taken(other)
+    with contextlib.suppress(Exception):    # gate-vuelve (3): volvió tras una parada con la ventana
+        back = selfprotect.window_return_event()
+        if back is not None:
+            _append_events([back])
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,
     # nada se escribe en ellos por ningún camino): config.enforce_rest
@@ -3653,6 +3657,9 @@ def run_service(cfg: dict | None = None) -> int:
                 reason = keeper._exit_reason()
                 if reason == "package" and keeper.last_out():
                     reason = "alone"
+            if reason == "window":      # gate-vuelve (3): se va con la ventana; vuelve cuando se cierre
+                with contextlib.suppress(Exception):
+                    _append_events([selfprotect.window_stop_event(keeper)])
         # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
         # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
         # registro de este gate se quedaba, ya muerto, como único titular del conjunto

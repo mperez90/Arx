@@ -925,7 +925,7 @@ class TheReviveTimer(unittest.TestCase):
         text = service.revive_unit_text().splitlines()
         cond = [x for x in text if x.startswith("ExecCondition=")]
         self.assertEqual(len(cond), 1)
-        self.assertTrue(cond[0].endswith("is-failed -q arx.service arx-gate.service"))
+        self.assertTrue(cond[0].endswith(" service revive-due"))       # en fallo, o la ventana de la parada cerrada
         starts = [x.split("=", 1)[1] for x in text if x.startswith("ExecStart=")]
         self.assertEqual([x.lstrip("-").split()[1:] for x in (starts[0], starts[1], starts[3])],
                          [["reset-failed", "arx-gate.service"], ["reset-failed", "arx.service"],

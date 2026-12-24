@@ -61,5 +61,64 @@ class WhatSystemdDoesInAShutdown(unittest.TestCase):
         self.assertTrue(k._in_shutdown())
 
 
+class AStopWithTheWindowLastsAsLongAsTheWindow(unittest.TestCase):
+    def setUp(self):
+        import tempfile, shutil
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": self.d})
+        p.start()
+        self.addCleanup(p.stop)
+        self.clock = [1000.0]
+        from arx.modules import opwrites
+        for obj, name, fn in ((opwrites, "boot_now", lambda: self.clock[0]),
+                              (selfprotect, "_boot_id", lambda: "b1")):
+            p = mock.patch.object(obj, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def keeper(self):
+        return SimpleNamespace(windows=[{"account": "ana", "until": time.time() + 180, "b_until": 1180.0}],
+                               unlocked_until=time.time() + 180)
+
+    def test_said_when_it_stops_and_when_it_comes_back(self):
+        ev = selfprotect.window_stop_event(self.keeper())
+        self.assertEqual((ev["action"], ev["account"]), ("self_gate_window_stop", "ana"))
+        self.assertIn("vuelve cuando se cierre", selfprotect.findings([ev])[0]["detail"])
+        self.assertFalse(selfprotect.window_stop_due())
+        self.clock[0] = 1181.0
+        self.assertTrue(selfprotect.window_stop_due())
+        back = selfprotect.window_return_event()
+        self.assertEqual((back["action"], back["closed"]), ("self_gate_window_back", True))
+        self.assertIn("volvió al cerrarse la ventana de ana", selfprotect.findings([back])[0]["detail"])
+        self.assertIsNone(selfprotect.window_stop())                # la marca ya no vale
+
+    def test_started_again_inside_the_window_is_said_too(self):
+        selfprotect.window_stop_event(self.keeper())
+        back = selfprotect.window_return_event()
+        self.assertFalse(back["closed"])
+        self.assertIn("antes de que se cerrara", selfprotect.findings([back])[0]["detail"])
+
+    def test_a_mark_of_another_boot_is_not_this_ones(self):
+        selfprotect.window_stop_event(self.keeper())
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "b2"):
+            self.assertIsNone(selfprotect.window_stop())
+
+    def test_the_guard_and_revive_bring_it_back_when_it_closes(self):
+        from arx.modules import service
+        selfprotect.window_stop_event(self.keeper())
+        started = []
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "inactive"}):
+            self.assertFalse(selfprotect.window_return(start=started.append))
+            self.assertEqual(service.revive_due(run=lambda argv: 1), 1)
+            self.clock[0] = 1200.0
+            self.assertTrue(selfprotect.window_return(start=lambda u: started.append(u) or True))
+            self.assertEqual(service.revive_due(run=lambda argv: 1), 0)
+        self.assertEqual(started, ["arx-gate.service"])
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "active"}):
+            self.assertFalse(selfprotect.window_return(start=lambda u: self.fail("ya está")))
+        self.assertEqual(service.revive_due(run=lambda argv: 0), 0)       # en fallo, como siempre
+
+
 if __name__ == "__main__":
     unittest.main()

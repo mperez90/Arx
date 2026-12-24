@@ -355,7 +355,8 @@ LogLevelMax=notice
 SyslogLevel=warning
 # The guard and the gate (the gate may not be installed: its lines may fail without stopping the rest). A second gate
 # leaves by itself, as a success, if one that refused its stop still holds the socket.
-ExecCondition={systemctl} is-failed -q arx.service arx-gate.service
+# Also once the window an account stopped the gate with has closed (it comes back then).
+ExecCondition={exec_start or _default_exec()} service revive-due
 # A unit of Arx left empty or cut short (the disk filled up while it was written) does not start: it is written again.
 ExecStartPre=-{exec_start or _default_exec()} service mend
 ExecStart=-{systemctl} reset-failed arx-gate.service
@@ -363,6 +364,24 @@ ExecStart={systemctl} reset-failed arx.service
 ExecStart=-{systemctl} start arx-gate.service
 ExecStart={systemctl} start arx.service
 """
+
+
+def revive_due(run=None) -> int:
+    """ExecCondition de arx-revive: 0 (reanimar) si el guardián o el gate quedaron en fallo, o si el gate se paró con la
+    ventana de una cuenta y la ventana ya se cerró (gate-vuelve, 3); 1 (no hace falta) si no. Una parada hecha a mano con
+    una cuenta dura lo que su ventana; la de arx protect off, para siempre."""
+    from arx.modules import selfprotect
+    systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
+    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=10).returncode)
+    try:
+        if run([systemctl, "is-failed", "-q", "arx.service", "arx-gate.service"]) == 0:
+            return 0
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    try:
+        return 0 if selfprotect.window_stop_due() else 1
+    except Exception:  # noqa: BLE001 - sin poder leer la marca, como antes
+        return 1
 
 
 def revive_timer_text() -> str:
@@ -1753,6 +1772,8 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
     if action in ("stopped", "down"):
         _rest_if_away()
         return stopped() if action == "stopped" else down()
+    if action == "revive-due":
+        return revive_due()
     if action == "shutdown-check":
         shutdown_stop_check()
         return 0
