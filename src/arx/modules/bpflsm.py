@@ -1319,10 +1319,11 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
              "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
-             "ioctl32": "bpf_lsm_file_ioctl_compat", "bpf": "bpf_lsm_bpf", "prog": "bpf_lsm_bpf_prog"}
+             "ioctl32": "bpf_lsm_file_ioctl_compat", "bpf": "bpf_lsm_bpf", "prog": "bpf_lsm_bpf_prog",
+             "sigio": "bpf_lsm_file_send_sigiotask", "limit": "bpf_lsm_task_setrlimit"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
-             "l_ioctl32", "l_bpf", "l_prog")
+             "l_ioctl32", "l_bpf", "l_prog", "l_sigio", "l_limit")
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1333,16 +1334,18 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
 # (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
 # file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl; SYSCTL_SCHEMA = l_bpf, l_prog y los mapas `knobs` y
-# `judged` (sysctlguard). Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
+# `judged` (sysctlguard); PROC_SCHEMA = l_sigio y l_limit (procguard). Un gate que adopta uno de esquema menor pone sus
+# programas encima (upgrade_programs)
 SYSCTL_SCHEMA = 6
-SET_SCHEMA = SYSCTL_SCHEMA
+PROC_SCHEMA = SYSCTL_SCHEMA + 1
+SET_SCHEMA = PROC_SCHEMA
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
 # si un núcleo no los acepta, el conjunto se crea igual (sin la guarda del relevo; sin la de ioctl y bloqueos, el relevo no
 # da el reto y no atiende cuentas)
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog")
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32", "bpf", "prog", "sigio", "limit")
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -2114,6 +2117,46 @@ def sec_prog_program(off: dict, m: dict) -> bytes:
         add_imm(3, -88), mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE), ("ja", "allow")])
 
 
+def sec_sigio_program(off: dict, m: dict) -> bytes:
+    """file_send_sigiotask(task, fown, sig): una señal por E/S al relevo registrado, negada salvo las inofensivas, la
+    haga llegar quien la haga llegar (quien corre es quien hizo la E/S: se apunta sin autor)."""
+    from arx.modules import procguard
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(7, 6, 16),                       # la señal; 0 = SIGIO
+        *[("jeq_imm", 7, sig, "allow") for sig in procguard.HARMLESS_IO],
+        ldx_dw(1, 6, 0),
+        ldx_w(8, 1, off["tgid"]),
+        stx_w(10, 8, -16), st_w(10, -12, ROLE_RELAY),
+        ldx_dw(2, 1, off["group_leader"]),
+        ldx_dw(3, 2, off["start"]),
+        div_imm(3, NSEC_PER_TICK),
+        stx_dw(10, 3, -8),
+        ld_map_fd(1, m["who"]), mov_reg(2, 10), add_imm(2, -16),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        lsh_imm(7, 32), or_reg(8, 7),          # el destino y, arriba, la señal
+        mov_imm(7, procguard.SIGIO_MARK),
+        st_w(10, -16, 0),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def sec_limit_program(off: dict, m: dict) -> bytes:
+    """task_setrlimit(task, …): los límites del relevo registrado los cambian él, los demás procesos de Arx y pid 1."""
+    from arx.modules import procguard
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),
+        *_sec_target_relay(off, m["who"], 1, "allow"),
+        ("jeq_imm", 0, 1, "allow"),            # pid 1
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        mov_imm(1, procguard.LIMITS["rlimit"]), lsh_imm(1, 32), or_reg(8, 1),
+        mov_imm(7, procguard.LIMIT_MARK),
+        *_sec_tail(m["tries"]),
+    ])
+
+
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
@@ -2126,7 +2169,9 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("lock", "l_lock", sec_open_program, b"arx_sec_lock"),
                 ("ioctl32", "l_ioctl32", sec_open_program, b"arx_sec_ioctl32"),
                 ("bpf", "l_bpf", sec_bpf_program, b"arx_sec_bpf"),
-                ("prog", "l_prog", sec_prog_program, b"arx_sec_prog"))
+                ("prog", "l_prog", sec_prog_program, b"arx_sec_prog"),
+                ("sigio", "l_sigio", sec_sigio_program, b"arx_sec_sigio"),
+                ("limit", "l_limit", sec_limit_program, b"arx_sec_limit"))
 
 
 def old_builds(link: str) -> tuple:
@@ -2197,8 +2242,10 @@ class SelfGuard:
     y lee los intentos."""
 
     def __init__(self, btf_path: str = BTF_PATH):
+        from arx.modules import procguard
         with open(btf_path, "rb") as f:
-            self.off = self_offsets(BTF(f.read()))
+            btf = BTF(f.read())
+        self.off = self_offsets(btf)
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         self.fds: list[int] = []
@@ -2291,6 +2338,7 @@ class SelfGuard:
                     self.setattr_guarded = True
                 except BpfError:
                     self.setattr_guarded = False
+            self.procguard = procguard.ProcGuard(self, btf)
         except BaseException:
             self.close()
             raise

@@ -1276,6 +1276,24 @@ def check_valuable(c: dict) -> dict:
     return _check("valuable", OK, "; ".join(parts))
 
 
+def check_process_guard(c: dict) -> dict:
+    """Los programas de procguard (señales por E/S, límites, /proc, ficheros del núcleo), según el gate."""
+    from arx.modules import procguard, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("process_guard", OK, tr("not checked: the gate does not answer (see the service check)"))
+    if st.get("procguard") is None:
+        return _check("process_guard", OK, tr("self-protection in the kernel is not in use here (arx protect status)"))
+    bad = procguard.problems(st)
+    if bad:
+        return _check("process_guard", WARN,
+                      tr("{n} kernel hook(s) that guard Arx's processes are not in use: {names}", n=len(bad),
+                         names="; ".join(f"{hook} ({why})" for hook, why in bad)),
+                      tr("send this report (arx doctor --json); the rest of the self-protection keeps working"))
+    return _check("process_guard", OK, tr("the kernel keeps the limits, the priority and the /proc files of Arx's "
+                                          "processes, and the signals that files send"))
+
+
 def check_log_anchor(c: dict) -> dict:
     """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
     from arx.modules import extanchor
@@ -1423,8 +1441,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("valuable", check_valuable),
-          ("own_sockets", check_own_sockets),
+          ("tpm", check_tpm), ("switches", check_kernel_switches), ("process_guard", check_process_guard),
+          ("kshield", check_kshield), ("valuable", check_valuable), ("own_sockets", check_own_sockets),
           ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 

@@ -3052,8 +3052,8 @@ _stray_signals: collections.deque = collections.deque(maxlen=32)
 
 
 def _stray_signal(signum, _frame) -> None:
-    """SIGHUP o SIGINT al guardián del servicio: nadie de Arx los manda y systemd da por limpia la salida que causan (así
-    pasaría por una parada ordenada). No se sale. Solo se apunta (un manejador corre entre dos instrucciones del hilo
+    """SIGHUP, SIGINT o SIGIO al guardián del servicio: nadie de Arx los manda y systemd da por limpia la salida que causan
+    los dos primeros (así pasaría por una parada ordenada). No se sale. Solo se apunta (un manejador corre entre dos instrucciones del hilo
     principal: ni cerrojos ni E/S aquí, que ese hilo puede tenerlos tomados); lo dice la vuelta siguiente."""
     _stray_signals.append(signum)
 
@@ -3076,7 +3076,7 @@ def _drain_stray_signals() -> None:
 
 def _ignore_stray_signals() -> None:
     import signal as _signal
-    for sig in (_signal.SIGHUP, _signal.SIGINT):
+    for sig in (_signal.SIGHUP, _signal.SIGINT, _signal.SIGIO):
         _signal.signal(sig, _stray_signal)
 
 

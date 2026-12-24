@@ -23,7 +23,7 @@ class VM:
         self.mem: dict[int, int] = {}
         self.maps, self.pid, self.now, self.name, self.value = maps, pid, now, name, value
         self.comm, self.uid, self.task, self.tid = comm, uid, task, pid if tid is None else tid
-        self.heap, self.live = 0x800000, {}
+        self.heap, self.live, self.regs = 0x800000, {}, 0
         self.calls: list[int] = []
         self.unreadable: set[int] = set()                   # direcciones que probe_read_kernel no puede leer
 
@@ -114,6 +114,10 @@ class VM:
             return 0
         if fn in (35, 158):
             return self.task
+        if fn == 175:                                       # task_pt_regs
+            return self.regs
+        if fn == 113 and r[3] < 0x1000:                     # una dirección que no se puede leer
+            return -14
         if fn == 113:                                       # probe_read_kernel
             if r[3] in self.unreadable:
                 return -14

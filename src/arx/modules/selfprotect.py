@@ -3155,6 +3155,13 @@ def scrub_totp(held: dict | None) -> list[str]:
     return gone
 
 
+def _only_noted(sg, a: dict) -> bool:
+    """¿Ese intento es de los que el núcleo apunta sin negarlos (procguard.KERNEL_FILES)?"""
+    from arx.modules import procguard
+    guard = getattr(sg, "procguard", None)
+    return a["sig"] == procguard.KFILE_MARK and guard is not None and not guard.denies(int(a["target"] or 0))
+
+
 def _sysctl_guard(keeper):
     """El programa de sysctl del gate (sysctlguard.SysctlGuard), o None fuera de él."""
     return getattr(getattr(keeper, "fg", None), "cg", None)
@@ -5284,6 +5291,7 @@ class Keeper:
             with section("keeper.cgfiles"):
                 self._sync_cgfiles(procs)
                 self._sync_arx_files()
+                self._sync_host()
                 if getattr(self.sg, "tpm_guarded", False):
                     self._sync_tpm(procs)   # revisión de L3 (R6, T1): el TPM, para Arx y sus usuarios legítimos
             with section("keeper.allow_systemd"):
@@ -5458,6 +5466,31 @@ class Keeper:
         TPM). Sin nada sellado, lo más estricto."""
         good = ((getattr(self, "sealed", None) or {}).get("photos") or {}).get("config")
         return bool(_enforced(good).get(key)) if isinstance(good, dict) else True
+
+    def _sync_host(self) -> None:
+        """Lo propio de este servidor que cambia qué se niega (procguard.HostBase): sus servicios de alta disponibilidad,
+        de la base sellada con el estado del gate, y los que retiran páginas de memoria con errores."""
+        from arx.modules import procguard
+        guard = getattr(self.sg, "procguard", None)
+        if guard is None:
+            return
+        host = self.__dict__.setdefault("_host", procguard.HostBase())
+        now, window = time.monotonic(), self.unlocked_until > time.time()
+        if not host.due(now, window):
+            return
+        trusted = bool(getattr(self, "_seal_ready", False)) and getattr(self, "_auth_recheck", None) is None \
+            and not getattr(self, "_state_unverified", False)
+        had = self.auth.get("host")
+        base, passing, added = host.look(had, now, window, trusted)      # sin cerrojos: pregunta a systemd y a los paquetes
+        if base != had:
+            with self.state_lock:
+                self.auth["host"] = base
+                self._persist_auth()
+        if added:
+            self._event("self_host_ha", added=added, later=had is not None)
+        guard.guard_kernel_files(sysrq_allowed=passing)
+        keys, _known = procguard.memory_daemons()
+        guard.allow_daemons(keys)
 
     def _sync_tpm(self, procs: dict) -> None:
         """T1: los dispositivos del TPM (con «estricto» o no) y los ejecutables que pasan si los lanza PID 1: cada
@@ -6739,7 +6772,8 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
-                            **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {})})
+                            **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
+                            **({"noted": True} if _only_noted(self.sg, a) else {})})
             out += _tries_full(self.sg)
         if (cg := _sysctl_guard(self)) is not None:      # los de antes de tener conjunto
             out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
@@ -7389,6 +7423,8 @@ class Keeper:
                      "switches": self.fg.status() if getattr(self, "fg", None) is not None else None,
                      "sysctl": cg.status() if (cg := _sysctl_guard(self)) is not None else None,
                      "runs": self.runs.status() if self.sg is not None else None,
+                     "procguard": {**guard.status(), "ha": (self.auth.get("host") or {}).get("ha") or []}
+                     if (guard := getattr(self.sg, "procguard", None)) is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "kernel_reads": self._unread(),
@@ -7616,6 +7652,7 @@ class Keeper:
         (revisión 0.1.2: un reinicio no deja reutilizar un código ni borra una espera). `in_file`: las cuentas de
         accounts.json, por los fallos que lleven si este gate no tiene estado de antes."""
         from arx import accounts, throttle, totp, tpmseal
+        from arx.modules import procguard
         # lo que hay en disco es lo que este gate leyó y juzgó (state_open): mientras no pueda escribirlo (el sello no
         # se puede hacer aún: U2, o el TPM no contesta), watch_auth_file lo compara con esto, no con nada.
         # rev-gatepin15 (Q4): el contenido y su huella, de los mismos bytes (dos lecturas dejaban pasar un cambio entre
@@ -7741,6 +7778,8 @@ class Keeper:
             # un estado que se comprueba (si la comprobación llega después: _recheck_auth, _take_keys_loose)
             keep = ("held", "witness", "node", "x25519") + (() if unverifiable else KEYS_LOOSE)
             self.auth["keys"] = {k: v for k, v in d["keys"].items() if k in keep}
+        if not unverifiable and (host := procguard.clean_base(d.get("host"))) is not None:
+            self.auth["host"] = host
         # tmpleak4: las llaves que aún tienen que reaprender su contador (de un arranque que no pudo recuperarlo); solo
         # endurece, así que vale también de un estado que no se puede comprobar
         rl = d.get("sk_relearn")
@@ -7900,6 +7939,7 @@ class Keeper:
             return
         self._auth_recheck_at = now
         from arx import throttle, tpmseal
+        from arx.modules import procguard
         if raw:
             verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
         else:
@@ -7963,6 +8003,8 @@ class Keeper:
             if isinstance(d.get("unit_limits"), dict) and not self.auth.get("unit_limits"):
                 self._take_unit_limits(d["unit_limits"])   # los topes aceptados, comprobados ahora
             self._take_keys_loose(d.get("keys"))   # gatesign: lo de las llaves que afloja, comprobado ahora
+            if not self.auth.get("host") and (host := procguard.clean_base(d.get("host"))) is not None:
+                self.auth["host"] = host
             # A1: lo del disco frente a lo sellado ya comprobado (las cuentas incluidas); después, los secretos de
             # esas cuentas frente a las huellas (U1: _totp_check y, abajo, _totp_settle)
             self._after_waiting(verdict, d, now)
@@ -8528,7 +8570,8 @@ class Keeper:
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {}),
                 **({"first_counter": self.auth["first_counter"]} if self.auth.get("first_counter") else {}),
                 # 0.1.2 (gatesign): que tiene las llaves que firman, y sus públicas
-                **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {})}
+                **({"keys": self.auth["keys"]} if isinstance(self.auth.get("keys"), dict) else {}),
+                **({"host": self.auth["host"]} if isinstance(self.auth.get("host"), dict) else {})}
 
     def _auth_digest(self) -> str | None:
         """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola)."""
@@ -12186,7 +12229,7 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
-    from arx.modules import secretreads
+    from arx.modules import procguard, secretreads
     out = []
     for e in events:
         a = e.get("action")
@@ -12294,6 +12337,10 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_denied" and e.get("sig") in (241, 244, 245):
             from arx.modules import sysctlguard
             out.append(sysctlguard.denied_finding(e))
+        elif a == "self_denied" and e.get("sig") in procguard.MARKS:
+            out.append(procguard.denied_finding(e))
+        elif a == "self_host_ha":
+            out.append(procguard.learned_finding(e))
         elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("use the TPM that seals Arx's state") if e.get("sig") == 252 \
@@ -13482,9 +13529,9 @@ def run(args) -> int:
         print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))
         print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
-        from arx.modules import ftguard
+        from arx.modules import ftguard, procguard
         gst = ask_gate({"op": "status"}) or {}
-        for line in ftguard.status_lines(gst):
+        for line in [*ftguard.status_lines(gst), *procguard.status_lines(gst)]:
             print(line)
         if st["unlocked_until"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))

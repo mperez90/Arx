@@ -341,6 +341,7 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
+        from arx.modules import procguard
         # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
@@ -348,7 +349,8 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
                  "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
                  "ioctl32": bpflsm.SECRET_MARK,   # (los ioctl de 32 bits, con la regla de file_ioctl)
-                 "bpf": bpflsm.CGBPF_MARK, "prog": bpflsm.CGBPF_MARK}
+                 "bpf": bpflsm.CGBPF_MARK, "prog": bpflsm.CGBPF_MARK,
+                 "sigio": procguard.SIGIO_MARK, "limit": procguard.LIMIT_MARK}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8

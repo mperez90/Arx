@@ -12211,4 +12211,48 @@ ES = {
         'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
     "a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace func+N, or a library without symbols): Arx treats it as rewritten code. If it is your tracing, stop it or place it at the start of the function, then restart smbd; if nobody here traces smbd, investigate":
         "un uprobe registrado en {at} de {path} ({n} en total) no está al inicio de una función (bpftrace func+N, o una biblioteca sin símbolos): Arx lo trata como código reescrito. Si es tu trazado, páralo o ponlo al inicio de la función y reinicia smbd; si aquí nadie traza smbd, investiga",
+    # procguard: lo que se cambia de un proceso de Arx sin mandarle una señal
+    "have the kernel send signal {n} to a process of Arx (pid {pid}) when a file changes":
+        "hacer que el núcleo mande la señal {n} a un proceso de Arx (pid {pid}) cuando cambie un fichero",
+    "nothing on a server needs to signal Arx that way": "nada en un servidor necesita avisar a Arx de esa forma",
+    "limits": "los límites",
+    "scheduling": "la planificación",
+    "priority": "la prioridad",
+    "disk priority": "la prioridad de disco",
+    "memory placement": "el lugar de la memoria",
+    "change the {what} of a process of Arx (pid {pid})": "cambiar {what} de un proceso de Arx (pid {pid})",
+    "Arx's processes keep what their systemd units declare; to change it: arx protect limits, or an open window (sudo arx "
+    "protect unlock)":
+        "los procesos de Arx conservan lo que declaran sus unidades de systemd; para cambiarlo: arx protect limits, o una "
+        "ventana abierta (sudo arx protect unlock)",
+    "write into /proc/{pid}, which belongs to Arx": "escribir en /proc/{pid}, que es de Arx",
+    "write into {path}": "escribir en {path}",
+    "it acts on every process of the server; if it was you: sudo arx protect unlock first":
+        "actúa sobre todos los procesos del servidor; si fuiste tú: antes, sudo arx protect unlock",
+    "the kernel stopped an attempt to {what} ({n} time(s)); who set it up is not known":
+        "el núcleo impidió {what} ({n} vez/veces); no se sabe quién lo preparó",
+    "{comm} (pid {pid}, uid {uid}) opened a file to {what} ({n} time(s))":
+        "{comm} (pid {pid}, uid {uid}) abrió un fichero para {what} ({n} vez/veces)",
+    "  kernel hook    ⚠ {hook} is not in use: {why}": "  gancho         ⚠ {hook} no está en uso: {why}",
+    "  sysrq          {names} may restart this server through /proc/sysrq-trigger: every write there is told, not stopped":
+        "  sysrq          {names} puede reiniciar este servidor por /proc/sysrq-trigger: cada escritura ahí se avisa, no se "
+        "impide",
+    "the high availability services of this server ({names}) may restart it through /proc/sysrq-trigger: Arx tells every "
+    "write there instead of stopping it":
+        "los servicios de alta disponibilidad de este servidor ({names}) pueden reiniciarlo por /proc/sysrq-trigger: Arx "
+        "avisa de cada escritura ahí en vez de impedirla",
+    "they were running, from their signed package, when an Arx account opened the window":
+        "estaban en marcha, con el programa de su paquete firmado, cuando una cuenta de Arx abrió la ventana",
+    "they were running, from their signed package, when self-protection was turned on":
+        "estaban en marcha, con el programa de su paquete firmado, al activar la autoprotección",
+    "this kernel does not have it": "este núcleo no lo tiene",
+    "self-protection in the kernel is not in use here (arx protect status)":
+        "aquí la autoprotección en el núcleo no está en uso (arx protect status)",
+    "{n} kernel hook(s) that guard Arx's processes are not in use: {names}":
+        "{n} gancho(s) del núcleo que guardan los procesos de Arx no están en uso: {names}",
+    "send this report (arx doctor --json); the rest of the self-protection keeps working":
+        "manda este informe (arx doctor --json); el resto de la autoprotección sigue funcionando",
+    "the kernel keeps the limits, the priority and the /proc files of Arx's processes, and the signals that files send":
+        "el núcleo guarda los límites, la prioridad y los ficheros de /proc de los procesos de Arx, y las señales que "
+        "mandan los ficheros",
 }
