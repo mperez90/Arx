@@ -275,14 +275,14 @@ class SlowBruteForceTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertNotIn("slow", found[0]["target"])
 
-    def _attack_after_login(self, login_line: str, baseline_logins: set) -> dict:
+    def _attack_after_login(self, login_line: str, baseline_logins: set, t0: float = T0) -> dict:
         with mock.patch.object(sensors, "_baseline_logins", lambda: baseline_logins):
             self.lines.append(login_line)
-            self._read(T0)
+            self._read(t0)
             found = []
             for i, u in enumerate(["admin", "oracle", "test", "guest"]):
                 self._connection(u, 3, invalid=True)
-                found += self._read(T0 + (i + 1) * 30 * 60)
+                found += self._read(t0 + (i + 1) * 30 * 60)
         self.assertEqual(len(found), 1)
         return found[0]
 
@@ -296,6 +296,9 @@ class SlowBruteForceTests(unittest.TestCase):
         """El bot del señuelo entró con una contraseña débil: ese acceso no le gana el aviso sin bloqueo (revisión)."""
         f = self._attack_after_login(f"Accepted password for test from {IP} port 39000 ssh2", set())
         self.assertNotIn("known", f["target"])
+
+    def test_nor_its_keyboard_interactive_login(self):
+        # aparte: repetir el ataque con la misma hora de antes sería la pared atrás, que no calla los avisos (C2-3)
         f = self._attack_after_login(f"Accepted keyboard-interactive/pam for test from {IP} port 39000 ssh2", set())
         self.assertNotIn("known", f["target"])
 

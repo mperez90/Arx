@@ -2995,7 +2995,9 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         lines = [m for m in (_file_sshd_message(line) for line in lines) if m is not None]
     # M3: verificado solo lo que el journal atribuye a sshd por su _EXE; lo del fichero lo puede escribir cualquiera
     verified = journal is not None and _journal_verified[0]
-    now = now if now is not None else time.time()
+    # C2-4: la ventana de los fallos con el tiempo observado (obstime.steady): adelantar la pared no la vacía
+    from arx import obstime
+    now = now if now is not None else obstime.steady()
     events: list[dict] = [vanished] if vanished else []
     if tampered:
         events.append({

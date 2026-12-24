@@ -72,6 +72,20 @@ def boot_now() -> float:
     return _readings()[1]
 
 
+_steady_off: dict = {}
+
+
+def steady() -> float:
+    """C2-4: una hora con la forma de la de pared que solo avanza con el tiempo observado: para las ventanas de recuento
+    (los fallos de los últimos N minutos), que así no se parten ni se vacían adelantando o atrasando la pared. Su
+    desfase se fija la primera vez en este proceso y en esta época."""
+    ep, o = reading()
+    off = _steady_off.get(ep)
+    if off is None:
+        off = _steady_off[ep] = _readings()[0] - o
+    return o + off
+
+
 def stamp(seconds: float, persist: bool = True) -> dict:
     """C2: un plazo de `seconds` con los relojes que no mueve la pared: CLOCK_BOOTTIME de este arranque («b», con su
     identificador «bid») y, con `persist` (lo que se guarda en disco), el tiempo observado («o», para después de un

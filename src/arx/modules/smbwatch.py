@@ -44,6 +44,7 @@ import re
 import subprocess
 import time
 
+from arx import obstime
 from arx import config, runcmd
 from arx.i18n import N_, tr
 from arx.textio import textlines
@@ -541,7 +542,7 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
     from arx.modules import authsvc, ctdump, recon, response
     if not served() or not (response._is_linux_root() and response._nft_available()):
         return []
-    now = time.time() if now is None else now
+    now = obstime.steady() if now is None else now   # C2-4: ventanas de recuento sin saltos de la pared
     metered = bool((ensure_fn or ensure)())
     out = _fill_check(now, read) if metered else []
     by_ct = not metered or now < _state["full_until"]
