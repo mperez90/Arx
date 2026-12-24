@@ -649,12 +649,13 @@ class Eradication(unittest.TestCase):
                 mock.patch.object(intrusion, "_sweep_drops", lambda u, ran=(): calls.append("drops") or []), \
                 mock.patch.object(intrusion, "_drop_jobs", lambda u: calls.append("jobs") or []), \
                 mock.patch.object(intrusion, "_evidence", lambda s, u=None: []), \
-                mock.patch.object(intrusion, "_can_log_in", lambda u: False), \
+                mock.patch.object(intrusion, "_can_log_in", lambda u, ips=None: calls.append(("door", ips)) and False), \
                 mock.patch.object(response, "record", lambda e: None), \
                 mock.patch.object(response, "_load_pending", lambda: []), \
                 mock.patch.object(response, "_save_pending", lambda p: None):
-            rep = intrusion.contain(self.user, {"signals": [], "ips": []}, {}, True)
-        self.assertEqual(calls, [("c2", [("195.24.237.240", 80)]), "drops", "jobs"])
+            rep = intrusion.contain(self.user, {"signals": [], "ips": ["203.0.113.4"]}, {}, True)
+        # rc4 (puertas): whether the account is a door is asked from where the intruder came
+        self.assertEqual(calls, [("door", ["203.0.113.4"]), ("c2", [("195.24.237.240", 80)]), "drops", "jobs"])
         self.assertIn("c2", rep["done"])
 
 

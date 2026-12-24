@@ -97,10 +97,13 @@ class Box:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def runner(self, argv):
+        if argv[0].endswith("sshd") and argv[1:2] == ["-t"]:
+            return (255, "", "Disabled method \"password\" in AuthenticationMethods list") if self.sshd_fails \
+                else (0, "", "")
         if argv[0].endswith("sshd") and argv[1:2] == ["-T"]:
             if self.sshd_fails:
                 return 255, "", "Disabled method \"password\" in AuthenticationMethods list"
-            addr = argv[3].rpartition("addr=")[2]
+            addr = dict(kv.split("=", 1) for kv in argv[3].split(",")).get("addr")
             eff = {**self.sshd_T, **self.sshd, **self.match.get(addr, {})}
             out = []
             for k, v in eff.items():
@@ -240,7 +243,8 @@ def apply(box: Box, change: dict) -> None:
             box.stats[p] = (m, uid, gid)
 
 
-# id, change, what sshd did, ssh, admin, door, why (measured; see the module text)
+# id, change, what sshd did, ssh, admin, door, why (measured; see the module text). «unknown»: it is a door for
+# whoever closes an intruder's ways in (a forced command, a certificate authority), never one that keeps the owner in
 CASES = [
     ("c01", {}, "ENTRA", "yes", "yes", "yes", None),
     ("c02", {"shell": "/usr/sbin/nologin"}, "NO", "no", "no", "no", "shell"),
@@ -289,7 +293,7 @@ CASES = [
     ("c23b", {"owner": {"authorized_keys": "nobody"}}, "NO", "no", "yes", "no", "strictmodes"),
     ("c24", {"sshd": {"authorizedkeysfile": "/etc/ssh/dtkeys/%u"}, "keys_at": "/etc/ssh/dtkeys/dt"}, "ENTRA", "yes",
      "yes", "yes", None),
-    ("c25", {"key_opts": 'command="echo FORZADA"'}, "NO", "no", "yes", "no", "key_forced_command"),
+    ("c25", {"key_opts": 'command="echo FORZADA"'}, "NO", "unknown", "yes", "no", "key_forced_command"),
     ("c26", {"key_opts": "restrict"}, "ENTRA", "yes", "yes", "yes", None),
     ("c26b", {"key_opts": "restrict", "sudo_defaults": ["requiretty"]}, "ENTRA; sudo sin tty", "yes", "no", "no",
      "sudo_requiretty"),
@@ -306,9 +310,9 @@ CASES = [
     ("c34", {"key": "rsa2048", "sshd": {"requiredrsasize": "3072"}}, "NO", "no", "yes", "no", "key_rsa_size"),
     ("c34b", {"key": "rsa2048", "sshd": {"requiredrsasize": "1024"}}, "ENTRA", "yes", "yes", "yes", None),
     ("c35", {"revoked": "krl"}, "NO", "no", "yes", "no", "key_revoked"),
-    ("c35x", {"revoked": "krl", "no_ssh_keygen": True}, "(regla)", "no", "yes", "no", "key_revoked_unknown"),
+    ("c35x", {"revoked": "krl", "no_ssh_keygen": True}, "(regla)", "unknown", "yes", "no", "key_revoked_unknown"),
     ("c36", {"revoked": "plain"}, "NO", "no", "yes", "no", "key_revoked"),
-    ("c37", {"key_opts": "cert-authority"}, "NO", "no", "yes", "no", "key_cert_authority"),
+    ("c37", {"key_opts": "cert-authority"}, "NO", "unknown", "yes", "no", "key_cert_authority"),
     ("c39", {"pam_first": "account required pam_access.so", "access_conf": ["-:dt:ALL"]}, "NO", "no", "yes", "no",
      "pam_account"),
     ("c40", {"pam_first": "account required pam_access.so",
@@ -427,58 +431,58 @@ class BeforeTheIncident(unittest.TestCase):
 
     def test_sealed_before_and_unchanged_counts(self):
         base = _sealed_base(self.box, NOW - 30 * 86400, marks={"dt": "gate:m1"})
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: False)
         self.assertEqual(r["state"], "yes", r)
 
     def test_a_key_added_after_the_start_does_not_count(self):
         base = _sealed_base(self.box, NOW - 30 * 86400, marks={"dt": "gate:m1"})
         self.box.keys = [_ed25519(2)]   # another key now: the intruder's
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: False)
         self.assertNotEqual(r["state"], "yes")
         self.assertIn("not_baseline", _whys(r))
 
     def test_sealed_after_the_start_does_not_count(self):
         base = _sealed_base(self.box, NOW - 60, marks={"dt": "gate:m1"})
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: False)
         self.assertNotEqual(r["state"], "yes")
 
     def test_a_group_joined_after_the_seal_does_not_count(self):
         base = _sealed_base(self.box, NOW - 30 * 86400, marks={"dt": "gate:m1"})
         self.box.groups.append(("docker", 999, ["dt"]))
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: False)
         self.assertEqual(r["admin"]["state"], "unknown", r["admin"])
         self.assertEqual(r["admin"]["why"], "not_baseline")
 
     def test_a_changed_password_does_not_count_for_sudo(self):
         base = _sealed_base(self.box, NOW - 30 * 86400, marks={"dt": "gate:m1"})
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m2", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m2", incidents=lambda at, until: False)
         self.assertEqual(r["admin"]["state"], "unknown")
 
     def test_a_password_sudo_does_not_need_the_mark(self):
         base = _sealed_base(self.box, NOW - 30 * 86400, marks={})
         self.box.sudo_nopasswd = True
-        r = self.box.check(since=NOW - 3600, base=base, mark=None, incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark=None, incidents=lambda at, until: False)
         self.assertEqual(r["state"], "yes", r)
 
     def test_a_changed_sudoers_does_not_count(self):
         base = _sealed_base(self.box, NOW - 30 * 86400, marks={"dt": "gate:m1"})
         _put(self.box.tmp, "etc/sudoers.d/intruder", "dt ALL=(ALL) NOPASSWD: ALL\n", 0o440)
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: False)
         self.assertEqual(r["admin"]["state"], "unknown")
 
     def test_a_first_seal_counts_after_a_week_without_incidents(self):
         base = _sealed_base(self.box, NOW - 30 * 86400, adopted=True, marks={"dt": "gate:m1"})
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: False)
         self.assertEqual(r["state"], "yes", r)
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: True)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: True)
         self.assertNotEqual(r["state"], "yes")
         self.assertIn("first_seal", _whys(r))
         young = _sealed_base(self.box, NOW - 2 * 86400, adopted=True, marks={"dt": "gate:m1"})
-        r = self.box.check(since=NOW - 3600, base=young, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=young, mark="gate:m1", incidents=lambda at, until: False)
         self.assertNotEqual(r["state"], "yes")
 
     def test_without_a_baseline_nothing_counts(self):
-        r = self.box.check(since=NOW - 3600, base=None, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=None, mark="gate:m1", incidents=lambda at, until: False)
         self.assertNotEqual(r["state"], "yes")
 
 
@@ -645,7 +649,7 @@ class MoreMeasuredRules(unittest.TestCase):
         base = _sealed_base(self.box, NOW - 30 * 86400, marks={"dt": "gate:m1"})
         for s in base["integrity_files"].values():
             s["at"] = NOW - 60
-        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at: False)
+        r = self.box.check(since=NOW - 3600, base=base, mark="gate:m1", incidents=lambda at, until: False)
         self.assertNotEqual(r["state"], "yes")
 
     def test_sss_for_a_local_account_is_user_unknown(self):
@@ -693,3 +697,123 @@ class WhereTheSealsComeFrom(unittest.TestCase):
                 mock.patch.object(doors, "shadow_marks", lambda: {"ana": "gate:1"}):
             self.assertTrue(baseline.accept("shadow_marks", "ana"))
         self.assertNotIn("adopted", stored["shadow_marks"]["ana"])
+
+
+class SecondReview(unittest.TestCase):
+    """What the review of puertas found (the high and the medium ones), in the public suite."""
+
+    def setUp(self):
+        self.box = Box()
+        self.addCleanup(self.box.close)
+
+    def _closing(self, r):
+        return any(w["state"] in ("yes", "unknown") for w in r["ways"])
+
+    def test_a_key_far_down_a_big_file_or_with_a_long_comment_counts(self):
+        self.box.keys = ["# " + "x" * 1000] * 1100 + [_ed25519()]
+        self.assertEqual(self.box.check()["state"], "yes")
+        self.box.keys = [_ed25519() + " " + "c" * (2 << 20)]
+        self.assertEqual(self.box.check()["state"], "yes")
+
+    def test_a_keys_file_past_the_limit_is_unknown_never_no(self):
+        from unittest import mock
+        with mock.patch.object(doors, "KEYS_MAX_BYTES", 100):
+            self.box.keys = ["# " + "x" * 200, _ed25519()]
+            r = self.box.check()
+        self.assertEqual(_ssh(r), "unknown")
+        self.assertIn("keys_unknown", _whys(r))
+
+    def test_a_read_that_does_not_answer_is_unknown(self):
+        from unittest import mock
+        from arx.modules import fsworker
+        with mock.patch.object(fsworker, "call", lambda req, deadline_s=0, anyos=False: None):
+            r = self.box.check()
+        self.assertEqual(_ssh(r), "unknown")
+        self.assertTrue(self._closing(r))
+
+    def test_a_keys_file_that_is_a_link_is_followed_as_sshd_does(self):
+        real = self.box.tmp / "home/dt/keys.real"
+        self.box.env()
+        ak = self.box.tmp / "home/dt/.ssh/authorized_keys"
+        real.write_text(_ed25519() + "\n", encoding="utf-8")
+        os.chmod(real, 0o600)
+        ak.unlink()
+        os.symlink(real, ak)
+        self.box.keys = None
+        r = doors.check("dt", origin="127.0.0.1", env=doors.Env(root=str(self.box.tmp), runner=self.box.runner,
+                                                                now=NOW, modules=self.box.modules,
+                                                                passwd=self.box.passwd, groups=self.box.groups),
+                        blocked=set())
+        self.assertEqual(r["state"], "yes", r)
+
+    def test_forcecommand_chroot_and_permittty(self):
+        for k, v, why in (("forcecommand", "internal-sftp", "sshd_forcecommand"),
+                          ("chrootdirectory", "/srv/sftp", "sshd_chroot")):
+            box = Box()
+            self.addCleanup(box.close)
+            box.sshd[k] = v
+            r = box.check()
+            self.assertEqual(r["state"], "unknown", (k, r))
+            self.assertIn(why, _whys(r))
+        self.box.sshd["permittty"] = "no"
+        self.box.sudo_defaults = ["requiretty"]
+        self.box.units_active = {"ssh.service"}
+        self.assertEqual(self.box.check()["admin"]["why"], "sudo_requiretty")
+
+    def test_sshd_is_asked_per_listener_with_the_address_as_host(self):
+        seen = []
+        run = self.box.runner
+        self.box.runner = lambda argv: (seen.append(argv) if argv[1:2] == ["-T"] else None) or run(argv)
+        self.box.sshd["listenaddress"] = ["0.0.0.0:22", "0.0.0.0:2222"]
+        self.box.check(origin="203.0.113.9")
+        specs = [dict(kv.split("=", 1) for kv in a[3].split(",")) for a in seen]
+        self.assertEqual({s["lport"] for s in specs}, {"22", "2222"})
+        self.assertTrue(all(s["host"] == s["addr"] == "203.0.113.9" and "laddr" in s for s in specs))
+
+    def test_a_255_that_sshd_t_accepts_is_unknown_and_one_it_refuses_is_no(self):
+        run = self.box.runner
+        self.box.runner = lambda argv: (255, "", "lport not in spec") if argv[1:2] == ["-T"] else run(argv)
+        r = self.box.check()
+        self.assertEqual(_ssh(r), "unknown")
+        self.assertIn("sshd_unknown", _whys(r))
+        self.box.sshd_fails = True
+        self.assertIn("sshd_config_invalid", _whys(self.box.check()))
+
+    def test_without_an_origin_what_depends_on_it_is_unknown(self):
+        self.box.sshd["allowusers"] = ["dt@10.0.0.0/8"]
+        r = self.box.check(origin=None)
+        self.assertEqual(_ssh(r), "unknown")
+        self.assertIn("depends_on_origin", _whys(r))
+        box = Box()
+        self.addCleanup(box.close)
+        box.match = {doors.TEST_ORIGIN: {"pubkeyauthentication": "no"}}
+        self.assertEqual(_ssh(box.check(origin=None)), "unknown")
+        self.assertTrue(doors.can_get_in("dt", env=box.env(), origins=["198.51.100.20"]))
+
+    def test_restricted_keys_are_doors_for_an_intruder(self):
+        for line in ('command="/bin/bash -i" ' + _ed25519(), "cert-authority " + _ed25519(7)):
+            self.box.keys = [line]
+            r = self.box.check(origin=None)
+            self.assertTrue(self._closing(r), line)
+            self.assertNotEqual(r["state"], "yes")
+        self.box.keys = ['from="*" ' + _ed25519()]
+        self.assertEqual(self.box.check(origin=None)["state"], "yes")
+        self.box.sshd["authorizedkeyscommand"] = "/usr/bin/sss_ssh_authorizedkeys"
+        self.box.keys = []
+        r = self.box.check()
+        self.assertIn("keys_from_elsewhere", _whys(r))
+
+    def test_an_opening_bracket_is_a_letter_for_sshd(self):
+        self.box.sshd["allowusers"] = ["[dt]"]
+        self.assertIn("sshd_allowusers", _whys(self.box.check()))
+
+    def test_the_first_seal_counts_the_incidents_between_it_and_this_one(self):
+        since = NOW - 3600
+        base = _sealed_base(self.box, NOW - 30 * 86400, adopted=True, marks={"dt": "gate:m1"})
+        seen = []
+        r = self.box.check(since=since, base=base, mark="gate:m1",
+                           incidents=lambda at, until: seen.append((at, until)) or False)
+        self.assertEqual(r["state"], "yes")
+        self.assertTrue(seen and all(u == since for _a, u in seen))
+        r = self.box.check(since=since, base=base, mark="gate:m1", incidents=lambda at, until: True)
+        self.assertNotEqual(r["state"], "yes")

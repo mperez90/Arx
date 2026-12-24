@@ -252,9 +252,9 @@ class SystemAccountsWithAShell(Isolated):
     def test_intrusion_sees_it_as_a_door(self):
         self.pw(34, "/bin/bash")
         from arx.modules import doors   # rc4 (puertas): la misma verdad que la guarda, leída al revés
-        self.patch(doors, "can_get_in", lambda u: True)
+        self.patch(doors, "can_get_in", lambda u, origins=None: True)
         self.assertTrue(intrusion._can_log_in("backup"))
-        self.patch(doors, "can_get_in", lambda u: False)   # contraseña bloqueada y sin llaves: no es puerta
+        self.patch(doors, "can_get_in", lambda u, origins=None: False)   # contraseña bloqueada y sin llaves: no es puerta
         self.assertFalse(intrusion._can_log_in("backup"))
 
 

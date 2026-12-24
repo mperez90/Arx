@@ -11213,7 +11213,17 @@ ES = {
         "sshd ignora sus llaves: otro puede escribir su fichero o una carpeta de encima (StrictModes)",
     "its keys file can be written by its group, and this sshd has not been measured with that":
         "su grupo puede escribir su fichero de llaves, y este sshd no se ha medido con eso",
-    "its keys file is a link": "su fichero de llaves es un enlace",
+    "its keys file could not be read in time, or it is too big to read whole":
+        "su fichero de llaves no se leyó a tiempo, o es demasiado grande para leerlo entero",
+    "sshd also takes keys from a command or from a certificate authority":
+        "sshd también acepta llaves de una orden o de una autoridad de certificados",
+    "what sshd applies to it could not be asked": "a sshd no se le pudo preguntar qué le aplica",
+    "what sshd does with it depends on where it comes from, and that is not known":
+        "lo que sshd hace con ella depende de desde dónde entre, y eso no se sabe",
+    "sshd runs a fixed command for it (ForceCommand): it gets in, not to administer":
+        "sshd le ejecuta una orden fija (ForceCommand): entra, pero no para administrar",
+    "sshd shuts it in a folder (ChrootDirectory): it gets in, not to administer":
+        "sshd la encierra en una carpeta (ChrootDirectory): entra, pero no para administrar",
     "its key only runs a fixed command": "su llave solo ejecuta una orden fija",
     "the line is a certificate authority, not a key": "la línea es una autoridad de certificados, no una llave",
     "its key has expired (expiry-time)": "su llave ha caducado (expiry-time)",

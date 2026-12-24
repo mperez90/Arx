@@ -36,9 +36,11 @@ from arx.i18n import N_, tr
 from arx.textio import textlines
 
 YES, NO, UNKNOWN = "yes", "no", "unknown"
+NO_ANSWER = object()   # a read of what the account controls that did not answer in time
 TEST_ORIGIN = "192.0.2.1"   # an address from outside, when the account's own origin is not known
-KEYS_MAX_BYTES = 1 << 20
-KEYS_MAX_LINES = 1000
+KEYS_MAX_BYTES = 16 << 20   # past this, the keys file is «unknown», never «no» (sshd reads it whole)
+KEY_LINE_PARSE = 64 << 10   # of each line, what is read for its options and its key (a long comment stays out)
+USER_IO_S = 5.0             # the deadline for what the account controls (its home, its keys)
 CACHE_S = 60.0
 CONSOLE_DAYS = 90
 ORIGINS_MAX = 4   # the accepted origins of an account that are tried (sshd's Match blocks, from=), most used first
@@ -78,7 +80,12 @@ WHY = {
     "strictmodes": N_("sshd ignores its keys: someone else can write their file or a folder above it (StrictModes)"),
     "strictmodes_unmeasured": N_("its keys file can be written by its group, and this sshd has not been measured "
                                  "with that"),
-    "keys_link": N_("its keys file is a link"),
+    "keys_unknown": N_("its keys file could not be read in time, or it is too big to read whole"),
+    "keys_from_elsewhere": N_("sshd also takes keys from a command or from a certificate authority"),
+    "sshd_unknown": N_("what sshd applies to it could not be asked"),
+    "depends_on_origin": N_("what sshd does with it depends on where it comes from, and that is not known"),
+    "sshd_forcecommand": N_("sshd runs a fixed command for it (ForceCommand): it gets in, not to administer"),
+    "sshd_chroot": N_("sshd shuts it in a folder (ChrootDirectory): it gets in, not to administer"),
     "key_forced_command": N_("its key only runs a fixed command"),
     "key_cert_authority": N_("the line is a certificate authority, not a key"),
     "key_expired": N_("its key has expired (expiry-time)"),
@@ -171,6 +178,70 @@ class Env:
 
     def exists(self, p: str) -> bool:
         return os.path.lexists(self.path(p))
+
+    # what the account controls (its home, its keys) is read by fsworker: a process apart, with a deadline. A FUSE or
+    # an NFS that does not answer leaves NO_ANSWER, never a thread of Arx waiting
+    def user_stat(self, p: str, follow: bool = False):
+        """The stat of a path the account controls; None if it is not there; NO_ANSWER if it could not be read."""
+        from arx.modules import fsworker
+        got = fsworker.call({"op": "stat", "path": self.path(p), "follow": follow}, deadline_s=USER_IO_S)
+        if got is None:
+            return NO_ANSWER
+        d = got[0]
+        if not d:
+            return None
+        fake = self._stats.get(os.path.normpath(p))
+        mode, uid, gid = fake if fake else (stat.S_IMODE(d["mode"]), d["uid"], d["gid"])
+        return os.stat_result((stat.S_IFMT(d["mode"]) | mode, d.get("ino", 0), d.get("dev", 0), d.get("nlink", 1),
+                               uid, gid, d.get("size", 0), 0, 0, 0))
+
+    def user_realpath(self, p: str):
+        from arx.modules import fsworker
+        got = fsworker.call({"op": "realpath", "path": self.path(p), "follow": True}, deadline_s=USER_IO_S)
+        if got is None:
+            return NO_ANSWER
+        real = (got[0] or {}).get("path")
+        if not real:
+            return None
+        if self.root not in ("", "/"):
+            root = os.path.realpath(self.root)
+            if not (real == root or real.startswith(root + os.sep)):
+                return NO_ANSWER   # out of the test root: cannot be placed
+            real = "/" + os.path.relpath(real, root).lstrip("./")
+        return real
+
+    def user_read(self, p: str, limit: int):
+        """The bytes of a file the account controls (following links, as sshd does); None if it is not there;
+        NO_ANSWER if it could not be read in time or is bigger than `limit`."""
+        from arx.modules import fsworker
+        got = fsworker.call({"op": "read", "path": self.path(p), "limit": limit + 1, "follow": True},
+                            deadline_s=USER_IO_S)
+        if got is None:
+            return NO_ANSWER
+        meta, data = got
+        if not meta:
+            return None
+        if len(data) > limit:
+            return NO_ANSWER
+        return data
+
+    def user_groups(self, user: str, gid: int) -> set[str] | None:
+        """The groups of the account as the system resolves them for a login (getgrouplist: also those of sssd or
+        LDAP that getgrall does not list); None if it cannot be known."""
+        if self._groups is not None:
+            return {n for n, g, m in self._groups if user in m or g == gid}
+        import grp
+        try:
+            gids = os.getgrouplist(user, gid)
+        except (OSError, KeyError):
+            return None
+        out = set()
+        for g in gids:
+            try:
+                out.add(grp.getgrgid(g).gr_name)
+            except KeyError:
+                out.add(str(g))
+        return out
 
     def run(self, argv: list[str], timeout: float = 10.0):
         if self._runner is not None:
@@ -283,11 +354,20 @@ def _nologin(env: Env) -> bool:
 
 
 def groups_of(env: Env, user: str, gid: int | None = None) -> set[str]:
+    """Its groups as a login gets them (getgrouplist, with NSS), and what getgrall lists, together."""
     out = set()
     for name, ggid, members in env.groups():
         if user in members or (gid is not None and ggid == gid):
             out.add(name)
+    if gid is not None:
+        out |= env.user_groups(user, gid) or set()
     return out
+
+
+def _glob_match(value: str, pat: str) -> bool:
+    """OpenSSH's match_pattern: only `*` and `?` are special (a `[` is a letter, not a set)."""
+    rx = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pat)
+    return re.fullmatch(rx, value, re.S) is not None
 
 
 def _login_defs(env: Env) -> dict[str, str]:
@@ -311,17 +391,61 @@ def _sshd_exe(env: Env) -> str | None:
     return None
 
 
-def sshd_effective(env: Env, user: str, addr: str | None) -> dict | None:
-    """What sshd applies to `user` coming from `addr` (`sshd -T -C`, with its Match blocks and Include). None if sshd
-    is not there or does not accept its own configuration."""
-    exe = _sshd_exe(env)
-    if exe is None or not _NAME_RE.fullmatch(user):
-        return None
-    a = addr if addr and _ip(addr) is not None else TEST_ORIGIN
-    r = env.run([exe, "-T", "-C", f"user={user},host=localhost,addr={a}"])
-    if r is None or r[0] != 0 or not r[1].strip():
+OTHER_ORIGIN = "198.51.100.77"   # a second address from outside: does what sshd applies depend on where one comes from?
+
+
+def _listeners(cfg: dict) -> list[tuple[str, int]]:
+    """(local address, port) of each ListenAddress sshd says it uses."""
+    out = []
+    for la in cfg.get("listenaddress") or []:
+        m = re.match(r"^\[?([0-9A-Fa-f:.]+)\]?:(\d+)$", la.strip())
+        if m and _ip(m.group(1)) is not None:
+            out.append((m.group(1), int(m.group(2))))
+    return sorted(set(out)) or [("0.0.0.0", int(p)) for p in (cfg.get("port") or ["22"]) if str(p).isdigit()]
+
+
+def _sshd_T(env: Env, exe: str, user: str, addr: str, laddr: str, lport: int):
+    r = env.run([exe, "-T", "-C", f"user={user},host={addr},addr={addr},laddr={laddr},lport={lport}"])
+    if r is None or r[0] != 0 or not (r[1] or "").strip():
         return None
     return parse_sshd_T(r[1])
+
+
+def sshd_configs(env: Env, user: str, addr: str | None) -> tuple[list[dict], str | None]:
+    """What sshd applies to `user` coming from `addr`, once per address and port it listens on (`sshd -T -C` with
+    user, host and addr — UseDNS no, the default: the host is the address — and laddr and lport, which its Match
+    blocks may ask for). ([configs], None); ([], «sshd_config_invalid») if sshd does not accept its own configuration
+    (it would not start again: `sshd -t`); ([], «sshd_unknown») if it cannot be asked. Without `addr`, each config says
+    in «addr_dependent» whether it changes with where one comes from."""
+    exe = _sshd_exe(env)
+    if exe is None or not _NAME_RE.fullmatch(user):
+        return [], "sshd_unknown"
+    a = addr if addr and _ip(addr) is not None else TEST_ORIGIN
+    first = _sshd_T(env, exe, user, a, "0.0.0.0", 22)
+    if first is None:
+        t = env.run([exe, "-t"])
+        if t is not None and t[0] != 0:
+            return [], "sshd_config_invalid"
+        return [], "sshd_unknown"
+    out = []
+    for laddr, lport in _listeners(first):
+        cfg = first if (laddr, lport) == ("0.0.0.0", 22) else _sshd_T(env, exe, user, a, laddr, lport)
+        if cfg is None:
+            out.append({"_unknown": True, "_listener": (laddr, lport)})
+            continue
+        cfg = dict(cfg, _listener=(laddr, lport))
+        if not addr:
+            other = _sshd_T(env, exe, user, OTHER_ORIGIN, laddr, lport)
+            strip = lambda c: {k: v for k, v in (c or {}).items() if not k.startswith("_")}   # noqa: E731
+            cfg["addr_dependent"] = other is None or strip(other) != strip(cfg)
+        out.append(cfg)
+    return out, None
+
+
+def sshd_effective(env: Env, user: str, addr: str | None) -> dict | None:
+    """The first of `sshd_configs` (for whoever needs one view of sshd), or None."""
+    cfgs, _why = sshd_configs(env, user, addr)
+    return next((c for c in cfgs if not c.get("_unknown")), None)
 
 
 def parse_sshd_T(text: str) -> dict:
@@ -393,7 +517,7 @@ def _pattern_match(pat: str, value: str) -> bool:
             return False
         a = _ip(value)
         return a is not None and a.version == net.version and a in net
-    return fnmatch.fnmatchcase(value, pat.replace("[", "[[]"))
+    return _glob_match(value, pat)
 
 
 def _pattern_list(pats: list[str], value: str) -> bool | None:
@@ -408,27 +532,32 @@ def _pattern_list(pats: list[str], value: str) -> bool | None:
     return hit
 
 
-def _user_pattern(p: str, user: str, addr: str) -> bool:
+def _user_pattern(p: str, user: str, addr: str | None) -> bool | None:
+    """An AllowUsers/DenyUsers pattern against the account and where it comes from; None if that depends on an origin
+    that is not known."""
     u, at, h = p.partition("@")
-    if not fnmatch.fnmatchcase(user, u):
+    if not _glob_match(user, u):
         return False
-    return not at or _pattern_match(h, addr)
+    if not at:
+        return True
+    return None if not addr else _pattern_match(h, addr)
 
 
-def sshd_allows(cfg: dict, user: str, groups: set[str], addr: str) -> str | None:
-    """None if sshd lets the account in by name and group; the reason if not (DenyUsers, AllowUsers, DenyGroups,
-    AllowGroups, in that order)."""
-    if any(_user_pattern(p, user, addr) for p in cfg.get("denyusers") or []):
-        return "sshd_denyusers"
-    allow = cfg.get("allowusers") or []
-    if allow and not any(_user_pattern(p, user, addr) for p in allow):
-        return "sshd_allowusers"
-    if any(fnmatch.fnmatchcase(g, p) for p in cfg.get("denygroups") or [] for g in groups):
-        return "sshd_denygroups"
+def sshd_allows(cfg: dict, user: str, groups: set[str], addr: str | None) -> tuple[str | None, bool]:
+    """(the reason if sshd does not let the account in by name and group — DenyUsers, AllowUsers, DenyGroups,
+    AllowGroups, in that order —, whether that cannot be known without the origin)."""
+    deny = [_user_pattern(p, user, addr) for p in cfg.get("denyusers") or []]
+    if True in deny:
+        return "sshd_denyusers", False
+    allow = [_user_pattern(p, user, addr) for p in cfg.get("allowusers") or []]
+    if allow and True not in allow:
+        return "sshd_allowusers", None in allow or None in deny
+    if any(_glob_match(g, p) for p in cfg.get("denygroups") or [] for g in groups):
+        return "sshd_denygroups", None in deny
     allow_g = cfg.get("allowgroups") or []
-    if allow_g and not any(fnmatch.fnmatchcase(g, p) for p in allow_g for g in groups):
-        return "sshd_allowgroups"
-    return None
+    if allow_g and not any(_glob_match(g, p) for p in allow_g for g in groups):
+        return "sshd_allowgroups", None in deny
+    return None, None in deny
 
 
 def _loopback_only(cfg: dict) -> bool:
@@ -571,8 +700,9 @@ def _private_group(env: Env, gid: int, user: str) -> bool:
 
 
 def _secure(env: Env, path: str, user: str, uid: int, home: str, debian: bool) -> str | None:
-    """sshd's StrictModes on the file and every folder up to the home (or to / outside it): None if it is fine,
-    the reason if sshd would ignore the file."""
+    """sshd's StrictModes on the file and every folder up to the home (or to / outside it), by the real path (sshd
+    follows a link and checks where it leads): None if it is fine, the reason if sshd would ignore the file,
+    «keys_unknown» if it could not be looked at in time."""
     p = os.path.normpath(path)
     chain = [p]
     d = os.path.dirname(p)
@@ -582,12 +712,12 @@ def _secure(env: Env, path: str, user: str, uid: int, home: str, debian: bool) -
         if d == home_n or d == "/" or not d:
             break
         d = os.path.dirname(d)
-    for i, comp in enumerate(chain):
-        st = env.lstat(comp)
+    for comp in chain:
+        st = env.user_stat(comp)
+        if st is NO_ANSWER:
+            return "keys_unknown"
         if st is None:
             return "strictmodes"
-        if i == 0 and stat.S_ISLNK(st.st_mode):
-            return "keys_link"
         if st.st_uid not in (0, uid):
             return "strictmodes"
         if st.st_mode & 0o002:
@@ -600,67 +730,101 @@ def _secure(env: Env, path: str, user: str, uid: int, home: str, debian: bool) -
     return None
 
 
-def usable_keys(env: Env, user: str, uid: int, home: str, cfg: dict, origin: str | None) -> tuple[list[dict], str]:
-    """The keys sshd would take for this account, each with «notty» and «file»; and the reason if there is none."""
+def _from_matches(pats: list[str], origin: str | None) -> bool | None:
+    """A key's from= against where it comes from; without an origin, True only for a list that lets in from anywhere,
+    else None (it cannot be known)."""
+    if origin:
+        return bool(_pattern_list(pats, origin))
+    if pats and all(p == "*" for p in pats):
+        return True
+    return None
+
+
+def usable_keys(env: Env, user: str, uid: int, home: str, cfg: dict,
+                origin: str | None) -> tuple[list[dict], str | None, str]:
+    """(the keys sshd would take for this account and that give a session, each with «notty» and «file»; the reason
+    of a door that is there but cannot be counted as one — a forced command, a certificate authority, from= without
+    knowing the origin, keys from a command or a CA, a file that could not be read in time —, or None; the reason if
+    there is none). A keys file is read whole (by fsworker, with a deadline): past KEYS_MAX_BYTES it is unknown."""
     files = cfg.get("authorizedkeysfile") or [".ssh/authorized_keys", ".ssh/authorized_keys2"]
     strict = (cfg.get("strictmodes") or "yes").lower() != "no"
     debian = _debian_sshd(env) if strict else False
     min_rsa = _int(cfg.get("requiredrsasize")) or 1024
     keys: list[dict] = []
+    unknown = None
+    for k in ("authorizedkeyscommand", "trustedusercakeys", "authorizedprincipalsfile",
+              "authorizedprincipalscommand"):
+        if (cfg.get(k) or "none").strip().lower() != "none":
+            unknown = "keys_from_elsewhere"
     why = "no_keys"
     for tok in files:
         if tok.lower() == "none":
             continue
         path = _expand(tok, user, home)
-        text = env.read(path, KEYS_MAX_BYTES)
-        if text is None:
-            if env.lstat(path) is not None and stat.S_ISLNK(env.lstat(path).st_mode):
-                why = "keys_link"
+        real = env.user_realpath(path)
+        if real is NO_ANSWER:
+            unknown = "keys_unknown"
+            continue
+        if real is None:
+            continue
+        data = env.user_read(real, KEYS_MAX_BYTES)
+        if data is NO_ANSWER:
+            unknown = "keys_unknown"
+            continue
+        if data is None:
             continue
         if strict:
-            bad = _secure(env, path, user, uid, home, debian)
+            bad = _secure(env, real, user, uid, home, debian)
+            if bad == "keys_unknown":
+                unknown = bad
+                continue
             if bad:
                 why = bad
                 continue
-        for line in textlines(text)[:KEYS_MAX_LINES]:
-            k = parse_key_line(line)
+        for raw in data.split(b"\n"):
+            k = parse_key_line(raw[:KEY_LINE_PARSE].decode("utf-8", "replace"))
             if k is None:
                 continue
             if k.get("bad"):
+                if len(raw) > KEY_LINE_PARSE:
+                    unknown = "keys_unknown"   # its options go past what is read of a line: it cannot be placed
                 why = "key_bad"
                 continue
             o = k["options"]
-            if "command" in o:
-                why = "key_forced_command"
-                continue
-            if "cert-authority" in o or "principals" in o:
-                why = "key_cert_authority"
-                continue
             if "expiry-time" in o and _expired(o["expiry-time"] or "", env):
                 why = "key_expired"
                 continue
-            if "from" in o:
-                if not origin:
-                    why = "key_from_no_origin"
-                    continue
-                pats = [p.strip() for p in (o["from"] or "").split(",") if p.strip()]
-                if not _pattern_list(pats, origin):
-                    why = "key_from"
-                    continue
             if not _type_accepted(cfg, k["type"]):
                 why = "key_type"
                 continue
             if k["type"] == "ssh-rsa" and (rsa_bits(k["blob"]) or 0) < min_rsa:
                 why = "key_rsa_size"
                 continue
+            if "from" in o:
+                hit = _from_matches([p.strip() for p in (o["from"] or "").split(",") if p.strip()], origin)
+                if hit is None:
+                    unknown = "key_from_no_origin"
+                    continue
+                if not hit:
+                    why = "key_from"
+                    continue
             rev = _revoked(env, cfg, k)
-            if rev is not False:
-                why = "key_revoked" if rev else "key_revoked_unknown"
+            if rev is True:
+                why = "key_revoked"
+                continue
+            if rev is None:
+                unknown = "key_revoked_unknown"
+                continue
+            if "command" in o:
+                unknown = "key_forced_command"   # it gets in, to run that: a door, not one to administer
+                continue
+            if "cert-authority" in o or "principals" in o:
+                unknown = "key_cert_authority"   # whoever has a certificate of that authority gets in
                 continue
             notty = ("restrict" in o and "pty" not in o) or "no-pty" in o
             keys.append({**k, "notty": notty, "file": path,
                          "fp": hashlib.sha256(k["blob"]).hexdigest()})
-    return keys, why
+    return keys, unknown, why
 
 
 # ── PAM ──────────────────────────────────────────────────────────────────────
@@ -1161,11 +1325,11 @@ class Baseline:
         return None
 
     def _settled(self, at: float) -> bool:
-        """A first seal counts after FIRST_SEAL_DAYS without incidents since it."""
-        if self.env.now() - at < FIRST_SEAL_DAYS * 86400:
+        """A first seal counts after FIRST_SEAL_DAYS without incidents between it and the start of this one (the
+        incident being handled, at `since`, is always after the seal: it does not count)."""
+        if self.since - at < FIRST_SEAL_DAYS * 86400:
             return False
-        inc = self._incidents(at) if self._incidents else None
-        return inc is False
+        return _incidents_between(self._incidents, at, self.since) is False
 
     def _canon_has(self, path: str, line: str) -> bool:
         s = self.files.get(path) or {}
@@ -1279,6 +1443,104 @@ def check(user: str, origin: str | None = None, since: float | None = None, base
                        {"via": "sudo", "state": UNKNOWN, "why": "error"})
 
 
+_RANK = {NO: 0, UNKNOWN: 1, YES: 2}
+
+
+def _ssh_ways(env, cfg, user, uid, gid, home, shell, sh, origin, bl, mark_base, after) -> list[dict]:
+    """The key way and the password way through one listener of sshd (one `sshd -T -C`)."""
+    if cfg.get("_unknown"):
+        return [{"via": "ssh-key", "state": UNKNOWN, "why": "sshd_unknown"}]
+    if _loopback_only(cfg):
+        return [{"via": "ssh-key", "state": NO, "why": "sshd_loopback"}]
+    out: list[dict] = []
+    pw_ok = password_usable(sh)
+    grs = groups_of(env, user, gid)
+    removed = {g for (u, g) in (after.get("groups_removed") or ()) if u == user}
+    refusal, dep = sshd_allows(cfg, user, grs - removed, origin)
+    usepam = (cfg.get("usepam") or "yes").lower() != "no"
+    prl = (cfg.get("permitrootlogin") or "prohibit-password").lower()
+    notty_all = (cfg.get("permittty") or "yes").lower() == "no"
+    if refusal:
+        return [{"via": "ssh-key", "state": UNKNOWN if dep else NO, "why": "depends_on_origin" if dep else refusal}]
+    if not usepam and sh[1].startswith("!"):
+        return [{"via": "ssh-key", "state": NO, "why": "usepam_no_locked"}]
+    pam_state, pam_status = (YES, None)
+    if usepam:
+        ctx = _Ctx(env, user, uid, gid, shell, sh, "sshd", origin, False)
+        pam_state, pam_status = pam_decides(ctx, ("account", "session"))
+        if pam_state == NO and pam_status == "account" and aging(env, sh) == "inactive":
+            pam_state, pam_status = NO, "inactive"
+    methods = _methods(cfg)
+    pa = (cfg.get("passwordauthentication") or "no").lower() == "yes"
+    # the key
+    if (cfg.get("pubkeyauthentication") or "yes").lower() == "no":
+        out.append({"via": "ssh-key", "state": NO, "why": "pubkey_off"})
+    elif uid == 0 and prl not in ("yes", "prohibit-password", "without-password"):
+        out.append({"via": "ssh-key", "state": NO, "why": "root_login"})
+    else:
+        keys, kunknown, kwhy = usable_keys(env, user, uid, home, cfg, origin)
+        keys = [k for k in keys if (k["file"], k["fp"]) not in set(after.get("keys_removed") or ())]
+        if bl is not None:
+            placed = []
+            for k in keys:
+                bad = bl.key(user, k)
+                if bad:
+                    kunknown = bad
+                else:
+                    placed.append(k)
+            keys = placed
+        st, why = _key_way(methods, keys, kwhy, pw_ok and pa and mark_base is None)
+        if st == NO and kunknown:
+            st, why = UNKNOWN, kunknown
+        if st == YES and pam_state != YES:
+            st, why = pam_state, ({NO: "pam_account" if pam_status != "session" else "pam_session",
+                                   UNKNOWN: "pam_unknown"}.get(pam_state))
+            if pam_status == "inactive":
+                why = "password_inactive"
+        if st == YES and pam_status == "new_authtok_reqd":
+            if not pw_ok:
+                st, why = NO, "password_change_no_password"
+            elif mark_base:
+                st, why = UNKNOWN, mark_base
+        if st == YES and pam_status == "new_authtok_reqd":
+            keys = [k for k in keys if not k["notty"]] if not notty_all else []
+            st, why = (YES, "password_change_interactive") if keys else (NO, "password_change_no_password")
+        out.append({"via": "ssh-key", "state": st, "why": why,
+                    "notty": notty_all or (st == YES and all(k["notty"] for k in keys))})
+    # the password
+    if not pa:
+        out.append({"via": "ssh-password", "state": NO, "why": "password_off"})
+    elif not pw_ok:
+        out.append({"via": "ssh-password", "state": NO, "why": "no_password"})
+    elif uid == 0 and prl != "yes":
+        out.append({"via": "ssh-password", "state": NO, "why": "root_login"})
+    elif mark_base:
+        out.append({"via": "ssh-password", "state": UNKNOWN, "why": mark_base})
+    elif not _method_allows(methods, {"password"}):
+        out.append({"via": "ssh-password", "state": NO, "why": "authmethods_unsatisfiable"})
+    else:
+        st = YES
+        if usepam:
+            ctx = _Ctx(env, user, uid, gid, shell, sh, "sshd", origin, True)
+            st, _s = pam_decides(ctx, ("auth", "account", "session"))
+        out.append({"via": "ssh-password", "state": st, "why": None if st == YES else ("pam_auth" if st == NO
+                                                                                     else "pam_unknown"),
+                    "notty": notty_all})
+    # what sshd does after letting it in: no administering from there
+    for w in out:
+        if w["state"] != YES:
+            continue
+        if (cfg.get("forcecommand") or "none").strip().lower() != "none":
+            w.update(state=UNKNOWN, why="sshd_forcecommand")
+        elif (cfg.get("chrootdirectory") or "none").strip().lower() != "none":
+            w.update(state=UNKNOWN, why="sshd_chroot")
+    if dep or (not origin and cfg.get("addr_dependent")):
+        for w in out:
+            if w["state"] != UNKNOWN:
+                w.update(state=UNKNOWN, why="depends_on_origin")
+    return out
+
+
 def _check(env, user, origin, since, base, mark, incidents, blocked, after) -> dict:
     pw = env.pw(user)
     if pw is None or not _NAME_RE.fullmatch(user):
@@ -1315,87 +1577,20 @@ def _check(env, user, origin, since, base, mark, incidents, blocked, after) -> d
     blocked = _blocked_origins() if blocked is None else blocked
     units_off = set(after.get("units_off") or ())
     alive = sshd_alive(env) and not (units_off & SSH_UNITS)
-    best_notty = None
     if not alive:
         way("ssh-key", NO, "sshd_off")
+    elif origin and origin in blocked:
+        way("ssh-key", NO, "blocked_origin")
     else:
-        cfg = sshd_effective(env, user, origin)
-        if cfg is None:
-            way("ssh-key", NO, "sshd_config_invalid")
-        elif origin and origin in blocked:
-            way("ssh-key", NO, "blocked_origin")
-        elif _loopback_only(cfg):
-            way("ssh-key", NO, "sshd_loopback")
-        else:
-            grs = groups_of(env, user, gid)
-            removed = {g for (u, g) in (after.get("groups_removed") or ()) if u == user}
-            refusal = sshd_allows(cfg, user, grs - removed, origin or TEST_ORIGIN)
-            usepam = (cfg.get("usepam") or "yes").lower() != "no"
-            prl = (cfg.get("permitrootlogin") or "prohibit-password").lower()
-            if refusal:
-                way("ssh-key", NO, refusal)
-            elif not usepam and sh[1].startswith("!"):
-                way("ssh-key", NO, "usepam_no_locked")
-            else:
-                pam_state, pam_status = (YES, None)
-                if usepam:
-                    ctx = _Ctx(env, user, uid, gid, shell, sh, "sshd", origin, False)
-                    pam_state, pam_status = pam_decides(ctx, ("account", "session"))
-                    if pam_state == NO and pam_status == "account" and aging(env, sh) == "inactive":
-                        pam_state, pam_status = NO, "inactive"
-                methods = _methods(cfg)
-                # the key
-                if (cfg.get("pubkeyauthentication") or "yes").lower() == "no":
-                    way("ssh-key", NO, "pubkey_off")
-                elif uid == 0 and prl not in ("yes", "prohibit-password", "without-password"):
-                    way("ssh-key", NO, "root_login")
-                else:
-                    keys, kwhy = usable_keys(env, user, uid, home, cfg, origin)
-                    keys = [k for k in keys if (k["file"], k["fp"]) not in set(after.get("keys_removed") or ())]
-                    if bl is not None:
-                        placed = []
-                        for k in keys:
-                            bad = bl.key(user, k)
-                            if bad:
-                                kwhy = bad
-                            else:
-                                placed.append(k)
-                        keys = placed
-                    st, why = _key_way(methods, keys, kwhy, pw_ok and (cfg.get("passwordauthentication") or "no").lower()
-                                       == "yes" and pw_base is None)
-                    if st == YES and pam_state != YES:
-                        st, why = pam_state, ({NO: "pam_account" if pam_status != "session" else "pam_session",
-                                               UNKNOWN: "pam_unknown"}.get(pam_state))
-                        if pam_status == "inactive":
-                            why = "password_inactive"
-                    if st == YES and pam_status == "new_authtok_reqd":
-                        if not pw_ok:
-                            st, why = NO, "password_change_no_password"
-                        elif pw_base:
-                            st, why = UNKNOWN, pw_base
-                    if st == YES and pam_status == "new_authtok_reqd":
-                        keys = [k for k in keys if not k["notty"]]
-                        st, why = (YES, "password_change_interactive") if keys else (NO, "password_change_no_password")
-                    if st == YES:
-                        best_notty = all(k["notty"] for k in keys)
-                    way("ssh-key", st, why)
-                # the password
-                if (cfg.get("passwordauthentication") or "no").lower() != "yes":
-                    way("ssh-password", NO, "password_off")
-                elif not pw_ok:
-                    way("ssh-password", NO, "no_password")
-                elif uid == 0 and prl != "yes":
-                    way("ssh-password", NO, "root_login")
-                elif pw_base:
-                    way("ssh-password", UNKNOWN, pw_base)
-                elif not _method_allows(methods, {"password"}):
-                    way("ssh-password", NO, "authmethods_unsatisfiable")
-                else:
-                    st = YES
-                    if usepam:
-                        ctx = _Ctx(env, user, uid, gid, shell, sh, "sshd", origin, True)
-                        st, _s = pam_decides(ctx, ("auth", "account", "session"))
-                    way("ssh-password", st, None if st == YES else ("pam_auth" if st == NO else "pam_unknown"))
+        cfgs, cwhy = sshd_configs(env, user, origin)
+        if not cfgs:
+            way("ssh-key", NO if cwhy == "sshd_config_invalid" else UNKNOWN, cwhy)
+        found = [_ssh_ways(env, cfg, user, uid, gid, home, shell, sh, origin, bl, mark_base=pw_base, after=after)
+                 for cfg in cfgs]
+        for via in ("ssh-key", "ssh-password"):
+            got = [w for pair in found for w in pair if w["via"] == via]
+            if got:
+                ways.append(max(got, key=lambda w: (_RANK[w["state"]], not w.get("notty"))))
     # the console
     con_units = [u for u in ("getty@tty1.service", "serial-getty@ttyS0.service", "serial-getty@hvc0.service",
                              "serial-getty@ttyAMA0.service")]
@@ -1412,7 +1607,7 @@ def _check(env, user, origin, since, base, mark, incidents, blocked, after) -> d
         ctx = _Ctx(env, user, uid, gid, shell, sh, "login", None, True)
         st, _s = pam_decides(ctx, ("auth", "account", "session"))
         way("console", st, None if st == YES else ("pam_auth" if st == NO else "pam_unknown"))
-    tty_way = any(w["state"] == YES and (w["via"] != "ssh-key" or not best_notty) for w in ways)
+    tty_way = any(w["state"] == YES and not w.get("notty") for w in ways)
     admin = admin_way(env, user, uid, gid, shell, sh, notty=not tty_way)
     if bl is not None and admin["state"] == YES and admin["via"] != "root":
         bad = bl.membership(user, gid) or (bl.sudo() if admin["via"] == "sudo" else None)
@@ -1426,10 +1621,15 @@ def _check(env, user, origin, since, base, mark, incidents, blocked, after) -> d
     return _result(user, ways, admin, [FIREWALL_NOTE] if any(w["via"].startswith("ssh") for w in ways) else [])
 
 
-def can_get_in(user: str, env: Env | None = None) -> bool:
-    """For closing an intruder's doors: can anyone get in with this account by some way («yes» or «unknown»)?"""
-    r = check(user, env=env)
-    return any(w["state"] in (YES, UNKNOWN) for w in r["ways"]) or (not r["ways"] and r["state"] != NO)
+def can_get_in(user: str, env: Env | None = None, origins=None) -> bool:
+    """For closing an intruder's doors: can anyone get in with this account by some way («yes» or «unknown»)? With
+    `origins` (where the intruder came from), asked from each of them; without, a doubt that depends on the origin is a
+    way in."""
+    for origin in list(origins or [])[:ORIGINS_MAX] or [None]:
+        r = check(user, origin=origin if origin and _ip(origin) is not None else None, env=env)
+        if any(w["state"] in (YES, UNKNOWN) for w in r["ways"]) or (not r["ways"] and r["state"] != NO):
+            return True
+    return False
 
 
 def _methods(cfg: dict) -> list[list[str]] | None:
@@ -1570,8 +1770,22 @@ def _origins(user: str, base: dict | None) -> list[str | None]:
     return ips or [None]
 
 
-def _incident_since(at: float) -> bool | None:
-    """Any high or critical finding since `at`? None if it cannot be read."""
+def _incidents_between(oracle, start: float, end: float) -> bool | None:
+    """Any incident in [start, end)? `oracle(start, end)` answers it; an oracle of one argument answers «any incident
+    from x on», and then the one at `end` (the incident being handled) is the last one."""
+    if oracle is None:
+        return None
+    try:
+        return oracle(start, end)
+    except TypeError:
+        a, b = oracle(start), oracle(end)
+        if a is None or b is None:
+            return None
+        return bool(a) and not bool(b)
+
+
+def _incident_since(at: float, until: float | None = None) -> bool | None:
+    """Any high or critical finding in [at, until)? None if it cannot be read."""
     try:
         from arx.modules.response import findings_store
         st = findings_store.load_findings()
@@ -1586,7 +1800,7 @@ def _incident_since(at: float) -> bool | None:
                                                                                          "%Y-%m-%dT%H:%M:%S"))
         except (TypeError, ValueError):
             return None
-        if t >= at:
+        if t >= at and (until is None or t < until):
             return True
     return False
 
