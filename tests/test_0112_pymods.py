@@ -63,7 +63,7 @@ class _Host(unittest.TestCase):
         return next((pkg for p, pkg in self.packages.items() if path == p or p.startswith(path + "/")), None)
 
     def intact(self, path, pkg):
-        return None if pkg == "sin-sumas" else path not in self.touched
+        return None if pkg in ("sin-sumas", "con-sumas") else path not in self.touched
 
     def accept(self, key, item):
         self.sets.setdefault(key, {})[item] = 1
@@ -181,6 +181,21 @@ class WhatChanges(_Host):
         self.tx["sin-sumas"] = {"t0": 1}
         self.put(self.dist + "/viejo.py", pkg="sin-sumas")
         self.assertEqual(self.look(), [])
+        self.tx["con-sumas"] = {"t0": 1}                           # uno que los trae, y de ese fichero no lo sabe decir
+        self.put(self.dist + "/raro.py", pkg="con-sumas")
+        self.assertEqual([f["sev"] for f in self.look()], ["high"])
+
+    def test_a_directory_that_a_python_of_the_system_begins_to_look_in(self):
+        """Lo que aparece con un Python nuevo del sistema no se da por normal: se mira."""
+        self.sealed()
+        new = self.root + "/lib/python3.14"
+        self.where[new] = "system"
+        self.put(new + "/os.py", pkg="libpython3.14")
+        self.assertEqual(self.look(), [])
+        other = self.root + "/lib/python3.15"
+        self.where[other] = "system"
+        self.put(other + "/mio.py")
+        self.assertEqual([f["sev"] for f in self.look()], ["high"])
 
     def test_a_link_counts_for_where_it_leads(self):
         self.sealed()
@@ -217,7 +232,9 @@ class WhatChanges(_Host):
         self.put(self.pip + "/x.pth", self.pip + "/sitecustomize.py", self.std + "/usercustomize.py")
         self.assertEqual(self.look(), [])
         self.put(self.pip + "/sitecustomize/__init__.py", self.pip + "/paq/sitecustomize.py")
-        self.assertEqual(len(self.look()), 1)
+        got = self.look()
+        self.assertEqual(len(got), 1)
+        self.assertIn("paq/sitecustomize.py, sitecustomize/__init__.py", got[0]["detail"])
 
 
 class WhatPipInstalls(_Host):
@@ -327,7 +344,7 @@ class WhatPipInstalls(_Host):
         self.ran()
         self.install("pip", "25.0", seen=False, **{"pip/__init__.py": "v = 25\n", "../../../bin/pip": "# pip 25\n"})
         self.assertEqual([f["sev"] for f in self.look()], ["med"])
-        self.runs.clear()
+        self.later()
         exe = os.path.normpath(self.pip + "/../../../bin/pip")
         self.ran(exe, os.stat(exe).st_ctime)
         self.install("flask", "3.0", seen=False)
@@ -337,6 +354,19 @@ class WhatPipInstalls(_Host):
         self.ran(exe, os.stat(exe).st_ctime)
         self.install("click", "8.1", seen=False)
         self.assertEqual([f["sev"] for f in self.look()], ["med", "med", "high"], "no es como lo dejó pip")
+
+    def test_an_installer_from_an_installation_that_was_not_seen(self):
+        self.sealed()
+        self.install("pip", "25.0", seen=False, **{"pip/__init__.py": "v = 25\n", "../../../bin/pip": "# pip 25\n"})
+        first = self.look()
+        self.assertEqual([f["sev"] for f in first], ["high"])
+        exe = os.path.normpath(self.pip + "/../../../bin/pip")
+        self.ran(exe, os.stat(exe).st_ctime)
+        self.install("flask", "3.0", seen=False)
+        self.assertEqual([f["sev"] for f in self.look()], ["high", "high"])
+        self.accept(pymods.SET, first[0]["item"])                  # y si se acepta, vale
+        self.install("click", "8.1", seen=False)
+        self.assertEqual([f["sev"] for f in self.look()], ["high", "med"])
 
     def test_the_same_content_is_not_a_change(self):
         """Cambiar el dueño o los permisos de todo, o volver a copiarlo, no cambia lo que se carga."""
@@ -368,6 +398,35 @@ class WhatPipInstalls(_Host):
         self.put(self.pip + "/mio.py", code="x = 'otra'\n")
         self.assertEqual([f["sev"] for f in self.look()], ["high"])
         self.assertIn("mio.py", self.look()[0]["detail"])
+
+    def test_a_list_from_before_the_baseline(self):
+        """El RECORD ya estaba al sellar, aunque no se recuerde su contenido."""
+        self.install("flask", "3.0", seen=False)
+        with mock.patch.object(pymods, "SUMS_MAX", 0):
+            self.sealed()
+            os.utime(self.pip + "/flask/core.py")
+            self.assertEqual([f["sev"] for f in self.look()], ["med"])
+
+    def test_a_list_written_after_is_not_from_before(self):
+        self.install("flask", "3.0")
+        rec = self.pip + "/flask-3.0.dist-info/RECORD"
+        for began, there in ((time.time() - 100, False), (time.time() + 1, True)):
+            sums = {}
+            self.assertIs(pymods._learn(self.pip, fsworker.tree(self.pip), sums, began, "", time.monotonic() + 60), True)
+            self.assertEqual(rec in sums, there)
+
+    def test_what_changes_while_it_is_read(self):
+        self.sealed()
+        self.put(self.pip + "/mio.py")
+        real = fsworker.file_hash
+
+        def moved(path, *a, **kw):
+            got = real(path, *a, **kw)
+            return {**got, "st": {**got["st"], "ctime_ns": got["st"]["ctime_ns"] + 1}}
+        with mock.patch.object(fsworker, "file_hash", moved):
+            self.assertEqual(self.look(), [])
+            self.assertTrue(self.half)
+        self.assertEqual([f["sev"] for f in self.look()], ["high"])
 
     def test_what_was_installed_while_it_was_being_learned(self):
         self.put(self.pip + "/mio.py")
@@ -463,6 +522,34 @@ class TheBytecode(_Host):
             got = self.look()
             self.assertEqual([f["sev"] for f in got], ["med"])
             self.assertIn("flask/__pycache__/core", got[0]["detail"])
+            self.accept(pymods.SET, got[0]["item"])
+            with open(self.pip + "/flask-3.0.dist-info/RECORD", "a", encoding="utf-8", newline="\n") as f:
+                f.write("flask-3.0.dist-info/INSTALLER,,\n")         # la lista, escrita otra vez, con los mismos ficheros
+            for rel in ("/flask/core.py", "/flask/__init__.py"):
+                os.utime(self.pip + rel)
+            with open(pycache_of(self.pip + "/flask/core.py"), "ab") as f:
+                f.write(b"mas")
+            got = self.look()
+            self.assertEqual([(f["sev"], "flask/__pycache__/core" in f["detail"]) for f in got], [("med", True)])
+
+    def test_what_there_was_no_time_for(self):
+        """Lo que el trabajador no llegó a comparar se queda para la vuelta siguiente."""
+        self.sealed()
+        self.kept(self.dist + "/six.py")
+        with mock.patch.object(fsworker, "kept", lambda pairs, _s: []):
+            self.assertEqual(self.look(), [])
+            self.assertTrue(self.half)
+        self.assertEqual(self.look(), [])
+        self.assertFalse(self.half)
+        at = pycache_of(self.dist + "/six.py")
+        real = fsworker.kept
+
+        def moved(pairs, seconds):
+            return [[ok, [*st[:4], st[4] + 1]] for ok, st in real(pairs, seconds)]
+        os.utime(at)
+        with mock.patch.object(fsworker, "kept", moved):           # cambió mientras se comparaba
+            self.assertEqual(self.look(), [])
+            self.assertTrue(self.half)
 
     def test_the_worker_says_the_same(self):
         at, src = self.kept(self.dist + "/six.py"), self.dist + "/six.py"
@@ -494,6 +581,22 @@ class TheTree(_Host):
         os.utime(self.std + "/os.py", (5, 5))
         self.assertNotEqual(fsworker.tree(self.std)["os.py"], got["os.py"])
         self.assertEqual(fsworker.tree(self.std)["json"], got["json"])
+        before = fsworker.tree(self.std)["os.py"]                  # otro fichero, con el tamaño y la fecha del de antes
+        self.put(self.root + "/otro", code="y = 2\n")
+        os.utime(self.root + "/otro", (5, 5))
+        os.replace(self.root + "/otro", self.std + "/os.py")
+        self.assertNotEqual(fsworker.tree(self.std)["os.py"], before)
+
+    def test_a_link_that_goes_round(self):
+        os.symlink(".", self.std + "/json/otra")
+        self.assertEqual(len(fsworker.tree(self.std)["json"]), fsworker.MARK, "cada fichero, una vez")
+        with open(self.root + "/x", "w", encoding="utf-8", newline="\n"):
+            pass
+        os.symlink(self.root + "/x", self.std + "/json/enlace.py")
+        before = fsworker.tree(self.std)["json"]
+        os.unlink(self.std + "/json/enlace.py")
+        os.symlink("../../../x", self.std + "/json/enlace.py")
+        self.assertNotEqual(fsworker.tree(self.std)["json"], before, "el enlace, y no solo a dónde lleva")
 
     @unittest.skipIf(os.geteuid() == 0, "root lo lista todo")
     def test_what_cannot_be_listed_is_not_nothing(self):
@@ -553,6 +656,7 @@ class WhereItLooks(_Host):
         site = venv + "/lib/python3.13/site-packages"
         self.put(site + "/m.py", self.root + "/opt/linked/n.py", self.root + "/py/lib/python3.12/site-packages/z.py")
         self.put(site + "/x.pth", code=f"# nota\nimport sys\n{self.root}/opt/linked\nno/esta\n")
+        self.put(site + "/import sys/a.py", site + "/# nota/b.py")     # ni un comentario ni una orden son una ruta
         pythons = {self.root + "/py/bin/python3": []}
         with mock.patch.object(pymods, "_running", lambda: {("/usr/bin/python3.13", venv + "/bin/python", 0)}):
             got = REAL_PLACES(pythons)

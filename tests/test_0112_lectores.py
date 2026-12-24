@@ -280,6 +280,62 @@ class WhoWasIt(unittest.TestCase):
             got = secretreads.look(seen.record(100), seen.scripts)
         self.assertEqual((got.get("gone"), got.get("exe")), (True, None))
 
+    def exec_(self, line, script, head, flags=0, exe=PY, name=None, **k):
+        """Un proceso con esa línea de órdenes, del que el núcleo apuntó en su exec ese guion (con esa primera línea)."""
+        seen = Processes(self, {100: (1000, exe, line)})
+        seen.first[script] = head
+        seen.scripts.name = lambda said: name or script
+        said = {"key": key(script), "gen": 0, "flags": flags, "at": 0}
+        return secretreads.look(seen.record(100, script=said, comm=os.path.basename(script)[:15], **k), seen.scripts)
+
+    def test_the_script_is_the_one_of_its_exec(self):
+        """Lo que diga su línea de órdenes no cambia cuál es; lo que se le dio, con otra línea que la suya, no se sabe."""
+        got = self.exec_("python3 /srv/copia.py /datos", "/srv/copia.py", [PY])
+        self.assertEqual((got["script"], got["told"]["key"], got["told"]["same"]), ("/srv/copia.py", key("/srv/copia.py").hex(), True))
+        self.assertNotIn("odd", got)
+        for line in ("python3 /srv/otra.py", "python3 -m http.server", "python3"):
+            got = self.exec_(line, "/srv/copia.py", [PY])
+            self.assertEqual((got.get("script"), got["told"]["same"]), ("/srv/copia.py", True), line)
+        got = self.exec_("python3 copia.py", "/srv/copia.py", [PY], name="./copia.py")
+        self.assertEqual(got["script"], "/srv/copia.py", "se ejecutó desde su directorio")
+
+    def test_the_options_of_its_first_line(self):
+        self.assertTrue(self.exec_("python3 -I /srv/copia.py", "/srv/copia.py", [PY, "-I"])["alone"])
+        self.assertNotIn("alone", self.exec_("python3 -I /srv/copia.py", "/srv/copia.py", [PY]), "eso no lo dice su fichero")
+
+    def test_a_script_that_is_not_known_is_nobody(self):
+        """Su intérprete es otro guion, su fichero no tiene primera línea, o no es de un lenguaje que se conozca."""
+        for head, flags in (([PY], execscript.CHAIN), ([], 0), (["/opt/raro"], 0)):
+            exe = PY if head != ["/opt/raro"] else "/opt/raro"
+            got = self.exec_("x", "/srv/copia.py", head, flags, exe=exe)
+            self.assertTrue(got.get("odd"), (head, flags))
+            self.assertNotIn("told", got)
+
+    def test_through_env_it_is_that_script(self):
+        got = self.exec_("python3 /srv/copia.py", "/srv/copia.py", ["/usr/bin/env", "python3"], execscript.VIA)
+        self.assertEqual((got["script"], got["told"]["same"], "by" in got), ("/srv/copia.py", True, False))
+        got = self.exec_("python3 /srv/otra.py", "/srv/copia.py", ["/usr/bin/env", "python3"], execscript.VIA)
+        self.assertNotIn("told", got, "corre otro, a mano")
+        self.assertNotIn("by", got)
+
+    def test_what_a_script_became(self):
+        """El `exec java -jar …` de una shell: el programa es java, y quien lo lanzó, el guion que ya no está."""
+        got = self.exec_("java -jar /srv/copia.jar", "/srv/copia.sh", [BASH], execscript.VIA, exe=JAVA)
+        self.assertEqual((got["exe"], got["jars"]), (JAVA, ["/srv/copia.jar"]))
+        by = got["by"]
+        self.assertEqual((by["script"], by["lang"], by["via"], by["told"]["same"], by["env"]),
+                         ("/srv/copia.sh", "sh", True, True, {}))
+        self.assertNotIn("odd", got)
+        self.assertNotIn("by", self.exec_("cat /x", "/usr/bin/zgrep", [BASH], execscript.VIA, exe="/usr/bin/cat"),
+                         "un guion del sistema que lee lo que se le diga")
+
+    def test_a_kernel_that_does_not_say_which_script(self):
+        seen = Processes(self, {100: (1000, PY, "python3 /srv/copia.py")})
+        got = secretreads.look(seen.record(100, script=None, comm="copia.py"))
+        self.assertTrue(got["mute"])
+        self.assertNotIn("told", got)
+        self.assertNotIn("mute", secretreads.look(seen.record(100, script=None, comm="copia.py"), seen.scripts))
+
     def test_only_what_reads_what_it_is_told_belongs_to_another(self):
         got = self.look({**self.TREE, 100: (1000, PERL, "perl /root/copia.pl")}, above=(95, 90), comm="copia.pl")
         self.assertNotIn("by", got)

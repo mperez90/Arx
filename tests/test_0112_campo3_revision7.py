@@ -299,6 +299,35 @@ class MainAdmission(unittest.TestCase):
                          [("exe", {"path": SMBD, "state": "unowned"}),
                           ("lib", {"path": LIBAUTH, "state": "changed"})])
 
+    def test_an_executable_that_is_not_the_file_at_its_path_keeps_it_out(self):
+        from arx.modules import exeid
+        self.verdicts = {LIBAUTH: "changed"}
+        asked = []
+        with mock.patch.object(exeid, "another", lambda pid, path=None, proc="/proc": asked.append((pid, path, proc)) or True):
+            why = smbprobe.main_trust(100)
+        self.assertEqual(asked, [(100, SMBD, self.proc)])
+        self.assertEqual(why, [("exe", {"path": SMBD, "state": "other"}), ("lib", {"path": LIBAUTH, "state": "changed"})])
+        self.assertIn("lo que tiene cargado no es el fichero de esa ruta", smbprobe.trust_text(*why[0]))
+
+    def test_a_library_that_is_not_the_file_at_its_path_keeps_it_out(self):
+        from arx.modules import exeid
+        for name, code in (("igual", "x"), ("otra", "y")):
+            with open(os.path.join(self.tmp, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(code)
+        maps = os.path.join(self.proc, "100", "map_files")
+        os.makedirs(maps)
+        lib = os.path.realpath(os.path.join(self.tmp, "lib.so"))
+        with open(lib, "w", encoding="utf-8", newline="\n") as f:
+            f.write("x")
+        self.write(maps=CLEAN_MAPS + f"7f60-7f70 r-xp 00000000 08:01 15 {lib}\n")
+        for to, want in ((lib, []), (os.path.join(self.tmp, "igual"), []),
+                         (os.path.join(self.tmp, "otra"), [("lib", {"path": lib, "state": "other"})])):
+            os.symlink(to, os.path.join(maps, "7f60-7f70"))
+            self.assertEqual(smbprobe.main_trust(100), want, to)
+            os.unlink(os.path.join(maps, "7f60-7f70"))
+        self.assertEqual(smbprobe.main_trust(100), [], "sin poder mirarlo, lo que diga la ruta")
+        self.assertTrue(exeid.swapped(lib, lib + ".no-esta"))
+
     def test_only_what_is_admitted_enters_the_map_and_counts_and_the_rest_is_an_alert(self):
         self.write(env=b"LD_PRELOAD=/tmp/x.so\0")
         maps: dict = {}

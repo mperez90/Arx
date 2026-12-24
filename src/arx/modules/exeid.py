@@ -61,6 +61,15 @@ def another(pid, path: str | None = None, proc: str = "/proc") -> bool:
     return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and of(pid, path, proc) == OTHER
 
 
+def swapped(link: str, path: str) -> bool:
+    """¿Lleva ese enlace de /proc (el de una biblioteca cargada, en map_files) a otra cosa que el fichero de esa ruta? Si no se
+    puede leer no dice nada."""
+    from arx.modules import fusefence
+    runs, found = _stat(link), fusefence.safe_stat(path)
+    return bool(runs) and not (found and ((runs.st_dev, runs.st_ino) == (found.st_dev, found.st_ino) or
+                                          _alike(link, runs, path, found)))
+
+
 def package(pid, path: str, proc: str = "/proc") -> str | None:
     """El paquete de lo que corre ese proceso; None si no es de ninguno. NoAnswer si el gestor no contesta."""
     from arx.modules import provenance

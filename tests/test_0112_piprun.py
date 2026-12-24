@@ -53,6 +53,7 @@ class WhatRan(unittest.TestCase):
         for args, want in ((["-m", "pip", "install", "x"], "-m"), (["-mpip"], "-m"), (["-Im", "pip"], "-m"),
                            (["-X", "dev", "-m", "pip"], "-m"), (["-W", "ignore", "-I", "/usr/bin/pip3", "install"], "/usr/bin/pip3"),
                            (["/usr/bin/app.py", "-m", "pip"], None), (["-c", "x", "-m", "pip"], None), (["-Ic", "pip"], None),
+                           (["-c", "/usr/bin/pip"], None), (["-Ic", "/usr/bin/pip"], None),
                            (["-m", "http.server"], None), (["pip"], None), (["-m"], None), ([], None), (["-I"], None)):
             self.assertEqual(piprun._what(args), want, args)
 

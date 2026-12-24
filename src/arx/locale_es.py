@@ -395,6 +395,8 @@ ES = {
         "no hay base de paquetes contra la que comprobarlo",
     "it does not belong to any package":
         "no pertenece a ningún paquete",
+    "what is loaded is not the file at that path":
+        "lo que tiene cargado no es el fichero de esa ruta",
     "changed since its package installed it":
         "cambió desde que lo instaló su paquete",
     "dpkg has no checksum for it: it cannot be proven intact":
