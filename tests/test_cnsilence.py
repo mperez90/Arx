@@ -115,6 +115,13 @@ class Hears(Base):
             self.beat(e)
         self.assertEqual((self.k.threads, cnsilence.findings()), (0, []))
 
+    def test_without_the_count_it_does_not_try(self):
+        e = self.ear()
+        with mock.patch.object(cnsilence.procid, "births", lambda: None):
+            for _ in range(3):
+                self.beat(e)
+        self.assertEqual((self.k.threads, e.deaf, cnsilence.findings()), (0, False, []))
+
     def test_one_whose_notice_did_not_fit_is_one_try_and_no_finding(self):
         e = self.ear()
         for _ in range(3):
