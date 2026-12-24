@@ -132,14 +132,14 @@ class S9_RequestsLiveInTheGate(_Channel):
 class S9_LoosenCodeOnlyWhenTheGateSaysSo(_Channel):
     def test_written_by_hand_it_still_asks(self):
         with mock.patch.dict(accounts._GATE, {"seen": False}):
-            config.save_config({**config.load_config(), "channels": {"loosen": "code"}})
+            config.save_config({**config.load_config_disk(), "channels": {"loosen": "code"}})
         self.say(f"/unlock ana {self.luis_code()}")
         self.assertEqual(self.unlocked, [])
         self.assertEqual(len(confirm.pending()), 1)
 
     def test_set_with_an_account_it_is_code_alone(self):
         self.assertEqual(self.login("mperez", KEY, "configure", "config set channels.loosen"), "mperez")
-        config.save_config({**config.load_config(), "channels": {"loosen": "code"}})
+        config.save_config({**config.load_config_disk(), "channels": {"loosen": "code"}})
         self.say(f"/unlock ana {self.luis_code()}")
         self.assertEqual(self.unlocked, ["ana"])
 

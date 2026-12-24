@@ -23,7 +23,7 @@ from unittest import mock  # noqa: E402
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
-from arx import config  # noqa: E402
+from arx import config, fswalk  # noqa: E402
 from arx.modules import filewatch, gate, gate_cli, opwrites, ransomcanary, vitals  # noqa: E402
 
 NAMES = (b"x\xff\xfe", b"dos\nlineas", b"n" * 255)
@@ -62,6 +62,10 @@ class _Gate(unittest.TestCase):
         self.top = os.path.join(self.tmp, "zona")
         os.mkdir(self.top)
 
+    @staticmethod
+    def found(dirs):
+        return lambda tops, limit, scan=None: (list(dirs) if tops else [], collections.Counter(), len(dirs))
+
     def made(self):
         """Las carpetas con esos nombres que este sistema de ficheros admite (APFS no admite la que no es UTF-8)."""
         out = []
@@ -91,7 +95,7 @@ class EveryPathIsMarkedAsItIs(_Gate):
             with mock.patch.object(gate.os, "stat", lambda p: st), mock.patch.object(gate.os, "lstat", lambda p: st), \
                     mock.patch.object(filewatch, "sensitive_files", lambda: [path]), \
                     mock.patch.object(ransomcanary, "load", lambda: [{"path": path, "dev": 1, "ino": 2}]), \
-                    mock.patch.object(gate, "_subdirs", lambda top, limit: [path]), \
+                    mock.patch.object(gate, "_subdirs_wide", self.found([path])), \
                     mock.patch("arx.modules.ransomware.data_roots", lambda cfg: []), \
                     mock.patch("arx.modules.ransomware.watch_mounts", lambda roots: [path]), \
                     mock.patch.object(opwrites, "script_dirs", lambda: [path]):
@@ -132,7 +136,7 @@ class OneThatFailsDoesNotStopTheOthers(_Gate):
         with mock.patch.object(gate.os, "stat", lambda p: st), mock.patch.object(gate.os, "lstat", lambda p: st), \
                 mock.patch.object(filewatch, "sensitive_files", lambda: three), \
                 mock.patch.object(ransomcanary, "load", lambda: [{"path": p, "dev": 1, "ino": 2} for p in three]), \
-                mock.patch.object(gate, "_subdirs", lambda top, limit: three), \
+                mock.patch.object(gate, "_subdirs_wide", self.found(three)), \
                 mock.patch.object(gate, "tmpfs_zones", lambda: [{"path": p, "devno": p, "name": p} for p in three]), \
                 mock.patch.object(gate, "root_dirs", lambda tmpfs: []), \
                 mock.patch.object(gate, "container_zones", lambda images: [{"path": p, "container": p} for p in three]), \
@@ -205,7 +209,7 @@ class AsDeepAsItGoes(_Gate):
         old = sys.getrecursionlimit()
         sys.setrecursionlimit(base + 80)
         try:
-            dirs = gate._subdirs(self.top, 4000)
+            dirs = gate._subdirs_wide([self.top], 4000)[0]
             found = gate._path_of_inode(os.stat(os.path.join(d, "x")).st_ino, [self.top])
         finally:
             sys.setrecursionlimit(old)
@@ -215,11 +219,13 @@ class AsDeepAsItGoes(_Gate):
         for rel in ("a/a/a/a", "b/b", "c/c"):
             os.makedirs(os.path.join(self.top, rel))
         os.symlink("/", os.path.join(self.top, "enlace"))
-        got = [os.path.relpath(d, self.top) for d in gate._subdirs(self.top, 5)]
-        self.assertEqual((len(got), got[0], set(got[1:4])), (5, ".", {"a", "b", "c"}))
-        self.assertIn(got[4], ("a/a", "b/b", "c/c"))
-        self.assertEqual(len(gate._subdirs(self.top, 4000)), 9)
-        self.assertEqual(gate._subdirs(os.path.join(self.top, "no"), 5), [])
+        for dirs in (lambda top, n: gate._subdirs_wide([top], n)[0],
+                     lambda top, n: [d for d, e in fswalk.walk(top, n) if e is None]):
+            got = [os.path.relpath(d, self.top) for d in dirs(self.top, 5)]
+            self.assertEqual((len(got), got[0], set(got[1:4])), (5, ".", {"a", "b", "c"}))
+            self.assertIn(got[4], ("a/a", "b/b", "c/c"))
+            self.assertEqual(len(dirs(self.top, 4000)), 9)
+            self.assertEqual(dirs(os.path.join(self.top, "no"), 5), [])
 
 
 class EveryNoticeCanBeWritten(_Gate):
