@@ -1047,6 +1047,12 @@ class TheGateVouchesForTheReason(_Signed):
         with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: []):
             self.assertIs(self.stop("restart")["add"]["vouched"], False)
 
+    def test_a_memory_restart_is_one_that_was_confirmed(self):
+        for now, confirmed, vouched in ((30.0, 0.0, False), (30.0, 20.0, True), (9000.0, 0.0, False), (9000.0, 8000.0, False)):
+            self.k.mem_confirmed_at = confirmed
+            with mock.patch.object(time, "monotonic", lambda n=now: n):
+                self.assertIs(self.stop("memory")["add"]["vouched"], vouched, (now, confirmed))
+
     def test_an_upgrade_is_the_one_the_guardian_announced(self):
         with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
             self.k.cfg = {"protect": {"enabled": False}}
