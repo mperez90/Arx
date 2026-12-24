@@ -3290,6 +3290,15 @@ several ordinary accounts, never sends the gate back to observing. For an accoun
 story (section 10.1): right after a login from a new place, with a key just added, it confirms an intrusion and the
 account is contained.
 
+When something general breaks several services at once (an update, a setting of the whole server), the gate watches those
+services for an hour instead of stopping them, and everything else stays as it was. It takes four services of the system
+denied within ten minutes, at least three of them exactly as their signed package left them, and only for what root or a
+system account runs. You get a high finding with the services, the time it ends and the packages that had just changed. A
+service whose unit somebody created or changed in the last hour, and not its package, stays denied and makes the finding
+critical. When the hour ends the gate prevents again by itself and tells you what ran meanwhile, so that you can allow
+what they need for good (`sudo arx gate allow <path> --unit <unit>`). `sudo arx gate` lists the services it is only
+watching, and `sudo arx gate prevent` ends it at once. A known malicious hash never runs, not even then.
+
 Why it cannot hang your server: it **never marks system binaries** (an exec from `/usr/bin` never waits for Arx,
 whatever happens to the gate); it runs **without a CPU cap** and with the highest weight; and systemd watches it
 (`WatchdogSec=10s`). Measured in the lab: 2,000 execs of `/bin/true` take the same with and without the gate.

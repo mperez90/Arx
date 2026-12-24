@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import unitpath
+from arx.modules import gatebreak, unitpath
 from arx.redact import printable
 from arx.textio import textlines, textread
 
@@ -165,11 +165,12 @@ def run(args: argparse.Namespace) -> int:
         except ValueError:
             days = 0
         habits = {k: n for k, n in _observed_habits(gate.OBSERVE_DAYS).items() if not _covered(k, s)}
-        if not args.force and (s["mode"] == "off" or days < gate.OBSERVE_DAYS):
+        already = s["mode"] == "prevent"     # ya impide: solo acaba lo que por ahora mira sin parar (gatebreak)
+        if not args.force and not already and (s["mode"] == "off" or days < gate.OBSERVE_DAYS):
             print(tr("Only {d} day(s) observing (it takes {n}): arx gate on, wait, and review arx gate log. "
                      "--force to skip it.", d=days, n=gate.OBSERVE_DAYS))
             return 1
-        if habits and not args.force:
+        if habits and not args.force and not already:
             print(tr("In prevent mode these would be denied (allow what is legitimate first, or --force):"))
             for (unit, sh), n in sorted(habits.items(), key=lambda kv: -kv[1])[:20]:
                 print(f"  {n:5}×  {printable(unitpath.label(unit) if unit else '—')}  {printable(sh)}")
@@ -177,12 +178,14 @@ def run(args: argparse.Namespace) -> int:
         if not _hardening_free() and not _word(cfg):
             return 1
         _set(mode="prevent")
-        def cleared(st: dict) -> None:
+        def asked(st: dict) -> None:
             st.pop("avalanche", None)
-            st["avalanche_cleared"] = time.time()
-        if not gate._update_state(cleared, wait=config.LOCK_WAIT_S):
+            st.pop("breaks", None)
+            st["prevent_asked"] = time.time()
+        if not gate._update_state(asked, wait=config.LOCK_WAIT_S):
             print(tr("⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another "
-                     "Arx process holds it): the avalanche mark stays. Run  arx gate prevent  again in a moment."))
+                     "Arx process holds it): what it only watches now goes on for up to an hour. Run  arx gate prevent  "
+                     "again in a moment."))
             return 1
         _restart_gate()
         print(tr("✓ Gate in prevent mode: services, containers and accounts without administration can no longer run "
@@ -300,9 +303,10 @@ def run(args: argparse.Namespace) -> int:
     st = gate.status()
     print(tr("\n▸ Arx: gate (prevention)"))
     print(tr("  mode           {req} (effective: {eff})", req=st["configured"], eff=st["effective"]))
-    if st.get("avalanche"):
-        print(tr("  ⚠ it went back to observing by itself after {n} denials in a minute (arx gate log; arx gate "
-                 "prevent to deny again)", n=st["avalanche"].get("count")))
+    if st["effective"] == "prevent" and \
+            (now := gatebreak.Breaks(st.get("breaks"), asked=st.get("prevent_asked"))).units():
+        print(tr("  ⚠ until {at} UTC it watches instead of stopping: {units} (arx gate log; arx gate prevent to stop them already)",
+                 at=datetime.fromtimestamp(now.until(), timezone.utc).strftime("%H:%M"), units=", ".join(sorted(now.units()))))
     if st.get("zones"):
         print(tr("  zones          {z}", z=", ".join(printable(z) for z in st["zones"])))
         print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))

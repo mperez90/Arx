@@ -146,7 +146,9 @@ prevent mode, a service or a container can't run a file from those places unless
 hashes are denied anywhere it watches. It never delays the system's own programs, and systemd watches it. A script
 read by an interpreter from those places is judged by the process watch: a service doing that is frozen at once. The
 experimental eBPF-LSM backend loads a small program on `bprm_check_security` (built from the kernel's own BTF, no
-compiler) that denies in the kernel for the units and zones the gate hands it.
+compiler) that denies in the kernel for the units and zones the gate hands it, and counts each denial by cgroup and account. What
+breaks several services at once is told apart by `modules/gatebreak.py`: the guard answers whose each unit is, and the ones
+of a package are watched for an hour; the kernel and fanotify read that one list.
 
 ## 5. Tamper resistance
 

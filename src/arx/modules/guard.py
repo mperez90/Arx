@@ -1610,8 +1610,10 @@ def _recovery_take() -> list[dict]:
 
 
 def _gate_findings() -> list[dict]:
-    from arx.modules import gate
-    return gate.findings() + gate.health_findings()
+    from arx.modules import gate, gatebreak
+    events = gate.read_events()
+    gatebreak.answer(events)      # lo que el gate pregunta de alguna unidad: cuanto antes, corre lo que se rompió
+    return gate.findings(events) + gate.health_findings()
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,

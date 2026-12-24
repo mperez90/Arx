@@ -29,7 +29,7 @@ class AnyFds(dict):
     def __contains__(self, key):
         return True
 
-OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16, "hook": 1}
+OFF = {"i_uid": 4, "file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16, "hook": 1}
 SHM_DEV = 25
 M64 = (1 << 64) - 1
 
@@ -174,8 +174,8 @@ class Heartbeat(unittest.TestCase):
 class Pins(unittest.TestCase):
     def enforcer(self):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
-        e.link_fd, e.prog_fd, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = 11, 12, 13, 14, 15, 16
-        e.protected, e.zones, e.seen, e.pinned, e.mono_offset_ns = {}, set(), {}, None, 0
+        e.link_fd, e.prog_fd, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd, e.by_fd = 11, 12, 13, 14, 15, 16, 17
+        e.protected, e.zones, e.owed, e.pinned, e.mono_offset_ns = {}, set(), {}, None, 0
         return e
 
     def test_policy_and_heartbeat_maps_are_read_only_for_programs(self):
@@ -195,14 +195,15 @@ class Pins(unittest.TestCase):
             bpflsm.Enforcer(btf.name)
         for name in (b"arx_protect", b"arx_zones", b"arx_gate_hb"):
             self.assertTrue(made[name] & bpflsm.BPF_F_RDONLY_PROG, name)
-        self.assertFalse(made[b"arx_denied"] & bpflsm.BPF_F_RDONLY_PROG)
+        for name in (b"arx_denied", bpflsm.BY_MAP):
+            self.assertFalse(made[name] & bpflsm.BPF_F_RDONLY_PROG, name)
 
     def test_only_the_link_is_pinned(self):
         """Comprobación de la revisión: lo negado no tiene ruta (el gate siguiente llega desde el enlace)."""
         e, pinned = self.enforcer(), []
         with mock.patch.object(bpflsm, "obj_pin", lambda fd, path: pinned.append((fd, os.path.basename(path)))), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 100 + fd}):
-            self.assertEqual(e.gate_ids(), {"g_denied": 114, "g_protect": 113, "g_zones": 115, "g_hb": 116})
+            self.assertEqual(e.gate_ids(), {"g_denied": 114, "g_denied_by": 117, "g_protect": 113, "g_zones": 115, "g_hb": 116})
             e.pin_into("/sys/fs/bpf/arx-sec-1")
         self.assertEqual(pinned, [(11, "g_link")])
         self.assertEqual(bpflsm.GATE_PINS, ("g_link",))
@@ -216,16 +217,18 @@ class Pins(unittest.TestCase):
 
     def test_the_live_gate_consumes_what_it_counts(self):
         """U1: cada entrada de lo negado se lee y se borra en una llamada; lo que queda es lo que nadie contó."""
-        e, store = self.enforcer(), {struct.pack("<Q", 7): struct.pack("<QQ", 3, 99)}
+        e = self.enforcer()
+        store = {14: {struct.pack("<Q", 7): struct.pack("<QQ", 3, 99)},
+                 17: {struct.pack("<QII", 7, 33, 0): struct.pack("<QQQ", 3, 99, 0)}}
         e.protected = {7: "web.service"}
 
         def take(fd, key, vs):
-            return store.pop(key)
-        with mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
+            return store[fd].pop(key)
+        with mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: dict(store[fd])), \
                 mock.patch.object(bpflsm, "map_take", take):
-            self.assertEqual(e.denials(), [{"cgroup": 7, "unit": "web.service", "n": 3, "ino": 99}])
+            self.assertEqual(e.denials(), [{"cgroup": 7, "unit": "web.service", "n": 3, "ino": 99, "uid": 33, "owner": 0}])
             self.assertEqual(e.denials(), [])                      # ya contado: no vuelve a salir
-        self.assertEqual(store, {})
+        self.assertEqual(store, {14: {}, 17: {}})
 
     def test_map_take_falls_back_on_old_kernels(self):
         calls = []
@@ -248,8 +251,8 @@ class Pins(unittest.TestCase):
         g = bpflsm.SecretGuard("/p", {"ids": 5}, {}, True)
         done = []
         with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: done.append(struct.unpack("<I", v)[0])):
-            g.guard_ids({"g_denied": 113, "g_hb": 116})
-        self.assertEqual(done, [bpflsm.IDS_ANY_FD, 1])
+            g.guard_ids({"g_denied": 113, "g_denied_by": 117, "g_hb": 116})
+        self.assertEqual(done, [bpflsm.IDS_ANY_FD, bpflsm.IDS_ANY_FD, 1])
         code = bpflsm.sec_map_program({"map_id": 48, "group_leader": 1, "start": 2}, AnyFds())
         imms = {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x15}
         self.assertIn(bpflsm.IDS_ANY_FD, imms)
@@ -413,12 +416,12 @@ class SetMapGuard(unittest.TestCase):
 
     def test_without_the_gate_nobody_writes_its_maps_by_id(self):
         """V1: la política, las zonas y el latido no tienen ruta, pero se piden por id; con el gate muerto modguard ya
-        no está y solo queda el programa del conjunto, que guarda lo que está en «ids»: los cuatro mapas del gate."""
+        no está y solo queda el programa del conjunto, que guarda lo que está en «ids»: los cinco mapas del gate."""
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
-        e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = 13, 14, 15, 16
+        e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd, e.by_fd = 13, 14, 15, 16, 17
         with mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 50 + fd}):
             ids = e.gate_ids()
-        values = {name: (bpflsm.IDS_ANY_FD if name == "g_denied" else 1) for name in ids}
+        values = {name: (bpflsm.IDS_ANY_FD if name in bpflsm.GATE_DENIED else 1) for name in ids}
         for name in ("g_hb", "g_protect", "g_zones"):
             self.assertIn(name, ids)
             self.assertEqual(self.decide(values[name], write=True, vacant=False, registered=False), "deny", name)
@@ -490,8 +493,8 @@ class GateUsesTheSet(unittest.TestCase):
     def backend(self, n: int):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
         base = 100 * n
-        e.link_fd, e.prog_fd, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = (base + i for i in range(1, 7))
-        e.protected, e.zones, e.seen, e.pinned, e.mono_offset_ns = {}, set(), {}, None, 0
+        e.link_fd, e.prog_fd, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd, e.by_fd = (base + i for i in range(1, 8))
+        e.protected, e.zones, e.owed, e.pinned, e.mono_offset_ns = {}, set(), {}, None, 0
         e.close = lambda: None
         self.g.bpf = e
         return e
@@ -518,8 +521,8 @@ class GateUsesTheSet(unittest.TestCase):
             self.stale["exists"] = n > 1 and n % 2 == 0      # la mitad, tras la muerte de un gate (fijado ajeno)
             self.g._bpf_pin()
             self.assertIsNone(self.g.bpf_pin_why, n)
-            self.assertEqual(self.ids(), own | {1000 + fd for fd in (e.denied_fd, e.protect_fd, e.zones_fd,
-                                                                    e.hb_fd)}, n)
+            self.assertEqual(self.ids(), own | {1000 + fd for fd in (e.denied_fd, e.by_fd, e.protect_fd,
+                                                                    e.zones_fd, e.hb_fd)}, n)
             if n % 3 == 0:
                 self.g._bpf_drop()                             # observar: lo fijado y su id, fuera
                 self.assertEqual(self.ids(), own)

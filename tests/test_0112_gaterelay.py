@@ -753,7 +753,7 @@ class RelayAtWork(unittest.TestCase):
                               (bpflsm, "map_items", self.k.items),
                               (bpflsm, "_elem", lambda cmd, fd, key, value=None, flags=0:
                                self.k.m.get(fd, {}).get(key)),
-                              (bpflsm, "take_denials", lambda fd: [self.denials.pop(0)] if self.denials else []),
+                              (bpflsm, "take_denials", lambda fd, by=None, owed=None: [self.denials.pop(0)] if self.denials else []),
                               (gate, "_cgroup_names", lambda root=None: {4711: "web.service", 4712: "user-1001.slice"}),
                               (gate, "_append_events", lambda items, path=None: self.written.extend(items)),
                               (gate, "_kernel_paths", lambda items: items),
@@ -771,10 +771,12 @@ class RelayAtWork(unittest.TestCase):
         self.assertLess(abs(beat - __import__("time").monotonic_ns()), 10 ** 9)
 
     def test_what_the_kernel_denies_goes_to_the_gate_log(self):
-        self.denials[:] = [{"cgroup": 4711, "n": 3, "ino": 99}, {"cgroup": 4712, "n": 1, "ino": 98}]
-        self.assertEqual(self.r.drain() + self.r.drain(), 4)
+        self.denials[:] = [{"cgroup": 4711, "n": 2, "ino": 99, "uid": 33, "owner": 33},
+                           {"cgroup": 4711, "n": 1, "ino": 99, "uid": None, "owner": None}, {"cgroup": 4712, "n": 1, "ino": 98}]
+        self.assertEqual(self.r.drain() + self.r.drain() + self.r.drain(), 4)
         self.assertEqual([e["who"] for e in self.written],
-                         [{"kind": "service", "unit": "web.service", "rule": "bpf-lsm"},
+                         [{"kind": "service", "unit": "web.service", "rule": "bpf-lsm", "uid": 33},
+                          {"kind": "service", "unit": "web.service", "rule": "bpf-lsm"},
                           {"kind": "session", "uid": 1001, "rule": "bpf-lsm"}])
         self.assertTrue(all(e["action"] == "denied" and e["relay"] for e in self.written))
         self.assertIn("durante la sustitución del gate", self.written[0]["why"])
@@ -1332,7 +1334,7 @@ class EverythingLoadedBeforeThePackageChanges(unittest.TestCase):
         h = r.holds[0]
         h.who, h.occ, h.hb, h.denied, h.files = 1, 2, 3, 4, 5
         from arx import notify
-        with mock.patch.object(bpflsm, "take_denials", lambda fd: [{"cgroup": 1, "n": 1, "ino": 2}]), \
+        with mock.patch.object(bpflsm, "take_denials", lambda fd, by=None, owed=None: [{"cgroup": 1, "n": 1, "ino": 2}]), \
                 mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete), \
                 mock.patch.object(bpflsm, "map_items", k.items), \
                 mock.patch.object(bpflsm, "_elem", lambda *a, **kw: b"\1\0\0\0"), \

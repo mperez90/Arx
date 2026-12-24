@@ -223,6 +223,7 @@ def sweep() -> tuple[list, list]:
     # bpflsm
     off, m = AnyOff(), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
+    run("gate tmpfs, por cuenta", lambda: bpflsm.program(off, 3, 4, 5, 6, 7))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
     for arg in (0, 1):

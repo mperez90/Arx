@@ -279,6 +279,11 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
 - **An account is the same account everywhere in Arx**: in its session, its cron, its `at` jobs, its user timers and after
   `sudo` or `su`. The gate counts that way too: many programs denied to one account, service or container make one
   finding, they stay denied, and they never send the gate back to observing.
+- **When an update breaks several services at once, the gate keeps preventing.** It used to go back to observing on the
+  whole server until you ran `arx gate prevent`. Now it only watches the services that broke, when they are as their
+  package left them, for an hour, and then prevents again by itself; the finding names the services and the packages that
+  had just changed. A denial in the kernel (`bpf-lsm`) says which account it was, and the kernel and the gate follow the
+  same list. A gate that had gone back to observing this way in an earlier version prevents again after the update.
 - **Evidence no longer fills the disk.** One copy could be 1 GB, and the sweep after an intrusion could copy 4,000
   sparse files. A file taking more than 64 MB, or one that would take the vault over 2 GB, keeps only its hash and
   metadata in the vault. If it had to be removed, it now leaves its place without using one more byte of disk: into the

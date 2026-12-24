@@ -6064,6 +6064,10 @@ class Keeper:
                 self._tpm_recompute()
                 checked = getattr(self, "_tpm_checked", None)
             reply = {"ok": True, "checked": checked}
+        elif op == "units_told" and is_service(pid):   # 0.1.2: de quién es cada unidad que el gate preguntó (gatebreak)
+            if (told := getattr(self, "units_told", None)) is not None:
+                told(req.get("units"), req.get("packages"))
+            reply = {"ok": True}
         elif op == "tpm_check":   # gatepin: `arx protect tpm-sync`, al terminar dpkg: lo de ahora, juzgado ahora
             reply = {"ok": True, "tpm": self._tpm_check()}
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos

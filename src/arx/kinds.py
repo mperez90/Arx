@@ -58,7 +58,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                      N_("a service in its first week ran something that not only root could put there; it is blocked after that "
                         "week unless you accept it")),
     "gate_avalanche": (0, N_("log and alert"), True,
-                       N_("too many denials in a minute: the gate went back to observing so it breaks nothing")),
+                       N_("something general (an update, a setting) broke several services at once: for an hour the gate watches "
+                          "them instead of stopping them, and then it prevents again by itself")),
     "integrity": (2, N_("revert the critical file to a known good copy"), True,
                   N_("altering credentials or system files is sensitive → needs your word")),
     "listen_ports": (1, N_("block the port in the firewall (temporary, auto-expires)"), True,

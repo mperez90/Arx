@@ -164,7 +164,7 @@ class Learning(Base):
         p = mock.patch.object(fsworker, "call", call)
         p.start()
         self.addCleanup(p.stop)
-        self.same = mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=7))
+        self.same = mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=7, st_uid=0))
 
     def gate(self, mode="prevent", cfg=None):
         libc = mock.Mock()
@@ -457,11 +457,13 @@ class Learning(Base):
             self.assertEqual(self.run_from(g, f"/tmp/h{i}"), (False, "denied"))
         for pid in (2, 3):
             self.run_from(g, "/tmp/uno", pid=pid)
-        self.assertEqual(g.mode, "prevent")
-        for i in range(gate.AVALANCHE_EACH):
-            self.run_from(g, f"/tmp/g{i}", pid=2)
-            self.run_from(g, f"/tmp/g{i}", pid=3)
-        self.assertEqual(g.mode, "observe")                                                    # varios, con varias cada uno: sí
+        self.as_pid(4, "system.slice/otro.service")
+        for pid, asks in ((3, []), (4, ["break_ask"])):                                        # tres servicios, no; cuatro, sí
+            self.run_from(g, "/tmp/dos", pid=pid)
+            g.queue.clear()
+            g.break_poll()
+            self.assertEqual([e["action"] for e in g.queue], asks)
+        self.assertEqual((g.mode, g.queue[0]["units"][0]), ("prevent", "otro.service"))
 
     def test_a_rule_with_a_name_is_for_the_unit_of_this_system(self):
         zone = {"kind": "dir", "name": "/tmp"}

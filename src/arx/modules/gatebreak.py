@@ -1,0 +1,319 @@
+"""Arx · gatebreak — cuando algo general rompe varios servicios a la vez (0.1.2).
+
+Una actualización o un ajuste de todo el sistema puede hacer que servicios que nunca lo hacían empiecen a ejecutar algo
+desde un sitio escribible, y el gate se lo negaría a todos. Eso se reconoce así:
+
+  · en WINDOW_S se le ha negado a UNITS servicios distintos del sistema, y FROM_PACKAGE de ellos son, tal cual, los de su
+    paquete (la unidad intacta, sin añadidos de nadie más). Lo dice el guardián, que es quien puede preguntarlo;
+  · solo cuenta lo que ejecuta root o una cuenta del sistema, de un fichero de root o de esa misma cuenta. Con root, cada
+    servicio es uno (las instancias de una plantilla, uno; lo de `systemd-run`, uno); una cuenta del sistema es una, lleve
+    los servicios que lleve. Las cuentas de personas, los contenedores y lo que no se sabe de quién es no cuentan.
+
+Entonces esos servicios, y los que cumplan lo mismo después, corren mirados y no parados durante EASE_S desde que empezó; el
+resto del servidor sigue igual. Uno que alguien creó o cambió en la última hora, y no su paquete, sigue negado. Al acabar
+el gate vuelve a impedir solo, y lo dice. Un hash maligno no corre nunca.
+
+El gate (`Breaks`) lleva la cuenta y no lanza procesos; el guardián (`answer`) contesta de quién es cada unidad.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+from arx import obstime
+from arx.i18n import tr
+from arx.modules import actorkey, unitpath, vitals
+
+WINDOW_S = 600
+UNITS = 4
+FROM_PACKAGE = 3
+EASE_S = 3600
+ASK_AGAIN_S = 30          # sin respuesta, se vuelve a preguntar
+ASK_MAX = 32              # unidades por pregunta
+GROUPS_MAX = 64           # de cuántos se lleva la cuenta a la vez
+EACH_MAX = 16             # unidades que se recuerdan de cada uno
+RAN_MAX = 40              # lo que corrió estando mirado, para decirlo al acabar
+TOUCHED_S = 3600          # una unidad creada o cambiada hace menos
+TX_BEFORE_S = 3600        # la transacción de paquetes que pudo provocarlo
+ACCOUNT_UID_MIN = 1000
+
+
+def group_of(unit: str | None, uid, owner) -> str | None:
+    """Con quién cuenta lo negado a esa unidad; None si no cuenta. `uid`: el real de quien ejecuta; `owner`: el dueño del
+    fichero."""
+    if not unit or type(uid) is not int or type(owner) is not int or not unitpath.on_host(unit):
+        return None
+    name = unitpath.label(unit)
+    if not 0 <= uid < ACCOUNT_UID_MIN or owner not in (0, uid) or not unitpath.service(f"system.slice/{name}"):
+        return None
+    return f"uid:{uid}" if uid else f"unit:{actorkey.unit_name(name)}"
+
+
+class Breaks:
+    """La cuenta del gate. `note` y `lets` los llama el hilo que contesta a cada exec (nada espera ahí); `told`, el que
+    atiende el socket; `settle`, el bucle, entre exec y exec."""
+
+    def __init__(self, st: dict | None = None, asked=None):
+        self.seen: dict[str, dict] = {}          # con quién cuenta → {at, n, units: {unidad: cuándo}}
+        self._eased: dict[str, dict] = {}        # unidad → lo que dijo de ella el guardián
+        self._from: float | None = None          # (monotónico) cuándo empezó…
+        self.at = 0.0                            # …y a qué hora
+        self.ran: dict[tuple[str, str], int] = {}
+        self._lock = threading.Lock()
+        self._inbox: dict | None = None
+        self._want, self._asked = False, -ASK_AGAIN_S
+        d = st if isinstance(st, dict) else {}
+        units = d.get("units")
+        at = d.get("at") if isinstance(d.get("at"), (int, float)) else 0.0
+        if isinstance(units, list) and units and not (isinstance(asked, (int, float)) and asked > at):
+            known = [float(x) for x in (d.get("done"), obstime.elapsed(d.get("mark")))
+                     if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0]
+            self._from, self.at = time.monotonic() - max(known, default=EASE_S), at
+            self._eased = {str(u): {} for u in units[:ASK_MAX * 4]}
+            self.ran = {(str(r[0]), str(r[1])): int(r[2]) for r in (d.get("ran") or [])[:RAN_MAX]
+                        if isinstance(r, list) and len(r) == 3 and type(r[2]) is int}
+
+    # ── lo que lee quien decide: fanotify (`lets`) y el mapa del núcleo (`units`) ──
+    def units(self) -> frozenset[str]:
+        """Los servicios que ahora corren mirados y no parados. La única lista: la leen fanotify y el núcleo."""
+        return frozenset(self._eased) if self._from is not None and time.monotonic() - self._from < EASE_S else frozenset()
+
+    def lets(self, unit: str | None, uid, owner) -> bool:
+        return bool(unit) and unitpath.label(unit) in self.units() and group_of(unit, uid, owner) is not None
+
+    # ── lo que se niega ──
+    def note(self, now: float, unit: str | None, uid, owner, n: int = 1) -> bool:
+        """Se le ha negado algo. ¿Cuenta?"""
+        group = group_of(unit, uid, owner)
+        if group is None:
+            return False
+        row = self.seen.pop(group, None) or {"n": 0, "units": {}}
+        row["at"], row["n"] = now, row["n"] + n
+        name = unitpath.label(unit)
+        row["units"].pop(name, None)
+        row["units"][name] = now
+        while len(row["units"]) > EACH_MAX:
+            row["units"].pop(next(iter(row["units"])))
+        self.seen[group] = row                   # el último, al final
+        while len(self.seen) > GROUPS_MAX:
+            self.seen.pop(next(iter(self.seen)))
+        self._want = True
+        return True
+
+    def note_ran(self, unit: str, sh: str) -> None:
+        key = (unitpath.label(unit), sh)
+        if key in self.ran or len(self.ran) < RAN_MAX:
+            self.ran[key] = self.ran.get(key, 0) + 1
+
+    def _window(self, now: float) -> dict[str, list[str]]:
+        for g in [g for g, r in self.seen.items() if now - r["at"] > WINDOW_S]:
+            del self.seen[g]
+        return {g: [u for u, at in r["units"].items() if now - at <= WINDOW_S] for g, r in self.seen.items()}
+
+    def told(self, units, packages=()) -> None:
+        """Lo que dice el guardián de las unidades por las que se le preguntó."""
+        if not isinstance(units, dict):
+            return
+        said = {str(u)[:256]: {"clean": v.get("clean") is True, "touched": v.get("touched") is not False}
+                for u, v in list(units.items())[:ASK_MAX] if isinstance(v, dict)}
+        names = [str(p)[:100] for p in (packages if isinstance(packages, list) else [])[:50]]
+        with self._lock:
+            self._inbox = {"units": said, "packages": names}
+
+    # ── el bucle ──
+    def settle(self, now: float | None = None) -> list[dict]:
+        """Lo que hay que dejar en el registro: una pregunta para el guardián, lo que empieza, quién se suma y lo que acaba."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            said, self._inbox = self._inbox, None
+        out = []
+        if self._from is not None and now - self._from >= EASE_S:
+            out.append({"action": "break_over", "units": sorted(self._eased), "ran": self._ran()})
+            self._from, self._eased, self.ran = None, {}, {}
+            self.seen.clear()
+            self._want = False
+            return out
+        if said is not None:
+            out += self._judge(now, said)
+        if self._want and now - self._asked >= ASK_AGAIN_S:
+            groups = self._window(now)
+            ask = [u for us in reversed(list(groups.values())) for u in us if u not in self._eased]
+            if not ask or (self._from is None and len(groups) < UNITS):
+                self._want = False               # la próxima negativa lo vuelve a mirar
+            else:
+                self._asked = now
+                out.append({"action": "break_ask", "units": ask[:ASK_MAX]})
+        return out
+
+    def _judge(self, now: float, said: dict) -> list[dict]:
+        verdicts, self._want = said["units"], False
+        groups = {g: us for g, us in self._window(now).items() if us and all(u in verdicts for u in us)}
+        clean = [g for g, us in groups.items() if all(verdicts[u]["clean"] for u in us)]
+        mine = {u: verdicts[u] for us in groups.values() for u in us if u not in self._eased}
+        if self._from is None:
+            if len(groups) < UNITS or len(clean) < FROM_PACKAGE:
+                return []
+            self._from, self.at, self.ran = now, time.time(), {}
+            let = {u: v for u, v in mine.items() if v["clean"] or not v["touched"]}
+            what = "break_open"
+        else:                                    # ya empezó: se suma el que es tal cual el de su paquete
+            let = {u: v for u, v in mine.items() if v["clean"]}
+            what = "break_join"
+            if not let:
+                return []
+        self._eased = {**self._eased, **let}
+        touched = sorted(u for u, v in mine.items() if v["touched"])
+        return [{"action": what, "units": sorted(let), "held": sorted(set(mine) - set(let)), "touched": touched,
+                 "clean": len(clean), "count": sum(self.seen[g]["n"] for g in groups), "packages": said["packages"],
+                 "until": round(self.until(now))}]
+
+    def close(self, asked: float) -> None:
+        """A esa hora una persona pidió impedir: si fue después de empezar, se acaba ya."""
+        if self._from is not None and asked > self.at:
+            self._from = time.monotonic() - EASE_S
+
+    def until(self, now: float | None = None) -> float:
+        return time.time() + max(0.0, EASE_S - (self._age(now) or 0.0))
+
+    def _ran(self) -> list[list]:
+        return [[u, sh, n] for (u, sh), n in sorted(self.ran.items(), key=lambda kv: -kv[1])]
+
+    def stamp(self) -> tuple:
+        return self._from is not None, len(self._eased), len(self.ran), int((self._age() or 0) // 300)
+
+    def _age(self, now: float | None = None) -> float | None:
+        return None if self._from is None else (time.monotonic() if now is None else now) - self._from
+
+    def dump(self) -> dict:
+        """Para el estado del gate: uno que se reinicia a mitad sigue donde iba."""
+        age = self._age()
+        if age is None:
+            return {}
+        return {"units": sorted(self._eased), "at": self.at, "done": round(age), "mark": obstime.mark(-age), "ran": self._ran()}
+
+
+# ── el guardián: de quién es cada unidad ─────────────────────────────────────
+def judge(units: list[str], now: float | None = None) -> dict[str, dict]:
+    """{unidad: {clean, touched}}. `clean`: su fichero es el de un paquete firmado, intacto, y no hay añadidos que no sean del
+    paquete o de Arx. `touched`: alguien creó o cambió alguno de sus ficheros hace menos de TOUCHED_S, y no fue la transacción
+    de su paquete dejándolo como viene en él. De la que no se sabe, nada."""
+    from arx.modules import pkgtx
+    now, checker, out = time.time() if now is None else now, pkgtx.Checker(), {}
+    for unit in list(units)[:ASK_MAX]:
+        try:
+            if (said := _judge_one(str(unit), checker, now)) is not None:
+                out[str(unit)] = said
+        except Exception as err:  # noqa: BLE001 - de la que no se sabe no se dice nada, y sigue negada
+            vitals.swallowed("gatebreak.judge", err)
+    return out
+
+
+def _judge_one(unit: str, checker, now: float) -> dict | None:
+    from arx.modules import provenance
+    if not unitpath.service(f"system.slice/{unit}"):
+        return None
+    frag, drops = provenance._unit_files(unit)
+    if not frag:
+        return None
+    drops = [d for d in drops if not _ours(d)]
+    files = {p: _from_package(p, checker) for p in (frag, *drops)}
+    return {"clean": all(files.values()), "touched": any(_touched(p, pkg, now) for p, pkg in files.items())}
+
+
+def _from_package(path: str, checker) -> str | None:
+    """El paquete firmado del que es ese fichero, si está como viene en él."""
+    from arx.modules import provenance
+    pkg = checker.owner(path)
+    return pkg if pkg and provenance.intact(path, pkg) is True else None
+
+
+def _ours(path: str) -> bool:
+    """¿Es un añadido de Arx? Por su contenido. Lo de `systemctl set-property` no cambia qué se ejecuta."""
+    from arx.modules import provenance
+    if "/system.control/" in path:
+        return True
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return provenance._is_arx_dropin(path, f.read(65536))
+    except OSError:
+        return False
+
+
+def _touched(path: str, pkg: str | None, now: float) -> bool:
+    from arx.modules import pkgtx
+    try:
+        at = max(os.lstat(path).st_ctime, os.stat(path).st_ctime)
+    except OSError:
+        return True
+    return now - at < TOUCHED_S and not (pkg and pkgtx.transaction(pkg, at))
+
+
+def recent_packages(now: float | None = None) -> list[str]:
+    """Los paquetes que se instalaron o actualizaron en TX_BEFORE_S, lo último primero."""
+    from arx.modules import pkgtx
+    now, at = time.time() if now is None else now, {}
+    for name, windows in pkgtx.windows().items():
+        for w in windows:
+            end = w.get("t1") or now
+            if now - TX_BEFORE_S <= end <= now + 60:
+                at[name] = max(at.get(name, 0.0), float(end))
+    return sorted(at, key=lambda n: (-at[n], n))
+
+
+def answer(events: list[dict]) -> bool:
+    """Lo que el gate pregunta en su registro, contestado por su socket. ¿Había algo que contestar?"""
+    asks = [e for e in events if e.get("action") == "break_ask" and isinstance(e.get("units"), list)]
+    if not asks:
+        return False
+    from arx.modules import selfprotect
+    units, packages = list(dict.fromkeys(str(u) for e in reversed(asks) for u in e["units"]))[:ASK_MAX], []
+    try:
+        packages = recent_packages()
+    except Exception as err:  # noqa: BLE001 - sin el registro de paquetes, se contesta igual
+        vitals.swallowed("gatebreak.answer", err)
+    try:
+        selfprotect.ask_gate({"op": "units_told", "units": judge(units), "packages": packages[:50]}, timeout=2.0)
+    except Exception as err:  # noqa: BLE001 - sin respuesta, esas unidades siguen negadas y el gate vuelve a preguntar
+        vitals.swallowed("gatebreak.answer", err)
+    return True
+
+
+# ── los avisos ───────────────────────────────────────────────────────────────
+def _some(names: list, most: int = 6) -> str:
+    from arx.redact import printable
+    names = [printable(str(n)) for n in names]
+    return ", ".join(names[:most]) + (tr(" and {n} more", n=len(names) - most) if len(names) > most else "")
+
+
+def finding(e: dict) -> dict | None:
+    """El aviso de algo general que empieza, de quien se suma o de que ya acabó."""
+    units = [str(u) for u in e.get("units") or []]
+    out = {"kind": "gate_avalanche", "target": {"units": units[:50]}}
+    if e.get("action") == "break_over":
+        ran = [r for r in e.get("ran") or [] if isinstance(r, list) and len(r) == 3]
+        what = _some([f"{r[0]} → {r[1]}" for r in ran], 4)
+        return {**out, "sev": "high" if ran else "low", "fp_key": "gate|break|over|" + ",".join(units)[:300],
+                "detail": tr("the gate prevents again for {units}: from now on it denies what they ran meanwhile ({what})",
+                             units=_some(units), what=what) if ran else
+                tr("the gate prevents again for {units}: they ran nothing from writable places meanwhile", units=_some(units)),
+                "why": tr("if they need it, allow it: arx gate allow <path> --unit <unit>")}
+    at = time.strftime("%H:%M", time.gmtime(float(e.get("until") or time.time())))
+    touched, held = [str(u) for u in e.get("touched") or []], [str(u) for u in e.get("held") or []]
+    packages = [str(p) for p in e.get("packages") or []]
+    out["target"].update(packages=packages[:20], touched=touched[:20], held=held[:20], count=e.get("count"))
+    joined = e.get("action") == "break_join"
+    detail = tr("{units} needed it too: until {at} UTC the gate watches them instead of stopping them", units=_some(units), at=at) \
+        if joined else tr("several services of the system started to run programs from writable places at once: until {at} UTC the "
+                          "gate watches {units} instead of stopping them", units=_some(units), at=at)
+    if packages and not joined:
+        detail += tr(" · right after a change of packages: {names}", names=_some(packages, 5))
+    if touched:
+        detail += tr(" · changed less than an hour ago, and not by their package: {names}", names=_some(touched))
+    if held:
+        detail += tr(" · still stopped: {names}", names=_some(held))
+    return {**out, "sev": "crit" if touched else "low" if joined else "high",
+            "fp_key": ("gate|break|join|" if joined else "gate|break|") + ",".join(units)[:300], "detail": detail,
+            "why": tr("something general (an update, a setting) broke them. Everything else stays as it was, and at that time the "
+                      "gate prevents again by itself. What they need for good: arx gate allow <path> --unit <unit>; to prevent "
+                      "already: arx gate prevent")}

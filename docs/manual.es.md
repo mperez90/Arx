@@ -3330,6 +3330,16 @@ o varias cuentas corrientes, nunca lo devuelven a observar. En una cuenta es ade
 historia (sección 10.1): justo después de entrar desde un sitio nuevo, con una llave recién puesta, confirma una
 intrusión y la cuenta queda contenida.
 
+Cuando algo general rompe varios servicios a la vez (una actualización, un ajuste de todo el servidor), el gate mira a esos
+servicios durante una hora en vez de pararlos, y todo lo demás sigue igual. Hace falta que en diez minutos se les deniegue
+a cuatro servicios del sistema, al menos tres de ellos tal como los dejó su paquete firmado, y vale solo para lo que
+ejecuta root o una cuenta del sistema. Recibes un hallazgo alto con los servicios, la hora a la que acaba y los paquetes
+que acababan de cambiar. Un servicio cuya unidad creó o cambió alguien en la última hora, y no su paquete, sigue denegado
+y hace crítico el hallazgo. Al acabar la hora el gate vuelve a impedir solo y te dice qué corrió mientras tanto, para que
+permitas lo que necesiten para siempre (`sudo arx gate allow <ruta> --unit <unidad>`). `sudo arx gate` enseña los
+servicios que ahora solo mira, y `sudo arx gate prevent` lo acaba en el acto. Un hash malicioso conocido no corre nunca,
+tampoco entonces.
+
 Por qué no puede colgar tu servidor: **nunca marca binarios del sistema** (un exec de `/usr/bin` nunca espera a Arx,
 pase lo que pase con el gate); corre **sin tope de CPU** y con el peso más alto; y systemd lo vigila
 (`WatchdogSec=10s`). Medido en el lab: 2.000 exec de `/bin/true` tardan lo mismo con el gate y sin él.

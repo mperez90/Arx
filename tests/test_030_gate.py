@@ -224,17 +224,6 @@ class Loop(unittest.TestCase):
         self.assertTrue(all(x == gate.FAN_DENY for x in self.responses()))
         self.assertEqual(self.g.mode, "prevent")
 
-    def test_a_general_breakage_goes_back_to_observing_but_the_trigger_is_denied(self):
-        units = [f"app{i}.service" for i in range(gate.AVALANCHE_UNITS)]
-        for i in range(gate.AVALANCHE + 1):
-            self.exec_as({"kind": "service", "unit": units[i % len(units)]}, f"/tmp/tool{i}")
-        r = self.responses()
-        self.assertEqual(r, [gate.FAN_DENY] * (gate.AVALANCHE + 1))    # el que la dispara también se deniega
-        self.assertEqual(self.g.mode, "observe")
-        self.assertTrue(any(e["action"] == "avalanche" for e in self.g.queue))
-        self.exec_as({"kind": "service", "unit": "app0.service"}, "/tmp/tool0")
-        self.assertEqual(self.responses(), [gate.FAN_ALLOW])
-
     def test_a_known_malicious_hash_never_relaxes(self):
         for i in range(gate.AVALANCHE * 2):
             self.exec_as({"kind": "service", "unit": f"s{i}.service", "rule": "hash"}, f"/tmp/m{i}")
@@ -292,7 +281,7 @@ class Findings(Base):
         denied = next(f for f in fs if f["kind"] == "gate_denied")
         self.assertEqual(denied["target"]["count"], 2)
         self.assertEqual(gate.findings(), [])                   # el cursor avanzó
-        self.write_events({"at": time.time(), "action": "avalanche", "count": 25})
+        self.write_events({"at": time.time(), "action": "break_open", "units": ["a.service"], "until": time.time() + 60})
         self.assertEqual(gate.findings()[0]["kind"], "gate_avalanche")
 
     def test_findings_are_alerts_not_actions(self):
@@ -320,14 +309,14 @@ class Health(Base):
 
 
 class Modes(Base):
-    def test_prevent_only_with_the_guard_acting_and_not_after_an_avalanche(self):
+    def test_prevent_only_with_the_guard_acting(self):
         config.save_config({"gate": {"mode": "prevent"}})
         with mock.patch.object(guard, "mode_seen", lambda: False):
             self.assertEqual(gate.effective_mode(), "observe")
         with mock.patch.object(guard, "mode_seen", lambda: True):
             self.assertEqual(gate.effective_mode(), "prevent")
-            config.write_json(gate._state_path(), {"avalanche": {"at": 1, "count": 30}})
-            self.assertEqual(gate.effective_mode(), "observe")
+            config.write_json(gate._state_path(), {"avalanche": {"at": 1, "count": 30}})    # de una versión anterior
+            self.assertEqual(gate.effective_mode(), "prevent")
 
     def test_off_by_default(self):
         self.assertEqual(gate.effective_mode(), "off")

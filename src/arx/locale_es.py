@@ -4003,8 +4003,8 @@ ES = {
         '✓ Permitido ({n}). El gate lo aplica en 15 s.',
     '✓ That file is denied in every marked place (applies within 15 s).':
         '✓ Ese fichero queda denegado en todos los sitios marcados (se aplica en 15 s).',
-    '  ⚠ it went back to observing by itself after {n} denials in a minute (arx gate log; arx gate prevent to deny again)':
-        '  ⚠ volvió a observar solo tras {n} denegaciones en un minuto (arx gate log; arx gate prevent para volver a denegar)',
+    '  ⚠ until {at} UTC it watches instead of stopping: {units} (arx gate log; arx gate prevent to stop them already)':
+        '  ⚠ hasta las {at} UTC mira en vez de parar: {units} (arx gate log; arx gate prevent para pararlos ya)',
     '  zones          {z}':
         '  zonas          {z}',
     '  directories    {n} marked one by one':
@@ -4070,8 +4070,8 @@ ES = {
         'registrar (el gate está observando)',
     'in prevent mode this would have been denied; if it is legitimate: arx gate allow':
         'en modo prevenir se habría denegado; si es legítimo: arx gate allow',
-    'too many denials in a minute: the gate went back to observing so it breaks nothing':
-        'demasiadas denegaciones en un minuto: el gate volvió a observar para no romper nada',
+    'something general (an update, a setting) broke several services at once: for an hour the gate watches them instead of stopping them, and then it prevents again by itself':
+        'algo general (una actualización, un ajuste) rompió varios servicios a la vez: durante una hora el gate los mira en vez de pararlos, y después vuelve a impedir solo',
     'a container ({c})':
         'un contenedor ({c})',
     '{who} tried to run a file from a writable place ({zone})':
@@ -4090,10 +4090,26 @@ ES = {
         'el gate habría bloqueado: {who} ejecutando {path} (modo observar)',
     'The gate cannot start here: {e}':
         'El gate no puede arrancar aquí: {e}',
-    'the gate went back to observing: {n} denials in a minute (probably legitimate software not learned yet: arx gate log)':
-        'el gate volvió a observar: {n} denegaciones en un minuto (probablemente software legítimo aún sin aprender: arx gate log)',
-    'so as not to break a legitimate service, the gate does not keep denying in a storm':
-        'para no romper un servicio legítimo, el gate no sigue denegando en una tormenta',
+    'several services of the system started to run programs from writable places at once: until {at} UTC the gate watches {units} instead of stopping them':
+        'varios servicios del sistema empezaron a la vez a ejecutar programas desde sitios escribibles: hasta las {at} UTC el gate mira {units} en vez de pararlos',
+    '{units} needed it too: until {at} UTC the gate watches them instead of stopping them':
+        '{units} también lo necesitaba: hasta las {at} UTC el gate los mira en vez de pararlos',
+    ' · right after a change of packages: {names}':
+        ' · justo después de un cambio de paquetes: {names}',
+    ' · changed less than an hour ago, and not by their package: {names}':
+        ' · cambiados hace menos de una hora, y no por su paquete: {names}',
+    ' · still stopped: {names}':
+        ' · siguen parados: {names}',
+    'something general (an update, a setting) broke them. Everything else stays as it was, and at that time the gate prevents again by itself. What they need for good: arx gate allow <path> --unit <unit>; to prevent already: arx gate prevent':
+        'algo general (una actualización, un ajuste) los rompió. Lo demás sigue como estaba, y a esa hora el gate vuelve a impedir solo. Lo que necesiten para siempre: arx gate allow <ruta> --unit <unidad>; para impedir ya: arx gate prevent',
+    'the gate prevents again for {units}: from now on it denies what they ran meanwhile ({what})':
+        'el gate vuelve a impedir para {units}: desde ahora niega lo que ejecutaron mientras tanto ({what})',
+    'the gate prevents again for {units}: they ran nothing from writable places meanwhile':
+        'el gate vuelve a impedir para {units}: mientras tanto no ejecutaron nada desde sitios escribibles',
+    'if they need it, allow it: arx gate allow <path> --unit <unit>':
+        'si lo necesitan, permítelo: arx gate allow <ruta> --unit <unidad>',
+    '{who} ran {path}: the gate watches it for now, instead of stopping it':
+        '{who} ejecutó {path}: el gate lo mira por ahora, en vez de pararlo',
     'container {c}':
         'contenedor {c}',
     'not part of the image of an immutable container ({image})':
@@ -5420,8 +5436,8 @@ ES = {
         ' · ⚠ {e}',
     '✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it.':
         '✓ Autoprotección apagada. Arx se puede parar como cualquier servicio; sigue avisando de quién lo para.',
-    "⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another Arx process holds it): the avalanche mark stays. Run  arx gate prevent  again in a moment.":
-        "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): la marca de la avalancha sigue. Repite  arx gate prevent  en un momento.",
+    "⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another Arx process holds it): what it only watches now goes on for up to an hour. Run  arx gate prevent  again in a moment.":
+        "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): lo que ahora solo mira sigue así una hora como mucho. Repite  arx gate prevent  en un momento.",
     "⚠ gate: its state could not be written (another Arx process holds it)":
         "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
     "  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back":

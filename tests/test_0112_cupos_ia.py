@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import config, engine, notify  # noqa: E402
 from arx.ai import autonomy, operator, pendings, usage  # noqa: E402
 from arx.ai import verdict as ver  # noqa: E402
-from arx.modules import actorkey, bpflsm, explain, gate, guard, response  # noqa: E402
+from arx.modules import actorkey, bpflsm, explain, gate, gatebreak, guard, response  # noqa: E402
 
 CFG = {"ai": {"daily_calls": 40, "daily_tokens": 10 ** 9, "daily_usd": 10 ** 6, "steps_per_hour": 40}}
 
@@ -223,32 +223,24 @@ class TheGate(unittest.TestCase):
 
     def gate(self):
         g = gate.Gate.__new__(gate.Gate)
-        g.mode, g.denies, g.avalanched = "prevent", __import__("collections").deque(), 0.0
+        g.mode, g.denies, g.breaks = "prevent", __import__("collections").deque(), gatebreak.Breaks()
         g.queue, g.written, g.storm = [], mock.Mock(), None
         return g
 
     def spend(self, g, whos):
-        return [g._avalanche(time.monotonic(), w, f"/tmp/tool{i}") for i, w in enumerate(whos)]
+        out = []
+        for i, w in enumerate(whos):
+            g._tally(time.monotonic(), w, f"/tmp/tool{i}", owner=0)
+            out.append(g.storm)
+        return out
 
     def test_one_account_is_one_whatever_it_calls_its_units(self):
         g = self.gate()
         cg = "user.slice/user-1001.slice/user@1001.service/app.slice/"
-        whos = [{"kind": "container", "container": f"c{i % 9}", "cgroup": cg + f"c{i % 9}.scope"} for i in range(60)] + \
-               [{"kind": "service", "unit": f"u{i % 9}.service", "cgroup": cg + f"u{i % 9}.service"} for i in range(60)]
-        self.assertFalse(any(self.spend(g, whos)))
-        self.assertEqual(g.mode, "prevent")
-
-    def test_the_noise_of_one_does_not_complete_the_count(self):
-        g = self.gate()
-        whos = [{"kind": "session", "uid": 1001, "cgroup": "user.slice/user-1001.slice/session-1.scope"}] * 60
-        whos += [{"kind": "service", "unit": f"s{i}.service"} for i in range(3)]
-        self.assertFalse(any(self.spend(g, whos)))
-
-    def test_a_general_breakage_still_goes_back_to_observing(self):
-        g = self.gate()
-        self.assertTrue(self.spend(g, [{"kind": "service", "unit": f"s{i}.service"} for i in range(gate.AVALANCHE + 1)])[-1])
-        self.assertEqual(g.mode, "observe")
-        self.assertEqual(g.queue[-1]["units"][:2], ["unit:s0.service", "unit:s1.service"])
+        whos = [{"kind": "container", "container": f"c{i % 9}", "cgroup": cg + f"c{i % 9}.scope"} for i in range(30)] + \
+               [{"kind": "service", "unit": f"u{i % 9}.service", "cgroup": cg + f"u{i % 9}.service"} for i in range(30)]
+        self.assertEqual(set(self.spend(g, whos)[gate.AVALANCHE:]), {"accounts"})
+        self.assertEqual((g.mode, g.breaks.seen), ("prevent", {}))
 
     def test_the_tasks_of_an_account_are_of_that_account(self):
         """Su sesión, su cron y su `at`: el proceso dice de quién son; corren en unidades del sistema distintas."""
@@ -257,9 +249,9 @@ class TheGate(unittest.TestCase):
         self.patch(gate, "_uid", lambda pid: 1001)
         self.patch(actorkey, "loginuid", lambda pid: 1001)
         g = self.gate()
-        got = [g._avalanche(100.0, {"kind": "service", "unit": cg.rsplit("/", 1)[1], "cgroup": cg}, f"/tmp/t{i}", pid)
-               for i, (pid, cg) in enumerate(list(where.items()) * 20)]
-        self.assertFalse(any(got))
+        for i, (pid, cg) in enumerate(list(where.items()) * 20):
+            g._tally(100.0, {"kind": "service", "unit": cg.rsplit("/", 1)[1], "cgroup": cg, "uid": 1001}, f"/tmp/t{i}", pid, 1001)
+        self.assertEqual(g.breaks.seen, {})
         self.assertEqual({k[0] for _, k in g.denies}, {("user", 1001)})
         self.assertEqual((g.mode, g.storm), ("prevent", "accounts"))
         self.assertLessEqual(len(g.denies), gate.AVALANCHE_KEEP)
@@ -302,23 +294,23 @@ class TheGate(unittest.TestCase):
         whos = [{"kind": "session", "uid": 1001 + i % 9} for i in range(90)]
         whos += [{"kind": "service", "unit": f"s{i % 9}.service", "rule": "bpf-lsm"} for i in range(60)]
         whos += [{"kind": "container", "container": f"c{i % 9}", "cgroup": "x"} for i in range(60)]
-        self.assertFalse(any(self.spend(g, whos)))
-        self.assertEqual(g.mode, "prevent")
+        self.spend(g, whos)
+        self.assertEqual((g.mode, g.breaks.seen), ("prevent", {}))
 
     def test_what_one_alone_goes_on_doing_is_told_together(self):
         g, w = self.gate(), {"kind": "session", "uid": 1001, "cgroup": "user.slice/user-1001.slice/session-1.scope"}
         said = []
         for i in range(gate.AVALANCHE + 5):
-            g._avalanche(100.0 + i, w, f"/tmp/t{i}")
+            g._tally(100.0 + i, w, f"/tmp/t{i}")
             said.append(g.storm)
         self.assertEqual(said, [None] * gate.AVALANCHE + ["accounts"] * 5)
-        g._avalanche(100.0 + gate.STORM_S, {"kind": "service", "unit": "s.service"}, "/tmp/z")
+        g._tally(100.0 + gate.STORM_S, {"kind": "service", "unit": "s.service"}, "/tmp/z")
         self.assertIsNone(g.storm)
-        g._avalanche(100.0 + gate.STORM_S, w, "/tmp/t0")                 # sigue: el mismo aviso
+        g._tally(100.0 + gate.STORM_S, w, "/tmp/t0")                 # sigue: el mismo aviso
         self.assertEqual(g.storm, "accounts")
-        g._avalanche(200.0 + 3 * gate.STORM_S, w, "/tmp/t0")
+        g._tally(200.0 + 3 * gate.STORM_S, w, "/tmp/t0")
         self.assertIsNone(g.storm)
-        g._avalanche(200.0 + 3 * gate.STORM_S, {**w, "rule": "hash"}, "/tmp/t0")
+        g._tally(200.0 + 3 * gate.STORM_S, {**w, "rule": "hash"}, "/tmp/t0")
         self.assertIsNone(g.storm)
 
     def test_the_finding_says_how_many_accounts_and_which(self):
