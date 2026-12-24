@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 
+import _event_files  # noqa: E402
 from arx import config  # noqa: E402
 
 
@@ -167,13 +168,16 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def serve(self, *a, **k):
             return None
 
-        start_follow = sync = close = check_runs = serve
+        start_follow = sync = close = loose = check_runs = serve
 
         def poll(self, *a, **k):
             return []
 
         def accept_ok(self):
             return False
+
+        def guard_said(self):
+            return {}
 
         def config_in_force(self, current):   # como el de verdad sin cuentas: lee la configuración (y puede fallar)
             return config.load_config() or current
@@ -239,7 +243,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
           mock.patch.object(gate, "_no_core_dumps", nothing),
           mock.patch.object(gate, "_forbid_processes", nothing),
           mock.patch.object(gate, "_seccomp_no_processes", lambda netlink=None: True),
-          mock.patch.object(gate, "effective_mode", mode or (lambda cfg=None: "observe")),
+          mock.patch.object(gate, "effective_mode", mode or (lambda *a: "observe")),
           mock.patch.object(gate.sys, "setswitchinterval", nothing),
           mock.patch.object(gate.sys, "platform", "linux"),   # run_service se niega fuera de Linux; con dobles, igual
           *patches]
@@ -267,6 +271,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
             p.stop()
         if old_io is not None:
             signal.signal(signal.SIGIO, old_io)
+        _event_files.close()
     r["out"] = r["out"].getvalue()
     return r
 
@@ -670,7 +675,7 @@ class NothingIsLostOnTheWayOut(_Env):
             mode["v"] = "off"                # apagado el bloqueo previo: salir para volver a empezar
         sig = itertools.count()
         r = _serve(loop_once, writes=writes, status=lambda g: None, release_hook=lambda g: let_go.set(),
-                   mode=lambda cfg=None: mode["v"], after=let_go.set,
+                   mode=lambda *a: mode["v"], after=let_go.set,
                    patches=[mock.patch.object(gate, "REMARK_EVERY_S", 0),
                             mock.patch.object(gate, "_cfg_sig", lambda: next(sig)),
                             mock.patch.object(gate.os, "_exit", exit_)])
@@ -857,7 +862,7 @@ class AStuckWriterIsSaid(_Env):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = check_runs = serve
+            start_follow = sync = close = loose = check_runs = serve
 
             def poll(self, *a, **k):
                 return []

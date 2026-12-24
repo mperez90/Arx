@@ -35,7 +35,7 @@ class _StateDir(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.units = {n: str(Path(d) / n) for n in ("UNIT_PATH", "EARLY_UNIT_PATH", "DOWN_UNIT_PATH",
-                                                     "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH",
+                                                     "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH", "SCRUB_UNIT_PATH",
                                                      "MAINTENANCE_SLICE_PATH", "SLICE_PATH")}
 
     def _systemd(self, rc_for=None):

@@ -42,6 +42,7 @@ from __future__ import annotations
 import atexit
 import fnmatch
 import functools
+import gc
 import json
 import os
 import re
@@ -139,10 +140,63 @@ def _temp_entries(base: str | None = None) -> set:
         return set()
 
 
+# Los descriptores que cada módulo de pruebas deja abiertos al terminar. Uno olvidado no se nota hasta que la suite entera
+# corre en un solo proceso con el tope de siempre (1024): entonces falla otra prueba, que no tiene la culpa.
+_FDS: dict[str, int] = {}
+_FDS_WHAT: dict[str, list] = {}
+_FDS_NOW: dict = {"module": None, "had": {}}
+FDS_MAX = 16               # los que un módulo puede dejar (cachés de módulo que duran lo que el proceso); más, falla
+
+
+def _open_fds() -> dict[int, str]:
+    out = {}
+    for d in ("/proc/self/fd", "/dev/fd"):
+        try:
+            for n in os.listdir(d):
+                fd = int(n)
+                try:
+                    os.fstat(fd)          # el del propio listado ya no está
+                    out[fd] = os.readlink(f"{d}/{n}") if d.startswith("/proc") else ""
+                except OSError:
+                    continue
+            return out
+        except OSError:
+            continue
+    return out
+
+
+def _count_fds(module: str | None) -> None:
+    """Al pasar de un módulo de pruebas a otro (None: al acabar): los que el anterior dejó."""
+    if module == _FDS_NOW["module"]:
+        return
+    if _FDS_NOW["module"] is not None:
+        gc.collect()                      # lo que solo sujeta un ciclo no se ha quedado
+        now = _open_fds()
+        if (left := len(now) - len(_FDS_NOW["had"])) > 0:
+            _FDS[_FDS_NOW["module"]] = left
+            _FDS_WHAT[_FDS_NOW["module"]] = sorted({v for k, v in now.items() if k not in _FDS_NOW["had"] and v})[:6]
+        _FDS_NOW["had"] = now
+    else:
+        _FDS_NOW["had"] = _open_fds()
+    _FDS_NOW["module"] = module
+
+
+def _say_fds() -> bool:
+    """Dice los módulos que dejaron descriptores abiertos, de más a menos; False si alguno pasa de FDS_MAX."""
+    _count_fds(None)
+    worst = sorted(_FDS.items(), key=lambda x: -x[1])
+    for module, n in [x for x in worst if x[1] > 1][:20]:
+        what = "; ".join(_FDS_WHAT.get(module) or [])
+        print(f"{'✗' if n > FDS_MAX else '▸'} {module} deja {n} descriptores abiertos" + (f": {what}" if what else ""),
+              file=sys.stderr, flush=True)
+    return not worst or worst[0][1] <= FDS_MAX
+
+
 class _EnvResult(unittest.TextTestResult):
     base: str | None = None   # el temporal que se mira (None: el de esta ejecución)
 
     def startTest(self, test):
+        _count_fds(type(test).__module__)
         self._env = {k: os.environ.get(k) for k in ENV_DIRS}
         now = _temp_entries(self.base)
         prev = getattr(self, "_prev", None)
@@ -218,7 +272,7 @@ def _inner(argv: list[str]) -> int:
     wanted, argv = file_patterns([a for a in argv if a != "-v"])
     prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *argv],
                          testRunner=runner, testLoader=_Files(wanted), exit=False)
-    if not prog.result.wasSuccessful():
+    if not _say_fds() or not prog.result.wasSuccessful():
         return 1
     # con lo privado dentro, sus saltos no son de ninguna lista pública
     return check_skips(prog.result) if public else 0
@@ -309,7 +363,7 @@ def _inner_public(argv: list[str]) -> int:
         json.dump(sorted(t.id() for t in tests), f)
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if verbose else 1, failfast=failfast)
     result = runner.run(unittest.TestSuite(tests))
-    return check_skips(result) if result.wasSuccessful() else 1
+    return check_skips(result) if _say_fds() and result.wasSuccessful() else 1
 
 
 def _inner_private(argv: list[str]) -> int:
@@ -402,7 +456,8 @@ def _left(base: str, skip: tuple) -> list[str]:
 def _base() -> str:
     """El temporal de toda la suite. Como root (en una máquina desechable), otras cuentas también pasan por él: hay
     pruebas que corren algo como otra cuenta."""
-    base = tempfile.mkdtemp(prefix="arx-tests-")
+    # en macOS el temporal del usuario ya mide 49 y el nombre de un socket no pasa de 104: ahí, en /tmp
+    base = tempfile.mkdtemp(prefix="arx-tests-", dir="/tmp" if sys.platform == "darwin" else None)
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         os.chmod(base, 0o711)
     return base

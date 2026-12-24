@@ -36,7 +36,7 @@ REUSE_S = 24 * 3600
 # `ai.usage` frena el dinero, este frena la ráfaga. Lo crítico tiene su reserva (el último 20 %), como en el diario.
 STEPS_PER_HOUR = 60
 _steps_lock = threading.Lock()
-_steps: collections.deque = collections.deque()
+_steps: collections.deque = collections.deque()   # (cuándo, quién lo provocó o None)
 
 
 def _steps_cap(cfg: dict | None) -> int:
@@ -44,26 +44,32 @@ def _steps_cap(cfg: dict | None) -> int:
     return int(v) if isinstance(v, int) and not isinstance(v, bool) and v > 0 else STEPS_PER_HOUR
 
 
-def steps_left(cfg: dict | None, sev: str | None = None, now: float | None = None) -> int:
+def steps_left(cfg: dict | None, sev: str | None = None, now: float | None = None, who: str | None = None) -> int:
     """Cuántos pasos quedan en la hora para un incidente de esta gravedad, por tramos como el tope diario: lo crítico,
-    todos; lo alto, hasta la reserva (`ai.critical_reserve`); lo leve, como mucho el 30 %."""
+    todos; lo alto, hasta la reserva (`ai.critical_reserve`); lo leve, como mucho el 30 %. Con `who`, además, lo que le
+    queda de su parte a quien lo provocó (`usage.ACTOR_SHARE`) y, si vino de fuera, a toda la red (`usage.NET_SHARE`)."""
     now = time.monotonic() if now is None else now
     cap = _steps_cap(cfg)
     caps = usage.hard_caps(cfg)
     role = "critical" if sev == "crit" else "decision" if sev == "high" else "triage"
     limit = int(cap * usage.share_of(role, caps))
     with _steps_lock:
-        while _steps and now - _steps[0] >= 3600:
+        while _steps and now - _steps[0][0] >= 3600:
             _steps.popleft()
-        return max(0, limit - len(_steps))
+        left = limit - len(_steps)
+        if who and who != "?":
+            left = min(left, max(1, int(cap * usage.ACTOR_SHARE)) - sum(1 for _t, w in _steps if w == who))
+        if usage.from_net(who):
+            left = min(left, max(1, int(cap * usage.net_share(role, caps))) - sum(1 for _t, w in _steps if usage.from_net(w)))
+        return max(0, left)
 
 
 _queries = [0]   # consultas de verdad al modelo en este proceso (para que el guardián cuente solo esas)
 
 
-def _take_step(now: float | None = None) -> None:
+def _take_step(now: float | None = None, who: str | None = None) -> None:
     with _steps_lock:
-        _steps.append(time.monotonic() if now is None else now)
+        _steps.append((time.monotonic() if now is None else now, who))
         _queries[0] += 1
 
 
@@ -81,6 +87,16 @@ CRIT_REJUDGE_S = 3600
 CRIT_PER_KEY_HOUR = 3
 _crit_lock = threading.Lock()
 _crit_seen: dict = {}   # (estado, tipo, cuenta) → [(monotónico, id del incidente juzgado)]
+
+
+def who_of(incident: dict) -> str | None:
+    """Quién provocó el incidente, según la respuesta (response.actors): lo que gaste el modelo va a su cuenta."""
+    lead, outcome = incident["lead"]
+    who = outcome.get("actor")
+    if not who:
+        from arx.modules import response
+        who = response.actor_spender(lead)
+    return who if who != "?" else None
 
 
 def _who(lead: dict) -> str:
@@ -171,7 +187,7 @@ DELIBERATE_SEV = ("crit", "high")
 
 
 def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon: priv.Anonymizer,
-                    eng_factory=None, sev: str | None = None) -> dict | None:
+                    eng_factory=None, sev: str | None = None, who: str | None = None) -> dict | None:
     """E9: el mismo expediente (con lo que ya investigó el primero) a un segundo modelo, de otro proveedor si lo hay.
     Una sola respuesta, sin herramientas. None si no hay segundo o no contestó como se pide."""
     from arx import engine
@@ -180,9 +196,10 @@ def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon:
         order = [p for p in order if p != first_prov] + [first_prov]
     cfg2 = {**cfg, "fallback_order": order}
     # 02-H1: la segunda opinión de un incidente crítico sí puede usar la reserva de lo crítico
-    make = eng_factory or (lambda r: engine.Engine(cfg2, role=r, budget_role="critical" if sev == "crit" else r))
+    make = eng_factory or (lambda r: engine.Engine(cfg2, role=r, budget_role="critical" if sev == "crit" else r,
+                                                          actor=who))
     eng = make("second")
-    if not eng.providers_in_order() or steps_left(cfg, sev) <= 0:
+    if not eng.providers_in_order() or steps_left(cfg, sev, who=who) <= 0:
         return None
     fence = redact.nonce()
     messages = [{"role": "user", "content": _request(d, 1, anon, fence)}]
@@ -191,9 +208,9 @@ def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon:
     except engine.BudgetExhausted:
         return None
     except engine.ProviderError:
-        _take_step()
+        _take_step(who=who)
         return None
-    _take_step()
+    _take_step(who=who)
     v = ver.clean({k: anon.restore(obj.get(k)) if isinstance(obj.get(k), str) else obj.get(k)
                    for k in ver.VERDICT_SCHEMA["required"]}) if isinstance(obj, dict) else None
     if v is None:
@@ -269,7 +286,7 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
     t = lead.get("target") if isinstance(lead.get("target"), dict) else {}
     ctx: dict = {"bfp": lead.get("bfp")}
     rev = decisions.still_reverted(lead.get("bfp"), lead.get("sev"))
-    if rev:
+    if rev or (rev := response.released_by_you(lead)):
         ctx["reverted"] = rev.get("at")
     try:
         ctx["protected"] = response.protected_reason({**lead, "decided": True}, cfg)
@@ -425,6 +442,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         return None
     now = time.time() if now is None else now
     lead, outcome = incident["lead"]
+    who = who_of(incident)
     sev, kind = lead.get("sev"), str(lead.get("kind") or "")
     bfp = fingerprint.of(lead)
     d = dossier.build(incident, base, extra={**_story_extra(lead), **_login_extra(lead, base),
@@ -451,13 +469,13 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
             return None
         # lo crítico, con el modelo y el razonamiento más fuertes; lo alto, para decidir; lo demás, para clasificar
         role = "critical" if sev == "crit" else "decision" if sev == "high" else "triage"
-        make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
+        make = eng_factory or (lambda r: engine.Engine(cfg, role=r, actor=who))
         eng = make(role)
         if not eng.providers_in_order():
             return None
         anon = priv.Anonymizer(bool((cfg.get("ai") or {}).get("anonymize")))
         ctx = {"bfp": bfp}
-        steps = min(STEPS.get(sev or "", 4), steps_left(cfg, sev))   # 02-H1: lo que queda de la hora
+        steps = min(STEPS.get(sev or "", 4), steps_left(cfg, sev, who=who))   # 02-H1: lo que queda de la hora
         if steps <= 0:
             return None
         fence = redact.nonce()
@@ -470,9 +488,9 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
             except engine.BudgetExhausted:
                 return None   # no salió: no gasta un paso de la hora
             except engine.ProviderError:
-                _take_step()
+                _take_step(who=who)
                 return None
-            _take_step()
+            _take_step(who=who)
             steps_used = i + 1
             model = (eng.last or {}).get("model")
             if obj.get("next") == "tool" and obj.get("tool") in tools.TOOL_NAMES and i < steps - 1:
@@ -492,7 +510,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
             return None
         v["model"] = f"{prov}/{model}" if prov else None
         if (cfg.get("ai") or {}).get("deliberation") and sev in DELIBERATE_SEV:
-            second = _second_opinion(d, cfg, prov, anon, eng_factory, sev)
+            second = _second_opinion(d, cfg, prov, anon, eng_factory, sev, who)
         # la certeza se calcula con ESTE expediente (sus ids F…) y se guarda con el veredicto: al reutilizarlo no se
         # vuelven a resolver ids de otro expediente (revisión de la fase 2)
         cert = ver.certainty(v, kind, sev, d)
@@ -503,7 +521,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
                 for k in [k for k, xs in _crit_seen.items() if all(time.monotonic() - x[0] >= CRIT_REJUDGE_S
                                                                     for x in xs)]:
                     _crit_seen.pop(k, None)
-    ctx = _context(lead, outcome, base, cfg)
+    ctx = {**_context(lead, outcome, base, cfg), "who": who}
     dec = autonomy.decide(v, cert, kind, sev, ctx, cfg)
     dec, deliberation = deliberate(dec, v, second)
     j = {"id": outcome.get("fp"), "bfp": bfp, "kind": kind, "sev": sev, "verdict": v["verdict"],
@@ -569,7 +587,7 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
         with config.locked():
             executed, done = _act(a, j, finding, fp, cfg)
     if executed and not authorized:
-        autonomy.note_action()
+        autonomy.note_action(who=who_of({"lead": (finding, outcome)}))
     response.record({"kind": "ai_action", "sev": finding.get("sev"), "detail": finding.get("detail"),
                      "action": a, "executed": executed, "certainty": j.get("certainty"),
                      "result": redact.cut(done, 400), "fp": fp, "model": j.get("model")})

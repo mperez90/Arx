@@ -11,7 +11,6 @@ Solo mira el texto de la ruta: lo usa el gate con la apertura de un fichero espe
 """
 from __future__ import annotations
 
-import os
 import re
 
 _UNIT_RE = re.compile(r"[A-Za-z0-9@_.:\\-]{1,200}\.service")
@@ -66,22 +65,27 @@ def named(rule: str, path: str) -> bool:
 
 
 def running(root: str, levels=(2, 3)) -> list[tuple[str, str]]:
-    """[(ruta, unidad)] de los servicios en marcha en esos niveles del árbol de cgroups; primero los de system.slice."""
+    """[(ruta, unidad)] de los servicios en marcha en esos niveles del árbol de cgroups; primero los de system.slice.
+    Desde la raíz abierta del árbol (selfprotect._cg_view): un montaje encima de una carpeta no cambia lo que hay."""
+    from arx.modules import selfprotect
     out: list[tuple[str, str]] = []
+    with selfprotect._cg_view(root) as (r, base, _real):
+        if r is None:
+            return out
 
-    def walk(rel: str, level: int) -> None:
-        try:
-            names = sorted(os.listdir(os.path.join(root, rel) if rel else root))
-        except OSError:   # terminó entre medias
-            return
-        if not rel:
-            names.sort(key=lambda n: n != "system.slice")
-        for name in names:
-            path = f"{rel}/{name}" if rel else name
-            if name.endswith(".slice"):
-                if level < max(levels) and path not in (ACCOUNTS, MACHINES):
-                    walk(path, level + 1)
-            elif level in levels and _UNIT_RE.fullmatch(name):
-                out.append((path, name))
-    walk("", 1)
+        def walk(rel: str, level: int) -> None:
+            try:
+                names = sorted(n for n, _isdir in r.listdir(selfprotect._rel(base, rel)))
+            except OSError:   # terminó entre medias
+                return
+            if not rel:
+                names.sort(key=lambda n: n != "system.slice")
+            for name in names:
+                path = f"{rel}/{name}" if rel else name
+                if name.endswith(".slice"):
+                    if level < max(levels) and path not in (ACCOUNTS, MACHINES):
+                        walk(path, level + 1)
+                elif level in levels and _UNIT_RE.fullmatch(name):
+                    out.append((path, name))
+        walk("", 1)
     return out

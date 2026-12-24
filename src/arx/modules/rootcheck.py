@@ -20,6 +20,7 @@ rootkit no pueda prever cuándo esconderse. Todo de solo lectura; nunca carga na
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import os
@@ -43,7 +44,7 @@ CGROUP_ROOT = "/sys/fs/cgroup"
 TRACING = ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
 KPROBES = "/sys/kernel/debug/kprobes/list"
 MEDIUM_EVERY_S = 300
-DEEP_MIN_S, DEEP_MAX_S = 7200, 14400   # todos los puertos cuestan ~2 s de CPU: cada 2-4 h al azar (≈ 0,02 %)
+DEEP_MIN_S, DEEP_MAX_S = 7200, 14400   # todos los puertos cuestan 2-4 s de CPU: cada 2-4 h al azar, por trozos (≈ 0,03 %)
 
 # Las letras de taint por bit (Documentation/admin-guide/tainted-kernels.rst) y las que pone cargar un módulo.
 TAINT_LETTERS = "PFSRMBUDAWCIOELKXTNJ"
@@ -265,23 +266,27 @@ def _getdents64(path: str) -> list[str] | None:
 
 def cgroup_pids(root: str = CGROUP_ROOT, limit: int = 20000) -> set[int]:
     """Los pids de todos los cgroups (cgroup.procs, leído con read(): otro iterador del kernel que getdents de
-    /proc)."""
+    /proc). Desde la copia del árbol (selfprotect._cg_view): un cgroup.procs tapado por un montaje no esconde a nadie.
+    None sin raíz (cg_tree_why dice por qué)."""
+    from arx.modules import selfprotect
     out: set[int] = set()
-    stack = [root]
-    seen = 0
-    while stack and seen < limit:
-        d = stack.pop()
-        seen += 1
-        for line in _read(f"{d}/cgroup.procs", 4 << 20).split():
-            if line.isdigit():
-                out.add(int(line))
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    if e.is_dir(follow_symlinks=False):
-                        stack.append(e.path)
-        except OSError:
-            continue
+    with selfprotect._cg_view(root, ns=True) as (r, base, _real):   # en un contenedor, la raíz de su espacio
+        if r is None:
+            return None
+        stack = [base]
+        seen = 0
+        while stack and seen < limit:
+            d = stack.pop()
+            seen += 1
+            try:
+                text = r.read(selfprotect._rel(d, "cgroup.procs"), 4 << 20).decode("ascii", "replace")
+            except OSError:
+                text = ""
+            out.update(int(x) for x in text.split() if x.isdigit())
+            try:
+                stack += [selfprotect._rel(d, n) for n, isdir in r.listdir(d) if isdir]
+            except OSError:
+                continue
     return out
 
 
@@ -296,6 +301,13 @@ def check_processes(proc_root: str = PROC, cg_root: str = CGROUP_ROOT, listing=N
     except OSError:
         return []
     in_cg = cgroup_pids(cg_root)
+    if in_cg is None:
+        from arx.modules import selfprotect
+        return [_finding("rootkit_cgroups_unseen", "med",
+                         tr("the cgroup tree could not be opened ({why}): processes are not compared with their "
+                            "cgroups", why=selfprotect.cg_tree_why() or "?"),
+                         tr("hidden processes are found by comparing /proc with the cgroups, read from a checked copy "
+                            "of the tree, never by its path"), "cgroups", {})]
     if not in_cg:
         return []
     out = []
@@ -599,39 +611,77 @@ def check_ports(proc_root: str = PROC, busy=_busy, ports=range(1, 65536), udp: b
     if listed is None:
         return []
     _probe_inodes.clear()
+    with _probing():
+        cands = _unlisted(((proto, p) for proto in (("tcp", "udp") if udp else ("tcp",)) for p in ports), listed, busy)
+        if not cands:
+            return []
+        time.sleep(PORT_AGAIN_S if proc_root == PROC else 0)
+        listed = _listed_ports(proc_root)
+        return [] if listed is None else [_hidden_port(*c, proc_root) for c in _unlisted(cands, listed, busy)]
+
+
+@contextlib.contextmanager
+def _probing():
     _probe["active"] = True
     try:
-        return _check_ports(listed, proc_root, busy, ports, ("tcp", "udp") if udp else ("tcp",))
+        yield
     finally:
         _probe.update(active=False, until=time.time() + PROBE_GRACE_S)
 
 
-def _check_ports(listed: dict, proc_root: str, busy, ports, protos=("tcp", "udp")) -> list[dict]:
-    cands = [(proto, p) for proto in protos for p in ports if p not in listed[proto] and busy(proto, p)]
-    if not cands:
+def _unlisted(ports, listed: dict, busy) -> list[tuple[str, int]]:
+    return [(proto, p) for proto, p in ports if p not in listed[proto] and busy(proto, p)]
+
+
+def _hidden_port(proto: str, p: int, proc_root: str = PROC) -> dict:
+    f = _finding(
+        "rootkit_port", "crit",
+        tr("{proto} port {port} is in use but no program shows it: a hidden socket", proto=proto.upper(), port=p),
+        tr("the port is taken (Arx could not open it) and the kernel's socket list does not include it: a "
+           "rootkit hides a backdoor or its connection to its controller like this"),
+        f"port|{proto}|{p}", {"proto": proto, "port": p})
+    bound = _binder(proto, p) if proc_root == PROC else None
+    if bound:
+        # quién hizo el bind, apuntado en el kernel cuando ocurrió: el rootkit esconde el socket, no ese registro
+        f["target"]["bound_by"] = bound
+        f["detail"] += " · " + tr("bound by {comm} (pid {pid}, uid {uid}) {ago} s ago", comm=bound.get("comm"),
+                                  pid=bound.get("pid"), uid=bound.get("uid"), ago=int(bound.get("ago_s") or 0))
+    return f
+
+
+# El guardián no prueba todos los puertos de una vez (son segundos sin mirar nada más): en cada barrido, un trozo, durante
+# PORTS_SLICE_S. Los trozos van al azar, y lo dudoso se vuelve a mirar en el barrido siguiente en vez de esperar aquí.
+PORT_AGAIN_S = 1.0
+PORTS_SLICE_S = 0.1
+PORT_BLOCK = 256
+
+
+def start_ports() -> None:
+    """Empieza una pasada por todos los puertos, si la anterior ya terminó."""
+    if not _state.get("ports_left"):
+        left = [(proto, first) for proto in ("tcp", "udp") for first in range(0, 65536, PORT_BLOCK)]
+        random.shuffle(left)
+        _state["ports_left"] = left
+
+
+def ports_slice(proc_root: str = PROC, busy=_busy, clock=time.monotonic) -> list[dict]:
+    """El trozo de este barrido: confirma lo dudoso del anterior y prueba más puertos."""
+    left, doubt = _state.get("ports_left") or [], _state.get("ports_doubt") or []
+    if not (left or doubt) or doubt and clock() - _state["ports_at"] < PORT_AGAIN_S:
         return []
-    time.sleep(1.0 if proc_root == PROC else 0)
     listed = _listed_ports(proc_root)
     if listed is None:
         return []
-    out = []
-    for proto, p in cands:
-        if p in listed[proto] or not busy(proto, p):
-            continue
-        f = _finding(
-            "rootkit_port", "crit",
-            tr("{proto} port {port} is in use but no program shows it: a hidden socket", proto=proto.upper(), port=p),
-            tr("the port is taken (Arx could not open it) and the kernel's socket list does not include it: a "
-               "rootkit hides a backdoor or its connection to its controller like this"),
-            f"port|{proto}|{p}", {"proto": proto, "port": p})
-        bound = _binder(proto, p) if proc_root == PROC else None
-        if bound:
-            # quién hizo el bind, apuntado en el kernel cuando ocurrió: el rootkit esconde el socket, no ese registro
-            f["target"]["bound_by"] = bound
-            f["detail"] += " · " + tr("bound by {comm} (pid {pid}, uid {uid}) {ago} s ago", comm=bound.get("comm"),
-                                      pid=bound.get("pid"), uid=bound.get("uid"), ago=int(bound.get("ago_s") or 0))
-        out.append(f)
-    return out
+    until, cands = clock() + PORTS_SLICE_S, []
+    with _probing():
+        hidden = _unlisted(doubt, listed, busy)
+        while left:
+            proto, first = left.pop()
+            cands += _unlisted([(proto, p) for p in range(max(first, 1), first + PORT_BLOCK)], listed, busy)
+            if clock() >= until:
+                break
+    _state.update(ports_doubt=cands, ports_at=clock())
+    return [_hidden_port(*c, proc_root) for c in hidden]
 
 
 def _binder(proto: str, port: int) -> dict | None:
@@ -1097,13 +1147,19 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
     else:
         with section("rootcheck.bpf"):
             out += check_bpf(held=False)
+    with section("rootcheck.ports"):
+        out += ports_slice()
     if not _state["deep_next"]:
         _state["deep_next"] = now + random.uniform(DEEP_MIN_S / 3, DEEP_MAX_S / 3)   # el primero, antes
     if force == "deep" or now >= _state["deep_next"]:
         _state["deep_at"] = now
         _state["deep_next"] = now + random.uniform(DEEP_MIN_S, DEEP_MAX_S)
         _state["runs"]["deep"] += 1
-        out += check_ports() + check_kernel_text() + check_files()
+        if force == "deep":
+            out += check_ports()
+        else:
+            start_ports()
+        out += check_kernel_text() + check_files()
     elif _state.get("kcore_again") is not None and now >= _state["kcore_again"]:
         out += check_kernel_text()               # solo esto: el gate aún no reconocía al guardián la vez anterior
     else:

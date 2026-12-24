@@ -35,7 +35,6 @@ import hashlib
 import importlib
 import json
 import os
-import re
 import signal
 import struct
 import sys
@@ -296,8 +295,9 @@ class Hold:
 
     def __init__(self, path: str):
         self.path = path
-        self.who = self.occ = self.files = self.hb = self.denied = None
+        self.who = self.occ = self.files = self.hb = self.denied = self.by = None
         self.offset = 0
+        self.owed: dict = {}
         self.cg_keys: list[bytes] = []
         self.guarded = False
         self.dir_fd: int | None = None
@@ -313,6 +313,7 @@ class Hold:
             self.denied = bpflsm.gate_map_fd(self.path, b"arx_denied", 0)
             if self.hb is None or self.denied is None:
                 raise OSError("gate maps")
+            self.by = bpflsm.gate_map_fd(self.path, bpflsm.BY_MAP, 0)   # sin él (un gate anterior), no se sabe la cuenta
         self.offset = bpflsm.timens_monotonic_offset_ns()
         self.guarded = all(os.path.exists(os.path.join(self.path, n)) for n in ("l_kill", "l_ptrace"))
         # pinguard: el directorio (O_PATH: el montaje de bpffs sigue aunque lo desmonten por encima) y los enlaces
@@ -322,19 +323,24 @@ class Hold:
             with contextlib.suppress(OSError):
                 self.links.append(bpflsm.obj_get(os.path.join(self.path, n)))
 
-    def guard_cgroup(self, cgroup: str) -> None:
+    def guard_cgroup(self, cgroup: str) -> int:
         """Los ficheros de su cgroup (y cgroup.kill/freeze del de encima) entre los del conjunto: solo el gate
-        registrado los abre. `systemctl kill -s KILL`, congelarlo o ponerle límites van por ahí y no por task_kill."""
-        from arx.modules import bpflsm
-        base = os.path.join("/sys/fs/cgroup", cgroup.lstrip("/"))
+        registrado los abre. `systemctl kill -s KILL`, congelarlo o ponerle límites van por ahí y no por task_kill.
+        Devuelve cuántos no pudo meter (lo dice el estado del relevo)."""
+        from arx.modules import bpflsm, selfprotect
+        base = os.path.join(selfprotect.CGROUP_ROOT, cgroup.lstrip("/"))
         names = [os.path.join(base, n) for n in CG_FILES] + \
             [os.path.join(os.path.dirname(base), n) for n in CG_PARENT_FILES]
+        missing = 0
         for p in names:
-            with contextlib.suppress(OSError):
-                st = os.stat(p)
+            try:
+                st = selfprotect._cg_stat(p, ns=False)   # desde la raíz abierta: un montaje encima no cambia cuáles son
                 key = bpflsm.file_key(bpflsm.kernel_dev(st.st_dev), st.st_ino)
                 bpflsm.map_update(self.files, key, struct.pack("<I", 1))
                 self.cg_keys.append(key)
+            except OSError:
+                missing += 1
+        return missing
 
     def unguard_cgroup(self) -> None:
         """Sus ficheros fuera de la lista (con el descriptor que tiene: el núcleo lo dio a un registrado y sigue
@@ -366,11 +372,11 @@ class Hold:
             return getattr(e, "errno", None) != errno.ENOENT
 
     def close(self) -> None:
-        for fd in (self.who, self.occ, self.files, self.hb, self.denied, self.dir_fd, *self.links):
+        for fd in (self.who, self.occ, self.files, self.hb, self.denied, self.by, self.dir_fd, *self.links):
             if isinstance(fd, int) and fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
-        self.who = self.occ = self.files = self.hb = self.denied = self.dir_fd = None
+        self.who = self.occ = self.files = self.hb = self.denied = self.by = self.dir_fd = None
         self.links = []
 
 
@@ -406,10 +412,13 @@ class Relay:
         for h in self.holds:
             h.open()
         self.cgroup = selfprotect._proc_cgroup(os.getpid())
+        missing = 0
         for h in self.holds:
             if self.cgroup:
-                h.guard_cgroup(self.cgroup)
+                missing += h.guard_cgroup(self.cgroup)
             h.beat()
+        if missing:
+            self.state["cg_missing"] = missing   # ficheros de su cgroup fuera del conjunto: el guardián lo dice
         if not all(h.guarded for h in self.holds):
             self.state["unguarded"] = True   # el núcleo no aceptó la guarda del relevo (L6): el guardián lo dice
 
@@ -494,14 +503,11 @@ class Relay:
         for h in self.holds:
             if h.denied is None:
                 continue
-            got = bpflsm.take_denials(h.denied)
+            got = bpflsm.take_denials(h.denied, h.by, h.owed)
             if got and names is None:
                 names = gate._cgroup_names()
             for d in got:
-                name = (names or {}).get(d["cgroup"]) or "?"
-                um = re.fullmatch(r"user-(\d+)\.slice", name)
-                w = {"kind": "session", "uid": int(um.group(1)), "rule": "bpf-lsm"} if um else \
-                    {"kind": "service", "unit": name, "rule": "bpf-lsm"}
+                w = gate.kernel_who((names or {}).get(d["cgroup"]) or "?", d.get("uid"))
                 who = w.get("unit") or f"uid {w.get('uid')}"
                 evs.append({"at": now, "path": None, "ino": d["ino"], "pid": None, "who": w,
                             "why": tr("{who} tried to run a file from a writable place ({zone})", who=who,

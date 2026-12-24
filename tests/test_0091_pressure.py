@@ -21,7 +21,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import i18n  # noqa: E402
-from arx.modules import execfanwatch, execwatch, pressure, response  # noqa: E402
+from arx.modules import execfanwatch, execwatch, pressure, response, selfprotect  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 INTRUDER = "user.slice/user-1001.slice"
@@ -200,12 +200,19 @@ class ThrottleTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def _cpu_max(self, text):
+        """El cpu.max de la fuente, como lo da la copia del árbol de cgroups (selfprotect)."""
+        def read(path, *a, **k):
+            self.assertTrue(path.startswith(selfprotect.CGROUP_ROOT + "/") and path.endswith("/cpu.max"), path)
+            return text
+        return mock.patch.object(selfprotect, "_cg_text", read)
+
     def _finding(self, cg):
         return {"kind": "sensor_loss", "sev": "high", "fp_key": f"sensor_loss|1|{cg}", "detail": "x",
                 "target": {"cgroup": cg}}
 
     def test_the_source_of_a_flood_gets_a_reversible_cpu_quota_on_the_whole_user(self):
-        with mock.patch("builtins.open", mock.mock_open(read_data="max 100000\n")):
+        with self._cpu_max("max 100000\n"):
             status, revert = response._throttle(SESSION, self._finding(SESSION))
         self.assertEqual(self.runs, [["systemctl", "set-property", "--runtime", "user-1001.slice", "CPUQuota=20%"]])
         self.assertEqual(revert, {"tool": "cpuquota", "unit": "user-1001.slice", "cgroup": INTRUDER})
@@ -231,7 +238,7 @@ class ThrottleTests(unittest.TestCase):
 
     def test_a_container_with_its_own_limit_is_not_touched(self):
         cg = "system.slice/docker-" + "b" * 64 + ".scope"
-        with mock.patch("builtins.open", mock.mock_open(read_data="50000 100000\n")):
+        with self._cpu_max("50000 100000\n"):
             status, revert = response._throttle(cg, self._finding(cg))
         self.assertIsNone(revert)
         self.assertEqual(self.runs, [])
@@ -249,7 +256,7 @@ class ThrottleTests(unittest.TestCase):
             response._note_action()
         self.assertTrue(response.breaker_tripped(sev="crit"))
         with mock.patch.object(response, "_is_linux_root", lambda: True), \
-                mock.patch("builtins.open", mock.mock_open(read_data="max 100000\n")):
+                self._cpu_max("max 100000\n"):
             out = response.handle(self._finding(INTRUDER), enforce=True)
         self.assertIn("limited to 20%", out["status"])
         self.assertEqual(len(response.recent_actions(budget="throttle")), 1)

@@ -1438,8 +1438,9 @@ class Watch:
             return cache[cgroup]
         m = _TRANSIENT.search(cgroup)
         unit = m.group(0).strip("/").rsplit("/", 1)[-1] if m else ""
+        from arx.modules import selfprotect
         try:
-            born = os.stat(f"/sys/fs/cgroup/{cgroup}").st_ctime
+            born = selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{cgroup}").st_ctime
         except OSError:
             born = None
         try:

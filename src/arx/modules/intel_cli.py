@@ -102,9 +102,12 @@ def _set(asked: bool = False, **values) -> bool:
 
 
 def _abuseipdb(args) -> int:
+    from arx import accounts
     from arx.modules import intel, response
+    # la clave dice a qué servicio se pregunta y con qué cuenta se informa: ponerla, cambiarla u olvidarla lo autoriza una
+    # cuenta siempre, cambie o no la configuración
     if args.off:
-        if not _set(report=None, off=None):
+        if accounts.authorize("configure", "intel abuseipdb off") is None or not _set(asked=True, report=None, off=None):
             return 1
         sec = config.load_secrets()
         if sec.pop(intel.SECRET, None) is not None:
@@ -118,7 +121,8 @@ def _abuseipdb(args) -> int:
         if not key or len(key) < 32 or not key.isalnum():
             print(tr("That does not look like an AbuseIPDB key (letters and digits, about 80 characters)."))
             return 1
-        if not _set(off=None):
+        # la llave decide a qué cuenta van los informes: con una cuenta, y el gate guarda su huella con ese pase
+        if accounts.authorize("configure", "intel abuseipdb key") is None or not _set(asked=True, off=None):
             return 1
         sec = config.load_secrets()
         sec[intel.SECRET] = key
@@ -130,7 +134,6 @@ def _abuseipdb(args) -> int:
             print(tr("First the key:  arx intel abuseipdb --key"))
             return 1
         print(tr(WARNING))
-        from arx import accounts
         if accounts.authorize("configure", "abuseipdb report on") is None:
             return 1
         if not _set(asked=True, report=True):
@@ -151,19 +154,20 @@ def _abuseipdb(args) -> int:
 
 def _saved(cfg: dict, action: str) -> bool:
     from arx.modules import config_cli
-    ok, why = config_cli.official_save(cfg, action)
+    ok, why = config_cli.official_save(cfg, action, asked=True)
     if not ok:
         print("⛔ " + why)
     return ok
 
 
 def _crowdsec(args) -> int:
+    from arx import accounts
     from arx.modules import crowdsec, response
     cfg = config.load_config_disk()
     c = cfg.setdefault("crowdsec", {})
     if args.off:
         cfg.pop("crowdsec", None)
-        if not _saved(cfg, "crowdsec off"):
+        if accounts.authorize("configure", "intel crowdsec off") is None or not _saved(cfg, "crowdsec off"):
             return 1
         sec = config.load_secrets()
         if sec.pop(crowdsec.SECRET, None) is not None:
@@ -182,14 +186,17 @@ def _crowdsec(args) -> int:
         c["lapi"] = args.lapi.rstrip("/")
     if args.ca:
         c["ca"] = args.ca
-    if not _saved(cfg, "crowdsec"):
-        return 1
-    if args.key or args.key_stdin:
+    key = None
+    if args.key or args.key_stdin:      # antes que la cuenta: por la entrada estándar, la clave es la primera línea
         key = sys.stdin.readline().strip() if args.key_stdin or not sys.stdin.isatty() \
             else config.read_masked(tr("CrowdSec bouncer key (shown as ***): ")).strip()
         if not key or len(key) < 16:
             print(tr("That does not look like a bouncer key (cscli bouncers add arx)."))
             return 1
+    if (args.lapi or args.ca or key) and \
+            (accounts.authorize("configure", "intel crowdsec") is None or not _saved(cfg, "crowdsec")):
+        return 1
+    if key:
         sec = config.load_secrets()
         sec[crowdsec.SECRET] = key
         config.save_secrets(sec)

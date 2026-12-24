@@ -238,8 +238,8 @@ def swallowed(where: str, error: BaseException) -> None:
     (un proceso que terminó, un fichero que se movió) es lo esperable al leer /proc o el disco; un TypeError, un
     KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo: se llama también desde
     manejadores de señal y en el camino de cada evento del gate."""
-    if isinstance(error, OSError):
-        return
+    if isinstance(error, OSError) or getattr(type(error), "expected", False) is True:
+        return             # lo del sistema, o una situación conocida que quien la tiene ya reintenta y dice (SealUnavailable)
     _count_silenced(where, error)
 
 
@@ -706,6 +706,15 @@ def _read(path: str) -> str | None:
         return None
 
 
+def _cg_read(path: str) -> str | None:
+    """Un fichero del árbol de cgroups, desde su copia (selfprotect._cg_text): un montaje encima no cambia lo que dice."""
+    from arx.modules import selfprotect
+    try:
+        return selfprotect._cg_text(path, 65536)
+    except OSError:
+        return None
+
+
 def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str | None:
     """El directorio del cgroup v2 de este proceso (`0::/system.slice/arx.service`), o None (v1, fuera de Linux)."""
     text = _read(proc)
@@ -760,16 +769,16 @@ def own_memory(cg: str | None = None) -> dict:
                  "events_high": None, "events_max": None, "oom_kill": None, "pressure": {}}
     if not cg:
         return out
-    out["current"] = _int((_read(f"{cg}/memory.current") or "").strip())
-    stat = _kv(_read(f"{cg}/memory.stat"))
+    out["current"] = _int((_cg_read(f"{cg}/memory.current") or "").strip())
+    stat = _kv(_cg_read(f"{cg}/memory.stat"))
     out["anon"], out["file"] = _int(stat.get("anon")), _int(stat.get("file"))
     for key, name in _CAP_FILES.items():
-        raw = (_read(f"{cg}/{name}") or "").strip()
+        raw = (_cg_read(f"{cg}/{name}") or "").strip()
         out[key] = None if raw in ("", "max") else _int(raw)
-    ev = _kv(_read(f"{cg}/memory.events"))
+    ev = _kv(_cg_read(f"{cg}/memory.events"))
     out["events_high"], out["events_max"], out["oom_kill"] = (_int(ev.get("high")), _int(ev.get("max")),
                                                                _int(ev.get("oom_kill")))
-    out["pressure"] = _pressure(_read(f"{cg}/memory.pressure"))
+    out["pressure"] = _pressure(_cg_read(f"{cg}/memory.pressure"))
     out["above"] = _caps_above(cg)
     return out
 
@@ -783,7 +792,7 @@ def _caps_above(cg: str) -> dict:
     while d.startswith(root + "/"):
         caps = {}
         for key, name in _CAP_FILES.items():
-            raw = (_read(f"{d}/{name}") or "").strip()
+            raw = (_cg_read(f"{d}/{name}") or "").strip()
             if raw not in ("", "max") and _int(raw) is not None:
                 caps[key] = _int(raw)
         if caps:
@@ -1140,21 +1149,29 @@ def _kubelet_driver(pid: str, proc: str) -> str | None:
 DPKG_STATUS = "/var/lib/dpkg/status"
 DPKG_INFO = "/var/lib/dpkg/info"
 _kubelet_pkg: dict = {"sig": None, "ok": False}
+_kubelet_here: dict = {"sig": None, "ok": False}
 
 
 def kubelet_installed(status_path: str | None = None) -> bool:
     """¿Hay un paquete kubelet instalado? De la base de paquetes (el estado de dpkg, o rpmdb.sqlite), sin procesos
-    (vale en el gate) y no por que exista un fichero llamado kubelet (revisión R1 de rendimiento3)."""
+    (vale en el gate) y no por que exista un fichero llamado kubelet (revisión R1 de rendimiento3). Se lee otra vez solo
+    si la base cambió: el gate lo pregunta en cada repaso."""
+    from arx.modules import pkgseal, rpmdb, statsig
     path = status_path or DPKG_STATUS
-    if os.path.exists(path):
-        from arx.modules import pkgseal
-        return any(rec.get("name") == "kubelet" for rec in pkgseal.read_status(path).values())
+    dpkg = statsig.settling_at(path)
     try:
-        from arx.modules import rpmdb
-        d = rpmdb.db()
-        return d is not None and d.header_of("kubelet") is not None
+        sig = (path, dpkg) if dpkg else rpmdb.generation()    # None: rpm acaba de escribir, y no se guarda nada
+        if sig and _kubelet_here["sig"] == sig:
+            return _kubelet_here["ok"]
+        if dpkg:
+            ok = any(rec.get("name") == "kubelet" for rec in pkgseal.read_status(path).values())
+        else:
+            d = rpmdb.db()
+            ok = d is not None and d.header_of("kubelet") is not None
     except Exception:  # noqa: BLE001 - sin base que leer, no hay paquete que lo diga
         return False
+    _kubelet_here.update(sig=sig, ok=ok)
+    return ok
 
 
 def seal_stamp() -> int | None:
@@ -1212,9 +1229,11 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
 
 def _file_digest(path: str, algo: str) -> str | None:
     import hashlib
+
+    from arx.modules import fusefence
     try:
         h = hashlib.new(algo)
-        with open(path, "rb") as f:
+        with fusefence.proc_open(path) as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
@@ -1250,11 +1269,12 @@ _kubelet_stale: dict = {}   # pid → (versión anterior, ruta): un kubelet que 
 
 def _kubelet_ident(pid: str, proc: str) -> tuple:
     """(pid, comienzo, inodo del ejecutable): el mismo proceso con el mismo binario (un pid reutilizado es otro)."""
+    from arx.modules import fusefence
     stat_line = _read(f"{proc}/{pid}/stat") or ""
     fields = stat_line.rpartition(")")[2].split()
     start = fields[19] if len(fields) > 19 else None
     try:
-        ino = os.stat(f"{proc}/{pid}/exe").st_ino
+        ino = fusefence.proc_stat(f"{proc}/{pid}/exe").st_ino
     except OSError:
         ino = None
     return str(pid), start, ino
@@ -1667,8 +1687,9 @@ def with_live_memory(v: dict | None, unit: str = "arx.service") -> dict:
 def unit_memory(unit: str = "arx.service") -> dict | None:
     """La memoria de una unidad de Arx leída en vivo de su cgroup (para `arx status` y `arx doctor`: no depende de que
     el guardián, quizá ahogado, haya podido escribir watch.json)."""
+    from arx.modules import selfprotect
     for cg in (f"{CGROUP_ROOT}/{ARX_SLICE}/{unit}", f"{CGROUP_ROOT}/{LEGACY_SLICE}/{unit}"):
-        if os.path.isdir(cg):
+        if selfprotect._cg_isdir(cg):
             return own_memory(cg)
     return None
 
@@ -1703,6 +1724,7 @@ def reset() -> None:
         _slice_writer.update(at=float("-inf"), who=None, told=None, seal=None)
         _slice_gate.update(at=float("-inf"), who=None, seal=None)
         _kubelet_pkg.update(sig=None, ok=False)
+        _kubelet_here.update(sig=None, ok=False)
         _kubelet_stale.clear()
 
 

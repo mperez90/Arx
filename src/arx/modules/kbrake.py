@@ -21,6 +21,7 @@ Necesita el LSM `bpf` activo (Debian 13 y Rocky 9 de serie; Ubuntu: `lsm=…,bpf
 """
 from __future__ import annotations
 
+import errno
 import os
 import struct
 import threading
@@ -45,6 +46,7 @@ INODE_FROM = {"permission": ("file", "file"), "open": ("file", "file"), "ftrunca
 # hay nadie congelado); file_permission, el de cada read() y write() del sistema (0,3-0,5 µs más por llamada enganchado,
 # medido), solo mientras haya alguien congelado, y se suelta tras IDLE_DETACH_S sin nadie.
 ON_DEMAND = ("permission",)
+LINKS_EVERY_S = 5.0            # sin nadie a quien frenar, cada cuánto se mira si ya se puede soltar el enganche
 IDLE_DETACH_S = 60
 MAY_WRITE = 0x2
 FMODE_WRITE = 0x2
@@ -245,14 +247,18 @@ def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_
 
 
 def _cg_has_procs(path: str | None) -> bool:
-    """¿Le quedan procesos a ese cgroup? Sin ruta conocida, se da por vivo (lo suelta su lanzador o una persona)."""
+    """¿Le quedan procesos a ese cgroup? Sin ruta conocida, se da por vivo (lo suelta su lanzador o una persona). Desde
+    la raíz abierta del árbol (selfprotect._cg_text): lo decide el gate."""
+    from arx.modules import selfprotect
     if not path:
         return True
     try:
-        with open(os.path.join(b.CGROUP_ROOT, path.strip("/"), "cgroup.procs"), encoding="ascii", newline="\n") as f:
-            return bool(f.read(16).strip())
-    except OSError:
-        return False
+        return bool(selfprotect._cg_text(os.path.join(b.CGROUP_ROOT, path.strip("/"), "cgroup.procs"), 16).strip())
+    except selfprotect.NoTree:
+        return True          # sin la copia del árbol no se sabe: se da por vivo
+    except OSError as e:
+        # ya no está (ENOENT; ENODEV al leer uno quitado): suelto. Otra cosa (EMFILE, un montaje en el camino): vivo
+        return e.errno not in (errno.ENOENT, errno.ENODEV)
 
 
 def available() -> tuple[bool, str]:
@@ -339,7 +345,7 @@ class Brake:
     def _links_loop(self) -> None:
         """Engancha file_permission en cuanto hay alguien congelado; lo suelta tras IDLE_DETACH_S sin nadie."""
         while not self.stop.is_set():
-            self.wake.wait(5)
+            self.wake.wait(LINKS_EVERY_S)
             self.wake.clear()
             if self.stop.is_set():
                 break

@@ -32,6 +32,7 @@ por su socket, que sí puede preguntar a sudo (Accounts; revisión 0.1.2, gatefi
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import re
 import select
@@ -697,27 +698,37 @@ def fcap_setid(raw: bytes | None) -> bool:
     return bool(perm_lo & ((1 << CAP_SETUID) | (1 << CAP_SETGID)))
 
 
-def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
-    """El s_dev del superbloque donde vive `path` (MKDEV del núcleo: mayor << 20 | menor), de /proc/self/mountinfo: en
-    btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
-    if mountinfo is None:
-        try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
-                mountinfo = f.read()
-        except OSError:
-            mountinfo = ""
-    best, dev = -1, None
+def own_mountinfo() -> str:
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+@functools.lru_cache(maxsize=2)
+def _mounted(mountinfo: str) -> tuple[tuple[str, int], ...]:
+    """(dónde, s_dev) de cada línea. El mismo texto se pregunta por cada fichero: se interpreta una vez."""
+    out = []
     for line in textlines(mountinfo):
         parts = line.split()
         if len(parts) < 5 or ":" not in parts[2]:
             continue
-        mp = parts[4].replace("\\040", " ")
+        try:
+            ma, mi = (int(x) for x in parts[2].split(":"))
+        except ValueError:
+            continue
+        out.append((parts[4].replace("\\040", " "), kernel_dev(ma, mi)))
+    return tuple(out)
+
+
+def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
+    """El s_dev del superbloque donde vive `path` (MKDEV del núcleo: mayor << 20 | menor), de /proc/self/mountinfo: en
+    btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
+    best, dev = -1, None
+    for mp, on in _mounted(own_mountinfo() if mountinfo is None else mountinfo):
         if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) >= best:   # (el de encima, el último)
-            try:
-                ma, mi = (int(x) for x in parts[2].split(":"))
-            except ValueError:
-                continue
-            best, dev = len(mp), kernel_dev(ma, mi)
+            best, dev = len(mp), on
     if dev is None:
         try:
             st = os.stat(path)
@@ -727,9 +738,11 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
     return dev
 
 
-def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
+def fcap_keys(paths, getxattr=None, mountinfo: str | None = None, seen: dict | None = None) -> set[bytes]:
     """Las claves del mapa `fcaps`, comprobadas aquí (en el gate) y no creídas: ruta absoluta, fichero regular de root
-    que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo."""
+    que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo. `seen` ({ruta: (cómo
+    estaba, su clave)}, de quien pregunta cada segundo): el que sigue igual, con su mismo ctime, no se comprueba otra vez; los
+    atributos y los permisos no cambian sin él."""
     getxattr = getxattr or getattr(os, "getxattr", None)
     out = set()
     if getxattr is None:
@@ -739,6 +752,10 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
             continue
         try:
             st = os.stat(p)
+            same = statsig.sig(st)           # recién cambiado no es igual a nada: se comprueba hasta que se asienta
+            if seen is not None and p in seen and seen[p][0] == same:
+                out.add(seen[p][1])
+                continue
             if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
                 continue
             if not fcap_setid(getxattr(p, "security.capability")):
@@ -748,6 +765,10 @@ def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[bytes]:
         key = _ks.exe_key_of(p, mountinfo)   # L1-7: (inodo, s_dev, ctime), la misma que calcula el núcleo
         if key is not None:
             out.add(key)
+            if seen is not None:
+                if len(seen) > 2 * FCAPS_MAX:
+                    seen.clear()
+                seen[p] = (same, key)
     return out
 
 
@@ -898,14 +919,15 @@ class Accounts:
         return tuple((p, statsig.settling_at(p)) for p in self.SOURCES)
 
     def slices(self) -> dict[int, int]:
-        """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora."""
+        """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora, desde la copia del árbol
+        (selfprotect._cg_entries): un montaje encima de user.slice no decide qué id va al núcleo."""
+        from arx.modules import selfprotect
         out = {}
         try:
-            with os.scandir(os.path.join(self.root, "user.slice")) as it:
-                for e in it:
-                    m = re.fullmatch(r"user-(\d+)\.slice", e.name)
-                    if m and e.is_dir(follow_symlinks=False):
-                        out[int(m.group(1))] = e.inode()
+            for name, isdir, ino in selfprotect._cg_entries(os.path.join(self.root, "user.slice")):
+                m = re.fullmatch(r"user-(\d+)\.slice", name)
+                if m and isdir:
+                    out[int(m.group(1))] = ino
         except OSError:
             pass
         return out

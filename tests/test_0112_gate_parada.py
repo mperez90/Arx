@@ -405,6 +405,21 @@ class TheLimitsSystemdReapplies(unittest.TestCase):
                                        ("jgt_reg", 2, 1, "allow")])
         self.assertEqual(b[b.index(("jne_imm", 3, 0, "allow")) + 1], ("jne_imm", 4, bpflsm.ROLE_GATE, "record"))
 
+    def test_what_pid_1_could_not_write_on_the_slice_is_said_low_too(self):
+        """Una subida con la autoprotección puesta: el daemon-reload vuelve a poner pids.max en arx.slice (ROLE_LIMITS) y el
+        núcleo se lo niega a pid 1; es lo de siempre de systemd, no un intento de limitar a Arx."""
+        sl = os.path.join(tempfile.mkdtemp(), "arx.slice")
+        self.addCleanup(shutil.rmtree, os.path.dirname(sl), True)
+        os.makedirs(sl)
+        open(os.path.join(sl, "pids.max"), "w").close()
+        ino = os.stat(os.path.join(sl, "pids.max")).st_ino
+        with mock.patch.object(selfprotect, "CGROUP", sl):
+            self.assertEqual(selfprotect._unit_limit(ino), "arx.slice/pids.max")
+            f = selfprotect.findings([{"at": 1_800_000_000.0, "action": "self_denied", "sig": 254, "sender": 1,
+                                       "target": ino, "n": 12, "comm": "systemd"}])
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("info", "self_tamper")])
+        self.assertIn("arx.slice/pids.max", f[0]["detail"])
+
     def test_what_pid_1_could_not_write_is_said_low(self):
         unit = os.path.join(tempfile.mkdtemp(), "arx-gate.service")
         self.addCleanup(shutil.rmtree, os.path.dirname(unit), True)
@@ -1111,6 +1126,12 @@ class TheSlicesAbove(_Env):
         os.makedirs(os.path.join(self.d, "proc"))
         with open(os.path.join(self.d, "proc", "cgroup"), "w") as f:
             f.write("0::/arx.slice/arx-gate.service\n")
+        from arx import cgroupfs
+        r = cgroupfs.Root(root, magic=None)          # la raíz abierta del árbol, cuando la prueba lo hace el de verdad
+        self.addCleanup(r.close)
+        p = mock.patch.object(selfprotect, "_cg_root", lambda: r)
+        p.start()
+        self.addCleanup(p.stop)
         return root, sl, unit
 
     def events(self, d, high, mx=0):
@@ -1454,7 +1475,7 @@ class TheLoopSaysItIsAlive(_Env):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = check_runs = serve
+            start_follow = sync = close = loose = check_runs = serve
 
             def poll(self, *a, **k):
                 return []
@@ -1469,6 +1490,7 @@ class TheLoopSaysItIsAlive(_Env):
             g.stop.set()
         r = tl._serve(loop_once, patches=[mock.patch.object(selfprotect, "Keeper", K),
                                           mock.patch.object(gate, "WATCHDOG_PING_S", 0),
+                                          mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}),
                                           mock.patch.object(gate, "_stop_policy", lambda g, keeper: None),
                                           mock.patch.object(gate, "_limits_watch", lambda keeper, stop: None)])
         self.assertIsNone(r["err"])

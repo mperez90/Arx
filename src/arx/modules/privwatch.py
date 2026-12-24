@@ -32,6 +32,7 @@ bajar con uid real distinto de 0.
 from __future__ import annotations
 
 import collections
+import errno
 import grp
 import os
 import re
@@ -42,7 +43,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import fusefence, statsig, vitals
+from arx.modules import fusefence, statsig, vitals, webworkers
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -51,6 +52,7 @@ PROC_EVENT_UID = 0x00000004
 PROC_EVENT_GID = 0x00000040
 PROC_EVENT_PTRACE = 0x00000100
 PROC_EVENT_EXIT = 0x80000000
+_FOR_WEB = {PROC_EVENT_FORK: "fork", PROC_EVENT_UID: "uid", PROC_EVENT_EXIT: "exit"}
 CAP_SETGID, CAP_SETUID = 6, 7
 CACHE_MAX = 65536      # una entrada por proceso vivo (la foto inicial y cada fork)
 WHY_MAX = 8192
@@ -139,6 +141,8 @@ def feed(data: bytes, enforce=None) -> None:
                 _marked.pop(b, None)
                 _sudo_root.pop(b, None)
                 _sudo_cmd.pop(b, None)
+            if webworkers.tracking() and what in _FOR_WEB:   # después: parar una escalada no espera a esto
+                webworkers.saw(_FOR_WEB[what], b, d, ts)
     except Exception:  # noqa: BLE001 - el hilo del conector no se cae por un aviso raro
         return
 
@@ -149,6 +153,7 @@ def lost(enforce=None) -> None:
     escalar en lo que se perdió)."""
     _state["lost"] += 1
     _state["lost_at"] = time.time()
+    webworkers.lost()
     try:
         resync(enforce)
     except Exception:  # noqa: BLE001
@@ -1032,7 +1037,16 @@ def admin_session(pid: int, proc: str | None = None) -> bool:
 
 def kernel_state() -> dict:
     """Lo que el gate necesita saber de aquí: las sesiones de administración por su/sudo y lo que escaló sin razón."""
-    for path in [p for p in _admin_scopes if not os.path.isdir(f"/sys/fs/cgroup/{p}")]:
+    from arx.modules import selfprotect
+
+    def gone(p: str) -> bool:   # solo si ya no está: sin la copia, o con otro error, la sesión sigue
+        try:
+            return not stat.S_ISDIR(selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{p}").st_mode)
+        except selfprotect.NoTree:
+            return False
+        except OSError as e:
+            return e.errno in (errno.ENOENT, errno.ENODEV)
+    for path in [p for p in _admin_scopes if gone(p)]:
         _admin_scopes.pop(path, None)   # la sesión ya terminó
     return {"sessions": sorted(_admin_scopes), "marked": sorted(_marked)[:4096],
             "fcaps": sorted(_state["known_fcaps"])[:256]}
