@@ -42,11 +42,11 @@ arx_stop_unit() {
     # times, while the unit is still there (one that took its time is the unit's own answer)
     arx_try=0
     while :; do
-      arx_try=$((arx_try + 1)); arx_t0=$(date +%s); arx_rc=0
+      arx_try=$((arx_try + 1)); arx_t0=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0); arx_rc=0
       $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
         -p DefaultDependencies=no -p Conflicts="$1" -p After="$1" /bin/true 2>/dev/null || arx_rc=$?
       [ "$arx_rc" = 0 ] && break
-      [ $(( $(date +%s) - arx_t0 )) -ge 3 ] && break
+      [ $(( $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0) - arx_t0 )) -ge 3 ] && break
       [ "$arx_try" -ge 6 ] && break
       arx_unit_gone "$1" "$arx_stop_cg" && break
       sleep 1
