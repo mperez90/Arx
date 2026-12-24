@@ -8,9 +8,12 @@ mapas: quién es Arx, la ventana de una cuenta y los intentos. Deciden sobre:
     la preparó: ese lo apunta aparte `fowner_program`, y es el que sale en el aviso;
   · sus límites (setrlimit), su prioridad, su planificación, su E/S y dónde está su memoria: solo Arx y pid 1;
   · escribir en los ficheros de /proc/<pid> de un proceso o un hilo suyo: igual (abrir su memoria lo decide ptrace);
-  · escribir en unos pocos ficheros del núcleo que actúan sobre todos los procesos (`KERNEL_FILES`).
+  · escribir en unos pocos ficheros del núcleo que actúan sobre todos los procesos (`KERNEL_FILES`);
+  · seguir con perf a un proceso de Arx, y copiar con perf las pilas de todos (esto solo se apunta);
+  · los permisos de fanotify (quien los pone decide si se abre un fichero) sobre los ficheros de Arx, y sobre un sistema de
+    ficheros entero en el que está Arx (esto solo se apunta: es lo que hace un antivirus).
 
-Con una ventana de cuenta (arx protect unlock), lo segundo, lo tercero y lo cuarto pasan. Cada programa se carga por su
+Con una ventana de cuenta (arx protect unlock) pasa lo que no es una señal, perf ni fanotify. Cada programa se carga por su
 cuenta: el que un núcleo no admite no quita a los demás, y `missing` dice cuál y por qué.
 """
 from __future__ import annotations
@@ -23,8 +26,14 @@ from arx.i18n import tr
 from arx.modules import bpflsm as b
 from arx.modules import vitals
 
-SIGIO_MARK, LIMIT_MARK, PROCF_MARK, KFILE_MARK = 243, 242, 240, 237     # en `tries`, la clase de cada intento
-MARKS = (SIGIO_MARK, LIMIT_MARK, PROCF_MARK, KFILE_MARK)
+# en `tries`, la clase de cada intento
+SIGIO_MARK, LIMIT_MARK, PROCF_MARK, PERF_MARK, KFILE_MARK, NOTIFY_MARK = 243, 242, 240, 238, 237, 236
+MARKS = (SIGIO_MARK, LIMIT_MARK, PROCF_MARK, PERF_MARK, KFILE_MARK, NOTIFY_MARK)
+WIDE = 1 << 32              # en el «destino» de perf y de fanotify: sobre todo el servidor, no sobre lo de Arx: se apunta
+STACKS = 1 << 12 | 1 << 13  # perf_event_attr.sample_type: PERF_SAMPLE_REGS_USER y PERF_SAMPLE_STACK_USER
+PERMISSION = 0x10000 | 0x20000 | 0x40000 | 0x100000     # FAN_OPEN_PERM, ACCESS_PERM, OPEN_EXEC_PERM y PRE_ACCESS
+MAX_OWN = 64
+OWN_DEPTH = 8               # hasta cuántos directorios por encima se busca uno de Arx
 SIGIO = 29
 HARMLESS_IO = tuple(s for s in b.HARMLESS_SIGNALS if s)     # la 0, por E/S, es SIGIO
 HELPER_TASK_PT_REGS = 175
@@ -36,7 +45,8 @@ MEM_FILE = int.from_bytes(b"mem\0", "little")
 
 HOOKS = {"sigio": "bpf_lsm_file_send_sigiotask", "fowner": "bpf_lsm_file_set_fowner",
          "rlimit": "bpf_lsm_task_setrlimit", "sched": "bpf_lsm_task_setscheduler", "nice": "bpf_lsm_task_setnice",
-         "ioprio": "bpf_lsm_task_setioprio", "memory": "bpf_lsm_task_movememory", "files": "bpf_lsm_file_open"}
+         "ioprio": "bpf_lsm_task_setioprio", "memory": "bpf_lsm_task_movememory", "files": "bpf_lsm_file_open",
+         "perf": "bpf_lsm_perf_event_alloc", "notify": "bpf_lsm_path_notify"}
 LIMITS = {"rlimit": 1, "sched": 2, "nice": 3, "ioprio": 4, "memory": 5}     # en los 32 bits de arriba del «destino»
 
 # Los que actúan sobre todos los procesos: ruta → (código, ¿se niega?). El tercero mueve una página de sitio sin quitársela
@@ -75,7 +85,10 @@ def offsets(btf) -> dict:
                 "s_dev": btf.member("super_block", "s_dev"), "proc_pid": btf.member("proc_inode", "pid"),
                 "proc_vfs": btf.member("proc_inode", "vfs_inode"), "f_path": btf.member("file", "f_path"),
                 "p_dentry": btf.member("path", "dentry"), "d_name": btf.member("dentry", "d_name"),
-                "q_name": btf.member("qstr", "name")})
+                "q_name": btf.member("qstr", "name"), "d_inode": btf.member("dentry", "d_inode"),
+                "d_parent": btf.member("dentry", "d_parent"), "p_hw": btf.member("perf_event", "hw"),
+                "hw_target": btf.member("hw_perf_event", "target"), "p_attr": btf.member("perf_event", "attr"),
+                "sample_type": btf.member("perf_event_attr", "sample_type")})
     machine = os.uname().machine
     out["machine"] = machine if machine in WRITES else None
     out["syscall"] = btf.member("pt_regs", SYSCALL_FIELD[machine][0]) if machine in WRITES else None
@@ -85,7 +98,8 @@ def offsets(btf) -> dict:
 _NEEDS = {"sigio": ("tgid",), "fowner": ("f_owner",), "rlimit": ("tgid",), "nice": ("tgid",), "ioprio": ("tgid",),
           "memory": ("tgid",), "sched": ("tgid", "mm", "machine", "syscall"),
           "files": ("tgid", "pid_links", "tasks", "f_mode", "f_inode", "i_sb", "i_ino", "s_magic", "proc_pid",
-                    "proc_vfs")}
+                    "proc_vfs"), "perf": ("tgid", "p_hw", "hw_target", "p_attr", "sample_type"),
+          "notify": ("p_dentry", "d_inode", "d_parent", "i_ino", "i_sb", "s_dev")}
 
 
 def _absent(off: dict, name: str) -> list[str]:
@@ -238,6 +252,78 @@ def files_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, kfil
         *b._self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, target_is_task=False, strict_slot=-112)])
 
 
+def _always(protect_fd: int, tries_fd: int) -> list:
+    """Pasan pid 1 y Arx; lo demás se apunta (r7 = la marca, r8 = el destino) y, si en [r10-112] no hay un 0, se niega: con
+    una ventana de cuenta también."""
+    return [b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), ("jeq_imm", 0, 1, "allow"), b.stx_w(10, 0, -12),
+            b.ld_map_fd(1, protect_fd), b.mov_reg(2, 10), b.add_imm(2, -12), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "outsider"),
+            b.ldx_w(1, 0, 0), ("jne_imm", 1, b.ROLE_WATCH, "allow"),
+            "outsider",
+            *b._note_try(tries_fd, -12),
+            b.ldx_w(1, 10, -112), ("jeq_imm", 1, 0, "allow"),
+            b.mov_imm(0, -b.EPERM), b.exit_(),
+            "allow", b.mov_imm(0, 0), b.exit_()]
+
+
+def _wide(mark: int) -> list:
+    """Sobre todo el servidor: se apunta, no se niega."""
+    return [b.mov_imm(7, mark), b.mov_imm(8, 1), b.lsh_imm(8, 32), b.st_w(10, -112, 0)]
+
+
+def perf_program(off: dict, protect_fd: int, tries_fd: int) -> bytes:
+    """perf_event_alloc(event): seguir a un proceso de Arx se niega; uno sobre las CPU que copie la pila o los registros de
+    lo que corra en ellas, se apunta."""
+    return b.assemble([
+        b.ldx_dw(6, 1, 0),                      # el evento
+        b.ldx_dw(1, 6, off["p_hw"] + off["hw_target"]),
+        ("jeq_imm", 1, 0, "cpus"),
+        b.ldx_w(8, 1, off["tgid"]), b.stx_w(10, 8, -4),
+        b.ld_map_fd(1, protect_fd), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        b.mov_imm(7, PERF_MARK), b.st_w(10, -112, 1),
+        ("ja", "who"),
+        "cpus",
+        b.ldx_dw(1, 6, off["p_attr"] + off["sample_type"]), b.and_imm(1, STACKS), ("jeq_imm", 1, 0, "allow"),
+        *_wide(PERF_MARK),
+        "who", *_always(protect_fd, tries_fd)])
+
+
+def notify_program(off: dict, protect_fd: int, tries_fd: int, own_fd: int) -> bytes:
+    """path_notify(path, mask, obj_type): una marca de permiso sobre algo que está en `own` o debajo se niega (r8 = su
+    código); sobre un montaje o un sistema de ficheros en el que está Arx, se apunta."""
+    def look(found: str) -> list:
+        return [b.ld_map_fd(1, own_fd), b.mov_reg(2, 10), b.add_imm(2, -104), b.call(b.HELPER_MAP_LOOKUP),
+                ("jne_imm", 0, 0, found)]
+    up = []
+    for i in range(OWN_DEPTH):
+        up += [b.ldx_dw(1, 9, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
+               b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -104),
+               b.ldx_dw(2, 1, off["i_sb"]), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -96),
+               *look("own")]
+        if i < OWN_DEPTH - 1:
+            up += [b.ldx_dw(9, 9, off["d_parent"])]
+    return b.assemble([
+        b.mov_reg(6, 1),
+        b.ldx_dw(1, 6, 8), b.and_imm(1, PERMISSION), ("jeq_imm", 1, 0, "allow"),
+        b.ldx_dw(1, 6, 0), b.ldx_dw(9, 1, off["p_dentry"]),
+        b.st_w(10, -92, 0),
+        b.ldx_w(1, 6, 16), ("jne_imm", 1, 0, "whole"),             # 0: un fichero o un directorio
+        *up,
+        ("ja", "allow"),
+        "own",
+        b.ldx_w(8, 0, 0), b.mov_imm(7, NOTIFY_MARK), b.st_w(10, -112, 1),
+        ("ja", "who"),
+        "whole",
+        b.ldx_dw(1, 9, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
+        b.ldx_dw(2, 1, off["i_sb"]), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -96),
+        b.st_dw(10, -104, 0),
+        *look("here"),
+        ("ja", "allow"),
+        "here", *_wide(NOTIFY_MARK),
+        "who", *_always(protect_fd, tries_fd)])
+
+
 # ── la carga ─────────────────────────────────────────────────────────────────
 class ProcGuard:
     """Los programas de este módulo, enganchados con los mapas de una SelfGuard. Sus descriptores van en los de ella."""
@@ -246,7 +332,9 @@ class ProcGuard:
         self.sg = sg
         self.loaded: list[str] = []
         self.missing: dict[str, str] = {}
-        self.owners_fd = self.kfiles_fd = self.daemons_fd = None
+        self.owners_fd = self.kfiles_fd = self.daemons_fd = self.own_fd = None
+        self.own: dict[bytes, int] = {}
+        self.paths: list[str] = []
         self.kfiles: dict[bytes, tuple[int, bool]] = {}
         self.daemons: frozenset = frozenset()
         try:
@@ -286,7 +374,43 @@ class ProcGuard:
             self.kfiles_fd = self._map(16, 8, 8, b"arx_self_kfile", b.BPF_MAP_TYPE_HASH, b.BPF_F_RDONLY_PROG)
             self.daemons_fd = self._map(16, 4, 4, b"arx_self_memd", b.BPF_MAP_TYPE_HASH, b.BPF_F_RDONLY_PROG)
             return files_program(self.off, *maps, self.kfiles_fd, self.daemons_fd)
+        if name == "perf":
+            return perf_program(self.off, sg.protect_fd, sg.tries_fd)
+        if name == "notify":
+            self.own_fd = self._map(16, 4, MAX_OWN, b"arx_self_owndir", b.BPF_MAP_TYPE_HASH, b.BPF_F_RDONLY_PROG)
+            return notify_program(self.off, sg.protect_fd, sg.tries_fd, self.own_fd)
         return limit_program(self.off, *maps, name)
+
+    def guard_own(self, paths) -> None:
+        """`own`: lo de Arx (sus directorios y los ficheros de su programa) y, con inodo 0, los sistemas de ficheros en los
+        que está. El valor es el sitio de cada ruta en `paths`, que dice cuál fue (`own_path`)."""
+        if self.own_fd is None:
+            return
+        from arx.modules import tpmusers
+        want: dict[bytes, int] = {}
+        self.paths = list(paths)[:MAX_OWN // 2]
+        for n, path in enumerate(self.paths, 1):
+            try:
+                ino, dev = os.stat(path).st_ino, tpmusers.kernel_dev_of(path)
+            except OSError:
+                continue
+            if dev is not None:
+                want.setdefault(b.file_key(dev, ino), n)
+                want[b.file_key(dev, 0)] = 0
+        for k in [k for k in self.own if k not in want]:
+            b.map_delete(self.own_fd, k)
+            del self.own[k]
+        for k, n in want.items():
+            if self.own.get(k) != n:
+                b.map_update(self.own_fd, k, struct.pack("<I", n))
+                self.own[k] = n
+
+    def own_path(self, code: int) -> str | None:
+        return self.paths[code - 1] if 0 < code <= len(self.paths) else None
+
+    def noted(self, sig: int, target: int) -> bool:
+        """¿Ese intento solo se apuntó, sin negarlo?"""
+        return sig == KFILE_MARK and not self.denies(target) or sig in (PERF_MARK, NOTIFY_MARK) and target >= WIDE
 
     def guard_kernel_files(self, sysrq_allowed: bool = False) -> None:
         """Los de KERNEL_FILES que hay en este núcleo. `sysrq_allowed`: escribir en /proc/sysrq-trigger solo se apunta (un
@@ -384,6 +508,52 @@ def clean_base(d) -> dict | None:
     return {"ha": sorted(n for n in HA_SERVICES if n in d["ha"]), "at": at if isinstance(at, int) else 0}
 
 
+def own_places() -> list[str]:
+    """Dónde vive Arx en este servidor: sus directorios y el fichero (o el directorio) de su programa."""
+    from arx import config
+    here = os.path.realpath(__file__)
+    code = here.split(".pyz" + os.sep, 1)[0] + ".pyz" if ".pyz" + os.sep in here else os.path.dirname(os.path.dirname(here))
+    got = [config.state_dir(), config.config_dir(), config.run_dir(), code]
+    return [p for p in dict.fromkeys(os.path.realpath(str(g)) for g in got if g is not None) if os.path.exists(p)]
+
+
+def permission_holders(proc: str = "/proc") -> list[dict]:
+    """[{pid, comm}] de los procesos con un grupo de fanotify que decide si se abre un fichero (sus marcas de permiso están
+    en su fdinfo)."""
+    out = []
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return []
+    for pid in pids:
+        try:
+            fds = [fd for fd in os.listdir(f"{proc}/{pid}/fd") if "[fanotify]" in os.readlink(f"{proc}/{pid}/fd/{fd}")]
+        except OSError:
+            continue                    # se fue, o un hilo del núcleo
+        for fd in fds:
+            if _asks(f"{proc}/{pid}/fdinfo/{fd}"):
+                out.append({"pid": int(pid), "comm": _comm(f"{proc}/{pid}/comm")})
+                break
+    return out
+
+
+def _asks(path: str) -> bool:
+    try:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
+            return any(int(word[5:], 16) & PERMISSION for line in f if line.startswith("fanotify ")
+                       for word in line.split() if word.startswith("mask:"))
+    except (OSError, ValueError):
+        return False
+
+
+def _comm(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read(64).strip() or "?"
+    except OSError:
+        return "?"
+
+
 def packaged_key(path: str) -> bytes | None:
     """La clave (dispositivo, inodo, generación) de ese ejecutable si lo instaló un paquete firmado, b"" si no, y None si
     aún no se sabe."""
@@ -420,6 +590,19 @@ def _what(e: dict) -> tuple[str, str, str, str]:
         return ("high", tr("write into /proc/{pid}, which belongs to Arx", pid=at),
                 tr("Arx's processes keep what their systemd units declare; to change it: arx protect limits, or an open "
                    "window (sudo arx protect unlock)"), "proc")
+    if sig == PERF_MARK and at < WIDE:
+        return ("crit", tr("follow a process of Arx (pid {pid}) with perf", pid=at),
+                tr("nobody legitimate kills or traces the guard without the word"), "perf")
+    if sig == PERF_MARK:
+        return ("med", tr("copy with perf the stack or the registers of every process of the server, Arx's included"),
+                tr("a profiler does this; if it is not yours, look at who started it"), "perf|all")
+    if sig == NOTIFY_MARK and at < WIDE:
+        return ("high", tr("decide through fanotify whether Arx's files open ({path})", path=e.get("path") or "?"),
+                tr("nothing but Arx decides on its files; in an antivirus, leave Arx's directories out"), "fanotify")
+    if sig == NOTIFY_MARK:
+        return ("info" if e.get("packaged") else "med",
+                tr("decide through fanotify whether the files of a whole filesystem open, the one Arx lives in"),
+                tr("antivirus and application control do this; if it is not yours, look at who started it"), "fanotify|all")
     path = next((p for p, (code, _d) in KERNEL_FILES.items() if code == at), "?")
     return ("med" if at == 3 else "high", tr("write into {path}", path=path),
             tr("it acts on every process of the server; if it was you: sudo arx protect unlock first"), path)
@@ -437,7 +620,7 @@ def denied_finding(e: dict) -> dict:
     who = {"comm": e.get("comm") or "?", "pid": e.get("sender"), "uid": "?" if e.get("uid") is None else e["uid"],
            "what": what, "n": e.get("n")}
     if e.get("noted"):
-        return {**out, "detail": tr("{comm} (pid {pid}, uid {uid}) opened a file to {what} ({n} time(s))",
+        return {**out, "detail": tr("{comm} (pid {pid}, uid {uid}) asked the kernel to {what} ({n} time(s))",
                                     comm=who["comm"], pid=who["pid"], uid=who["uid"], what=what, n=who["n"])}
     return {**out, "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
                                 comm=who["comm"], pid=who["pid"], uid=who["uid"], what=what, n=who["n"])}
@@ -445,7 +628,7 @@ def denied_finding(e: dict) -> dict:
 
 NAMES = {"sigio": "file_send_sigiotask", "fowner": "file_set_fowner", "rlimit": "task_setrlimit",
          "sched": "task_setscheduler", "nice": "task_setnice", "ioprio": "task_setioprio", "memory": "task_movememory",
-         "files": "file_open"}
+         "files": "file_open", "perf": "perf_event_alloc", "notify": "path_notify"}
 
 
 def problems(st: dict | None) -> list[tuple[str, str]]:

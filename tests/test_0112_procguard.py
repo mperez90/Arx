@@ -27,14 +27,15 @@ from arx import accounts, config, tpmseal  # noqa: E402
 from arx.modules import bpflsm, doctor, procguard, selfprotect, tpmusers  # noqa: E402
 
 NOW = 10 ** 9
-PROTECT, STATE, TRIES, OWNERS, KFILES, DAEMONS, WHO = 3, 4, 5, 6, 7, 8, 9
+PROTECT, STATE, TRIES, OWNERS, KFILES, DAEMONS, WHO, OWN = 3, 4, 5, 6, 7, 8, 9, 10
 ARX, HELPER, SHELL = 500, 501, 900             # el guardián, un hijo suyo y alguien de fuera
 # un núcleo inventado: dónde está cada campo
 OFF = {**{n: 1000 + i for i, n in enumerate(procguard.HOOKS)},
        "tgid": 0x10, "mm": 0x18, "real_parent": 0x20, "pid_links": 0x30, "exe_file": 0x40, "tasks": 0x50,
        "f_mode": 0x08, "f_inode": 0x20, "f_owner": 0x40, "owner_file": None, "i_sb": 0x28, "i_ino": 0x40,
        "i_generation": 0x48, "s_magic": 0x60, "s_dev": 0x10, "proc_pid": 0x00, "proc_vfs": 0x80,
-       "f_path": 0x60, "p_dentry": 0x08, "d_name": 0x20, "q_name": 0x08, "machine": "x86_64", "syscall": 0x78}
+       "f_path": 0x60, "p_dentry": 0x08, "d_name": 0x20, "q_name": 0x08, "machine": "x86_64", "syscall": 0x78,
+       "d_inode": 0x38, "d_parent": 0x48, "p_hw": 0x100, "hw_target": 0x60, "p_attr": 0x80, "sample_type": 0x18}
 VICTIM, FILE, INODE, SB, PID, DENTRY, NAME, MM, EXE, EXE_INODE, EXE_SB, PARENT, REGS = (
     0x100000 * i for i in range(2, 15))
 
@@ -274,6 +275,78 @@ class Files(Programs):
             self.assertEqual(ask(parent=1, off={**self.off, missing: None}), -errno.EPERM, missing)
 
 
+class Perf(Programs):
+    def ask(self, target=ARX, sample=0, pid=SHELL):
+        vm = self.vm(pid, FILE)
+        vm.put(FILE + OFF["p_hw"] + OFF["hw_target"], u64(VICTIM if target else 0))
+        vm.put(FILE + OFF["p_attr"] + OFF["sample_type"], u64(sample))
+        vm.put(VICTIM + OFF["tgid"], u32(target or 0))
+        return vm.run(procguard.perf_program(self.off, PROTECT, TRIES)), self.noted(vm)
+
+    def test_on_a_process_of_arx(self):
+        for self.window in (0, NOW * 9):
+            self.tries.items.clear()
+            self.assertEqual(self.ask(), (-errno.EPERM, {(SHELL, procguard.PERF_MARK): (1, ARX)}))
+        self.tries.items.clear()
+        for pid in (1, ARX, HELPER):
+            self.assertEqual(self.ask(pid=pid), (0, {}), pid)
+        self.assertEqual(self.ask(target=SHELL + 1, sample=procguard.STACKS), (0, {}))
+
+    def test_the_dns_watch_is_no_more_than_the_rest(self):
+        with mock.patch.object(bpflsm, "ROLE_CHILD", bpflsm.ROLE_WATCH):
+            self.assertEqual(self.ask(pid=HELPER)[0], -errno.EPERM)
+
+    def test_on_every_cpu(self):
+        for bit in (12, 13):
+            self.tries.items.clear()
+            self.assertEqual(self.ask(target=0, sample=1 << bit | 1), (0, {(SHELL, procguard.PERF_MARK): (1, procguard.WIDE)}))
+        self.tries.items.clear()
+        self.assertEqual(self.ask(target=0, sample=0xFFFFF ^ procguard.STACKS), (0, {}))
+
+
+class Fanotify(Programs):
+    """Un árbol de directorios de mentira: cada dentry en DENTRY + n·0x1000, con su inodo 100 + n."""
+
+    def ask(self, depth, own=None, mask=0x10000, kind=0, pid=SHELL, dev=5, off=None):
+        """Una marca en algo que está `depth` niveles por debajo del inodo 100, que es el de Arx (salvo `own`)."""
+        off = off or self.off
+        vm = self.vm(pid, FILE, mask, 0xDEAD00000000 | kind)
+        own = {bpflsm.file_key(5, 100): u32(2), bpflsm.file_key(5, 0): u32(0)} if own is None else own
+        vm.maps[OWN] = HashMap(16, 4, own)
+        vm.put(FILE + OFF["p_dentry"], u64(DENTRY + depth * 0x1000))
+        vm.put(SB + OFF["s_dev"], u32(dev))
+        for n in range(depth + 1):
+            d, ino = DENTRY + n * 0x1000, INODE + n * 0x1000
+            vm.put(d + OFF["d_inode"], u64(ino))
+            vm.put(d + OFF["d_parent"], u64(d - 0x1000 if n else d))
+            vm.put(ino + OFF["i_ino"], u64(100 + n))
+            vm.put(ino + OFF["i_sb"], u64(SB))
+        return vm.run(procguard.notify_program(off, PROTECT, TRIES, OWN)), self.noted(vm)
+
+    def test_on_what_is_arxs(self):
+        for depth in range(procguard.OWN_DEPTH):
+            for bit in (16, 17, 18, 20):
+                self.tries.items.clear()
+                self.assertEqual(self.ask(depth, mask=1 << bit), (-errno.EPERM, {(SHELL, procguard.NOTIFY_MARK): (1, 2)}))
+        self.tries.items.clear()
+        self.assertEqual(self.ask(procguard.OWN_DEPTH), (0, {}))
+        self.assertEqual(self.ask(1, mask=0xFFFFFFFF & ~procguard.PERMISSION), (0, {}))     # solo mirar
+        self.assertEqual(self.ask(1, dev=6), (0, {}))
+        self.assertEqual(self.ask(1, own={}), (0, {}))
+        for pid in (1, ARX, HELPER):
+            self.assertEqual(self.ask(0, pid=pid), (0, {}), pid)
+        self.window = NOW * 9
+        self.assertEqual(self.ask(0)[0], -errno.EPERM)
+
+    def test_on_a_whole_filesystem(self):
+        for kind in (1, 2):
+            self.tries.items.clear()
+            self.assertEqual(self.ask(1, kind=kind), (0, {(SHELL, procguard.NOTIFY_MARK): (1, procguard.WIDE)}))
+        self.tries.items.clear()
+        self.assertEqual(self.ask(0, kind=1, dev=6), (0, {}))
+        self.assertEqual(self.ask(0, kind=1, mask=0x20), (0, {}))
+
+
 class Kernel:
     """bpf(2) para la carga: mapas en memoria, programas que cargan o no."""
 
@@ -341,6 +414,8 @@ class Loading(unittest.TestCase):
     def test_what_a_kernel_does_not_have(self):
         for gone, names in (("memory", ["memory"]), ("syscall", ["sched"]), ("machine", ["sched"]),
                             ("proc_pid", ["files"]), ("f_owner", ["fowner"]), ("tgid", sorted(set(procguard.HOOKS) - {"fowner"}))):
+            if gone == "tgid":
+                names = sorted(set(names) - {"notify"})
             _k, g = self.guard({**OFF, gone: None})
             self.assertEqual(sorted(g.missing), names, gone)
             self.assertEqual(set(g.missing.values()), {"este núcleo no lo tiene"})
@@ -349,7 +424,7 @@ class Loading(unittest.TestCase):
 
     def test_the_maps_programs_only_read(self):
         k, g = self.guard()
-        for fd in (g.kfiles_fd, g.daemons_fd):
+        for fd in (g.kfiles_fd, g.daemons_fd, g.own_fd):
             self.assertEqual(k.maps[fd]["spec"][3:], (bpflsm.BPF_MAP_TYPE_HASH, bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(k.maps[g.owners_fd]["spec"], (8, 32, procguard.MAX_OWNERS, procguard.BPF_MAP_TYPE_LRU_HASH, 0))
 
@@ -378,7 +453,6 @@ class Loading(unittest.TestCase):
                 g.guard_kernel_files()                          # sin cambios, nada que escribir
 
     def test_the_key_of_a_packaged_program(self):
-        from arx.modules import tpmusers
         for verdict, ident, want in ((True, (77, 5), bpflsm.file_key(0x801, 77, 5)), (None, (77, 5), None),
                                      (False, (77, 5), b""), (True, None, b"")):
             with mock.patch.object(tpmusers, "verdict", lambda p, v=verdict: v), \
@@ -392,8 +466,40 @@ class Loading(unittest.TestCase):
         g.allow_daemons([b"b" * 16])
         self.assertEqual(k.maps[g.daemons_fd]["items"], {b"b" * 16: u32(1)})
 
+    def test_where_arx_lives(self):
+        k, g = self.guard()
+        inos = {"/etc/arx": (5, 11), "/var/lib/arx": (6, 11), "/usr/lib/arx/arx.pyz": (5, 12)}
+
+        def stat(path, *_a, **_k):
+            if path not in inos:
+                raise FileNotFoundError(path)
+            return types.SimpleNamespace(st_ino=inos[path][1])
+        with mock.patch.object(procguard.os, "stat", stat), \
+                mock.patch.object(tpmusers, "kernel_dev_of", lambda p: inos[p][0]):
+            g.guard_own(["/etc/arx", "/nada", "/var/lib/arx", "/usr/lib/arx/arx.pyz"])
+            items = k.maps[g.own_fd]["items"]
+            key = bpflsm.file_key
+            self.assertEqual(items, {key(5, 11): u32(1), key(6, 11): u32(3), key(5, 12): u32(4), key(5, 0): u32(0),
+                                     key(6, 0): u32(0)})
+            self.assertEqual([g.own_path(n) for n in (0, 1, 3, 4, 5)],
+                             [None, "/etc/arx", "/var/lib/arx", "/usr/lib/arx/arx.pyz", None])
+            with mock.patch.object(bpflsm, "map_update", side_effect=AssertionError):
+                g.guard_own(["/etc/arx", "/nada", "/var/lib/arx", "/usr/lib/arx/arx.pyz"])
+            g.guard_own(["/etc/arx"])
+            self.assertEqual(items, {key(5, 11): u32(1), key(5, 0): u32(0)})
+
+    def test_what_was_only_noted(self):
+        _k, g = self.guard()
+        g.kfiles = {b"a": (1, True), b"b": (3, False)}
+        for sig, target, want in ((procguard.KFILE_MARK, 1, False), (procguard.KFILE_MARK, 3, True),
+                                  (procguard.PERF_MARK, 500, False), (procguard.PERF_MARK, procguard.WIDE, True),
+                                  (procguard.NOTIFY_MARK, 2, False), (procguard.NOTIFY_MARK, procguard.WIDE, True),
+                                  (procguard.LIMIT_MARK, 3 << 32 | 500, False), (procguard.PROCF_MARK, 3, False)):
+            self.assertIs(g.noted(sig, target), want, (sig, target))
+
     def test_without_the_program_nothing_to_write(self):
-        k, g = self.guard({**OFF, "files": None})
+        k, g = self.guard({**OFF, "files": None, "notify": None})
+        g.guard_own(["/etc"])
         g.guard_kernel_files()
         g.allow_daemons([b"a" * 16])
         self.assertEqual(k.maps[g.owners_fd]["items"], {})
@@ -514,6 +620,7 @@ class InTheKeeper(unittest.TestCase):
         self.running = {"sbd": True}
         for p in (mock.patch.object(procguard, "ha_running", lambda: self.running),
                   mock.patch.object(tpmusers, "verdict", lambda path: True),
+                  mock.patch.object(procguard, "own_places", lambda: ["/etc/arx"]),
                   mock.patch.object(procguard, "memory_daemons", lambda: (frozenset({b"k"}), True))):
             p.start()
             self.addCleanup(p.stop)
@@ -524,6 +631,7 @@ class InTheKeeper(unittest.TestCase):
         self.k._persist_auth.assert_called_once_with()
         self.guard.guard_kernel_files.assert_called_once_with(sysrq_allowed=True)
         self.guard.allow_daemons.assert_called_once_with(frozenset({b"k"}))
+        self.guard.guard_own.assert_called_once_with(["/etc/arx"])
         self.assertEqual([(e["action"], e["added"], e["later"]) for e in self.k.events], [("self_host_ha", ["sbd"], False)])
         self.k._sync_host()                                     # aún no toca
         self.guard.guard_kernel_files.assert_called_once()
@@ -552,16 +660,25 @@ class InTheKeeper(unittest.TestCase):
         self.k._sync_host()
         self.assertEqual(self.k.auth, {})
 
-    def test_what_is_noted_and_not_stopped(self):
-        self.guard.denies = lambda code: code == 1
-        sg = self.k.sg
-        ask = lambda sig, target: selfprotect._only_noted(sg, {"sig": sig, "target": target})  # noqa: E731
-        self.assertEqual([ask(procguard.KFILE_MARK, 1), ask(procguard.KFILE_MARK, 3), ask(procguard.PROCF_MARK, 3)],
-                         [False, True, False])
-        self.assertFalse(selfprotect._only_noted(types.SimpleNamespace(), {"sig": procguard.KFILE_MARK, "target": 3}))
+    def test_what_an_attempt_carries(self):
+        self.guard.noted = lambda sig, target: target >= procguard.WIDE
+        self.guard.own_path = {2: "/etc/arx"}.get
+        exe = ["/usr/sbin/clamd"]
+        ask = lambda sig, target, sg=self.k.sg: selfprotect._procguard_extra(  # noqa: E731
+            sg, {"sig": sig, "target": target, "sender": 9})
+        with mock.patch.object(selfprotect, "_exe", lambda pid: exe[0]), \
+                mock.patch.object(tpmusers, "verdict", lambda path: path == "/usr/sbin/clamd"):
+            self.assertEqual(ask(procguard.PERF_MARK, 500), {})
+            self.assertEqual(ask(procguard.PERF_MARK, procguard.WIDE), {"noted": True})
+            self.assertEqual(ask(procguard.NOTIFY_MARK, 2), {"path": "/etc/arx"})
+            self.assertEqual(ask(procguard.NOTIFY_MARK, procguard.WIDE), {"noted": True, "packaged": True})
+            for exe[0] in ("/tmp/x", None):
+                self.assertEqual(ask(procguard.NOTIFY_MARK, procguard.WIDE), {"noted": True, "packaged": False})
+            self.assertEqual(ask(9, procguard.WIDE), {})
+            self.assertEqual(ask(procguard.NOTIFY_MARK, 2, types.SimpleNamespace()), {})
 
-    def test_an_attempt_carries_it(self):
-        self.guard.denies = lambda code: False
+    def test_an_attempt_that_was_noted(self):
+        self.guard.noted = lambda sig, target: True
         self.k.sg.attempts = lambda: [{"sender": 9, "comm": "sbd", "uid": 0, "sig": procguard.KFILE_MARK, "n": 1, "target": 1}]
         self.k.sec = self.k.mg = self.k.kc = None
         with mock.patch.object(selfprotect, "_tries_full", return_value=[]):
@@ -693,7 +810,11 @@ class Told(unittest.TestCase):
                 (procguard.PROCF_MARK, 500, "high", "escribir en /proc/500"),
                 (procguard.KFILE_MARK, 1, "high", "escribir en /proc/sysrq-trigger"),
                 (procguard.KFILE_MARK, 2, "high", "hard_offline_page"),
-                (procguard.KFILE_MARK, 3, "med", "soft_offline_page")):
+                (procguard.KFILE_MARK, 3, "med", "soft_offline_page"),
+                (procguard.PERF_MARK, 500, "crit", "seguir con perf a un proceso de Arx (pid 500)"),
+                (procguard.PERF_MARK, procguard.WIDE, "med", "la pila o los registros de todos"),
+                (procguard.NOTIFY_MARK, 2, "high", "si se abren los ficheros de Arx (?)"),
+                (procguard.NOTIFY_MARK, procguard.WIDE, "med", "un sistema de ficheros entero")):
             f = self.told(sig, target)
             self.assertEqual(f["sev"], sev, words)
             self.assertIn(words, f["detail"])
@@ -703,7 +824,9 @@ class Told(unittest.TestCase):
     def test_noted_and_unknown(self):
         f = self.told(procguard.KFILE_MARK, 1, noted=True)
         self.assertEqual(f["sev"], "high")
-        self.assertIn("abrió un fichero para escribir en /proc/sysrq-trigger", f["detail"])
+        self.assertIn("pidió al núcleo escribir en /proc/sysrq-trigger", f["detail"])
+        self.assertIn("(/etc/arx)", self.told(procguard.NOTIFY_MARK, 1, path="/etc/arx")["detail"])
+        self.assertEqual(self.told(procguard.NOTIFY_MARK, procguard.WIDE, noted=True, packaged=True)["sev"], "info")
         f = self.told(procguard.SIGIO_MARK, 9 << 32 | 500, sender=0, comm=None, exe=None)
         self.assertIn("no se sabe quién lo preparó", f["detail"])
         self.assertIsNone(f["target"]["pid"])
@@ -711,8 +834,10 @@ class Told(unittest.TestCase):
     def test_different_things_are_different_alerts(self):
         keys = {self.told(s, t)["fp_key"] for s, t in ((procguard.LIMIT_MARK, 1 << 32 | 5), (procguard.LIMIT_MARK, 2 << 32 | 5),
                                                        (procguard.PROCF_MARK, 5), (procguard.KFILE_MARK, 1),
-                                                       (procguard.KFILE_MARK, 2), (procguard.SIGIO_MARK, 5))}
-        self.assertEqual(len(keys), 6)
+                                                       (procguard.KFILE_MARK, 2), (procguard.SIGIO_MARK, 5),
+                                                       (procguard.PERF_MARK, 5), (procguard.PERF_MARK, procguard.WIDE),
+                                                       (procguard.NOTIFY_MARK, 5), (procguard.NOTIFY_MARK, procguard.WIDE))}
+        self.assertEqual(len(keys), 10)
         self.assertEqual(self.told(procguard.PROCF_MARK, 5)["fp_key"], self.told(procguard.PROCF_MARK, 6)["fp_key"])
 
     def test_what_a_server_learned(self):
@@ -740,6 +865,111 @@ class Told(unittest.TestCase):
             self.assertEqual(got["status"], want, st)
             self.assertIn(words, got["detail"])
         self.assertIn(("process_guard", doctor.check_process_guard), doctor.CHECKS)
+
+
+class Places(unittest.TestCase):
+    def test_where_arx_is(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for n in ("etc", "var", "app.pyz"):
+                os.mkdir(os.path.join(d, n))
+            at = lambda *p: os.path.join(d, *p)  # noqa: E731
+            with mock.patch.object(config, "state_dir", lambda: at("var")), \
+                    mock.patch.object(config, "config_dir", lambda: at("etc")), \
+                    mock.patch.object(config, "run_dir", lambda: None), \
+                    mock.patch.object(procguard, "__file__", at("app.pyz", "arx", "modules", "procguard.py")):
+                self.assertEqual(procguard.own_places(), [at("var"), at("etc"), at("app.pyz")])
+            with mock.patch.object(config, "state_dir", lambda: at("var")), \
+                    mock.patch.object(config, "config_dir", lambda: at("var")), \
+                    mock.patch.object(config, "run_dir", lambda: at("no")):
+                code = os.path.dirname(os.path.dirname(os.path.realpath(procguard.__file__)))
+                self.assertEqual(procguard.own_places(), [at("var"), code])
+
+    def test_who_decides_by_fanotify(self):
+        with tempfile.TemporaryDirectory() as d:
+            def proc(pid, *groups):
+                for sub in ("fd", "fdinfo"):
+                    os.makedirs(os.path.join(d, str(pid), sub))
+                with open(os.path.join(d, str(pid), "comm"), "w") as f:
+                    f.write(f"p{pid}\n")
+                for n, (link, info) in enumerate(groups, 3):
+                    os.symlink(link, os.path.join(d, str(pid), "fd", str(n)))
+                    with open(os.path.join(d, str(pid), "fdinfo", str(n)), "w") as f:
+                        f.write(info)
+            head = "pos:\t0\nfanotify flags:3 event-flags:0\n"
+            fan = "anon_inode:[fanotify]"
+            proc(10, (fan, head + "fanotify mnt_id:1d mflags:0 mask:10000 ignored_mask:0\n"))
+            proc(11, (fan, head + "fanotify ino:1 sdev:8 mflags:0 mask:20 ignored_mask:10000\n"))
+            proc(12, ("/dev/null", head + "fanotify ino:1 sdev:8 mflags:0 mask:10000 ignored_mask:0\n"))
+            proc(13, ("socket:[1]", ""), (fan, "fanotify ino:1 sdev:8 mflags:0 mask:zz\n"))
+            proc(14, (fan, head + "fanotify ino:1 mask:8 ignored_mask:0\nfanotify sdev:8 mask:40002 ignored_mask:0\n"))
+            os.mkdir(os.path.join(d, "self"))
+            os.mkdir(os.path.join(d, "15"))
+            got = sorted(procguard.permission_holders(d), key=lambda h: h["pid"])
+        self.assertEqual(got, [{"pid": 10, "comm": "p10"}, {"pid": 14, "comm": "p14"}])
+        self.assertEqual(procguard.permission_holders("/no/hay"), [])
+
+
+class Held(unittest.TestCase):
+    """hangguard: un hilo de Arx que espera a que otro diga si un fichero se abre."""
+
+    def setUp(self):
+        from arx.modules import hangguard
+        self.h = hangguard
+        for box in (hangguard._seen, hangguard._gate_seen):
+            box.clear()
+            self.addCleanup(box.clear)
+        self.waits, self.gate = {}, {}
+        for p in (mock.patch.object(procguard, "permission_holders",
+                                    lambda: [{"pid": os.getpid(), "comm": "arx"}, {"pid": 7, "comm": "clamonacc"}]),
+                  mock.patch.object(hangguard, "_emit", lambda ev: None),
+                  mock.patch.object(hangguard, "_attribute", lambda tid, kind: ("/etc/passwd", None)),
+                  mock.patch.object(hangguard, "_task", lambda tid, tasks=None: (self.gate if tasks else self.waits).get(tid)),
+                  mock.patch.object(selfprotect, "_main_pid", lambda unit: 40 if self.gate else None),
+                  mock.patch.object(hangguard.os, "listdir", lambda p: [str(t) for t in self.gate])):
+            p.start()
+            self.addCleanup(p.stop)
+        hangguard._events.clear()
+        self.addCleanup(hangguard._events.clear)
+
+    def info(self, wchan="fanotify_handle_event", cpu=5):
+        return {"state": "D", "cpu": cpu, "wchan": wchan, "stack": ""}
+
+    def test_which_waits(self):
+        for wchan, want in (("fanotify_handle_event", "fanotify"), ("fanotify_get_response.isra.0", "fanotify"),
+                            ("fanotify_read", None), ("do_select", None)):
+            self.assertEqual(self.h.fs_wait(self.info(wchan)), want, wchan)
+
+    def test_a_thread_of_the_guardian(self):
+        done, ready = threading.Event(), threading.Event()
+        t = threading.Thread(target=lambda: (ready.set(), done.wait(20)), name="arx-prueba", daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(done.set)
+        ready.wait(5)
+        self.waits[t.native_id] = self.info()
+        self.assertEqual(self.h.scan(100.0), [])
+        self.assertEqual(self.h.scan(109.9), [])
+        ev, = self.h.scan(110.0)
+        self.assertEqual((ev["sev"], ev["kind"], ev["item"]), ("high", "sensor_hung", "/etc/passwd"))
+        self.assertIn("clamonacc (pid 7)", ev["detail"])
+        self.assertNotIn(f"pid {os.getpid()})", ev["detail"])
+        self.assertIn("arx-prueba", ev["detail"])
+        self.assertEqual(self.h.scan(130.0), [])                   # una vez por espera
+
+    def test_the_gates(self):
+        self.gate[41] = self.info()
+        self.gate[42] = self.info("do_epoll_wait")
+        self.assertEqual(self.h.scan(100.0), [])
+        ev, = self.h.scan(120.0)
+        self.assertIn("arx-gate", ev["detail"])
+        self.assertIn("tid 41", ev["detail"])
+        self.assertEqual(self.h.scan(140.0), [])
+        self.gate[41] = self.info(cpu=6)                            # avanzó: otra espera
+        self.assertEqual(self.h.scan(160.0), [])
+        self.assertEqual(len(self.h.scan(180.0)), 1)
+        self.gate.clear()
+        self.assertEqual((self.h.scan(200.0), self.h._gate_seen), ([], {}))
 
 
 class Signals(unittest.TestCase):

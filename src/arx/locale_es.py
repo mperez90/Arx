@@ -12231,8 +12231,36 @@ ES = {
         "actúa sobre todos los procesos del servidor; si fuiste tú: antes, sudo arx protect unlock",
     "the kernel stopped an attempt to {what} ({n} time(s)); who set it up is not known":
         "el núcleo impidió {what} ({n} vez/veces); no se sabe quién lo preparó",
-    "{comm} (pid {pid}, uid {uid}) opened a file to {what} ({n} time(s))":
-        "{comm} (pid {pid}, uid {uid}) abrió un fichero para {what} ({n} vez/veces)",
+    "{comm} (pid {pid}, uid {uid}) asked the kernel to {what} ({n} time(s))":
+        "{comm} (pid {pid}, uid {uid}) pidió al núcleo {what} ({n} vez/veces)",
+    "Arx's {name} thread has been waiting for {s} s for another program to say whether a file opens ({where}{at}). "
+    "Programs that decide it here: {who}":
+        "el hilo {name} de Arx lleva {s} s esperando a que otro programa diga si un fichero se abre ({where}{at}). Lo "
+        "deciden aquí: {who}",
+    "an antivirus or application control that stops answering holds every program that opens a file; restart it":
+        "un antivirus o un control de aplicaciones que deja de contestar retiene a todo programa que abre un fichero; "
+        "reinícialo",
+    "Arx's gate ended by the signal {sig}, outside a stop ordered through systemd; it is running again":
+        "el gate de Arx acabó por la señal {sig}, fuera de una parada pedida a systemd; ya está en marcha otra vez",
+    ". What the kernel stopped against Arx just before: {who}":
+        ". Lo que el núcleo impidió contra Arx justo antes: {who}",
+    "the kernel keeps signals from outside away from Arx's processes: look at who had root then, and at journalctl -u "
+    "arx-gate":
+        "el núcleo no deja llegar señales de fuera a los procesos de Arx: mira quién tenía root entonces, y journalctl -u "
+        "arx-gate",
+    "follow a process of Arx (pid {pid}) with perf": "seguir con perf a un proceso de Arx (pid {pid})",
+    "copy with perf the stack or the registers of every process of the server, Arx's included":
+        "copiar con perf la pila o los registros de todos los procesos del servidor, también los de Arx",
+    "a profiler does this; if it is not yours, look at who started it":
+        "un perfilador lo hace; si no es tuyo, mira quién lo arrancó",
+    "decide through fanotify whether Arx's files open ({path})":
+        "decidir por fanotify si se abren los ficheros de Arx ({path})",
+    "nothing but Arx decides on its files; in an antivirus, leave Arx's directories out":
+        "solo Arx decide sobre sus ficheros; en un antivirus, deja fuera los directorios de Arx",
+    "decide through fanotify whether the files of a whole filesystem open, the one Arx lives in":
+        "decidir por fanotify si se abren los ficheros de un sistema de ficheros entero, en el que está Arx",
+    "antivirus and application control do this; if it is not yours, look at who started it":
+        "lo hacen los antivirus y el control de aplicaciones; si no es tuyo, mira quién lo arrancó",
     "  kernel hook    ⚠ {hook} is not in use: {why}": "  gancho         ⚠ {hook} no está en uso: {why}",
     "  sysrq          {names} may restart this server through /proc/sysrq-trigger: every write there is told, not stopped":
         "  sysrq          {names} puede reiniciar este servidor por /proc/sysrq-trigger: cada escritura ahí se avisa, no se "

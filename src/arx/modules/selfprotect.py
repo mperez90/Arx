@@ -3155,11 +3155,20 @@ def scrub_totp(held: dict | None) -> list[str]:
     return gone
 
 
-def _only_noted(sg, a: dict) -> bool:
-    """¿Ese intento es de los que el núcleo apunta sin negarlos (procguard.KERNEL_FILES)?"""
-    from arx.modules import procguard
-    guard = getattr(sg, "procguard", None)
-    return a["sig"] == procguard.KFILE_MARK and guard is not None and not guard.denies(int(a["target"] or 0))
+def _procguard_extra(sg, a: dict) -> dict:
+    """Lo que procguard sabe de un intento suyo: si solo se apuntó (`noted`), de qué ruta de Arx era (`path`) y si lo hizo
+    el programa de un paquete firmado (`packaged`)."""
+    from arx.modules import procguard, tpmusers
+    guard, sig, at = getattr(sg, "procguard", None), a["sig"], int(a["target"] or 0)
+    if guard is None or sig not in procguard.MARKS:
+        return {}
+    noted = {"noted": True} if guard.noted(sig, at) else {}
+    if sig != procguard.NOTIFY_MARK:
+        return noted
+    if not noted:
+        return {"path": guard.own_path(at)}
+    exe = _exe(a["sender"])
+    return {**noted, "packaged": bool(exe) and tpmusers.verdict(exe) is True}
 
 
 def _sysctl_guard(keeper):
@@ -5489,6 +5498,7 @@ class Keeper:
         if added:
             self._event("self_host_ha", added=added, later=had is not None)
         guard.guard_kernel_files(sysrq_allowed=passing)
+        guard.guard_own(procguard.own_places())
         keys, _known = procguard.memory_daemons()
         guard.allow_daemons(keys)
 
@@ -6773,7 +6783,7 @@ class Keeper:
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
-                            **({"noted": True} if _only_noted(self.sg, a) else {})})
+                            **_procguard_extra(self.sg, a)})
             out += _tries_full(self.sg)
         if (cg := _sysctl_guard(self)) is not None:      # los de antes de tener conjunto
             out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
@@ -12229,7 +12239,7 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     from arx import accounts
-    from arx.modules import procguard, secretreads
+    from arx.modules import gateexit, procguard, secretreads
     out = []
     for e in events:
         a = e.get("action")
@@ -12338,10 +12348,13 @@ def findings(events: list[dict]) -> list[dict]:
             from arx.modules import sysctlguard
             out.append(sysctlguard.denied_finding(e))
         elif a == "self_denied" and e.get("sig") in procguard.MARKS:
+            if not e.get("noted"):
+                gateexit.note(e)
             out.append(procguard.denied_finding(e))
         elif a == "self_host_ha":
             out.append(procguard.learned_finding(e))
         elif a == "self_denied":
+            gateexit.note(e)
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("use the TPM that seals Arx's state") if e.get("sig") == 252 \
                 else tr("remove or unmount what keeps those secrets guarded in the kernel") if e.get("sig") == 250 \
@@ -13941,7 +13954,9 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
     elif prev_started != st.get("started"):
         # verificación S-N1: con el guardián corriendo, nada explica un reinicio del gate (ni el arranque del servidor ni
         # una actualización: ahí se reinician los dos). Es el primer paso para hacerse pasar por Arx: sin gate no hay bpf
-        out.append({"sev": "high", "kind": "self_tamper",
+        from arx.modules import gateexit
+        out.append(gateexit.finding(st["started"], prev_started) or {
+                    "sev": "high", "kind": "self_tamper",
                     "detail": tr("Arx's gate was restarted while the guardian kept running (the Arx accounts are the "
                                  "same)"),
                     "why": tr("a gate that hung and systemd restarted, or someone with root restarting it: while it is "
