@@ -42,7 +42,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import statsig, vitals
+from arx.modules import fusefence, statsig, vitals
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -652,8 +652,9 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
     dispositivo e inodo): en un contenedor de sistema (LXC, nspawn) o un chroot, su /usr/bin/sudo es el suyo, no el del
     host. Un set-uid escondido en otro sitio y mostrado con otra ruta no lo es."""
     try:
-        running = os.stat(f"{proc}/{pid}/exe")
-        there = os.stat(f"{proc}/{pid}/root{path}") if os.path.isdir(f"{proc}/{pid}/root") else os.stat(path)
+        running = fusefence.proc_stat(f"{proc}/{pid}/exe")
+        inside = fusefence.safe_stat(f"{proc}/{pid}/root")
+        there = fusefence.proc_stat(f"{proc}/{pid}/root{path}" if inside is not None else path)
     except OSError:
         return None
     return running if (running.st_dev, running.st_ino) == (there.st_dev, there.st_ino) else None
@@ -662,7 +663,7 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
 def _host_root(pid: int, proc: str) -> bool:
     """¿Ve el proceso la misma raíz que el host? (sus rutas se pueden probar contra los paquetes de aquí)"""
     try:
-        a, b = os.stat(f"{proc}/{pid}/root"), os.stat("/")
+        a, b = fusefence.proc_stat(f"{proc}/{pid}/root"), os.stat("/")
     except OSError:
         return True
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
@@ -704,7 +705,13 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
 def _suid_applies(pid: int, proc: str) -> bool:
     """¿El set-uid del programa que corre vale en su montaje? (no si es nosuid)"""
     try:
-        return not os.statvfs(f"{proc}/{pid}/exe").f_flag & getattr(os, "ST_NOSUID", 2)
+        fd = fusefence.safe_open(f"{proc}/{pid}/exe", getattr(os, "O_PATH", 0))
+        if fd is None:
+            return False
+        try:
+            return not os.fstatvfs(fd).f_flag & getattr(os, "ST_NOSUID", 2)
+        finally:
+            os.close(fd)
     except (OSError, AttributeError):
         return False
 

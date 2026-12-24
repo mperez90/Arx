@@ -3589,7 +3589,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
             if "runc_cloned" in path or _RUNTIME_RE.match(_proc_exe_name(_proc_ppid(pid) or 0) or ""):
                 continue
             kind = "memfd"
-        elif link.endswith(" (deleted)") and safepath.stat_as(f"{proc_root}/{name}/root", path) is None:
+        elif link.endswith(" (deleted)") and safepath.gone_as(f"{proc_root}/{name}/root", path):
             if path in known:
                 continue  # aprendido (o aceptado): un borrado que ya era así al aprender
             kind = "deleted"

@@ -69,7 +69,11 @@ def lsh_imm(dst, imm):
 
 
 def func_params(btf: b.BTF, func: str) -> list[str] | None:
-    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None."""
+    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None.
+
+    El núcleo marca algunos para el verificador con un sufijo (`file__nullable`, `x__ign`): va sin él, salvo que otro se
+    llame ya así o que dos se quedasen con el mismo nombre. Con `__nullable` el verificador no deja leer de un puntero sin
+    mirar antes si es nulo: los programas de Arx lo miran siempre."""
     tid = btf.find(btf.KIND_FUNC, func)
     if tid is None:
         return None
@@ -79,12 +83,14 @@ def func_params(btf: b.BTF, func: str) -> list[str] | None:
     _n, kind, vlen, _s, at, _f = btf.types[proto]
     if kind != 13:
         return None
-    return [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    names = [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    plain = [n.split("__")[0] or n for n in names]
+    return [p if plain.count(p) == 1 else n for n, p in zip(names, plain)]
 
 
 def offsets(btf: b.BTF) -> dict | None:
     """Ids de los ganchos que existen en ESTE núcleo, dónde va el inodo de cada uno y lo que sus filtros necesitan;
-    None si falta lo obligatorio."""
+    None si falta lo obligatorio. El que existe pero no nombra lo que Arx lee de él queda en `incomplete`: se dice."""
     out = {"hooks": {}, "arg": {}, "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_mode": btf.member("inode", "i_mode"), "d_inode": btf.member("dentry", "d_inode"),
            "p_dentry": btf.member("path", "dentry"), "real_parent": btf.member("task_struct", "real_parent"),
@@ -98,11 +104,13 @@ def offsets(btf: b.BTF) -> dict | None:
         tid = btf.find(btf.KIND_FUNC, func)
         params = func_params(btf, func) or []
         name = INODE_FROM[hook][0]
-        if tid is None or name not in params:
+        if tid is None:
+            continue                                         # el núcleo no trae esa función: lo normal
+        lack = [n for n in (name, *(("prot", "flags") if hook == "mmap" else ())) if n not in params]
+        if lack:
+            out.setdefault("incomplete", {})[hook] = ", ".join(lack)
             continue
         if hook == "mmap":
-            if not {"prot", "flags"} <= set(params):
-                continue
             out["mmap_prot"], out["mmap_flags"] = params.index("prot"), params.index("flags")
         if hook == "permission":
             out["perm_mask"] = params.index("mask") if "mask" in params else 1
