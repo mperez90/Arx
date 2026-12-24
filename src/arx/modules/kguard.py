@@ -41,7 +41,7 @@ import struct
 import threading
 import time
 
-from arx import runcmd
+from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 from arx.modules import statsig
@@ -1752,7 +1752,7 @@ def _btrfs_devices(sys_root: str) -> list[str]:
     return out
 
 
-_zfs_cache: dict = {"at": -1e9, "devs": []}
+_zfs_cache = memo.Memo(ttl=300.0, retry=5.0, retry_max=120.0, size=1, stale=True)   # los discos de ZFS
 
 
 def zfs_mounted(mountinfo: str | None = None) -> bool:
@@ -1765,19 +1765,15 @@ def _zfs_devices() -> list[str]:
     """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos. Solo en el guardián (y la línea
     de órdenes): el gate los recibe de él (gatefix3)."""
     import subprocess
-    now = time.monotonic()
-    if now - _zfs_cache["at"] < 300:
-        return list(_zfs_cache["devs"])
-    _zfs_cache["at"] = now
-    devs = []
-    if runcmd.tool("zpool"):
+    def ask():
+        if not runcmd.tool("zpool"):
+            return ()
         try:
             r = runcmd.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
-            devs = re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M)
         except (OSError, subprocess.TimeoutExpired):
-            devs = []
-    _zfs_cache["devs"] = devs
-    return list(devs)
+            return memo.UNKNOWN      # sin respuesta: lo de antes sigue valiendo y se vuelve a preguntar al poco
+        return tuple(re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M))
+    return list(_zfs_cache.get(None, ask, ()) or ())
 
 
 def _read(path: str, limit: int = 65536) -> str:

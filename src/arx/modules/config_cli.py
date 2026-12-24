@@ -426,11 +426,20 @@ def official_save(new: dict, action: str, asked: bool = False, perm: str = "conf
     except config.LockTimeout as e:
         return False, str(e)
     r = accounts.last_announced("config")
-    if r is not None and not r.get("ok"):
+    if r is not None and not r.get("ok") and not _only_others_held(r, cur, new):
         with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
             config.save_config(cur)
         return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=r.get("why") or "?")
     return True, ""
+
+
+def _only_others_held(reply: dict, cur: dict, new: dict) -> bool:
+    """¿Tomó el gate lo de esta orden y dejó fuera solo otras claves (lo del disco que nadie avaló, que el aviso de
+    accounts._tell_held ya dijo)? Entonces lo de la orden vale y el fichero se queda como está: nada se lleva por
+    delante lo que había."""
+    from arx.modules import selfprotect
+    held = set(map(str, reply.get("held") or []))
+    return reply.get("why") == "grant" and bool(held) and not held & set(selfprotect.config_suspicious(cur, new))
 
 
 def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[bool, str]:

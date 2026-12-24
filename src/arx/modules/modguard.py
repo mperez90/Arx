@@ -39,6 +39,7 @@ import time
 
 from arx import config, fswalk, runcmd
 from arx.i18n import tr
+from arx.textio import kernel_set
 from arx.modules import bpflsm as b
 from arx.modules import vitals
 
@@ -190,8 +191,7 @@ def apply_signed(cfg: dict | None, path: str = SIG_PARAM, check=blockers) -> dic
             return {"state": "off", "why": "; ".join(found[:3]) + ("…" if len(found) > 3 else ""), "changed": False,
                     "blockers": found}
     try:
-        with open(path, "w") as f:
-            f.write("1")
+        kernel_set(path, 1)
     except OSError as e:
         return {"state": "off", "why": f"{type(e).__name__}: {e}", "changed": False}
     return {"state": "on" if sig_enforced(path) else "off", "why": None, "changed": True}
@@ -1164,6 +1164,18 @@ class ModGuard:
                 b.map_update(self.win_fd, k, struct.pack("<Q", v))
                 self.windows[k] = v
 
+    def enforced_in_kernel(self) -> bool | None:
+        """Lo que el núcleo tiene en el mapa de estado, leído de él: ¿niega lo que llega de una sesión sin tu palabra?
+        None si no se pudo leer."""
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.state_fd, struct.pack("<I", 0), b"\0" * STATE_VALUE)
+        except (b.BpfError, OSError):
+            return None
+        if not raw or len(raw) < STATE_VALUE:
+            return None
+        _until, enforce, _cg, flags, _kdump = struct.unpack("<QQQQQ", raw[:STATE_VALUE])
+        return bool(enforce) and bool(flags & BPF_F_ENFORCE)
+
     def seq(self) -> int:
         try:
             raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.seq_fd, struct.pack("<I", 0), b"\0" * 8)
@@ -1882,6 +1894,7 @@ def status(cfg: dict | None) -> dict:
     st = selfprotect.ask_gate({"op": "status"}) or {}
     return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
             "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
+            "enforce": st.get("modguard_enforce"), "ids_guarded": st.get("modguard_bpf_hook"),
             "kexec": st.get("modguard_kexec"), "kdump": st.get("modguard_kdump"), "requests": st.get("modguard_requests"),
             "requests_why": st.get("modguard_requests_why"), "memlock": st.get("memlock"),
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),

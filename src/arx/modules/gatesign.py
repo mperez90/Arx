@@ -77,6 +77,9 @@ NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
+STOP_DRAIN_S = 2.0      # gate-vuelve: al irse, lo que espera a que acabe lo que el firmante está contestando
+
+
 class Unavailable(Exception):
     """The gate did not sign: it is not answering, or it refused (`why`). Nothing is signed in its place."""
 
@@ -132,6 +135,13 @@ def held() -> bool:
     except Exception:  # noqa: BLE001
         pass
     return _sealed_says_held()
+
+
+def only_here() -> None:
+    """Before reading (or making) one of these keys from its file in this process: Unavailable where the gate holds them.
+    It reads its own files, and nobody else makes one or sets one aside."""
+    if held():
+        raise Unavailable("held")
 
 
 def set_auth(gate_creds: dict | None) -> None:
@@ -351,7 +361,10 @@ def _create_hex(path, signer=None, raw: bytes | None = None) -> bytes:
             w.place(link=True)
         except FileExistsError:
             there = True                 # otra apareció entretanto: esa (lo de aquí sale, cerrado, del conjunto)
-    return _read_hex(path) if there else raw
+    if there:
+        return _read_hex(path)
+    config._fsync_dir(os.path.dirname(path))   # con ella se firma desde ya: que un corte de luz no traiga otra
+    return raw
 
 
 def proc_started(pid: int) -> float | None:
@@ -402,6 +415,9 @@ class Signer:
         self.log_ident: dict[str, tuple[int, int]] = {}    # el fichero (dispositivo, inodo) que escribió (M1b)
         self._retiring: list[tuple] = []                   # los sustituidos que falta poner a ceros o soltar (K1c)
         self.orphans_gone: int | None = None               # los temporales de un gate de antes, ya quitados (O1)
+        self.leaving = False                               # gate-vuelve: el gate se va; desde aquí, «leaving»
+        self._flight = threading.Condition()
+        self._busy = 0                                     # las peticiones que está contestando
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
@@ -718,7 +734,30 @@ class Signer:
         return use is not None and self._grant_ok(req, pid, use) is not None
 
     # the answers
+    def stop(self, wait: float = STOP_DRAIN_S) -> bool:
+        """El gate se va: desde aquí contesta «leaving» (quien pide espera al gate siguiente) y espera, hasta `wait`, a
+        que acaben las que está contestando. True si acabaron."""
+        import time as _time
+        deadline = _time.monotonic() + max(0.0, wait)
+        with self._flight:
+            self.leaving = True
+            while self._busy and _time.monotonic() < deadline:
+                self._flight.wait(max(0.0, deadline - _time.monotonic()))
+            return self._busy == 0
+
     def answer(self, op: str, req: dict, pid) -> dict:
+        with self._flight:
+            if self.leaving:
+                return {"ok": False, "why": "leaving"}
+            self._busy += 1
+        try:
+            return self._answer_now(op, req, pid)
+        finally:
+            with self._flight:
+                self._busy -= 1
+                self._flight.notify_all()
+
+    def _answer_now(self, op: str, req: dict, pid) -> dict:
         if op.startswith("lc_") and self.waiting_for_set():
             return {"ok": False, "why": "waiting"}   # las llaves del registro: tampoco se abren antes del conjunto
         try:

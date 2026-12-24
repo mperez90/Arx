@@ -63,7 +63,7 @@ import threading
 import time
 import weakref
 
-from arx import runcmd
+from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 from arx.modules import statsig, vitals
@@ -3718,7 +3718,7 @@ def find_tools(names) -> list[str]:
     return out
 
 
-_verified_cache: dict = {"key": None, "set": frozenset()}
+_verified_memo = memo.Memo(ttl=86400.0, retry=2.0, retry_max=120.0, size=64)   # por generación de paquetes
 
 
 def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
@@ -3746,8 +3746,9 @@ def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
 
 def verified_files(paths) -> frozenset:
     """Verificación de 5e578fe: las rutas que son ficheros de un paquete y están como las instaló (el md5 de dpkg o los
-    resúmenes de rpm), sin lanzar procesos. En caché por la generación de la base de paquetes. Lo que no se puede
-    probar no cuenta."""
+    resúmenes de rpm), sin lanzar procesos. Recordado por la generación de la base de paquetes y la identidad de cada
+    fichero, solo si se supo de todos: si el gestor de paquetes no contesta o un resumen no se puede leer, lo probado
+    vale ahora y se vuelve a preguntar al poco (memo), no hasta el cambio de paquetes siguiente."""
     from arx.modules import pkgdb, provenance
     paths = sorted({p for p in paths if isinstance(p, str) and p.startswith("/")})
     if not paths:
@@ -3756,23 +3757,28 @@ def verified_files(paths) -> frozenset:
         backend, gen = pkgdb.backend(), pkgdb.generation()
     except Exception:  # noqa: BLE001
         return frozenset()
-    key = (backend, gen, tuple(paths), tuple(_sig(p) for p in paths))
-    if gen is not None and key == _verified_cache["key"]:
-        return _verified_cache["set"]
-    out = set()
-    try:
-        owners = _dpkg_owners(paths) if backend == "dpkg" else \
-            {p: o for p, o in pkgdb.owners(paths).items() if o} if backend == "rpm" else {}
-    except Exception:  # noqa: BLE001 - sin respuesta: nada de serie
-        owners = {}
-    for p, pkg in owners.items():
+
+    def check():
+        out, sure = set(), True
         try:
-            if provenance._intact_uncached(p, pkg) is True:
+            owners = _dpkg_owners(paths) if backend == "dpkg" else \
+                {p: o for p, o in pkgdb.owners(paths).items() if o} if backend == "rpm" else {}
+        except Exception:  # noqa: BLE001 - sin respuesta: nada de serie por ahora, y se vuelve a preguntar
+            return memo.Partial(frozenset())
+        for p, pkg in owners.items():
+            try:
+                ok = provenance._intact_uncached(p, pkg)
+            except Exception:  # noqa: BLE001
+                ok = None
+            if ok is True:
                 out.add(p)
-        except Exception:  # noqa: BLE001
-            continue
-    _verified_cache.update(key=key, set=frozenset(out))
-    return frozenset(out)
+            elif ok is None:
+                sure = False
+        return frozenset(out) if sure else memo.Partial(frozenset(out))
+    if gen is None:
+        got = check()
+        return got.value if isinstance(got, memo.Partial) else got
+    return _verified_memo.get((backend, gen, tuple(paths), tuple(_sig(p) for p in paths)), check, frozenset())
 
 
 def _sig(path: str):

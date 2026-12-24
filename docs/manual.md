@@ -882,8 +882,14 @@ as medium and not sent. A stop for a system shutdown is recorded as low; if the 
 happen (it was cancelled) and the system keeps running in the same boot, you are told in critical:
 when Arx comes back, or 10 minutes later if it is still stopped.
 
-The other `service` actions (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
-`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand.
+Arx writes its units whole: the new one is on the disk, in its place, or the old one stays as it was and the
+command says so and ends with an error. If a unit is found empty or cut short (a disk that filled up, a power
+cut), Arx writes it again and tells you: the guard while it runs, `arx-firewall` when the server starts, and
+the timer that brings the guard back.
+
+The other `service` actions (`restore`, `mend`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand, except
+`refresh-maintenance` when an update says that the units are not up to date.
 
 ---
 
@@ -4289,7 +4295,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
-the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check` and
+the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check`, `service mend` and
 `service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
 guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. Not for
 manual use.
