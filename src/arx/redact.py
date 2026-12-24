@@ -1498,8 +1498,8 @@ def scrub_free(text):
     return text
 
 
-_CHAT_ADDR = re.compile(r"(?<![\w.:])(?:\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,3})?|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}"
-                        r"(?:/\d{1,3})?)(?![\w.:])")
+_CHAT_ADDR = re.compile(r"(?<![\w.:])(?:\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,3}|:\d{1,5})?|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}"
+                        r"(?:/\d{1,3})?)(?![\w:]|\.\w)")   # a full stop after it ends the sentence
 _CHAT_PATH = re.compile(r"(?<![\w~/])(?:~/|/)(?:[\w.@+-]+/)*[\w.@+-]+/?")
 _CHAT_KEY = re.compile(r"\b(?:SHA256|MD5):[A-Za-z0-9+/=:]{8,}")
 

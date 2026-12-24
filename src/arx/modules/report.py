@@ -1084,9 +1084,28 @@ def after_setup() -> None:
     print()
     try:
         print(tr("▸ Arx is reviewing this server (it changes nothing; it takes a minute)…"), flush=True)
-        emit(build(moment="setup", ai=_ai_configured()))
+        rep = build(moment="setup", ai=_ai_configured())
+        emit(rep)
     except Exception as e:  # noqa: BLE001 - la configuración ya está guardada: el informe se repite con arx report
         print(tr("   ⚠ The report could not finish ({e}). Repeat it with:  arx report", e=type(e).__name__))
+        return
+    tell_channels(rep)
+
+
+def tell_channels(rep: dict) -> None:
+    """0.1.3 (F5): its sentence, to the alert channels (the chat is not the server: no address, path or key)."""
+    from arx import notify
+    from arx.redact import for_chat
+    sentence = str(((rep or {}).get("summary") or {}).get("sentence") or "")
+    if not sentence:
+        return
+    try:
+        if notify.channels():
+            notify.send(tr("📋 Arx reviewed this server after installing: {sentence} The whole report, on the server:  "
+                           "sudo arx report", sentence=for_chat(sentence)), budget_s=20)
+    except Exception as _err:  # noqa: BLE001 - the report is on the server anyway
+        from arx.modules import vitals
+        vitals.swallowed("report.tell_channels", _err)
 
 
 def after_seal() -> str | None:

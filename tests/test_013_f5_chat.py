@@ -20,8 +20,8 @@ from arx.modules import actions, response, selfprotect, telegram, users, workwin
 class ForChat(unittest.TestCase):
     def test_no_address_no_path_no_key(self):
         t = redact.for_chat("entró desde 203.0.113.9 y 2001:db8::1 a /home/bob/.ssh/authorized_keys y ~/.bashrc "
-                            "con SHA256:abcdEFGH12345678 en 198.51.100.0/24")
-        for never in ("203.0.113.9", "2001:db8", "/home/bob", ".bashrc", "abcdEFGH", "198.51.100"):
+                            "con SHA256:abcdEFGH12345678 en 198.51.100.0/24, por 192.0.2.7:2222 y al final 192.0.2.8.")
+        for never in ("203.0.113.9", "2001:db8", "/home/bob", ".bashrc", "abcdEFGH", "198.51.100", "192.0.2"):
             self.assertNotIn(never, t)
         self.assertIn("‹dirección›", t)
         self.assertIn("‹ruta›", t)
@@ -181,6 +181,36 @@ class TheButtons(unittest.TestCase):
             self.assertFalse(actions.execute("tok", "telegram:sec")[0])         # it needs the code
             self.assertEqual(actions.execute("tok", "telegram:sec", code_ok=True), (True, "HECHO"))
         self.assertEqual(f.call_args[0], ("ab12cd34", "abc123", "telegram:sec"))
+
+
+class TheReportAfterInstalling(unittest.TestCase):
+    def test_its_sentence_goes_to_the_channels_without_paths(self):
+        from arx import notify
+        from arx.modules import report
+        rep = {"summary": {"sentence": "2 cosas que mirar: /home/bob/.ssh/authorized_keys y 203.0.113.9."}}
+        with mock.patch.object(notify, "channels", return_value=["telegram"]), \
+                mock.patch.object(notify, "send") as send:
+            report.tell_channels(rep)
+            report.tell_channels({"summary": {}})
+        self.assertEqual(send.call_count, 1)
+        text = send.call_args[0][0]
+        self.assertIn("Arx revisó este servidor al instalarse", text)
+        self.assertNotIn("/home/bob", text)
+        self.assertNotIn("203.0.113.9", text)
+        with mock.patch.object(notify, "channels", return_value=[]), mock.patch.object(notify, "send") as send:
+            report.tell_channels(rep)
+        send.assert_not_called()
+
+    def test_installing_tells_them(self):
+        from arx.modules import report
+        rep = {"summary": {"sentence": "nada que mirar."}}
+        with mock.patch.object(report, "_is_root", return_value=True), \
+                mock.patch.object(report.sys, "platform", "linux"), \
+                mock.patch.object(report, "_ai_configured", return_value=False), \
+                mock.patch.object(report, "build", return_value=rep), mock.patch.object(report, "emit"), \
+                mock.patch.object(report, "tell_channels") as tell, mock.patch("builtins.print"):
+            report.after_setup()
+        tell.assert_called_once_with(rep)
 
 
 if __name__ == "__main__":
