@@ -67,3 +67,4 @@ arsenal/
 # Plan de desarrollo interno — fuera del Core source-available
 DevelopDocs/
 dist-rebuild/
+.pytest_cache/

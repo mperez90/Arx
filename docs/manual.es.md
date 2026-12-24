@@ -431,11 +431,16 @@ arx --version
 
 ## 5. Primera vez: setup, recon, learn, guard
 
-El ciclo de vida de Arx son cuatro pasos:
+`arx setup` es el único paso que tienes que ejecutar. Si contestas que sí a su última pregunta, «¿Empezar a proteger
+ya?», comprueba el servidor, instala el servicio, y desde entonces el servicio vigila y aprende solo y sella la línea
+base cuando está madura. El resto de esta sección explica cada parte, para cuando quieras mirarla o hacerla a mano:
 
 ```
 setup  →  recon  →  learn  →  guard
 ```
+
+Con el servicio de guardia, no ejecutes además `arx learn` ni `arx guard` en una terminal: `sudo arx status` enseña lo
+que ve y cómo va el aprendizaje, y `sudo arx doctor`, si todo funciona.
 
 ### 5.1 `arx setup`: la configuración, pregunta a pregunta
 
@@ -471,10 +476,10 @@ Language / Idioma (en/es) [es]:
 ```
 
 Para cada proveedor que quieras, pega su clave de API; Enter lo omite. Tras una clave, Arx pregunta qué
-modelo usar, con uno por defecto (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3`). El orden es el orden
+modelo usar, con uno por defecto (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3.1-pro`). El orden es el orden
 de respaldo: si el primero no contesta, Arx pregunta al siguiente. Las claves se guardan en
-`/etc/arx/secrets.json` (0600, solo root). Si los omites todos, Arx dice `⚠ Sin proveedores` y defiende
-exactamente igual: los hallazgos no se explican en lenguaje claro, y las decisiones que usarían el
+`/etc/arx/secrets.json` (0600, solo root). Si los omites todos, Arx defiende exactamente igual, y
+lo dice: los hallazgos no se explican en lenguaje claro, y las decisiones que usarían el
 modelo te esperan a ti.
 
 Las claves también pueden venir del entorno en vez del fichero: `ARX_OPENAI_API_KEY`,
@@ -503,6 +508,11 @@ todas). Este paso crea la primera, la del **superadmin**: la persona responsable
 4. **Las 12 palabras de recuperación.** Arx las muestra una sola vez, numeradas, y después pide dos de ellas al azar
    para comprobar que las apuntaste. Guárdalas en papel, fuera del servidor. Con ellas (y root en este servidor)
    puedes volver a entrar si pierdes el teléfono o el ordenador.
+5. **La primera llave.** En una instalación nueva, lo crítico (cambiar la configuración, gestionar cuentas, abrir la
+   autoprotección, quitar Arx o volver a una versión anterior) pide además la firma de una **llave**: una llave física
+   FIDO2 o un fichero de llave SSH con contraseña. El asistente te lo recuerda al final; dala de alta en ese momento con
+   `sudo arx account key add` (sección 7.12). Mientras el superadmin no tenga una, esos cambios esperan. Para no usar
+   llaves, contesta una instalación desatendida con `"require_key": false`.
 
 El asistente no termina sin el superadmin. En un servidor que ya tiene cuentas, este paso solo dice quién es el
 superadmin. En un servidor instalado antes de 0.1.0 que todavía usa la palabra de autorización, la palabra se pide una
@@ -576,9 +586,10 @@ quien nunca ha usado Telegram.
 ```
 7) Respuesta automática  (lo inequívoco siempre se contiene; esto es para lo que solo es nuevo)
    Ante un escaneo: block (cortar la IP) o tarpit (estrangularla: útil si la IP puede ser compartida) [block]:
-   Si el modelo confirma como amenaza un acceso desconocido, Arx puede bloquear esa cuenta y
-   cerrar sus sesiones sin esperarte, y te avisa con todo el contexto. Nunca toca root,
-   cuentas de sistema ni la última cuenta de administración.
+   Una cuenta se juzga por lo que hace después de entrar. Una intrusión que confirman las reglas se contiene
+   en el acto, con o sin modelo. El operador IA también puede bloquear una cuenta cuya sesión
+   se comporta como un intruso, dentro de sus niveles de autonomía. Nunca root, las cuentas de sistema ni la
+   última cuenta de administración; siempre con un botón para desbloquear.
    ¿Permitirlo? (s/n) [s]:
 ```
 
@@ -605,6 +616,26 @@ quien nunca ha usado Telegram.
    ¿Te unes? (s/n) [n]:
 ```
 
+Con un modelo configurado, pregunta también si te unes a la red de Arx (sección 11.4.1), por defecto no.
+
+**Paso 9: vulnerabilidades conocidas** (por defecto sí). Cada día Arx compara lo que hay instalado con listas públicas; no
+se les envía nada de este servidor. Con un modelo configurado, ofrece una primera revisión de seguridad ahora: lee,
+propone arreglos y no cambia nada.
+
+```
+9) Vulnerabilidades conocidas  (listas públicas: OSV de tu distribución, CISA KEV, EPSS; no se les envía nada de este servidor)
+   ¿Comprobar cada día lo que hay instalado aquí? (s/n) [s]:
+   ¿Revisión de seguridad de este servidor con tu modelo ahora? Lee las vulnerabilidades, lo expuesto y lo que se filtra, y propone arreglos; no cambia nada (s/n) [s]:
+```
+
+**Paso 10: protección desde ya** (como root, en un servidor con systemd). Si contestas que sí, Arx comprueba primero que
+el servidor no esté ya comprometido (sección 5.1.1) e instala el servicio, que vigila y aprende a la vez.
+
+```
+10) Protección desde ya  (primero se comprueba que este servidor no esté ya comprometido; después Arx lo vigila y lo aprende a la vez, y sella la línea base por sí solo)
+   ¿Empezar a proteger ya? (s/n) [s]:
+```
+
 Al final:
 
 ```
@@ -612,8 +643,14 @@ Al final:
     /etc/arx/config.json  (0600)
     /etc/arx/secrets.json  (0600)
 
-Siguiente paso:  arx recon
+Arx vigila este servidor desde ya: lo inequívoco (una intrusión, un ransomware, una reverse shell, la fuerza bruta) ya se contiene, mientras aprende lo normal de aquí. Míralo:  arx status
+
+Falta una cosa: la primera llave de ana. La configuración, las cuentas y abrir la autoprotección piden su firma, así que dala de alta ya (una llave FIDO2, o un fichero de llave con contraseña):  sudo arx account key add
 ```
+
+Si contestaste que no en el paso 10, te dice cómo instalar el servicio (`sudo arx service install`). Si el servicio ya
+estaba de guardia, te dice que lo que cambiaste vale al reiniciarlo, con la orden para hacerlo (con la autoprotección
+encendida, antes va `sudo arx protect unlock`).
 
 Ver la configuración actual, con los secretos tapados:
 
@@ -1011,13 +1048,17 @@ consola); mantener y hacer permanente endurecen, así que no piden código; leva
 del cortafuegos no le devuelve el canal: Arx lo repone. El origen de una fuerza bruta es distinto: su bloqueo sigue
 caducando (una dirección cambia de manos), y crece si vuelve.
 
-### 7.5 `arx unblock`: levantar un bloqueo antes de tiempo
+### 7.5 `arx block` y `arx unblock`: bloquear una dirección ya, o levantar un bloqueo antes de tiempo
 
 ```bash
+sudo arx block <ip>            # bloquear una dirección ya (60 minutos; sin pedir cuenta: endurece)
 sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
 sudo arx unblock <ip|id>       # levantar uno ya (pide tu cuenta)
 sudo arx unblock <red>         # levantar el freno de una red entera (como 2001:db8:1:2::/64)
 ```
+
+`arx block` es la misma acción que el botón **Bloquear el origen** de un aviso, con las mismas salvaguardas: nunca bloquea
+las direcciones de este servidor, aquella desde la que estás conectado ni una que marcaste fuera de límites.
 
 Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los 60 minutos, o a los
 30 si es una inundación. Un origen que vuelve se bloquea otra vez solo, cada vez más tiempo: 1 hora, 6 horas, 24 horas y
@@ -1417,11 +1458,14 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
     escribirla a mano. La cuenta solo queda activa después de escribir un código válido.
   - Cada código vale una vez. Los códigos (y las claves) incorrectos cuentan **por canal**: la terminal, Telegram, la
     consola y cada equipo de `arx remote` llevan su propia cuenta, así que los fallos en uno no bloquean a los demás.
-    Tres intentos libres y después una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15). Un canal remoto que
-    llega a 100 fallos en 30 días se cierra para esa cuenta hasta `sudo arx account reopen <nombre> <canal>`; la
-    terminal no se cierra nunca. Arx avisa cuando empieza una espera y cuando se cierra un canal. El canal lo decide el
-    gate por el proceso que pregunta: Telegram y la consola, el guardián; `arx remote`, la orden de un equipo dado de
-    alta para esa cuenta. Lo que dice venir de otro sitio cuenta aparte, con el mismo tope, y no cierra ningún canal tuyo.
+    Tres intentos libres y después una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15). Los tres son de la
+    cuenta: los comparten la terminal y sus equipos de `arx remote` (Telegram y la consola tienen los suyos). Gastados en
+    un sitio, el primer fallo en otro ya espera 30 s; una espera solo empieza con un fallo de ese mismo canal. Un canal
+    remoto que llega a 100 fallos en 30 días se cierra para esa cuenta hasta `sudo arx account reopen <nombre> <canal>`;
+    la terminal no se cierra nunca. Las esperas y los 30 días se cuentan por el tiempo que el servidor lleva encendido, no
+    por su reloj. Arx avisa cuando empieza una espera y cuando se cierra un canal. El canal lo decide el gate por el proceso que pregunta: Telegram y la consola, el guardián; `arx remote`, la orden de un equipo dado de
+    alta para esa cuenta, dentro de su sesión en el sshd del sistema. Lo que dice venir de otro sitio cuenta aparte, con
+    el mismo tope, y no cierra ningún canal tuyo.
 - **Llaves (recomendado).** Para lo crítico, una **llave** es más fuerte que el código: una llave SSH o, mejor aún, una
   llave de hardware FIDO2, cuyo secreto nunca llega al servidor. `sudo arx account key add` pide la mitad pública (la
   línea de tu fichero `.pub`) y una firma que demuestra que la tienes. Desde entonces, lo crítico para esa cuenta (abrir
@@ -3817,8 +3861,9 @@ las claves de los modelos ni nada que no esté en la lista.
 
 **Registro y bloqueos.** Cada petición, permitida o rechazada, queda en el registro sellado con el equipo, desde dónde
 llegó, el nivel y el resultado (`arx remote log`). Lo que opera o es sensible se avisa además por tus canales de alerta.
-Los códigos y claves de seguridad incorrectos cuentan por cuenta y por equipo: tres intentos libres, luego una espera
-que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15), y tras 100 fallos en 30 días ese equipo se cierra para esa cuenta
+Los códigos y claves de seguridad incorrectos cuentan por cuenta y por equipo: tres intentos libres (los de la cuenta,
+compartidos con la terminal y sus demás equipos), luego una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15), y
+tras 100 fallos en 30 días ese equipo se cierra para esa cuenta
 hasta `sudo arx account reopen <nombre> remote:<id>`. Cada autenticación fallida para algo sensible se avisa al
 momento. En un servidor todavía sin cuentas, tres palabras de autorización incorrectas en una hora desactivan ese
 equipo hasta que lo reactives en el servidor (`arx remote enable <id>`).

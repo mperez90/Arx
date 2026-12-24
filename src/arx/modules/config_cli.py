@@ -405,8 +405,9 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                      "old": old if present else None, "new": new if raw is not None else None, "by": str(by)[:40],
                      "detail": tr("setting {key}: {old} → {new} (by {by})", key=key,
                                   old=_show(old if present else spec["default"]), new=_show(new), by=str(by)[:40])})
-    return True, tr("✓ {key} = {v}. It applies when the service restarts:  sudo systemctl restart arx", key=key,
-                    v=_show(new))
+    from arx.modules import service
+    return True, tr("✓ {key} = {v}. It applies when the service restarts:  {cmd}", key=key, v=_show(new),
+                    cmd=service.restart_order())
 
 
 def official_save(new: dict, action: str, asked: bool = False, perm: str = "configure") -> tuple[bool, str]:

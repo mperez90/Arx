@@ -137,6 +137,11 @@ def check_version(c: dict) -> dict:
     return _check("version", OK, detail)
 
 
+def _restart_order() -> str:
+    from arx.modules import service
+    return service.restart_order()
+
+
 # ── 2. service ───────────────────────────────────────────────────────────────
 def check_service(c: dict) -> dict:
     from arx.modules import guard
@@ -176,7 +181,7 @@ def check_service(c: dict) -> dict:
         age = (c["now"] - last).total_seconds()
         parts.append(tr("last sweep {age} ago", age=_human_age(age)))
         if age > SWEEP_STALE_S:
-            status, fix = FAIL, tr("the guard is stuck:  sudo systemctl restart arx  ·  journalctl -u arx -n 50")
+            status, fix = FAIL, tr("the guard is stuck:  {cmd}  ·  journalctl -u arx -n 50", cmd=_restart_order())
         elif age < -60:  # el último barrido es del «futuro»: el reloj retrocedió (o salta)
             status, fix = WARN, tr("the clock is behind the last sweep: it moved backwards.  sudo timedatectl set-ntp true")
             parts.append(tr("the clock moved backwards"))
@@ -284,7 +289,7 @@ def check_vitals(c: dict) -> dict:
     if net and not bad:
         return _check("vitals", FAIL, " · ".join(net + warn),
                       tr("another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on "
-                         "its own; if it persists:  sudo systemctl restart arx"))
+                         "its own; if it persists:  {cmd}", cmd=_restart_order()))
     bad += net
     if bad:
         disk = (v.get("disk") or {})
@@ -293,7 +298,7 @@ def check_vitals(c: dict) -> dict:
                  "writes it when there is room") if disk.get("full") else \
             tr("Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile "
                "--memory --seconds 3600") if mem_bad else \
-            tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx")
+            tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  {cmd}", cmd=_restart_order())
         return _check("vitals", FAIL, " · ".join(bad + warn), fix)
     if warn:
         return _check("vitals", WARN, " · ".join(warn),
@@ -351,7 +356,7 @@ def check_auditd(c: dict) -> dict:
                       else tr("write them for the next boot:  sudo arx service install  (then reboot)"))
     if missing:
         return _check("auditd", FAIL, tr("auditd is running but Arx's rules are not loaded: {keys}", keys=", ".join(missing)),
-                      tr("the guard installs them when it starts:  sudo systemctl restart arx"))
+                      tr("the guard installs them when it starts:  {cmd}", cmd=_restart_order()))
     log = sensors._audit_log_path()
     if not os.access(log, os.R_OK):
         return _check("auditd", FAIL, tr("the audit log {log} cannot be read", log=log),
@@ -359,7 +364,7 @@ def check_auditd(c: dict) -> dict:
     lag = _audit_lag(log)
     if lag is not None and lag > AUDIT_LAG_BYTES:
         return _check("auditd", WARN, tr("auditd rules loaded; the reader is {mb} MiB behind the log", mb=lag // (1 << 20)),
-                      tr("the guard may be stalled:  sudo systemctl restart arx"))
+                      tr("the guard may be stalled:  {cmd}", cmd=_restart_order()))
     if gone:  # borrar un señuelo ya dio su alerta alta; reiniciar no lo devuelve (doctor-lab tras files-lab, 0.0.9.1)
         return _check("auditd", WARN, tr("auditd running · rules loaded · {n} canary file(s) are gone: {paths}",
                                          n=len(gone), paths=", ".join(gone[:3])),
@@ -801,7 +806,7 @@ def check_host(c: dict) -> dict:
         elif not has_table:
             parts.append(tr("nftables: Arx's table is missing"))
             statuses.append(FAIL if enforce else WARN)
-            fixes.append(tr("the guard recreates it within one sweep:  sudo systemctl restart arx"))
+            fixes.append(tr("the guard recreates it within one sweep:  {cmd}", cmd=_restart_order()))
         else:
             parts.append(tr("nftables: table inet arx present"))
             missing = _missing_key_sets()
@@ -812,7 +817,7 @@ def check_host(c: dict) -> dict:
             elif missing:
                 parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
                 statuses.append(FAIL if enforce else WARN)
-                fixes.append(tr("the guard rebuilds it within one sweep:  sudo systemctl restart arx"))
+                fixes.append(tr("the guard rebuilds it within one sweep:  {cmd}", cmd=_restart_order()))
             from arx.modules import response as _resp
             if (mig := _resp.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
                 parts.append(tr("the block sets could not be rebuilt with their element ceiling ({tries} tries, last "
