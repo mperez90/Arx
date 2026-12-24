@@ -142,6 +142,7 @@ def ensure_rules() -> bool:
 # El cerrojo es un socket Unix abstracto (el vigía no escribe fuera de su estado): se suelta solo al morir el proceso.
 HANDOVER_ADDR = "\0arx-dnsearly"
 HANDOVER_WAIT_S = 10.0       # lo que el viejo espera a que el nuevo escuche, y el nuevo a que el viejo suelte
+HANDOVER_RETRY_S = 1.0       # si aceptar o mirar a quien lo pide falla, lo que se espera antes de seguir
 HANDOVER_LOCK_S = 15.0       # lo que el nuevo espera a que el viejo se vaya del todo (y deje el cerrojo)
 
 
@@ -216,7 +217,7 @@ class Handover:
         self.sock: socket.socket | None = None
         self.conn: socket.socket | None = None
         self.asked = threading.Event()
-        self.refused: list[int | None] = []
+        self.refused: collections.deque = collections.deque(maxlen=16)   # los pid de los últimos que no eran quien toca
 
     def lock(self) -> bool:
         """True si el cerrojo es de este proceso (y queda escuchando quien pida el relevo)."""
@@ -228,27 +229,36 @@ class Handover:
             s.close()
             return False
         self.sock = s
-        threading.Thread(target=self._serve, name="arx-dnse-handover", daemon=True).start()
+        threading.Thread(target=vitals.keep, args=(self._serve,), name="arx-dnse-handover", daemon=True).start()
         return True
 
     def _serve(self) -> None:
-        while self.sock is not None:
+        """Atiende a quien pide el relevo mientras el cerrojo sea de este. Lo que falle con uno (también al aceptarlo, sin
+        descriptores libres) se cuenta y se sigue con el siguiente: sin este hilo, el nuevo esperaría a que este muera."""
+        while (sock := self.sock) is not None:
+            conn = None
             try:
-                conn, _a = self.sock.accept()
-            except OSError:
-                return
-            pid = _peer_pid(conn)
-            conn.settimeout(HANDOVER_WAIT_S)
-            try:
-                ok = conn.recv(32).startswith(b"handover") and is_dns_watch(pid, main=True) and not self.asked.is_set()
-            except OSError:
-                ok = False
-            if not ok:
+                conn, _a = sock.accept()
+                pid = _peer_pid(conn)
+                conn.settimeout(HANDOVER_WAIT_S)
+                if self._asks(conn, pid):
+                    self.conn = conn
+                    self.asked.set()
+                    continue
                 self.refused.append(pid)
-                _close_quiet(conn)
-                continue
-            self.conn = conn
-            self.asked.set()
+            except Exception as err:  # noqa: BLE001 - uno que falla no deja sin relevo a los demás
+                if self.sock is None:
+                    return                     # lo cerró release(): se acabó
+                vitals.counted("dnsearly.handover", err)
+                time.sleep(HANDOVER_RETRY_S)
+            _close_quiet(conn)
+
+    def _asks(self, conn: socket.socket, pid: int | None) -> bool:
+        try:
+            # primero quién es: a otro no se le espera (quien calla ocuparía este hilo HANDOVER_WAIT_S)
+            return is_dns_watch(pid, main=True) and conn.recv(32).startswith(b"handover") and not self.asked.is_set()
+        except OSError:
+            return False
 
     def give(self, release, rebind) -> bool:
         """El viejo, pedido el relevo. Con las reglas en los dos grupos, el nuevo ya escucha en el otro («bound») y este

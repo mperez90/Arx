@@ -20,7 +20,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bindtrace, bpflsm, doctor, kbrake, kguard, kshield, modguard, selfprotect  # noqa: E402
+from arx.modules import (bindtrace, bpflsm, doctor, execscript, kbrake, kguard, kshield, modguard,  # noqa: E402
+                         ownmark, piprun, readerlog, selfprotect, smbprobe, sysctlguard, webopen)
 from test_0112_lim_kernel import OFF  # noqa: E402
 
 
@@ -144,8 +145,13 @@ LOCKDOWNS = {"completo": OFF["lockdown"],
              "5.11-5.13": {k: v for k, v in OFF["lockdown"].items() if "BPF" not in k}}
 
 
-def sweep() -> tuple[list, list]:
-    """Todos los programas en todas sus variantes de producción. ([(qué, problemas)], [(qué, excepción)])."""
+def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
+    """Todos los programas en todas sus variantes de producción. ([(qué, problemas)], [(qué, excepción)]). `check`: el
+    análisis de cada programa (el de flujo, si no se da); `extra`: desplazamientos que se imponen a todos (un centinela)."""
+    check = check or cfg_problems
+    extra = extra or {}
+    O = {**OFF, **extra}
+    FO = AnyOff(O)
     bad, errs = [], []
 
     def run(what, build):
@@ -154,7 +160,7 @@ def sweep() -> tuple[list, list]:
         except Exception as e:  # noqa: BLE001 - se cuenta como fallo, nunca se traga
             errs.append((what, f"{type(e).__name__}: {e}"))
             return
-        p = cfg_problems(code)
+        p = check(code)
         if p:
             bad.append((what, p[:3]))
 
@@ -167,19 +173,19 @@ def sweep() -> tuple[list, list]:
                 continue                                  # «needs the lineage tracepoints»
             for sleepable in ((True, False) if hook in kshield.SLEEPABLE else (False,)):
                 for task_btf in ((True,) if hook in kguard.SHIELD_HOOKS else (True, False)):
-                    for lname, lk in (LOCKDOWNS.items() if hook == "memdev" else (("", OFF["lockdown"]),)):
-                        off = {**OFF, "lockdown": lk}
+                    for lname, lk in (LOCKDOWNS.items() if hook == "memdev" else (("", O["lockdown"]),)):
+                        off = {**O, "lockdown": lk}
                         run(f"kguard {hook} [{name}] dormible={sleepable} btf={task_btf} {lname}",
                             lambda h=hook, o=off, f=fds, s=sleepable, t=task_btf:
                             kguard.program(h, o, {**f, "_sleepable": s}, t))
         if hook == "setgroups":
             for name, fds, *_ in kguard_fdsets():
                 run(f"kguard setgroups fentry [{name}]",
-                    lambda f=fds: kguard.program("setgroups", OFF, {**f, "_fentry": True}, True))
+                    lambda f=fds: kguard.program("setgroups", O, {**f, "_fentry": True}, True))
     # cada desplazamiento opcional ausente, uno a uno, con todos los mapas
     full = next(d for _n, d, s, lin in kguard_fdsets() if s and lin and "pending" in d and "fcaps" in d)
-    for key in [k for k in OFF if k not in ("hooks", "arg", "lockdown")]:
-        off = {**OFF, key: None}
+    for key in [k for k in O if k not in ("hooks", "arg", "lockdown")]:
+        off = {**O, key: None}
         for hook in kguard.HOOKS:
             if hook in kshield.FILTERS and key in kshield.needs(hook):
                 continue                                  # sin él, ese programa no se ensambla ni se intenta
@@ -193,7 +199,7 @@ def sweep() -> tuple[list, list]:
                     if hook in kshield.FILTERS:
                         errs.append((what, f"{type(e).__name__}: {e}"))
                     continue
-                p = cfg_problems(code)
+                p = check(code)
                 if p:
                     bad.append((what, p[:3]))
     # el linaje con SUS mapas de producción (Lineage.fds_dict: lineage_cnt y pending siempre)
@@ -201,27 +207,27 @@ def sweep() -> tuple[list, list]:
     for name in ("fork_program", "exit_program", "exec_program"):
         for label, fds in (("producción", lin), ("sin lineage_cnt", {k: v for k, v in lin.items() if k != "lineage_cnt"}),
                            ("sin pending", {k: v for k, v in lin.items() if k != "pending"})):
-            for off_label, off in (("off", OFF), ("todo", FULL_OFF)):
+            for off_label, off in (("off", O), ("todo", FO)):
                 run(f"{name} [{label}] {off_label}", lambda n=name, f=fds, o=off: getattr(kshield, n)(o, f))
     # los rastreadores con los mapas de kguard de cada combinación que los carga
     for name, fds, shield, lineage in kguard_fdsets():
         if lineage:
             for build in ("track_exec_program", "track_setuid_program"):
-                for off_label, off in (("off", OFF), ("con bprm_executable", {**OFF, "bprm_executable": 48}),
-                                       ("todo", FULL_OFF)):
+                for off_label, off in (("off", O), ("con bprm_executable", {**O, "bprm_executable": 48}),
+                                       ("todo", FO)):
                     run(f"{build} [{name}] {off_label}", lambda b_=build, f=fds, o=off: getattr(kshield, b_)(o, f))
         if shield:
-            run(f"agent_mark [{name}]", lambda f=fds: kshield.agent_mark_program(OFF, f))
+            run(f"agent_mark [{name}]", lambda f=fds: kshield.agent_mark_program(O, f))
             run(f"agent_free [{name}]", lambda f=fds: kshield.agent_free_program(f))
     run("track_commit", lambda: kshield.track_commit_program({"credexp": 9, "pending": 10}))
     for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
         for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "exempt": 8, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21},
                     {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}):
-            run(f"{vname} exempt={'exempt' in fds}", lambda f=fds, k=kind, a=arg: kshield.valuable_program(FULL_OFF, f, k, a))
+            run(f"{vname} exempt={'exempt' in fds}", lambda f=fds, k=kind, a=arg: kshield.valuable_program(FO, f, k, a))
     for dirs in ((0,), (0, 2), None):
-        run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FULL_OFF, AnyFds(_fds(LINEAGE)), d))
+        run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FO, AnyFds(_fds(LINEAGE)), d))
     # bpflsm
-    off, m = AnyOff(), AnyFds()
+    off, m = AnyOff(extra), AnyFds()
     run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
     for build in (bpflsm.cgfile_program, bpflsm.mkdir_program, bpflsm.setattr_program):
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
@@ -240,7 +246,7 @@ def sweep() -> tuple[list, list]:
     for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
         run(build.__name__, lambda b_=build: b_(off, m))
     # kbrake (cada gancho tiene que ensamblarse: un fallo cuenta), modguard, bindtrace
-    koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff()})
+    koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff(), **extra})
     for hook in kbrake.HOOKS:
         run(f"kbrake {hook}", lambda h=hook: kbrake.program(h, koff, 3, 4, 5, 6))
     # los registros de la llamada (kexec_load y kexec_file_load), por arquitectura, o sin poder leerlos; con y sin loginuid
@@ -255,11 +261,57 @@ def sweep() -> tuple[list, list]:
         run(f"modguard request con puertas loginuid={lu}",
             lambda o={**moff, "arg": AnyOff(), "ident": AnyOff()}: modguard.request_program(o, 3, 4, 5, 6))
     run("modguard bpf", lambda: modguard.bpf_program(koff, 3, 4, 5))
-    who = AnyOff({"ctime_nsec_w": 4})
-    for name, fields in (("sin quién", None), ("con quién", who), ("ctime en 8", AnyOff({"ctime_nsec_w": 8}))):
+    for unit in (None, AnyOff()):
+        run(f"modguard kexec_mem unidad={unit is not None}",
+            lambda u=unit: modguard.kexec_mem_program(AnyOff({"arg": AnyOff(), "ident": AnyOff(), "unit": u}), 3, 4, 5))
+    who = AnyOff({"ctime_nsec_w": 4, **extra})
+    for name, fields in (("sin quién", None), ("con quién", who), ("ctime en 8", AnyOff({"ctime_nsec_w": 8, **extra}))):
         run(f"modguard bpf con cargas, {name}",
             lambda w=fields: modguard.bpf_program(AnyOff({**koff, "who": w}), 3, 4, 5, 6, AnyFds(), 7, 8))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
+    # 0.1.2 · bpf_nulos: lo que el barrido aún no veía. La subida por las zonas del gate, cada variante
+    for bt in (None, AnyOff(extra)):
+        zoff = AnyOff({**extra, "walk": AnyOff(extra), "btrfs": bt})
+        for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
+            for zsub, zdeep, hb in ((None, None, None), (9, None, None), (9, 10, 11), (None, 10, None)):
+                run(f"gate zonas loop={loop} btrfs={bt is not None} zsub={zsub} zdeep={zdeep} hb={hb}",
+                    lambda o=zoff, lp=loop, s=zsub, d=zdeep, h=hb: bpflsm.program(o, 3, 4, 5, h, 8, s, d, lp))
+    # el resto del freno de los árboles valiosos: los ganchos de traza, la variante sin el kfunc, los guardas
+    for kind in ("mkdir", "mkwrite", "mprotect"):
+        run(f"valuable {kind}", lambda k=kind: kshield.valuable_program(FO, AnyFds(), k, 0))
+        run(f"valuable {kind} sin kf_rdonly_cast",
+            lambda k=kind: kshield.valuable_program(AnyOff({**O, "kf_rdonly_cast": None}), AnyFds(), k, 0))
+    for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
+        run(f"{vname} con todos los mapas", lambda k=kind, a=arg: kshield.valuable_program(FO, AnyFds(), k, a))
+    for kind in ("kill", "ptrace"):
+        run(f"valuable_guard {kind}", lambda k=kind: kshield.valuable_guard_program(FO, AnyFds(), k))
+    # los demás módulos que ensamblan programas
+    aoff = AnyOff(extra)
+    for build in (execscript.check_program, execscript.exec_program, execscript.fork_program,
+                  execscript.free_program):
+        run(f"execscript {build.__name__}", lambda b_=build: b_(aoff, AnyFds()))
+    run("ownmark", lambda: ownmark.program(7, 3, 4))
+    run("piprun", lambda: piprun.program(aoff, 3))
+    for ring in (None, 6):
+        for scripts in (None, 7):
+            run(f"readerlog ring={ring} scripts={scripts}",
+                lambda r=ring, sc=scripts: readerlog.program(aoff, 3, 4, 5, r, sc))
+    for ident in (None, 4):
+        for over in (None, (5, 6)):
+            for task_btf in (True, False):
+                run(f"smbprobe ptrace ident={ident} over={over} btf={task_btf}",
+                    lambda i=ident, ov=over, t=task_btf: smbprobe.ptrace_program(aoff, 3, i, ov, t))
+    run("smbprobe task_free", lambda: smbprobe.task_free_program(aoff, 3))
+    for eoff, exes, mains, tainted, over in ((None, None, None, None, None), (aoff, 4, 5, 6, (7, 8))):
+        run(f"smbprobe entry off={eoff is not None}",
+            lambda o=eoff, e=exes, mn=mains, t=tainted, ov=over: smbprobe.entry_program(
+                3, 16, off=o, exes_fd=e, mains_fd=mn, tainted_fd=t, over_fds=ov))
+        run(f"smbprobe ret off={eoff is not None}",
+            lambda o=eoff, e=exes, mn=mains, t=tainted, ov=over: smbprobe.program(
+                3, 16, 4, 5, off=o, exes_fd=e, mains_fd=mn, tainted_fd=t, over_fds=ov))
+    run("sysctlguard", lambda: sysctlguard.program(aoff, AnyFds()))
+    run("sysctlguard reference", sysctlguard.reference)
+    run("webopen", lambda: webopen.program(aoff, 3, 4))
     return bad, errs
 
 
@@ -549,7 +601,50 @@ class RenamePrograms(unittest.TestCase):
         params["bpf_lsm_inode_rename"] = ["old_dir", "old_dentry", "a", "b"]
         with mock.patch.object(kbrake, "func_params", lambda btf, func: params[func]):
             off = kbrake.offsets(FakeBTF())
-        self.assertEqual((off["rename_new"], off["assumed"]), (3, ["inode_rename.new_dentry"]))
+        self.assertEqual((off["rename_new"], off["assumed"], off.get("incomplete")), (3, ["inode_rename.new_dentry"], None))
+
+    def test_a_hook_that_does_not_name_what_the_brake_reads_is_said(self):
+        params = {f: ["file", "mask"] for f in ("bpf_lsm_file_permission", "bpf_lsm_file_open", "bpf_lsm_file_truncate")}
+        params.update(bpf_lsm_inode_unlink=["dir", "dentry"], bpf_lsm_mmap_file=["file", "reqprot", "prot", "x"],
+                      bpf_lsm_inode_rename=["old_dir", "old_dentry", "new_dir", "new_dentry"], bpf_lsm_path_truncate=["p"])
+        there = set(params)
+
+        class FakeBTF:
+            KIND_FUNC = 12
+
+            def member(self, struct_name, member):
+                return 8
+
+            def find(self, kind, name):
+                return 100 if name in there else None
+        with mock.patch.object(kbrake, "func_params", lambda btf, func: params[func] if func in there else None):
+            off = kbrake.offsets(FakeBTF())
+            self.assertEqual(off["incomplete"], {"mmap": "flags", "truncate": "path"})
+            self.assertEqual(set(off["hooks"]), set(kbrake.HOOKS) - {"mmap", "truncate"})
+            there -= {"bpf_lsm_mmap_file", "bpf_lsm_path_truncate"}        # el núcleo no los trae: no falta nada
+            self.assertNotIn("incomplete", kbrake.offsets(FakeBTF()))
+            there -= {"bpf_lsm_file_open"}                                 # y uno obligatorio: no hay freno
+            self.assertIsNone(kbrake.offsets(FakeBTF()))
+
+    def test_doctor_says_the_hook_the_brake_goes_without(self):
+        state = {"brake": {"incomplete": {"mmap": "file"}}}
+        for gate_says in ({}, {"kcover": None, "kcover_why": "apagado"}):
+            with mock.patch.object(selfprotect, "ask_gate", return_value=gate_says), \
+                    mock.patch.object(doctor.config, "read_json", return_value=state):
+                got = doctor.check_kshield({})
+            self.assertEqual(got["status"], doctor.WARN, gate_says)
+            self.assertIn("gancho mmap", got["detail"])
+            self.assertIn("(file)", got["detail"])
+            self.assertIn("doctor --json", got["fix"])
+        with mock.patch.object(selfprotect, "ask_gate", return_value={}), \
+                mock.patch.object(doctor.config, "read_json", return_value={"brake": {"incomplete": {}}}):
+            self.assertEqual(doctor.check_kshield({})["status"], doctor.OK)
+
+    def test_the_gate_tells_the_doctor(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "arx", "modules", "gate.py"),
+                  encoding="utf-8", newline="\n") as f:
+            text = f.read()
+        self.assertIn('"incomplete": dict(', text)
 
     def test_doctor_says_what_the_brake_takes_from_its_usual_place(self):
         with mock.patch.object(selfprotect, "ask_gate", return_value={}), \

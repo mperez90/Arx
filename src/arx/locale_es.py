@@ -4425,6 +4425,8 @@ ES = {
         '  directorios    {n} marcados uno a uno',
     '  directories    {n} marked one by one (at most {cap})':
         '  directorios    {n} marcados uno a uno (como mucho {cap})',
+    "it looks {n} folders up; a program deeper than that counts as inside, and it is said":
+        "mira {n} carpetas hacia arriba; un programa más hondo cuenta como dentro, y se dice",
     '  root zones     in the kernel, by their folder: {z}':
         '  zonas raíz     en el núcleo, por su carpeta: {z}',
     '  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}':
@@ -4446,6 +4448,34 @@ ES = {
         '  zonas raíz     {v}',
     'the gate watches at most {cap} directories of {tops} one by one and there are {seen}: account {who} has {n} of them':
         'el gate vigila como mucho {cap} directorios de {tops} uno a uno y hay {seen}: la cuenta {who} tiene {n}',
+    'the gate looks after the temporary folders and the files it watches, and a file system does not answer: {path}':
+        'el gate repasa las carpetas temporales y los ficheros que vigila, y un sistema de ficheros no contesta: {path}',
+    'the gate goes on deciding and looks at everything else; whoever serves that file system can make it wait, so look at what it is and whose (findmnt)':
+        'el gate sigue decidiendo y repasa todo lo demás; quien sirve ese sistema de ficheros puede hacerlo esperar: mira '
+        'qué es y de quién (findmnt)',
+    '⚠ gate: a file system does not answer ({path}); the gate goes on deciding and looks at the rest':
+        '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
+    'the file system does not answer':
+        'el sistema de ficheros no contesta',
+    'served by a program (FUSE) or over the network: the gate does not go in':
+        'la sirve un programa (FUSE) o la red: el gate no entra',
+    '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
+        '⚠ gate: {n} sistemas de ficheros no contestan; hasta que lo haga uno, el gate no repasa ninguna marca',
+    '⚠ gate: {n} file systems do not answer; until one does, the gate looks after the marks of the disks of this machine only':
+        '⚠ gate: {n} sistemas de ficheros no contestan; hasta que lo haga uno, el gate solo repasa las marcas de los '
+        'discos de esta máquina',
+    '  ⚠ marks        nobody looks after them: several file systems do not answer (findmnt)':
+        '  ⚠ marcas       no se repasan: varios sistemas de ficheros no contestan (findmnt)',
+    '  ⚠ marks        only those of the disks of this machine: several file systems do not answer (findmnt)':
+        '  ⚠ marcas       solo las de los discos de esta máquina: varios sistemas de ficheros no contestan (findmnt)',
+    '{n} file systems do not answer and the gate looks after no marks: it goes on deciding with those it had':
+        '{n} sistemas de ficheros no contestan y el gate no repasa ninguna marca: sigue decidiendo con las que tenía',
+    '{n} file systems do not answer: until one does, the gate looks after the marks of the disks of this machine only':
+        '{n} sistemas de ficheros no contestan: hasta que lo haga uno, el gate solo repasa las marcas de los discos de esta '
+        'máquina',
+    'what is new in the temporary folders, the decoys and the data disks is without its mark; look at what does not answer and whose it is (findmnt; arx gate status)':
+        'lo nuevo de las carpetas temporales, los cebos y los discos de datos está sin su marca; mira qué no contesta y de '
+        'quién es (findmnt; arx gate status)',
     'thousands of directories of one account in a temporary folder is a signal by itself; look at what account {who} keeps there and what runs from it (arx gate log)':
         'miles de directorios de una cuenta en una carpeta temporal ya son una señal; mira qué guarda ahí la cuenta {who} '
         'y qué se ejecuta desde ahí (arx gate log)',
@@ -5841,7 +5871,7 @@ ES = {
     'more than {n} files: the rest is not in this version':
         'más de {n} ficheros: el resto no está en esta versión',
     'what the copies already take up could not be counted: no new version':
-        'no se pudo contar lo que ya ocupan las copias: sin versión nueva',
+        'lo que ya ocupan las copias no se pudo contar: sin versión nueva',
     "{n} folder(s) not walked (too many or unreadable): what is inside them is not in this version":
         "{n} carpeta(s) sin recorrer (demasiadas o ilegibles): lo que tienen dentro no está en esta versión",
     'the encryptor is still running: contain it first (arx authorize) or stop it':
@@ -6491,6 +6521,10 @@ ES = {
     ", after opening a bait file":
         ", después de abrir un fichero cebo",
     # rc8: cebos contra ransomware
+    "{exe} (pid {pid}) opened a bait file ({path}) and Arx could not see in time whether it was to write in it: stopped, as if it were":
+        "{exe} (pid {pid}) abrió un fichero cebo ({path}) y Arx no pudo ver a tiempo si era para escribir en él: parado, como si lo fuera",
+    "nothing legitimate writes into a hidden bait file Arx planted, and a process that does not let Arx see what it opened it for is not given the benefit of the doubt":
+        "nada legítimo escribe en un fichero cebo oculto que puso Arx, y a un proceso que no deja ver a Arx para qué lo abrió no se le concede la duda",
     "ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for writing ({path})":
         "ransomware parado antes de tocar un byte: {exe} (pid {pid}) intentó abrir para escribir un fichero cebo ({path})",
     "nothing legitimate writes into a hidden bait file Arx planted: this is what an encryptor walking your folders does, and it reached the bait first":
@@ -10349,6 +10383,9 @@ ES = {
         "mantiene la protección del gate durante una actualización del paquete (lo lanza el guardián)",
     "not checked: the gate does not answer (see the service check)":
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "send this report (arx doctor --json)": "envía este informe (arx doctor --json)",
+    "kernel brake: this kernel has the {h} hook but not what Arx reads from it ({what})":
+        "freno del núcleo: este núcleo tiene el gancho {h} pero no lo que Arx lee de él ({what})",
     "kernel brake: this kernel's BTF does not name {args}; it uses their usual place":
         "freno del núcleo: el BTF de este núcleo no nombra {args}; usa su sitio de siempre",
     "a folder or a file of a valuable tree leaves it only with a window of an Arx account: open it with  sudo arx "
@@ -11689,6 +11726,28 @@ ES = {
         "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state}): otro proceso guardaba el sitio de esos conjuntos cuando hizo el suyo; el gate lo vuelve a intentar solo",
     "look at who made the sets:  ls -l /sys/fs/bpf  and the critical about them in  journalctl -u arx":
         "mira quién hizo los conjuntos:  ls -l /sys/fs/bpf  y el crítico sobre ellos en  journalctl -u arx",
+    "not checked here (Linux only)":
+        "aquí no se comprueba (solo Linux)",
+    "the gate cannot tell who holds the other end of its connections ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused":
+        "el gate no puede saber quién tiene el otro extremo de sus conexiones ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega",
+    "it needs pidfd_getfd (kernel 5.6 or later) or unix_diag:  modprobe unix_diag  (with kernel.modules_disabled=1 it is loaded at the next boot: restart the server)":
+        "hace falta pidfd_getfd (núcleo 5.6 o posterior) o unix_diag:  modprobe unix_diag  (con kernel.modules_disabled=1 se carga en el arranque siguiente: reinicia el servidor)",
+    "the gate checks who holds the other end of its connections without unix_diag ({how}): it still works, with less certainty for the roles systemd gives":
+        "el gate comprueba quién tiene el otro extremo de sus conexiones sin unix_diag ({how}): sigue funcionando, con menos certeza para los papeles que da systemd",
+    "by naming its end":
+        "poniendo nombre a su extremo",
+    "⚠ gate: sock_diag of unix sockets answered in this boot and does not any more (someone unloaded unix_diag): the gate checks who is at the other end of its connections in another way; look at who did it":
+        "⚠ gate: sock_diag de los sockets unix contestó en este arranque y ya no (alguien descargó unix_diag): el gate comprueba de otra forma quién está al otro lado de sus conexiones; mira quién lo hizo",
+    "by the pidfd of the connection":
+        "por el pidfd de la conexión",
+    "load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it in modules-load.d)":
+        "cárgalo:  modprobe unix_diag  (con kernel.modules_disabled=1, en el arranque siguiente: Arx lo deja en modules-load.d)",
+    " (read-only: kernel.yama.ptrace_scope=3)":
+        " (de solo lectura: kernel.yama.ptrace_scope=3)",
+    "⚠ gate: it cannot tell who holds the other end of a connection ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused until it can. Way out: restart the server (see arx doctor)":
+        "⚠ gate: no puede saber quién tiene el otro extremo de una conexión ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega hasta que pueda. Salida: reiniciar el servidor (mira arx doctor)",
+    "who is at the other end of each connection of the gate is checked":
+        "se comprueba quién está al otro lado de cada conexión del gate",
     "the accounts' code secrets are guarded in the kernel only while the gate runs ({state})":
         "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state})",
     "mount bpffs at /sys/fs/bpf to keep them guarded when it stops":
