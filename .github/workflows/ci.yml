@@ -224,9 +224,12 @@ jobs:
 
   # Lo que solo se prueba como root, contra el núcleo de verdad: lo que .github/skips/test.txt dice que «corre en el
   # trabajo root». Como root en el runner, lo que no necesita el LSM bpf (nft, NFLOG, el congelador de cgroups,
-  # fanotify, la unidad del gate); lo que sí, en una VM Debian 13 con KVM y el núcleo al día (scripts/ci-root-vm.sh): el
-  # runner no se reinicia y su lsm= no es nuestro. Con /usr/bin/python3 (de root, en un directorio del sistema), no el
-  # de setup-python. Si se salta algo que no está en .github/skips/root.txt, falla.
+  # fanotify, la unidad del gate); lo que sí, en una VM Debian 13 con KVM (scripts/ci-root-vm.sh).
+  # El runner (ubuntu-26.04) ya trae bpf en lsm= (lockdown,capability,landlock,yama,apparmor,bpf,ima,evm). La VM no está
+  # por el lsm=: es para probar con el núcleo de Debian al día (6.12.122, con lockdown,capability,landlock,yama,apparmor,
+  # tomoyo,bpf,ipe,ima,evm), donde el verificador y las listas de punteros que puede dar por nulos son los de esa rama
+  # estable. Con /usr/bin/python3 (de root, en un directorio del sistema), no el de setup-python. Si se salta algo que no
+  # está en .github/skips/root.txt, falla.
   # Sin esperar al trabajo test: lo que dice uno no tapa lo que diría el otro (son pruebas distintas)
   root:
     if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
@@ -253,10 +256,10 @@ jobs:
           echo
           sudo env ARX_TESTS_AS_ROOT=1 ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
             /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
-      - name: As root in a Debian 13 VM (bpf in lsm=)
+      - name: As root in a Debian 13 VM (its current kernel)
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
-          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en su VM con bpf en lsm=$/\1/p' .github/skips/test.txt)
+          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)$/\1/p' .github/skips/test.txt)
           [ "${#ids[@]}" -gt 0 ]   # testigo: la lista dice qué corre aquí
           k=()
           for i in "${ids[@]}"; do k+=(-k "$i"); done

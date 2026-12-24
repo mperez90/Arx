@@ -28,9 +28,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 import test_0112_crear_en_el_nucleo as made  # noqa: E402
-from arx import config  # noqa: E402
+from arx import cgroupfs, config  # noqa: E402
 from arx.modules import (bindtrace, bpflsm, kbrake, kguard, kshield, modguard, ownmark, piprun, readerlog,  # noqa: E402
-                         smbprobe, webopen)
+                         smbprobe, sysctlguard, webopen)
 
 PINS = "/sys/fs/bpf/arx-load-test"
 LOG_SHOWN = 6000                     # del registro del verificador, lo último: ahí está el motivo
@@ -49,6 +49,7 @@ COVERED = {
     ("modules/bindtrace.py", "BindTrace"): "test_bind_trace",
     ("modules/readerlog.py", "ReaderLog"): "test_reader_log",
     ("modules/ownmark.py", "Grants"): "test_own_mark",
+    ("modules/sysctlguard.py", "SysctlGuard"): "test_sysctl_guard",
     ("modules/webopen.py", "start"): "test_web_open",
     ("modules/piprun.py", "start"): "test_pip_run",
     ("modules/smbprobe.py", "_attach"): "test_smb_probe",
@@ -119,11 +120,11 @@ class Watch:
             return got
         return load
 
-    def attaching(self, real):
-        def hook(prog_fd, *args):
-            one = self.by_fd.get(prog_fd)
+    def attaching(self, real, at: int = 0):
+        def hook(*args):
+            one = self.by_fd.get(args[at])
             try:
-                link = real(prog_fd, *args)
+                link = real(*args)
             except OSError as e:
                 if one is not None:
                     one.error = e
@@ -138,7 +139,8 @@ class Watch:
         with contextlib.ExitStack() as st:
             # (_raw_load pide por prog_load)
             for mod, name, how in ((bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
-                                   (kshield, "_raw_attach", self.attaching), (ownmark, "_link", self.attaching)):
+                                   (kshield, "_raw_attach", self.attaching), (ownmark, "_link", self.attaching),
+                                   (sysctlguard, "attach", lambda real: self.attaching(real, at=1))):
                 st.enter_context(mock.patch.object(mod, name, how(getattr(mod, name))))
             yield self
 
@@ -342,9 +344,14 @@ class EveryProgram(unittest.TestCase):
         return thing
 
     def test_enforcer(self):
-        with self.every("arx_gate_tmpfs"):
-            en = self.closing(bpflsm.Enforcer())
-            self.assertEqual(en.walk_mode, "loop")
+        """La subida por las carpetas, en el bucle más hondo que se pide; y con lo que mira de más en un disco btrfs, lo
+        tenga este núcleo dentro o en un módulo (lo lee con probe_read_kernel: al verificador le da igual dónde esté)."""
+        here = bpflsm.offsets
+        for btrfs in (None, {"btrfs_vfs_inode": 376, "btrfs_root": 0, "btrfs_anon_dev": 864}):
+            with self.subTest(btrfs=bool(btrfs)), self.every("arx_gate_tmpfs"), \
+                    mock.patch.object(bpflsm, "offsets", lambda btf, x=btrfs: {**here(btf), "btrfs": x}):
+                en = self.closing(bpflsm.Enforcer())
+                self.assertEqual((en.walk_mode, en.walk_depth), ("loop", bpflsm.zone_depths(en.off, en.zsub_fd)[0]))
 
     def test_self_guard(self):
         want = ["arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm", "arx_self_tpmw",
@@ -429,6 +436,23 @@ class EveryProgram(unittest.TestCase):
         self.addCleanup(os.rmdir, cg)
         with self.every(*(n.decode() for n in ownmark.NAMES.values())):
             self.closing(ownmark.Grants(cg, 0x41525800))
+
+    def test_sysctl_guard(self):
+        """En un cgroup vacío (decide sobre lo que haya en él): con sus propios mapas y después con los de un conjunto."""
+        cg = tempfile.mkdtemp(prefix="arx-load-", dir="/sys/fs/cgroup")
+        self.addCleanup(os.rmdir, cg)
+        root = cgroupfs.Root(cg, magic=None)
+        self.addCleanup(root.close)
+        sec = self.closing(bpflsm.SecretGuard.create((os.getpid(), kshield.start_ticks(os.getpid())), pin=False))
+        g = sysctlguard.SysctlGuard(root=lambda: root)
+        self.addCleanup(g.leave)
+        with self.every("arx_sysctl", "arx_sysctl", "arx_reference") as w:
+            g.round()
+            self.assertEqual((g.state, g.why), ("on", None))
+            g.round(True, sec)
+            self.assertEqual((g.state, g.why, g.sec is sec, g._known is sec), ("on", None, True, True))
+            for a in w.asked:                # el de referencia solo se carga: se mira cómo queda
+                a.attached |= a.name == "arx_reference"
 
     def test_web_open(self):
         with mock.patch.dict(webopen._state), self.every("arx_web_open"):

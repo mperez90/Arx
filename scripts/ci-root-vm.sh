@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pruebas como root en una VM con el LSM bpf activo, con KVM, dentro del runner de la CI: el sistema de la imagen que se
+# Pruebas como root en una VM con KVM y el LSM bpf activo, dentro del runner de la CI: el sistema de la imagen que se
 # pide, con el núcleo al día (el último de sus repositorios, tras reiniciar). Lo usan el trabajo «root» (la lista entera,
 # en Debian 13) y el flujo de núcleos (kernels.yml: cada programa que Arx carga en el núcleo, en cada imagen).
 #
