@@ -2986,11 +2986,15 @@ def _verifier_only(cfg: dict | None) -> int:
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
     config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
+    from arx.modules import gatesign
+    keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
+        keeper.signer.close()
         keeper.abandon()
         return _gate_taken(keeper.taken_by)
     keeper.start_follow()
     keeper.sync()
+    keeper.signer.note_held()
     limits_stop = threading.Event()
     _limits_watch(keeper, limits_stop)
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
@@ -3266,11 +3270,10 @@ def run_service(cfg: dict | None = None) -> int:
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
             and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
-        if keeps_verifier():
-            return _verifier_only(cfg)
+        # 0.1.2 (gatesign): aunque lo demás esté apagado, el gate sigue: tiene las llaves que firman lo que Arx dice
+        # de sí mismo (los latidos al testigo, el registro sellado, la red de Arx)
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     _barriers()
     g = Gate(cfg, mode)
@@ -3288,10 +3291,7 @@ def run_service(cfg: dict | None = None) -> int:
                 print(tr("⚠ gate: its state could not be written (another Arx process holds it)"), flush=True)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
-        if keeps_verifier():
-            return _verifier_only(cfg)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
     keeper = None
     writer = _Writer(g)
     reload_trouble = _Trouble()
@@ -3305,6 +3305,8 @@ def run_service(cfg: dict | None = None) -> int:
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
         config.set_in_force(getattr(keeper, "in_force_here", None))   # en el gate, lo en vigor: lo que él tiene avalado
+        from arx.modules import gatesign
+        keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
@@ -3324,11 +3326,13 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.authored = g.authorship.lookup
         if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
             other, g.keeper = keeper.taken_by, None
+            keeper.signer.close()
             keeper.abandon()
             keeper = None          # lo suyo no se cierra al salir: el estado y el conjunto son del otro gate
             return _gate_taken(other)
         keeper.start_follow()
         keeper.sync()
+        keeper.signer.note_held()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
         _begin_week(g)
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
