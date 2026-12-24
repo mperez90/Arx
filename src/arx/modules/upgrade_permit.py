@@ -348,14 +348,17 @@ def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
 
 
 def check(what: str, to: str | None = None, now: float | None = None,
-          background: bool = False, path: str | None = None, ask=None) -> tuple[bool, str]:
+          background: bool = False, path: str | None = None, ask=None, quiet: bool = False) -> tuple[bool, str]:
     """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
     se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D).
 
     `background` (el CLI `--check`, lo que llaman dpkg-guard y los scripts del paquete): el aviso sale aparte y la
     decisión vuelve enseguida. Revisión 0.1.2, S-H3: el aviso iba antes del «negado», con 20 s de presupuesto, y el
     paquete da 20 s a toda la consulta; con un webhook que acepta y no contesta (o un DNS lento, o la salida retenida),
-    el tope se agotaba y el «no contesta» dejaba bajar de versión sin permiso."""
+    el tope se agotaba y el «no contesta» dejaba bajar de versión sin permiso.
+
+    `quiet`: la misma pregunta otra vez (el guardián o el vigía del DNS, que vuelven a decidir cada segundo mientras
+    systemd espera a que paren): la negativa ya se apuntó y se avisó la primera vez; ahora solo se decide."""
     from arx import accounts
     try:
         if what == "upgrade":
@@ -377,9 +380,9 @@ def check(what: str, to: str | None = None, now: float | None = None,
                 _say("🚨 Arx: " + detail + ".", background)
                 if not accounts.governed():
                     return _root_permit(to, now, background)
-                return _check("downgrade", to, now, background, unsigned=True, ask=ask)
+                return _check("downgrade", to, now, background, unsigned=True, ask=ask, quiet=quiet)
             what = "downgrade"
-        return _check(what, to, now, background, ask=ask)
+        return _check(what, to, now, background, ask=ask, quiet=quiet)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
 
@@ -419,7 +422,7 @@ def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
 
 
 def _check(what: str, to: str | None, now: float | None, background: bool = False,
-           unsigned: bool = False, ask=None) -> tuple[bool, str]:
+           unsigned: bool = False, ask=None, quiet: bool = False) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     if what == "downgrade" and refused_here():
@@ -451,8 +454,9 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
               if unsigned else tr("someone tried to install Arx {to} again without a permit", to=to)
               if to and same_version(to, __version__) else tr("someone tried to take Arx back to {to} without a permit",
                                                               to=to))
-    _record("upgrade_refused", "high", detail, what=what, to=to)
-    _say("🚨 Arx: " + detail + ".", background)
+    if not quiet:
+        _record("upgrade_refused", "high", detail, what=what, to=to)
+        _say("🚨 Arx: " + detail + ".", background)
     from arx import accounts
     if accounts.gate_silent():
         return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: fix it "

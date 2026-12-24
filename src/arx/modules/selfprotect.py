@@ -72,7 +72,8 @@ LIMIT_MIN = {
     "arx-gate.service": {"MemoryHigh": GATE_MEMORY_MIN, "MemoryMax": GATE_MEMORY_MIN, "MemorySwapMax": 0,
                          "TasksMax": 40},
     "arx.service": {"MemoryHigh": 256 << 20, "MemoryMax": 384 << 20, "MemorySwapMax": 0, "TasksMax": 128},
-    "arx-dnsearly.service": {"MemoryHigh": 96 << 20, "MemoryMax": 96 << 20, "MemorySwapMax": 0, "TasksMax": 8},
+    # el vigía del DNS, dos a la vez mientras uno le pasa el relevo al otro (el nuevo arranca antes de que el viejo se vaya)
+    "arx-dnsearly.service": {"MemoryHigh": 96 << 20, "MemoryMax": 192 << 20, "MemorySwapMax": 0, "TasksMax": 8},
 }
 LIMITS_USE_MARGIN = 1.25  # un tope nunca por debajo de lo que la unidad ocupa ahora, con este margen
 LIMITS_WINDOW_S = 30      # lo que dura, como mucho, la ventana para que systemd aplique los topes aceptados
@@ -1553,6 +1554,74 @@ def _arx_argv(pid: int) -> list[str] | None:
     if not os.path.basename(exe).startswith("python"):
         return None
     return argv if arxprog.arx_args(argv) is not None else None
+
+
+CAP_SYS_PTRACE = 19
+
+
+def _capless(status: str = "/proc/self/status") -> bool:
+    """¿Corre este proceso sin CAP_SYS_PTRACE (el vigía del DNS: solo CAP_NET_ADMIN)? Sin ella, el núcleo no le deja leer
+    el ejecutable, la memoria ni los descriptores de un proceso con más capacidades que él o que no se deja volcar (el
+    gate, el guardián, otro vigía): solo lo que cualquiera ve (su orden, su padre y su nacimiento, su cgroup)."""
+    try:
+        with open(status, encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    return not (int(line.split()[1], 16) >> CAP_SYS_PTRACE) & 1
+    except (OSError, ValueError, IndexError):
+        return False
+    return False
+
+
+def _exe_hidden(pid: int) -> bool:
+    """¿El núcleo no deja leer el ejecutable de ese proceso a este (EACCES/EPERM: no se deja volcar, o tiene capacidades
+    que este no tiene)? Uno que se deja leer se juzga por su ejecutable, como siempre."""
+    try:
+        os.readlink(f"/proc/{int(pid)}/exe")
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _cmdline_argv(pid: int) -> list[str] | None:
+    """Los argumentos de /proc/<pid>/cmdline, si son los del programa de Arx (un intérprete de Python que corre arx):
+    lo que puede comprobar quien no lee el ejecutable de otro (_capless, _exe_hidden). None si no, o si su ejecutable sí
+    se lee (entonces vale lo que dice _arx_argv)."""
+    if not _exe_hidden(pid):
+        return _arx_argv(pid)
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):
+        return None
+    argv = [a.decode("utf-8", "replace") for a in raw.removesuffix(b"\0").split(b"\0")] if raw else []
+    if not argv or not os.path.basename(argv[0]).startswith("python"):
+        return None
+    return argv if arxprog.arx_args(argv) is not None else None
+
+
+def capless_main_pid(unit: str) -> int | None:
+    """El proceso principal de la unidad, para quien no puede comprobarlo entero (_capless): el que systemd tiene por
+    principal (MAINPID solo lo cambia el propio proceso principal, NotifyAccess=main), en el cgroup que systemd le dio a la
+    unidad, con la orden de esa unidad, hijo de pid 1 y nacido con este arranque de la unidad. None si algo no cuadra."""
+    claimed = _systemd_main(unit)
+    if not claimed:
+        return None
+    st = _stat(claimed)
+    if not st or st[0] != 1:
+        return None
+    cg = _proc_cgroup(claimed)
+    said = systemd_unit_cgroup(unit)
+    if not cg or not said or cg != said or cg not in (_unit_cgroup(unit), _unit_cgroup(unit, LEGACY_CGROUP)):
+        return None
+    if not arxprog.runs_unit(_cmdline_argv(claimed), unit):
+        return None
+    began, _active, _kind = _unit_times(unit)
+    if began is not None and st[1] / _clk_tck() < began - LAUNCH_SLACK_S + _suspended():
+        return None                                  # de antes de este arranque de la unidad
+    return claimed
 
 
 def _said_channel(req: dict) -> str:
@@ -10304,6 +10373,8 @@ class Keeper:
         if p and what == "downgrade" and not (to and p.get("to") and up.same_version(p["to"], str(to))):
             p = None
         out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
+        if p and p.get("used_at") and not (p.get("used_by") or {}).get("via_pid"):
+            self._permit_bind(p, pid)   # B1: usado por el guardián; su transacción, por quien pregunta desde ella
         if p and not p.get("used_at") and self._permit_counts(p, pid, out["permit"]):
             p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
             # W2: la bajada o la retirada se está haciendo con permiso; otra versión (o ninguna) puede cambiar lo
@@ -10320,6 +10391,12 @@ class Keeper:
         by = {"pid": pid, "comm": _comm(pid) if pid else None}
         if pid is not None and (pid == os.getpid() or is_service(pid)):
             by["via"] = "arx"
+            # B1: el guardián lo usa al pararse por una transacción del paquete: queda atado a ESA transacción (su gestor,
+            # por pid y nacimiento), la que el vigía del DNS pregunta después si sigue (live_permitted_transaction)
+            mgr = package_manager()
+            st = _stat(mgr) if mgr else None
+            if st:
+                by["via_pid"], by["via_born"] = mgr, st[1]
         elif (via := up.asking_manager(pid)) is not None:
             by["via"], by["via_pid"] = via
             st = _stat(via[1]) if isinstance(via[1], int) else None
@@ -10336,6 +10413,15 @@ class Keeper:
             self._event("self_permit_asked", account=p.get("by"), what=p.get("what"), to=p.get("to"), peer=pid,
                         comm=by["comm"])
         return False
+
+    def _permit_bind(self, p: dict, pid) -> None:
+        """Un permiso que se apuntó como usado sin su transacción (lo usó el guardián sin gestor a la vista): la de quien
+        pregunta ahora desde un gestor de paquetes de verdad (asking_manager), sin volver a avisar."""
+        from arx.modules import upgrade_permit as up
+        via = up.asking_manager(pid) if pid is not None else None
+        st = _stat(via[1]) if via is not None and isinstance(via[1], int) else None
+        if st:
+            p["used_by"] = {**(p.get("used_by") or {}), "via_pid": via[1], "via_born": st[1]}
 
     def _trust(self, req: dict, pid) -> dict:
         """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
@@ -11564,6 +11650,10 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
             return None
         # del relevo, lo mismo: todo lo que no necesita su socket, antes (rev-gatepin9); dentro, solo el reto
         gate = relay_checked() if relay else _main_pid("arx-gate.service")
+        if gate is None and not relay and _capless():
+            # el vigía del DNS no puede leer el programa del gate (no se deja volcar y tiene más capacidades que él): lo
+            # que sí puede comprobar, que es el proceso principal que systemd tiene en el cgroup del gate
+            gate = capless_main_pid("arx-gate.service")
         if gate is None:
             return None
         try:
@@ -12823,6 +12913,7 @@ class StopPolicy:
         self._pending = False     # un SIGTERM apuntado por el manejador, por decidir (el hilo o `poll`)
         self._take = threading.Lock()          # tomar lo apuntado: una sola vez, lo decida quien lo decida (R2)
         self._wake: tuple[int, int] | None = None   # la tubería que despierta al hilo que decide (install)
+        self._rechecking = False   # volviendo a decidir tras negar (_watch): la negativa ya se dijo, no se repite
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
@@ -12893,24 +12984,26 @@ class StopPolicy:
         protect unlock). Revisión 0.1.2 (01-H3): una transacción de paquetes que no instala ninguna versión de Arx lo
         está QUITANDO, y eso pide el permiso «remove» (antes solo se miraba el de bajar de versión: borrando dos
         ficheros de /etc/arx, `apt remove arx` paraba al guardián sin cuenta)."""
+        quiet = bool(getattr(self, "_rechecking", False))
         try:
             from arx.modules import upgrade_permit as up
             targets = up.transaction_packages(strict=True)
             if not targets:
-                ok, why = up.check("remove", ask=self._ask(), background=background)
+                ok, why = up.check("remove", ask=self._ask(), background=background, quiet=quiet)
                 if not ok:
                     return why
             from arx import __version__
             for path, v in targets:
                 if up.is_downgrade(v) or up.same_version(v, __version__):
                     # la misma versión que la instalada, como una bajada: con el permiso de una cuenta (o la ventana)
-                    ok, why = up.check("downgrade", v, ask=self._ask(), background=background)
+                    ok, why = up.check("downgrade", v, ask=self._ask(), background=background, quiet=quiet)
                 else:
                     # 0.1.2 · lim-confianza (L3-5): una versión mayor solo aparta al guardián si es un paquete que
                     # firmó el mantenedor (relsig); un paquete fabricado con una versión alta ya no basta. Revisión
                     # gatepin N4: `path` es la copia de una sola lectura del paquete (la misma de la que sale el
                     # resumen del programa que el relevo espera)
-                    ok, why = up.check("upgrade", v, path=path, ask=self._ask(), background=background)
+                    ok, why = up.check("upgrade", v, path=path, ask=self._ask(), background=background,
+                                       quiet=quiet)
                 if not ok:
                     return why
         except Exception as e:  # noqa: BLE001
@@ -13041,7 +13134,11 @@ class StopPolicy:
         unit = self.unit or own_unit()
         end = time.monotonic() + STOP_RECHECK_MAX_S
         while time.monotonic() < end and not self._woken(STOP_RECHECK_S):
-            why = self.decide()
+            self._rechecking = True
+            try:
+                why = self.decide()
+            finally:
+                self._rechecking = False
             if why:
                 self.leave(why)
                 return True
