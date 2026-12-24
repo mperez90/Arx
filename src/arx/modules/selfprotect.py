@@ -12277,6 +12277,8 @@ def run(args) -> int:
             return 1
         print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
                  "itself; to close it now:  arx protect lock", m=minutes))
+        print(tr("  Restarting the gate (systemctl restart arx-gate) closes it: the gate that starts does not inherit "
+                 "it."))
         if r.get("session"):
             print(tr("  The scripts you write from this session while it is open, where your services keep theirs, "
                      "count as yours: a service that runs them is not stopped."))
