@@ -75,6 +75,7 @@ class FakeProcs:
                 mock.patch.object(selfprotect, "_clk_tck", lambda: TCK),
                 mock.patch.object(selfprotect, "_suspended", lambda: 0.0),
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.cgroup.get(pid)),
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"),
                 mock.patch.object(selfprotect, "_age", lambda pid: self.age.get(pid, 3600.0)),
                 mock.patch.object(selfprotect, "_threads", lambda pid: self.threads.get(pid, 1)),
                 mock.patch.object(selfprotect, "_comm", lambda pid: self.comm.get(pid)),

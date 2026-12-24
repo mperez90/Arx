@@ -17,6 +17,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
+from arx.modules import cutchain  # noqa: E402
 from test_nft_budget import STEP, FakeNft, _R, _Sweeps  # noqa: E402
 
 OLD_SEEN = ('meta oifname != lo ct state new ct direction original meta l4proto {{ tcp, udp }} meta nfproto {nf} '
@@ -85,7 +86,16 @@ class PortsFakeNft(FakeNft):
                 parts = line.split()
                 if parts[1:2] == ["rule"] and parts[0] in ("insert", "add") and len(parts) > 5 and parts[4] == "output":
                     first = self.handles[0] if parts[0] == "insert" and self.handles else None
+                    if parts[5] == "position":
+                        first, parts = int(parts[6]), parts[:5] + parts[7:]
                     self.add_rule(" ".join(parts[5:]), before=first)
+                elif parts[:2] == ["delete", "rule"] and parts[4] == "output":
+                    i = self.handles.index(int(parts[6]))
+                    del self.chains["output"][i], self.handles[i]
+                elif parts[:2] in (["add", "chain"], ["flush", "chain"]):
+                    self.chains[parts[4]] = [] if parts[0] == "flush" else self.chains.get(parts[4], [])
+                elif parts[:2] == ["add", "rule"]:
+                    self.chains[parts[4]].append(" ".join(parts[5:]))
             return _R(0, "")
         if args[:4] == ["-a", "list", "chain", "inet"]:
             self.calls.append(argv)
@@ -154,6 +164,15 @@ class _Ports(_Sweeps):
         return f"{who} . {proto} . {port} timeout 1d expires 23h"
 
 
+    def nothing_cuts_before_learning(self):
+        """Lo que aprende está en `output`, y el corte en `cut`, que va detrás."""
+        for fam in ("4", "6"):
+            self.assertTrue(self.fake.seen_rules(fam) and self.fake.ports_rules(fam))
+        self.assertEqual([r for r in self.fake.chains["output"] if r.endswith("drop") and "@watched2" in r], [])
+        self.assertTrue([r for r in self.fake.chains["cut"] if " drop " in r])
+        self.assertGreater(cutchain.PRIORITY, 0)
+
+
 class StructureTests(_Ports):
 
     def test_a_fresh_host_gets_the_ports_sets_and_rules_and_no_rule_without_the_exclusion(self):
@@ -183,9 +202,12 @@ class StructureTests(_Ports):
 
     def test_nothing_else_about_ok_denied_novel_watched_changes(self):
         self.sweep(0)
-        out = " ".join(self.fake.chains["output"])
-        for needle in ("@ok4", "@denied4", "@novel4", "@watched2", "@watched_obs"):
+        out, cut = " ".join(self.fake.chains["output"]), " ".join(self.fake.chains["cut"])
+        for needle in ("@ok4", "@novel4", "@watched2", "@watched_obs"):
             self.assertIn(needle, out)
+        for needle in ("@ok4", "@denied4", "@watched2"):
+            self.assertIn(needle, cut)
+        self.assertNotIn("@watched_obs", cut)                                  # «observar» no corta
 
 
 class OldRuleReplacementTests(_Ports):
@@ -215,17 +237,44 @@ class OldRuleReplacementTests(_Ports):
 
     def test_the_new_rules_keep_the_old_ones_place_before_the_drop(self):
         self.sweep(0)
-        out = self.fake.chains["output"]
-        for fam in ("4", "6"):
-            deny = next(i for i, r in enumerate(out) if f"@denied{fam}" in r)
-            for r in self.fake.seen_rules(fam) + self.fake.ports_rules(fam):
-                self.assertLess(out.index(r), deny)  # antes del corte de su familia, como la regla de antes
+        self.nothing_cuts_before_learning()
+
+    def test_the_cut_does_not_share_a_rule_with_what_notes_it(self):
+        """Se anota con un límite por servicio; se corta siempre."""
+        tail = f' comment "{cutchain.tag()}"'
+
+        def check():
+            self.assertTrue(all(r.endswith(tail) for r in self.fake.chains["cut"]))
+            cut = [r.removesuffix(tail) for r in self.fake.chains["cut"] if "level 2 @watched2" in r]
+            for fam in ("4", "6"):
+                mine = [r for r in cut if f"@ok{fam}" in r]
+                self.assertEqual([r.endswith("drop") for r in mine], [False, False, True], mine)
+                self.assertIn(f"add @denied{fam}", mine[0])
+                self.assertIn("limit rate 20/minute burst 200 packets", mine[0])
+                self.assertIn('counter name "cap_denied"', mine[1])
+                self.assertNotIn("@denied", mine[2])
+                self.assertNotIn("limit", mine[2])
+        self.sweep(0)              # una instalación de antes, con las dos cosas en una regla
+        check()
+        self.sweep(self.p.SETUP_EVERY_S + STEP)
+        check()
+
+    def test_the_cut_never_stops_while_its_rules_change(self):
+        scripts = []
+        run = self.fake.run
+        self.p.subprocess.run = lambda argv, **kw: scripts.append(kw.get("input") or "") or run(argv, **kw)
+        self.sweep(0)
+        (text,) = [t for t in scripts if "delete rule inet arx output handle" in t]     # todo en una transacción
+        self.assertEqual(text.count("delete rule"), 2)
+        for block in ("4", "6"):
+            self.assertLess(text.index(f"!= @ok{block} drop"), text.index("delete rule"))
 
     def test_only_arx_s_own_rule_is_deleted(self):
         self.fake.add_rule("tcp dport 9999 accept # una regla ajena en la misma cadena")
         self.sweep(0)
         self.assertIn("tcp dport 9999 accept # una regla ajena en la misma cadena", self.fake.chains["output"])
-        self.assertEqual(sum(1 for r in self.fake.chains["output"] if "@denied" in r), 2)  # las de corte siguen
+        self.assertEqual([r for r in self.fake.chains["output"] if "@watched2" in r and "prefix" not in r], [])
+        self.assertEqual(sum(" drop " in r for r in self.fake.chains["cut"]), 4 * len(cutchain.LEVELS))
 
     def test_it_is_idempotent_nothing_more_happens_in_later_sweeps(self):
         self.sweep(0)
@@ -516,8 +565,11 @@ class SeenTimeoutTests(_Ports):
         text = " ".join(" ".join(c) for c in self.fake.calls if c[:5] == ["nft", "add", "set", "inet", "arx"])
         self.assertIn("timeout 1d; size 65535;", text)                                 # seen/denied/seenp: el del set, intacto
         out = " ".join(self.fake.chains["output"])
-        self.assertNotIn("timeout 1h", " ".join(r for r in self.fake.chains["output"] if "@denied" in r or "@novel" in r))
-        self.assertIn("@denied4", out)
+        cut = " ".join(self.fake.chains["cut"])
+        self.assertNotIn("timeout 1h", " ".join(r for r in self.fake.chains["output"] if "@novel" in r) + cut)
+        self.assertIn("@novel4", out)
+        self.assertIn("@denied4", cut)
+        self.assertIn(f"timeout 1d; size {cutchain.DENIED_SIZE};", cutchain.text())
 
     def test_the_previous_rules_are_replaced_once_and_what_was_learned_is_kept(self):
         self.previous_install()
@@ -548,11 +600,7 @@ class SeenTimeoutTests(_Ports):
     def test_the_new_rules_keep_the_place_of_the_old_ones_before_the_cut(self):
         self.previous_install()
         self.sweep(0)
-        out = self.fake.chains["output"]
-        for fam in ("4", "6"):
-            deny = next(i for i, r in enumerate(out) if f"@denied{fam}" in r)
-            for r in self.fake.seen_rules(fam) + self.fake.ports_rules(fam):
-                self.assertLess(out.index(r), deny)
+        self.nothing_cuts_before_learning()
 
     def test_it_is_idempotent(self):
         self.previous_install()

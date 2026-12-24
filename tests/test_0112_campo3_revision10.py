@@ -437,13 +437,13 @@ class BreakpointsWhereRegistered(unittest.TestCase):
         st = os.stat(os.path.join(d, "map_files", "r"))
         return lo, page, (st.st_dev, st.st_ino)
 
-    def check(self, arch, lo, page, sites=(), entries=None, zone=0):
+    def check(self, arch, lo, page, sites=(), entries=None, zone=0, odd=None):
         entries = {s[2] for s in sites} if entries is None else entries
         with mock.patch.object(smbprobe, "PROC", os.path.join(self.tmp, "proc")), \
                 mock.patch.object(smbprobe.platform, "machine", lambda: arch), \
                 mock.patch.object(uprobes, "entry_points", lambda path, key: frozenset(entries)), \
                 mock.patch.object(uprobes, "registered", lambda dev, ino, off, now=None: (dev, ino, off) in sites):
-            return smbprobe.only_breakpoints(100, "r", lo, page, zone)
+            return smbprobe.only_breakpoints(100, "r", lo, page, zone, odd=odd)
 
     def test_5_x86_a_cc_in_the_middle_of_an_instruction_is_rewritten_code(self):
         for orig, new, at in ((b"\x74\x05", b"\x74\xcc", 65),                      # je +5 → je -52
@@ -458,6 +458,19 @@ class BreakpointsWhereRegistered(unittest.TestCase):
         lo, page, key = self.fake(b"\x8b\x45\xec", b"\x8b\x45\xcc")
         self.assertFalse(self.check("x86_64", lo, page, {(*key, 66)}, entries={64}))   # registrado, en medio
         self.assertTrue(self.check("x86_64", lo, page, {(*key, 66)}, entries={64, 66}))
+
+    def test_b2_a_registered_uprobe_in_the_middle_of_a_function_is_given_by_its_offset(self):
+        lo, page, key = self.fake(b"\x8b\x45\xec", b"\x8b\x45\xcc")
+        odd: list = []
+        self.assertFalse(self.check("x86_64", lo, page, {(*key, 66)}, entries={64}, odd=odd))
+        self.assertEqual(odd, [66])                                            # registrado, en medio: dónde
+        odd = []
+        self.assertFalse(self.check("x86_64", lo, page, set(), entries={64}, odd=odd))
+        self.assertEqual(odd, [])                                              # sin uprobe: código reescrito
+        lo, page, key = self.fake(b"\x8b\x45\xec\x90\x90", b"\x8b\x45\xcc\x90\x31")
+        odd = []
+        self.assertFalse(self.check("x86_64", lo, page, {(*key, 66)}, entries={64}, odd=odd))
+        self.assertEqual(odd, [])                                              # y además otro byte: reescrito
 
     def test_a12_the_site_is_the_offset_in_the_file_also_for_a_zone_that_does_not_start_at_0(self):
         zone = 0x3000
@@ -591,6 +604,60 @@ class TouchedSurviveARestart(MainAdmission):
     def setUp(self):
         super().setUp()
         smbprobe._live.update(tainted=9, record_marks=None)
+        from arx import tpmseal
+        for d in (tpmseal._keys, tpmseal._fresh):
+            d.pop(smbprobe.RECORD_SEAL, None)
+        self.addCleanup(lambda: [d.pop(smbprobe.RECORD_SEAL, None) for d in (tpmseal._keys, tpmseal._fresh)])
+
+    def restore(self):
+        smbprobe._live.pop("record_lost", None)
+        with mock.patch.object(smbprobe, "_start", lambda pid: {100: "5"}.get(pid)), \
+                mock.patch("arx.modules.bpflsm.map_update", lambda fd, k, v: None):
+            smbprobe._restore_record()
+        return bool(smbprobe._live.get("record_lost"))
+
+    def test_b1_the_summary_is_sealed_and_a_rewritten_one_is_caught(self):
+        """rev-deteccion2 (bajo 1): quien borra una marca del registro de /run y rehace el resumen (su sha256) no
+        pasa: el resumen lleva un MAC con la llave sellada al TPM."""
+        smbprobe._save_record([[100, 5, 4242, 50, 2, "gdb"], [101, 6, 4242, 50, 2, "gdb"]])
+        told = smbprobe.status()["touched_record"]
+        self.assertTrue(told["tpm"]["mac"])
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "state", f"{smbprobe.RECORD_SEAL}.tpmkey")))
+        self.assertFalse(self.restore())                                       # tal cual: bien
+        marks = [[101, 6, 4242, 50, 2, "gdb"]]                                 # una marca borrada…
+        smbprobe.config.write_json(smbprobe._record_path(), {"boot": smbprobe._boot_id(), "marks": marks})
+        st = smbprobe.status()
+        st["touched_record"] = {**told, "n": 1, "sha": smbprobe._record_digest(marks)}   # …y el resumen rehecho
+        smbprobe.config.write_json(smbprobe.config.state_dir() / smbprobe.STATE, st)
+        self.assertTrue(self.restore())
+        st["touched_record"] = {"boot": smbprobe._boot_id(), "n": 1, "sha": smbprobe._record_digest(marks)}
+        smbprobe.config.write_json(smbprobe.config.state_dir() / smbprobe.STATE, st)   # o sin el sello
+        self.assertTrue(self.restore())
+
+    def test_b1_a_summary_from_before_the_seal_still_counts_as_before(self):
+        marks = [[100, 5, 4242, 50, 2, "gdb"]]
+        smbprobe._record_path().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        smbprobe.config.write_json(smbprobe._record_path(), {"boot": smbprobe._boot_id(), "marks": marks})
+        st = {"touched_record": {"boot": smbprobe._boot_id(), "n": 1, "sha": smbprobe._record_digest(marks)}}
+        smbprobe.config.write_json(smbprobe.config.state_dir() / smbprobe.STATE, st)   # de la versión anterior
+        self.assertFalse(self.restore())
+        smbprobe.config.write_json(smbprobe._record_path(), {"boot": smbprobe._boot_id(), "marks": []})
+        self.assertTrue(self.restore())                                        # y sigue diciendo si no casa
+
+    def test_b1_a_summary_that_cannot_be_opened_counts_in_this_boot_and_not_after_a_reboot(self):
+        marks = [[100, 5, 4242, 50, 2, "gdb"]]
+        smbprobe._save_record(marks)
+        sha = smbprobe._record_digest(marks)
+        for verdict in ("key_lost", "unavailable"):   # lo que dice el resumen casaría: sin poder abrirlo, no vale
+            with mock.patch.object(smbprobe, "_open_told", lambda raw, v=verdict: (v, {"boot": smbprobe._boot_id(),
+                                                                                      "n": 1, "sha": sha})):
+                self.assertTrue(self.restore(), verdict)                        # en este arranque: no se sabe
+            os.unlink(smbprobe._record_path())                                 # otro arranque: /run vacío
+            with mock.patch.object(smbprobe, "_open_told", lambda raw, v=verdict: (v, {"boot": "otro", "n": 1,
+                                                                                      "sha": "x"})):
+                self.assertFalse(self.restore(), verdict)                       # un núcleo nuevo: la llave no abre
+            smbprobe._live["record_marks"] = None
+            smbprobe._save_record([[100, 5, 4242, 50, 2, "gdb"]])
 
     def test_a3_the_record_is_written_when_the_marks_change_and_they_come_back(self):
         smbprobe._save_record([[100, 5, 4242, 50, 2, "gdb"], [101, 6, 4242, 50, 2, "gdb"]])

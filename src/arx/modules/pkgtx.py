@@ -67,6 +67,8 @@ _UNSET = ("4294967295", "-1", "unset")
 # también sale como «unpacked» a mitad de camino).
 _ENDS = {"install": ("unpacked",), "upgrade": ("unpacked",), "configure": ("installed",),
          "trigproc": ("installed",), "remove": ("config-files", "not-installed"), "purge": ("not-installed",)}
+# las que dejan ficheros nuevos (dpkg.log, dnf y el plugin de auditoría de rpm)
+_PUTS = frozenset({"install", "upgrade", "reinstall", "downgrade", "installed", "update"})
 _BY_VERSION = ("unpacked", "installed")  # los demás estados terminales no repiten la versión
 
 _windows_cache: dict = {"sig": None, "windows": {}}
@@ -188,8 +190,10 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
             if t is None:
                 continue
             name = parts[3].partition(":")[0]
-            ver = parts[5] if kind in ("install", "upgrade") and len(parts) >= 6 else parts[4]
-            out.setdefault(name, []).append({"t0": t, "t1": None, "ver": ver, "kind": kind})
+            puts = kind in ("install", "upgrade") and len(parts) >= 6
+            ver = parts[5] if puts else parts[4]
+            out.setdefault(name, []).append({"t0": t, "t1": None, "ver": ver, "kind": kind,
+                                             **({"old": parts[4]} if puts else {})})
         elif kind == "status" and len(parts) >= 6:
             t = _to_epoch(f"{parts[0]} {parts[1]}")
             if t is None:
@@ -315,6 +319,19 @@ def transaction(name: str, ts: float, pids=None) -> dict | None:
         elif ts < w["t1"] + 1.0:
             return w
     return open_one
+
+
+def changed_since(name: str, ts: float) -> bool | None:
+    """¿Cambió de versión ese paquete después de `ts`? None si el registro no dice nada de él desde entonces. Volver a
+    instalar la misma no es un cambio: deja los mismos ficheros."""
+    last, said = None, None
+    for w in sorted(windows().get(name.partition(":")[0], ()), key=lambda w: w["t0"]):
+        if w["kind"] not in _PUTS:
+            continue
+        if (w["t1"] or w["t0"]) > ts:
+            said = said or w["kind"] != "reinstall" and w.get("old", last) != w["ver"]
+        last = w["ver"]
+    return said
 
 
 def _impostor(sc: dict) -> bool:

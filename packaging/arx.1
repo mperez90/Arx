@@ -87,8 +87,9 @@ accepts a service's program directory;
 .B \-\-children
 also what that program starts.
 .TP
-.BR "authorize " [ \fIid\fP ]
+.BR "authorize " [ \fIid\fP " [" \-\-accept\-lockout ]]
 List pending Tier 2 actions, or carry one out after asking for an account.
+\-\-accept\-lockout locks the account even if it could be the last one that can get in and administer.
 .TP
 .BR "blocks " [ keep | permanent | lift " " \fIref\fP ]
 What a confirmed intrusion left blocked with no time limit (its command-and-control server, its origin, a reverse

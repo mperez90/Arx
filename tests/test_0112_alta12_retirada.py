@@ -150,14 +150,18 @@ class Uninstalling(_WithTPM, _Gate):
     def test_a_cut_in_the_middle_of_the_files_lands_on_the_strict_side(self):
         """Lo de /etc/arx ya borrado y lo de /var/lib/arx aún no: el gate que vuelve no lo da por una primera vez."""
         self.k.permits["remove"] = _permit()
-        real, n = shutil.rmtree, []
+        real, n = uninstall.fswalk.rmtree, []
 
-        def second_fails(path, *a, **kw):
+        def second_fails(path):
             n.append(path)
-            if len(n) == 2:
+            return len(n) != 2 and real(path)
+        rmdir = os.rmdir
+
+        def its_reason(path, *a, **kw):
+            if n[1:2] == [path]:
                 raise OSError(5, "Input/output error")
-            return real(path, *a, **kw)
-        with mock.patch.object(uninstall.shutil, "rmtree", second_fails):
+            return rmdir(path, *a, **kw)
+        with mock.patch.object(uninstall.fswalk, "rmtree", second_fails), mock.patch.object(os, "rmdir", its_reason):
             rc, out = self.run_it()
         self.assertEqual(rc, 1, out)
         self.assertNotEqual(self.fresh(), [])

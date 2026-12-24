@@ -325,6 +325,7 @@ class ServiceOrder(unittest.TestCase):
             start_follow = rec("keeper.start_follow")
             sync = rec("keeper.sync")
             poll = rec("keeper.poll", [])
+            check_runs = rec("keeper.check_runs")
             close = rec("keeper.close")
 
         def loop_once(g):

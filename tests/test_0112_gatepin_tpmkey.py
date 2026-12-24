@@ -443,6 +443,9 @@ class ReadyOnceItHasItsSet(_Gate):
             def accept_ok(self):
                 return False
 
+            def check_runs(self):
+                return None
+
             def ready_pending(self):
                 asked[0] += 1
                 return asked[0] <= pending_for
