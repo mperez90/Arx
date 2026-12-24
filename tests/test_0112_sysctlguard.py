@@ -193,6 +193,9 @@ class WhatTheyDo(unittest.TestCase):
     def test_one_that_only_looks_is_anyones(self):
         self.assertEqual(self.ask(self.LOOKS), 0)
         self.assertEqual((self.vm.items(TRIES), self.vm.maps[JUDGED].items), ({}, {}))
+        for src in (1, 2):                                       # una función del propio programa o un kfunc: su número es otro
+            self.assertEqual(self.ask([bpflsm.insn(0x85, 0, src, 0, self.SET), *self.LOOKS], who=self.GATE), 0)
+            self.assertEqual(self.judged(), (self.GET, 0, 77, 0))
 
     def test_one_that_changes_what_is_written_is_only_the_gates(self):
         for at in range(len(self.LOOKS)):
