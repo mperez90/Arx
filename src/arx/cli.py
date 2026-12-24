@@ -448,7 +448,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     if rb["baits"] or not rb["enabled"]:
         print(tr("  ransom baits   {n} in your data folders · {first} first in their folder", n=rb["baits"],
                  first=rb["first"]) if rb["enabled"] else tr("  ransom baits   off  (arx canaries baits place)"))
-    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    gst = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
+    from arx.modules import gate as _gate
+    zc = _gate.cover_short(gst.get("cover") or {}) if isinstance(gst, dict) else None
+    if zc:   # zonas: /tmp y /var/tmp de la raíz, en el núcleo o por marcas
+        print(tr("  root zones     {v}", v=zc))
+    brake = (gst.get("brake") or {}) if isinstance(gst, dict) else {}
     if brake.get("on") or brake.get("why"):   # rc9: el freno del núcleo para lo parado por ransomware
         print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
                  d=brake.get("denied", 0)) if brake.get("on") else
@@ -1021,7 +1026,12 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     if args.faction == "enroll" and not _account_ok("configure", "fleet enroll"):
         return 1
     if args.faction == "enroll":
-        r = fleet.enroll(args.console, args.token)
+        from arx import config
+        token = config.read_secret(tr("Enrollment token (shown as ***): "), getattr(args, "token_stdin", False))
+        if not token:
+            print(tr("No enrollment token: copy it from the console and type it when asked."))
+            return 1
+        r = fleet.enroll(args.console, token)
         if r.get("ok"):
             print(tr("✓ Host enrolled in the console. agent_id: {agent_id}", agent_id=r['agent_id']))
             return 0
@@ -1058,7 +1068,11 @@ def cmd_license(args: argparse.Namespace) -> int:
     if args.laction in ("activate", "deactivate") and not _account_ok("configure", f"license {args.laction}"):
         return 1
     if args.laction == "activate":
-        res = lic.activate(args.key, socket.gethostname(), platform.platform(), __version__)
+        key = config.read_secret(tr("License key (shown as ***): "), getattr(args, "key_stdin", False))
+        if not key:
+            print(tr("No license key: type the key you bought when asked."))
+            return 1
+        res = lic.activate(key, socket.gethostname(), platform.platform(), __version__)
         if not res.get("ok"):
             print(tr("Could not activate:"), res.get("reason", tr("unknown error")))
             return 1
@@ -1079,7 +1093,7 @@ def cmd_license(args: argparse.Namespace) -> int:
     # status
     st = lic.load()
     if not st.get("key"):
-        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate <KEY>"))
+        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate  (it asks for the key)"))
         return 0
     tier, why = lic.effective_tier()
     cache = st.get("cache", {})
@@ -1352,13 +1366,15 @@ def build_parser() -> argparse.ArgumentParser:
     fsub = p_fleet.add_subparsers(dest="faction", required=True)
     p_fe = fsub.add_parser("enroll", help=tr("enroll this host in the central console"))
     p_fe.add_argument("--console", required=True, metavar="URL", help=tr("URL of the fleet console"))
-    p_fe.add_argument("--token", required=True, metavar="TOKEN", help=tr("enrollment token"))
+    p_fe.add_argument("--token-stdin", dest="token_stdin", action="store_true",
+                      help=tr("read the enrollment token from standard input (without it, it is asked, not shown)"))
     fsub.add_parser("status", help=tr("enrollment status"))
     fsub.add_parser("sync", help=tr("send heartbeat + incidents to the console"))
     p_lic = sub.add_parser("license", help=tr("activate / view / release the license"))
     lsub = p_lic.add_subparsers(dest="laction", required=True)
     p_la = lsub.add_parser("activate", help=tr("activate a Pro/Business license on this server"))
-    p_la.add_argument("key", help=tr("the key you bought (Polar)"))
+    p_la.add_argument("--key-stdin", dest="key_stdin", action="store_true",
+                      help=tr("read the key you bought (Polar) from standard input (without it, it is asked, not shown)"))
     lsub.add_parser("status", help=tr("show status and effective tier"))
     lsub.add_parser("deactivate", help=tr("release the local activation (when reinstalling the "
                                           "server)"))
@@ -1434,6 +1450,12 @@ def main(argv: list[str] | None = None) -> int:
     from arx import config
     try:
         return handlers[args.cmd](args) or 0
+    except config.InForceNotSavable:
+        # un fallo de Arx (una orden que iba a escribir lo que está en vigor, no el fichero): se dice, sin traza, y
+        # config.json queda como estaba (se niega antes de escribir nada)
+        print(tr("⚠ Arx did not write config.json: this command was about to save the configuration in force instead "
+                 "of the file. Nothing changed. Please report it (arx doctor shows the version)."), file=sys.stderr)
+        return 1
     except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
         print("⛔ " + str(e))
         return 1

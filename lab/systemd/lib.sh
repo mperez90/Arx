@@ -80,7 +80,7 @@ t = time.time(); r = s.ask_gate({\"op\": \"status\"}, timeout=10); print(\"statu
 s.forget_identity(); u = \"arx-gate.service\"; m = s._systemd_main(u)
 print(\"identidad del gate vista por un cliente: MainPID\", m, \"comienzo\", m and s._stat(m) and s._stat(m)[1] / s._clk_tck(), \"tiempos\", s._unit_times(u), \"candidatos\", s._candidates(u), \"main\", s._main_pid(u), \"forged\", s._forged.get(u), \"duda\", s._ambiguous.get(u))"
     ls -la /run/arx/ 2>&1 | head -5
-    journalctl -u arx-gate --no-pager -o short-monotonic -n 25' 2>&1 | sed 's/^/    /' | cut -c1-220
+    journalctl -u arx-gate --no-pager -o short-monotonic -n 25 --since -10min' 2>&1 | sed 's/^/    /' | cut -c1-220
 }
 word() { acct "$@"; }   # los labs de antes de rc14 lo llamaban así
 

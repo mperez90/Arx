@@ -527,7 +527,7 @@ class TreeBudgetCommand(unittest.TestCase):
         from arx.modules import config_cli, response
         cfg = {"kernel": {"valuable": {"trees": trees}}}
         saved = []
-        with mock.patch.object(config, "load_config", side_effect=lambda: json.loads(json.dumps(cfg))), \
+        with mock.patch.object(config, "load_config_disk", side_effect=lambda: json.loads(json.dumps(cfg))), \
                 mock.patch.object(config, "save_config", side_effect=saved.append), \
                 mock.patch.object(response, "record"):
             res = config_cli.tree_budget(path, value, word_ok=lambda: ok)

@@ -35,7 +35,9 @@ class TheDoctorSaysHowTheSetIs(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def check(self, st):
-        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st):
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st), \
+                mock.patch.object(selfprotect, "guard_running", lambda: True), \
+                mock.patch.object(selfprotect, "secrets_orphaned", lambda: []):
             return doctor.check_gate_secrets({})
 
     def test_the_states(self):

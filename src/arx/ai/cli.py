@@ -450,9 +450,9 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "status":
         return status(cfg)
     if cmd == "level":
-        return level(cfg, args.pairs)
+        return level(config.load_config_disk(), args.pairs)
     if cmd == "shadow":
-        return shadow(cfg, args.state)
+        return shadow(config.load_config_disk(), args.state)
     if cmd == "history":
         return history(args.n)
     if cmd == "label":
@@ -471,9 +471,9 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "key":
         kc = getattr(args, "key_cmd", None)
         if kc == "set":
-            return key_set(cfg, args.provider, args.model, args.stdin, not args.no_test)
+            return key_set(config.load_config_disk(), args.provider, args.model, args.stdin, not args.no_test)
         if kc == "remove":
-            return key_remove(cfg, args.provider)
+            return key_remove(config.load_config_disk(), args.provider)
         if kc == "test":
             return key_test(cfg, args.provider)
         print(tr("Use: arx ai key set|remove|test <provider>"))

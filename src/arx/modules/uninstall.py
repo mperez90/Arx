@@ -24,8 +24,25 @@ GATE_GONE_WAIT_S = 30.0
 DENIED = 3            # como `authorize-upgrade --check`: lo único que hace abortar al paquete
 
 
+def _unfinished_by() -> str | None:
+    """Quién empezó el borrado que quedó a medias (su marca), o None si no hay ninguno."""
+    from arx import config
+    try:
+        with open(os.path.join(str(config.state_dir()), UNFINISHED_MARK), encoding="utf-8", newline="\n") as f:
+            who = f.read(200).split(" ", 1)[0].strip()
+    except OSError:
+        return None
+    return who[:40] or "root"
+
+
 def _permit(ctx: dict) -> str | None:
     from arx.modules import upgrade_permit as up
+    started = _unfinished_by()
+    if started is not None and not _gate_answers():
+        # un borrado a medias, ya con los servicios parados: el permiso se comprobó al empezarlo, y sin gate nadie
+        # puede comprobar otro (lo que queda es la huella que impide una primera vez libre)
+        ctx["by"], ctx["resumed"] = started, True
+        return None
     ok, msg = up.check("remove", None, background=ctx["package"])
     if not ok:
         ctx["denied"] = True
@@ -40,6 +57,9 @@ def _close_log(ctx: dict) -> str | None:
     from arx.modules import response, witness
     detail = tr("Arx uninstalled by {by}: its configuration, accounts, state and TPM counter are deleted; what is "
                 "installed on this server after this is a new installation", by=ctx["by"])
+    if ctx.get("resumed"):
+        detail = tr("an uninstall of Arx that {by} started and did not finish, finished now: its configuration, "
+                    "accounts, state and TPM counter are deleted", by=ctx["by"])
     try:
         response.record({"kind": "arx_uninstalled", "sev": "crit", "detail": detail, "by": ctx["by"]})
     except Exception as e:  # noqa: BLE001 - sin cerrar el registro no se sigue
@@ -64,6 +84,9 @@ def _gate_answers() -> bool:
 
 def _stop(ctx: dict) -> str | None:
     from arx.modules import service
+    _mark, why = _write_mark(ctx)       # desde aquí, sin servicios, un corte se termina repitiendo la orden
+    if why:
+        return why
     before = os.environ.get("ARX_PKG_SCRIPT")
     os.environ["ARX_PKG_SCRIPT"] = "1"            # como el script del paquete: el gate también se para
     try:
@@ -94,8 +117,63 @@ def _dirs() -> list:
     return out
 
 
+UNFINISHED_MARK = "uninstall-unfinished"   # en el directorio de estado: mientras dura el borrado, cuenta como huella
+
+
+def _write_mark(ctx: dict) -> tuple[str, str | None]:
+    """(ruta, por qué no) de la marca de un borrado a medias: quién lo empezó. Desde que se paran los servicios."""
+    from arx import config
+    mark = os.path.join(str(config.state_dir()), UNFINISHED_MARK)
+    if os.path.exists(mark):
+        return mark, None
+    try:
+        fd = os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, f"{ctx.get('by')} {time.time():.0f}\n".encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return mark, tr("{d} could not be deleted ({e})", d=os.path.dirname(mark), e=e.strerror or type(e).__name__)
+    return mark, None
+
+
+def _is_trace(name: str) -> bool:
+    """¿Es un fichero que dice que aquí hubo Arx con cuentas o un gate (accounts.governed_traces, _gate_was_here)?"""
+    return name in ("accounts.json", "config.json", "accounts-summary.json") or name.startswith(("incidents", "gate-")) \
+        or name.endswith((".tpmkey", ".tpmkey.new"))
+
+
+def _trace_rank(path: str) -> tuple:
+    """Lo que no es huella, primero; de las huellas, la configuración y las cuentas, lo último."""
+    name = os.path.basename(path)
+    if not _is_trace(name):
+        return (0, path)
+    last = ("incidents", "gate-", ".tpmkey", "accounts-summary.json", "config.json", "accounts.json")
+    return (1, next((i for i, k in enumerate(last) if name.startswith(k) or name.endswith(k) or name == k), 0), path)
+
+
 def _state(ctx: dict) -> str | None:
-    for d in ctx.get("dirs") or []:
+    """La configuración, las cuentas, los secretos y el estado, borrados en un orden que un corte deja siempre una
+    huella: primero una marca que cuenta como huella, luego lo que no lo es, luego las huellas y la marca, lo último."""
+    dirs = [d for d in ctx.get("dirs") or [] if os.path.isdir(d)]
+    if not dirs:
+        return None
+    mark, why = _write_mark(ctx)
+    if why:
+        return why
+    files = []
+    for d in dirs:
+        for root, _subdirs, names in os.walk(d):
+            files += [os.path.join(root, n) for n in names if os.path.join(root, n) != mark]
+    for f in [*sorted(files, key=_trace_rank), mark]:
+        try:
+            os.unlink(f)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return tr("{d} could not be deleted ({e})", d=f, e=e.strerror or type(e).__name__)
+    for d in dirs:
         try:
             shutil.rmtree(d)
         except FileNotFoundError:

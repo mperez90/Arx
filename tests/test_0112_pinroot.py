@@ -1612,10 +1612,12 @@ class TheSetsNobodyIsGoingToHandOver(unittest.TestCase):
 
 
 class WhatDoctorSaysOfTheSet(unittest.TestCase):
-    def check(self, state, orphaned=()):
+    def check(self, state, orphaned=(), guard=True):
         from arx.modules import doctor
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: {"secrets": state}), \
-                mock.patch.object(selfprotect, "secrets_orphaned", lambda: list(orphaned)):
+                mock.patch.object(selfprotect, "secrets_orphaned", lambda: list(orphaned)), \
+                mock.patch.object(selfprotect, "guard_running", lambda: guard), \
+                mock.patch.object(selfprotect, "guard_fix", lambda: "sudo systemctl start arx"):
             return doctor.check_gate_secrets({})
 
     def test_waiting_for_a_set_nobody_alive_holds(self):
@@ -1626,6 +1628,19 @@ class WhatDoctorSaysOfTheSet(unittest.TestCase):
         self.assertIn("nadie vivo", got["detail"])
         self.assertIn("sudo arx account recover", got["fix"])
         self.assertIn("reiniciar el servidor", got["fix"])
+
+    def test_a_set_nobody_holds_is_said_even_with_the_guardian_down(self):
+        from arx.modules import doctor
+        got = self.check("waiting", ["/sys/fs/bpf/arx-sec-5"], guard=False)
+        self.assertEqual(got["status"], doctor.FAIL)
+        self.assertIn("nadie vivo", got["detail"])
+
+    def test_with_the_guardian_down_and_the_set_held_it_is_the_guardian(self):
+        from arx.modules import doctor
+        got = self.check("waiting", guard=False)
+        self.assertEqual(got["status"], doctor.FAIL)
+        self.assertIn("no está en marcha", got["detail"])
+        self.assertEqual(got["fix"], "sudo systemctl start arx")
 
     def test_waiting_for_the_guardian_as_before(self):
         from arx.modules import doctor

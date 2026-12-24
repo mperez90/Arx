@@ -25,7 +25,7 @@ class TheKeyIsProposedNeverSet(unittest.TestCase):
         self.a, self.c = accounts, config
         ok, why, _secret, _seed = accounts.init_superadmin("ana", "Ana", "frase larga del dueño, la de siempre")
         self.assertTrue(ok, why)
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.get("accounts", {}).pop("require_key", None)   # como un servidor de antes de la 0.1.2
         config.save_config(cfg)
 
@@ -45,7 +45,7 @@ class TheKeyIsProposedNeverSet(unittest.TestCase):
         self.assertIn("sudo arx config set accounts.require_key true", adv)
 
     def test_nothing_to_propose_without_accounts_or_with_it_on(self):
-        cfg = self.c.load_config()
+        cfg = self.c.load_config_disk()
         cfg.setdefault("accounts", {})["require_key"] = True
         self.c.save_config(cfg)
         self.assertIsNone(self.a.require_key_advice())

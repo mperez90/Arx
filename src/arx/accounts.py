@@ -885,6 +885,9 @@ def governed_traces(cfg: dict | None = None, scope: str = "install") -> list[str
     Vacío: una instalación nueva de verdad."""
     c = cfg if cfg is not None else (config.load_config() or {})
     out = []
+    from arx.modules import uninstall
+    if os.path.exists(config.state_dir() / uninstall.UNFINISHED_MARK):
+        out.append("uninstall_unfinished")
     if load()["accounts"]:
         out.append("accounts")
     if c.get("accounts_since"):
@@ -962,6 +965,7 @@ TRACE_TEXT = {
     "tpm_unknown": N_("the TPM, which does not answer now (try again in a minute)"),
     "pinned_sets": N_("sets pinned in bpffs by an earlier Arx"),
     "previous_install": N_("the sealed log says there was an earlier installation of Arx"),
+    "uninstall_unfinished": N_("an uninstall of Arx that did not finish (sudo arx uninstall)"),
 }
 
 
@@ -1041,7 +1045,7 @@ def reclaim(name: str, seed_text: str, new_pw: str, language: str | None = None)
             return False, tr("there are already accounts: the superadmin is {o}", o=owner() or "?"), None, None
         _save(plan["accounts"] or {"accounts": p["accounts"]}, vouch=False)   # lo que el gate ya tiene
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         if not cfg.get("accounts_since"):
             cfg["accounts_since"] = _iso(_now())
             config.save_config(cfg)
@@ -1362,7 +1366,7 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup", languag
         d["accounts"][name] = a
         _set_secret(name, secret)
         _save(d)
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     fresh = not was_lost and new_install(cfg)
     cfg.pop("auth_word", None)            # la palabra deja de existir: nada vuelve a ella
     cfg.setdefault("accounts_since", _iso(_now()))

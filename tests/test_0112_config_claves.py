@@ -212,7 +212,7 @@ KEY = "konst"
 def f(cfg, flag):
     config.save_config({**cfg, "lit": 1, "nest": {"inner": 2}})
 def g():
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     cfg["a"]["b"] = 1
     k = "uno" if flag else "dos"
     cfg["var"][k] = 2
@@ -246,7 +246,9 @@ def g():
         from arx import config
         from arx.modules import config_cli, setup
         _isolate(self)
-        path = os.path.join(tempfile.mkdtemp(), "respuestas.json")
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "respuestas.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"lang": "es", "admin_name": "ana", "admin_key": "una frase larga para la prueba",
                        "openai_key": "sk-" + "x" * 40, "webhook_url": "https://hook.example/x"}, f)
@@ -256,7 +258,7 @@ def g():
         schema = config_cli._schema()
         with open(os.path.join(os.path.dirname(__file__), "data", "config-0.1.1.1-setup.json"), encoding="utf-8") as f:
             old = json.load(f)
-        for name, cfg in (("setup", config.load_config()), ("setup 0.1.1.1", old)):
+        for name, cfg in (("setup", config.load_config_disk()), ("setup 0.1.1.1", old)):
             keys = selfprotect._flat(cfg)
             self.assertGreater(len(keys), 10, name)
             loose = sorted(k for k in keys if not _classified(k, schema))
@@ -272,6 +274,34 @@ def free(key, old, new, present=True):
 
 def iso(dt):
     return dt.isoformat(timespec="seconds")
+
+
+class TheBudgetOfAValuableTree(unittest.TestCase):
+    """kernel.valuable.trees: sin cuenta solo se baja el presupuesto propio de un árbol que ya lo tenía."""
+
+    def sus(self, old, new):
+        def cfg(trees):
+            return {"kernel": {"valuable": {"trees": trees}}} if trees is not None else {}
+        return selfprotect.config_suspicious(cfg(old), cfg(new))
+
+    def test_only_a_lower_budget_is_free(self):
+        a, b = {"path": "/srv/a", "budget": 500}, "/srv/b"
+        self.assertEqual(self.sus([a, b], [{**a, "budget": 100}, b]), [])
+        self.assertEqual(self.sus([a, b], [a, b]), [])
+        for new in ([{**a, "budget": 501}, b], ["/srv/a", b], [a, {"path": "/srv/b", "budget": 9}], [a], [b, a],
+                    [a, b, "/srv/c"], [{**a, "budget": 0}, b], [{**a, "budget": True}, b], [{**a, "budget": "100"}, b],
+                    [{"path": "/srv/x", "budget": 100}, b], [{**a, "budget": 100, "otra": 1}, b], None, "/srv/a"):
+            self.assertEqual(self.sus([a, b], new), ["kernel.valuable.trees"], new)
+        self.assertEqual(self.sus(None, [a]), ["kernel.valuable.trees"])
+
+    def test_the_command_names_the_key_of_its_change(self):
+        from arx import accounts
+        op = accounts._slug("config set kernel.valuable.trees[/srv/a].budget 900")
+        old = {"kernel": {"valuable": {"trees": [{"path": "/srv/a", "budget": 500}]}}, "channels": {"loosen": "key"}}
+        new = {"kernel": {"valuable": {"trees": [{"path": "/srv/a", "budget": 900}]}}, "channels": {"loosen": "key"}}
+        self.assertEqual(selfprotect.config_outside_op(op, old, new), [])
+        new["channels"]["loosen"] = "code"
+        self.assertEqual(selfprotect.config_outside_op(op, old, new), ["channels.loosen"])
 
 
 class TheKeysOfTheGate(unittest.TestCase):
@@ -353,12 +383,12 @@ class WhatTheGateCommandsLeaveWithTheGateStopped(_Gate):
         from arx import config
         self.start()
         self.k.close()
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         change(cfg.setdefault("gate", {}))
         config.write_json(config.config_path(), cfg)          # a mano, con el gate parado
         self.start()
         tampered = [e for e in self.k.events if e["action"] == "self_state_tampered"]
-        return (self.k.config_in_force(config.load_config()).get("gate") or {}), tampered
+        return (self.k.config_in_force(config.load_config_disk()).get("gate") or {}), tampered
 
     def test_gate_on_and_prevent_are_taken(self):
         now = datetime.now(timezone.utc)

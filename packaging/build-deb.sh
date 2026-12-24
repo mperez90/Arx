@@ -201,8 +201,8 @@ ARXRESCUE
 fi
 exit 0
 EOF
-sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst" \
-  && rm -f "$PKG/DEBIAN/preinst.bak"
+sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst"
+rm -f "$PKG/DEBIAN/preinst.bak"
 # gatefix: el auxiliar que para un arx-gate anterior a 0.1.2, en base64 (líneas de 76: ni $ ni comillas ni %)
 python3 - "$PKG/DEBIAN/preinst" "$ROOT/packaging/gate-rescue.py" <<'PY'
 import base64, sys
@@ -316,7 +316,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 fi
 exit 0
 EOF
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm" && rm -f "$PKG/DEBIAN/prerm.bak"
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm"
+rm -f "$PKG/DEBIAN/prerm.bak"
 chmod 0755 "$PKG/DEBIAN/prerm"
 
 cat > "$PKG/DEBIAN/postrm" <<'EOF'
@@ -335,7 +336,13 @@ fi
 # purge: también la configuración (claves de API, la palabra) y el estado, y el repositorio que puso install.sh
 # (05-A1: solo si es el suyo, con su marca; quitado Arx, una fuente sin su llavero haría fallar apt update)
 if [ "$1" = "purge" ]; then
-  rm -rf /etc/arx /var/lib/arx /run/arx
+  # alta12: con la marca de un `arx uninstall` a medias, lo que queda es la huella que impide una primera vez libre: no
+  # se borra. Se dice cómo acabar
+  if [ -e /var/lib/arx/uninstall-unfinished ]; then
+    echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo apt purge arx" >&2
+  else
+    rm -rf /etc/arx /var/lib/arx /run/arx
+  fi
   if head -n 1 /etc/apt/sources.list.d/arx.sources 2>/dev/null | grep -q '^# Arx: signed repository'; then
     rm -f /etc/apt/sources.list.d/arx.sources /usr/share/keyrings/arx-archive-keyring.gpg
   fi
