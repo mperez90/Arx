@@ -22,6 +22,8 @@ Ciclo de arranque:  install → setup → recon → learn → guard
 from __future__ import annotations
 
 import argparse
+import atexit
+import gc
 import sys
 import time
 
@@ -637,6 +639,21 @@ def cmd_authorize(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_block(args: argparse.Namespace) -> int:
+    """«Bloquear el origen» desde la terminal, igual que el botón del aviso: endurece, así que no pide cuenta, y pasa por
+    las mismas salvaguardas (response.block_source). Levantarlo sí la pide:  arx unblock."""
+    from arx.modules import response
+
+    if not _is_root():
+        print(tr("This needs root:  sudo arx block {ip}", ip=printable(args.ip)))
+        return 1
+    ok, msg = response.block_source(args.ip, "terminal")
+    print(("✓ " if ok else "⚠ ") + printable(msg))
+    if ok:
+        print(tr("  To lift it:  arx unblock {ip}", ip=printable(args.ip)))
+    return 0 if ok else 1
+
+
 def cmd_unblock(args: argparse.Namespace) -> int:
 
     from arx.modules import response
@@ -999,7 +1016,12 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     if args.faction == "enroll" and not _account_ok("configure", "fleet enroll"):
         return 1
     if args.faction == "enroll":
-        r = fleet.enroll(args.console, args.token)
+        from arx import config
+        token = config.read_secret(tr("Enrollment token (shown as ***): "), getattr(args, "token_stdin", False))
+        if not token:
+            print(tr("No enrollment token: copy it from the console and type it when asked."))
+            return 1
+        r = fleet.enroll(args.console, token)
         if r.get("ok"):
             print(tr("✓ Host enrolled in the console. agent_id: {agent_id}", agent_id=r['agent_id']))
             return 0
@@ -1036,7 +1058,11 @@ def cmd_license(args: argparse.Namespace) -> int:
     if args.laction in ("activate", "deactivate") and not _account_ok("configure", f"license {args.laction}"):
         return 1
     if args.laction == "activate":
-        res = lic.activate(args.key, socket.gethostname(), platform.platform(), __version__)
+        key = config.read_secret(tr("License key (shown as ***): "), getattr(args, "key_stdin", False))
+        if not key:
+            print(tr("No license key: type the key you bought when asked."))
+            return 1
+        res = lic.activate(key, socket.gethostname(), platform.platform(), __version__)
         if not res.get("ok"):
             print(tr("Could not activate:"), res.get("reason", tr("unknown error")))
             return 1
@@ -1057,7 +1083,7 @@ def cmd_license(args: argparse.Namespace) -> int:
     # status
     st = lic.load()
     if not st.get("key"):
-        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate <KEY>"))
+        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate  (it asks for the key)"))
         return 0
     tier, why = lic.effective_tier()
     cache = st.get("cache", {})
@@ -1196,6 +1222,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_blk.add_argument("ref", nargs="?", default=None, help=tr("id, IP, IP:port or intrusion:<account> (see arx blocks)"))
     p_unl = sub.add_parser("unlock", help=tr("view/unlock accounts locked by Arx"))
     p_unl.add_argument("user", nargs="?", help=tr("account to unlock (no account: list locked)"))
+    p_bip = sub.add_parser("block", help=tr("block an IP address now, with an expiry (no account needed: it hardens)"))
+    p_bip.add_argument("ip", help=tr("the IP address (never yours, this server's or one marked out-of-bounds)"))
     p_unb = sub.add_parser("unblock", help=tr("view/lift a temporary block (IP, port) before it expires"))
     p_unb.add_argument("query", nargs="?", help=tr("exact IP or finding id (empty: list blocks in force)"))
     p_rec = sub.add_parser("recover", help=tr("bring back what ransomware encrypted, from the last version before "
@@ -1321,13 +1349,15 @@ def build_parser() -> argparse.ArgumentParser:
     fsub = p_fleet.add_subparsers(dest="faction", required=True)
     p_fe = fsub.add_parser("enroll", help=tr("enroll this host in the central console"))
     p_fe.add_argument("--console", required=True, metavar="URL", help=tr("URL of the fleet console"))
-    p_fe.add_argument("--token", required=True, metavar="TOKEN", help=tr("enrollment token"))
+    p_fe.add_argument("--token-stdin", dest="token_stdin", action="store_true",
+                      help=tr("read the enrollment token from standard input (without it, it is asked, not shown)"))
     fsub.add_parser("status", help=tr("enrollment status"))
     fsub.add_parser("sync", help=tr("send heartbeat + incidents to the console"))
     p_lic = sub.add_parser("license", help=tr("activate / view / release the license"))
     lsub = p_lic.add_subparsers(dest="laction", required=True)
     p_la = lsub.add_parser("activate", help=tr("activate a Pro/Business license on this server"))
-    p_la.add_argument("key", help=tr("the key you bought (Polar)"))
+    p_la.add_argument("--key-stdin", dest="key_stdin", action="store_true",
+                      help=tr("read the key you bought (Polar) from standard input (without it, it is asked, not shown)"))
     lsub.add_parser("status", help=tr("show status and effective tier"))
     lsub.add_parser("deactivate", help=tr("release the local activation (when reinstalling the "
                                           "server)"))
@@ -1377,7 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
         term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
     handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
-                "unblock": cmd_unblock,
+                "block": cmd_block, "unblock": cmd_unblock,
                 "recover": cmd_recover,
                 "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "verify-disk": cmd_verify_disk, "vaccines": cmd_vaccines,
                 "network": cmd_network, "proposals": cmd_proposals,
@@ -1408,9 +1438,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _settle_objects() -> None:
+    """Lo último de una salida normal: se recoge lo que quede en ciclos (con sus finalizadores: ficheros sin cerrar) y
+    lo demás se aparta del recolector. Al cerrar, Python 3.12 recorre los objetos vivos cuando ya ha desmontado los
+    tipos del sistema (pwd.struct_passwd, os.stat_result), y si un módulo guarda alguno deja en stderr «Exception
+    ignored in tp_clear» de una orden que ha ido bien."""
+    gc.collect()
+    gc.freeze()
+
+
 def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
+    atexit.register(_settle_objects)   # antes que nada de lo que registre la orden: así corre después de ello
     from arx import state_migrate
     if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
         raise SystemExit(state_migrate.command())

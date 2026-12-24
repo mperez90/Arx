@@ -62,9 +62,17 @@ PIN=$(sed -n 's/.*certificate pin \([0-9a-f]\{64\}\).*/\1/p' "$W/witness.log" | 
 
 step "emparejar: código de un solo uso y certificado fijado"
 CODE=$(witness witness pair --url "$URL" | sed -n 's/.*(15 minutes): //p')
-check "un pin equivocado no pasa" bash -c "! python3 -m arx.cli witness add $URL --pin $(printf '0%.0s' $(seq 64)) --code $CODE >/dev/null 2>&1"
-check "emparejado" bash -c "python3 -m arx.cli witness add $URL --pin $PIN --code $CODE | grep -q Paired"
-check "el código ya no vale una segunda vez" bash -c "! python3 -m arx.cli witness add $URL --pin $PIN --code $CODE >/dev/null 2>&1"
+# emparejar es «configure»: la palabra y después el código, por la entrada estándar (sin la palabra no se intenta
+# nada, y lo de abajo no probaría el pin ni el código)
+# testigo: negado con un mensaje suyo (no vacío y sin traceback), y no por la palabra
+refused_with() {   # $1 = el pin
+    local out; out=$(printf 'labword\n%s\n' "$CODE" | python3 -m arx.cli witness add "$URL" --pin "$1" --code-stdin 2>&1) \
+        && return 1
+    [ -n "$out" ] && ! grep -q -e "Wrong word" -e Traceback <<< "$out"
+}
+check "un pin equivocado no pasa" refused_with "$(printf '0%.0s' $(seq 64))"
+check "emparejado" bash -c "printf 'labword\n%s\n' $CODE | python3 -m arx.cli witness add $URL --pin $PIN --code-stdin | grep -q Paired"
+check "el código ya no vale una segunda vez" refused_with "$PIN"
 
 step "el latido llega; lo grave viaja en segundos con su línea del registro"
 python3 -m arx.cli guard --enforce --interval 10 > "$W/guard.txt" 2>&1 &

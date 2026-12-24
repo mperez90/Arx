@@ -325,7 +325,9 @@ class TerminalColorTests(unittest.TestCase):
         self.assertEqual(h("Accept one with:  arx accept <id>"), "Accept one with:  " + self.y("arx accept <id>"))
         self.assertEqual(h("(arx learn several times and then arx learn --seal)"),
                          f"({self.y('arx learn')} several times and then {self.y('arx learn --seal')})")
-        self.assertEqual(h("retry:  arx license activate <KEY>"), "retry:  " + self.y("arx license activate <KEY>"))
+        self.assertEqual(h("retry:  arx license activate  (it asks for the key)"),
+                         "retry:  " + self.y("arx license activate") + "  (it asks for the key)")
+        self.assertEqual(h("Remove:  arx witness remove <url>"), "Remove:  " + self.y("arx witness remove <url>"))
         self.assertEqual(h("Your call:  arx unlock bob   ·   then:  arx accept"),
                          f"Your call:  {self.y('arx unlock bob')}   ·   then:  {self.y('arx accept')}")
         self.assertEqual(h("  arx metrics --days 7 --json"), "  " + self.y("arx metrics --days 7 --json"))

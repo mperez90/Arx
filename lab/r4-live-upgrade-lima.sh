@@ -94,21 +94,25 @@ vb 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 in
 wait_vm 20 'systemctl is-active -q arx' && pass "el servicio volvió activo tras actualizar" || fail "el servicio NO volvió (baile preinst/postinst)"
 INV1=$(v systemctl show -p InvocationID --value arx | tr -d '\r')
 [ -n "$INV1" ] && [ "$INV1" != "$INV0" ] && pass "reinició de verdad (invocación ${INV0:0:8}→${INV1:0:8})" || fail "misma invocación: no reinició bajo el upgrade"
-v test ! -e /run/arx/package-upgrade-active && pass "marca de upgrade consumida (baile completo)" || fail "quedó /run/arx/package-upgrade-active"
+# testigo: reinició de verdad bajo la actualización (la de arriba) y /run/arx está
+v sh -c 'test -d /run/arx && test ! -e /run/arx/package-upgrade-active' && pass "marca de upgrade consumida (baile completo)" || fail "quedó /run/arx/package-upgrade-active"
 echo "    estado tras upgrade: $(v systemctl show -p ActiveState,Result --value arx | tr '\n' ' ')"
 # el servicio sigue en su modo (observación), no se perdió al actualizar
 MODE=$(v sh -c 'cat /var/lib/arx/guard_mode.json 2>/dev/null' | tr -d '\r')
 echo "    modo tras upgrade: $MODE"
 echo "$MODE" | grep -qiE 'observ|protect|enforce|mode' && pass "el servicio conserva su modo" || fail "no se pudo leer el modo del servicio"
 # sin scopes de mantenimiento huérfanos (abandoned/failed) tras el baile
-ORPH=$(v sh -c "systemctl list-units --type=scope --all --plain --no-legend 'arx-maint-*' 2>/dev/null | awk '\$4==\"abandoned\" || \$3==\"failed\" {print \$1}'" | tr -d '\r')
-[ -z "$ORPH" ] && pass "sin scopes de mantenimiento huérfanos" || fail "scopes huérfanos tras el upgrade: $ORPH"
+ORPH_OUT=$(v sh -c "systemctl list-units --type=scope --all --plain --no-legend 'arx-maint-*' 2>/dev/null | awk '\$4==\"abandoned\" || \$3==\"failed\" {print \$1}'; echo fin" | tr -d '\r')
+ORPH=$(sed '/^fin$/d' <<<"$ORPH_OUT")
+# testigo: la VM contestó entera (su última línea es «fin»)
+[ "$(tail -n 1 <<<"$ORPH_OUT")" = fin ] && [ -z "$ORPH" ] && pass "sin scopes de mantenimiento huérfanos" || fail "scopes huérfanos tras el upgrade: $ORPH"
 
 step "el servicio barre solo: adopción R4 (0 high/crit · 1 med integrity_watch_added)"
 wait_vm 120 "awk 'NR>$MARK' /var/lib/arx/incidents.jsonl 2>/dev/null | grep -q integrity_watch_added" \
   && echo "    (barrido hecho)" || echo "    (aviso: no apareció integrity_watch_added en 120 s)"
 V=$(tail_inc "$MARK" | python3 -c "$VERDICT")
 echo "    tras actualizar: $V"
+# testigo: el veredicto trae sus cuentas (sin él, field da vacío y no es 0); la de debajo ve el integrity_watch_added
 [ "$(field "$V" crit)" = 0 ] && [ "$(field "$V" high)" = 0 ] \
   && pass "0 high/crit al actualizar con servicio vivo" || fail "salieron high/crit → $(field "$V" highs)"
 [ "$(field "$V" watch_added)" = 1 ] \

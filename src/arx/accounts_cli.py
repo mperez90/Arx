@@ -26,7 +26,7 @@ from arx.i18n import tr
 
 
 def register(sub) -> None:
-    p = sub.add_parser("account", help=tr("the Arx accounts: superadmin, admins and subadmins (rc14)"))
+    p = sub.add_parser("account", help=tr("the Arx accounts: superadmin, admins and subadmins"))
     s = p.add_subparsers(dest="account_cmd")
     s.add_parser("list", help=tr("the accounts, their roles and permissions"))
     i = s.add_parser("init", help=tr("create the superadmin (a new install, or moving on from the authorization word)"))
@@ -171,8 +171,9 @@ def show_totp(name: str, secret: str) -> None:
     uri = totp.uri(secret, f"{name}@{socket.gethostname()}")
     print(tr("\nAdd this account to your authenticator app (Google Authenticator, Microsoft Authenticator…):"))
     if runcmd.tool("qrencode") and sys.stdout.isatty():
-        try:   # el QR es una ayuda: la clave y el enlace salen igual
-            runcmd.run(["qrencode", "-t", "ANSIUTF8", uri], check=False, timeout=QR_TIMEOUT_S)
+        try:   # el QR es una ayuda: la clave y el enlace salen igual. El enlace, por la entrada estándar: en la línea
+            # de órdenes lo vería cualquiera en /proc/<pid>/cmdline (y auditd lo guardaría)
+            runcmd.run(["qrencode", "-t", "ANSIUTF8"], input=uri.encode("utf-8"), check=False, timeout=QR_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):
             pass
     print(tr("  Key to type by hand: {k}", k=" ".join(secret[i:i + 4] for i in range(0, len(secret), 4))))

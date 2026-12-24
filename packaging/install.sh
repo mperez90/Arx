@@ -164,7 +164,8 @@ verify() {
     for f in $(tr -dc '0-9A-Fa-f\n' < "$TMP/sqv.out" | tr 'a-f' 'A-F'); do allowed "$f" && return 0; done
     return 1
   elif command -v gpgv >/dev/null 2>&1; then
-    mkdir -p "$TMP/gpgv" && chmod 700 "$TMP/gpgv"   # sin el llavero por defecto de root: solo la llave de Arx
+    mkdir -p "$TMP/gpgv" || return 1   # sin el llavero por defecto de root: solo la llave de Arx
+    chmod 700 "$TMP/gpgv" || return 1
     gpgv --homedir "$TMP/gpgv" --status-fd 3 --keyring "$TMP/arx-archive-keyring.gpg" "$1" "$2" \
       3>"$TMP/gpgv.status" >>"$LOG" 2>&1 || return 1
     cat "$TMP/gpgv.status" >> "$LOG"
@@ -249,7 +250,9 @@ put() {   # put SRC DEST: DEST (de sistema) con el contenido de SRC, si es disti
   same "$1" "$dest" && return 0
   mkdir -p "$(dirname "$dest")"
   if [ -f "$dest" ]; then cp -p "$dest" "$TMP/bak.$(echo "$2" | tr / _)"; fi
-  cp "$1" "$dest.arx-new" && chmod 0644 "$dest.arx-new" && mv -f "$dest.arx-new" "$dest"
+  cp "$1" "$dest.arx-new" || return 1
+  chmod 0644 "$dest.arx-new" || return 1
+  mv -f "$dest.arx-new" "$dest" || return 1
   WROTE="$WROTE $2"
 }
 undo() {  # lo que escribió put, como estaba
@@ -391,6 +394,11 @@ main() {
   fi
   if command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     KIND=deb ASSET=arx_all.deb LOCAL="${ARX_DEB_PATH:-}" URL="${ARX_DEB_URL:-}"
+    # Lo que pide el paquete (python3 >= 3.10), dicho antes de tocar nada y no como una dependencia que apt no resuelve
+    pyv=$(dpkg-query -W -f='${Version}' python3 2>/dev/null) || pyv=""
+    case "$pyv" in
+      2.*|3.[0-9]|3.[0-9][!0-9]*) die "Arx needs Python 3.10 or newer and this system has $pyv: use Debian 12, Ubuntu 22.04 or newer. Nothing was changed." ;;
+    esac
   elif command -v dnf >/dev/null 2>&1; then
     KIND=rpm ASSET=arx.noarch.rpm LOCAL="${ARX_RPM_PATH:-}" URL="${ARX_RPM_URL:-}"
   else

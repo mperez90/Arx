@@ -48,6 +48,11 @@ else
   : > "$TOP/stage/maintainers.sig"
 fi
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
+# needrestart (EPEL en las de Red Hat), tras actualizar bibliotecas, reiniciaría los servicios de Arx; con la
+# autoprotección esa parada se niega. Arx los vuelve a arrancar él mismo con su actualización: el mismo fichero que el
+# .deb (service.NEEDRESTART_TEXT)
+"$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import service; sys.stdout.write(service.NEEDRESTART_TEXT)' \
+  "$ROOT/src" > "$TOP/stage/50-arx.conf"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
 # El primer Python ≥ 3.10 que haya: en EL9 el de sistema (python3) es 3.9 y Arx corre con python3.11 o 3.12.
@@ -93,6 +98,7 @@ install -D -m 0644 $TOP/stage/RPM-GPG-KEY-arx %{buildroot}/usr/lib/arx/keys/RPM-
 install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys/retired-fingerprints
 install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintainers
 install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/maintainers.sig
+install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50-arx.conf
 
 %files
 /usr/lib/arx/arx.pyz
@@ -102,6 +108,9 @@ install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/main
 /usr/lib/arx/keys/retired-fingerprints
 /usr/lib/arx/keys/maintainers
 /usr/lib/arx/keys/maintainers.sig
+%config(noreplace) /etc/needrestart/conf.d/50-arx.conf
+%dir /etc/needrestart
+%dir /etc/needrestart/conf.d
 %dir /usr/lib/arx
 %dir /usr/lib/arx/keys
 
@@ -280,7 +289,7 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
     systemctl disable --now arx arx-dnsearly arx-gate arx-firewall 2>/dev/null || true
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \\
       /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \\
-      /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \\
+      /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.slice \\
       /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \\
       /etc/audit/rules.d/50-arx.rules
     rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf

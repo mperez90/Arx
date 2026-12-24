@@ -137,6 +137,11 @@ def check_version(c: dict) -> dict:
     return _check("version", OK, detail)
 
 
+def _restart_order() -> str:
+    from arx.modules import service
+    return service.restart_order()
+
+
 # ── 2. service ───────────────────────────────────────────────────────────────
 def check_service(c: dict) -> dict:
     from arx.modules import guard
@@ -176,7 +181,7 @@ def check_service(c: dict) -> dict:
         age = (c["now"] - last).total_seconds()
         parts.append(tr("last sweep {age} ago", age=_human_age(age)))
         if age > SWEEP_STALE_S:
-            status, fix = FAIL, tr("the guard is stuck:  sudo systemctl restart arx  ·  journalctl -u arx -n 50")
+            status, fix = FAIL, tr("the guard is stuck:  {cmd}  ·  journalctl -u arx -n 50", cmd=_restart_order())
         elif age < -60:  # el último barrido es del «futuro»: el reloj retrocedió (o salta)
             status, fix = WARN, tr("the clock is behind the last sweep: it moved backwards.  sudo timedatectl set-ntp true")
             parts.append(tr("the clock moved backwards"))
@@ -284,7 +289,7 @@ def check_vitals(c: dict) -> dict:
     if net and not bad:
         return _check("vitals", FAIL, " · ".join(net + warn),
                       tr("another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on "
-                         "its own; if it persists:  sudo systemctl restart arx"))
+                         "its own; if it persists:  {cmd}", cmd=_restart_order()))
     bad += net
     if bad:
         disk = (v.get("disk") or {})
@@ -293,7 +298,7 @@ def check_vitals(c: dict) -> dict:
                  "writes it when there is room") if disk.get("full") else \
             tr("Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile "
                "--memory --seconds 3600") if mem_bad else \
-            tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx")
+            tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  {cmd}", cmd=_restart_order())
         return _check("vitals", FAIL, " · ".join(bad + warn), fix)
     if warn:
         return _check("vitals", WARN, " · ".join(warn),
@@ -351,7 +356,7 @@ def check_auditd(c: dict) -> dict:
                       else tr("write them for the next boot:  sudo arx service install  (then reboot)"))
     if missing:
         return _check("auditd", FAIL, tr("auditd is running but Arx's rules are not loaded: {keys}", keys=", ".join(missing)),
-                      tr("the guard installs them when it starts:  sudo systemctl restart arx"))
+                      tr("the guard installs them when it starts:  {cmd}", cmd=_restart_order()))
     log = sensors._audit_log_path()
     if not os.access(log, os.R_OK):
         return _check("auditd", FAIL, tr("the audit log {log} cannot be read", log=log),
@@ -359,7 +364,7 @@ def check_auditd(c: dict) -> dict:
     lag = _audit_lag(log)
     if lag is not None and lag > AUDIT_LAG_BYTES:
         return _check("auditd", WARN, tr("auditd rules loaded; the reader is {mb} MiB behind the log", mb=lag // (1 << 20)),
-                      tr("the guard may be stalled:  sudo systemctl restart arx"))
+                      tr("the guard may be stalled:  {cmd}", cmd=_restart_order()))
     if gone:  # borrar un señuelo ya dio su alerta alta; reiniciar no lo devuelve (doctor-lab tras files-lab, 0.0.9.1)
         return _check("auditd", WARN, tr("auditd running · rules loaded · {n} canary file(s) are gone: {paths}",
                                          n=len(gone), paths=", ".join(gone[:3])),
@@ -790,7 +795,7 @@ def check_host(c: dict) -> dict:
         elif not has_table:
             parts.append(tr("nftables: Arx's table is missing"))
             statuses.append(FAIL if enforce else WARN)
-            fixes.append(tr("the guard recreates it within one sweep:  sudo systemctl restart arx"))
+            fixes.append(tr("the guard recreates it within one sweep:  {cmd}", cmd=_restart_order()))
         else:
             parts.append(tr("nftables: table inet arx present"))
             missing = _missing_key_sets()
@@ -801,7 +806,7 @@ def check_host(c: dict) -> dict:
             elif missing:
                 parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
                 statuses.append(FAIL if enforce else WARN)
-                fixes.append(tr("the guard rebuilds it within one sweep:  sudo systemctl restart arx"))
+                fixes.append(tr("the guard rebuilds it within one sweep:  {cmd}", cmd=_restart_order()))
             from arx.modules import response as _resp
             if (mig := _resp.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
                 parts.append(tr("the block sets could not be rebuilt with their element ceiling ({tries} tries, last "
@@ -1081,9 +1086,14 @@ def check_gate_pin(c: dict) -> dict:
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}
+    lim = st.get("limits") if isinstance(st.get("limits"), dict) else {}
+    limits = tr("the gate cannot put back its limits nor those of Arx's slice: {why}", why=str(lim["why"])[:160]) \
+        if lim.get("why") else None    # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups
     if not b.get("kernel"):
+        if limits:
+            return _check("gate_pin", WARN, limits, tr("look at  arx gate status  and  journalctl -u arx-gate"))
         return _check("gate_pin", OK, tr("the gate does not decide in the kernel here (bpf-lsm backend off)"))
-    problems = []
+    problems = [limits] if limits else []
     if b.get("pin_why"):
         problems.append(tr("not pinned in the self-protection set: {why}", why=str(b["pin_why"])[:160]))
     if b.get("beat_why"):
@@ -1110,6 +1120,13 @@ def check_gate_secrets(c: dict) -> dict:
     if state in ("", "off"):
         return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
                                              "(self-protection off or no bpf LSM)"))
+    full = st.get("keys_full") if isinstance(st.get("keys_full"), dict) else None
+    if full:
+        # 0.1.2 (gatesign): un conjunto de antes (de este arranque, adoptado en una actualización) más pequeño
+        return _check("gate_secrets", WARN, tr("the set that guards Arx's secrets in the kernel has room for {n} files "
+                                               "and one of Arx's signing keys did not fit: it stays out of it until the "
+                                               "next reboot", n=full.get("cap") or "?"),
+                      tr("reboot when you can: the set made after it has room for all of them"))
     left = int(st.get("left_gate_tries") or 0)
     if state == "kernel" and left:
         # rev-integra2 (G1): el gate anterior, ya sin registro al irse, intentó abrirlos y el núcleo se lo negó
@@ -1118,9 +1135,12 @@ def check_gate_secrets(c: dict) -> dict:
                                                "the kernel refused it", n=left),
                       tr("if it repeats, look at  journalctl -u arx-gate  around the last restart"))
     if state == "kernel":
-        return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
-                                             "stopped (pinned set)") if st.get("secrets_pinned") else
-                      tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+        from arx.modules import secretreads
+        told = secretreads.summary_line()
+        return _check("gate_secrets", OK, (tr("the accounts' code secrets are guarded in the kernel, also with the gate "
+                                              "stopped (pinned set)") if st.get("secrets_pinned") else
+                                           tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+                      + (f"  ·  {told}" if told else ""))
     m = SECRETS_OLD.match(state)
     if m:
         return _check("gate_secrets", WARN, tr("the set that guards the accounts' code secrets keeps programs of a "
@@ -1162,6 +1182,24 @@ def check_kshield(c: dict) -> dict:
                       tr("what did not load leaves that limit open on this server; send this report "
                          "(arx doctor --json) and look at: sudo arx protect modules status"))
     return _check("kshield", OK, count)
+
+
+def check_own_sockets(c: dict) -> dict:
+    """¿Pasan las conexiones de Arx por delante de sus propios bloqueos (ownmark)? Lo que el guardián le dice al gate."""
+    from arx.modules import ownmark, selfprotect
+    st = (selfprotect.ask_gate({"op": "status"}) or {}).get("own_sockets")
+    if not isinstance(st, dict):
+        return _check("own_sockets", OK, tr("not checked: the gate has not heard from the guardian yet"))
+    if st.get("active"):
+        return _check("own_sockets", OK, tr("Arx's own connections go ahead of its blocks"))
+    if st.get("why") == ownmark.NO_CGROUP:
+        return _check("own_sockets", WARN, tr("Arx's own connections do not go ahead of its blocks: this system does not "
+                                              "give each service its own cgroup v2"),
+                      tr("boot with systemd.unified_cgroup_hierarchy=1; meanwhile Arx does not block the addresses it uses"))
+    return _check("own_sockets", WARN, tr("Arx's own connections do not go ahead of its blocks: {why}",
+                                          why=str(st.get("why") or "?")[:200]),
+                  tr("Arx tries again on its own, and meanwhile it does not block the addresses it uses; if it lasts, send "
+                     "this report (arx doctor --json)"))
 
 
 def check_valuable(c: dict) -> dict:
@@ -1341,8 +1379,9 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable), ("dns_boot", check_dns_boot),
-          ("samba", check_samba))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable),
+          ("own_sockets", check_own_sockets),
+          ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

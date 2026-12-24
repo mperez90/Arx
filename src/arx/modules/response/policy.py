@@ -690,7 +690,7 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
         base = protected_daemon(exe, pid)
         if base:
             return tr("critical process ({base}): observed only", base=base)
-        if any(actuators._is_own_process(p) for p in target.get("pids") or []):
+        if any(actuators._spared(p) for p in target.get("pids") or []):
             return tr("Arx itself: observed only")
     if kind == "attack_tool":
         if target.get("alert_only"):
@@ -699,7 +699,7 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
         # intérprete por llamarse python3 (una herramienta de ataque en Python se contiene)
         pid = next((p for p in target.get("pids") or [] if isinstance(p, int)), None)
         base = protected_daemon(target.get("exe"), pid)
-        if base or any(actuators._is_own_process(p) for p in target.get("pids") or []):
+        if base or any(actuators._spared(p) for p in target.get("pids") or []):
             return tr("critical process ({base})", base=base or str(target.get("exe") or "").rsplit("/", 1)[-1])
     if kind == "unexpected_exec" and target.get("alert_only") and not target.get("stopped"):
         return str(target.get("alert_reason") or "") or \

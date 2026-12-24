@@ -16,6 +16,8 @@ step() { echo; echo "══ $1 ══"; }
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1"; FAILED=1; }
 v() { limactl shell "$VM" sudo "$@"; }
+# testigo: la VM contesta y el registro de incidentes está y se lee: «no lo dice» solo vale así
+not_in_incidents() { v test -r /var/lib/arx/incidents.jsonl || return 1; ! v grep -q -- "$1" /var/lib/arx/incidents.jsonl; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
 incident() { local out; out=$(v cat /var/lib/arx/incidents.jsonl 2>/dev/null); grep -q "$1" <<<"$out"; }
@@ -98,7 +100,7 @@ v arx accept "$fp" --dir >/dev/null 2>&1
 v sh -c 'echo "/opt/acme/tools/b 120" > /tmp/acme-flag'
 poke 8098
 sleep 35
-check "su vecino del mismo directorio ya no da aviso" sh -c "! limactl shell $VM sudo grep -q 'started /opt/acme/tools/b' /var/lib/arx/incidents.jsonl"
+check "su vecino del mismo directorio ya no da aviso" not_in_incidents 'started /opt/acme/tools/b'
 b_free() { local out; out=$(cg_of "tools/b 120"); grep -q "acme-gen.service" <<<"$out"; }
 check "ni se aísla" b_free
 gen_alive() { v systemctl is-active -q acme-gen; }

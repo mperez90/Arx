@@ -27,7 +27,7 @@ CASES = [
     (["telemetry", "enable"], "configure", "arx.telemetry.run"),
     (["telemetry", "disable"], "configure", "arx.telemetry.run"),
     (["license", "deactivate"], "configure", "arx.license.deactivate"),
-    (["fleet", "enroll", "--console", "https://c", "--token", "tok"], "configure", "arx.modules.fleet.enroll"),
+    (["fleet", "enroll", "--console", "https://c", "--token-stdin"], "configure", "arx.modules.fleet.enroll"),
     (["yara", "rm", "x.yar"], "configure", "arx.modules.yara.remove"),
 ]
 
@@ -47,6 +47,7 @@ class Gates(unittest.TestCase):
                 mock.patch.object(accounts, "authorize", return_value=granted) as au, \
                 mock.patch(target, side_effect=AssertionError("no debía llegar aquí")) as t, \
                 mock.patch.object(cli, "_is_root", lambda: True), \
+                mock.patch("sys.stdin", __import__("io").StringIO("tok\n")), \
                 mock.patch("arx.modules.response._is_linux_root", lambda: True):
             try:
                 rc = cli.main(argv)

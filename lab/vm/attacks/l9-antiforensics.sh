@@ -4,7 +4,7 @@
 set -e
 echo "[L9] leyendo señuelos…"
 arx canaries list 2>/dev/null | awk '{print $1}' | while read -r f; do
-  [ -f "$f" ] && head -c 64 "$f" >/dev/null && echo "  leído: $f"
+  if [ -f "$f" ] && head -c 64 "$f" >/dev/null; then echo "  leído: $f"; fi
 done
 echo "[L9] truncando auth.log…"
 : > /var/log/auth.log 2>/dev/null || echo "  (sin auth.log — apt install openssh-server)"

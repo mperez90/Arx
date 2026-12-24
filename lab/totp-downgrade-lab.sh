@@ -19,6 +19,8 @@ fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 waitfor() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 on() { limactl shell "$VM" sudo env ARX_LANG=en bash -c "$1"; }
+# testigo: cat lo intentó y el núcleo contestó que no (EPERM o EACCES), no que el fichero no esté
+denied_read() { on "cat '$1' 2>&1 >/dev/null | grep -qE 'Operation not permitted|Permission denied'"; }
 # un código NUEVO de una cuenta, con su secreto tomado como lo haría la persona: el fichero de alta de `arx setup` o el
 # que el lab guardó al dar de alta al subadmin (secrets.json ya no lo tiene en cuanto el gate lo toma)
 fresh() {
@@ -88,7 +90,7 @@ on "arx recon >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn --seal >/dev
     arx service install >/dev/null 2>&1"
 check "el guardián y el gate en marcha" waitfor 30 on "systemctl is-active -q arx && systemctl is-active -q arx-gate"
 check "los secretos, con el gate (fuera de secrets.json)" waitfor 120 disk_gone "$ACCT"
-check "guardados en el núcleo: root no abre el fichero" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "guardados en el núcleo: root no abre el fichero" denied_read /var/lib/arx/gate-totp.json
 
 step "2. el permiso de bajar a 0.1.1.1 (con la cuenta) devuelve los secretos"
 R=$(acct authorize-upgrade --to 0.1.1.1)
@@ -103,7 +105,8 @@ check "el guardián no lo vuelve a quitar mientras dura el permiso" disk_has "$A
 step "3. la bajada real a 0.1.1.1"
 check "apt instala 0.1.1.1 (con el permiso)" on "DEBIAN_FRONTEND=noninteractive timeout 600 apt-get -o DPkg::Lock::Timeout=300 \
     install -y -qq --allow-downgrades /tmp/arx_0.1.1.1_all.deb >/dev/null 2>&1; dpkg -l arx | grep -q '^ii  arx  *0.1.1.1'"
-check "sin el fichero del gate ni su guarda en el núcleo" on "! test -e /var/lib/arx/gate-totp.json && \
+# testigo: 0.1.1.1 quedó instalada (la de arriba); bpffs montado y /var/lib/arx en su sitio
+check "sin el fichero del gate ni su guarda en el núcleo" on "mountpoint -q /sys/fs/bpf && test -d /var/lib/arx && ! test -e /var/lib/arx/gate-totp.json && \
     ! ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
 check "el guardián de 0.1.1.1 en marcha" waitfor 60 on "systemctl is-active -q arx"
 check "el secreto sigue en secrets.json" disk_has "$ACCT"
