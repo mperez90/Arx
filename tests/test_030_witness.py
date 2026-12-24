@@ -102,11 +102,11 @@ class Pairing(Base):
     def test_pairing_needs_the_private_key_not_just_the_public_one(self):
         """/security-review de la fase 3: con un código válido y la pública de otro servidor se suplantaba su registro."""
         aid = self.pair()
-        victim_pub = self.w.agents[aid]["pub"]
-        status, _ = self.w.pair({"code": ws.new_code(self.d / "w"), "pub": victim_pub, "host": "impostor",
+        victim = dict(self.w.agents[aid])
+        status, _ = self.w.pair({"code": ws.new_code(self.d / "w"), "pub": victim["pub"], "host": "impostor",
                                  "anchor": {}, "proof": "00" * 64}, "198.51.100.7")
         self.assertEqual(status, 403)
-        self.assertEqual(self.w.agents[aid]["host"], self.w.agents[aid]["host"])
+        self.assertEqual(self.w.agents[aid], victim)              # su registro, tal cual estaba
         self.assertNotEqual(self.w.agents[aid]["host"], "impostor")
 
     def test_the_cli_never_drops_privileges_when_not_root(self):

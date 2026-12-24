@@ -22,6 +22,10 @@ check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 acct() { bash "$DIR/acct.sh" "$@" >/tmp/gp-acct.log 2>&1; }
 gpid() { systemctl show -p MainPID --value arx-gate; }
 pins() { ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l; }
+# testigo: systemd contesta el estado de la unidad (inactive o failed); no basta con que systemctl falle
+stopped() { local s; s=$(systemctl show -p ActiveState --value "$1") || return 1; [ "$s" = inactive ] || [ "$s" = failed ]; }
+# testigo: bpffs está montado (sin él, contar 0 enlaces no dice nada)
+no_pins() { mountpoint -q /sys/fs/bpf || return 1; [ "$(pins)" = 0 ]; }
 
 clean_slate() {
     if [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && command -v arx >/dev/null; then
@@ -111,7 +115,7 @@ if [ "$FINAL" = orphan ]; then
     check "huérfano: purgar Arx con el permiso (rc=$RC)" [ "$RC" = 0 ]
     for _ in $(seq 100); do systemctl is-active -q arx-gate-relay || break; sleep 2; done
     check "huérfano: el vigía saca al relevo colgado ($(systemctl is-active arx-gate-relay 2>/dev/null))" \
-        bash -c '! systemctl is-active -q arx-gate-relay'
+        stopped arx-gate-relay
     check "huérfano: su conjunto queda ocupado por el relevo muerto (${RS%% *})" python3 -c "import os, sys
 sys.path.insert(0, '/var/tmp/gp/arx-lib/arx.pyz')
 from arx.modules import bpflsm as b
@@ -172,7 +176,8 @@ for _ in $(seq 30); do
     r=$(svc_exec); tries=$((tries + 1)); [ "$r" = 0 ] && ran=$((ran + 1))
 done
 echo "  SIGKILL al gate $G: $tries intentos mientras volvía, $ran corrieron"
-check "con el gate muerto, nada corrió" [ "$ran" = 0 ]
+# testigo: hubo intentos de ejecutar mientras el gate volvía
+check "con el gate muerto, nada corrió ($tries intentos)" bash -c "[ '$ran' = 0 ] && [ '$tries' -gt 0 ]"
 for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
 sleep 20
 check "el gate vuelto lo fija otra vez" [ "$(pins)" -ge 1 ]
@@ -218,7 +223,7 @@ fi
 # parar el gate con la ventana de una cuenta: lo fijado se va con él (el núcleo deja de negar al momento)
 acct protect unlock
 systemctl stop arx-gate; sleep 2
-check "parado con permiso ($(systemctl is-active arx-gate)): nada fijado" [ "$(pins)" = 0 ]
+check "parado con permiso ($(systemctl is-active arx-gate)): nada fijado" no_pins
 check "y el servicio ejecuta al momento" runs
 # G5: un backend creado en un espacio de nombres de tiempo (+1000 s en el reloj monótono) niega igual
 CG=$(stat -c %i /sys/fs/cgroup/system.slice/imp-svc.service); rm -f /run/imp-timens.ready
@@ -270,17 +275,22 @@ try:
     b._elem(b.BPF_MAP_LOOKUP_ELEM, fd, b.who_key(s['pid'], b.ROLE_RELAY, s['start']), bytes(4)); print('sigue')
 except OSError:
     print('fuera')" 2>/dev/null)
+# testigo: la sonda leyó el mapa «who» y dijo «fuera»; y systemd contesta el estado de la unidad
 check "el relevo pasó el conjunto y se fue (estado: $relayed; en «who»: $gone; unidad: $(systemctl is-active arx-gate-relay 2>/dev/null))" \
-    bash -c "[ '$gone' = fuera ] && ! systemctl is-active -q arx-gate-relay"
+    bash -c "[ '$gone' = fuera ] && s=\$(systemctl show -p ActiveState --value arx-gate-relay) && [ \"\$s\" = inactive -o \"\$s\" = failed ]"
+# testigo: la sonda lo intentó al menos una vez (utries > 0)
 check "durante la transacción, nadie de fuera quita ni mueve lo fijado ($utries intentos, $uremoved quitados)" \
     bash -c "[ '${uremoved:-1}' = 0 ] && [ '${utries:-0}' -gt 0 ]"
 [ -s /tmp/gp-relay.log ] && sort /tmp/gp-relay.log | uniq -c | sed 's/^/    · conseguido: /'
+# testigo: la sonda vio al relevo al menos una vez (rseen > 0)
 check "mientras el relevo sujeta el conjunto, nadie de fuera lo mata, lo para ni lo traza, ni por su cgroup ni con systemctl ($rtries intentos en $rseen vistas, $rgot conseguidos)" \
     bash -c "[ '${rgot:-1}' = 0 ] && [ '${rseen:-0}' -gt 0 ]"
+# testigo: la sonda llegó al mapa al menos una vez (reached > 0)
 check "durante la transacción, nadie de fuera consigue lo negado (llegó al mapa $reached veces, lo consiguió $gotfd)" \
     bash -c "[ '${gotfd:-1}' = 0 ] && [ '${reached:-0}' -gt 0 ]"
 check "lo negado durante la sustitución llegó al registro del gate (${before:-0} → ${after:-0} entradas del relevo)" \
     bash -c "[ '${after:-0}' -gt '${before:-0}' ]"
+# testigo: el journal del gate desde T0 trae la frase (said no está vacío)
 check "y el gate nuevo lo dice con su texto («$said»)" bash -c "[ -n '$said' ] && ! echo '$said' | grep -q -E ' 0 (attempt|intento)'"
 for _ in $(seq 30); do grep -q '"sig": 250' /var/lib/arx/gate_events.jsonl 2>/dev/null && break; sleep 2; done
 check "los intentos de quitar lo fijado quedaron apuntados (el gate nuevo lee los del conjunto)" \
@@ -340,12 +350,14 @@ GP=$(systemctl show -p MainPID --value arx)
 systemctl kill -s TERM arx >/dev/null 2>&1; sleep 5
 check "N1: el guardián no se deja parar por la ventana del falso (sigue el $GP)" \
     bash -c "systemctl is-active -q arx && [ \"\$(systemctl show -p MainPID --value arx)\" = '$GP' ]"
-check "N1: ni hay permiso de retirada por el falso" bash -c '! arx authorize-upgrade --check remove >/dev/null 2>&1'
+# testigo: arx contesta con 3, su código de «negado» (no un fallo cualquiera)
+check "N1: ni hay permiso de retirada por el falso" bash -c 'arx authorize-upgrade --check remove >/dev/null 2>&1; [ $? = 3 ]'
 # la cuenta, con los huecos ocupados (el gate cierra cada conexión ociosa a los 5 s y el ocupante la reabre: a veces
 # entra y a veces no); a dónde vaya, nunca al falso
 acct protect unlock; RC1=$?
+# testigo: el falso escucha (su socket y su unidad): si algo le llegara, estaría en su registro
 check "N1: con los huecos del gate ocupados, la cuenta no se va al relevo falso (rc=$RC1; al falso le llegó: $(cat /tmp/gp-fake-relay.log 2>/dev/null | wc -l))" \
-    bash -c '! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
+    bash -c 'test -S /run/arx/gate-relay.sock && systemctl is-active -q arx-gate-relay && ! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
 wait $HOG
 downs1=$(grep -c 'gate_down' /var/lib/arx/incidents.jsonl 2>/dev/null)
 check "N1: con los huecos ocupados 100 s, el guardián siguió teniendo respuesta del gate (gate_down: ${downs0:-0} → ${downs1:-0})" \
@@ -353,8 +365,9 @@ check "N1: con los huecos ocupados 100 s, el guardián siguió teniendo respuest
 acct protect unlock
 systemctl stop arx-gate; sleep 3
 acct protect unlock; RC2=$?
+# testigo: el falso sigue escuchando (su socket y su unidad)
 check "N1: sin proceso del gate, la cuenta tampoco se va al relevo falso (rc=$RC2)" \
-    bash -c '! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
+    bash -c 'test -S /run/arx/gate-relay.sock && systemctl is-active -q arx-gate-relay && ! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
 systemctl kill -s KILL arx-gate-relay >/dev/null 2>&1; sleep 1; systemctl reset-failed arx-gate-relay >/dev/null 2>&1
 rm -f /run/arx/gate-relay.sock
 systemctl start arx-gate
@@ -405,7 +418,9 @@ live=$(grep -h '^map_id:' /proc/"$G"/fdinfo/* 2>/dev/null | awk '{print $2}' | s
 grabbed=$(grep -v '^#' /tmp/gp-cold | awk '{print $1}')
 leaked=$(comm -12 <(echo "$live" | sort) <(echo "$grabbed" | sort) | tr '\n' ' ')
 echo "    · $(head -1 /tmp/gp-cold); mapas arx_* conseguidos para escribir: $(grep -vc '^#' /tmp/gp-cold) (ninguno puede ser del gate)"
-check "arranque en frío: ningún mapa que usa el gate se consiguió para escribir (${leaked:-ninguno})" [ -z "$leaked" ]
+# testigo: el gate tiene mapas abiertos y la sonda en frío dejó su registro
+check "arranque en frío: ningún mapa que usa el gate se consiguió para escribir (${leaked:-ninguno})" \
+    bash -c "[ -n '$(echo $live)' ] && [ -s /tmp/gp-cold ] && [ -z '$leaked' ]"
 check "y el gate arrancado fija y niega" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
 check "y niega" denied
 
@@ -457,7 +472,7 @@ elif [ "$FINAL" = stall ]; then
     for _ in $(seq 100); do [ "$(phase)" = stalled ] && break; sleep 2; done
     check "N3: con su bucle colgado, el vigía lo saca en orden ($(phase), a los $(( $(date +%s) - T3 )) s)" [ "$(phase)" = stalled ]
     sleep 3
-    check "N3: el relevo se fue ($(systemctl is-active arx-gate-relay 2>/dev/null))" bash -c '! systemctl is-active -q arx-gate-relay'
+    check "N3: el relevo se fue ($(systemctl is-active arx-gate-relay 2>/dev/null))" stopped arx-gate-relay
     check "N3: el núcleo soltó el backend al momento" runs
     check "N3: los secretos siguen guardados (el conjunto sigue con su relevo en «who»)" python3 -c "import os, sys
 sys.path.insert(0, '/var/tmp/gp/arx-lib/arx.pyz')
@@ -478,7 +493,7 @@ elif [ "$FINAL" = off ]; then
     acct protect off
     # el gate ve la configuración nueva en su repaso (hasta 15 s) y quita el conjunto entero
     for _ in $(seq 40); do [ "$(pins)" = 0 ] && break; sleep 1; done
-    check "arx protect off: nada del gate queda fijado ($(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' '))" [ "$(pins)" = 0 ]
+    check "arx protect off: nada del gate queda fijado ($(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' '))" no_pins
     check "y el gate vivo sigue negando (sin fijar, como en 0.1.2)" denied
     acct gate observe; sleep 20
     check "arx gate observe: deja de negar" runs
@@ -487,7 +502,7 @@ else
     DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o DPkg::Lock::Timeout=300 remove -y -qq arx >/tmp/gp-rm.log 2>&1; RC=$?
     sleep 3
     check "desinstalar con el permiso (rc=$RC)" [ "$RC" = 0 ]
-    check "no queda nada del gate fijado en bpffs ($(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' '))" [ "$(pins)" = 0 ]
+    check "no queda nada del gate fijado en bpffs ($(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' '))" no_pins
     check "y el servicio vuelve a ejecutar desde /dev/shm" runs
 fi
 systemctl stop imp-svc >/dev/null 2>&1; rm -f /dev/shm/imp-true

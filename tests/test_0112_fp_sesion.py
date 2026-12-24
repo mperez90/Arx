@@ -26,12 +26,13 @@ EXE = struct.pack("<QII", 777, 0xfe00001, 4242) + struct.pack("<Q", 1_700_000_00
 WHO = {"mm": 8, "exe_file": 16, "f_inode": 24, "i_ino": 32, "i_sb": 40, "s_dev": 48, "ctime_sec": 56, "ctime_nsec": 64,
        "ctime_nsec_w": 4, "task_cred": 72, "cap_effective": 80, "real_parent": 88, "tgid": 96, "group_leader": 112,
        "start_boottime": 120, "attr_size": 152}
-OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 104, "who": WHO}
+OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 104, "group_leader": WHO["group_leader"], "start": WHO["start_boottime"],
+       "who": WHO}
 SESSION, OWN_CG = 5001, 9009
 MAPS = {"ids": 3, "procs": 4, "denied": 5, "state": 6, "loads": 7, "seq": 8, "marked": 9, "sessions": 10,
         "nonadmins": 11, "admins": 12, "slices": 13}
-KEYS = {"ids": 8, "sessions": 8, **dict.fromkeys(("procs", "denied", "state", "loads", "seq", "marked", "nonadmins",
-                                                  "admins", "slices"), 4)}
+KEYS = {"ids": 8, "sessions": 8, "procs": 16, **dict.fromkeys(("denied", "state", "loads", "seq", "marked", "nonadmins",
+                                                               "admins", "slices"), 4)}
 FDS = {k: MAPS[k] for k in ("marked", "sessions", "nonadmins", "admins", "slices")}
 
 

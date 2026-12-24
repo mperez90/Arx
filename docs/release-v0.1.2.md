@@ -164,11 +164,16 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   restart vouches for it (`sudo arx protect trust`), proving a credential the guard saw then; the witness compares the
   accounts, the configuration and the record of used codes across restarts.
 - **Who is Arx, for its own protection.** Being in Arx's cgroup no longer makes a process Arx. Arx is the process
-  systemd started with the unit (a child of PID 1, born when the unit started, running Arx's program); if systemd
-  names another main process (a forged `MAINPID=`), that is a critical alert and the real guard keeps its protection.
+  systemd started with the unit (a child of PID 1, born when the unit started) that runs Arx's program and nothing
+  else, checked against the packages of Arx and of Python; if systemd names another main process (a forged
+  `MAINPID=`), that is a critical alert and the real guard keeps its protection. A setting that changes what the unit
+  runs takes that away, and the alert names it; limits, priorities, restarts or a proxy do not.
   What Arx launches is protected but cannot signal or trace the guard or the gate. Processes that are not Arx inside
   Arx's cgroups (a fork bomb that would use up its tasks) are killed by the gate, and a command or drop-in added to
-  Arx's units is an alert.
+  Arx's units is an alert. The same identity decides what only Arx may do: read the kernel's memory to check its text,
+  load the programs that need it, ask the kernel for Arx's own objects, open its baits without an event, and keep its
+  channels (Telegram, the AI, the Arx network) open while an address they share is blocked, which applies to the
+  sockets the guard itself opened.
 - **Removing Arx needs a permit even if the accounts file is gone.** Deleting `accounts.json` and one line of the
   configuration made Arx believe it had no accounts, and `apt remove arx` went through. Whether the server is governed
   by accounts is now what the gate holds, and the 15-minute permit of `arx authorize-upgrade` lives in the gate's

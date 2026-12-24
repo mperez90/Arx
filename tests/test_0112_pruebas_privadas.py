@@ -369,6 +369,52 @@ class TheCiOverlay(Base):
             self.assertEqual(r.returncode, 2, cmd)
 
 
+class WithoutThePrivateTests(unittest.TestCase):
+    """Sin lo privado: una etiqueta de versión no pasa nunca, en una rama de versión se avisa, y en las demás se dice."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = os.path.join(self.tmp, "Arx")
+        os.makedirs(os.path.join(self.root, "tests"))
+
+    def prepare(self, ref, split=False):
+        if split:
+            put(self.root, cp.MARKER, "partido\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("ARX_PRIVATE_DEMO", "GITHUB_ENV")}
+        env.update(GITHUB_REF=ref, RUNNER_TEMP=os.path.join(self.tmp, "runner"))
+        out, old_root, old_env = io.StringIO(), cp.ROOT, dict(os.environ)
+        cp.ROOT = self.root
+        os.environ.clear()
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(out):
+                code = cp.cmd_prepare([])
+        finally:
+            cp.ROOT = old_root
+            os.environ.clear()
+            os.environ.update(old_env)
+        return code, out.getvalue()
+
+    def test_a_version_tag_never_goes_without_them(self):
+        for split in (False, True):
+            code, out = self.prepare("refs/tags/v0.1.2", split)
+            self.assertEqual(code, 1, (split, out))
+            self.assertIn("::error::", out)
+
+    def test_a_release_branch_is_warned(self):
+        code, out = self.prepare("refs/heads/release/0.1.2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning::", out)
+
+    def test_any_other_branch_is_told(self):
+        code, out = self.prepare("refs/heads/feat/x")
+        self.assertEqual(code, 0, out)
+        self.assertIn("::notice::", out)
+        code, out = self.prepare("refs/heads/feat/x", split=True)
+        self.assertIn("::warning::", out)
+
+
 MARK = "MARCADOR-QUE-NO-SALE"
 
 
