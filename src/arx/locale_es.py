@@ -5463,8 +5463,8 @@ ES = {
         "  ventana con una cuenta: aún no: el guardián de Arx no está en marcha, y es quien pasa al gate los secretos de los códigos:  {cmd}",
     "the gate waits for the set that guards the accounts' code secrets and Arx's guard, the one that hands it over, is not running: no account code can be checked":
         "el gate espera el conjunto que guarda los secretos de los códigos de las cuentas y el guardián de Arx, que es quien lo pasa, no está en marcha: no se puede comprobar el código de ninguna cuenta",
-    "  window with an account: not yet: Arx's gate does not have the accounts: they are handed to it at the end of  arx setup, or it takes them when it starts:  sudo systemctl restart arx-gate":
-        "  ventana con una cuenta: aún no: el gate de Arx no tiene las cuentas: se le entregan al final de  arx setup, o las toma al arrancar:  sudo systemctl restart arx-gate",
+    "  window with an account: not yet: Arx's gate does not have the accounts: finish  sudo arx setup  (it hands them over at the end) or restart the machine (the gate takes them when it starts)":
+        "  ventana con una cuenta: aún no: el gate de Arx no tiene las cuentas: termina  sudo arx setup  (se las entrega al final) o reinicia el equipo (el gate las toma al arrancar)",
     "  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now (it takes the new mode within 15 s; a new backend, the next time it starts).":
         "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
     'off (arx protect on)':

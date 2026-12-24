@@ -12866,7 +12866,7 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
     t0 = time.monotonic()
     deadline = t0 + timeout
     st: dict = {}
-    said = False
+    said = handed = False
     while True:
         st = ask_gate({"op": "status"}, timeout=3.0) or {}
         off = _gate_off(st)
@@ -12874,6 +12874,12 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
         held = not st.get("totp_wait") and (not accounts.exist() or bool(st.get("accounts")))
         if st and loaded and held:
             return None
+        if st and loaded and not handed and accounts.exist() and not st.get("accounts") and not st.get("word"):
+            # el gate de una instalación nueva toma las primeras cuentas que aparecen (lo mismo que al final de  arx
+            # setup): se le entregan ahora, sin reiniciar nada
+            handed = True
+            ask_gate({"op": "adopt_accounts", "word": ""})
+            continue
         if time.monotonic() >= deadline:
             break
         if not said:
@@ -12898,8 +12904,8 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
     if (st.get("loaded") or not lsm) and not st.get("totp_wait") and accounts.exist() and not st.get("accounts"):
         # puesta de verdad, pero el gate aún no tiene las CUENTAS (no los secretos): sin ellas, ninguna abre una ventana
         return InForceButNoWindowYet(tr("  window with an account: not yet: Arx's gate does not have the accounts: "
-                                        "they are handed to it at the end of  arx setup, or it takes them when it "
-                                        "starts:  sudo systemctl restart arx-gate"))
+                                        "finish  sudo arx setup  (it hands them over at the end) or restart the "
+                                        "machine (the gate takes them when it starts)"))
     if st.get("loaded") or not lsm:
         # puesta de verdad: lo que falta es la ventana de una cuenta (el gate toma aún los secretos de sus códigos)
         return InForceButNoWindowYet(tr("  window with an account: Arx's gate is still taking the secrets of the "
