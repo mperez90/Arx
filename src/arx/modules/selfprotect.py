@@ -9564,7 +9564,8 @@ class Keeper:
         la orden cuyo anuncio no llegó porque el gate se reiniciaba lo repite ella misma al gate nuevo (_relay_grant)."""
         now = time.time()
         return {hashlib.sha256(t.encode()).hexdigest(): {k: g.get(k) for k in ("account", "perm", "op", "full",
-                                                                                  "first_key", "exp", "pid", "start")}
+                                                                                  "first_key", "exp", "pid", "start",
+                                                                                  "plazo")}
                 for t, g in (getattr(self, "grants", None) or {}).items() if obstime.alive(g, "exp", GRANT_TTL_S, now)}
 
     def _relay_grant(self, token, pid) -> dict | None:
@@ -9573,7 +9574,8 @@ class Keeper:
         if not isinstance(token, str) or pid is None:
             return None
         g = (getattr(self, "relay_grants", None) or {}).get(hashlib.sha256(token.encode()).hexdigest())
-        if not isinstance(g, dict) or not obstime.alive(g, "exp", GRANT_TTL_S):
+        # del estado de un gate anterior: solo con su plazo en los relojes que no mueve la pared (sin él, no vale)
+        if not isinstance(g, dict) or not obstime.alive_marked(g, "exp", GRANT_TTL_S):
             return None
         if g.get("pid") != pid or g.get("start") is None or (_stat(pid) or (None, None))[1] != g.get("start"):
             return None
@@ -9584,7 +9586,7 @@ class Keeper:
         arranque)? Esa orden repite su anuncio en cuanto el gate conteste: el aviso al arrancar la espera."""
         now = time.time()
         for g in (getattr(self, "relay_grants", None) or {}).values():
-            if isinstance(g, dict) and obstime.alive(g, "exp", GRANT_TTL_S, now) and g.get("start") is not None \
+            if isinstance(g, dict) and obstime.alive_marked(g, "exp", GRANT_TTL_S, now) and g.get("start") is not None \
                     and isinstance(g.get("pid"), int) and (_stat(g["pid"]) or (None, None))[1] == g["start"]:
                 return True
         return False
@@ -10055,12 +10057,14 @@ class Keeper:
         from arx import accounts
         from arx.modules import confirm
         now = time.time()
-        for k in [k for k, e in self.confirms.items() if not obstime.alive(e, now=now) or e["state"] != "waiting"]:
+        for k in [k for k, e in self.confirms.items()
+                  if not obstime.alive(e, ttl_max=confirm.TTL_S, now=now) or e["state"] != "waiting"]:
             if self.confirms[k]["until"] <= now - 3600 or self.confirms[k]["state"] != "waiting":
                 self.confirms.pop(k, None)
         if op == "confirm_list":
             return {"ok": True, "entries": [dict(e) for e in self.confirms.values()
-                                            if e["state"] == "waiting" and obstime.alive(e, now=now)]}
+                                            if e["state"] == "waiting"
+                                            and obstime.alive(e, ttl_max=confirm.TTL_S, now=now)]}
         if op == "confirm_put":
             cmd = req.get("cmd")
             if not is_service(pid) or req.get("via") not in confirm.VIAS or req.get("perm") not in accounts.PERMS \

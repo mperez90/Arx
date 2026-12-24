@@ -93,13 +93,31 @@ def _mac(p: dict) -> str:
 
 
 def _file_permit(now: float) -> dict | None:
+    """El permiso del fichero, si sigue: solo con su plazo en los relojes que no mueve la pared («plazo», en la MAC).
+    Uno sin él (de una versión anterior) o ya acabado no vale, y el fichero se quita."""
     try:   # revisión rc14 (pista D, B5): un fichero dañado no puede hacer fallar la comprobación
         p = config.read_json(_path(), {}) or {}
-        if not isinstance(p, dict) or not p.get("mac") or not obstime.alive(p, ttl_max=TTL_S, now=now):
+        if not isinstance(p, dict) or not p:
+            return None
+        if not obstime.alive_marked(p, ttl_max=TTL_S, now=now):
+            _drop_file()
+            return None
+        if not p.get("mac"):
             return None
         return p if hmac.compare_digest(str(p["mac"]), _mac(p)) else None
     except (TypeError, ValueError, OSError):
         return None
+
+
+def _drop_file() -> None:
+    """Un permiso que ya no vale, fuera del estado (sin él, ni otra versión ni otra hora lo vuelven a leer)."""
+    try:
+        os.unlink(_path())
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        from arx.modules import vitals
+        vitals.swallowed("upgrade_permit._drop_file", e)
 
 
 # ── conceder ─────────────────────────────────────────────────────────────────

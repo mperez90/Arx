@@ -104,14 +104,18 @@ def left(st) -> float | None:
     return remaining(st.get("o"))
 
 
-def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None = None) -> bool:
+def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None = None,
+          need_mark: bool = False) -> bool:
     """¿Sigue el plazo de ese dict? Con su marca («plazo»), solo lo que dicen los relojes que no mueve la pared. Sin ella
-    (escrito antes de esto), con la pared, pero nunca antes de que empezara («at») ni más de `ttl_max` por delante."""
+    (escrito antes de esto), con la pared, pero nunca antes de que empezara («at») ni más de `ttl_max` por delante; con
+    `need_mark`, sin ella no sigue (lo que abre algo: un permiso, un pase)."""
     if not isinstance(d, dict):
         return False
     if isinstance(d.get("plazo"), dict):
         x = left(d["plazo"])
         return x is not None and x > 0 and (ttl_max is None or x <= ttl_max)
+    if need_mark:
+        return False
     now = time.time() if now is None else now
     try:
         until = float(d.get(key) or 0.0)
@@ -121,6 +125,22 @@ def alive(d, key: str = "until", ttl_max: float | None = None, now: float | None
     if until <= now or (at is not None and now < at):
         return False
     return ttl_max is None or until - now <= ttl_max
+
+
+def alive_marked(d, key: str = "until", ttl_max: float | None = None, now: float | None = None) -> bool:
+    """alive() de lo que solo vale con su marca: sin «plazo» (de otra versión, o sin él), no sigue."""
+    return alive(d, key, ttl_max, now, need_mark=True)
+
+
+def trusted_floor() -> float:
+    """La hora por debajo de la cual seguro que no estamos, solo de lo autenticado (trusttime). La última pared
+    sincronizada no vale aquí: NTP sin autenticar puede llevarla a cualquier año y ahí se quedaría."""
+    try:
+        from arx.modules import trusttime   # noqa: PLC0415
+        t = trusttime.mark()
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0.0
 
 
 def _path():

@@ -800,12 +800,12 @@ def verify_bytes(sig_packets: bytes, data: bytes, certs: list[Cert], now: float 
     ya caducada no vale. `hashes`: los algoritmos que anuncia la cabecera «Hash:» (otro no vale). `v3`: también una
     firma v3 RSA (solo las cabeceras de rpm)."""
     if now is None:
-        # C2-5: sin una hora de confianza que pase quien llama, la pared, pero nunca por debajo de la última buena que
-        # vio Arx (obstime.floor): atrasar el reloj no resucita una firma caducada
+        # C2-5: sin una hora de confianza que pase quien llama, la pared, pero nunca por debajo de la última hora
+        # autenticada (obstime.trusted_floor): atrasar el reloj no resucita una firma caducada
         now = time.time()
         try:
             from arx import obstime
-            now = max(now, obstime.floor())
+            now = max(now, obstime.trusted_floor())
         except Exception as _err:  # noqa: BLE001 - sin su estado, la pared (y se cuenta)
             from arx.modules import vitals
             vitals.swallowed("openpgp.verify_bytes.floor", _err)

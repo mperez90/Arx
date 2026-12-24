@@ -31,7 +31,7 @@ API = "https://api.telegram.org"
 POLL_S = 25
 MAX_FAILS = 5
 LOCKOUT_S = 900
-MAX_MUTE_H = 72
+MAX_MUTE_H = notify.MUTE_MAX_H
 HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
            "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
