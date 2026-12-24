@@ -159,6 +159,85 @@ class TheGateIsNotRestartedBeforeItHoldsTheAccounts(_NewInstall):
     def test_when_it_holds_them_it_is_restarted_as_always(self):
         self.assertTrue(selfprotect.gate_holds_accounts(timeout=0.0))
 
+    def test_a_gate_ahead_of_the_disk_is_said_brought_up_to_date_and_restarted(self):
+        """La orden que activaba murió tras validar el código y antes de escribirlo: el gate la tiene activa."""
+        with mock.patch.object(accounts, "_activate_if_pending"):   # muere antes de escribirlo
+            self.assertTrue(self.login("labadmin", KEY, perm="accounts", action="account key add"))
+        self.assertEqual((self.photo()["status"], accounts.load()["accounts"]["labadmin"]["status"]),
+                         ("active", "pending"))
+        self.assertEqual(selfprotect.gate_holds_accounts(timeout=0.0), ("ahead", frozenset({"labadmin"})))
+        restarted, out = [], []
+        with mock.patch("arx.modules.gate.install_unit", lambda: restarted.append(1) or False), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            gate_cli._restart_gate()
+        self.assertEqual(restarted, [1])                              # se reinicia
+        self.assertTrue(any("pendiente" in line for line in out), out)
+        self.assertEqual(accounts.load()["accounts"]["labadmin"]["status"], "active")   # el fichero, al día
+        self.assertTrue(selfprotect.gate_holds_accounts(timeout=0.0))
+
+
+class WhatTheRestartCheckDoesWithOthers(_NewInstall):
+    def test_a_gate_of_before_without_the_body_print_is_restarted_as_before(self):
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=None, **k: {"accounts": "huella"}):
+            self.assertIs(selfprotect.gate_holds_accounts(timeout=0.0), True)
+
+    def test_without_a_gate_that_answers_nothing_is_lost(self):
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=None, **k: None):
+            self.assertIs(selfprotect.gate_holds_accounts(timeout=0.0), True)
+
+
+class AnActivationDuringAShutdownIsWrittenAtOnce(_NewInstall):
+    def test_the_disk_starts_resting_after_the_code_is_checked(self):
+        calls = iter([False])                                        # al validar, aún no; al sellar, ya en reposo
+        with mock.patch.object(selfprotect.config, "disk_resting", lambda: next(calls, True)), \
+                mock.patch.object(self.k, "_state_writable", return_value=True), \
+                mock.patch.object(accounts, "_activate_if_pending"):
+            self.login("labadmin", KEY, perm="accounts", action="account key add")
+        self.assertEqual(self.photo()["status"], "active")
+        self.assertFalse(getattr(self.k, "_auth_dirty", False))        # escrito ya, no para después
+
+
+class OnlyWhatTheGateHoldsActiveIsBroughtUpToDate(_NewInstall):
+    def test_another_account_left_pending_meanwhile_is_not_activated(self):
+        with mock.patch.object(accounts, "_activate_if_pending"):
+            self.assertTrue(self.login("labadmin", KEY, perm="accounts", action="account key add"))
+        held = selfprotect.gate_holds_accounts(timeout=0.0)
+        d = accounts.load()                                          # entre medias, otra orden deja otra pendiente
+        d["accounts"]["otra"] = {**d["accounts"]["labadmin"], "status": "pending", "role": "subadmin"}
+        with mock.patch.object(accounts, "vouch_base", lambda *a, **k: None):
+            accounts._save(d)
+        photo = accounts.snapshot()["accounts"]["otra"]              # y el gate la tiene, pendiente (su alta)
+        self.k.accts = {**self.k.accts, "accounts": {**self.k.accts["accounts"], "otra": photo}}
+        with mock.patch.object(selfprotect, "gate_holds_accounts", lambda *a, **k: held), \
+                mock.patch("arx.modules.gate.install_unit", lambda: False), mock.patch("builtins.print"):
+            gate_cli._restart_gate()
+        d = accounts.load()["accounts"]
+        self.assertEqual((d["labadmin"]["status"], d["otra"]["status"]), ("active", "pending"))
+
+
+class OneOfSeveralPending(_NewInstall):
+    def test_the_gate_activated_only_one_of_two_and_that_one_is_ahead(self):
+        d = accounts.load()
+        d["accounts"]["otra"] = {**d["accounts"]["labadmin"], "status": "pending", "role": "subadmin"}
+        with mock.patch.object(accounts, "vouch_base", lambda *a, **k: None):
+            accounts._save(d)
+        photo = accounts.snapshot()["accounts"]["otra"]
+        self.k.accts = {**self.k.accts, "accounts": {**self.k.accts["accounts"], "otra": photo}}
+        with mock.patch.object(accounts, "_activate_if_pending"):
+            self.assertTrue(self.login("labadmin", KEY, perm="accounts", action="account key add"))
+        self.assertEqual(selfprotect.gate_holds_accounts(timeout=0.0), ("ahead", frozenset({"labadmin"})))
+
+
+class AnActivationThatCannotBeSealedIsUndone(_NewInstall):
+    def test_it_does_not_stay_only_in_memory_and_the_pass_still_holds(self):
+        with mock.patch.object(self.k, "_persist_auth", return_value=False), \
+                mock.patch.object(selfprotect.config, "disk_resting", lambda: False), \
+                mock.patch.object(accounts, "_activate_if_pending"):
+            ok = self.login("labadmin", KEY, perm="accounts", action="account key add")
+        self.assertTrue(ok)                                           # el pase, como antes
+        self.assertEqual(self.photo()["status"], "pending")
+        self.assertNotIn("self_account_activated", self.events())
+
 
 if __name__ == "__main__":
     unittest.main()
