@@ -66,6 +66,12 @@ def _readings() -> tuple[float, float, str]:
     return wall, boot, boot_id
 
 
+def boot_now() -> float:
+    """CLOCK_BOOTTIME en segundos (el monotónico donde no lo hay): no lo mueve ningún cambio de la pared y cuenta
+    también lo que la máquina pasa suspendida (una VM parada gasta su plazo). Para los plazos de dentro de un arranque."""
+    return _readings()[1]
+
+
 def _path():
     return config.state_dir() / STATE
 

@@ -3096,8 +3096,37 @@ def scrub_totp(held: dict | None) -> list[str]:
     return gone
 
 
+def _window_set(obj, name: str, until) -> None:
+    """C2-1: una ventana que abre una persona dura lo que se pidió, medido con CLOCK_BOOTTIME (obstime.boot_now): ningún
+    cambio de la pared (date -s, un paso de NTP, en un sentido o en el otro) la alarga ni la acorta. `until` es la hora
+    de pared que pide quien la abre; de ella solo cuenta cuánto falta ahora."""
+    from arx import obstime
+    until = float(until or 0.0)
+    left = max(0.0, until - time.time()) if until else 0.0
+    obj.__dict__[f"_{name}_boot"] = obstime.boot_now() + left if left else 0.0
+
+
+def _window_left(obj, name: str) -> float:
+    """Los segundos que le quedan a esa ventana (0.0: cerrada), de CLOCK_BOOTTIME."""
+    from arx import obstime
+    end = float(obj.__dict__.get(f"_{name}_boot", 0.0) or 0.0)
+    return max(0.0, end - obstime.boot_now()) if end else 0.0
+
+
+def _window_get(obj, name: str) -> float:
+    """La hora de pared en que acaba, calculada ahora desde lo que le queda (para contestar y enseñarla), o 0.0."""
+    left = _window_left(obj, name)
+    return time.time() + left if left else 0.0
+
+
 class Keeper:
     """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
+
+    # C2-1: las dos ventanas que abre una persona, medidas con CLOCK_BOOTTIME (_window_set/_window_get)
+    unlocked_until = property(lambda self: _window_get(self, "unlock"),
+                              lambda self, v: _window_set(self, "unlock", v))
+    mod_unlocked_until = property(lambda self: _window_get(self, "mod_unlock"),
+                                  lambda self, v: _window_set(self, "mod_unlock", v))
 
     def __init__(self, cfg: dict | None, watch_path=None):
         self.cfg = cfg or {}
@@ -5100,6 +5129,17 @@ class Keeper:
         _dns_known["gate"] = False
         return {"ok": True}
 
+    def _close_ended_windows(self) -> None:
+        """C2-1: el núcleo mide sus ventanas con su monotónico, que no avanza mientras la máquina está suspendida: una que
+        CLOCK_BOOTTIME ya dio por acabada se cierra aquí también en el núcleo (una VM suspendida gasta su plazo)."""
+        if getattr(self, "sg", None) is not None and getattr(self.sg, "unlock_until_ns", 0) \
+                and not _window_left(self, "unlock"):
+            self.sg.unlock(0)
+        if self.__dict__.get("_mod_unlock_boot") and not _window_left(self, "mod_unlock"):
+            self.__dict__["_mod_unlock_boot"] = 0.0
+            if getattr(self, "mg", None) is not None:
+                self._sync_modules()
+
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
@@ -5156,6 +5196,7 @@ class Keeper:
                 self._sync_kcover()   # barato: dice por qué no; con el hilo arx-kcover, lo hace él (O13)
             if getattr(self, "kc_thread", None) is None and self.lin is not None:
                 self._lineage_tick()   # sin el hilo arx-kcover (sin LSM bpf), las marcas se atienden aquí
+        self._close_ended_windows()
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -6491,10 +6532,10 @@ class Keeper:
                 return
         from arx.modules.selfprofile import section
         try:
-            until = self.mod_unlocked_until
+            left = _window_left(self, "mod_unlock")   # C2-1: lo que le queda de verdad; la pared no la mueve
             with section("modules.set"):
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
-                            time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
+                            time.monotonic_ns() + int(left * 1e9) if left else 0)
             with section("modules.procs"):
                 self.mg.protect(self._mine(ids))
             with section("modules.fds"):
@@ -9604,7 +9645,8 @@ class Keeper:
             except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
                 vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
         if self.sg is not None:
-            self.sg.unlock(time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0)
+            left = _window_left(self, "unlock")      # C2-1: lo que le queda de verdad, no lo que diga la pared
+            self.sg.unlock(time.monotonic_ns() + int(left * 1e9) if left else 0)
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
             try:
                 self.word = (config.load_config() or {}).get("auth_word") or self.word
