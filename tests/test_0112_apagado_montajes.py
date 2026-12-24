@@ -456,10 +456,11 @@ class TheExpectedMountByWhatItIs(tt._Places):
                     "/dev/vdc1 /srv ext4 defaults 0 2\n")
         with open(info, "w") as f:
             f.write("22 1 254:1 / / rw - ext4 /dev/vda1 rw\n")
-        with mock.patch.object(selfprotect, "FSTAB", fstab), mock.patch.object(selfprotect, "MOUNTINFO", info):
+        with mock.patch.object(selfprotect, "FSTAB", fstab), mock.patch.object(selfprotect, "MOUNTINFO", info), \
+                mock.patch.object(selfprotect, "_chase", os.path.normpath):
             got = selfprotect.fstab_to_come(["/var/lib/arx", "/var/log/arx"])
-        self.assertEqual(got, [{"point": "/var/lib/arx", "spec": "UUID=1234", "type": "ext4"},
-                               {"point": "/var/log", "spec": "nas:/x", "type": "nfs4"}])
+        self.assertEqual(got, [{"point": "/var/lib/arx", "spec": "UUID=1234", "type": "ext4", "opts": "nofail"},
+                               {"point": "/var/log", "spec": "nas:/x", "type": "nfs4", "opts": "_netdev"}])
 
 
 class TheGatesViewWhenItsDirectoryIsGone(tt._Places):
@@ -909,6 +910,13 @@ class TheStopAnchor(t._Clean):
         self.assertEqual(self.check([self.anchor(7, "x", aux=5)], mark=False), 0)
         self.assertEqual(self.recorded, [])
 
+    def test_one_of_an_earlier_soft_reboot_does_not_disagree_with_this_one(self):
+        """a10: la de un soft-reboot anterior (su línea ya no está) junto a la de ahora: solo cuenta la de ahora."""
+        head = self.line(7, boot="b1")
+        old = self.anchor(3, "cabeza de antes del soft-reboot", aux=4, at=time.time() - 600)
+        self.assertEqual(self.check([self.anchor(7, head), old], mark=False), 1)
+        self.assertEqual([e["kind"] for e in self.recorded], ["self_stopped"])
+
     def test_a_seen_only_counts_from_its_own_set(self):
         from arx.modules import bpflsm
         head = "cabeza de la parada"
@@ -965,25 +973,128 @@ class WhatFstabSaidAtStart(t._Clean):
     """Lo de dentro de los directorios de Arx que se acepta es lo que /etc/fstab declaraba al arrancar (como la raíz):
     sus líneas se recuerdan entonces y van con lo que el gate deja en /run."""
 
+    def setUp(self):
+        super().setUp()
+        # las rutas de las pruebas, tal cual (en macOS /var es un enlace); la prueba de los enlaces usa el de verdad
+        p = mock.patch.object(selfprotect, "_chase", os.path.normpath)
+        p.start()
+        self.addCleanup(p.stop)
+        old = dict(config._places)
+        self.addCleanup(config._places.update, old)
+
     def fstab(self, rows):
         path = os.path.join(self.d, "fstab")
         with open(path, "w") as f:
             f.write("\n".join(rows) + "\n")
         return mock.patch.object(selfprotect, "FSTAB", path)
 
+    def declared(self, row, m, rows=(), table=None):
+        with self.fstab([*rows, row]):
+            config._places["inner"] = selfprotect.fstab_inside(["/var/lib/arx"])
+        return selfprotect.fstab_declared(m, table)
+
     def test_the_lines_inside_are_remembered(self):
         with self.fstab(["/dev/sdb1 /var/lib/arx/vault ext4 defaults 0 2", "UUID=1 /var/lib/arx ext4 defaults 0 2",
                          "/dev/sdc1 /srv ext4 defaults 0 2", "/dev/sdd1 /var/lib/arx/x swap sw 0 0",
                          "/dev/sde1 /var/lib/arx/y ext4 noauto 0 0"]):
             got = selfprotect.fstab_inside(["/var/lib/arx"])
-        self.assertEqual(got, [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}])
+        self.assertEqual(got, [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4",
+                                "opts": "defaults"}])
+
+    def test_the_root_of_the_mount_is_the_filesystems_own(self):
+        """Otro directorio del mismo disco montado ahí no es lo que declara la línea."""
+        row = "/dev/sdb1 /var/lib/arx/q ext4 defaults,nofail 0 2"
+        m = {"point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "ext4", "root": "/"}
+        with mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared(row, m))
+            self.assertFalse(self.declared(row, dict(m, root="/mio")))
+
+    def test_btrfs_its_subvolume(self):
+        m = {"point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "btrfs", "root": "/@arx",
+             "super": "rw,ssd,subvolid=257,subvol=/@arx"}
+        with mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvol=@arx 0 0", m))
+            self.assertTrue(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvolid=257 0 0", m))
+            self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvol=@otro 0 0", m))
+            # un directorio dentro del subvolumen, no su raíz
+            self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs subvol=@arx 0 0",
+                                           dict(m, root="/@arx/dentro")))
+            # sin subvol=: el de por defecto del sistema de ficheros
+            with mock.patch.object(selfprotect, "_btrfs_default_id", lambda mount: 257):
+                self.assertTrue(self.declared("/dev/sdb1 /var/lib/arx/q btrfs defaults 0 0", m))
+            with mock.patch.object(selfprotect, "_btrfs_default_id", lambda mount: 300):
+                self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs defaults 0 0", m))
+            with mock.patch.object(selfprotect, "_btrfs_default_id", lambda mount: None):
+                self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q btrfs defaults 0 0", m))
+
+    def test_a_bind_is_the_directory_it_names(self):
+        root_fs = {"id": 20, "point": "/", "source": "/dev/sda1", "fstype": "ext4", "root": "/", "dev": 0x801}
+        srv = {"id": 30, "point": "/srv", "source": "/dev/sdc1", "fstype": "ext4", "root": "/", "dev": 0x821}
+        m = {"id": 40, "point": "/var/lib/arx/q", "source": "/dev/sda1", "fstype": "ext4", "root": "/data/q",
+             "dev": 0x801}
+        row = "/data/q /var/lib/arx/q none bind 0 0"
+        with mock.patch.object(config, "top_mount", lambda path, table=None, host=False:
+                               srv if str(path).startswith("/srv") else root_fs), \
+                mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared(row, m, table=[root_fs, srv, m]))
+            self.assertFalse(self.declared(row, dict(m, root="/data/otro"), table=[root_fs, srv, m]))
+            self.assertFalse(self.declared(row, dict(m, dev=0x999), table=[root_fs, srv, m]))
+            # el origen en un disco que su línea declara: ese disco, con su raíz
+            rows = ["/dev/sdc1 /srv ext4 defaults 0 2"]
+            bind = {"id": 41, "point": "/var/lib/arx/q", "source": "/dev/sdc1", "fstype": "ext4", "root": "/q",
+                    "dev": 0x821}
+            self.assertTrue(self.declared("/srv/q /var/lib/arx/q none bind 0 0", bind, rows, [root_fs, srv, bind]))
+            self.assertFalse(self.declared("/srv/q /var/lib/arx/q none bind 0 0", dict(bind, root="/otro"), rows,
+                                           [root_fs, srv, bind]))
+            # y si lo que hay en /srv no es lo que su línea declaraba, tampoco
+            srv["source"] = "/dev/sdz9"
+            self.assertFalse(self.declared("/srv/q /var/lib/arx/q none bind 0 0", bind, rows, [root_fs, srv, bind]))
+
+    def test_an_automount_and_what_it_mounts(self):
+        row = "/dev/sdb1 /var/lib/arx/q ext4 noauto,x-systemd.automount 0 2"
+        auto = {"id": 50, "point": "/var/lib/arx/q", "source": "systemd-1", "fstype": "autofs", "root": "/",
+                "super": "rw,fd=56,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7777"}
+        real = {"id": 51, "point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "ext4", "root": "/"}
+        selfprotect._AUTOFS_SEEN.clear()
+        with mock.patch.object(selfprotect.os, "listdir", lambda p: ["3", "4"] if p == "/proc/1/fd" else []), \
+                mock.patch.object(selfprotect.os, "readlink", lambda p: "pipe:[7777]" if p == "/proc/1/fd/4" else "x"), \
+                mock.patch.object(selfprotect.os.path, "realpath", lambda p, *a, **k: p):
+            self.assertTrue(self.declared(row, auto))                  # el autofs de systemd (su tubería, de PID 1)
+            self.assertTrue(self.declared(row, real))                  # lo que monta al primer acceso
+        selfprotect._AUTOFS_SEEN.clear()
+        with mock.patch.object(selfprotect.os, "listdir", lambda p: ["3"] if p == "/proc/1/fd" else []), \
+                mock.patch.object(selfprotect.os, "readlink", lambda p: "pipe:[1]"):
+            self.assertFalse(self.declared(row, auto))                 # un autofs cuya tubería no es de PID 1
+        self.assertFalse(self.declared("/dev/sdb1 /var/lib/arx/q ext4 defaults 0 2", auto))   # sin automount
+        self.assertFalse(self.declared(row, dict(auto, source="otro")))
+        # noauto sin automount: no lo monta el arranque
+        with self.fstab(["/dev/sdb1 /var/lib/arx/q ext4 noauto 0 2"]):
+            self.assertEqual(selfprotect.fstab_inside(["/var/lib/arx"]), [])
+
+    def test_a_point_written_through_a_link_is_the_one_the_kernel_gives(self):
+        real, link = os.path.join(self.d, "disco", "arx"), os.path.join(self.d, "varlib")
+        os.makedirs(os.path.join(real, "q"))
+        os.symlink(real, link)
+        with self.fstab([f"/dev/sdb1 {link}/q ext4 defaults 0 2"]), \
+                mock.patch.object(selfprotect, "_chase", lambda p: os.path.realpath(os.path.normpath(p))):
+            got = selfprotect.fstab_inside([os.path.realpath(link)])
+        self.assertEqual([e["point"] for e in got], [os.path.join(os.path.realpath(link), "q")])
+
+    def test_quotes_in_a_tag(self):
+        m = {"point": "/var/lib/arx/q", "source": "/dev/sdb1", "fstype": "ext4", "root": "/"}
+        with mock.patch.object(selfprotect.os.path, "realpath",
+                               lambda p, *a, **k: "/dev/sdb1" if p.endswith("by-uuid/ab-1") or p == "/dev/sdb1" else p):
+            self.assertTrue(self.declared("UUID=ab-1 /var/lib/arx/q ext4 defaults 0 2", m))
+            self.assertTrue(self.declared('UUID="ab-1" /var/lib/arx/q ext4 defaults 0 2', m))
+            self.assertTrue(self.declared("UUID='ab-1' /var/lib/arx/q ext4 defaults 0 2", m))
+            self.assertFalse(self.declared('UUID="ab-2" /var/lib/arx/q ext4 defaults 0 2', m))
 
     def test_only_what_was_remembered_counts(self):
         m = {"point": "/var/lib/arx/vault", "source": "/dev/sdb1", "fstype": "ext4"}
         old = config._places.get("inner")
         self.addCleanup(config._places.__setitem__, "inner", old)
         config._places["inner"] = []
-        with mock.patch.object(selfprotect, "fstab_matches", lambda entry, mount: True):
+        with mock.patch.object(selfprotect, "fstab_matches", lambda entry, mount, *a, **k: True):
             self.assertFalse(selfprotect.fstab_declared(m))
             config._places["inner"] = [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}]
             self.assertTrue(selfprotect.fstab_declared(m))
@@ -1002,6 +1113,120 @@ class WhatFstabSaidAtStart(t._Clean):
             self.assertTrue(config.publish_places(0))
             doc = config.published_doc(0)
         self.assertEqual(doc["inner"], config.places_inner())
+
+
+class TheRecordOfThisBootInRun(t._Clean):
+    """Lo declarado es lo del arranque: lo que el gate deja en /run lo ancla en el núcleo (ANCHOR_PLACES); el gate que
+    vuelve en este arranque y no lo encuentra, o no es eso, no lo rehace con lo de ahora y lo dice."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})
+        p.start()
+        self.addCleanup(p.stop)
+        old = dict(config._places)
+        self.addCleanup(config._places.update, old)
+        p = mock.patch.object(config, "_root_id", lambda: {"dev": 1})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def publish(self, inner=None):
+        config.remember_places({"/var/lib/arx": {"dev": 1, "fsid": 2}}, [], [],
+                               inner if inner is not None else
+                               [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}])
+        self.assertTrue(config.publish_places(0))
+        return config.places_written()
+
+    def verdict(self, anchors):
+        with mock.patch.object(selfprotect, "places_anchors", lambda soft: anchors):
+            return selfprotect.places_verdict(config.published_doc(0), 0)
+
+    def test_the_same_as_anchored_is_taken(self):
+        digest = self.publish()
+        self.assertIsNone(self.verdict([digest]))
+        self.assertIsNone(self.verdict([]))                         # el primer gate de este arranque
+
+    def test_removed_or_changed_is_said(self):
+        digest = self.publish()
+        os.unlink(os.path.join(self.d, "run", config.PLACES_FILE))
+        self.assertEqual(self.verdict([digest]), "gone")
+        self.publish([{"point": "/var/lib/arx/otro", "spec": "/dev/sdz9", "type": "ext4"}])
+        self.assertEqual(self.verdict([digest]), "changed")
+
+    def test_one_of_a_previous_arx_is_informative_and_one_of_this_schema_without_its_lines_is_not(self):
+        path = os.path.join(self.d, "run", config.PLACES_FILE)
+        self.publish()
+        doc = json.load(open(path))
+        doc.pop("inner")
+        doc.pop("schema")
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        os.chmod(path, 0o600)
+        self.assertEqual(self.verdict([]), "old")
+        doc["schema"] = config.PLACES_SCHEMA
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        self.assertEqual(self.verdict([]), "changed")
+        f = selfprotect.findings([{"at": 1.0, "action": "self_places_record", "why": "old"}])
+        self.assertEqual((f[0]["sev"], f[0]["why"]), ("info", "se completa al reiniciar el equipo"))
+        f = selfprotect.findings([{"at": 1.0, "action": "self_places_record", "why": "gone"}])
+        self.assertEqual(f[0]["sev"], "high")
+
+    def test_the_gate_that_comes_back_does_not_take_what_fstab_says_now(self):
+        digest = self.publish()
+        os.unlink(os.path.join(self.d, "run", config.PLACES_FILE))
+        fstab = os.path.join(self.d, "fstab")
+        with open(fstab, "w") as f:
+            f.write("/dev/sdz9 /var/lib/arx/nuevo ext4 defaults 0 2\n")
+        with mock.patch.object(selfprotect, "places_anchors", lambda soft: [digest]), \
+                mock.patch.object(selfprotect, "FSTAB", fstab), \
+                mock.patch.object(selfprotect, "valid_mark", lambda: False), \
+                mock.patch.object(selfprotect, "active_mounts", lambda paths: []), \
+                mock.patch.object(config, "place_paths", lambda: ["/var/lib/arx"]), \
+                mock.patch.object(selfprotect, "_chase", os.path.normpath), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None: 0):
+            selfprotect.gate_places()
+        self.assertEqual(config.places_inner(), [])
+        self.assertEqual(config.places_expected(), [])
+        self.assertEqual(selfprotect._places_said.get("why"), "gone")
+
+    def test_a_doc_with_its_lines_keeps_them_whatever_fstab_says_now(self):
+        """n09: el documento lleva sus líneas; las de ahora no las sustituyen."""
+        fstab = os.path.join(self.d, "fstab")
+        with open(fstab, "w") as f:
+            f.write("/dev/sdz9 /var/lib/arx/nuevo ext4 defaults 0 2\n")
+        doc = {"places": {"/var/lib/arx": {"dev": 1, "fsid": 2}}, "mounts": [], "expected": [],
+               "inner": [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}]}
+        with mock.patch.object(selfprotect, "FSTAB", fstab), \
+                mock.patch.object(config, "place_paths", lambda: ["/var/lib/arx"]):
+            selfprotect._remember_doc(doc)
+        self.assertEqual([e["point"] for e in config.places_inner()], ["/var/lib/arx/vault"])
+
+    def test_the_gate_anchors_before_writing_and_keeps_the_last_two(self):
+        from arx.modules import bpflsm
+        k = selfprotect.Keeper({})
+        put = {}
+
+        class Sec:
+            def anchors(self):
+                return {key: v for key, v in put.items()}
+
+            def anchor_put(self, kind, aux, aid, at, digest, only=False):
+                put[(kind, aux, aid)] = (at, digest)
+                return True
+
+            def anchor_drop(self, kind, aux, aid):
+                put.pop((kind, aux, aid), None)
+        k.sec = Sec()
+        put[(bpflsm.ANCHOR_PLACES, 9, 0)] = (1.0, b"de otro soft-reboot")
+        with mock.patch.object(selfprotect, "_soft_count", lambda: 0):
+            k._anchor_places(b"a" * 32)
+            k._anchor_places(b"b" * 32)
+            k._anchor_places(b"b" * 32)                               # la misma: nada
+            k._anchor_places(b"c" * 32)
+        self.assertEqual(sorted(v[1] for key, v in put.items() if key[0] == bpflsm.ANCHOR_PLACES),
+                         [b"b" * 32, b"c" * 32])
+        self.assertNotIn((bpflsm.ANCHOR_PLACES, 9, 0), put)
 
 
 class TheWitnessScannerThread(unittest.TestCase):

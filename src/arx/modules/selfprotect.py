@@ -9640,7 +9640,7 @@ def _mounted_at_boot(row: dict) -> bool:
     return row.get("type") != "swap" and ("noauto" not in opts or AUTOMOUNT in opts)
 
 
-def _line(row: dict) -> dict:
+def _row_line(row: dict) -> dict:
     return {k: row[k] for k in ("point", "spec", "type", "opts") if row.get(k)}
 
 
@@ -9653,7 +9653,7 @@ def _bind_cover(rows: list[dict], spec: str, depth: int = 0) -> dict:
     if not near:
         return {"point": "/"}
     row = max(near, key=lambda r: len(r["point"]))
-    out = _line(row)
+    out = _row_line(row)
     if depth < 3 and _is_bind(row.get("opts")) and str(row.get("spec") or "").startswith("/") and \
             os.path.normpath(row["spec"]) != spec:
         out["cover"] = _bind_cover([r for r in rows if r is not row], row["spec"], depth + 1)
@@ -9681,7 +9681,7 @@ def fstab_to_come(paths: list[str]) -> list[dict]:
         if where == "/" or where in mounted or any(e["point"] == where for e in out):
             continue
         if any(w == where or w.startswith(where.rstrip("/") + "/") for w in wanted):
-            out.append(_line(row))
+            out.append(_row_line(row))
     return out
 
 
@@ -9712,7 +9712,7 @@ def fstab_inside(paths: list[str]) -> list[dict]:
             continue
         where = row["point"]
         if any(where.startswith(b.rstrip("/") + "/") for b in bases) and not any(e["point"] == where for e in out):
-            line = _line(row)
+            line = _row_line(row)
             if _is_bind(row.get("opts")) and str(row.get("spec") or "").startswith("/"):
                 line["cover"] = _bind_cover([r for r in rows if r is not row], row["spec"])
             out.append(line)
@@ -9726,7 +9726,7 @@ def _fstab_entry(point: str) -> dict | None:
     want = _chase(point or "/")
     for row in rows:
         if row["point"] == want:
-            line = dict(_line(row), point=point)
+            line = dict(_row_line(row), point=point)
             if _is_bind(row.get("opts")) and str(row.get("spec") or "").startswith("/"):
                 line["cover"] = _bind_cover([r for r in rows if r is not row], row["spec"])
             return line
