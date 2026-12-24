@@ -3189,9 +3189,6 @@ class Keeper:
         """«files» del conjunto con lo que se calcula por ruta (fuera de su cerrojo): con la generación leída ANTES de
         calcular, una lista que no vio lo que entró entretanto (una llave asentada, un fichero retenido) solo añade, y
         se calcula otra vez en el acto. True si quedó exactamente lo calculado."""
-        if not callable(getattr(self.sec, "generation", None)):
-            self.sec.set_files(compute())         # (un conjunto sin generación: el de las pruebas)
-            return True
         for _ in range(4):
             gen = self.sec.generation()
             if self.sec.set_files(compute(), gen=gen) is not False:
@@ -3264,8 +3261,12 @@ class Keeper:
             if self.totp_inode is None:
                 self.totp_inode = _totp_ident()
             if self.totp_inode is not None:
-                with contextlib.suppress(Exception):
+                try:
                     self._set_files(lambda: {self._totp_guard_key()} | self._extra_guard())   # antes de quitar vacantes
+                except Exception as _err:  # noqa: BLE001 - el conjunto nuevo sigue; lo que no guardó se dice en alto
+                    vitals.counted("selfprotect.Keeper._establish_secrets", _err)
+                    print(tr("⚠ gate: the new pinned set could not take the files it guards ({e}); it tries again on "
+                             "the next turn", e=f"{type(_err).__name__}: {str(_err)[:120]}"), flush=True)
             used = _handoff.get("used")
             if used:
                 # el traspaso que tomó este gate al arrancar, usado: ningún otro arranque sin estado lo vuelve a tomar

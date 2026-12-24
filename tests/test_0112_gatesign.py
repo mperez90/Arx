@@ -657,7 +657,8 @@ class TheSetListsTheKeys(_Signed):
             self.assertEqual(len(got), len(gatesign.KEY_FILES))
             self.assertTrue(got <= self.k._extra_guard())
             calls = []
-            self.k.sec = mock.Mock(files=set(), set_files=lambda f: calls.append(set(f)), generation=None)
+            self.k.sec = mock.Mock(files=set(), set_files=lambda f, gen=None: calls.append(set(f)) or True,
+                                   generation=lambda: 0)
             self.k.totp_inode = None
             with mock.patch.object(selfprotect.Keeper, "_registered", lambda s: True):
                 self.k._sync_extra()
@@ -676,9 +677,13 @@ class TheSetListsTheKeys(_Signed):
             def set_who(self, who):
                 pass
 
-            def set_files(self, files):
+            def generation(self):
+                return 0
+
+            def set_files(self, files, gen=None):
                 self.calls.append(set(files))
                 self.files = set(files)
+                return True
         self.k.sec, self.k.totp_inode, self.k.totp_wait = Set(), None, False
         with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 7), \
                 mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev), \
@@ -1297,9 +1302,11 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         sec = mock.Mock(files=set(files))
         sec.lists = lambda d, i: any((f[0], f[1]) == (d, i) for f in sec.files)
 
-        def set_files(fs):
+        def set_files(fs, gen=None):
             sec.files = set(fs)
+            return True
         sec.set_files = set_files
+        sec.generation = lambda: 0
         sec.add_file = lambda d, i, g=0: set_files(sec.files | {(d, i, g)})
         self.k.sec = sec
         for p in (mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 0),
