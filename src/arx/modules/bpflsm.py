@@ -24,6 +24,7 @@ servicio) este backend no se activa: no puede casar rutas en el núcleo.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import struct
@@ -1136,7 +1137,10 @@ NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
-MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 32
+# 0.1.2 (gatesign): «files» guarda el fichero de los secretos (dos mientras se reescribe), tpm-auth.key y las cinco llaves
+# que firman (una más mientras una sustituye a otra): con 8 no quedaba margen. Un conjunto de antes (de este arranque,
+# adoptado en un relevo) conserva el tamaño con que se creó: el tope de cada conjunto es el de su mapa (files_cap)
+MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 32
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -2671,6 +2675,10 @@ class SecretGuard:
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
         self.files: set[tuple[int, int]] = set()
+        try:   # cuántos ficheros caben en el «files» de este conjunto (uno de antes puede ser más pequeño)
+            self.files_cap = int(map_info(fds["files"])["max"]) if "files" in fds else MAX_SEC_FILES
+        except Exception:  # noqa: BLE001 - sin poder leerlo (un mapa de prueba), el de esta versión
+            self.files_cap = MAX_SEC_FILES
         self.who: set[tuple[int, int, int]] = set()
         self.seen: dict[int, int] = {}
         self.lost: int | None = 0            # los que no cupieron en `tries` desde la última lectura (drain_tries)
@@ -2770,7 +2778,7 @@ class SecretGuard:
         g = cls(path, fds, {k: int(v) for k, v in ids.items()}, False)
         g.who = {struct.unpack("<IIQ", k) for k in map_items(fds["who"], 16, 4, MAX_WHO)}
         g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0], struct.unpack("<QII", k)[2])
-                   for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
+                   for k in map_items(fds["files"], 16, 4, max(g.files_cap, MAX_SEC_FILES))}
         try:
             val = _elem(BPF_MAP_LOOKUP_ELEM, fds["occupied"], struct.pack("<I", 0), b"\0" * 4)
         except OSError:
@@ -2967,19 +2975,102 @@ class SecretGuard:
             map_update(self.fds["who"], who_key(*e), struct.pack("<I", 1))
         self.who = want
 
-    def set_files(self, files) -> None:
-        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0)."""
+    def _norm(self, files) -> set:
         gen = getattr(self, "schema", SET_SCHEMA) >= GEN_SCHEMA   # G1: los programas viejos solo buscan sin generación
-        want = {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files)[:MAX_SEC_FILES]
-                if f[1]}
+        return {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files) if f[1]}
+
+    def _guard_lock(self):
+        lock = self.__dict__.get("_files_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_files_lock", threading.RLock())
+        return lock
+
+    def _apply(self, want: set) -> None:
+        """El mapa «files», exactamente `want` (ya con lo retenido). Si no cabe, no cambia nada y lanza ENOSPC."""
+        if len(want) > getattr(self, "files_cap", MAX_SEC_FILES):
+            raise OSError(errno.ENOSPC, f"the pinned set keeps at most {self.files_cap} files")
         for d, i, g in want - self.files:          # G2: primero lo nuevo, después se quita lo viejo
             map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
         for d, i, g in self.files - want:
             map_delete(self.fds["files"], file_key(d, i, g))
         self.files = want
 
+    def _held(self) -> dict:
+        """{clave: [dueño, (dispositivo, inodo) de su stat, ya en su ruta]}. Ni el tiempo ni que el fichero se quede sin
+        nombre la sueltan (mientras el gate lo tiene abierto, el conjunto lo guarda): su dueño la suelta si no llegó a su
+        ruta (release_file), o la asienta (settle_file) y la suelta el primer repaso que la ve en su ruta."""
+        return self.__dict__.setdefault("held", {})
+
+    def generation(self) -> int:
+        """Cuántas veces entró algo en «files» (retenido, añadido, asentado) o salió por su dueño: quien calcula su lista
+        por ruta, fuera de este cerrojo, la lee ANTES y se la pasa a set_files."""
+        with self._guard_lock():
+            return int(self.__dict__.get("files_gen", 0))
+
+    def _bump(self) -> None:
+        self.__dict__["files_gen"] = int(self.__dict__.get("files_gen", 0)) + 1
+
+    def set_files(self, files, gen: int | None = None) -> bool:
+        """Esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0), más los que se están
+        escribiendo aparte (hold_file), que siguen hasta que su dueño los suelte o, ya asentados, hasta que esta lista
+        los incluya (vistos en su ruta). `gen`, la de generation() leída antes de calcular la lista: si desde entonces
+        entró o salió algo, la lista puede no verlo y aquí solo se añade (nada sale) y se devuelve False (que se calcule
+        otra vez ya). Si no caben en el conjunto, no cambia nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer
+        sitio a otro. True si quedaron exactamente esos (y lo retenido)."""
+        with self._guard_lock():
+            asked = self._norm(files)
+            held = self._held()
+            if gen is not None and int(gen) != int(self.__dict__.get("files_gen", 0)):
+                self._apply(self.files | asked | set(held))
+                return False
+            self._apply(asked | set(held))
+            for key in [k for k in asked if k in held and held[k][2]]:
+                held.pop(key, None)     # asentado y visto en su ruta: desde ahora lo guarda quien lo pide
+            return True
+
     def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
-        self.set_files(self.files | {(int(kdev), int(ino), int(gen))})
+        """Uno más; lo retenido por otros sigue retenido."""
+        with self._guard_lock():
+            self._apply(self.files | self._norm([(kdev, ino, gen)]))
+            self._bump()
+
+    def hold_file(self, kdev: int, ino: int, gen: int = 0, owner: str = "", ident=None) -> None:
+        """0.1.2 (gatesign): un fichero que se está escribiendo aparte (aún no en su ruta): se guarda ya y ningún
+        set_files lo quita hasta que su dueño lo suelte (keyfiles: settle_file si llegó a su ruta, release_file si no).
+        `ident`: su (dispositivo, inodo) del stat (holds). Las retenciones son de su dueño: las de otro no se tocan."""
+        with self._guard_lock():
+            key = next(iter(self._norm([(kdev, ino, gen)])))
+            self._apply(self.files | {key})
+            self._held()[key] = [owner, tuple(ident) if ident is not None else None, False]
+            self._bump()
+
+    def settle_file(self, kdev: int, ino: int, owner: str = "") -> None:
+        """Lo retenido llegó a su ruta: queda marcado así y sigue retenido hasta que un repaso con la generación de
+        ahora lo vea en su ruta (set_files); uno calculado antes no lo saca. Uno retenido por otro dueño, como está."""
+        with self._guard_lock():
+            held = self._held()
+            for f in [f for f in held if (f[0], f[1]) == (int(kdev), int(ino))]:
+                if held[f][0] == owner:
+                    held[f][2] = True
+            self._bump()
+
+    def release_file(self, kdev: int, ino: int, owner: str = "") -> None:
+        """Fuera del conjunto: uno sustituido o uno que no llegó a su sitio (con su descriptor ya cerrado: keyfiles).
+        Uno retenido por otro dueño se queda."""
+        with self._guard_lock():
+            held = self._held()
+            mine = {f for f in self.files if (f[0], f[1]) == (int(kdev), int(ino))}
+            if any(held.get(f, (owner,))[0] != owner for f in mine):
+                return
+            for f in mine:
+                held.pop(f, None)
+            self._apply(self.files - mine)
+            self._bump()
+
+    def holds(self, dev: int, ino: int) -> bool:
+        """¿Retiene este proceso ese fichero (dispositivo e inodo de su stat)?"""
+        with self._guard_lock():
+            return any(v[1] == (int(dev), int(ino)) for v in self._held().values())
 
     def lists(self, kdev: int, ino: int) -> bool:
         return any((d, i) == (int(kdev), int(ino)) for d, i, _g in self.files)

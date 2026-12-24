@@ -3121,9 +3121,9 @@ sudo arx witness verify <server>             # check its copy of that server's l
 On each server to protect:
 
 ```bash
-sudo arx witness add https://witness:8445 --pin <sha256> --code <code>   # pair (printed by `pair`)
+sudo arx witness add https://witness:8445 --pin <sha256> --code <code> --key <key>   # pair (account; printed by `pair`)
 sudo arx witness status                      # witnesses, last beat accepted, how much log was sent
-sudo arx witness test                        # a beat now
+sudo arx witness test                        # a beat now (account)
 sudo arx witness pause 30m --reason "kernel upgrade"   # you are going to stop Arx (account; at most 24 h)
 sudo arx witness pause --end
 sudo arx witness deadman https://hc-ping.com/<uuid>     # optional: a dead-man URL called on each healthy beat
@@ -3135,6 +3135,14 @@ number that only grows (nothing can be replayed), the boot id, when the guard la
 and the head of the sealed incident log. The **new lines of the log travel with it**, and anything high or
 critical leaves in seconds, not at the next minute. When Arx stops, its last beat says why: a restart, a
 shutdown, your declared pause, its uninstall, or a stop nobody announced.
+
+The keys Arx signs with (the beat, the Arx network and the sealed incident log) live with **Arx's gate**
+(`arx-gate.service`): with self-protection on, the kernel lets only the gate open them, and the gate signs what the
+guard, the last beat of a stop and the commands above ask for, each with its account permission. When Arx is
+removed with a removal permit (`arx authorize-upgrade --remove`), the last beat carries that permit, signed by the
+gate: the witness reports the uninstall with the account that allowed it, and an uninstall without one as critical.
+The witness has its own key (`--key`, printed by `arx witness pair`): if the same server is installed again and
+paired with it, the witness tells it, signed, what it saw of the previous Arx.
 
 The witness alerts through its own Arx channels (Telegram or webhook of that host; always in its journal) when a
 server **goes silent** for 3 minutes (stopped, frozen, cut off, down), when **Arx stops** without being a

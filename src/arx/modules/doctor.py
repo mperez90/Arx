@@ -1120,6 +1120,13 @@ def check_gate_secrets(c: dict) -> dict:
     if state in ("", "off"):
         return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
                                              "(self-protection off or no bpf LSM)"))
+    full = st.get("keys_full") if isinstance(st.get("keys_full"), dict) else None
+    if full:
+        # 0.1.2 (gatesign): un conjunto de antes (de este arranque, adoptado en una actualización) más pequeño
+        return _check("gate_secrets", WARN, tr("the set that guards Arx's secrets in the kernel has room for {n} files "
+                                               "and one of Arx's signing keys did not fit: it stays out of it until the "
+                                               "next reboot", n=full.get("cap") or "?"),
+                      tr("reboot when you can: the set made after it has room for all of them"))
     left = int(st.get("left_gate_tries") or 0)
     if state == "kernel" and left:
         # rev-integra2 (G1): el gate anterior, ya sin registro al irse, intentó abrirlos y el núcleo se lo negó

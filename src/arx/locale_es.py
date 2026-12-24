@@ -5483,6 +5483,8 @@ ES = {
         "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
     "  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back":
         "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
+    "  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now (it takes the new mode within 15 s; a new backend, the next time it starts).":
+        "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
@@ -11003,6 +11005,52 @@ ES = {
         "TPM{strict}: {paths}",
     " (with protect.tpm_strict)":
         " (con protect.tpm_strict)",
+    '⚠ incident log: the gate is not sealing it now; new lines wait (at most {s} s, then unsealed)':
+        '⚠ registro de incidentes: el gate no lo sella ahora; las líneas nuevas esperan (como mucho {s} s, después sin sellar)',
+    'the gate did not seal the incident log for {s} s: {w} line(s) waited and {u} were written unsealed (the next sealed line binds them)':
+        'el gate no selló el registro de incidentes durante {s} s: {w} línea(s) esperaron y {u} se escribieron sin sellar (las ata la siguiente línea sellada)',
+    'the incident log seals {n} line(s) other Arx commands wrote':
+        'el registro de incidentes sella {n} línea(s) que escribieron otras órdenes de Arx',
+    'not signed by the gate ({why})':
+        'sin la firma del gate ({why})',
+    'the witness key is 64 hex characters (as printed by arx witness pair)':
+        'la llave del testigo son 64 caracteres hexadecimales (como la imprime arx witness pair)',
+    'the gate did not sign the pairing ({why})':
+        'el gate no firmó el emparejamiento ({why})',
+    "the witness's own public key (printed by arx witness pair)":
+        'la llave pública propia del testigo (la imprime arx witness pair)',
+    '  ⓘ the witness saw the previous Arx of this server removed with a permit: self-protection now reports a reinstall (high), not an unchecked earlier installation':
+        '  ⓘ el testigo vio quitar con permiso el Arx anterior de este servidor: la autoprotección avisa ahora de una reinstalación (alto), no de una instalación anterior sin comprobar',
+    'The guardian syncs with the Arx network on its own cycle; a sync now needs an account with «configure».':
+        'El guardián se sincroniza con la red de Arx en su propio ciclo; sincronizar ahora pide una cuenta con «configure».',
+    'Arx was installed again on this server: the witness {w} saw the earlier Arx removed with the permit of {by}; self-protection still takes from the disk only what does not loosen it':
+        'Arx se instaló de nuevo en este servidor: el testigo {w} vio quitar el Arx anterior con el permiso de {by}; la autoprotección sigue tomando del disco solo lo que no la afloja',
+    'if you reinstalled it, this is expected: make the configuration yours with  sudo arx protect adopt':
+        'si lo reinstalaste tú, es lo esperado: haz tuya la configuración con  sudo arx protect adopt',
+    "Arx's signing key {key} is not the one its gate held: it was deleted or replaced, and the gate {how}":
+        'la llave de firma de Arx {key} no es la que tenía su gate: la borraron o la cambiaron, y el gate {how}',
+    'made a new one':
+        'hizo una nueva',
+    'found another one':
+        'encontró otra',
+    "the witnesses no longer recognize this server's signature (it has to be paired again): someone with root may be trying to speak for Arx":
+        'los testigos ya no reconocen la firma de este servidor (hay que emparejarlo de nuevo): alguien con root puede estar intentando hablar por Arx',
+    'Arx was uninstalled with the permit of {who}.':
+        'Arx se desinstaló con el permiso de {who}.',
+    'Arx was UNINSTALLED without a permit: its gate did not vouch for the removal. Someone with root may be removing its defense.':
+        'Arx se DESINSTALÓ sin permiso: su gate no respaldó la retirada. Alguien con root puede estar quitando su defensa.',
+    "  ⓘ the witness watched an earlier Arx of this server: {status}{permit}":
+        "  ⓘ el testigo vigiló un Arx anterior de este servidor: {status}{permit}",
+    ", removed with a permit":
+        ", quitado con permiso",
+    "read Arx's signing key {name}":
+        "leer la llave de firma de Arx {name}",
+    "only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)":
+        "solo el gate de Arx abre las llaves con las que firma Arx (los latidos, la red, el registro de incidentes)",
+    "  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept its signature ({why})":
+        "  ⚠ el testigo dice que vigiló un Arx anterior de este servidor, pero el gate no aceptó su firma ({why})",
+    "  ⓘ {n} line(s) at the end, written by other Arx commands, wait for the guardian to seal them (within a minute)":
+        "  ⓘ {n} línea(s) del final, escritas por otras órdenes de Arx, esperan a que las selle el guardián (en un minuto)",
     # gatestop (2): las unidades de Arx, como Arx las declara
     "someone lowered the limits of Arx's gate or raised its OOM score ({what}): put back as its unit declares them":
         "alguien bajó los topes del gate de Arx o subió su puntuación para el OOM ({what}): repuestos como los declara "
@@ -11102,6 +11150,11 @@ ES = {
     "turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it (ext4, xfs, btrfs)":
         "quita protect.tpm_strict para ellos, o deja sus programas en un sistema de ficheros que la dé (ext4, xfs, "
         "btrfs)",
+    "the incident log key is replaced from epoch {ep} on by one only Arx's gate has held; the witnesses receive it over their pinned channel":
+        "la llave del registro de incidentes se sustituye desde la época {ep} por una que solo ha tenido el gate de Arx; "
+        "los testigos la reciben por su canal fijado",
+    "its incident log key was replaced from epoch {ep} on (by its gate)":
+        "su llave del registro de incidentes se sustituyó desde la época {ep} (su gate)",
     # gatestop (3): los topes de las unidades de Arx y de los slices de encima, arx protect limits
     "systemd tried to apply limits to {file} outside a window of an Arx account; the kernel held it ({n} time(s)): Arx "
     "keeps the ones its unit declares":
@@ -11151,6 +11204,20 @@ ES = {
         "{account} cambió los topes de {unit}: {limits}",
     "an Arx account with configure accepted them (arx protect limits)":
         "una cuenta de Arx con configure los aceptó (arx protect limits)",
+    "Arx STOPPED saying «{why}», but its gate does not vouch for that reason. If it wasn't you, someone may be blinding it.":
+        "Arx se DETUVO diciendo «{why}», pero su gate no avala ese motivo. Si no fuiste tú, alguien puede estar cegándolo.",
+    "Arx's key {key} disappeared while its gate was running, and the gate could not put it back ({why}): it keeps "
+    "trying":
+        "la llave {key} de Arx desapareció con su gate en marcha y el gate no pudo reponerla ({why}): lo sigue "
+        "intentando",
+    "Arx's key {key} disappeared while its gate was running; the gate put it back from memory":
+        "la llave {key} de Arx desapareció con su gate en marcha; el gate la repuso desde la memoria",
+    "nothing of Arx deletes it: someone with root may be trying to make Arx start over with a key they can read":
+        "nada de Arx la borra: alguien con root puede estar intentando que Arx empiece de nuevo con una llave que pueda "
+        "leer",
+    "lines Arx wrote unsealed (while its gate was not sealing) were changed or removed before they were bound":
+        "unas líneas que Arx escribió sin sellar (mientras su gate no sellaba) se cambiaron o se quitaron antes de "
+        "atarlas",
     "⚠ systemd did not apply them while the window was open: they apply the next time {unit} starts.":
         "⚠ systemd no los aplicó con la ventana abierta: se aplican la próxima vez que arranque {unit}.",
     "▸ gate: stopped in {s} s ({parts})":
@@ -11250,4 +11317,12 @@ ES = {
         "las conexiones de Arx no pasan por delante de sus bloqueos: {why}",
     "Arx tries again on its own, and meanwhile it does not block the addresses it uses; if it lasts, send this report (arx doctor --json)":
         "Arx lo vuelve a intentar solo, y mientras tanto no bloquea las direcciones que usa; si dura, manda este informe (arx doctor --json)",
+    "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
+    "it stays out of it until the next reboot":
+        "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "
+        "las que firma Arx no cupo: se queda fuera hasta el próximo reinicio",
+    "reboot when you can: the set made after it has room for all of them":
+        "reinicia cuando puedas: el conjunto que se crea entonces tiene sitio para todas",
+    "⚠ needrestart: its configuration for Arx's units could not be written ({e})":
+        "⚠ needrestart: no se pudo escribir su configuración para las unidades de Arx ({e})",
 }
