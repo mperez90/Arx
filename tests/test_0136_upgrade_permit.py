@@ -83,8 +83,12 @@ class Permits(unittest.TestCase):
         with mock.patch.object(obstime, "_readings", lambda: (w + up.TTL_S + 1, b + up.TTL_S + 1, bid)):
             self.assertFalse(up.check("remove", now=now + up.TTL_S + 1)[0])      # por el reloj que no mueve la pared
         p = json.load(open(up._path()))
+        p["plazo"]["b"] = b + 2 * up.TTL_S                   # alargar a mano solo su plazo (dentro de lo que cabe):
+        #                                                       la firma ya no casa
+        config.write_json(up._path(), p)
+        with mock.patch.object(obstime, "_readings", lambda: (w + up.TTL_S + 1, b + up.TTL_S + 1, bid)):
+            self.assertFalse(up.check("remove", now=now + 60)[0])
         p["until"] = now + 10 * 86400
-        p["plazo"]["b"] = b + 10 * 86400                     # alargarlo a mano: la firma ya no casa
         config.write_json(up._path(), p)
         self.assertFalse(up.check("remove", now=now + 60)[0])
 

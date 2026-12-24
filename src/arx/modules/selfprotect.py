@@ -16604,6 +16604,12 @@ def dead_relays() -> list[tuple[str, int]]:
     return out
 
 
+def _relay_beat_stale(beat: float, now: float | None = None) -> bool:
+    """¿El latido del relevo es viejo? C2-3: uno «del futuro» (la pared atrás) también, y se dice: no calla."""
+    now = time.time() if now is None else now
+    return not 0 <= now - beat <= RELAY_STALE_S
+
+
 def relay_findings() -> list[dict]:
     """En cada barrido del guardián: el relevo de una actualización que no pudo quedarse (alto), que se fue sin pasar el
     conjunto (alto), al que mataron con el conjunto todavía suyo (crítico, de «who»), que no tiene la guarda del núcleo
@@ -16654,7 +16660,7 @@ def relay_findings() -> list[dict]:
                     "fp_key": f"self_tamper|relay_left|{since}"})
     if phase in ("holding", "handing"):
         beat = float(s.get("beat") or s.get("held") or 0)
-        if beat and not 0 <= time.time() - beat <= RELAY_STALE_S:   # C2-3: un latido «del futuro» (pared atrás) no calla
+        if beat and _relay_beat_stale(beat):
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's relay holds the protection of the update but has not beaten for {s} s",
                                      s=int(time.time() - beat)),

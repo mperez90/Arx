@@ -102,7 +102,7 @@ class StampedDeadlines(_Clocks):
     def test_without_a_stamp_the_wall_only_within_what_could_be_given(self):
         d = {"at": self.wall, "until": self.wall + 120}
         self.assertTrue(obstime.alive(d, ttl_max=120, now=self.wall))
-        self.assertFalse(obstime.alive(d, ttl_max=120, now=self.wall - 1))      # antes de empezar
+        self.assertFalse(obstime.alive(d, ttl_max=600, now=self.wall - 1))      # antes de empezar (la pared atrás)
         self.assertFalse(obstime.alive({"until": self.wall + DAY}, ttl_max=120, now=self.wall))
 
     def test_the_gates_permit_and_pass(self):
@@ -129,7 +129,50 @@ class RecentIsNeverInTheFuture(_Clocks):
             self.assertTrue(witness.guard_fresh(stale=30))
 
     def test_a_relay_beat_from_the_future_is_said(self):
-        self.assertFalse(0 <= self.wall - (self.wall + 50) <= selfprotect.RELAY_STALE_S)
+        self.assertTrue(selfprotect._relay_beat_stale(self.wall + 50, now=self.wall))          # la pared atrás
+        self.assertTrue(selfprotect._relay_beat_stale(self.wall - selfprotect.RELAY_STALE_S - 1, now=self.wall))
+        self.assertFalse(selfprotect._relay_beat_stale(self.wall - 5, now=self.wall))
+
+    def test_the_guardians_sweep_is_noted_on_the_boot_clock(self):
+        from arx.modules import witness
+        with mock.patch.dict(witness._guard, {"last_sweep": None, "last_sweep_b": None, "sweeps": 0}):
+            witness.note_sweep(True, 30.0)
+            self.assertEqual(witness._guard["last_sweep_b"], self.boot)
+            self.boot += 31                                      # pasó el plazo; la pared, ni se movió
+            self.assertFalse(witness.guard_fresh(stale=30))
+
+    def test_a_mute_lasts_what_was_asked(self):
+        import shutil
+        import tempfile
+        from arx import notify
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}), \
+                mock.patch.object(obstime, "now", lambda *a, **k: ("e1", self.boot)):
+            notify.mute(1, now=self.wall)
+            self.wall += DAY                                     # la pared adelantada no lo acorta
+            self.assertTrue(notify.muted(now=self.wall))
+            self.boot += 3601
+            self.wall -= 2 * DAY                                 # ni atrasada lo alarga
+            self.assertFalse(notify.muted(now=self.wall))
+
+    def test_the_telegram_code_waits_what_it_should(self):
+        from arx.modules import telegram
+        st = {"await": {"token": "t1", "at": self.wall, "until": self.wall + telegram.AWAIT_CODE_S,
+                        "plazo": obstime.stamp(telegram.AWAIT_CODE_S)}}
+        with mock.patch.object(telegram, "_load", lambda: st), mock.patch.object(telegram, "_who_id", lambda: None):
+            self.wall -= DAY
+            self.assertEqual(telegram._awaiting(now=self.wall), "t1")
+            self.boot += telegram.AWAIT_CODE_S + 1
+            self.assertIsNone(telegram._awaiting(now=self.wall))
+
+    def test_counting_windows_do_not_jump_with_the_wall(self):
+        with mock.patch.object(obstime, "reading", lambda: ("e9", self.boot)):
+            obstime._steady_off.pop("e9", None)
+            a = obstime.steady()
+            self.wall += DAY
+            self.boot += 10
+            self.assertAlmostEqual(obstime.steady() - a, 10.0)
 
 
 class CountingWindowsDoNotRestart(unittest.TestCase):
