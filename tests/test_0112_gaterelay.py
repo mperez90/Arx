@@ -2501,7 +2501,7 @@ class RevGatepin8(unittest.TestCase):
         src = inspect.getsource(selfprotect.Keeper._write_totp)
         self.assertIn("bpflsm.file_generation(fd)", src)
         self.assertIn("self.sec.add_file(*ino, gen)", src)
-        self.assertIn("self.sec.set_files({(*ino, gen)} | self._extra_guard())", src)
+        self.assertIn("self._set_files(lambda: {(*ino, gen)} | self._extra_guard())", src)
 
     # ── m9: la segunda búsqueda en files ──
     def test_the_program_looks_twice_in_files(self):
@@ -2589,7 +2589,13 @@ class RevGatepin8(unittest.TestCase):
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)
-        guard.set_files = lambda files: self.listed.append(set(files))
+        guard.generation = lambda: 3
+
+        def set_files(files, gen=None):         # como SecretGuard: con la generación de antes de calcular la lista
+            self.assertEqual(gen, 3)
+            self.listed.append(set(files))
+            return True
+        guard.set_files = set_files
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
@@ -2624,13 +2630,19 @@ class N6TheRelayPassesItsCounters(unittest.TestCase):
     def test_the_highest_of_each(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.accts = {"accounts": {"mperez": {}, "ana": {}}}
-        k.auth = {"counters": {"mperez": 100, "ana": 50}, "fails": {"ana": {"local": {"n": 1, "until": 10.0}}}}
+        e, now = k._seen_now()
+        day = str(int(now // 86400))
+        k.auth = {"counters": {"mperez": 100, "ana": 50},
+                  "fails": {"ana": {"local": {"e": e, "streak": 1, "until": now + 10, "days": {day: 1}}}}}
         k._persist_auth = lambda now=False: None
         k._merge_auth({"counters": {"mperez": 120, "ana": 40, "intruso": 999}, "sk_counters": {"k1": 7},
-                       "fails": {"ana": {"local": {"n": 3, "until": 5.0}, "telegram": {"n": 2, "until": 99.0}}}})
+                       "fails": {"ana": {"local": {"e": e, "streak": 3, "until": now + 5, "days": {day: 3}},
+                                         "telegram": {"e": e, "streak": 2, "until": now + 99, "days": {day: 2}}}}})
         self.assertEqual(k.auth["counters"], {"mperez": 120, "ana": 50})
         self.assertEqual(k.auth["sk_counters"], {"k1": 7})
-        self.assertEqual(k.auth["fails"]["ana"], {"local": {"n": 3, "until": 10.0}, "telegram": {"n": 2, "until": 99.0}})
+        self.assertEqual(k.auth["fails"]["ana"], {
+            "local": {"e": e, "streak": 3, "until": now + 10, "days": {day: 3}},
+            "telegram": {"e": e, "streak": 2, "until": now + 99, "days": {day: 2}}})
 
     def test_they_travel_with_the_handover(self):
         r = gaterelay.Relay([SET], b"k" * 16, {})

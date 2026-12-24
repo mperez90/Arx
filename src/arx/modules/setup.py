@@ -69,6 +69,20 @@ def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None
 # estable; lo que falte toma el valor por defecto, como en el asistente.
 _ANSWERS: dict | None = None
 _MIGRATION_WORD: str | None = None   # rc14: la palabra ya comprobada, para que el gate adopte las cuentas
+_HAND_OVER = False   # se creó la primera cuenta: se le entrega al gate en marcha al final, con todo escrito
+
+
+def _hand_over() -> None:
+    """La primera cuenta, al gate en marcha: después de escribir la configuración entera, así el gate avala todo lo que
+    se contestó (en cualquier orden de gate on · la cuenta · protect on). Si setup se corta antes, no se entrega nada:
+    el gate la toma al arrancar, con lo que haya entonces."""
+    global _HAND_OVER
+    if not _HAND_OVER:
+        return
+    _HAND_OVER = False
+    from arx.modules import selfprotect
+    if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
+        print("   " + warn)
 SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
@@ -192,7 +206,7 @@ def show() -> int:
 
 
 def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = False, word_stdin: bool = False) -> int:
-    global _ANSWERS
+    global _ANSWERS, _HAND_OVER
     if show_only:
         return show()
     _ANSWERS = load_answers(answers, key_stdin or word_stdin) if answers else None
@@ -200,6 +214,7 @@ def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = F
         return _run()
     finally:
         _ANSWERS = None
+        _HAND_OVER = False
 
 
 def _superadmin_step(cfg: dict):
@@ -238,9 +253,8 @@ def _superadmin_step(cfg: dict):
         return False
     if accounts.require_key():
         print("   " + accounts.first_key_text(name))
-    from arx.modules import selfprotect
-    if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
-        print("   " + warn)
+    global _HAND_OVER
+    _HAND_OVER = True   # al gate en marcha, al final: con la configuración entera ya escrita (_hand_over)
     if _ANSWERS is None:
         accounts_cli._finish_enrollment(name, secret, seed)
     else:
@@ -262,6 +276,14 @@ def _write_enrollment(name: str, secret: str, seed: list) -> None:
         f.write(text)
     print(tr("   ✓ Superadmin {name} created. Their authenticator key and recovery words are in {path} (0600): hand it "
              "over and delete it.", name=name, path=path))
+
+
+def can_block() -> bool | None:
+    """¿Hay con qué cortar una dirección aquí (nftables, o ufw activo)? None: fuera de Linux no se sabe."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from arx.modules.response import nft
+    return nft._nft_available() or nft._ufw_active()
 
 
 def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
@@ -307,7 +329,8 @@ def _run() -> int:
         if key or prov in store:
             providers[prov] = _ask(tr("   Model for {prov}", prov=prov), default_model, key=f"{prov}_model")
     if not providers:
-        print(tr("   ⚠ No providers: Arx cannot reason until you configure at least one."))
+        print(tr("   No providers: Arx defends exactly the same. What would need the model to judge waits for you, and "
+                 "findings come without its explanation (add one later:  sudo arx setup)."))
     order = [p for p, _ in PROVIDERS if p in providers]
 
     auth = _superadmin_step(cfg)
@@ -455,6 +478,9 @@ def _run() -> int:
                                  key="min_sev")
 
     print(tr("\n7) Automatic response  (the unequivocal is always contained; this is about what is only new)"))
+    if can_block() is False:
+        print(tr("   ⚠ nftables is not installed and ufw is not active: Arx sees and warns, but cannot block an address "
+                 "or a port here. Install it:  sudo apt install nftables  (or dnf)"))
     ip_response = _ask(tr("   On a scan: block (cut the IP) or tarpit (throttle it: useful if the "
                           "IP may be shared)"), cfg.get("ip_response", "block"), key="ip_response").lower()
     llm_acts = True
@@ -550,6 +576,7 @@ def _run() -> int:
     # licencia parecía manipulada y Pro/Business quedaban negados hasta la validación siguiente). Se relee lo que hay en
     # disco y se le aplica solo lo que el asistente cambió (y lo que quitó).
     config.save_secrets(_merge_secrets(config.load_secrets(), start_secrets, store))
+    _hand_over()
 
     print(tr("\n✓ Configuration saved:"))
     print(f"    {config.config_path()}  (0600)")
@@ -577,6 +604,30 @@ def _run() -> int:
             print(tr("   ⚠ The service could not be installed ({e}):  arx service install", e=type(e).__name__))
         print(tr("\nArx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse "
                  "shell, brute force) is contained already, while it learns what is normal here. See it:  arx status\n"))
+        _first_key_left()
         return 0
-    print(tr("\nNext step:  arx recon\n"))
+    print(_next_step(can_start))
+    _first_key_left()
     return 0
+
+
+def _next_step(can_start: bool) -> str:
+    """Lo que toca al acabar: si el servicio ya está de guardia, nada que lanzar encima de él; si no, instalarlo."""
+    from arx.modules import service
+    if service.guarding():
+        return tr("\nArx already guards this server. What you changed applies when the service restarts:  {cmd}  ·  see it "
+                  "with:  sudo arx status  ·  sudo arx doctor\n", cmd=service.restart_order())
+    if can_start:
+        return tr("\nNext step, to protect this server from now on:  sudo arx service install\n")
+    return tr("\nNext step:  arx recon\n")
+
+
+def _first_key_left() -> None:
+    """Lo último en pantalla, si falta: la primera llave del superadmin. Lo crítico pide su firma, y sin ella lo primero
+    que se quisiera cambiar no se podría."""
+    from arx import accounts
+    d = accounts.load()
+    if d["accounts"] and accounts.require_key() and not any(accounts.keys_of(a) for a in d["accounts"].values()):
+        print(tr("One thing left: {name}'s first key. The configuration, the accounts and opening self-protection ask for "
+                 "its signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key "
+                 "add\n", name=accounts.owner() or "?"))
