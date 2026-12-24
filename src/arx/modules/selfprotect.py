@@ -174,14 +174,15 @@ def accepted_limits(st) -> dict | None:
     return None if _accepted_seen["limits"] is None else dict(_accepted_seen["limits"])
 
 
-def plausible_limits(unit: str, path: str | None = None) -> dict | None:
+def plausible_limits(unit: str, path: str | None = None, text: str | None = None) -> dict | None:
     """Los topes del drop-in de topes de esa unidad si tiene la forma exacta que escribe Arx y valen para ella
     (limits_why: el suelo por unidad); None si no. Sin saber qué aceptó una cuenta, no se juzga hasta que conteste
-    el gate."""
-    try:
-        text = textread(Path(path or dropin_limits(unit)))
-    except OSError:
-        return None
+    el gate. Con `text`, se juzga ese texto (el ya leído), sin volver a abrir el fichero."""
+    if text is None:
+        try:
+            text = textread(Path(path or dropin_limits(unit)))
+        except OSError:
+            return None
     props = {}
     for line in textlines(text):
         k, sep, v = line.partition("=")

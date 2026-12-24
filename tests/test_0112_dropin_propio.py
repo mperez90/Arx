@@ -71,6 +71,69 @@ class ArxsOwnByWhatTheySay(_Units):
         self.assertEqual(own.get(self.gate_dropin), sha)
 
 
+class TheSameBytesAreJudgedAndCounted(_Units):
+    def test_what_is_hashed_is_what_was_judged(self):
+        """Una sola lectura: lo que se juzga es lo que se cuenta (nadie lo cambia entre las dos)."""
+        self.write(self.gate_dropin, selfprotect.DROPIN_GATE_TEXT)
+        judged = []
+
+        def judge(path, text, unknown_plausible=False):
+            judged.append(text)
+            return True
+        with mock.patch.object(service, "own_dropin_text", judge):
+            got = service.own_dropins_now()
+        self.assertEqual(got[self.gate_dropin], hashlib.sha256(judged[0].encode()).hexdigest())
+
+    def test_it_is_read_once(self):
+        real = open
+        reads = []
+
+        def counting(path, *a, **k):
+            if str(path) == self.gate_dropin:
+                reads.append(1)
+            return real(path, *a, **k)
+        self.write(self.gate_dropin, selfprotect.DROPIN_GATE_TEXT)
+        with mock.patch("builtins.open", counting):
+            got = service.own_dropins_now()
+        self.assertEqual(len(reads), 1)
+        self.assertIn(self.gate_dropin, got)
+
+    def test_limits_not_judged_yet_are_not_adopted(self):
+        unit = os.path.basename(self.gate_unit)
+        path = os.path.join(self.gate_d, selfprotect.LIMITS_DROPIN_NAME)
+        props = {"MemoryMax": "2G"}
+        sha = self.write(path, selfprotect.limits_text(props))
+        with mock.patch.object(selfprotect, "accepted_limits", lambda st=None: None), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+            self.assertEqual(service.own_dropins_now(), {})                # sin saber qué se aceptó: después
+        with mock.patch.object(selfprotect, "accepted_limits", lambda st=None: {unit: props}), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
+            self.assertEqual(service.own_dropins_now(), {path: sha})
+        with mock.patch.object(selfprotect, "accepted_limits", lambda st=None: {unit: {"MemoryMax": "1G"}}), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {}):
+            self.assertEqual(service.own_dropins_now(), {})                # otros topes que los aceptados
+
+
+class NotJudgedYetIsNeitherAdoptedNorSaidAsForeign(_Units):
+    def test_the_guard_leaves_it_for_later_and_says_so(self):
+        path = os.path.join(self.gate_d, selfprotect.LIMITS_DROPIN_NAME)
+        self.write(path, selfprotect.limits_text({"MemoryMax": "2G"}))
+        out = []
+        guard._UNJUDGED_TOLD.clear()
+        self.addCleanup(guard._UNJUDGED_TOLD.clear)
+        with mock.patch.object(selfprotect, "accepted_limits", lambda st=None: None), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(integrity, "own_artifacts", lambda: {}), \
+                mock.patch("arx.config.read_json", lambda *a, **k: {}), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            own, skip = guard._own_artifacts()
+            guard._own_artifacts()
+        self.assertNotIn(path, own)
+        self.assertIn(path, skip)
+        self.assertEqual(len(out), 1)
+        self.assertIn("se juzga entonces", out[0])
+
+
 class TheBaselineAdoptsItWithoutAsking(_Units):
     def _drift(self, text):
         self.write(self.gate_dropin, text)
@@ -101,9 +164,13 @@ class WhenArxRemovesIt(_Units):
 
     def test_a_restore_never_touches_it(self):
         self.write(self.gate_dropin, selfprotect.DROPIN_GATE_TEXT)
+        foreign = os.path.join(self.arx_d, "70-otro.conf")
+        self.write(foreign, "[Service]\nExecStartPre=/tmp/x\n")
         with mock.patch.object(integrity, "own_artifacts", lambda: {}), \
                 mock.patch("arx.config.read_json", lambda *a, **k: {}):
-            self.assertIn(self.gate_dropin, tier2._arx_own_paths())
+            own = tier2._arx_own_paths()
+        self.assertIn(self.gate_dropin, own)
+        self.assertNotIn(foreign, own)                                    # lo de otro en su directorio, no
 
 
 if __name__ == "__main__":

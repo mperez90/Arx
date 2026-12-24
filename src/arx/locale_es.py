@@ -5557,6 +5557,8 @@ ES = {
         'una palabra de autorización equivocada para abrir la autoprotección de Arx (desde {comm})',
     'someone is trying to stop Arx':
         'alguien intenta parar Arx',
+    "Arx: {path} waits for Arx's gate to say which limits an account accepted; it is judged then":
+        "Arx: {path} espera a que el gate de Arx diga qué topes aceptó una cuenta; se juzga entonces",
     'refused (drop-in)':
         'se niega (drop-in)',
     'allowed':

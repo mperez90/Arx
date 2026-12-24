@@ -1,7 +1,6 @@
 """Arx · response · tier2: lo que decide una persona: Tier 2, pendientes, autorizar, aceptar y olvidar (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
-import glob
 import json
 import os
 import time
@@ -441,9 +440,7 @@ def _arx_own_paths() -> set[str]:
     own = set((config.read_json(config.state_dir() / "self.json", {}) or {}).keys())
     own.update(integrity.own_artifacts())
     own.update(service._units())
-    for d in service.DROPIN_DIRS:
-        own.update(glob.glob(f"{d}/*"))
-    own.update(service.own_dropins_now())   # los del gate también: por su contenido
+    own.update(service.own_dropins_now())   # sus drop-ins (también los del gate): por lo que dicen, no por dónde están
     return own
 
 
