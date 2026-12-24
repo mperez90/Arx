@@ -77,6 +77,9 @@ NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
+STOP_DRAIN_S = 2.0      # gate-vuelve: al irse, lo que espera a que acabe lo que el firmante está contestando
+
+
 class Unavailable(Exception):
     """The gate did not sign: it is not answering, or it refused (`why`). Nothing is signed in its place."""
 
@@ -412,6 +415,9 @@ class Signer:
         self.log_ident: dict[str, tuple[int, int]] = {}    # el fichero (dispositivo, inodo) que escribió (M1b)
         self._retiring: list[tuple] = []                   # los sustituidos que falta poner a ceros o soltar (K1c)
         self.orphans_gone: int | None = None               # los temporales de un gate de antes, ya quitados (O1)
+        self.leaving = False                               # gate-vuelve: el gate se va; desde aquí, «leaving»
+        self._flight = threading.Condition()
+        self._busy = 0                                     # las peticiones que está contestando
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
@@ -728,7 +734,30 @@ class Signer:
         return use is not None and self._grant_ok(req, pid, use) is not None
 
     # the answers
+    def stop(self, wait: float = STOP_DRAIN_S) -> bool:
+        """El gate se va: desde aquí contesta «leaving» (quien pide espera al gate siguiente) y espera, hasta `wait`, a
+        que acaben las que está contestando. True si acabaron."""
+        import time as _time
+        deadline = _time.monotonic() + max(0.0, wait)
+        with self._flight:
+            self.leaving = True
+            while self._busy and _time.monotonic() < deadline:
+                self._flight.wait(max(0.0, deadline - _time.monotonic()))
+            return self._busy == 0
+
     def answer(self, op: str, req: dict, pid) -> dict:
+        with self._flight:
+            if self.leaving:
+                return {"ok": False, "why": "leaving"}
+            self._busy += 1
+        try:
+            return self._answer_now(op, req, pid)
+        finally:
+            with self._flight:
+                self._busy -= 1
+                self._flight.notify_all()
+
+    def _answer_now(self, op: str, req: dict, pid) -> dict:
         if op.startswith("lc_") and self.waiting_for_set():
             return {"ok": False, "why": "waiting"}   # las llaves del registro: tampoco se abren antes del conjunto
         try:

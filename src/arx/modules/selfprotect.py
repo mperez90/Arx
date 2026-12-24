@@ -2413,8 +2413,13 @@ def window_return_event() -> dict | None:
         return None
     due = window_stop_due(mark)
     clear_window_stop()
+    with contextlib.suppress(TypeError, ValueError):
+        _window_back["until"] = float(mark.get("until") or 0)   # la ventana con la que se paró: la sabe el Keeper nuevo
     return {"at": time.time(), "action": "self_gate_window_back", "account": mark.get("account"),
             "until": mark.get("until"), "closed": due}
+
+
+_window_back: dict = {"until": 0.0}
 
 
 def window_return(start=None) -> bool:
@@ -3406,7 +3411,9 @@ class Keeper:
         self.windows: list[dict] = []
         self.on_window = None     # el gate, al abrirse o cerrarse una ventana y antes de contestar (Tracker.sync)
         self.authored = None      # el gate: lo confirmado de un inodo (opwrites.Tracker.lookup)
-        self.last_window = 0.0                 # cuándo se cerró (o se cierra) la última ventana
+        # cuándo se cerró (o se cierra) la última ventana; la de la parada de un gate anterior, si se paró con ella
+        # (window_return_event), y la de su conjunto al tenerlo (_window_from_set)
+        self.last_window = float(_window_back.get("until") or 0.0)
         self.shutdown = False                  # un apagado de verdad en curso (comprobado aquí)
         self.shutdown_power = False            # el guardián se va por ese apagado: systemd puede con él hasta que salga
         self.shutdown_at: float | None = None  # cuándo empezó (reloj monotónico)
@@ -3809,6 +3816,39 @@ class Keeper:
         self._load_held()
         self._record_set()
         self._seal_programs()
+        self._window_from_set()
+
+    def _window_to_set(self) -> None:
+        """gate-vuelve: la última ventana, en el conjunto (solo la escribe el gate registrado): un gate que vuelve sabe que
+        el drop-in lo quitó ella."""
+        from arx.modules import bpflsm
+        put = getattr(self.sec, "anchor_put", None) if getattr(self, "sec", None) is not None else None
+        if put is None or not self.last_window:
+            return
+        with contextlib.suppress(OSError):
+            put(bpflsm.ANCHOR_WINDOW, 0, 0, float(self.last_window), bytes(32), only=True)
+
+    def _window_from_set(self) -> None:
+        from arx.modules import bpflsm
+        self._window_read = True
+        anchors = getattr(self.sec, "anchors", None) if self.sec is not None else None
+        try:
+            have = anchors() if anchors is not None else {}
+        except OSError:
+            return
+        ats = [at for (kind, _a, _i), (at, _d) in (have.items() if isinstance(have, dict) else [])
+               if kind == bpflsm.ANCHOR_WINDOW]
+        if ats and max(ats) > self.last_window:
+            self.last_window = float(max(ats))
+
+    WINDOW_KNOWN_S = 60.0   # un gate recién arrancado, sin su conjunto aún, tanto como esto: «aún no lo sé»
+
+    def _window_known(self) -> bool:
+        """¿Sabe ya este gate la última ventana? Sí, tras leer su conjunto; si no lo tiene, pasado WINDOW_KNOWN_S desde
+        que arrancó (lo que tarda en tenerlo, o en saber que no lo va a tener)."""
+        if getattr(self, "_window_read", False) or getattr(self, "sec", None) is not None:
+            return True
+        return time.time() - float(getattr(self, "started", 0.0) or 0.0) >= self.WINDOW_KNOWN_S
 
     def _seal_programs(self) -> None:  # noqa: C901 - cada caso, su regla
         """gate-vuelve (2): lo que el gate carga, apuntado en su conjunto; y lo que se estaba cargando cuando murió el gate
@@ -4569,6 +4609,11 @@ class Keeper:
         Sin razón es la salida del gate: desde aquí nada suyo abre el fichero de los secretos (_exiting), que el núcleo
         ya no le dejaría abrir sin registro y lo contaría como un intento ajeno."""
         if reason is None:
+            signer = getattr(self, "signer", None)
+            if signer is not None and hasattr(signer, "stop"):
+                # gate-vuelve: las llaves que firman, calladas antes de dejar el registro: lo que se pida desde aquí
+                # espera al gate siguiente (sin registro, el núcleo le negaría a este leerlas)
+                signer.stop()
             with self.__dict__.setdefault("_files_lock", threading.Lock()):
                 self._exiting = True
         if self.sec is None:
@@ -7592,6 +7637,8 @@ class Keeper:
                      "own_sockets": getattr(self, "own_sockets", None),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
+                     # gate-vuelve: la ventana de un gate anterior se sabe al tener su conjunto (_window_from_set)
+                     "window_known": self._window_known(),
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
@@ -9956,6 +10003,10 @@ class Keeper:
     def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
         self.unlocked_until = until
         self.last_window = until or time.time()
+        try:
+            self._window_to_set()
+        except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
+            vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
         # B101: quién la abrió, de lo que el kernel dice del proceso que lo pidió (su loginuid y su sesión de
         # auditoría); cerrarla (o abrir otra) acaba la anterior ahora
         from arx.modules import opwrites
@@ -14010,7 +14061,8 @@ def gate_beat(ask: bool = False) -> dict:
 
 # B111a: un reinicio legítimo del gate (needrestart tras actualizar Python, systemd tras un fallo) lo deja sin contestar
 # unos segundos. Lo más largo es el del watchdog: congelado, WatchdogSec=10s hasta que systemd lo da por colgado, parar
-# (TimeoutStopSec=15s), RestartSec=2 y, como mucho, TimeoutStartSec=30 hasta READY: 57 s (needrestart, 47 s). El aviso
+# (TimeoutStopSec=15s), RestartSec=500ms y, como mucho, READY_LIMIT_S=30 hasta READY (tras un arranque bueno no espera
+# nada): 56 s (needrestart, 46 s). El aviso
 # de un gate parado sale cuando lleva sin contestar más que eso, con margen; mientras, el barrido se adelanta a ese
 # momento.
 GATE_SILENT_GRACE_S = 70.0
@@ -15976,8 +16028,15 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     return out
 
 
+_seen_window: dict = {"at": 0.0}   # gate-vuelve: la última ventana que el guardián vio abierta (sigue tras reiniciar el gate)
+_dropin_doubt: dict = {}           # el drop-in, repuesto sin saber aún si lo quitó una ventana (el gate que vuelve)
+
+
 def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
-    if not settings(cfg_at_start)["enabled"] or all(os.path.exists(p) for p in _dropins_wanted()):
+    if not settings(cfg_at_start)["enabled"]:
+        return []
+    present = all(os.path.exists(p) for p in _dropins_wanted())
+    if present and not _dropin_doubt:
         return []
     if not isinstance(st, dict):
         st = ask_gate({"op": "status"})
@@ -15986,9 +16045,19 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
         return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
     st = st if isinstance(st, dict) else {}
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
+        _seen_window["at"] = max(_seen_window["at"], float(st["unlocked_until"]))
+        _dropin_doubt.clear()
         return []   # la ventana de tu palabra: se vuelve a poner al cerrarse
-    ok = write_dropin()
-    if st.get("last_window") and time.time() - float(st["last_window"]) < 3600:
+    ok = write_dropin() if not present else bool(_dropin_doubt.get("ok", True))
+    if st.get("window_known") is False:
+        # gate-vuelve: repuesto ya; si lo quitó una ventana se sabe cuando el gate que vuelve lea su conjunto
+        _dropin_doubt.setdefault("at", time.time())
+        _dropin_doubt["ok"] = ok
+        return []
+    removed = float(_dropin_doubt.get("at") or time.time())
+    _dropin_doubt.clear()
+    last = max(float(st.get("last_window") or 0), _seen_window["at"])
+    if last and removed - last < 3600:
         return []   # lo quitó tu ventana (arx protect unlock), que ya se cerró: vuelve sin aviso
     return [{"sev": "high", "kind": "self_tamper",
              "detail": tr("the systemd drop-in that stops `systemctl stop arx` was removed without the word: {v}",

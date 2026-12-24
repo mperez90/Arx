@@ -2591,6 +2591,7 @@ ANCHOR_GATE_READY = 9     # gate-vuelve (1): el gate llegó a READY (id: su pid;
 ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED = 10, 11
 ANCHOR_PROG_DIED = 12     # una muerte del gate cargándolo (la segunda seguida, con el mismo, lo sella)
 ANCHOR_GATE_PID = 13      # el gate que apunta lo que carga (id: su pid): el siguiente pregunta quién lo mató (killed_by)
+ANCHOR_WINDOW = 14        # la última ventana (at: hasta cuándo, reloj de pared): la recupera el gate siguiente
 SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)…
 PROG_ANCHORS_MAX = 30              # …y como mucho tantas en su mapa (de 32): sitio siempre para la siguiente
 _sealer: dict = {"sec": None, "sealed": {}, "loaded": set(), "may_seal": None}

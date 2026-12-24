@@ -666,6 +666,108 @@ class WhatDoesNotLoadIsTriedAgainLater(unittest.TestCase):
         self.assertEqual(sg.not_loaded, ["arx_self_trace"])
 
 
+class RestartingTheGateWithTheWindowSaysNothingFalse(unittest.TestCase):
+    """Reiniciar el gate con la ventana abierta: las llaves que firman se callan antes de que el gate deje su registro
+    (nada suyo vuelve a leer logchain.key sin él), y la última ventana sobrevive en el conjunto (el drop-in que quitó
+    no se da por quitado sin la palabra)."""
+
+    def test_the_signer_says_leaving_and_waits_for_what_it_answers(self):
+        import threading as th
+        from arx.modules import gatesign
+        sg = gatesign.Signer(None)
+        self.addCleanup(sg.close)
+        inside, release, got = th.Event(), th.Event(), []
+
+        def slow(op, req, pid):
+            inside.set()
+            release.wait(2)
+            return {"ok": True}
+        with mock.patch.object(sg, "_answer_now", slow):
+            t = th.Thread(target=lambda: got.append(sg.answer("lc_seal", {}, 1)))
+            t.start()
+            inside.wait(1)
+            stopper = th.Thread(target=lambda: got.append(sg.stop(wait=2.0)))
+            stopper.start()
+            time.sleep(0.05)
+            self.assertEqual(sg.answer("lc_seal", {}, 1), {"ok": False, "why": "leaving"})
+            self.assertTrue(stopper.is_alive())               # espera a la que está contestando
+            release.set()
+            t.join(2)
+            stopper.join(2)
+        self.assertEqual(got, [{"ok": True}, True])
+
+    def test_the_gate_quiets_its_signer_before_leaving_its_set(self):
+        k = selfprotect.Keeper({})
+        order = []
+        k.signer = SimpleNamespace(stop=lambda: order.append("signer"))
+        k.sec = FakeSet()
+        with mock.patch.object(k, "_leave_held", lambda sec, reason: order.append("set")), \
+                mock.patch.object(k, "_exit_reason", lambda: "window"):
+            k.leave_secrets()
+        self.assertEqual(order, ["signer", "set"])
+
+    def test_the_last_window_is_kept_in_the_set_and_read_by_the_next_gate(self):
+        p = mock.patch.dict(selfprotect._window_back, {"until": 0.0})
+        p.start()
+        self.addCleanup(p.stop)
+        sec = FakeSet()
+        k = selfprotect.Keeper({})
+        k.sec = sec
+        until = time.time() + 600
+        with mock.patch.object(k, "_valuable_windows", lambda: None):
+            k._unlock_until(until, None, "word")
+        (kind, aux, aid), (at, _d) = next(iter(sec.a.items()))
+        self.assertEqual((kind, aux, aid), (bpflsm.ANCHOR_WINDOW, 0, 0))
+        self.assertEqual(at, until)
+        k2 = selfprotect.Keeper({})
+        self.assertFalse(k2.last_window)
+        k2.sec = sec
+        k2._window_from_set()
+        self.assertEqual(k2.last_window, until)
+        self.assertTrue(k2._window_known())
+
+    def test_without_a_set_the_window_it_stopped_with_is_known(self):
+        with mock.patch.object(selfprotect, "window_stop", lambda: {"until": 1234.5, "account": "ana"}), \
+                mock.patch.object(selfprotect, "window_stop_due", lambda mark: True), \
+                mock.patch.object(selfprotect, "clear_window_stop", lambda: None), \
+                mock.patch.dict(selfprotect._window_back, {"until": 0.0}):
+            self.assertEqual(selfprotect.window_return_event()["until"], 1234.5)
+            self.assertEqual(selfprotect.Keeper({}).last_window, 1234.5)
+
+    def test_a_gate_just_started_without_its_set_does_not_know_yet(self):
+        k = selfprotect.Keeper({})
+        k.sec = None
+        self.assertFalse(k._window_known())
+        k.started = time.time() - k.WINDOW_KNOWN_S - 1
+        self.assertTrue(k._window_known())
+
+    def dropin(self, statuses, present=False):
+        out, writes = [], []
+        with mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": True}), \
+                mock.patch.object(selfprotect, "_dropins_wanted", lambda: {"/nonexistent/arx-dropin": ""}), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: writes.append(1) or True), \
+                mock.patch.dict(selfprotect._dropin_doubt, {}, clear=True), \
+                mock.patch.dict(selfprotect._seen_window, {"at": 0.0}):
+            for st in statuses:
+                out.append(selfprotect._keep_dropin({}, st=st))
+        return out, writes
+
+    def test_the_dropin_waits_for_the_gate_to_know_the_window(self):
+        now = time.time()
+        out, writes = self.dropin([{"window_known": False, "last_window": 0},
+                                   {"window_known": True, "last_window": now - 30}])
+        self.assertEqual(out, [[], []])
+        self.assertEqual(len(writes), 2)                   # repuesto ya, sin esperar a saberlo
+        out, _ = self.dropin([{"window_known": False}, {"window_known": True, "last_window": 0}])
+        self.assertEqual(out[0], [])
+        self.assertEqual(out[1][0]["kind"], "self_tamper")  # sin ventana que lo explique: se dice
+
+    def test_the_guard_remembers_a_window_it_saw_open(self):
+        now = time.time()
+        out, _ = self.dropin([{"unlocked_until": now + 5}, {"last_window": 0}])
+        self.assertEqual(out, [[], []])
+
+
 class WhatItWritesIsOpenedOnce(unittest.TestCase):
     def setUp(self):
         import tempfile, shutil
