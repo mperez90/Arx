@@ -29,6 +29,7 @@ import urllib.request
 
 from arx import __version__, config, runcmd
 from arx.i18n import tr
+from arx.modules import vitals
 
 SECRET = "crowdsec_bouncer_key"
 DEFAULT_LAPI = "http://127.0.0.1:8080"
@@ -147,20 +148,23 @@ def _nft(script: str) -> bool:
     return r.returncode == 0
 
 
+DROPS = ("ip saddr @cs_block4 drop", "ip6 saddr @cs_block6 drop")
+
+
+def set_lines() -> list[str]:
+    return [f"add set inet arx {name} {{ type ipv{fam}_addr; flags interval, timeout; }}" for fam, name in SETS.items()]
+
+
 def ensure_sets() -> bool:
     """Los conjuntos de CrowdSec y sus reglas en la tabla de Arx (input y forward), si faltan."""
     from arx.modules import response
     if not response._nft_setup():
         return False
-    try:
-        rules = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                               timeout=30).stdout
-    except (OSError, subprocess.TimeoutExpired):
+    from arx.modules import netcover
+    rules = netcover._present()
+    if rules is None:   # sin saber qué hay, nada: las reglas quedarían dos veces
         return False
-    script = []
-    for fam, name in SETS.items():
-        if f"set {name} " not in rules:
-            script.append(f"add set inet arx {name} {{ type ipv{fam}_addr; flags interval, timeout; }}")
+    script = [line for line, name in zip(set_lines(), SETS.values()) if f"set {name} " not in rules]
     for chain in ("input", "forward"):
         body = response._nft_chain(rules, chain)
         if "@cs_block4" not in body:
@@ -168,8 +172,7 @@ def ensure_sets() -> bool:
             # cgroup de su servicio): una decisión de CrowdSec sobre la IP de un servicio que usa Arx no le corta
             own = re.search(r'cgroupv2 level 2 "[^"]+" socket mark 0x0*30a5 (?:meta mark set 0x0*30a5 )?accept # handle (\d+)', body)
             at = f"add rule inet arx {chain} position {own.group(1)}" if own else f"insert rule inet arx {chain}"
-            script.append(f"{at} ip6 saddr @cs_block6 drop")
-            script.append(f"{at} ip saddr @cs_block4 drop")
+            script += [f"{at} {rule}" for rule in reversed(DROPS)]
     return _nft("\n".join(script) + "\n") if script else True
 
 
@@ -331,7 +334,7 @@ def start() -> bool:
         return True
     _state["mode"] = "starting"
     _stop.clear()
-    _thread[0] = threading.Thread(target=_loop, name="arx-crowdsec", daemon=True)
+    _thread[0] = threading.Thread(target=vitals.keep, args=(_loop,), name="arx-crowdsec", daemon=True)
     _thread[0].start()
     return True
 

@@ -91,6 +91,10 @@ class WhatTheKernelGuards(_Tree):
 
 
 class WhereAUnitIs(unittest.TestCase):
+    def setUp(self):
+        selfprotect.forget_identity()
+        self.addCleanup(selfprotect.forget_identity)
+
     def test_its_own_slice_or_system_slice_only_while_systemd_has_it_there(self):
         new, old = "/arx.slice/" + GATE, "/system.slice/" + GATE
         with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: new):
@@ -99,9 +103,125 @@ class WhereAUnitIs(unittest.TestCase):
             self.assertEqual(selfprotect._unit_root(GATE), selfprotect.CGROUP)
         with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: old):
             self.assertTrue(selfprotect.in_unit_cgroup(old, GATE))
+            self.assertFalse(selfprotect.in_unit_cgroup(new, GATE))      # systemd no la tiene ahí todavía
             self.assertEqual(selfprotect._unit_root(GATE), selfprotect.LEGACY_CGROUP)
+        for said in ("", "/x.slice/" + GATE):                            # parada, o en otro sitio
+            with self.subTest(said), mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit, said=said: said):
+                self.assertFalse(any(selfprotect.in_unit_cgroup(cg, GATE, unsure=u) for u in (False, True)
+                                     for cg in (new, old, "/x.slice/" + GATE)))
         self.assertFalse(selfprotect.in_unit_cgroup("/system.slice/otro.service", GATE))
         self.assertFalse(selfprotect.in_unit_cgroup(None, GATE))
+
+
+class WhatSystemdSays(unittest.TestCase):
+    """De dónde sale: cuándo se le pregunta, cuánto vale lo que dijo y qué pasa si no contesta."""
+    CG = "/arx.slice/" + GATE
+
+    def setUp(self):
+        selfprotect.forget_identity()
+        self.addCleanup(selfprotect.forget_identity)
+        self.shown = {GATE: {"ActiveState": "active", "ControlGroup": self.CG}}
+        self.asked, self.now, self.ids = [], 1000.0, {self.CG: 7}
+        for obj, name, new in ((selfprotect, "_systemd_show", lambda unit, props: self.asked.append(unit) or self.shown.get(unit, {})),
+                               (selfprotect.time, "monotonic", lambda: self.now), (selfprotect, "_cgroup_id", lambda cg: self.ids.get(cg))):
+            p = mock.patch.object(obj, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_unit_that_is_not_running_has_none(self):
+        for state, is_it in (("activating", True), ("active", True), ("reloading", True), ("deactivating", True), ("inactive", False),
+                             ("failed", False)):
+            self.shown[GATE]["ActiveState"] = state
+            selfprotect.forget_identity()
+            self.assertEqual(selfprotect.in_unit_cgroup(self.CG, GATE), is_it, state)
+        for state, said in (("active", ""), ("activating", None)):       # arrancando y aún sin cgroup: no se sabe
+            self.shown[GATE] = {"ActiveState": state, "ControlGroup": ""}
+            self.assertEqual(selfprotect.systemd_unit_cgroup(GATE), said, state)
+        self.assertEqual(selfprotect._unit_silent[0], float("-inf"))       # contestó
+
+    def test_any_other_cgroup_is_answered_without_asking(self):
+        for cg in ("/arx.slice/otra.service", "/web.slice/" + GATE, self.CG + "/sub", "", None):
+            self.assertFalse(selfprotect.in_unit_cgroup(cg, GATE, unsure=True), cg)
+        self.assertEqual(self.asked, [])
+
+    def test_what_it_said_holds_for_a_moment_and_for_that_directory(self):
+        for _ in range(3):
+            self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE))
+        self.assertEqual(len(self.asked), 1)
+        self.shown[GATE] = {"ActiveState": "inactive", "ControlGroup": ""}
+        self.ids[self.CG] = 8                            # el mismo nombre, otro directorio
+        self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
+        self.shown[GATE] = {"ActiveState": "active", "ControlGroup": self.CG}
+        self.ids[self.CG] = 9                            # y al volver a arrancar, otro
+        self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE))
+        self.assertEqual(len(self.asked), 3)
+        self.shown[GATE] = {"ActiveState": "inactive", "ControlGroup": ""}
+        self.now += selfprotect.UNIT_AT_S
+        self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
+
+    def test_without_the_id_of_the_directory_it_is_asked_each_time(self):
+        self.ids.clear()
+        self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE) and selfprotect.in_unit_cgroup(self.CG, GATE))
+        self.assertEqual(len(self.asked), 2)
+
+    def test_the_id_is_the_directory_s(self):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="cg"))
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(f"{root}/arx.slice/a")
+        os.makedirs(f"{root}/unified/arx.slice/b")
+        mock.patch.stopall()
+        with mock.patch.object(selfprotect, "CGROUP_ROOT", root):
+            self.assertEqual([selfprotect._cgroup_id(f"/arx.slice/{n}") for n in "abc"],
+                             [os.stat(f"{root}/arx.slice/a").st_ino, os.stat(f"{root}/unified/arx.slice/b").st_ino, None])
+
+    def test_without_an_answer_what_was_known_stays_and_what_is_new_is_not_taken(self):
+        self.shown.clear()
+        self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
+        self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE, unsure=True))
+        self.assertFalse(selfprotect.in_unit_cgroup("/system.slice/" + GATE, GATE, unsure=True))
+        with mock.patch.object(selfprotect, "_stat", lambda pid: {40: (1, 90), 41: (1, 95)}.get(pid)), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: {40: self.CG, 41: "/system.slice/" + GATE}.get(pid)):
+            selfprotect._main_cache[GATE] = (40, 90, 0.0)
+            self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE))
+            self.assertFalse(selfprotect.in_unit_cgroup("/system.slice/" + GATE, GATE))
+            selfprotect._main_cache[GATE] = (40, 89, 0.0)                     # ese número era de otro
+            self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
+            selfprotect._main_cache.clear()
+            selfprotect._ident_known.update({(41, 95): (GATE, None), (40, 90): ("arx.service", None)})
+            self.assertTrue(selfprotect.in_unit_cgroup("/system.slice/" + GATE, GATE))
+            self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))       # el de otra unidad
+
+    def test_if_it_does_not_answer_it_is_not_asked_again_at_once(self):
+        self.shown.clear()
+        for unit in (GATE, "arx.service", GATE):
+            self.assertIsNone(selfprotect.systemd_unit_cgroup(unit))
+        self.assertEqual(self.asked, [GATE])
+        self.shown[GATE] = {"ActiveState": "active", "ControlGroup": self.CG}
+        self.now += selfprotect.UNIT_SILENT_S
+        self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE))
+
+    def test_the_gate_reads_it_from_its_cache_which_may_be_from_before_the_start(self):
+        with mock.patch.dict(selfprotect._unit_cache, on=True):
+            for said, own, legacy in (({"ActiveState": "inactive", "ControlGroup": ""}, False, False), ({}, True, False),
+                                      ({"ActiveState": "activating", "ControlGroup": ""}, True, False),
+                                      ({"ActiveState": "active", "ControlGroup": "/system.slice/" + GATE}, False, True)):
+                self.shown[GATE] = said
+                with self.subTest(said):
+                    self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
+                    self.assertEqual(selfprotect.in_unit_cgroup(self.CG, GATE, unsure=True), own)
+                    self.assertEqual(selfprotect.in_unit_cgroup("/system.slice/" + GATE, GATE, unsure=True), legacy)
+            self.assertEqual(len(self.asked), 12)        # leerla no cuesta: ni se guarda, ni se espera
+            self.shown[GATE] = {"ActiveState": "inactive", "ControlGroup": ""}
+            with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 90)), \
+                    mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.CG):
+                selfprotect._main_cache[GATE] = (40, 90, 0.0)      # uno ya comprobado lo sigue siendo
+                self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE))
+
+    def test_this_process(self):
+        self.shown.clear()
+        for cg, is_it in ((self.CG, True), ("/user.slice/x", False), (None, False)):
+            with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid, cg=cg: cg if pid == os.getpid() else None):
+                self.assertEqual(selfprotect.in_own_unit(GATE), is_it)
 
 
 class TheSlicesDropIns(unittest.TestCase):

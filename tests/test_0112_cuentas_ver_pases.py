@@ -33,7 +33,7 @@ class S5_ConfigPassesNameTheirKey(_Gate):
 
     def write_config(self, action, change):
         self.assertEqual(self.login("mperez", KEY, "configure", action), "mperez")
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         change(cfg)
         config.save_config(cfg)
         return accounts.announce("config")
@@ -88,7 +88,7 @@ class ON2_RequireKeyDoesNotLockOut(_Gate):
 
     def setUp(self):
         super().setUp()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.setdefault("accounts", {})["require_key"] = True
         config.save_config(cfg)
         self.start()

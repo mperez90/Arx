@@ -48,6 +48,7 @@ STORE = "dns_early.json"
 FORMAT = 1
 NFULA_CFG_QTHRESH = 5            # cada respuesta, al momento (sin esperar a juntar 100 o a que pase un segundo)
 NFNLGRP_NFTABLES = 7
+CHANGES_RCVBUF = 8 * 1024 * 1024   # solo ocupa memoria mientras hay cola
 SOL_NETLINK, NETLINK_ADD_MEMBERSHIP = 270, 1
 NFNL_SUBSYS_NFTABLES = 10
 NFT_MSG_NEWTABLE, NFT_MSG_GETTABLE, NFT_MSG_NEWRULE, NFT_MSG_GETRULE = 0, 1, 6, 7
@@ -139,9 +140,16 @@ def _subscribe() -> socket.socket:
 
 
 def _changes_socket() -> socket.socket | None:
-    """Los avisos de cambios de nf_tables (cualquier regla, de cualquier tabla): la regla se comprueba al momento."""
+    """Los avisos de cambios de nf_tables (cualquier regla, de cualquier tabla): la regla se comprueba al momento. Vaciar una tabla
+    con muchas reglas son cientos de KB de avisos de golpe, y el último dice quién fue: el búfer de serie no los aguanta."""
     try:
         s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_NONBLOCK, 12)
+        for opt in (getattr(socket, "SO_RCVBUFFORCE", 33), socket.SO_RCVBUF):
+            try:
+                s.setsockopt(socket.SOL_SOCKET, opt, CHANGES_RCVBUF)
+                break
+            except OSError:   # sin permiso para pasar del tope del sistema: lo que él dé
+                continue
         s.bind((0, 0))
         s.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, NFNLGRP_NFTABLES)
         return s
@@ -1076,21 +1084,21 @@ WantedBy=sysinit.target
 def install_unit(exec_start: str, start: bool = True) -> bool:
     """Escribe (y sella) la unidad si falta o cambió; con `start`, la habilita y la arranca (con su regla ya puesta).
     Solo root con systemd. Un fallo aquí nunca impide lo demás."""
-    from pathlib import Path
-
     from arx.modules import service
     if not (service._systemd_available() and service._is_root()):
         return False
     text = unit_text(exec_start)
     try:
-        current = textread(Path(UNIT_PATH))
+        current = textread(UNIT_PATH)
     except OSError:
         current = None
     try:
         if current != text:
-            Path(UNIT_PATH).write_text(text)
-            os.chmod(UNIT_PATH, 0o644)
-            service._seal_extra([UNIT_PATH], add=True)
+            done, failed = service.place_units({UNIT_PATH: text})
+            if failed:
+                service.say_not_written(failed)
+                return False
+            service._seal_extra(done, add=True)
         if start:
             try:
                 ensure_rules()

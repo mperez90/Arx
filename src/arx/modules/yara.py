@@ -443,9 +443,7 @@ def import_path(path: str) -> list[tuple[str, str | None, int]]:
             continue
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(f))[:64]
         dest = d / (name if name.endswith((".yar", ".yara")) else name + ".yar")
-        with open(dest, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(dest, 0o600)
+        config.write_file(dest, text)
         out.append((f, None, len(rules)))
     return out
 

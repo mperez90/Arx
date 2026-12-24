@@ -22,7 +22,6 @@ import ipaddress
 import json
 import os
 import re
-import secrets
 import stat
 import subprocess
 import sys
@@ -454,24 +453,53 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
                 return True
     except OSError:
         pass
-    tmp = f"{ARX_AUDIT_RULES}.arx-tmp"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o640)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, ARX_AUDIT_RULES)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False
     from arx.modules import integrity
     try:
-        integrity.register_own(ARX_AUDIT_RULES, text)
-    except OSError:
-        pass
+        integrity.place_own(ARX_AUDIT_RULES, text, 0o640)
+    except OSError as e:
+        config.say_unwritten(ARX_AUDIT_RULES, e)
+        return False
     return True
+
+
+def arx_audit_keys() -> set:
+    """Las claves de las reglas de auditd de Arx: las suyas de siempre y las que lleve su fichero de reglas (una
+    versión anterior pudo poner otras). Nunca una que no sea de Arx."""
+    keys = set(AUDIT_KEYS) | {CANARYKEY_KEY}
+    try:
+        from arx.modules import landlock
+        keys.add(landlock.TRIAL_KEY)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("sensors.arx_audit_keys", _err)
+    try:
+        with open(ARX_AUDIT_RULES, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        text = ""
+    for line in text.split("\n"):
+        words = line.split()
+        for i, w in enumerate(words[:-1]):
+            if w == "-k" and re.fullmatch(r"arx[_-][a-z0-9_-]{1,40}", words[i + 1]):
+                keys.add(words[i + 1])
+    return keys
+
+
+def remove_loaded_rules() -> int:
+    """Quita del núcleo las reglas de auditd de Arx (por cada clave suya, como `auditctl -D -k`); las de otros se
+    quedan. Sin netlink de auditoría, con auditctl. Devuelve cuántas quitó (por netlink; con auditctl, cuántas claves)."""
+    from arx.modules import auditnl
+    keys = sorted(arx_audit_keys())
+    rules = auditnl.list_rules()
+    if rules is None:
+        tool = runcmd.tool("auditctl")
+        if not tool:
+            return 0
+        n = 0
+        for k in keys:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                n += runcmd.run([tool, "-D", "-k", k], capture_output=True, check=False, timeout=15).returncode == 0
+        return n
+    return sum(auditnl.remove_key(k, rules) for k in keys)
 
 
 def remove_audit_rules_file() -> None:
@@ -610,8 +638,8 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
     first, was_down = w["checked"] is None, w["down_n"] > 0
     restarted = w["ident"] is not None and ident != w["ident"]
     w.update(ident=ident, down_n=0, down_since=None, seen=True)
-    from arx.modules import auditwake
-    removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx: se comprueba ya, no al sondeo
+    from arx.modules import auditmute, auditwake
+    removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx, o puso otras: se comprueba ya, no al sondeo
     off = auditwake.take_audit_off()           # o apagó la auditoría del núcleo (auditctl -e 0)
     if not (first or restarted or was_down or removed or off or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
         return _rules_missing_finding()   # G-N6: si al arrancar no se pudieron cargar, se dice ya, no al sondeo
@@ -623,6 +651,10 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
         added = _load_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
     except (OSError, subprocess.SubprocessError):
         return switched + _rules_missing_finding()
+    try:
+        auditmute.look()
+    except Exception as _err:  # noqa: BLE001 - se mira otra vez en la comprobación siguiente
+        vitals.swallowed("sensors.audit_rules_check_inner", _err)
     if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
         return switched
     if restarted or was_down:
@@ -2802,20 +2834,8 @@ def follow_health(now: float | None = None, wall: float | None = None) -> dict:
 
 def _write_text_atomic(path, text: str) -> None:
     """Como config.write_json, para un texto (el cursor del journal): nombre de temporal único, 0600, fsync, rename."""
-    path = Path(path)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        config.write_file(path, text)
     except OSError as e:
         if not config.note_unwritable(path, e):
             raise
@@ -2876,9 +2896,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
             if r.returncode != 0 and (r.stderr or "").strip():
                 return None
             m = re.search(r"^-- cursor: (.+)$", r.stdout or "", re.M)
-            fd = os.open(cursor if m else fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(m.group(1) if m else "")
+            config.write_file(cursor if m else fresh, m.group(1) if m else "")
             return []
         r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--cursor-file={cursor}", *match],
                            capture_output=True, text=True, errors="replace", timeout=15)

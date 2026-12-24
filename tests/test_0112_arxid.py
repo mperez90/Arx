@@ -122,6 +122,9 @@ class WhoIsArx(Machine):
         self.assertFalse(selfprotect.maybe_arx(300))
         self.systemd[GUARD] = 300                        # el que nombra systemd, sin plazo
         self.assertTrue(selfprotect.maybe_arx(300))
+        for state, may in (("inactive", False), ("failed", False), ("activating", True), ("active", True), ("deactivating", True)):
+            with mock.patch.dict(selfprotect._unit_cache, data={GUARD: {"ActiveState": state}}):
+                self.assertEqual(selfprotect.maybe_arx(300), may, state)      # parada, no hay nada que esperar
         self.looks.discard(300)
         self.assertFalse(selfprotect.maybe_arx(300))     # ni corre el programa de Arx
 
@@ -154,6 +157,24 @@ class WhoIsArx(Machine):
             self.assertEqual((selfprotect.known_main(GUARD), selfprotect.known_main("arx-dnsearly.service")), (100, None))
             self.stat[100] = (1, 51)
             self.assertIsNone(selfprotect.known_main(GUARD))
+
+    def test_a_doubt_does_not_take_from_arx_what_was_already_its_own(self):
+        from arx.modules import smbprobe
+        given = []
+        with mock.patch.dict(smbprobe._live, ident=5, ident_keys=set()), \
+                mock.patch.object(bpflsm, "sync_ident", lambda fd, want, have: given.append(set(want)) or set(want)):
+            with mock.patch.object(selfprotect, "arx_identity", lambda: {(100, 50), (200, 60)}):
+                smbprobe._fill_ident()
+            with mock.patch.object(selfprotect, "arx_identity", lambda: {(200, 60)}):       # una duda sobre la otra unidad
+                self.assertEqual(smbprobe._fill_ident(), {(100, 50), (200, 60)})
+        self.assertEqual(given, [{(100, 50), (200, 60)}] * 2)
+
+    def test_in_its_cgroup_and_with_its_parent_there_counts_in_the_sample_without_identity(self):
+        from arx.modules import baseline, proctable
+        self.stat[120] = (100, 40)                       # más viejo que quien lleva ahora el número de su padre
+        with mock.patch.object(proctable, "stat_fields", lambda pid: ["S", str(self.stat[pid][0])]), \
+                mock.patch.object(proctable, "cgroup_text", lambda pid: f"0::/arx.slice/{GUARD}\n"):
+            self.assertEqual([baseline._launched_by_arx(p) for p in (110, 111, 120, 310, 100)], [True, True, False, False, False])
 
     def test_whose_objects_the_gate_guards(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)

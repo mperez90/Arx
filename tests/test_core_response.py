@@ -446,7 +446,8 @@ class ProfileSetMigrationTests(unittest.TestCase):
         self.p = profile
         self.cmds = []
         for target, attr, value in ((response, "_nft_setup", lambda: True),
-                                    (profile, "_nft", lambda *a: self.cmds.append(a) or True)):
+                                    (profile, "_nft", lambda *a: self.cmds.append(a) or True),
+                                    (profile, "_nft_script", lambda text: self.cmds.append(tuple(text.split())) or True)):
             p = mock.patch.object(target, attr, value)
             p.start()
             self.addCleanup(p.stop)

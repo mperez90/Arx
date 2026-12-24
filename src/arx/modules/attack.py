@@ -97,6 +97,7 @@ NAMES = {
     "T1690": "Prevent Command History Logging",
     # 0.1.2 · cobertura-red
     "T1021.004": "Remote Services: SSH",
+    "T1030": "Data Transfer Size Limits",
     "T1048": "Exfiltration Over Alternative Protocol",
     "T1071.001": "Application Layer Protocol: Web Protocols",
     "T1071.004": "Application Layer Protocol: DNS",
@@ -117,6 +118,11 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "web_log_forged": ("T1685",),   # 0.1.2 · lim-red (L2-3): líneas inventadas en el registro de acceso web
     "own_mark_foreign": ("T1685",),   # 0.1.2 · lim-red (revisión #1): pasar por los sockets de Arx
     "flow_overflow": ("T1685",),   # 0.1.2 · lim-red (revisión #8): relleno para que el C2 no se siga
+    "egress_lasting": ("T1071",),   # 0.1.2 · egreso: un destino a todas horas, sin ritmo
+    "egress_volume": ("T1041", "T1030"),    # y mucho más enviado en un día de lo que ese actor le manda
+    "learned_bad": ("T1071",),   # 0.1.2 · egreso: lo aprendido, vuelto a contrastar
+    "table_emptied": ("T1686",), "nft_table_changed": ("T1686",), "cut_late": ("T1686",),   # 0.1.2 · egreso: los servicios vigilados, sin su corte
+    "sensor_flooded": ("T1685",),   # 0.1.2 · egreso: más conexiones de las que se anotan por cuenta
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
     "login_known": ("T1078",),
@@ -238,6 +244,7 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
     "fstab": ("T1564.013",),
     "gitconfig": ("T1546",),
     "net_ifupdown": ("T1546",),
+    "sysctl_conf": ("T1685",),
 }
 
 

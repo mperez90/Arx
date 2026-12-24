@@ -240,7 +240,11 @@ fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que no se pudo dejar al día se dice (una unidad que no cabe sigue como estaba) y no para la actualización
+  if ! REFRESH="$(arx service refresh-maintenance 2>&1)"; then
+    printf '%s\n' "$REFRESH" >&2
+    echo "arx: its systemd units are not up to date; when that is solved, run: sudo arx service refresh-maintenance" >&2
+  fi
   if [ -f "$MARK" ]; then
     # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
     if ! systemctl start arx.service; then
@@ -336,7 +340,13 @@ fi
 # purge: también la configuración (claves de API, la palabra) y el estado, y el repositorio que puso install.sh
 # (05-A1: solo si es el suyo, con su marca; quitado Arx, una fuente sin su llavero haría fallar apt update)
 if [ "$1" = "purge" ]; then
-  rm -rf /etc/arx /var/lib/arx
+  # alta12: con la marca de un `arx uninstall` a medias, lo que queda es la huella que impide una primera vez libre: no
+  # se borra. Se dice cómo acabar
+  if [ -e /var/lib/arx/uninstall-unfinished ]; then
+    echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo apt purge arx" >&2
+  else
+    rm -rf /etc/arx /var/lib/arx /run/arx
+  fi
   if head -n 1 /etc/apt/sources.list.d/arx.sources 2>/dev/null | grep -q '^# Arx: signed repository'; then
     rm -f /etc/apt/sources.list.d/arx.sources /usr/share/keyrings/arx-archive-keyring.gpg
   fi

@@ -219,7 +219,7 @@ class NobodyCanCommandFromTheGroup(TelegramBase):
     def test_it_is_said_once_and_shown_in_status_and_doctor(self):
         from arx import notify
         from arx.modules import doctor, response
-        cfg = self.c.load_config()
+        cfg = self.c.load_config_disk()
         self.assertTrue(self.t.nobody_commands(cfg))
         recorded, sent = [], []
         with mock.patch.object(response, "record", lambda e: recorded.append(e)), \

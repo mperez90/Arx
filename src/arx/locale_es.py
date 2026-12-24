@@ -2785,8 +2785,8 @@ ES = {
         'la tabla de Arx existe pero le faltan sus sets (¿vaciada?): {names}',
     "could not list the sets of Arx's table":
         'no se pudo listar los sets de la tabla de Arx',
-    'sudo nft list sets':
-        'sudo nft list sets',
+    'sudo nft -t list sets':
+        'sudo nft -t list sets',
     'the guard rebuilds it within one sweep:  {cmd}':
         'el guardián la reconstruye en un barrido:  {cmd}',
     'no answer within the time limit':
@@ -4040,6 +4040,32 @@ ES = {
         '  zonas          {z}',
     '  directories    {n} marked one by one':
         '  directorios    {n} marcados uno a uno',
+    '  directories    {n} marked one by one (at most {cap})':
+        '  directorios    {n} marcados uno a uno (como mucho {cap})',
+    '  root zones     in the kernel, by their folder: {z}':
+        '  zonas raíz     en el núcleo, por su carpeta: {z}',
+    '  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}':
+        '  ⚠ sin vigilar  {seen} directorios, pasado el tope: la cuenta {who} tiene {n}',
+    '  proposal       make /tmp a tmpfs (sudo systemctl enable --now tmp.mount, then restart): Arx watches it whole':
+        '  propuesta      haz de /tmp un tmpfs (sudo systemctl enable --now tmp.mount y reinicia): Arx lo vigila entero',
+    'an executable more than {depth} folders deep was counted as inside a temporary zone ({path}, {n} times)':
+        'un ejecutable a más de {depth} carpetas de hondo contó como dentro de una zona temporal ({path}, {n} veces)',
+    'so deep a folder hides a program from whoever looks at it; if it is yours, put it at a normal depth (arx gate log says who ran it)':
+        'una carpeta tan honda esconde un programa a quien mire; si es tuyo, ponlo a una profundidad normal (arx gate log '
+        'dice quién lo ejecutó)',
+    'inode {ino}, run by {who}':
+        'inodo {ino}, lo ejecutó {who}',
+    'in the kernel, by their folder (bpf-lsm)':
+        'en el núcleo, por su carpeta (bpf-lsm)',
+    'by directory marks (fanotify): {n} of at most {cap}':
+        'por marcas de directorio (fanotify): {n} de como mucho {cap}',
+    '  root zones     {v}':
+        '  zonas raíz     {v}',
+    'the gate watches at most {cap} directories of {tops} one by one and there are {seen}: account {who} has {n} of them':
+        'el gate vigila como mucho {cap} directorios de {tops} uno a uno y hay {seen}: la cuenta {who} tiene {n}',
+    'thousands of directories of one account in a temporary folder is a signal by itself; look at what account {who} keeps there and what runs from it (arx gate log)':
+        'miles de directorios de una cuenta en una carpeta temporal ya son una señal; mira qué guarda ahí la cuenta {who} '
+        'y qué se ejecuta desde ahí (arx gate log)',
     '  not marked     {f}':
         '  sin marcar     {f}',
     "  learning       until {date}, the services outside system.slice: {n} learned, {p} waiting for you":
@@ -5459,8 +5485,24 @@ ES = {
         "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
     "  configuration  the gate enforces what an account vouched; config.json says otherwise in {keys} (the guardian and the commands read the disk): vouch it with  sudo arx protect adopt  or put it back":
         "  configuración  el gate hace cumplir lo que avaló una cuenta; config.json dice otra cosa en {keys} (el guardián y las órdenes leen el disco): aválalo con  sudo arx protect adopt  o déjalo como estaba",
+    "⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the configuration without what loosens":
+        "⚠ el gate de Arx no contesta y este proceso nunca tuvo lo que avaló: sigue con la configuración sin lo que afloja",
+    "  window with an account: Arx's gate is still taking the secrets of the accounts' codes ({state}, {s} s so far):  sudo arx protect status  says when":
+        "  ventana con una cuenta: el gate de Arx aún está tomando los secretos de los códigos de las cuentas ({state}, {s} s hasta ahora):  sudo arx protect status  dice cuándo",
+    "  code secrets   guarded in the kernel for the previous gate, and Arx's guard, the one that hands them over, is not running:  {cmd}  (meanwhile no account code can be checked)":
+        "  secretos TOTP   guardados en el núcleo para el gate anterior, y el guardián de Arx, que es quien los pasa, no está en marcha:  {cmd}  (mientras, no se puede comprobar el código de ninguna cuenta)",
+    "  window with an account: not yet: Arx's guard is not running, and it is the one that hands the gate the secrets of the codes:  {cmd}":
+        "  ventana con una cuenta: aún no: el guardián de Arx no está en marcha, y es quien pasa al gate los secretos de los códigos:  {cmd}",
+    "the gate waits for the set that guards the accounts' code secrets and Arx's guard, the one that hands it over, is not running: no account code can be checked":
+        "el gate espera el conjunto que guarda los secretos de los códigos de las cuentas y el guardián de Arx, que es quien lo pasa, no está en marcha: no se puede comprobar el código de ninguna cuenta",
+    "  window with an account: not yet: Arx's gate does not have the accounts: finish  sudo arx setup  (it hands them over at the end) or restart the machine (the gate takes them when it starts)":
+        "  ventana con una cuenta: aún no: el gate de Arx no tiene las cuentas: termina  sudo arx setup  (se las entrega al final) o reinicia el equipo (el gate las toma al arrancar)",
     "  Arx's gate has not sealed yet what was just written to the accounts: it is not restarted now (it takes the new mode within 15 s; a new backend, the next time it starts).":
         "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
+    "⚠ Arx did not write config.json: this command was about to save the configuration in force instead of the file. Nothing changed. Please report it (arx doctor shows the version).":
+        "⚠ Arx no escribió config.json: esta orden iba a guardar la configuración en vigor en vez del fichero. No cambió nada. Avísalo, por favor (arx doctor enseña la versión).",
+    "⚠ config.json has the key {k}, which Arx keeps for itself: it is ignored":
+        "⚠ config.json tiene la clave {k}, que Arx se reserva: se ignora",
     "  Arx's gate already holds active an account that accounts.json still shows pending (its code was checked; the command that activated it did not finish): the file is brought up to date and the gate is restarted.":
         "  el gate de Arx ya tiene activa una cuenta que accounts.json aún dice pendiente (su código se comprobó; la orden que la activaba no terminó): se pone al día el fichero y se reinicia el gate.",
     'off (arx protect on)':
@@ -11148,6 +11190,56 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    # 0.1.2 · egreso: quién mira cada conexión de salida y cuánto anota Arx de cada cuenta
+    "{who} makes regular connections to {n} destinations: {dests}":
+        "{who} se conecta con regularidad a {n} destinos: {dests}",
+    "each account has its own room in what Arx notes: the others keep theirs; look at what opens so many connections":
+        "cada cuenta tiene su sitio en lo que Arx anota: las demás conservan el suyo; mira qué abre tantas conexiones",
+    "new connections": "conexiones nuevas",
+    "regular connections": "conexiones periódicas",
+    "containers' connections": "conexiones de contenedores",
+    "QUIC connections": "conexiones QUIC",
+    "data sent by destination": "datos enviados por destino",
+    "cut connections": "conexiones cortadas",
+    "what services learn": "lo que se aprende de los servicios",
+    "{who} opens more destinations than Arx notes for one account ({what}): {n} in the last {m} min were not noted one by "
+    "one":
+        "{who} abre más destinos de los que Arx anota por cuenta ({what}): {n} en los últimos {m} min no se anotaron uno a "
+        "uno",
+    "a flood of connections can cover one that matters; the other accounts keep their own room. A proxy, a crawler or a "
+    "mail server does it by design: if it is yours, arx accept":
+        "una avalancha de conexiones puede tapar una que importa; las demás cuentas conservan su sitio. Un proxy, un "
+        "rastreador o un servidor de correo lo hacen por diseño: si es tuyo, arx accept",
+    "the limit of what Arx notes for the whole server was reached ({what}); who opens the most: {top}":
+        "se llegó al límite de lo que Arx anota de todo el servidor ({what}); quien más abre: {top}",
+    "while it lasts, each account and service still has a few new destinations noted: look at who opens the most":
+        "mientras dure, de cada cuenta y servicio se siguen anotando unos pocos destinos nuevos: mira quién abre más",
+    "a channel open day and night can be a new integration: look at the destination":
+        "un canal abierto día y noche puede ser una integración nueva: mira el destino",
+    "a day with far more data than ever can be a new backup: look at where it goes":
+        "un día con muchos más datos que nunca puede ser una copia nueva: mira adónde van",
+    "a name that looks machine-generated": "un nombre que parece generado por una máquina",
+    "a destination new for it": "un destino nuevo para él",
+    "{who} has been talking to {dst}:{port} at every hour of the last {h}: {why}":
+        "{who} habla con {dst}:{port} a todas horas en las últimas {h}: {why}",
+    "{who} has been talking to {n} destinations at every hour of the last day: {dests}":
+        "{who} habla con {n} destinos a todas horas en el último día: {dests}",
+    "something that keeps a channel open day and night, without a rhythm, is how a patient implant works; a new "
+    "integration, a queue or a replica does it too. If it is yours: arx accept":
+        "algo que mantiene un canal abierto día y noche, sin ritmo, es como trabaja un implante paciente; también lo hace una "
+        "integración nueva, una cola o una réplica. Si es tuyo: arx accept",
+    "all its destinations": "todos sus destinos",
+    "addresses with no name ({ip})": "direcciones sin nombre ({ip})",
+    "{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB":
+        "{who} mandó {gb} GB a {dst} en las últimas 24 h; su día más alto era de {top} GB",
+    "{who} sent {gb} GB to {dst} in the last 24 h, where it had never sent that much":
+        "{who} mandó {gb} GB a {dst} en las últimas 24 h; nunca le había mandado tanto",
+    "a copy of the data leaving slowly looks like this, and so does the first run of a new backup. If it is yours: arx "
+    "accept (it takes a day of that size as normal)":
+        "así se ve una copia de los datos que sale despacio, y también la primera vez de una copia de seguridad nueva. Si es "
+        "tuya: arx accept (da por normal un día de ese tamaño)",
+    "{unit} sent {gb} GB in the last 24 h, answers included; its highest day was {top} GB":
+        "{unit} mandó {gb} GB en las últimas 24 h, respuestas incluidas; su día más alto era de {top} GB",
     'its {what} cannot be read ({error})':
         'no se puede leer su {what} ({error})',
     'its package does not match what its distribution signed':
@@ -11569,6 +11661,132 @@ ES = {
     "every few seconds (meanwhile no account code can be checked)":
         "  secretos TOTP   su llave espera al TPM, que no contestó (ocupado o arrancando): el gate la vuelve a pedir cada "
         "pocos segundos (mientras, no se puede comprobar el código de ninguna cuenta)",
+    "  Arx's own nftables rules: {mode}":
+        "  Las reglas de nftables de Arx: {mode}",
+    "put back at once if someone removes them":
+        "se reponen al momento si alguien las quita",
+    "watch over Arx's nftables rules":
+        "vigilancia de las reglas de nftables de Arx",
+    "log and alert: the cut of the watched services was already put back":
+        "registrar y avisar: el corte de los servicios vigilados ya está repuesto",
+    "log and alert: the cut was already put in place":
+        "registrar y avisar: el corte ya está puesto",
+    "reloading the host firewall does it too: if it was not you, look at who did it":
+        "recargar el firewall del host también lo hace: si no fuiste tú, mira quién fue",
+    "the service is running as usual, now with its cut: look at why its list did not load before it started":
+        "el servicio sigue funcionando, ahora con su corte: mira por qué su lista no se cargó antes de arrancar",
+    "reloading the host firewall empties every table, also Arx's: nothing to do":
+        "recargar el firewall del host vacía todas las tablas, también la de Arx: no hay nada que hacer",
+    "{unit} reloaded the host firewall, which empties every table: {restored} of {missing} blocks put back":
+        "{unit} recargó el firewall del host, y eso vacía todas las tablas: {restored} de {missing} bloqueos repuestos",
+    "; and it could not be put in place now either":
+        "; y ahora tampoco se pudo poner",
+    "a watched service loads its own list before it starts; if that fails, what it opens in the meantime is not cut. Look at  systemctl status {unit}  for what failed":
+        "un servicio vigilado carga su propia lista antes de arrancar; si eso falla, lo que abra mientras tanto no se corta. Mira en  systemctl status {unit}  qué falló",
+    "{unit} opened {ip}:{port}/{proto}, outside its usual behavior, while its cut was not in place, and the connection is still open":
+        "{unit} abrió {ip}:{port}/{proto}, fuera de su comportamiento habitual, mientras su corte no estaba puesto, y la conexión sigue abierta",
+    "{unit} started without the cut of its outbound connections: until now it could open any":
+        "{unit} arrancó sin el corte de sus conexiones de salida: hasta ahora podía abrir cualquiera",
+    "touching Arx's rules needs root and leaves the watched services without their cut; if it was not you or your firewall tool, look at that session":
+        "tocar las reglas de Arx requiere root y deja a los servicios vigilados sin su corte; si no fuiste tú ni la herramienta de tu firewall, mira esa sesión",
+    "someone with root (it could not be seen who)":
+        "alguien con root (no se pudo ver quién)",
+    "{who} removed or changed Arx's nftables rules and the cut of {units} could not be put back yet":
+        "{who} quitó o cambió las reglas de nftables de Arx y el corte de {units} aún no se pudo reponer",
+    "{who} removed or changed Arx's nftables rules; the cut of the watched services ({units}) was back in {ms} ms":
+        "{who} quitó o cambió las reglas de nftables de Arx; el corte de los servicios vigilados ({units}) volvió en {ms} ms",
+    "log and alert: the table was already written again":
+        "registrar y avisar: la tabla ya está escrita otra vez",
+    "it takes root to change that table: if it was not you, look at who did it":
+        "cambiar esa tabla requiere root: si no fuiste tú, mira quién lo hizo",
+    "the whole table was switched off":
+        "la tabla entera estaba apagada",
+    "another process ({at}) keeps the table for itself":
+        "otro proceso ({at}) tiene la tabla para él solo",
+    "the chain {at} no longer saw the traffic":
+        "la cadena {at} ya no veía el tráfico",
+    "a rule in {at} let traffic skip Arx's":
+        "una regla en {at} dejaba que el tráfico se saltara las de Arx",
+    "rules of Arx's were missing or were others in {at}":
+        "faltaban reglas de Arx, o eran otras, en {at}",
+    "the set {at} was another":
+        "el conjunto {at} era otro",
+    "it could not be put back: Arx's blocks may not be cutting":
+        "sin reponer: no se ha podido, y puede que los bloqueos de Arx no estén cortando",
+    "written again, with every block, in {ms} ms":
+        "escrita otra vez, con todos los bloqueos, en {ms} ms",
+    "{who} changed Arx's nftables table: {what}; {end}":
+        "{who} cambió la tabla de nftables de Arx: {what}; {end}",
+    "while that process is alive nobody else can change the table: end it (pid {pid}) and Arx writes it again. ":
+        "mientras ese proceso siga vivo, nadie más puede cambiar la tabla: termínalo (pid {pid}) y Arx la escribe otra vez. ",
+    "the kernel boots with another way of sharing the processor: {items}":
+        "el núcleo arranca con otra forma de repartir el procesador: {items}",
+    "the next time the server starts, {items}":
+        "la próxima vez que arranque el servidor, {items}",
+    "nothing sets {items} any more when the server starts":
+        "ya nada pone {items} al arrancar el servidor",
+    "{key} would be {value} (now {now}): {what}":
+        "{key} valdrá {value} (ahora {now}): {what}",
+    "{key} was at {cur}, below {least} ({what}): {end}":
+        "{key} estaba en {cur}, por debajo de {least} ({what}): {end}",
+    "it is back at {to}":
+        "vuelve a estar en {to}",
+    "Arx could not put it back ({why})":
+        "Arx no pudo reponerlo ({why})",
+    "Arx leaves it as it is":
+        "Arx lo deja como está",
+    "no system brings it that low, and with it Arx stops seeing: someone with root lowered it. If it comes back, look at who writes it:  "
+    "grep -r {key} /etc/sysctl.conf /etc/sysctl.d":
+        "ningún sistema lo trae tan bajo, y así Arx deja de ver: lo bajó alguien con root. Si vuelve a pasar, mira quién lo escribe:  "
+        "grep -r {key} /etc/sysctl.conf /etc/sysctl.d",
+    "with so little the server refuses new work, and Arx with it. To put it back:  sysctl -w {key}=N, with the value it had":
+        "con tan poco el servidor rechaza trabajo nuevo, y Arx con él. Para reponerlo:  sysctl -w {key}=N, con el valor que tenía",
+    "how many programs can be told of the files that are opened":
+        "cuántos programas pueden enterarse de los ficheros que se abren",
+    "how many places can be watched for files that are opened":
+        "en cuántos sitios se pueden vigilar los ficheros que se abren",
+    "how many notices of opened files can wait":
+        "cuántos avisos de ficheros abiertos pueden esperar",
+    "how many programs can be told of the files that change":
+        "cuántos programas pueden enterarse de los ficheros que cambian",
+    "how many files can be watched for changes":
+        "cuántos ficheros se pueden vigilar por si cambian",
+    "how many notices of changed files can wait":
+        "cuántos avisos de ficheros cambiados pueden esperar",
+    "how many threads the whole server can have":
+        "cuántos hilos puede tener todo el servidor",
+    "how many processes the whole server can have":
+        "cuántos procesos puede tener todo el servidor",
+    "how many files the whole server can have open":
+        "cuántos ficheros puede tener abiertos todo el servidor",
+    "what Arx's programs in the kernel need to see":
+        "lo que necesitan para ver los programas de Arx en el núcleo",
+    "what Arx's programs in the kernel need to run at full speed":
+        "lo que necesitan los programas de Arx en el núcleo para ir a toda velocidad",
+    "the rules of the host firewall were loaded again and brought an earlier copy of Arx's table: nothing to do":
+        "se volvieron a cargar las reglas del firewall del host y traían una copia anterior de la tabla de Arx: no hay que hacer nada",
+    "only someone with root does this, and it leaves Arx's blocks without effect; if it was not you, look at that session":
+        "solo lo hace alguien con root, y deja sin efecto los bloqueos de Arx; si no fuiste tú, mira esa sesión",
+    "{who} removed Arx's nftables table: the guard puts it back":
+        "{who} quitó la tabla de nftables de Arx: el guardián la repone",
+    "{who} was already talking to {ip}:{port} when Arx learned it, and that address is in the vaccine {vid}":
+        "{who} ya hablaba con {ip}:{port} cuando Arx lo aprendió, y esa dirección está en la vacuna {vid}",
+    "{who} was already talking to {ip}:{port} when Arx learned it, and that address has a bad reputation ({score}/100)":
+        "{who} ya hablaba con {ip}:{port} cuando Arx lo aprendió, y esa dirección tiene mala reputación ({score}/100)",
+    "what a service already did is learned as normal, not as good: look at what in it opens that connection":
+        "lo que un servicio ya hacía se aprende como normal, no como bueno: mira qué abre en él esa conexión",
+    "; it is no longer among what this service may do":
+        "; ya no está entre lo que ese servicio puede hacer",
+    "Arx finished learning and took as normal {n} things worth a look: {items}":
+        "Arx terminó de aprender y dio por normales {n} cosas que merecen un vistazo: {items}",
+    "addresses nobody looked up by name, or names that look generated. If they are yours, accept them; if you do not know one, look at what opens it":
+        "direcciones que nadie buscó por su nombre, o nombres que parecen generados. Si son tuyas, acéptalas; si no conoces alguna, mira qué la abre",
+    "a shared address can carry other people's reputation: look at what opens the connection":
+        "una dirección compartida puede cargar con la reputación de otros: mira qué abre la conexión",
+    "log: it is a list to go through once":
+        "registrar: es una lista para repasar una vez",
+    "many are normal (a peer or a server configured by its address): accept the ones that are yours":
+        "muchas son normales (un equipo o un servidor configurado por su dirección): acepta las que sean tuyas",
     "Those limits are not valid for {unit} ({why}): memory at least {mem}M, tasks at least {tasks}, and never below "
     "what it uses now.":
         "Esos topes no valen para {unit} ({why}): la memoria, al menos {mem}M, las tareas, al menos {tasks}, y nunca por "
@@ -11581,6 +11799,85 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    "only root can ask the kernel to stop telling about processes, and a server has no use for it: look at what ran at that time":
+        "solo root puede pedir al núcleo que deje de avisar de los procesos, y en un servidor no sirve para nada: mira qué corrió a esa hora",
+    "the kernel did not tell Arx about new processes for {s} s, from {at} UTC; it does again":
+        "el núcleo no avisó a Arx de los procesos nuevos durante {s} s, desde las {at} UTC; ya vuelve a avisar",
+    "the kernel has not told Arx about new processes since {at} UTC; Arx keeps asking for it":
+        "el núcleo no avisa a Arx de los procesos nuevos desde las {at} UTC; Arx sigue pidiéndoselo",
+    "the kernel tells about every process that starts: one it did not tell about is worth a look":
+        "el núcleo avisa de cada proceso que nace: conviene mirar uno del que no avisó",
+    "{n} pid(s) given meanwhile (threads count); the {m} process(es) still running were checked":
+        "{n} pid dados entretanto (los hilos cuentan); se revisaron los {m} procesos que siguen vivos",
+    "{n} process(es) started without the kernel telling Arx, and were checked when found: {names}":
+        "{n} proceso(s) nacieron sin que el núcleo avisara a Arx, y se revisaron al encontrarlos: {names}",
+    " · the kernel is not telling Arx about new processes now":
+        " · ahora mismo el núcleo no avisa a Arx de los procesos nuevos",
+    "no flood to slow down: alert only":
+        "no hay una inundación que frenar: solo aviso",
+    "write again any unit of Arx left empty or cut short (systemd runs it)":
+        "volver a escribir las unidades de Arx que quedaron vacías o a medias (la ejecuta systemd)",
+    "  ⚠ {path} is not safe on the disk ({err})":
+        "  ⚠ {path} no quedó a salvo en el disco ({err})",
+    "not applied: {path} could not be written ({err}). What was there stays as it was":
+        "no aplicada: no se pudo escribir {path} ({err}). Lo que había sigue como estaba",
+    "✗ {path} could not be written ({err}): what was there stays as it was. When that is solved, run the same order again":
+        "✗ no se pudo escribir {path} ({err}): lo que había sigue como estaba. Cuando se resuelva, repite la misma orden",
+    "  ⚠ {path} was empty or cut short: written again, whole":
+        "  ⚠ {path} estaba vacía o a medias: escrita otra vez, entera",
+    "Arx's unit {path} was empty or cut short: written again, whole":
+        "la unidad de Arx {path} estaba vacía o a medias: escrita otra vez, entera",
+    "a disk that filled up or a power cut while it was being written leaves it like that; if neither happened, someone with root "
+    "emptied it: Arx would not have started at the next boot":
+        "un disco que se llenó o un corte de luz mientras se escribía la dejan así; si no pasó ninguna de las dos cosas, la "
+        "vació alguien con root: Arx no habría arrancado con el servidor la próxima vez",
+    "the copy could not be written to the disk ({err})":
+        "la copia no se pudo escribir en el disco ({err})",
+    "Arx could not write {file} ({code}) since {at}: it tries again each time it has to write it":
+        "Arx no pudo escribir {file} ({code}) desde {at}: lo vuelve a intentar cada vez que le toca escribirlo",
+    "answering what may open or run":
+        "contestar qué se puede abrir o ejecutar",
+    "reading what the kernel saw and stopped":
+        "leer lo que el núcleo vio y paró",
+    "attending the orders and the guardian":
+        "atender las órdenes y al guardián",
+    "letting go of an answer that got stuck":
+        "soltar una respuesta que se quedó atascada",
+    "Arx's gate stopped {what} from {at} to {until}":
+        "el gate de Arx dejó de {what} desde las {at} hasta las {until}",
+    "Arx's gate has not been {what} since {at}":
+        "el gate de Arx no logra {what} desde las {at}",
+    "it keeps trying and fails each time ({err}). ":
+        "lo sigue intentando y falla cada vez ({err}). ",
+    "If it does not come back, the gate starts again by itself. A server short of memory, of open files or of processor does this; "
+    "if it was not, look at who touched the gate at that time":
+        "Si no vuelve, el gate se arranca otra vez solo. Le pasa a un servidor sin memoria, sin ficheros abiertos libres o sin "
+        "procesador; si no era eso, mira quién tocó el gate a esa hora",
+    "⚠ gate: the thread \"{name}\" does nothing useful and did not come back: starting the gate again":
+        "⚠ gate: el hilo «{name}» no hace nada útil y no volvió: el gate se arranca otra vez",
+    "Arx's gate started again at {at}: its thread \"{name}\" had stopped working and did not come back":
+        "el gate de Arx se arrancó otra vez a las {at}: su hilo «{name}» había dejado de trabajar y no volvió",
+    "what it guards was open for the moment it takes to start. It does so at most once an hour; if it repeats, look at the memory "
+    "and the open files of the server, and at who touched the gate (arx gate, journalctl -u arx-gate)":
+        "lo que guarda quedó abierto lo que tarda en arrancar. Lo hace como mucho una vez por hora; si se repite, mira la memoria y "
+        "los ficheros abiertos del servidor, y quién tocó el gate (arx gate, journalctl -u arx-gate)",
+    # 0.1.2 · interruptores: las reglas de auditoría de otros que callan registros
+    "audit rules that are not Arx's keep records out of the log Arx reads: {rules}":
+        "hay reglas de auditoría que no son de Arx y dejan registros fuera de lo que Arx lee: {rules}",
+    " and {n} more": " y {n} más",
+    "they were already there: Arx takes them as normal. What matches them leaves no record, so Arx cannot say who did it":
+        "ya estaban: Arx las da por normales. Lo que casa con ellas no deja registro, así que Arx no puede decir quién fue",
+    "the kernel applies them before Arx's rules: what matches leaves no record of who did it. Tuning the audit rules does it too; if it "
+    "is yours: arx accept. To see them all:  auditctl -l":
+        "el núcleo las aplica antes que las de Arx: lo que casa no deja registro de quién lo hizo. También pasa al ajustar las reglas de "
+        "auditoría; si es tuyo: arx accept. Para verlas todas:  auditctl -l",
+    "something handles the network before the firewall does: {items}":
+        "algo trata la red antes que el cortafuegos: {items}",
+    "it was already there: Arx takes it as normal": "ya estaba: Arx lo da por normal",
+    "what it lets through, copies or sends elsewhere is neither cut nor counted by the firewall rules, Arx's included. A container "
+    "network, a load balancer or a flood filter does it by design: if it is yours, arx accept":
+        "lo que deja pasar, copia o manda a otro sitio no lo cortan ni lo cuentan las reglas del cortafuegos, tampoco las de Arx. Una red "
+        "de contenedores, un balanceador o un filtro contra inundaciones lo hacen por diseño: si es tuyo, arx accept",
     "Arx's gate does not take process {pid} as {unit}: {why}":
         "el gate de Arx no toma el proceso {pid} como {unit}: {why}",
     "a process of Arx runs Arx's own program with the system's Python and nothing else, started by a unit whose settings do not change what it runs. If you changed the unit, keep only limits, priorities, order, restarts, isolation or a proxy; if it was not you, look at:  systemctl cat {unit}":
@@ -11605,6 +11902,124 @@ ES = {
         "las conexiones de Arx no pasan por delante de sus bloqueos: {why}",
     "Arx tries again on its own, and meanwhile it does not block the addresses it uses; if it lasts, send this report (arx doctor --json)":
         "Arx lo vuelve a intentar solo, y mientras tanto no bloquea las direcciones que usa; si dura, manda este informe (arx doctor --json)",
+    "accounts.require_key is off: what is critical is approved with the key and the 6-digit code. Add a security key to {names}:  sudo arx account key add  — and then:  {cmd}":
+        "accounts.require_key está apagado: lo crítico se aprueba con la clave y el código de 6 cifras. Da de alta una llave de seguridad a {names}:  sudo arx account key add  — y después:  {cmd}",
+    "accounts.require_key is off and every account has a key: to make what is critical always ask for it:  {cmd}":
+        "accounts.require_key está apagado y todas las cuentas tienen llave: para que lo crítico la pida siempre:  {cmd}",
+    "no Arx accounts yet:  sudo arx setup":
+        "aún no hay cuentas de Arx:  sudo arx setup",
+    "what is critical asks for a security key (accounts.require_key)":
+        "lo crítico pide una llave de seguridad (accounts.require_key)",
+    "Arx's gate did not take the change ({why}): nothing was changed":
+        "el gate de Arx no tomó el cambio ({why}): no se cambió nada",
+    "the accounts file":
+        "el fichero de las cuentas",
+    "the accounts mark in the configuration":
+        "la marca de cuentas de la configuración",
+    "the gate's mark that it governs with accounts":
+        "la marca del gate de que gobierna con cuentas",
+    "the gate's photo of the accounts":
+        "la foto de las cuentas del gate",
+    "the configuration the gate held as good":
+        "la configuración que el gate tenía por buena",
+    "account events in the sealed log":
+        "eventos de cuentas en el registro sellado",
+    "a sealed log that cannot be read":
+        "un registro sellado que no se puede leer",
+    "the TPM counter of an earlier Arx":
+        "el contador del TPM de un Arx anterior",
+    "the TPM, which does not answer now (try again in a minute)":
+        "el TPM, que no contesta ahora (vuelve a probar en un minuto)",
+    "sets pinned in bpffs by an earlier Arx":
+        "conjuntos fijados en bpffs por un Arx anterior",
+    "the sealed log says there was an earlier installation of Arx":
+        "el registro sellado dice que hubo una instalación anterior de Arx",
+    "this server already had Arx accounts ({traces}): no first account is created anew. Recover the superadmin with its 12 words:  sudo arx setup  (it asks for them). If you are reinstalling and nobody has them:  sudo arx setup --start-over  (critical, told on every channel; what was before has no continuity)":
+        "este servidor ya tuvo cuentas de Arx ({traces}): no se crea otra primera cuenta. Recupera el superadmin con sus 12 palabras:  sudo arx setup  (las pide). Si estás reinstalando y nadie las tiene:  sudo arx setup --start-over  (crítico, avisado por todos los canales; lo de antes queda sin continuidad)",
+    "Arx's gate still governs this server with its accounts: --start-over does not replace them. Recover the superadmin with its 12 words:  sudo arx setup":
+        "el gate de Arx sigue gobernando este servidor con sus cuentas: --start-over no las sustituye. Recupera el superadmin con sus 12 palabras:  sudo arx setup",
+    "the gate's state still holds the photo of the accounts and the gate does not answer: start it (sudo systemctl start arx-gate) and recover the superadmin with its 12 words:  sudo arx setup":
+        "el estado del gate todavía guarda la foto de las cuentas y el gate no contesta: arráncalo (sudo systemctl start arx-gate) y recupera el superadmin con sus 12 palabras:  sudo arx setup",
+    "the accounts file was rebuilt from the gate's photo and {name} recovered its account with its 12 words":
+        "el fichero de las cuentas se rehízo desde la foto del gate y {name} recuperó su cuenta con sus 12 palabras",
+    "🚨 Arx: the accounts file of this server was rebuilt from what the gate holds, and {name} recovered the superadmin with its 12 words. If it wasn't you, act now.":
+        "🚨 Arx: el fichero de las cuentas de este servidor se rehízo desde lo que guarda el gate, y {name} recuperó el superadmin con sus 12 palabras. Si no fuiste tú, actúa ya.",
+    "nobody on this server can check the 12 words now (no gate with the photo of the accounts): if you are reinstalling,  sudo arx setup --start-over":
+        "nadie en este servidor puede comprobar ahora las 12 palabras (no hay un gate con la foto de las cuentas): si estás reinstalando,  sudo arx setup --start-over",
+    "Arx's gate did not hand over its photo of the accounts ({why})":
+        "el gate de Arx no dio su foto de las cuentas ({why})",
+    "Arx accounts started over on this server: {name} is the new superadmin (by {by}); what was before ({traces}) has no continuity from here":
+        "las cuentas de Arx empezaron de nuevo en este servidor: {name} es el superadmin nuevo (por {by}); lo de antes ({traces}) queda sin continuidad desde aquí",
+    "🚨 Arx: the accounts of this server were started over and {name} is the new superadmin. What was before has no continuity. If it wasn't you, someone with root is taking over Arx on this server.":
+        "🚨 Arx: las cuentas de este servidor empezaron de nuevo y {name} es el superadmin nuevo. Lo de antes queda sin continuidad. Si no fuiste tú, alguien con root se está quedando con Arx en este servidor.",
+    "this server had Arx accounts and nobody has the superadmin's 12 words: start over (critical, told on every channel)":
+        "este servidor tuvo cuentas de Arx y nadie tiene las 12 palabras del superadmin: empezar de nuevo (crítico, avisado por todos los canales)",
+    "⚠ Starting over: what this server had before ({traces}) will have no continuity. It is recorded as critical and told on every channel.":
+        "⚠ Empezar de nuevo: lo que tenía antes este servidor ({traces}) quedará sin continuidad. Se apunta como crítico y se avisa por todos los canales.",
+    "free space where Arx keeps its state (df -h /var/lib/arx) and then:  sudo systemctl restart arx-gate":
+        "libera espacio donde Arx guarda su estado (df -h /var/lib/arx) y después:  sudo systemctl restart arx-gate",
+    "a systemd drop-in leaves /var/lib/arx read-only for arx-gate: look at  systemctl cat arx-gate , remove it, and then:  sudo systemctl daemon-reload && sudo systemctl restart arx-gate":
+        "un drop-in de systemd deja /var/lib/arx de solo lectura para arx-gate: míralo con  systemctl cat arx-gate , quítalo y después:  sudo systemctl daemon-reload && sudo systemctl restart arx-gate",
+    "\n⚠ This server already had Arx accounts ({traces}): no first account is created anew.":
+        "\n⚠ Este servidor ya tuvo cuentas de Arx ({traces}): no se crea otra primera cuenta.",
+    "   The superadmin recovers it with its 12 recovery words; Arx's gate checks them.":
+        "   El superadmin la recupera con sus 12 palabras de recuperación; las comprueba el gate de Arx.",
+    "   Its 12 recovery words: ":
+        "   Sus 12 palabras de recuperación: ",
+    "   ✓ {name} recovered. To change the settings, run  sudo arx setup  again (it asks for the account).":
+        "   ✓ {name} recuperado. Para cambiar la configuración, vuelve a ejecutar  sudo arx setup  (pide la cuenta).",
+    "   Nobody here can check the superadmin's 12 words now (no gate holds the photo of the accounts). If you are reinstalling and nobody has them:  sudo arx setup --start-over  (critical, told on every channel; what was before has no continuity)":
+        "   Aquí nadie puede comprobar ahora las 12 palabras del superadmin (ningún gate guarda la foto de las cuentas). Si estás reinstalando y nadie las tiene:  sudo arx setup --start-over  (crítico, avisado por todos los canales; lo de antes queda sin continuidad)",
+    "Arx's gate cannot write its state in /var/lib/arx ({why}): no account was created.":
+        "el gate de Arx no puede escribir su estado en /var/lib/arx ({why}): no se creó ninguna cuenta.",
+    "look at  journalctl -u arx-gate  and then:  sudo systemctl restart arx-gate":
+        "mira  journalctl -u arx-gate  y después:  sudo systemctl restart arx-gate",
+    "   Superadmin account name":
+        "   Nombre de la cuenta del superadmin",
+    "Each of those accounts gets back in with its 12 words: {cmds}":
+        "cada una de esas cuentas vuelve a entrar con sus 12 palabras: {cmds}",
+    "Each account, with:  sudo arx account recover <account>":
+        "cada cuenta, con:  sudo arx account recover <cuenta>",
+    "In Arx {to} only the account that signs this gets its code back.":
+        "En Arx {to} solo la cuenta que firma esto recupera su código.",
+    "The others with no code there ({names}) get back in with their 12 words:  sudo arx account recover <name>":
+        "Las demás, sin código allí ({names}), vuelven a entrar con sus 12 palabras:  sudo arx account recover <nombre>",
+    "{names} cannot get in there at all: their 12 words were saved with a cost Arx {to} cannot read. If one of them signs, only that one gets in":
+        "{names} no pueden entrar allí de ningún modo: sus 12 palabras se guardaron con un coste que Arx {to} no lee. Si firma una de ellas, solo entra esa",
+    'Arx uninstalled by {by}: its configuration, accounts, state and TPM counter are deleted; what is installed on this server after this is a new installation':
+        'Arx desinstalado por {by}: se borran su configuración, sus cuentas, su estado y su contador del TPM; lo que se instale en este servidor después es una instalación nueva',
+    "Arx's self-protection is on: open it first (sudo arx protect unlock)":
+        'La autoprotección de Arx está activa: ábrela antes (sudo arx protect unlock)',
+    'arx: removing Arx needs a permit:  sudo arx authorize-upgrade --remove':
+        'arx: quitar Arx necesita un permiso:  sudo arx authorize-upgrade --remove',
+    'the sealed log could not be closed ({e})':
+        'el registro sellado no se pudo cerrar ({e})',
+    "Arx's gate is still running: look at  systemctl status arx-gate":
+        'el gate de Arx sigue en marcha: mira  systemctl status arx-gate',
+    "the TPM did not delete Arx's counter ({e}); run  sudo arx uninstall  again":
+        'el TPM no borró el contador de Arx ({e}); repite  sudo arx uninstall',
+    'This needs root:  sudo arx uninstall':
+        'Esto necesita root:  sudo arx uninstall',
+    "✓ Arx's configuration, accounts, state and TPM counter are deleted. Now remove the package:  sudo apt purge arx  (or dnf remove arx)":
+        '✓ Borrados la configuración, las cuentas, el estado y el contador del TPM de Arx. Ahora quita el paquete:  sudo apt purge arx  (o dnf remove arx)',
+    '{d} could not be deleted ({e})':
+        '{d} no se pudo borrar ({e})',
+    'the pinned set {p} could not be removed ({e})':
+        'el conjunto fijado {p} no se pudo quitar ({e})',
+    '  Nothing after that was done; the TPM counter is still there, so a new installation asks for the 12 words. Fix it and run  sudo arx uninstall  again.':
+        '  De ahí en adelante no se hizo nada; el contador del TPM sigue ahí, así que una instalación nueva pide las 12 palabras. Arréglalo y repite  sudo arx uninstall .',
+    "Arx's counter in this server's TPM was removed while what its gate left here stayed: nobody does that in normal use (sudo arx uninstall removes the counter last, after everything else): self-protection takes from the disk only what does not loosen it":
+        'el contador de Arx en el TPM de este servidor se quitó y lo que dejó aquí su gate se quedó: nadie hace eso en un uso normal (sudo arx uninstall quita el contador lo último, después de todo lo demás): la autoprotección toma del disco solo lo que no la afloja',
+    'if it was not you, someone with root acted while the gate was stopped. If it was you, make the configuration yours with  sudo arx protect adopt':
+        'si no fuiste tú, alguien con root actuó con el gate parado. Si fuiste tú, haz tuya la configuración con  sudo arx protect adopt',
+    '; the TPM already remembered earlier counters (its new counter was born at {n}): from another Arx or from another program':
+        '; el TPM ya recordaba contadores de antes (su contador nuevo nació en {n}): de otro Arx o de otro programa',
+    "This server's TPM already remembered earlier counters (from another Arx or from another program): Arx starts here as a new installation. If nobody uninstalled Arx from this server, look into it.":
+        'El TPM de este servidor ya recordaba contadores de antes (de otro Arx o de otro programa): Arx empieza aquí como una instalación nueva. Si nadie desinstaló Arx de este servidor, investígalo.',
+    "remove Arx's configuration, accounts, state and TPM counter (with the permit of  arx authorize-upgrade --remove ), before removing the package":
+        'borrar la configuración, las cuentas, el estado y el contador del TPM de Arx (con el permiso de  arx authorize-upgrade --remove ), antes de quitar el paquete',
+    'All of them get in again with their codes when you come back to this version.':
+        'Todas vuelven a entrar con sus códigos cuando vuelvas a esta versión.',
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
     "it stays out of it until the next reboot":
         "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "
@@ -11638,4 +12053,8 @@ ES = {
         "  (te pide el código; usa la dirección con la que ese servidor llega a este)",
     "⚠ {who}: its memory could not be kept out of swap ({why}); the secrets it holds could reach the disk":
         "⚠ {who}: su memoria no se pudo dejar fuera del swap ({why}); los secretos que guarda podrían llegar al disco",
+    'an uninstall of Arx that did not finish (sudo arx uninstall)':
+        'una desinstalación de Arx que no terminó (sudo arx uninstall)',
+    'an uninstall of Arx that {by} started and did not finish, finished now: its configuration, accounts, state and TPM counter are deleted':
+        'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
 }

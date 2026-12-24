@@ -29,6 +29,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.modules import vitals
 
 HOOKS = {"permission": "bpf_lsm_file_permission", "open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink",
          "rename": "bpf_lsm_inode_rename", "truncate": "bpf_lsm_path_truncate",
@@ -317,16 +318,13 @@ class Brake:
             for hook, fd in zip(self.hooks, self.progs):
                 if hook not in ON_DEMAND:
                     continue
-                if n and hook not in self.links:
-                    try:
+                try:
+                    if n and hook not in self.links:
                         self.links[hook] = b.attach(fd)
-                    except b.BpfError:
-                        pass
-                elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
-                    try:
+                    elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
                         os.close(self.links.pop(hook))
-                    except OSError:
-                        pass
+                except Exception as err:  # noqa: BLE001 - se cuenta, y se intenta otra vez en la vuelta siguiente
+                    vitals.counted("kbrake.Brake._links_loop", err)
 
     def _armed(self) -> None:
         """El contador del núcleo, solo cuando cambia; al quedarse sin nadie empieza la cuenta para soltar. Y la lista

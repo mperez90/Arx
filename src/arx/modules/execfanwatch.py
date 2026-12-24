@@ -70,6 +70,7 @@ _sequence = 0
 _service_re = None
 REJECTED_MAX = 4096
 _rejected: collections.OrderedDict = collections.OrderedDict()  # pid → cuándo se leyó y no era de un servicio
+_outside: collections.OrderedDict = collections.OrderedDict()   # pid → (cuándo, cgroup) de esos mismos: quién es si termina enseguida
 REJECTED_TTL_S = 2.0  # pasado esto, un pid podría ser ya otro proceso: no se da por descartado
 UNITS_MAX = 1024
 _exec_units: dict[str, int] = {}  # cuántos exec lanzó cada usuario, contenedor o unidad desde la última lectura
@@ -81,11 +82,10 @@ _identities: collections.OrderedDict = collections.OrderedDict()  # pid → (cu�
 # antes de que se mire, y /proc ya no dice que fue una shell
 SHELLS_MAX = 2048
 SHELL_TTL_S = 10.0
-READ_MAX = 65536
-# una lectura que deja sitio para otro aviso vació la cola: lo encolado antes de empezarla ya está apuntado al acabarla
-READ_SLACK = 4096
 BEHIND_S = 1.0     # tras una espera entera al lector, lo que dura mirar lo apuntado sin esperar
 _shells: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, shell, inicio, padre, uid)
+AGAIN_S = 60.0                       # entre un intento y otro de volver a abrir una captura que se cerró sola
+_last: list = [None, 0.0]            # con qué raíz se arrancó, y cuándo
 _progress = threading.Condition()   # el lector avisa al acabar cada tanda (caught_up espera aquí)
 PROGRESS_WAIT_S = 0.02
 _command_re: list = [None]
@@ -203,6 +203,11 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
                 _expire(_rejected, REJECTED_TTL_S, now, stamp=lambda v: v)
                 if len(_rejected) > REJECTED_MAX:
                     _rejected.popitem(last=False)
+                _outside.pop(pid, None)
+                _outside[pid] = (now, cg)
+                _expire(_outside, REJECTED_TTL_S, now)
+                if len(_outside) > REJECTED_MAX:
+                    _outside.popitem(last=False)
         return None
     st = _stat(pid)
     if not st:
@@ -249,6 +254,15 @@ def _inherited(efd: int, pid: int, root: str) -> dict | None:
         return None
     _state["inherited"] += 1
     return {**hit[1], "exe": exe, "inherited": True, "_captured_ns": time.monotonic_ns()}
+
+
+def recent(pid: int) -> str | None:
+    """El cgroup donde ese proceso hizo su último exec, si fue hace un instante: vale también si ya terminó."""
+    own = _identities.get(pid)
+    with _lock:
+        hits = [h for h in (_outside.get(pid), own and (own[0], own[1]["unit"])) if h]
+    at, cg = max(hits, default=(0.0, ""))
+    return cg if cg and time.monotonic() - at <= IDENTITY_TTL_S else None
 
 
 LOADER_PREFIXES = ("ld-linux", "ld-musl", "ld.so", "ld64.so")
@@ -681,7 +695,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
             read_at = time.monotonic()
             try:
                 try:
-                    data = os.read(fd, READ_MAX)
+                    data, emptied = fanfd.read(fd)
                 except BlockingIOError:
                     continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
                 except OSError:
@@ -704,7 +718,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                             os.close(efd)
                         except OSError:
                             pass
-                if len(data) <= READ_MAX - READ_SLACK:
+                if emptied:   # lo encolado antes de empezar la lectura ya está apuntado
                     _state["drained_at"] = read_at
             finally:
                 _state["busy"] = False
@@ -720,6 +734,7 @@ def start(root: str) -> str:
     """full / partial / unavailable. Netlink sigue siendo la confirmación del exec."""
     if _state["running"]:
         return _state["mode"]
+    _last[:] = [root, time.monotonic()]
     for key in ("marks", "failed"):
         _state[key] = []
     for key in ("captured", "dropped", "expired", "superseded", "overflow", "late", "errors", "responses"):
@@ -761,6 +776,12 @@ def start(root: str) -> str:
         _close(fd)
         _state["mode"] = "unavailable"
     return _state["mode"]
+
+
+def refresh() -> None:
+    """Cada barrido: una captura que se cerró sola (su hilo falló, o se quedó parado) se vuelve a abrir."""
+    if _state["mode"] == "degraded" and not _state["running"] and _last[0] and time.monotonic() - _last[1] >= AGAIN_S:
+        start(_last[0])
 
 
 def stop() -> None:

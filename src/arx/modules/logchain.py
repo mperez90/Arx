@@ -431,16 +431,8 @@ def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
 
 
 def _dir_sync(d: Path) -> None:
-    """El nombre nuevo, en disco (fsync del directorio). Lanza si no se pudo: tras un corte, la ruta podría volver al
-    fichero de antes. Un sistema de ficheros que no lo admite (EINVAL) no cuenta como fallo."""
-    fd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | CLOEXEC)
-    try:
-        os.fsync(fd)
-    except OSError as e:
-        if e.errno != errno.EINVAL:
-            raise
-    finally:
-        os.close(fd)
+    """El nombre nuevo, en disco. Lanza si no se pudo: tras un corte, la ruta podría volver al fichero de antes."""
+    config._fsync_dir(d)
 
 
 def _retire(old: int, d: Path | None = None) -> None:
@@ -1228,6 +1220,8 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
 def _save_state_or_raise(st: dict) -> bool:
     try:
         return config.write_json(_state_path(), st) is not False
+    except config.NotDurable:   # el estado que hay ya es este, y cuadra con la línea: quitarla parecería un registro recortado
+        return True
     except OSError as e:
         if config.note_unwritable(_state_path(), e):
             return False
@@ -1976,6 +1970,7 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
         tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
         try:
             _write_all(tfd, line)
+            os.fsync(tfd)      # el estado que lo nombra sí va al disco ahora: el fichero, antes
             tst = os.fstat(tfd)
         finally:
             os.close(tfd)
@@ -2002,14 +1997,20 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
         _rot_backoff["until"] = time.monotonic() + min(3600.0, 60.0 * 2 ** (_rot_backoff["fails"] - 1))
         return None
     _rot_backoff.update(fails=0, until=0.0)
-    config._fsync_dir(path.parent)
+    try:
+        config._fsync_dir(path.parent)
+        settled = True
+    except OSError as e:      # el nuevo ya está en su sitio, pero un corte podría devolver el de antes: sigue «rotando»
+        config.say_unwritten(path, e)
+        settled = False
     listed = [e for e in (st.get("rotated") or []) if isinstance(e, dict)]
     ident = _file_ident(rotated)
     final = {**draft, "size": tst.st_size, "ino": tst.st_ino, "dev": tst.st_dev,
              "month": time.strftime("%Y-%m", time.gmtime(now)),
              "rotated": listed + ([ident] if ident else [])}
     final.pop("rotating", None)
-    _save_quietly(final)   # si no cabe, el «rotando» del estado deja terminarla en la escritura siguiente
+    if settled:
+        _save_quietly(final)   # si no cabe, el «rotando» del estado deja terminarla en la escritura siguiente
     st.clear()
     st.update(final)
     if pre:
@@ -2449,6 +2450,7 @@ def _compact_one(path: Path, p: Path, files: list[Path], now: float) -> bool:
         tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
         try:
             _write_all(tfd, data)
+            os.fsync(tfd)
         finally:
             os.close(tfd)
         os.replace(tmp, p)

@@ -874,11 +874,15 @@ def learn_container_exec(items) -> None:
 # 0.1.2 · cobertura-red: los conjuntos que se aprenden (o se aceptan) de la cobertura de red, contenedores y web
 COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_clients", "ssh_out", "ssh_lateral",
                 "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
-                "ssh_tunnels")
+                "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd")
+# 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules")
 
 
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
+    if key in (*COB_RED_SETS, *GROUPED_SETS) and " + " in item:   # un aviso con varios (egress.grouped, auditmute, nethooks)
+        return all([accept(key, x) for x in item.split(" + ") if x])
     with config.locked("baseline"):
         b = load()
         if key == "integrity" and b and item.startswith("/"):  # B77: un fichero concreto
@@ -905,7 +909,7 @@ def accept(key: str, item: str) -> bool:
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
                    "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", "secret_readers",
-                   *COB_RED_SETS) and b:
+                   *GROUPED_SETS, *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False
@@ -982,6 +986,16 @@ def cobred_learning(base: dict, now=None) -> bool:
     return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
 
 
+def egress_learning(base: dict, now=None) -> bool:
+    """Lo mismo para los servicios y las unidades de usuario cuyas conexiones se empiezan a mirar: 7 días desde el primer
+    barrido que las mira (`meta.egress_since`) se aprende lo que ya hacían."""
+    since = _parse((base.get("meta") or {}).get("egress_since"))
+    if since is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
+
+
 def close_cobred_window(by: str) -> int:
     """Cierra ya la ventana de aprendizaje de 0.1.2 (lab de campo, o un operador que no quiere esperar): lo aprendido
     hasta ahora se lista en el próximo barrido y desde ahí lo nuevo avisa. Lo pide una cuenta (cli)."""
@@ -993,8 +1007,9 @@ def close_cobred_window(by: str) -> int:
             print(tr("No baseline yet: nothing to close."))
             return 1
         past = datetime.now(timezone.utc) - timedelta(days=COBRED_LEARN_DAYS + 1)
-        b["meta"]["cobred_since"] = past.isoformat(timespec="seconds")
+        b["meta"]["cobred_since"] = b["meta"]["egress_since"] = past.isoformat(timespec="seconds")
         b["meta"].pop("cobred_listed", None)
+        b["meta"].pop("egress_listed", None)
         save(b)
     response.record({"kind": "cobred_window_closed", "detail": tr("learning window of the 0.1.2 coverage closed"),
                      "by": by})
@@ -1003,13 +1018,14 @@ def close_cobred_window(by: str) -> int:
     return 0
 
 
-def mark_cobred_since() -> None:
-    """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje."""
+def mark_cobred_since(key: str = "cobred_since") -> None:
+    """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje (`egress_since`, la
+    de los servicios y las unidades de usuario)."""
     with config.locked("baseline"):
         b = load()
-        if not b or (b.get("meta") or {}).get("cobred_since"):
+        if not b or (b.get("meta") or {}).get(key):
             return
-        b["meta"]["cobred_since"] = _now()
+        b["meta"][key] = _now()
         save(b)
 
 

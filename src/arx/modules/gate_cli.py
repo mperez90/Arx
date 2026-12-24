@@ -79,7 +79,7 @@ def _hardening_free() -> bool:
 
 def _set(**values) -> dict:
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         g = cfg.setdefault("gate", {})
         for k, v in values.items():
             if v is None:
@@ -156,6 +156,11 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import gate, guard
     cmd = getattr(args, "gate_cmd", None) or "status"
     if cmd == "run":
+        from arx.modules import sysctls, vitals
+        try:
+            sysctls.keep()   # antes de abrir sus grupos: con un límite por debajo de lo que necesita, el núcleo no se los da
+        except Exception as err:  # noqa: BLE001 - el gate arranca igual
+            vitals.swallowed("gate_cli.run", err)
         return gate.run_service()
     if cmd == "relay":
         from arx.modules import gaterelay
@@ -324,7 +329,8 @@ def run(args: argparse.Namespace) -> int:
                  "prevent to deny again)", n=st["avalanche"].get("count")))
     if st.get("zones"):
         print(tr("  zones          {z}", z=", ".join(printable(z) for z in st["zones"])))
-        print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))
+        for line in gate.cover_lines(st.get("cover") or {}, st.get("dir_marks", 0)):
+            print(line)
     b = st.get("backend") or {}
     if b.get("name") == "bpf-lsm" or s["backend"] == "bpf-lsm":
         print(tr("  backend        bpf-lsm (experimental): {v}", v=tr("in the kernel, {n} cgroups (services and accounts), {d} denied",

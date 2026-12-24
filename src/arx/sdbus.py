@@ -553,20 +553,11 @@ def publish(path: str | None = None) -> bool:
         return False
     if published(path) == vfs:
         return True
-    tmp = f"{path}.{os.getpid()}.tmp"
+    from arx import config
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
-        try:
-            os.write(fd, json.dumps({"vfs": list(vfs), "at": time.time()}).encode())
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+        config.write_file(path, json.dumps({"vfs": list(vfs), "at": time.time()}), 0o644)
         return True
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
         return False
 
 

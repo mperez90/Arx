@@ -134,6 +134,13 @@ def held() -> bool:
     return _sealed_says_held()
 
 
+def only_here() -> None:
+    """Before reading (or making) one of these keys from its file in this process: Unavailable where the gate holds them.
+    It reads its own files, and nobody else makes one or sets one aside."""
+    if held():
+        raise Unavailable("held")
+
+
 def set_auth(gate_creds: dict | None) -> None:
     """The CLI: what accounts.authorize_creds gave for the gate (its grant, or the word), for every signature this
     process asks for."""
@@ -351,7 +358,10 @@ def _create_hex(path, signer=None, raw: bytes | None = None) -> bytes:
             w.place(link=True)
         except FileExistsError:
             there = True                 # otra apareció entretanto: esa (lo de aquí sale, cerrado, del conjunto)
-    return _read_hex(path) if there else raw
+    if there:
+        return _read_hex(path)
+    config._fsync_dir(os.path.dirname(path))   # con ella se firma desde ya: que un corte de luz no traiga otra
+    return raw
 
 
 def proc_started(pid: int) -> float | None:

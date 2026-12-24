@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 from arx.i18n import tr
 
 DETECTOR_FAIL_AFTER = 3          # fallos de un detector en la ventana hasta avisar (G-N3: no solo seguidos)
@@ -57,6 +57,8 @@ DISK_LOW_BYTES = 256 << 20       # por debajo, aviso: aún cabe todo, pero no po
 DISK_LOW_INODES = 2000
 DETECTORS_MAX = 512              # etiquetas distintas que se recuerdan (acotado)
 SILENCED_MAX = 256               # sitios distintos con errores apartados que se recuerdan (acotado)
+KEEP_WAITS_S = (0.5, 5.0, 30.0, 60.0)   # lo que se espera antes de volver a empezar un hilo que falló, según insista
+KEEP_HEALTHY_S = 600.0           # tanto tiempo sin fallar: lo siguiente es el primer fallo otra vez
 
 _lock = threading.Lock()
 _detectors: dict[str, dict] = {}
@@ -259,6 +261,29 @@ def _count_silenced(where: str, error: BaseException) -> None:
         rec[2] = time.time()
     except Exception:  # noqa: BLE001 - contar nunca puede ser lo que falle
         pass
+
+
+def keep(fn, *args, **kw) -> None:
+    """El cuerpo de un hilo que no tiene quien lo relance: si falla, se cuenta (también un error del sistema: lo que era un
+    vigía ya no lo es) y vuelve a empezar, más despacio si insiste. Acaba cuando `fn` acaba bien."""
+    tries = 0
+    while True:
+        began = time.monotonic()
+        try:
+            fn(*args, **kw)
+            return
+        except Exception as err:  # noqa: BLE001 - se cuenta con el nombre del hilo
+            counted(f"thread:{threading.current_thread().name}", err)
+        tries = 1 if time.monotonic() - began >= KEEP_HEALTHY_S else tries + 1
+        time.sleep(KEEP_WAITS_S[min(tries, len(KEEP_WAITS_S)) - 1])
+
+
+def thread_died(died) -> None:
+    """`threading.excepthook`: un hilo terminó por un error que nadie cogió. Se cuenta con su nombre, además de la traza que ya
+    salía en el diario."""
+    if died.exc_type is not SystemExit:
+        counted(f"thread:{died.thread.name if died.thread else '?'}", died.exc_value or died.exc_type())
+    threading.__excepthook__(died)
 
 
 def silenced_status(limit: int = 10) -> dict:
@@ -511,8 +536,10 @@ def check_writes(now: float | None = None) -> None:
             continue
         code = errno.errorcode.get(e.get("errno") or 0, "?")
         _queue({"sev": "high", "kind": "state_write_failed", "item": path,
-                "detail": tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
-                             "every turn", file=path, code=code, at=_iso(e.get("since"))),
+                "detail": (tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
+                              "every turn", file=path, code=code, at=_iso(e.get("since"))) if e.get("waits", True) else
+                           tr("Arx could not write {file} ({code}) since {at}: it tries again each time it has to write it",
+                              file=path, code=code, at=_iso(e.get("since")))),
                 "why": tr("a failing disk or a file someone made immutable stops Arx from keeping what it sees"),
                 "target": {"file": path, "errno": code, "fails": e.get("fails")},
                 "fp_key": f"state_write_failed|{path}|{code}|{int(now // WRITE_FAIL_TELL_S)}"})
@@ -1349,8 +1376,7 @@ def _check_caps_above(m: dict, slice_caps=None) -> dict:
                         "target": {"file": os.path.join(d, _CAP_FILES[key]), "found": cur, "unit": known.get(key)},
                         "fp_key": f"self_tamper|memcap|{name}|{cur}"})
             try:
-                with open(os.path.join(d, _CAP_FILES[key]), "w", encoding="ascii") as f:
-                    f.write("max" if known.get(key) is None else str(known[key]))
+                kernel_set(os.path.join(d, _CAP_FILES[key]), "max" if known.get(key) is None else known[key])
                 if known.get(key) is None:
                     caps.pop(key, None)
                 else:
@@ -1425,8 +1451,7 @@ def _check_own_caps(m: dict, unit_caps=None) -> dict:
                     "fp_key": f"self_tamper|memcap|{name}|{cur}"})
         if m.get("cgroup"):
             try:
-                with open(os.path.join(m["cgroup"], name), "w", encoding="ascii") as f:
-                    f.write("max" if want.get(key) is None else str(want[key]))
+                kernel_set(os.path.join(m["cgroup"], name), "max" if want.get(key) is None else want[key])
                 m[key] = _norm(key, want.get(key))
             except OSError:
                 pass

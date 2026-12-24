@@ -269,6 +269,27 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "dns_tunnel": (0, N_("log and alert; the account's story decides the containment"), True,
                    N_("a DNS tunnel cannot be cut without cutting DNS: the account's story decides")),
     "dns_over_https": (0, N_("log and alert"), True, N_("hidden DNS is a weak signal on its own")),
+    # 0.1.2 · egreso: el corte de los servicios vigilados faltó un momento (alguien vació el firewall, o un arranque)
+    "table_emptied": (0, N_("log and alert: the cut of the watched services was already put back"), True,
+                      N_("reloading the host firewall does it too: if it was not you, look at who did it")),
+    "nft_table_changed": (0, N_("log and alert: the table was already written again"), True,
+                          N_("it takes root to change that table: if it was not you, look at who did it")),
+    "cut_late": (0, N_("log and alert: the cut was already put in place"), True,
+                 N_("the service is running as usual, now with its cut: look at why its list did not load before it started")),
+    # 0.1.2 · egreso: una cuenta que abre más destinos de los que se anotan por cuenta
+    "sensor_flooded": (0, N_("log and alert"), True,
+                       N_("each account has its own room in what Arx notes: the others keep theirs; look at what opens so "
+                          "many connections")),
+    # y lo que se mide antes de darle peso: medio, sin acción y fuera de la historia de la cuenta
+    "egress_lasting": (0, N_("log and alert"), True,
+                       N_("a channel open day and night can be a new integration: look at the destination")),
+    "egress_volume": (0, N_("log and alert"), True,
+                      N_("a day with far more data than ever can be a new backup: look at where it goes")),
+    # lo aprendido, vuelto a mirar: contra las vacunas y la reputación cada día, y un resumen al terminar de aprender
+    "learned_bad": (0, N_("log and alert"), True,
+                    N_("a shared address can carry other people's reputation: look at what opens the connection")),
+    "learned_odd": (0, N_("log: it is a list to go through once"), True,
+                    N_("many are normal (a peer or a server configured by its address): accept the ones that are yours")),
     "ssh_lateral": (0, N_("log and alert; the account's story decides the containment"), True,
                     N_("an SSH jump is one step: with an unknown login or a dropped program, the account is contained")),
     "container_risky": (0, N_("log and alert"), True,
@@ -363,7 +384,9 @@ _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "dns_window_flushed",
     "export_test",
-    "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_thread_late", "gate_writer_stuck",
+    "gate_zone_deep", "hot_stop", "incident",
+    "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
@@ -382,7 +405,7 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked", "adopted_while_maturing", "arx_uninstalled", "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",
@@ -400,7 +423,9 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "intel_report_off", "intel_report_on", "intel_reported", "intrusion_brake", "landlock_followed",
     "landlock_healed", "lock_reapplied", "log_flooded", "log_foreign_file", "net_blocked", "network_error",
     "notify_result", "operator_action", "operator_block", "orphan_released", "pending_linked", "pidfd_fallback",
-    "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten", "quarantine_not_removed",
+    "profile_cut_open",
+    "profile_shared", "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten",
+    "quarantine_not_removed",
     "quarantine_restored", "ransomware_recovered", "renew_failed", "repo_keys", "restore_label", "restore_refused",
     "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart",
     "self_restarted", "self_restored", "self_stopped",
