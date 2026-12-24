@@ -334,6 +334,9 @@ class ByItsPackage(unittest.TestCase):
         with mock.patch.object(provenance, "package_of", side_effect=provenance.NoAnswer("x")):
             self.assertIsNone(self.ok())
         self.assertIs(self.ok(), True)                                            # no se guardó el «no se sabe»
+        self.assertIsNone(self.ok(its=None))
+        self.its = exeid.SAME
+        self.assertIs(netroles.verified("keepalived.service", 10), True)          # tampoco este
         with mock.patch.object(provenance, "available", lambda: False):
             self.assertIs(self.ok(frag=None), True)                               # sin base de paquetes, vale el nombre
 
