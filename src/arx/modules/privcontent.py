@@ -94,9 +94,7 @@ class Budget:
         return min(self.burst, left + max(0.0, now - at) * self.rate)
 
     def wait(self, account: int | None, size: int, now: float) -> float:
-        """Los segundos que faltan para que a esa cuenta le quepa; 0.0 si ya le cabe."""
-        if account == 0:
-            return 0.0
+        """Los segundos que faltan para que a esa cuenta le quepa; 0.0 si ya le cabe (a root, siempre: no gasta)."""
         return max(0.0, (min(size, self.burst) - self._now(account, now)) / self.rate)
 
     def spend(self, account: int | None, size: float, now: float) -> None:

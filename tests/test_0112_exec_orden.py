@@ -134,6 +134,13 @@ class InItsExec(Base):
                 privwatch.on_exec(pid)                  # el exec que haga después no lo borra
                 self.assertEqual(self.why(pid), "none")
 
+    def test_two_groups_are_not_an_exec(self):
+        self.gives[self.su] = "sgid"
+        self.runs(300, self.su, gids=(ME, 42, 42, 42))
+        self.assertIsNone(privwatch.on_gid(300, ME, 42, 1000 * MS))
+        self.runs(300, self.su, gids=(42, 42, 42, 42))
+        self.assertEqual(privwatch.on_gid(300, 42, 42, 1001 * MS)["kind"], "gid_elevation")
+
     def test_a_group_and_then_a_user_is_not_an_exec(self):
         self.gives[self.su] = "sgid"
         self.runs(300, self.su, gids=(ME, 42, 42, 42))
@@ -390,6 +397,20 @@ class LostNotices(Base):
                 self.uid(real=0)
                 self.assertEqual((privwatch.take(), self.why()), ([], "suid"))
 
+    def test_one_that_changes_while_it_doubts(self):
+        """El aviso llega después de la pérdida; el del final de su exec pudo ser de los perdidos."""
+        for before, found in ((True, 0), (False, 1)):
+            with self.subTest(before=before):
+                privwatch._state["lost_at"] = 0.0
+                self.fresh()
+                self.runs(300, self.bash)
+                if before:
+                    privwatch.lost()
+                self.escalate(auxv(ME, 0))
+                self.runs(300, self.su, uids=(0,) * 4, aux=auxv(ME, 0))
+                self.uid(real=0)
+                self.assertEqual(len(privwatch.take()), found)
+
     def test_what_it_wrote_decides(self):
         self.escalate(None)
         privwatch.lost()
@@ -434,8 +455,27 @@ class LostNotices(Base):
 class Reader(Base):
     def test_after_a_loss_it_drains_and_looks_again(self):
         """El núcleo dice una vez que perdió avisos, y no lo repite hasta que la cola se vacía."""
-        steps = [OSError(errno.ENOBUFS, "x"), b"", BlockingIOError(), KeyboardInterrupt()]
-        waits, calls = [], []
+        waits, calls, _fed = self.reads(OSError(errno.ENOBUFS, "x"), b"", BlockingIOError())
+        self.assertEqual(calls, [(False, True), (True, False)])
+        self.assertEqual(waits, [0.0, None])
+
+    def test_with_an_exec_half_done_it_wakes_up_without_notices(self):
+        def enters():
+            privwatch._await[300] = {}
+            return b"a"
+
+        def ends():
+            privwatch._await.clear()
+            return b"b"
+        waits, _calls, fed = self.reads(enters, TimeoutError(), ends, b"c")
+        self.assertEqual(waits, [privwatch.AWAIT_S, None])
+        self.assertEqual([(data, bool(idle)) for data, idle in fed], [(b"a", False), (b"", True), (b"b", False), (b"c", False)])
+
+    def reads(self, *steps):
+        """El lector con esos avisos o errores, uno por lectura: (lo que espera cada vez que cambia, las pérdidas que
+        trata, lo que entrega)."""
+        steps = [*steps, KeyboardInterrupt()]
+        waits, calls, fed = [], [], []
 
         class Sock:
             def settimeout(self, value):
@@ -445,7 +485,7 @@ class Reader(Base):
                 step = steps.pop(0)
                 if isinstance(step, BaseException):
                     raise step
-                return step
+                return step() if callable(step) else step
 
             def __getattr__(self, name):
                 return lambda *a, **k: None
@@ -467,13 +507,13 @@ class Reader(Base):
 
         self.addCleanup(privwatch._state.pop, "reader", None)
         with mock.patch.object(privwatch, "_subscribe", Sock), mock.patch.object(privwatch, "lost", lost), \
+                mock.patch.object(privwatch, "feed", lambda data, enforce=None, idle_ns=0: fed.append((data, idle_ns))), \
                 mock.patch.object(privwatch.threading, "Thread", Thread), \
                 mock.patch.object(os, "geteuid", lambda: 0, create=True):
             self.assertTrue(privwatch.start_reader(lambda: False))
             with self.assertRaises(KeyboardInterrupt):
                 started["loop"]()
-        self.assertEqual(calls, [(False, True), (True, False)])
-        self.assertEqual(waits, [0.0, None])
+        return waits, calls, fed
 
     def test_the_second_look_is_the_same_loss(self):
         privwatch.lost()

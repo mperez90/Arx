@@ -813,8 +813,6 @@ def _raised(pid: int, want_gid: int | None, proc: str) -> bool | None:
     got = _auxv(pid, proc)
     if got is None:
         return False if (_status(pid, proc) or {}).get("nonewprivs") else None
-    if not got[AT_SECURE]:
-        return False
     if want_gid is not None and got.get(AT_EGID) == want_gid and got.get(AT_GID) != want_gid:
         return True
     return got[AT_EUID] == 0 and got.get(AT_UID) != 0
@@ -1174,7 +1172,7 @@ def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int 
     _remember(_gcreds, tgid, new)
     w = _await.get(tgid)
     if w is not None:
-        if w["what"] == "uid" and not w["gid_seen"]:
+        if not w["gid_seen"]:      # un exec cambia el grupo una vez como mucho
             w["gid_seen"] = True   # el mismo exec, de un programa que además es set-gid
             return None
         f = _not_in_an_exec(tgid, enforce)

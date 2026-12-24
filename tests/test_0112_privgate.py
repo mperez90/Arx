@@ -5,6 +5,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import hashlib  # noqa: E402
+import inspect  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
@@ -189,6 +190,36 @@ class Deadline(Case):
             fd = self.ask(path, 0)
             self.assertEqual(self.answers(), [(fd, True)])
 
+    def test_the_share_of_an_account_counts_what_is_being_read_and_root_has_none(self):
+        path, late = self.program(), []
+        with mock.patch.object(privgate, "WAITING_EACH", 3):
+            fds = [self.ask(path, 1000) for _ in range(3)]
+
+            def digest(fd, **k):
+                if not late:
+                    late.append(self.ask(path, 1000))
+                    self.assertEqual(self.answers(), [(late[0], True)])
+                return {"sha256": sha(b"A" * 5000)}
+            with mock.patch.object(pc, "digest", digest):
+                self.c._turn(0)
+            self.assertEqual(self.answers(), [(fd, True) for fd in fds])
+            for _ in range(5):
+                self.ask(path, 0)
+            self.assertEqual(self.answers(), [])
+
+    def test_the_thread_sleeps_until_the_first_deadline_or_until_it_fits(self):
+        path, waits = self.program(), []                  # 5000 bytes; el cupo, 10000 y 1000 por segundo
+        with mock.patch.object(self.c.cond, "wait", waits.append):
+            self.c._turn()                                 # sin nada que hacer, hasta que lo llamen
+            self.budget.spend(1000, 5300, self.now)
+            self.ask(path)
+            self.c._turn()                                 # le cabe a los 0,3 s
+            self.budget.spend(1000, 10000, self.now)
+            self.now += 0.25
+            self.budget.spend(1000, 10000, self.now)
+            self.c._turn()                                 # no le cabe antes de su plazo
+        self.assertEqual([w if w is None else round(w, 3) for w in waits], [None, 0.3, 0.75])
+
 
 class Quota(Case):
     def test_it_waits_until_it_fits(self):
@@ -291,7 +322,17 @@ class Told(Case):
             self.assertEqual(got["status"], status, content)
             for w in words:
                 self.assertIn(w, got["detail"])
+        for mode, content, early in (("prevent", {"checked": 1}, True), ("observe", {"checked": 1}, False), ("prevent", None, False)):
+            with mock.patch.object(doctor.config, "read_json", return_value={"mode": mode, "content": content}):
+                self.assertIs("antes" in doctor.check_privileged({})["detail"], early, (mode, content))
         self.assertIn("privileged", dict(doctor.CHECKS))
+
+    def test_the_gate_looks_at_the_deadlines_and_counts(self):
+        """El vigía del gate, por si el hilo está parado en una lectura; y el repaso de cada 2 s, lo que hay que decir."""
+        src = inspect.getsource(gate.run_service)
+        self.assertLess(src.index("_stuck("), src.index("g.privcheck.overdue()"))
+        self.assertLess(src.index("g.privcheck.overdue()"), src.index("writer.check()"))
+        self.assertLess(src.index("g.mark_privileged()"), src.index("g.privcheck.flush()"))
 
 
 class Leaving(Case):
@@ -318,6 +359,30 @@ class Thread(base.Base):
             c.submit(fd, 1, 1000, 1000, (path, statsig.stamp(st), good or sha(data)), st)
             self.assertTrue(done.wait(10))
         self.assertEqual(said, [True, False])
+        c.close()
+        c.thread.join(10)
+        self.assertFalse(c.thread.is_alive())
+
+    def test_a_failure_does_not_end_the_thread(self):
+        done, said, real = threading.Event(), [], pc.compare
+        c = privgate.Checker(lambda efd, ok: (said.append(ok), done.set()), lambda row: None)
+        self.addCleanup(c.close)
+        threads = []
+        with mock.patch.object(pc, "compare", side_effect=ValueError) as compare, \
+                mock.patch.object(threading, "excepthook", lambda args: None):
+            for i, good in enumerate((None, "0" * 64)):
+                if i:
+                    compare.side_effect = real
+                path = self.program(data=b"A" * 5000)
+                fd = os.open(path, os.O_RDONLY)
+                st = os.fstat(fd)
+                done.clear()
+                c.submit(fd, 1, 1000, 1000, (path, statsig.stamp(st), good or sha(b"A" * 5000)), st)
+                self.assertTrue(done.wait(10))
+                threads.append(c.thread)
+        self.assertEqual(said, [True, False])
+        self.assertIs(threads[0], threads[1])
+        self.assertTrue(threads[0].is_alive())
         c.close()
         c.thread.join(10)
         self.assertFalse(c.thread.is_alive())
@@ -401,6 +466,20 @@ class GuardianBudget(base.Base):
             self.assertEqual(self.drained(), [])
             self.run_it(4, n=1)
             self.assertEqual(self.drained(), [(4, 4)])
+
+    def test_the_lists_have_an_end(self):
+        """Las ejecuciones que esperan un mismo resumen y los ficheros que esperan su cupo: pasado el tope, no se guarda
+        más, y el fichero se resume ya."""
+        with mock.patch.object(pc, "RUNS_MAX", 4):
+            self.run_it(1, n=6)
+            self.assertEqual((self.drained(), pc.status()["dropped"]), ([(1, 4)], 2))
+        pc._budget.spend(1000, 10000, self.at)
+        with mock.patch.object(pc, "KNOWN_MAX", 2):
+            for ino in (5, 6):
+                self.run_it(ino)
+                self.assertEqual(self.drained(), [])
+            self.run_it(7)
+            self.assertEqual((self.drained(), pc.status()["waiting"]), ([(7, 1)], 2))
 
     def test_what_gives_no_root_is_left_with_one_alert(self):
         pc._budget.spend(1000, 10000, self.at)
@@ -535,8 +614,10 @@ class RealUser(unittest.TestCase):
         privwatch._creds[300] = (1000, 0, 0, 0)
         with mock.patch.object(privwatch, "_status", lambda pid, proc=None: {"uid": (0, 0, 0, 0)}), \
                 mock.patch.object(privwatch, "_stat", lambda pid, proc=None: (1, 500)), \
-                mock.patch.object(privwatch, "_auth_root"), mock.patch.object(privwatch, "_check_content") as check:
+                mock.patch.object(privwatch, "_auth_root") as auth, \
+                mock.patch.object(privwatch, "_check_content") as check:
             self.assertIsNone(privwatch.on_uid(300, 0, 0, 9))
+            auth.assert_called_once_with(300)
             check.assert_called_once_with(300, 500, 1000, 9, "/proc")
             privwatch.on_uid(300, 0, 0, 10)                     # ya lo era
             check.assert_called_once()
@@ -558,6 +639,18 @@ class NotStopped(unittest.TestCase):
             self.assertEqual((elevation.call_count, got is not None), (int(stopped), stopped), (admin, session, box))
         for uid, birth in ((0, 5), (None, 5), (1000, None)):
             self.assertIsNone(privwatch.content_elevation(300, birth, "/usr/bin/su", uid, 1))
+
+
+class LeavingTheCache(unittest.TestCase):
+    def test_it_left_only_if_nothing_is_seen_there(self):
+        asked = []
+        with mock.patch.object(os, "posix_fadvise", lambda *a: asked.append(a), create=True), \
+                mock.patch.object(os, "POSIX_FADV_DONTNEED", 4, create=True):
+            for left, gone in ((0, True), (3, False), (None, False)):
+                with mock.patch.object(pc, "_resident", return_value=left):
+                    self.assertIs(pc.evict(9, 5000), gone, left)
+            self.assertEqual(asked, [(9, 0, 0, 4)] * 3)
+            self.assertFalse(pc.evict(9, 0))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "la caché de páginas de Linux")
