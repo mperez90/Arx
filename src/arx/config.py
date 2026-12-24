@@ -2204,6 +2204,49 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     return ok
 
 
+class Prepared:
+    """Un JSON ya entero en el disco (su temporal, con fsync) que aún no ocupa su sitio: `commit` lo pone (rename y fsync
+    del directorio, con lo que apunta write_json), `discard` lo quita. Para quien tiene que saber que el estado cabe ANTES
+    de hacer lo que el estado describe (el registro: la línea solo se añade si su estado ya está preparado)."""
+
+    def __init__(self, path: Path, tmp: Path, raw: bytes):
+        self.path, self.tmp, self.raw = path, tmp, raw
+
+    def commit(self) -> None:
+        key = str(self.path)
+        with _write_lock(key):
+            try:
+                os.replace(self.tmp, self.path)
+            except OSError as e:
+                _drop_temp(self.tmp)
+                raise about(e, self.path)
+            try:
+                _fsync_dir(self.path.parent)
+            except OSError as e:
+                _last_written.pop(key, None)
+                raise not_durable(key, e) from e
+            _note_written(self.path)
+            if _overlay:
+                _forget_overlay(key)
+            _last_written[key] = (hashlib.sha256(self.raw).digest(), _file_sig(self.path))
+        _notify_written(self.path)
+
+    def discard(self) -> None:
+        _drop_temp(self.tmp)
+
+
+def prepare_json(path, data) -> Prepared:
+    """El estado `data` de `path`, preparado (Prepared). Si no cabe (el disco lleno, más de lo que Arx lee) LANZA, y nada
+    queda: quien llama no hace lo que ese estado iba a describir."""
+    path = Path(path)
+    raw = serialized(data)
+    if not fits(path, raw):
+        raise OSError(errno.EFBIG, "larger than Arx reads back", str(path))
+    if _rests(path):
+        raise OSError(errno.EROFS, "disk at rest during a shutdown", str(path))
+    return Prepared(path, _whole_temp(path, raw, 0o600), raw)
+
+
 def written_content(path):
     """Lo que este proceso escribió en `path` (de ANNOUNCED_NAMES) desde que lo anunció por última vez, hace menos de
     WRITTEN_FRESH_S, ya leído como JSON; None si nada."""

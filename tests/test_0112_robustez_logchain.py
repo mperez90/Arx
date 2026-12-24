@@ -126,21 +126,19 @@ class DiskFull(Base):
             response.record({"kind": "block_expired", "sev": "info", "detail": "1.2.3.4"})
         self.assertEqual(logchain.queued()["waiting"], 1)
 
-    def test_a_line_whose_state_does_not_fit_is_undone(self):
-        """La línea cabe pero logchain.json no (el servicio: write_json devuelve False). Si la línea se quedara, el
-        estado del disco no la conocería; se deshace y espera en la cola."""
+    def test_a_line_whose_state_does_not_fit_is_never_written(self):
+        """Corte 0: logchain.json no cabe (el estado se prepara ANTES de la línea): la línea no se añade, sin nada que
+        deshacer (el núcleo no deja a una orden vaciar el registro), y espera en la cola."""
         self.add("a")
         size = os.path.getsize(self.log)
         config.degrade_when_unwritable(True)
-        real = config.write_json
+        real = config.prepare_json
 
         def no_room(path, data):
             if str(path).endswith("logchain.json"):
-                err = OSError(28, "No space left on device")
-                config.note_unwritable(path, err)
-                return False
+                raise OSError(28, "No space left on device", str(path))
             return real(path, data)
-        with mock.patch.object(config, "write_json", no_room):
+        with mock.patch.object(config, "prepare_json", no_room):
             self.assertEqual(logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": "b"}),
                              {"queued": True})
         self.assertEqual(os.path.getsize(self.log), size)
@@ -149,6 +147,40 @@ class DiskFull(Base):
         self.assertEqual([r["detail"] for r in self.rows()], ["a", "b", "c"])
         rep = logchain.verify(self.log)
         self.assertTrue(rep["ok"], rep["problems"])
+
+    def test_cut_after_the_state_is_ready_and_before_the_line(self):
+        """Corte 1: el estado preparado y la línea sin escribir: ni línea ni estado nuevo; el temporal, fuera."""
+        self.add("a")
+        size = os.path.getsize(self.log)
+        made = []
+        real = config.prepare_json
+
+        def spy(path, data):
+            got = real(path, data)
+            made.append(got.tmp)
+            return got
+        with mock.patch.object(config, "prepare_json", spy), \
+                mock.patch.object(logchain, "_write_all", side_effect=OSError(5, "Input/output error")):
+            with self.assertRaises(OSError):
+                logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "b"})
+        self.assertEqual(os.path.getsize(self.log), size)
+        self.assertTrue(made and not any(os.path.exists(t) for t in made), "el temporal del estado no se queda")
+        logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": "c"})
+        self.assertEqual([r["detail"] for r in self.rows()], ["a", "c"])
+        self.assertTrue(logchain.verify(self.log)["ok"])
+
+    def test_cut_between_the_line_and_its_state(self):
+        """Corte 2: la línea escrita y su estado sin poner (un kill antes del rename): la siguiente escritura la adopta,
+        porque encadena con el estado de antes; nada dice que alguien tocó el registro."""
+        self.add("a")
+        with mock.patch.object(config.Prepared, "commit", lambda self: None):     # el proceso muere antes del rename
+            logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "b"})
+        info = logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": "c"})
+        self.assertFalse(info.get("tamper"), info)
+        self.assertEqual([r["detail"] for r in self.rows()], ["a", "b", "c"])
+        rep = logchain.verify(self.log)
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertFalse([r for r in self.rows() if r.get("kind") == "log_tamper"])
 
     def test_the_key_waits_while_nothing_can_be_written(self):
         self.add("a", now=T0)
