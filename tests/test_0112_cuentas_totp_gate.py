@@ -341,6 +341,7 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "ptrace": bpflsm.PTRACE_MARK,
                  # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
                  "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
+                 "ioctl32": bpflsm.SECRET_MARK,   # (los ioctl de 32 bits, con la regla de file_ioctl)
                  # pinroot: quitar el directorio y montar encima, como quitar lo de dentro; crear un nombre de conjunto,
                  # su marca; lo de task_free no niega nada (solo apunta)
                  "rmdir": bpflsm.PIN_MARK, "mount": bpflsm.PIN_MARK, "mvmount": bpflsm.PIN_MARK,

@@ -370,6 +370,38 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertGreater(k._mend_next, 0, "y se vuelve a intentar más tarde")
 
 
+class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
+    """Un conjunto lleva los programas del gate que lo creó, y quien adopta uno de esquema menor pone los suyos
+    (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
+    conjunto de antes se daría por actualizado y se quedaría con lo de antes: esta huella lo para. Al cambiarlos: el
+    esquema de la release + 1, los programas de antes en bpflsm_hist y la huella nueva aquí."""
+    PRINTS = {6: "c153d3f9e8bfdb11"}
+    OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
+           "map_id": 9, "i_generation": 10, "tgid": 11, "pid": 12, "s_magic": 13, "d_name": 14, "qstr_name": 15,
+           "p_dentry": 16, "d_parent": 17}
+
+    def fingerprint(self):
+        import hashlib
+        m = {n: 3 + i for i, n in enumerate(bpflsm.SEC_MAP_SPECS)}
+        h = hashlib.sha256()
+        for hook, link, build, kname in bpflsm.SEC_PROGRAMS:
+            h.update(f"{hook}|{link}|{kname.decode()}|".encode() + build(self.OFF, m))
+        for name, (ks, vs, _n, kname) in sorted(bpflsm.SEC_MAP_SPECS.items()):
+            h.update(f"{name}|{ks}|{vs}|{kname.decode()}|{name in bpflsm.SEC_RDONLY_PROG}|"
+                     f"{name in bpflsm.SEC_ANY_FD}".encode())
+        return h.hexdigest()[:16]
+
+    def test_the_programs_and_maps_change_only_with_the_schema(self):
+        self.assertIn(bpflsm.SET_SCHEMA, self.PRINTS, "un esquema nuevo: su huella aquí")
+        self.assertEqual(self.fingerprint(), self.PRINTS[bpflsm.SET_SCHEMA],
+                         "los programas o los mapas del conjunto cambiaron: sube SET_SCHEMA (la release + 1), pon los "
+                         "de antes en bpflsm_hist y la huella nueva aquí")
+
+    def test_pinroot_is_this_schema(self):
+        self.assertEqual(bpflsm.ROOT_SCHEMA, bpflsm.SET_SCHEMA)
+        self.assertLess(bpflsm.GEN_SCHEMA, bpflsm.SET_SCHEMA)
+
+
 class TheLiveGateIsNotGone(unittest.TestCase):
     def test_it_takes_its_own_key_out_of_gone(self):
         g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-60", {"gone": 9}, {}, True)
