@@ -431,5 +431,27 @@ class SmallOnesToo(_Copy):
         self.assertEqual(len(tries), 2)
 
 
+class TheNewCgroupsWatch(unittest.TestCase):
+    """cgnames._Watch.add: por la copia (con la barra final también en la raíz: /proc/self/fd/N es un enlace); sin
+    copia, por la ruta (solo despierta)."""
+
+    def paths(self, tree):
+        from arx.modules import cgnames
+        got = []
+        libc = mock.Mock(inotify_init1=lambda flags: 3,
+                         inotify_add_watch=lambda fd, path, mask: got.append(os.fsdecode(path)) or 1)
+        with mock.patch.object(selfprotect, "cg_tree_dir", lambda: tree):
+            w = cgnames._Watch(libc)
+            self.assertTrue(w.add(""))
+            self.assertTrue(w.add("system.slice"))
+        return got
+
+    def test_through_the_copy(self):
+        self.assertEqual(self.paths("/proc/self/fd/7"), ["/proc/self/fd/7/", "/proc/self/fd/7/system.slice"])
+
+    def test_without_a_copy_by_the_path(self):
+        self.assertEqual(self.paths(selfprotect._NO_TREE), [f"{REAL}/", f"{REAL}/system.slice"])
+
+
 if __name__ == "__main__":
     unittest.main()

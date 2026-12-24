@@ -132,9 +132,14 @@ class _Watch:
 
     def add(self, rel: str) -> bool:
         from arx.modules import events, selfprotect
-        # por la copia del árbol (cg_tree_dir: el mismo inodo, sin lo montado encima); un árbol de prueba, donde está
-        base = ROOT if ROOT != selfprotect.CGROUP_ROOT else selfprotect.cg_tree_dir()
-        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(f"{base}/{rel}" if rel else base),
+        # por la copia del árbol (cg_tree_dir: el mismo inodo, sin lo montado encima). Sin copia (un núcleo sin
+        # open_tree), por la ruta: el aviso solo despierta, el id sale de la copia o de la raíz abierta (_cg_stat). Un
+        # árbol de prueba, donde está. Con la barra final también para la raíz: /proc/self/fd/N es un enlace, y con
+        # IN_DONT_FOLLOW el último tramo no se seguiría
+        base = ROOT
+        if ROOT == selfprotect.CGROUP_ROOT and (tree := selfprotect.cg_tree_dir()) != selfprotect._NO_TREE:
+            base = tree
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(f"{base}/{rel}"),
                                          events.IN_CREATE | events.IN_ONLYDIR | events.IN_DONT_FOLLOW)
         if wd >= 0:
             self.dirs[wd] = rel
