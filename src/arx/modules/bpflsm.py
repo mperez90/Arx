@@ -634,8 +634,10 @@ def verifier_error(e: OSError, log: bytes, tail: int = 2000) -> BpfError:
     antes. Quien lo guarda recorta por el final, y el motivo queda siempre. Los núcleos 7.x añaden al final una
     explicación larga (_LOG_REPORT): el motivo es la línea de antes. El registro entero, en `log`."""
     text = log.decode("ascii", "replace").strip()
-    own = text.partition(_LOG_REPORT)[0]
-    lines = [ln for ln in (own if own.strip() else text).split("\n") if ln.strip() and not _LOG_TAIL.match(ln.strip())]
+    own, _, more = text.partition(_LOG_REPORT)
+    lines = [ln for ln in own.split("\n") if ln.strip() and not _LOG_TAIL.match(ln.strip())]
+    if not lines and more:
+        lines = more.strip().split("\n")[:1]
     said = f"{e.strerror}: {lines[-1].strip()}" if lines else f"{e.strerror}"
     rest = "\n".join(lines[:-1])[-tail:]
     out = BpfError(e.errno, f"{said} · {rest}" if rest else said)

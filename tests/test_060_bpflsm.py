@@ -347,8 +347,9 @@ class Wiring(unittest.TestCase):
         self.assertEqual(e.strerror.split(" \u00b7 ")[0], "Permission denied: R1 invalid mem access 'trusted_ptr_or_null_'")
         self.assertNotIn("Suggestion", str(e))
         self.assertIn("Suggestion", e.log)                          # entero, en su registro
-        alone = b"\nVerification failed: Program Too Large\nprocessed 2 insns (limit 1000000)\n"
-        self.assertIn("Program Too Large", bpflsm.verifier_error(OSError(7, "x"), alone).strerror)
+        for before in (b"", b"processed 2 insns (limit 1000000)\n"):   # sin más motivo que el de la explicación
+            alone = before + b"Verification failed: Program Too Large\nprocessed 2 insns (limit 1000000)\n"
+            self.assertIn("Program Too Large", bpflsm.verifier_error(OSError(7, "x"), alone).strerror)
 
     def loading(self, answers, load=None):
         """prog_load con un núcleo que contesta eso, una respuesta por petición: [(nivel del registro, su tamaño)]."""
