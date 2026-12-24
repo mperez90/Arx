@@ -12,6 +12,8 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import errno  # noqa: E402
+import gc  # noqa: E402
+import signal  # noqa: E402
 import socket  # noqa: E402
 import stat  # noqa: E402
 import struct  # noqa: E402
@@ -219,14 +221,27 @@ class _Proc:
             if not self.listed:
                 return None
             return [n for n, (ino, _ck, _ce) in self.table.items() if ino == want]
-        return [mock.patch.object(peerid, "_is_socket", lambda fd: True),
+        self.asked, self.others, self.refuses = [], set(), None
+
+        @contextlib.contextmanager
+        def taker(pidfd, who):
+            """peerid._Taker, sin hilo."""
+            if self.refuses is not None:
+                raise self.refuses
+
+            def take(n):
+                self.asked.append(n)
+                if n in self.others:
+                    return None
+                return getfd(pidfd, n)
+            yield take
+        return [mock.patch.object(peerid, "_Taker", taker),
                 mock.patch.object(peerid, "pidfd_pid", lambda fd: self.pid),
                 mock.patch.object(peerid, "alive", lambda fd: self.live),
                 mock.patch.object(peerid.os, "fstat", fstat),
                 mock.patch.object(peerid.os, "close", self.closed.append),
                 mock.patch.object(peerid, "cookie", cookie),
                 mock.patch.object(peerid, "diag_peer", lambda ino, ck: self.peers.get((ino, ck))),
-                mock.patch.object(peerid, "_getfd", getfd),
                 mock.patch.object(peerid, "_candidates", candidates),
                 mock.patch.object(peerid, "_cloexec", lambda pid, n: self.table[n][2]),
                 mock.patch.object(peerid, "MAX_SCAN_FDS", 64)]
@@ -243,164 +258,184 @@ class _Proc:
 
 
 class ItIsNoLongerASocket(unittest.TestCase):
-    """El proceso cambia lo que tiene en un número cuando quiere: entre elegirlo y cogerlo puede haber ya otra cosa."""
-    TABLE = {5: (200, 8, True), 6: (200, 8, True)}
-    PEERS = {(100, 7): 200, (200, 8): 100}
+    """El proceso cambia lo que tiene en un número cuando quiere: entre elegirlo y cogerlo puede haber ya otra cosa. Y uno
+    al que ya no se le puede coger nada se comprueba de solo lectura."""
 
     def setUp(self):
-        self.p, self.others, self.risky, self.asked, self.born = _Proc(self.TABLE, self.PEERS), {5}, set(), [], "1"
-        self.closers = {}
-
-        def fstat(fd, real=self.p.patches()[3].new):
-            self.asked.append(self.p.got.get(fd))
-            return real(fd)
-
-        def close(fd):
-            self.closers[self.p.got[fd]] = threading.current_thread()
-            self.p.closed.append(fd)
-        for p in (*self.p.patches(), mock.patch.dict(peerid._apart, clear=True),
-                  mock.patch.object(peerid.os, "fstat", fstat), mock.patch.object(peerid.os, "close", close),
-                  mock.patch.object(peerid, "_is_socket", lambda fd: self.p.got[fd] not in self.others),
-                  mock.patch.object(peerid, "_born", lambda pid: self.born),
-                  mock.patch.object(fusefence, "fd_risky", lambda fd, pid=None: pid == 500 and self.p.got[fd] in self.risky)):
+        self.p, self.read_only = _Proc({5: (200, 8, True), 6: (200, 8, True)}, {(100, 7): 200, (200, 8): 100}), []
+        for p in (*self.p.patches(), mock.patch.dict(peerid._stuck, clear=True),
+                  mock.patch.object(peerid, "_born", lambda pid: "1"),
+                  mock.patch.object(peerid, "holds_read_only", lambda *a: self.read_only.append(a) or "read only")):
             p.start()
             self.addCleanup(p.stop)
 
-    def holds(self):
-        self.p.got.clear()
-        self.p.closed.clear()
-        self.asked.clear()
-        return peerid.holds(_Conn(), 9), sorted(self.p.got.values()), sorted(self.p.got[fd] for fd in self.p.closed)
+    def test_the_search_goes_on(self):
+        self.p.others = {5}
+        self.assertIsNone(peerid.holds(_Conn(), 9))
+        self.assertEqual((self.p.asked, len(self.p.closed), self.read_only), ([5, 6], 1, []))
 
-    def test_another_file_is_closed_apart_and_the_search_goes_on(self):
-        self.assertEqual(self.holds(), (None, [5, 6], [5, 6]))
-        self.assertNotIn(5, self.asked)
-        self.assertIsNot(self.closers[5], threading.main_thread())
-        self.assertIs(self.closers[6], threading.main_thread(), "el que se buscaba")
-        self.assertEqual(peerid._apart, {})
-
-    def test_one_that_an_account_serves_is_neither_looked_at_nor_closed(self):
-        self.risky = {5}
-        self.assertEqual(self.holds(), ("does not hold it", [5], []))
-        self.assertNotIn(5, self.asked)
-        for _ in range(2):                                      # y a ese proceso no se le coge nada más
-            why, got, _closed = self.holds()
-            self.assertTrue(why.startswith("unverifiable: "), why)
-            self.assertEqual(got, [])
-        self.others, self.risky, self.born = set(), set(), "2"  # otro proceso con ese número
-        self.assertEqual(self.holds(), (None, [5], [5]))
-
-    def test_a_socket_that_is_not_the_one_is_closed_apart(self):
-        self.others = set()
-        self.p.table = {5: (200, 99, True), 6: (200, 8, True)}
-        self.assertEqual(self.holds(), (None, [5, 6], [5, 6]))
-        self.assertIsNot(self.closers[5], threading.main_thread())
-
-    def test_while_one_is_still_closing_nothing_else_is_taken_from_it(self):
-        go, close = threading.Event(), peerid.os.close
-        self.addCleanup(go.set)
-
-        def slow(fd):
-            if self.p.got[fd] == 5:
-                go.wait(60)
-            close(fd)
-        with mock.patch.object(peerid.os, "close", slow), mock.patch.object(peerid, "SHUT_S", 0.05):
-            began = time.monotonic()
-            self.assertEqual(self.holds(), ("does not hold it", [5], []))
-            self.assertLess(time.monotonic() - began, 30)
-            (closing,) = peerid._apart.values()
-            self.assertTrue(peerid.holds(_Conn(), 9).startswith("unverifiable: "))
-            go.set()
-            closing.join(60)
-            self.others = set()
-            self.assertEqual(self.holds(), (None, [5], [5]), "acabó: se le vuelve a mirar")
-        self.assertEqual(peerid._apart, {})
-
-    def test_without_room_for_a_thread_it_stays_open(self):
-        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
-            self.assertEqual(self.holds(), ("does not hold it", [5], []))
-        self.assertEqual(list(peerid._apart), [(500, "1")])
-
-    def test_there_is_a_limit(self):
-        self.others = set()
-        for n in range(peerid.APART_MAX):
-            self.assertEqual(self.holds()[0], None, n)
-            peerid._apart[(1000 + n, "1")] = 50 + n
-        why, got, _closed = self.holds()
-        self.assertTrue(why.startswith("unverifiable: "), why)
-        self.assertEqual(got, [])
+    def test_when_nothing_can_be_taken_from_it(self):
+        want = (9, 500, 100, 200, [5, 6], True)
+        for why in (peerid._NotTaken("x"), PermissionError(errno.EPERM, "unshare"), OSError(errno.EMFILE, "x")):
+            self.p.refuses = why
+            self.assertEqual(peerid.holds(_Conn(), 9, cloexec=True), "read only", why)
+            self.assertEqual(self.read_only, [want])
+            self.read_only.clear()
+        self.p.refuses = None
+        waiting = mock.Mock(over=lambda: False)
+        for stuck in ({(500, "1"): [waiting] * peerid.STUCK_EACH}, {(n, "1"): [waiting] for n in range(peerid.STUCK_MAX)}):
+            with mock.patch.dict(peerid._stuck, stuck):
+                self.assertEqual(peerid.holds(_Conn(), 9, cloexec=True), "read only")
+            self.assertEqual((self.read_only, self.p.asked), ([want], []))
+            self.read_only.clear()
+        with mock.patch.dict(peerid._stuck, {(500, "1"): [waiting], (500, "2"): [waiting] * peerid.STUCK_EACH}):
+            self.assertIsNone(peerid.holds(_Conn(), 9))
 
 
-class LettingGo(unittest.TestCase):
-    """Con descriptores de verdad."""
+class TheThreadThatTakes(unittest.TestCase):
+    """Con descriptores de verdad: los de este mismo proceso."""
+    WHO = (500, "1")
 
     def setUp(self):
-        ps = [mock.patch.dict(peerid._apart, clear=True)]
-        if not sys.platform.startswith("linux"):
-            ps.append(mock.patch.object(peerid, "_is_socket", is_socket))
+        self.pidfd = -1
+        ps = [mock.patch.dict(peerid._stuck, clear=True)]
+        if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
+            self.pidfd = os.pidfd_open(os.getpid())
+            self.addCleanup(os.close, self.pidfd)
+        else:
+            ps += [mock.patch.object(peerid, "_is_socket", is_socket),
+                   mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(n))]
         for p in ps:
             p.start()
             self.addCleanup(p.stop)
+        self.open = len(os.listdir("/dev/fd"))
 
-    def test_a_socket_that_waits_to_send_what_it_has_left(self):
+    def taker(self):
+        return peerid._Taker(self.pidfd, self.WHO)
+
+    def nothing_left(self):
+        self.assertEqual((peerid._stuck, peerid._gc_held["n"], gc.isenabled()), ({}, 0, True))
+        self.assertEqual(len(os.listdir("/dev/fd")), self.open)
+
+    def test_only_sockets_reach_the_rest(self):
+        a, b = socket.socketpair()
+        r, w = os.pipe()
+        with a, b, tempfile.TemporaryFile() as f:
+            with self.taker() as take:
+                for one in (a, b, a):
+                    d = take(one.fileno())
+                    self.assertEqual(os.fstat(d).st_ino, os.fstat(one.fileno()).st_ino)
+                    os.close(d)
+                for other in (r, w, f.fileno()):
+                    self.assertIsNone(take(other))
+                os.close(r)
+                with self.assertRaises(OSError) as e:
+                    take(r)
+                self.assertEqual(e.exception.errno, errno.EBADF)
+                d = take(b.fileno())
+                os.close(d)
+        os.close(w)
+        self.nothing_left()
+
+    def test_what_takes_long_to_close_only_keeps_that_thread(self):
         srv = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(srv.close)
-        a = socket.create_connection(srv.getsockname())
-        b, _ = srv.accept()
-        self.addCleanup(b.close)
-        a.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 60))
-        a.setblocking(False)
-        with contextlib.suppress(BlockingIOError):
-            while True:
-                a.send(b"x" * 65536)
-        a.setblocking(True)
-        with mock.patch.object(peerid, "SHUT_S", 0.2):
+        ends = []
+        for _ in range(peerid.STUCK_EACH):
+            self.assertFalse(peerid._hands_off(self.WHO))
+            a = socket.create_connection(srv.getsockname())
+            b, _ = srv.accept()
+            self.addCleanup(b.close)
+            ends.append(b)
+            a.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 60))
+            a.setblocking(False)
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    a.send(b"x" * 65536)
+            a.setblocking(True)
             began = time.monotonic()
-            peerid._let_go(a.detach(), (500, "1"))
+            with mock.patch.object(peerid, "SHUT_S", 0.2), self.taker() as take:
+                os.close(take(a.fileno()))
+                a.close()                              # el último es ya el del hilo
             self.assertLess(time.monotonic() - began, 30)
-        closing = peerid._apart[(500, "1")]
-        self.assertTrue(closing.is_alive())
-        self.assertIsNotNone(peerid._set_apart((500, "1")))
-        self.assertIsNone(peerid._set_apart((500, "2")))
-        b.settimeout(60)
-        while b.recv(1 << 20):
+        self.assertTrue(peerid._hands_off(self.WHO))
+        self.assertFalse(peerid._hands_off((500, "2")))
+        now = time.monotonic()
+        self.assertEqual((peerid.unlike(now), peerid.unlike(now + peerid.TOLD_S)), ([], [self.WHO]))
+        threads = [t.thread for t in peerid._stuck[self.WHO]]
+        for b in ends:
+            b.settimeout(60)
+            while b.recv(1 << 20):
+                pass
+            b.close()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(peerid.unlike(now + 3600), [])
+        self.assertFalse(peerid._hands_off(self.WHO))
+        srv.close()
+        self.nothing_left()
+
+    def test_one_that_does_not_answer(self):
+        go, asked = threading.Event(), []
+        self.addCleanup(go.set)
+
+        def slow(pidfd, n):
+            asked.append(n)
+            go.wait(60)
+            raise OSError(errno.EBADF, "x")
+        with mock.patch.object(peerid, "_getfd", slow), mock.patch.object(peerid, "TAKE_S", 0.2), self.taker() as take:
+            for n in (7, 8):
+                with self.assertRaises(peerid._NotTaken):
+                    take(n)
+        (waits,) = peerid._stuck[self.WHO]
+        self.assertGreaterEqual(waits.them.fileno(), 0, "su extremo, abierto mientras no acabe")
+        self.assertEqual((asked, peerid.unlike(time.monotonic() + 3600)), ([7], []), "no cierra nada: no hay nada que decir")
+        go.set()
+        waits.thread.join(60)
+        self.assertFalse(peerid._hands_off(self.WHO))
+        self.nothing_left()
+
+    def test_without_a_thread_or_a_table_of_its_own(self):
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
+                self.assertRaises(peerid._NotTaken), self.taker():
+            self.fail("sin hilo")
+        with mock.patch.object(peerid, "_own_table", side_effect=PermissionError(errno.EPERM, "x")), \
+                self.assertRaises(PermissionError), self.taker():
+            self.fail("sin tabla")
+        self.nothing_left()
+
+    def test_how_it_runs(self):
+        """Sin el recolector ni señales, que en ese hilo cerrarían o escribirían en números de otra tabla."""
+        seen = []
+
+        def look(pidfd, n):
+            seen.append((gc.isenabled(), {signal.SIGTERM, signal.SIGUSR1} <= signal.pthread_sigmask(signal.SIG_BLOCK, []),
+                         sorted(map(int, os.listdir("/proc/thread-self/fd"))) if self.pidfd >= 0 else None))
+            raise OSError(errno.EBADF, "x")
+        real = peerid._syscall()
+        with mock.patch.object(peerid, "_getfd", look):
+            for call in (real, lambda n, *a: -1 if n.value == peerid.SYS_CLOSE_RANGE else real(n, *a)):     # y antes de 5.9
+                with mock.patch.object(peerid, "_syscall", lambda c=call: c), self.taker() as take:
+                    with self.assertRaises(OSError):
+                        take(0)
+        self.assertEqual([x[:2] for x in seen], [(False, True)] * 2)
+        if self.pidfd >= 0:
+            for _gc, _signals, table in seen:
+                self.assertEqual(len(table), 3, table)     # el pidfd, su extremo y el del propio listado
+                self.assertIn(self.pidfd, table)
+        self.nothing_left()
+
+    def test_the_collector_comes_back_with_the_last_one(self):
+        with self.taker():
+            with self.taker():
+                self.assertFalse(gc.isenabled())
+            self.assertFalse(gc.isenabled())
+        self.nothing_left()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with self.taker():
             pass
-        closing.join(60)
-        self.assertIsNone(peerid._set_apart((500, "1")))
-
-    def test_what_closes_at_once_leaves_nothing(self):
-        a, b = socket.socketpair()
-        self.addCleanup(b.close)
-        for fd in (a.detach(), os.open(os.devnull, os.O_RDONLY)):
-            peerid._let_go(fd, (500, "1"))
-            with self.assertRaises(OSError):
-                os.fstat(fd)
-        self.assertEqual(peerid._apart, {})
-
-    @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "pidfd_open"), "Linux: pidfd")
-    def test_from_a_process(self):
-        a, b = socket.socketpair()
-        self.addCleanup(a.close)
-        self.addCleanup(b.close)
-        pidfd = os.pidfd_open(os.getpid())
-        self.addCleanup(os.close, pidfd)
-        who = (os.getpid(), peerid._born(os.getpid()))
-        self.assertTrue(who[1].isdigit())
-        try:
-            d = peerid._take(pidfd, who, a.fileno())
-        except PermissionError:
-            self.skipTest("pidfd_getfd")
-        self.assertEqual(os.fstat(d).st_ino, os.fstat(a.fileno()).st_ino)
-        os.close(d)
-        with tempfile.TemporaryFile() as f:
-            r, w = os.pipe()
-            self.addCleanup(os.close, r)
-            self.addCleanup(os.close, w)
-            before = len(os.listdir("/proc/self/fd"))
-            for fd in (f.fileno(), r, w, pidfd):
-                self.assertIsNone(peerid._take(pidfd, who, fd))
-            self.assertEqual(len(os.listdir("/proc/self/fd")), before)
-        self.assertEqual(peerid._apart, {})
+        self.assertFalse(gc.isenabled(), "como estaba")
 
 
 class TheProcessHoldsTheOtherEndNow(unittest.TestCase):
@@ -565,7 +600,13 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
             self.assertIn("unverifiable", self.sp._peer_why["last"])
             self.assertFalse(self.verified(raises=peerid.Unverifiable("sock_diag: x")))
             self.assertFalse(self.verified(raises=RuntimeError("x")))
-        self.assertEqual(out.getvalue().count("reiniciar el servidor"), 1, "una vez, con la salida")
+            self.assertEqual(out.getvalue().count("reiniciar el servidor"), 1, "una vez, con la salida")
+            self.assertFalse(self.verified(raises=peerid.Unverifiable("sock_diag: y")))
+            self.assertFalse(self.verified(raises=peerid.Unverifiable("sock_diag: x")))
+            self.assertEqual(out.getvalue().count("reiniciar el servidor"), 2, "una vez por motivo")
+            for n in range(self.sp.PEER_SAID_MAX + 5):
+                self.assertFalse(self.verified(raises=peerid.Unverifiable(f"z{n}")))
+        self.assertEqual(out.getvalue().count("reiniciar el servidor"), self.sp.PEER_SAID_MAX, "y hasta tantos")
 
     def fallback(self, name=None, name_raises=None, unit_role=False, supported=True, alive=True):
         def h(conn, fd, cloexec=False):
@@ -591,7 +632,7 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
     def test_once_it_can_be_checked_again_what_came_before_does_not_count(self):
         """Un «sock_diag: timed out» suelto, o unix_diag que faltaba y se cargó: la vuelta siguiente que sí se comprueba
         quita lo de antes, y la vía es la de ahora (doctor no se queda en FAIL)."""
-        with mock.patch.dict(self.sp._peer_why, {"last": "unverifiable: sock_diag: timed out", "said": True,
+        with mock.patch.dict(self.sp._peer_why, {"last": "unverifiable: sock_diag: timed out", "said": {"x"},
                                                  "method": "name"}, clear=True):
             self.assertTrue(self.verified())
             self.assertNotIn("last", self.sp._peer_why)
@@ -609,7 +650,8 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
             self.assertFalse(self.fallback(name_raises=noname, unit_role=True, alive=False), "ya no vive, no")
 
     def test_when_its_descriptors_cannot_be_looked_at_it_is_said_and_no_other_way_is_tried(self):
-        why = "unverifiable: pidfd_getfd: another file where its socket was"
+        why = peerid.UNLIKE
+        self.assertTrue(why.startswith("unverifiable: "))
         with mock.patch.dict(self.sp._peer_why, {}, clear=True):
             self.assertFalse(self.fallback(name=why, unit_role=True))
             self.assertEqual(self.sp._peer_why["last"], why)
@@ -619,6 +661,23 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
                 mock.patch.object(peerid, "holds", lambda conn, fd, cloexec=False: why), mock.patch("sys.stdout"):
             self.assertFalse(self.sp._conn_verified(object(), 9, 500, unit_role=True))
             self.assertEqual(self.sp._peer_why["last"], why)
+
+    def test_a_file_where_the_connection_was_is_told_once_for_each_process(self):
+        k, waiting = self.sp.Keeper({}), [(600, "1"), (601, "5")]
+        with mock.patch.object(peerid, "unlike", lambda: waiting), \
+                mock.patch.dict(self.sp._ambiguous, clear=True), mock.patch.dict(self.sp._forged, clear=True), \
+                mock.patch.dict(self.sp._refused, clear=True), \
+                mock.patch.object(self.sp, "_exe_argv", lambda pid: ("/x/python3", ["python3", "-m", "thing", "z"])
+                                  if pid == 600 else None):
+            k._identity_events({})
+            waiting[:] = [(600, "1"), (600, "2")]
+            k._identity_events({})
+        ev = [e for e in k.events if e["action"] == "self_peer_unlike"]
+        self.assertEqual([(e["pid"], e["what"]) for e in ev], [(600, "python3 -m thing"), (601, "?"), (600, "python3 -m thing")])
+        fs = self.sp.findings(ev)
+        self.assertEqual([(f["kind"], f["sev"], f["target"]) for f in fs], [("self_tamper", "crit", {"pid": n})
+                                                                             for n in (600, 601, 600)])
+        self.assertIn("600 (python3 -m thing)", fs[0]["detail"])
 
     def test_what_systemd_designates_asks_so(self):
         calls = []
@@ -837,7 +896,7 @@ class TheName(unittest.TestCase):
         self.addCleanup(self.srv.close)
         ps = [mock.patch.object(peerid, "SO_TYPE", socket.SO_TYPE),
               mock.patch.object(peerid, "_open", weakref.WeakSet()),
-              mock.patch.object(peerid, "_servers", weakref.WeakSet()), mock.patch.dict(peerid._apart, clear=True)]
+              mock.patch.object(peerid, "_servers", weakref.WeakSet()), mock.patch.dict(peerid._stuck, clear=True)]
         if not sys.platform.startswith("linux"):
             ps += [mock.patch.object(peerid, "_is_socket", is_socket),
                    mock.patch.object(peerid, "NAME_PREFIX", os.fsencode(os.path.join(d, "arx-"))),
@@ -865,9 +924,13 @@ class TheName(unittest.TestCase):
     def named(self, g, c):
         return peerid._named_peer(g, c.fileno(), g.getsockname(), socket.SOCK_STREAM, self.srv)
 
+    @contextlib.contextmanager
+    def taker(self, table):
+        yield lambda n: os.dup(table[n]) if table[n] is not None else None
+
     def by_name(self, g, table, numbers):
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
-                mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])), \
+                mock.patch.object(peerid, "_Taker", lambda pidfd, who: self.taker(table)), \
                 mock.patch.object(peerid, "_cloexec", lambda pid, n: True), \
                 mock.patch.object(peerid, "_socket_fds", lambda pid: list(numbers)):
             return peerid.holds_by_name(g, 9, cloexec=True)
@@ -898,16 +961,27 @@ class TheName(unittest.TestCase):
 
     def test_another_thing_in_its_place(self):
         c, g = self.pair()
-        with tempfile.TemporaryFile() as f:
-            table = {3: f.fileno(), 4: c.fileno()}
-            self.assertIsNone(self.by_name(g, table, [3, 4]))
-            self.assertEqual(self.by_name(g, table, [3]), "does not hold it")
-            with mock.patch.object(fusefence, "fd_risky", lambda fd, pid=None: pid == 500):
-                self.assertEqual(self.by_name(g, table, [3, 4]), "does not hold it")
-            ((_who, left),) = peerid._apart.items()
-            self.assertEqual(os.fstat(left).st_ino, os.fstat(f.fileno()).st_ino, "abierto")
-            os.close(left)
-            self.assertTrue(self.by_name(g, table, [4]).startswith("unverifiable: "))
+        table = {3: None, 4: c.fileno()}
+        self.assertIsNone(self.by_name(g, table, [3, 4]))
+        self.assertEqual(self.by_name(g, table, [3]), "does not hold it")
+
+    def test_when_nothing_can_be_taken_from_it(self):
+        c, g = self.pair()
+        table, who = {4: c.fileno()}, (500, peerid._born(500))
+        waiting = mock.Mock(over=lambda: False)
+        with mock.patch.object(self, "taker", side_effect=AssertionError):
+            with mock.patch.dict(peerid._stuck, {who: [waiting] * peerid.STUCK_EACH}):
+                self.assertEqual(self.by_name(g, table, [4]), peerid.UNLIKE)
+            with mock.patch.dict(peerid._stuck, {(n, "x"): [waiting] for n in range(peerid.STUCK_MAX)}), \
+                    self.assertRaises(peerid.Unverifiable):
+                self.by_name(g, table, [4])
+        for why in (peerid._NotTaken("no thread"), OSError(errno.EPERM, "x")):
+            with mock.patch.object(self, "taker", side_effect=why):
+                with self.assertRaises(peerid.Unverifiable):
+                    self.by_name(g, table, [4])
+        with mock.patch.object(self, "taker", side_effect=peerid._NotTaken("no answer")), \
+                mock.patch.dict(peerid._stuck, {who: [waiting]}):
+            self.assertEqual(self.by_name(g, table, [4]), peerid.UNLIKE)
 
     def test_at_the_same_time_from_two_threads(self):
         c1, g1 = self.pair()
@@ -915,7 +989,7 @@ class TheName(unittest.TestCase):
         table = {3: c2.fileno(), 4: c1.fileno()}
         bad = []
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
-                mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])), \
+                mock.patch.object(peerid, "_Taker", lambda pidfd, who: self.taker(table)), \
                 mock.patch.object(peerid, "_socket_fds", lambda pid: [3, 4]):
             def run(g):
                 for _ in range(100):

@@ -16,7 +16,7 @@ Donde falta una pieza, otra forma de comprobar lo mismo, nunca el número:
   · sin permiso de ptrace para pidfd_getfd (kernel.yama.ptrace_scope=3, que lo niega también con CAP_SYS_PTRACE): la vía
     de solo lectura, que Yama no limita (holds_read_only): el descriptor de /proc/<pid>/fd es un socket unix
     (system.sockprotoname), sock_diag dice que solo hay un socket con ese inodo y que su par es el mío, y close-on-exec
-    por fdinfo;
+    por fdinfo. También es la de un proceso al que ya no se le coge nada (_Taker);
   · sin unix_diag (kernel.modules_disabled=1 sin el módulo cargado; el paquete lo deja en modules-load.d): un nombre
     (holds_by_name): a cada socket del proceso conectado al del gate y sin nombre, cogido con pidfd_getfd, se le da uno
     abstracto al azar (bind sobre un socket conectado vale); es el otro extremo si el par de esta conexión se llama así.
@@ -30,11 +30,14 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import gc
 import os
 import select
+import signal
 import socket
 import stat
 import struct
+import sys
 import threading
 import time
 import weakref
@@ -68,10 +71,16 @@ _open_lock = threading.Lock()
 SO_PEERCRED_LINUX = 17
 POLLRDHUP = 0x2000
 QUEUE_WAIT_S, QUEUE_STEP_S = 0.05, 0.001     # lo que se espera a que la cola de accept quede vacía
-# (pid, cuándo nació) de los procesos a los que no se les coge nada más → el descriptor suyo que se dejó abierto, o el hilo
-# que lo está cerrando (_let_go); y hasta cuántos
-_apart: dict = {}
-APART_MAX, SHUT_S = 32, 0.5
+SYS_CLOSE_RANGE, CLONE_FILES = 436, 0x400     # el mismo número en todas las arquitecturas
+# los que cogen descriptores (_Taker): lo que se espera a que su hilo conteste y a que acabe; y los que no han acabado, por
+# (pid, cuándo nació). Con STUCK_EACH, a ese proceso no se le coge nada más; con STUCK_MAX entre todos, a ninguno
+TAKE_S, SHUT_S, STUCK_EACH, STUCK_MAX = 0.5, 0.5, 2, 8
+TOLD_S = 2.0                   # cerrando algo desde hace esto: ya no es que la máquina vaya justa (unlike)
+UNLIKE = "unverifiable: pidfd_getfd: another file where its socket was"
+_stuck: dict = {}
+_stuck_lock = threading.Lock()
+_gc_lock = threading.Lock()
+_gc_held = {"n": 0, "was": False}
 
 
 def _syscall():
@@ -161,9 +170,9 @@ def _getfd(pidfd: int, fd: int) -> int:
 
 
 def _is_socket(fd: int) -> bool:
-    """¿Es un socket este descriptor de Arx? Por el nombre que le da el núcleo (el de un fichero es su ruta, y empieza por
+    """¿Es un socket este descriptor, de la tabla de este hilo? Por el nombre que le da el núcleo (el de un fichero es su ruta, y empieza por
     «/»): no se pregunta a quien lo sirva, como haría fstat."""
-    return (_readlink_fd("self", fd) or "").startswith("socket:[")
+    return (_readlink_fd("thread-self", fd) or "").startswith("socket:[")
 
 
 def _born(pid: int) -> str | None:
@@ -175,50 +184,175 @@ def _born(pid: int) -> str | None:
         return None
 
 
-def _set_apart(who: tuple) -> str | None:
-    """Por qué no se mira a ese proceso (_let_go), o None. Por un cierre que tardaba, hasta que acabe."""
-    for k, left in list(_apart.items()):
-        if isinstance(left, threading.Thread) and not left.is_alive():
-            _apart.pop(k, None)
-    if who in _apart:
-        return "unverifiable: pidfd_getfd: another file where its socket was"
-    return "unverifiable: pidfd_getfd: too many files where sockets were" if len(_apart) >= APART_MAX else None
+class _NotTaken(Exception):
+    """A ese proceso no se le puede coger nada: hay que comprobarlo de otra forma."""
 
 
-def _take(pidfd: int, who: tuple, n: int) -> int | None:
-    """El descriptor `n` del proceso, si es un socket. El proceso cambia lo que tiene en ese número cuando quiere: si al
-    cogerlo es otra cosa, se suelta sin mirarla y None."""
-    if who in _apart:
-        return None
-    d = _getfd(pidfd, n)
-    if _is_socket(d):
-        return d
-    _let_go(d, who)
-    return None
+def _own_table(keep) -> bool:
+    """Desde ahora este hilo tiene su propia tabla de descriptores, y en ella solo los de `keep`. False fuera de Linux."""
+    if not sys.platform.startswith("linux"):
+        return False
+    call = _syscall()
+    if _libc[0].unshare(CLONE_FILES) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    low = 0
+    for k in (*sorted(keep), 1 << 31):
+        if k > low and call(ctypes.c_long(SYS_CLOSE_RANGE), ctypes.c_uint(low), ctypes.c_uint(k - 1), ctypes.c_uint(0)) != 0:
+            break
+        low = k + 1
+    else:
+        return True
+    for n in map(int, os.listdir("/proc/thread-self/fd")):      # < 5.9
+        if n not in keep:
+            with contextlib.suppress(OSError):
+                os.close(n)
+    return True
 
 
-def _let_go(d: int, who: tuple) -> None:
-    """Suelta un descriptor que no era el que se buscaba. Cerrarlo tarda lo que diga quien lo preparó (un socket con
-    SO_LINGER): lo hace otro hilo, y mientras siga en ello a ese proceso no se le coge nada más. El de un FUSE que no es de
-    fiar se queda abierto: cerrarlo es una petición a su programa, sin plazo; y a ese proceso no se le vuelve a mirar."""
-    from arx.modules import fusefence
-    if not _is_socket(d) and fusefence.fd_risky(d, who[0]):
-        _apart[who] = d
-        return
-    t = threading.Thread(target=_shut, args=(d,), name="arx-peerid-close", daemon=True)
+@contextlib.contextmanager
+def _no_gc():
+    """Sin el recolector de Python: en un hilo con su propia tabla, lo que cerrase no sería lo de las demás."""
+    with _gc_lock:
+        _gc_held["n"] += 1
+        if _gc_held["n"] == 1:
+            _gc_held["was"] = gc.isenabled()
+            gc.disable()
     try:
-        t.start()
-    except RuntimeError:                  # sin sitio para otro hilo
-        _apart[who] = d
+        yield
+    finally:
+        with _gc_lock:
+            _gc_held["n"] -= 1
+            if not _gc_held["n"] and _gc_held["was"]:
+                gc.enable()
+
+
+class _Taker:
+    """Coge descriptores de otro proceso. Ese proceso cambia lo que tiene en un número cuando quiere, y cerrar lo que haya
+    puesto puede tardar lo que diga él (un fichero de un FUSE: sin plazo, y ni SIGKILL lo corta). Los coge un hilo con su propia
+    tabla, y a la de los demás solo llegan sockets: el que espera es ese hilo, sin nada más del gate, y al acabar el proceso lo
+    demás se suelta igual. Uso: `with _Taker(pidfd, who) as take: d = take(n)`, y cada uno se cierra antes de pedir otro."""
+
+    def __init__(self, pidfd: int, who: tuple):
+        self.pidfd, self.who = pidfd, who
+        self.thread = None
+        self.late = False                         # el hilo no contestó a tiempo: no se le pide más
+        self.closing: float | None = None         # desde cuándo cierra el hilo lo que cogió
+
+    def __enter__(self):
+        self.us, self.them = socket.socketpair()
+        self.gc = _no_gc()
+        self.gc.__enter__()
+        thread = threading.Thread(target=_taking, args=(self,), name="arx-peerid-take", daemon=True)
+        try:
+            self.us.settimeout(TAKE_S)
+            try:
+                thread.start()
+            except RuntimeError:                  # sin sitio para otro hilo
+                raise _NotTaken("no thread") from None
+            self.thread = thread
+            self._answer()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self.take
+
+    def __exit__(self, *_exc) -> None:
+        self.us.close()
+        if self.thread is not None:
+            self.thread.join(0 if self.late else SHUT_S)
+        if not self.over():
+            with _stuck_lock:
+                _stuck.setdefault(self.who, []).append(self)
+        self.gc.__exit__(None, None, None)
+
+    def over(self) -> bool:
+        """¿Acabó su hilo? Hasta entonces el extremo que se le dio sigue abierto: puede no tener aún su propia tabla."""
+        if self.thread is not None and self.thread.is_alive():
+            return False
+        self.them.close()
+        return True
+
+    def _answer(self) -> int | None:
+        try:
+            data, more, *_ = self.us.recvmsg(_SAID.size, socket.CMSG_SPACE(4), getattr(socket, "MSG_CMSG_CLOEXEC", 0))
+            what, n = _SAID.unpack(data)
+        except (OSError, struct.error):
+            self.late = True
+            raise _NotTaken("no answer") from None
+        if what == b"e":
+            raise OSError(n, os.strerror(n))
+        for level, kind, raw in more:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                return struct.unpack("i", raw[:4])[0]
+        return None
+
+    def take(self, n: int) -> int | None:
+        """El descriptor `n` del proceso, si es un socket; None si es otra cosa. OSError: el del núcleo."""
+        if self.late:
+            raise _NotTaken("no answer")
+        with contextlib.suppress(OSError):
+            self.us.sendall(struct.pack("=i", n))
+        return self._answer()
+
+
+_SAID = struct.Struct("=ci")
+
+
+def _taking(taker: _Taker) -> None:
+    """El hilo de _Taker: contesta a cada número «s» y el socket, «n» (es otra cosa) o «e» y el error. Cierra cada uno al
+    pedirle el siguiente: para entonces quien lo pidió ya cerró el suyo, y si este es el último, el que espera es este hilo."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())     # las atiende un hilo con la tabla de todos
+    pidfd, sock = taker.pidfd, taker.them.fileno()
+    try:
+        mine = sock if _own_table((pidfd, sock)) else os.dup(sock)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.write(sock, _SAID.pack(b"e", e.errno or errno.EPERM))
         return
-    t.join(SHUT_S)
-    if t.is_alive():
-        _apart[who] = t
+    d = -1
+
+    def shut() -> int:
+        taker.closing = time.monotonic()
+        with contextlib.suppress(OSError):        # cerrado queda, aunque diga que algo no se llegó a escribir
+            os.close(d)
+        taker.closing = None
+        return -1
+    with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, mine) as s:
+        s.sendall(_SAID.pack(b"r", 0))
+        while len(raw := s.recv(4)) == 4:
+            if d >= 0:
+                d = shut()
+            try:
+                d = _getfd(pidfd, struct.unpack("=i", raw)[0])
+            except OSError as e:
+                s.sendall(_SAID.pack(b"e", e.errno or errno.EPERM))
+                continue
+            if _is_socket(d):
+                s.sendmsg([_SAID.pack(b"s", 0)], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", d))])
+            else:
+                s.sendall(_SAID.pack(b"n", 0))
+    if d >= 0:
+        shut()
 
 
-def _shut(d: int) -> None:
-    with contextlib.suppress(OSError):    # cerrado queda, aunque diga que algo no se llegó a escribir
-        os.close(d)
+def _hands_off(who: tuple) -> bool:
+    """¿No se le coge nada más a ese proceso?"""
+    with _stuck_lock:
+        for k, takers in list(_stuck.items()):
+            takers[:] = [t for t in takers if not t.over()]
+            if not takers:
+                del _stuck[k]
+        return len(_stuck.get(who, ())) >= STUCK_EACH or sum(map(len, _stuck.values())) >= STUCK_MAX
+
+
+def unlike(now: float | None = None) -> list[tuple]:
+    """Los procesos, (pid, cuándo nació), que tenían, donde un momento antes había un socket, algo que no se acaba de
+    cerrar."""
+    now = time.monotonic() if now is None else now
+    with _stuck_lock:
+        since = [(who, t.closing) for who, takers in _stuck.items() for t in takers]
+    return list(dict.fromkeys(who for who, at in since if at is not None and now - at >= TOLD_S))
 
 
 def cookie(fd: int) -> int | None:
@@ -341,8 +475,6 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
     if pid is None or not alive(pidfd):
         return "gone"
     who = (pid, _born(pid))
-    if why := _set_apart(who):
-        return why
     try:
         st = os.fstat(conn.fileno())
     except OSError:
@@ -354,10 +486,20 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
     if not theirs:
         return "no peer"
     cands = _candidates(pid, theirs)
-    numbers = cands if cands is not None else range(MAX_SCAN_FDS)
-    for n in numbers:
+    if _hands_off(who):
+        return holds_read_only(pidfd, pid, mine, theirs, cands, cloexec)
+    try:
+        with _Taker(pidfd, who) as take:
+            return _held(take, pidfd, pid, mine, theirs, cands, cloexec)
+    except (_NotTaken, OSError):
+        return holds_read_only(pidfd, pid, mine, theirs, cands, cloexec)
+
+
+def _held(take, pidfd: int, pid: int, mine: int, theirs: int, cands, cloexec: bool) -> str | None:
+    """Los descriptores del proceso, uno a uno (_Taker): el que es el otro extremo."""
+    for n in cands if cands is not None else range(MAX_SCAN_FDS):
         try:
-            d = _take(pidfd, who, n)
+            d = take(n)
         except OSError as e:
             if e.errno == errno.EBADF:
                 continue
@@ -371,7 +513,6 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
             continue
         if d is None:
             continue
-        found = False
         try:
             try:
                 dst = os.fstat(d)
@@ -382,17 +523,13 @@ def holds(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
             ck = cookie(d)
             if ck is None or diag_peer(theirs, ck) != mine:
                 continue
-            found = True
             if cloexec and _cloexec(pid, n) is not True:
                 return "not close-on-exec"
             if pidfd_pid(pidfd) != pid or not alive(pidfd):
                 return "gone"
             return None
         finally:
-            if found:
-                os.close(d)
-            else:
-                _let_go(d, who)
+            os.close(d)
     return "does not hold it"
 
 
@@ -415,7 +552,7 @@ def _sockprotoname(pid: int, n: int) -> bytes | None:
         os.close(fd)
 
 
-def _readlink_fd(pid: int, n: int) -> str | None:
+def _readlink_fd(pid, n: int) -> str | None:
     try:
         return os.readlink(f"/proc/{pid}/fd/{n}")
     except OSError:
@@ -553,8 +690,10 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
     if pid is None or not alive(pidfd):
         return "gone"
     who = (pid, _born(pid))
-    if why := _set_apart(who):
-        return why
+    if _hands_off(who):
+        if who in _stuck:
+            return UNLIKE
+        raise Unverifiable("pidfd_getfd: too many waiting")
     try:
         me = conn.getsockname()
         kind = conn.getsockopt(socket.SOL_SOCKET, SO_TYPE)
@@ -565,11 +704,22 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
     srv = next((x for x in list(_servers) if x.fileno() != -1 and _sockname(x) == me), None)
     if srv is None:
         raise Unverifiable("name: the gate's listening socket is not known")
+    try:
+        with _Taker(pidfd, who) as take:
+            return _held_by_name(take, conn, pidfd, pid, me, kind, srv, cloexec)
+    except _NotTaken as e:
+        if who in _stuck:
+            return UNLIKE
+        raise Unverifiable(f"pidfd_getfd: {e}") from None
+    except OSError as e:
+        raise Unverifiable(f"pidfd_getfd: {errno.errorcode.get(e.errno, e.errno)}") from None
+
+
+def _held_by_name(take, conn, pidfd: int, pid: int, me, kind: int, srv, cloexec: bool) -> str | None:
     cands = _socket_fds(pid)
-    numbers = cands if cands is not None else range(MAX_SCAN_FDS)
-    for n in numbers:
+    for n in cands if cands is not None else range(MAX_SCAN_FDS):
         try:
-            d = _take(pidfd, who, n)
+            d = take(n)
         except OSError as e:
             if e.errno == errno.EBADF:
                 continue
@@ -582,14 +732,10 @@ def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
             continue
         if d is None:
             continue
-        got = False
         try:
             got = _named_peer(conn, d, me, kind, srv)
         finally:
-            if got:
-                os.close(d)
-            else:
-                _let_go(d, who)
+            os.close(d)
         if not got:
             continue                      # no es candidato, o es otra conexión suya al gate
         if cloexec and _cloexec(pid, n) is not True:

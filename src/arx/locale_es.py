@@ -4460,6 +4460,10 @@ ES = {
     "it has no layers of its own: its files are on the server's disk":
         'no tiene capas propias: sus ficheros están en el disco del servidor',
     "its root is a folder of the server's disk": 'su raíz es una carpeta del disco del servidor',
+    "process {pid} ({what}), which asked Arx's gate for something as Arx, had something that does not finish closing where its connection was a moment before":
+        'el proceso {pid} ({what}), que pidió algo al gate de Arx como si fuera Arx, tenía algo que no se acaba de cerrar donde un momento antes estaba su conexión',
+    "Arx's processes do not do that. The gate goes on (a thread apart waits for it) and checks that process without taking anything from it. Look at:  systemctl status arx arx-gate":
+        'los procesos de Arx no hacen eso. El gate sigue (lo espera un hilo aparte) y comprueba ese proceso sin cogerle nada. Mira:  systemctl status arx arx-gate',
     'served by a program (FUSE) or over the network: the gate does not go in':
         'la sirve un programa (FUSE) o la red: el gate no entra',
     '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':

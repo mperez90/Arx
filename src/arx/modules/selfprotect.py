@@ -5433,6 +5433,14 @@ class Keeper:
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_mainpid_forged", "unit": unit, "pid": pid,
                                         "what": " ".join((got or ("", ["?"]))[1][:3])[:120]})
+        from arx.modules import peerid
+        for who in peerid.unlike():
+            pid, key = who[0], ("unlike", who)
+            if key not in told:
+                told.add(key)
+                with self.lock:
+                    self.events.append({"at": time.time(), "action": "self_peer_unlike", "pid": pid,
+                                        "what": " ".join((_exe_argv(pid) or ("", ["?"]))[1][:3])[:120]})
         for unit, cands in list(_ambiguous.items()):
             key = ("ambiguous", unit, tuple(cands))
             if key not in told:
@@ -11639,6 +11647,7 @@ def _peer_pidfd(c: socket.socket, pid) -> int | None:
 
 _PEER = threading.local()    # V1 (peerid): la conexión que atiende este hilo del gate: (pid, pidfd, conexión)
 _peer_why: dict = {}         # por qué no se pudo comprobar la última vez (arx doctor)
+PEER_SAID_MAX = 16           # cada motivo se dice una vez, y hasta tantos
 
 
 def _peer_ok(pid, cloexec: bool = False, unit_role: bool = False) -> bool:
@@ -11702,8 +11711,9 @@ def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = Fa
         return True
     if why.startswith("unverifiable"):
         _peer_why.update(last=why, at=time.time())
-        if not _peer_why.get("said"):
-            _peer_why["said"] = True
+        said = _peer_why.setdefault("said", set())
+        if why not in said and len(said) < PEER_SAID_MAX:
+            said.add(why)
             print(tr("⚠ gate: it cannot tell who holds the other end of a connection ({why}): what only Arx's guardian, "
                      "the stop of its unit or its relay may ask is refused until it can. Way out: restart the server "
                      "(see arx doctor)", why=why), flush=True)
@@ -14839,6 +14849,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|refused|{e.get('unit')}|{e.get('pid')}|"
                                   f"{hashlib.sha256(str(e.get('why')).encode()).hexdigest()[:12]}"})
+        elif a == "self_peer_unlike":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("process {pid} ({what}), which asked Arx's gate for something as Arx, had something that "
+                                     "does not finish closing where its connection was a moment before", pid=e.get("pid"),
+                                     what=e.get("what") or "?"),
+                        "why": tr("Arx's processes do not do that. The gate goes on (a thread apart waits for it) and checks "
+                                  "that process without taking anything from it. Look at:  systemctl status arx arx-gate"),
+                        "target": {"pid": e.get("pid")}, "fp_key": f"self_tamper|unlike|{e.get('pid')}"})
         elif a == "self_foreign_spared":   # verificación final N3
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("{n} process(es) that are not Arx run inside the cgroup of {unit} and were left "
