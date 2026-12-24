@@ -6024,9 +6024,10 @@ class Keeper:
         """La ventana de ahora, en los programas del conjunto que miran la memoria del núcleo y el código que entra en él."""
         if getattr(self, "sec", None) is None or self._registered() is not True:
             return
-        now, mono = time.time(), time.monotonic_ns()
-        self._core().open(*(mono + int((until - now) * 1e9) for until in (self.unlocked_until, self.mod_unlocked_until)
-                            if until > now))
+        now, mono, mw = time.time(), time.monotonic_ns(), self.__dict__.get("mod_window") or {}
+        self._core().open(*(mono + int((until - now) * 1e9) if until > now else 0
+                            for until in (self.unlocked_until, self.mod_unlocked_until)),
+                          (mw.get("loginuid"), mw.get("ses")) if mw else None)
         self._core().apply(self.sec)
 
     def _hibernate(self, req: dict, pid) -> dict:
@@ -7836,13 +7837,13 @@ class Keeper:
 
     def _core_told(self, a: dict, guard: int | None) -> bool:
         """¿Se dice ese intento de coreguard? Lo del propio Arx mientras se registra, no; y lo que se dejó pasar, solo si
-        aún no estaba modguard para apuntarlo (el gate se reiniciaba) o, si es un programa de BPF de un contenedor, cuando no
-        es de los que ya lo hacían. Deja en `a` de qué contenedor es."""
+        aún no estaba modguard para apuntarlo (el gate se reiniciaba) o, si es un programa de BPF o una sonda de un contenedor,
+        cuando no es de los que ya lo hacían. Deja en `a` de qué contenedor es."""
         from arx.modules import coreguard
         if a["sender"] in (os.getpid(), guard):
             return False
         at = int(a["target"] or 0)
-        if at & 0xFFFFFFFF == coreguard.TRACE:
+        if at & 0xFFFFFFFF in coreguard.OBSERVES:
             a["box"] = coreguard.box_of(a["sender"])
             return at < coreguard.WIDE or not self._core().usual(a["box"])
         return at < coreguard.WIDE or not getattr(self, "_core_seen", False)

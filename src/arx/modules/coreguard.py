@@ -7,15 +7,18 @@ de qué sesión es la ventana. Aquí va lo mismo en el conjunto fijado (bpflsm.S
   · leer la memoria del núcleo por /proc/kcore, y la física por /dev/mem y /dev/port;
   · preparar otro núcleo con kexec (el de volcado de kdump, solo a una sesión) e hibernar;
   · cargar un programa de BPF que pueda leer la memoria del núcleo, por su clase (modguard.KMEM_TYPES) o por lo que pide;
+  · poner una sonda, en el núcleo o en un programa: las dos leen memoria de donde se paran;
 
 y lo que solo se decide aquí:
 
-  · que lo cargue un servicio: los de este servidor que ya lo hacían, los agentes de su paquete y los que acepta una cuenta;
+  · que esos programas o una sonda los ponga un servicio: los de este servidor que ya los cargaban, los agentes de su paquete
+    y los que acepta una cuenta; y una sonda en un programa por la llamada perf_event_open, también en una sesión;
   · cargar un módulo sin una firma que el núcleo acepte, también si lo pide un servicio o el propio núcleo;
   · leer el swap, o el dispositivo del que el servidor se reanuda, también en la sesión de quien administra.
 
-Con cualquier ventana abierta pasa todo (de quién es la ventana lo miran los otros dos), y también lo hacen el gate y el
-guardián registrados y cualquiera con el conjunto vacante. Un gate o un guardián que acaban de arrancar cargan sus programas
+La ventana de toda la autoprotección vale para todos; la de módulos, para la sesión que la abrió y para lo que no es de ninguna
+(donde el núcleo no numera las sesiones, para todos). También pasan el gate y el guardián registrados, y cualquiera con el
+conjunto vacante. Un gate o un guardián que acaban de arrancar cargan sus programas
 antes de estar registrados: los lanza el PID 1 en su unidad, y por eso se les reconoce. Los ejecutables que kshield exceptúa
 pasan en un servicio; en una sesión, solo para el swap. Qué se niega y a quién va en el mapa `core`; los ejecutables, en
 `coreok`; los dispositivos de swap, en `swaps`.
@@ -42,8 +45,15 @@ CORE_MARK = 235                 # en `tries`: algo de lo de arriba; el destino e
 WIDE = 1 << 32
 KCORE, DEVMEM, MODULE, KEXEC, HIBERNATE, SWAP, CRASH = 1, 2, 3, 4, 5, 6, 7      # CRASH: el núcleo de volcado
 TRACE, BPFREAD, BPFWRITE = 8, 9, 10      # un programa de BPF: de una clase de traza, que lee el núcleo, que escribe en procesos
+PROBE = 11                      # una sonda en el núcleo (kprobe) o en un programa (uprobe)
 NAMES = {KCORE: "kcore", DEVMEM: "devmem", MODULE: "module", KEXEC: "kexec", HIBERNATE: "hibernate", SWAP: "swap",
-         CRASH: "kdump", TRACE: "bpf", BPFREAD: "bpf-read", BPFWRITE: "bpf-write"}
+         CRASH: "kdump", TRACE: "bpf", BPFREAD: "bpf-read", BPFWRITE: "bpf-write", PROBE: "probe"}
+OBSERVES = (TRACE, PROBE)       # lo que también hacen los contenedores, los agentes de un servidor y Arx al arrancar
+BY_INIT = (SWAP, TRACE)         # lo que hace el PID 1 por sus unidades
+# el valor de `core`: qué se hace, un dato de ese código (con PROBE, el tipo de la PMU de uprobes), hasta cuándo dura la ventana
+# de toda la autoprotección, hasta cuándo la de módulos, y de quién es esta (loginuid | sesión de auditoría << 32)
+RULE = struct.Struct("<IIQQQ")
+NOBODY = 0xFFFFFFFF             # de ninguna sesión: ese loginuid no lo tiene ninguna
 # qué se hace con cada código (el primer campo de su valor en `core`)
 # negarlo a una sesión, a lo demás, sin contarlo; contar lo que pasa; si a una sesión también le valen los de `coreok`; y si
 # lo de un contenedor pasa y se cuenta
@@ -51,13 +61,20 @@ SESSIONS, OTHERS, QUIET, TELL, TOOLS, CONTAINERS = 1, 2, 4, 8, 16, 32
 MAX_RULES, MAX_OK, MAX_SWAPS = 16, 128, 64
 MAPS = ("core", "coreok", "swaps")
 HOOKS = {"core": "bpf_lsm_locked_down", "kread": "bpf_lsm_kernel_read_file", "kload": "bpf_lsm_kernel_load_data",
-         "swap": "bpf_lsm_file_open", "trace": "bpf_lsm_bpf"}
+         "swap": "bpf_lsm_file_open", "trace": "bpf_lsm_bpf", "probe": "bpf_lsm_perf_event_alloc"}
 REASONS = {"LOCKDOWN_KCORE": KCORE, "LOCKDOWN_DEV_MEM": DEVMEM, "LOCKDOWN_MODULE_SIGNATURE": MODULE,
-           "LOCKDOWN_HIBERNATION": HIBERNATE, "LOCKDOWN_BPF_READ_KERNEL": BPFREAD, "LOCKDOWN_BPF_WRITE_USER": BPFWRITE}
+           "LOCKDOWN_HIBERNATION": HIBERNATE, "LOCKDOWN_BPF_READ_KERNEL": BPFREAD, "LOCKDOWN_BPF_WRITE_USER": BPFWRITE,
+           "LOCKDOWN_KPROBES": PROBE}
 BPF_PROG_LOAD = 5
 UNITS = ("arx-gate.service", "arx.service")
 NO_LOGIN = str(0xFFFFFFFF)       # /proc/<pid>/loginuid de lo que no nació de un inicio de sesión
-S_SWAPFILE, S_IFMT, S_IFBLK, FMODE_READ = 1 << 8, 0o170000, 0o060000, 0x1
+S_SWAPFILE, S_IFMT, S_IFBLK, FMODE_READ, FMODE_WRITE = 1 << 8, 0o170000, 0o060000, 0x1, 0x2
+TRACEFS_MAGIC = 0x74726163
+PROBE_FILES = ("uprobe_events", "dynamic_events")       # de tracefs: escribir en ellos pone sondas (los de kprobe, LOCKDOWN_KPROBES)
+UPROBE_PMU = "/sys/bus/event_source/devices/uprobe/type"
+LAST_FIXED_PMU = 5              # PERF_TYPE_BREAKPOINT: los números de las demás PMU los pone el núcleo al arrancar
+# en la pila de _judge: hasta cuándo dura la ventana de módulos y de quién es (después, lo de bpflsm._exe_in)
+AT_MINE, AT_WHOSE = -96, -104
 
 LOOK_S = 60
 SLACK_NS = 500_000_000
@@ -75,25 +92,39 @@ TRACE_LINKS = ("raw_tracepoint", "tracing", "iter", "perf", "kprobe_multi", "kre
 
 
 # ── los programas ────────────────────────────────────────────────────────────
+WHERE = ("real_parent", "task_fs", "fs_root", "path_dentry", "thread_pid", "pid_level", "pid_numbers", "upid_ns", "child_reaper",
+         "cgroups", "dfl_cgrp", "cg_level", "kn", "cg_self", "css_parent", "kn_name")      # lo de _starting y _apart
+TRACEFS = ("f_path", "d_name", "qstr_name", "s_magic")                                     # lo de swap_program para PROBE_FILES
+
+
 def needs(btf) -> tuple[dict, dict]:
     """(lo que hace falta para cada gancho, lo demás que usan si este núcleo lo tiene)."""
     from arx.modules import kshield, modguard
     m, typed = btf.member, hasattr(btf, "types")
     reasons = kshield.enum_values(btf, "lockdown_reason") if typed else {}
-    known = {name: reasons[name] for name in REASONS if name in reasons}
+    where = {"real_parent": m("task_struct", "real_parent"), "task_fs": m("task_struct", "fs"),
+             "fs_root": m("fs_struct", "root"), "path_dentry": m("path", "dentry"),
+             "thread_pid": m("task_struct", "thread_pid"), "pid_level": m("pid", "level"),
+             "pid_numbers": m("pid", "numbers"), "upid_ns": m("upid", "ns"),
+             "child_reaper": m("pid_namespace", "child_reaper"), "cgroups": m("task_struct", "cgroups"),
+             "dfl_cgrp": m("css_set", "dfl_cgrp"), "cg_level": m("cgroup", "level"), "kn": m("cgroup", "kn"),
+             "cg_self": m("cgroup", "self"), "css_parent": m("cgroup_subsys_state", "parent"),
+             "kn_name": m("kernfs_node", "name")}
+    known = {name: reasons[name] for name, code in REASONS.items() if name in reasons
+             and (code not in OBSERVES or None not in where.values())}
     return ({"core": {"reasons": known or None},
              "swap": {"f_mode": m("file", "f_mode"), "i_flags": m("inode", "i_flags"), "i_mode": m("inode", "i_mode"),
                       "i_rdev": m("inode", "i_rdev")},
-             "trace": {"real_parent": m("task_struct", "real_parent"), "task_fs": m("task_struct", "fs"),
-                       "fs_root": m("fs_struct", "root"), "path_dentry": m("path", "dentry"),
-                       "thread_pid": m("task_struct", "thread_pid"), "pid_level": m("pid", "level"),
-                       "pid_numbers": m("pid", "numbers"), "upid_ns": m("upid", "ns"),
-                       "child_reaper": m("pid_namespace", "child_reaper"), "cgroups": m("task_struct", "cgroups"),
-                       "dfl_cgrp": m("css_set", "dfl_cgrp"), "cg_level": m("cgroup", "level"), "kn": m("cgroup", "kn"),
-                       "cg_self": m("cgroup", "self"), "css_parent": m("cgroup_subsys_state", "parent"),
-                       "kn_name": m("kernfs_node", "name")}},
-            {"loginuid": m("task_struct", "loginuid"), "mm": m("task_struct", "mm"),
-             "exe_file": m("mm_struct", "exe_file"), "kexec_regs": modguard.kexec_regs(btf) if typed else None})
+             "trace": where,
+             "probe": {**where, "event_attr": m("perf_event", "attr"), "attr_type": m("perf_event_attr", "type")}},
+            {"loginuid": m("task_struct", "loginuid"), "sessionid": m("task_struct", "sessionid"), "mm": m("task_struct", "mm"),
+             "exe_file": m("mm_struct", "exe_file"), "kexec_regs": modguard.kexec_regs(btf) if typed else None,
+             "f_path": m("file", "f_path"), "d_name": m("dentry", "d_name"), "qstr_name": m("qstr", "name"),
+             "s_magic": m("super_block", "s_magic")})
+
+
+def _has(off: dict, names) -> bool:
+    return all(off.get(n) is not None for n in names)
 
 
 def _get(base: int, offset: int, fail: str, size: int = 8) -> list:
@@ -145,10 +176,27 @@ def _apart(off: dict, yes: str) -> list:
             no]
 
 
-def _judge(off: dict, m: dict, trace: bool = False) -> list:
-    """r8 = el código de lo que se pide: pasa o se niega según `core`, quién lo pide y la ventana. r7 = hasta cuándo dura la
-    ventana de ese código; r9 = qué se hace con él. `trace`: es una carga de BPF (también las hacen el PID 1, Arx al arrancar
-    y los contenedores)."""
+def _only(codes, of, then: list, end: str) -> list:
+    """Las instrucciones de `then` si r8 es uno de los códigos de `of` (de los de `codes`, que son los que puede ser)."""
+    some = [c for c in codes if c in of]
+    if len(some) == len(codes):
+        return then
+    return [*[("jeq_imm", 8, c, f"in_{end}") for c in some], ("ja", end), f"in_{end}", *then, end] if some else []
+
+
+def _whose(off: dict) -> list:
+    """Hay una ventana de módulos: a `allow` si es de la sesión de quien lo pide o no es de ninguna; r6 = la tarea."""
+    if not _has(off, ("loginuid", "sessionid")):
+        return [("ja", "allow")]
+    return [b.ldx_w(1, 6, off["loginuid"]), b.mov_reg(2, 1), b.add_imm(2, 1), b.lsh_imm(2, 32), ("jeq_imm", 2, 0, "allow"),
+            b.ldx_w(2, 6, off["sessionid"]), b.lsh_imm(2, 32), b.or_reg(2, 1),
+            b.ldx_dw(1, 10, AT_WHOSE), ("jeq_reg", 1, 2, "allow")]
+
+
+def _judge(off: dict, m: dict, codes) -> list:
+    """r8 = el código de lo que se pide, uno de `codes`: pasa o se niega según `core`, quién lo pide y las ventanas. r9 = qué se
+    hace con él; r7 = hasta cuándo dura la ventana de toda la autoprotección."""
+    observes = any(c in OBSERVES for c in codes)
     # «sin sesión» es 0xFFFFFFFF: (x + 1) mod 2^32 == 0
     session = [] if off.get("loginuid") is None else [
         b.ldx_w(1, 6, off["loginuid"]), b.add_imm(1, 1), b.lsh_imm(1, 32), b.rsh_imm(1, 32), ("jeq_imm", 1, 0, "other"),
@@ -161,18 +209,20 @@ def _judge(off: dict, m: dict, trace: bool = False) -> list:
     return [
         b.stx_w(10, 8, -60), b.ld_map_fd(1, m["core"]), b.mov_reg(2, 10), b.add_imm(2, -60), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
-        b.ldx_w(9, 0, 0), b.ldx_dw(7, 0, 8), ("jeq_imm", 9, 0, "allow"),
+        b.ldx_w(9, 0, 0), ("jeq_imm", 9, 0, "allow"),
+        b.ldx_dw(7, 0, 8), b.ldx_dw(1, 0, 16), b.stx_dw(10, 1, AT_MINE), b.ldx_dw(1, 0, 24), b.stx_dw(10, 1, AT_WHOSE),
         *b._sec_vacant(m["occupied"], "allow"),
         *b._sec_who(off, m["who"], (b.ROLE_GATE, b.ROLE_GUARD), "allow"),       # [r10-16] = quién lo pide
         # pid 1 abre el swap al montarlo y al quitarlo, sin ejecutar nada, y carga los programas de sus unidades
-        *([] if trace else [("jne_imm", 8, SWAP, "asker")]), b.ldx_w(1, 10, -16), ("jeq_imm", 1, 1, "allow"), "asker",
-        b.call(b.HELPER_KTIME), ("jgt_reg", 7, 0, "allow"),
+        *_only(codes, BY_INIT, [b.ldx_w(1, 10, -16), ("jeq_imm", 1, 1, "allow")], "asker"),
         b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(6, 0),
+        b.call(b.HELPER_KTIME), ("jgt_reg", 7, 0, "allow"),
+        b.ldx_dw(1, 10, AT_MINE), ("jgt_reg", 1, 0, "open"), ("ja", "shut"), "open", *_whose(off), "shut",
         *session,
         b.mov_reg(1, 9), b.and_imm(1, OTHERS), ("jeq_imm", 1, 0, "passes"),
-        *([*_starting(off, "allow"), *_apart(off, "boxed")] if trace else []),
+        *(_only(codes, OBSERVES, [*_starting(off, "allow"), *_apart(off, "boxed")], "alone") if observes else []),
         *listed, ("ja", "refuse"),
-        *(["boxed", b.mov_reg(1, 9), b.and_imm(1, CONTAINERS), ("jeq_imm", 1, 0, "refuse"), ("ja", "told")] if trace else []),
+        *(["boxed", b.mov_reg(1, 9), b.and_imm(1, CONTAINERS), ("jeq_imm", 1, 0, "refuse"), ("ja", "told")] if observes else []),
         "passes",
         b.mov_reg(1, 9), b.and_imm(1, TELL), ("jeq_imm", 1, 0, "allow"),
         "told",
@@ -206,7 +256,7 @@ def reason_program(off: dict, m: dict) -> bytes:
     out = _arg(0)
     for name, number in off["reasons"].items():
         out += [b.mov_imm(8, REASONS[name]), ("jeq_imm", 1, number, "asked")]
-    return b.assemble([*out, ("ja", "allow"), "asked", *_judge(off, m)])
+    return b.assemble([*out, ("ja", "allow"), "asked", *_judge(off, m, [REASONS[name] for name in off["reasons"]])])
 
 
 def _kexec_kind(regs: dict | None) -> list:
@@ -233,7 +283,7 @@ def _kexec_program(off: dict, m: dict, arg: int) -> bytes:
     from arx.modules import modguard as mg
     return b.assemble([*_arg(arg), ("jeq_imm", 1, mg.READING_KEXEC_IMAGE, "asked"),
                        ("jne_imm", 1, mg.READING_KEXEC_INITRAMFS, "allow"), "asked",
-                       *_kexec_kind(off.get("kexec_regs")), *_judge(off, m)])
+                       *_kexec_kind(off.get("kexec_regs")), *_judge(off, m, (KEXEC, CRASH))])
 
 
 def read_program(off: dict, m: dict) -> bytes:
@@ -247,20 +297,28 @@ def load_program(off: dict, m: dict) -> bytes:
 
 
 def swap_program(off: dict, m: dict) -> bytes:
-    """file_open: abrir para leer un fichero de swap en uso o un dispositivo de `swaps`."""
+    """file_open: abrir para leer un fichero de swap en uso o un dispositivo de `swaps`, y para escribir uno de PROBE_FILES."""
     if _without_maps(m):
         return _nothing()
+    probes = _has(off, (*WHERE, *TRACEFS))
+    written = [] if not probes else [
+        "written", b.ldx_w(1, 6, off["f_mode"]), b.and_imm(1, FMODE_WRITE), ("jeq_imm", 1, 0, "allow"),
+        b.ldx_dw(1, 7, off["i_sb"]), b.ldx_dw(1, 1, off["s_magic"]), ("jne_imm", 1, TRACEFS_MAGIC, "allow"),
+        b.ldx_dw(7, 6, off["f_path"] + off["path_dentry"]), b.ldx_dw(7, 7, off["d_name"] + off["qstr_name"]),
+        b.mov_imm(8, PROBE), *_named(PROBE_FILES, "asked"), ("ja", "allow")]
+    other = "written" if probes else "allow"
     return b.assemble([
         b.ldx_dw(6, 1, 0),
-        b.ldx_w(1, 6, off["f_mode"]), b.and_imm(1, FMODE_READ), ("jeq_imm", 1, 0, "allow"),
-        b.ldx_dw(6, 6, off["f_inode"]), ("jeq_imm", 6, 0, "allow"),
+        b.ldx_dw(7, 6, off["f_inode"]), ("jeq_imm", 7, 0, "allow"),
+        b.ldx_w(1, 6, off["f_mode"]), b.and_imm(1, FMODE_READ), ("jeq_imm", 1, 0, other),
         b.mov_imm(8, SWAP),
-        b.ldx_w(1, 6, off["i_flags"]), b.and_imm(1, S_SWAPFILE), ("jne_imm", 1, 0, "asked"),
-        b.insn(0x69, 1, 6, off["i_mode"]), b.and_imm(1, S_IFMT), ("jne_imm", 1, S_IFBLK, "allow"),
-        b.ldx_w(1, 6, off["i_rdev"]), b.stx_w(10, 1, -60),
+        b.ldx_w(1, 7, off["i_flags"]), b.and_imm(1, S_SWAPFILE), ("jne_imm", 1, 0, "asked"),
+        b.insn(0x69, 1, 7, off["i_mode"]), b.and_imm(1, S_IFMT), ("jne_imm", 1, S_IFBLK, other),
+        b.ldx_w(1, 7, off["i_rdev"]), b.stx_w(10, 1, -60),
         b.ld_map_fd(1, m["swaps"]), b.mov_reg(2, 10), b.add_imm(2, -60), b.call(b.HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),
-        "asked", *_judge(off, m)])
+        ("jne_imm", 0, 0, "asked"), ("ja", "allow"),
+        *written,
+        "asked", *_judge(off, m, (SWAP, PROBE) if probes else (SWAP,))])
 
 
 def trace_program(off: dict, m: dict) -> bytes:
@@ -271,7 +329,20 @@ def trace_program(off: dict, m: dict) -> bytes:
     return b.assemble([
         b.ldx_dw(6, 1, 8), *_arg(0), ("jne_imm", 1, BPF_PROG_LOAD, "allow"), ("jeq_imm", 6, 0, "allow"),
         b.ldx_w(1, 6, 0), b.mov_imm(8, TRACE), *[("jeq_imm", 1, t, "asked") for t in mg.KMEM_TYPES], ("ja", "allow"),
-        "asked", *_judge(off, m, trace=True)])
+        "asked", *_judge(off, m, (TRACE,))])
+
+
+def probe_program(off: dict, m: dict) -> bytes:
+    """perf_event_alloc(event): una sonda en un programa. El tipo de su PMU lo da el núcleo al arrancar: va en `core`."""
+    if _without_maps(m):
+        return _nothing()
+    return b.assemble([
+        b.ldx_dw(6, 1, 0), b.ldx_w(6, 6, off["event_attr"] + off["attr_type"]),
+        ("jgt_imm", 6, LAST_FIXED_PMU, "numbered"), ("ja", "allow"), "numbered",
+        b.mov_imm(8, PROBE), b.stx_w(10, 8, -60), b.ld_map_fd(1, m["core"]), b.mov_reg(2, 10), b.add_imm(2, -60),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
+        b.ldx_w(1, 0, 4), ("jne_reg", 1, 6, "allow"),
+        *_judge(off, m, (PROBE,))])
 
 
 # ── lo que este servidor ya usa ──────────────────────────────────────────────
@@ -439,12 +510,11 @@ def rules(base: dict, strict_devmem: bool | None, memory: bool = True, code: boo
     /dev/mem no da la memoria: a un servicio lo juzga kshield. El núcleo de volcado de un servicio lo comprueba kdumpid, y lo
     que lee del núcleo uno de sus programas de red, kshield. `units`: in_own_units(); sin ellas el gate siguiente no se
     reconocería y no podría cargar los suyos."""
-    out = {}
+    out, observes = {}, SESSIONS | (OTHERS if units else 0) | (CONTAINERS if base["boxes"] else 0)
     if memory:
         out = {KCORE: SESSIONS | OTHERS, DEVMEM: SESSIONS | OTHERS if strict_devmem is False else SESSIONS,
                HIBERNATE: 0 if base["hibernate"] != "" else SESSIONS | OTHERS | QUIET, SWAP: SESSIONS | OTHERS | TOOLS,
-               TRACE: SESSIONS | (OTHERS if units else 0) | (CONTAINERS if base["boxes"] else 0), BPFREAD: SESSIONS,
-               BPFWRITE: SESSIONS | OTHERS}
+               **dict.fromkeys(OBSERVES, observes), BPFREAD: SESSIONS, BPFWRITE: SESSIONS | OTHERS}
     if code:
         out |= {MODULE: SESSIONS | TELL if base["modules"] else SESSIONS | OTHERS, KEXEC: SESSIONS | OTHERS,
                 CRASH: SESSIONS | TELL}
@@ -463,14 +533,14 @@ def file_ids(paths) -> dict[str, bytes]:
 
 
 def allowed(learned: dict | None, trusted=()) -> dict[bytes, int]:
-    """{ejecutable: un bit por cada código que se le deja}: los de `trusted` (los de la base que cargan programas de BPF) y los
-    que kshield exceptúa, con lo aprendido o aceptado."""
+    """{ejecutable: un bit por cada código que se le deja}: los de `trusted` (los de la base que cargan programas de BPF, que
+    también ponen las sondas de esos programas) y los que kshield exceptúa, con lo aprendido o aceptado."""
     from arx.modules import kshield, procid
-    want = {p: 1 << TRACE for p in trusted if procid.trusted_file(p) is not None}
+    observes = sum(1 << code for code in OBSERVES)
+    want = {p: observes for p in trusted if procid.trusted_file(p) is not None}
     for p, bits in kshield.exempt_paths(learned).items():
-        got = sum(1 << code for bit, code in ((kshield.X_KCORE, KCORE), (kshield.X_DEVMEM, DEVMEM), (kshield.X_SWAP, SWAP),
-                                              (kshield.X_BPFREAD, TRACE))
-                  if bits & bit)
+        got = sum(codes for bit, codes in ((kshield.X_KCORE, 1 << KCORE), (kshield.X_DEVMEM, 1 << DEVMEM),
+                                           (kshield.X_SWAP, 1 << SWAP), (kshield.X_BPFREAD, observes)) if bits & bit)
         if got:
             want[p] = want.get(p, 0) | got
     out: dict[bytes, int] = {}
@@ -496,6 +566,12 @@ def swap_ids() -> set[int]:
     return out
 
 
+def uprobe_pmu() -> int:
+    """El número que el núcleo le dio en este arranque a la PMU de uprobes; 0 si no la tiene."""
+    kind = _text(UPROBE_PMU).strip()
+    return int(kind) if kind.isdigit() and int(kind) > LAST_FIXED_PMU else 0
+
+
 # ── el del gate ──────────────────────────────────────────────────────────────
 class CoreGuard:
     """Lo que el gate les dice a esos programas, y la base de este servidor."""
@@ -505,7 +581,8 @@ class CoreGuard:
         self.at: float | None = None
         self.window = False
         self.base: dict | None = None           # la que está en vigor (la guardada o, sin ella, lo de ahora)
-        self.until = 0                         # hasta cuándo dura la ventana (en ns del reloj del núcleo)
+        # hasta cuándo dura la ventana de toda la autoprotección y la de módulos (en ns del reloj del núcleo), y de quién es esta
+        self.until, self.whose = (0, 0), NOBODY
         self.sec = None                         # el conjunto cuyos mapas se leyeron
         self.have: dict[str, dict[bytes, bytes]] = {}
         self._want: dict | None = None
@@ -559,22 +636,23 @@ class CoreGuard:
         self.files = paths, signature(paths)
         self._want = {"coreok": {k: struct.pack("<I", v) for k, v in allowed(learned, self.base["loaders"]).items()},
                       "swaps": {struct.pack("<I", d): struct.pack("<I", 1) for d in sorted(swap_ids())[:MAX_SWAPS]},
-                      "core": {struct.pack("<I", c): f
+                      "core": {struct.pack("<I", c): (f, uprobe_pmu() if c == PROBE else 0)
                                for c, f in rules(self.base, kshield.strict_devmem(), memory, code, self.units).items()}}
 
-    def open(self, *until_ns: int) -> None:
-        """Hasta cuándo dura la ventana que acabe más tarde, en CLOCK_MONOTONIC de este proceso (0: no hay)."""
-        last = max((0, *until_ns))
-        until = max(0, last - b.timens_monotonic_offset_ns()) if last else 0
-        if not until or abs(until - self.until) > SLACK_NS:       # el plazo se calcula de nuevo en cada vuelta
-            self.until = until
+    def open(self, whole_ns: int = 0, mine_ns: int = 0, session=None) -> None:
+        """Hasta cuándo dura cada ventana, en CLOCK_MONOTONIC de este proceso (0: no hay): la de toda la autoprotección, y la de
+        módulos, que es de `session` ((loginuid, sesión de auditoría); None: no se abrió desde ninguna)."""
+        new = tuple(max(0, ns - b.timens_monotonic_offset_ns()) if ns > 0 else 0 for ns in (whole_ns, mine_ns))
+        # el plazo se calcula de nuevo en cada vuelta: el mismo, con unos milisegundos de más o de menos, no se escribe otra vez
+        self.until = tuple(was if at and was and abs(at - was) <= SLACK_NS else at for at, was in zip(new, self.until))
+        self.whose = int(session[0]) | int(session[1]) << 32 if session and not {None, NOBODY} & set(session) else NOBODY
 
     def _values(self) -> dict[str, dict[bytes, bytes]]:
         """Lo que tienen que llevar los mapas. Sin nada decidido aún (un gate que acaba de volver), lo que ya llevan, con la
         ventana de ahora."""
         want = self._want or {"coreok": dict(self.have["coreok"]), "swaps": dict(self.have["swaps"]),
-                              "core": {k: struct.unpack_from("<I", v)[0] for k, v in self.have["core"].items()}}
-        return {**want, "core": {k: struct.pack("<IIQ", f, 0, self.until) for k, f in want["core"].items()}}
+                              "core": {k: RULE.unpack(v)[:2] for k, v in self.have["core"].items()}}
+        return {**want, "core": {k: RULE.pack(*rule, *self.until, self.whose) for k, rule in want["core"].items()}}
 
     def apply(self, sec) -> bool:
         """Lo escribe en los mapas de ese conjunto. Los ejecutables que pasan van antes que lo que se niega."""
@@ -605,13 +683,15 @@ class CoreGuard:
         """{código: qué se hace} de lo que está escrito."""
         if self.sec is None:
             return {}
-        return {struct.unpack("<I", k)[0]: struct.unpack_from("<I", v)[0] for k, v in self.have["core"].items()}
+        return {struct.unpack("<I", k)[0]: RULE.unpack(v)[0] for k, v in self.have["core"].items()}
 
     def tells(self, e: dict) -> bool:
-        """Una lectura del swap que kshield apuntó y dejó pasar: sin ventana, o la negó el programa de aquí, que ya lo dice, o
-        es una de las herramientas de discos del sistema."""
-        return e.get("hook") == "swapread" and not e.get("denied") and bool(self.flags().get(SWAP)) and \
-            self.until <= time.monotonic_ns() - b.timens_monotonic_offset_ns()
+        """Una lectura del swap que kshield apuntó y dejó pasar: sin una ventana que le valga, o la negó el programa de aquí, que
+        ya lo dice, o es una de las herramientas de discos del sistema."""
+        if e.get("hook") != "swapread" or e.get("denied") or not self.flags().get(SWAP):
+            return False
+        whole, mine = (until > time.monotonic_ns() - b.timens_monotonic_offset_ns() for until in self.until)
+        return not whole and (not mine or e.get("loginuid") not in (None, self.whose & NOBODY))
 
     def usual(self, box: str | None) -> bool:
         """¿Es la imagen de un contenedor que ya cargaba esos programas en este servidor?"""
@@ -642,6 +722,7 @@ def _asked(code: int) -> tuple[str, str]:
         KEXEC: (tr("prepare another kernel with kexec"), window),
         CRASH: (tr("load a crash kernel (kdump)"), window),
         TRACE: (tr("load a BPF program that can read the kernel's memory"), window),
+        PROBE: (tr("set a probe (kprobe or uprobe), which can read the memory of what it stops in"), window),
         BPFREAD: (tr("load a BPF program that reads the kernel's memory"), window),
         BPFWRITE: (tr("load a BPF program that writes in the memory of other processes"), window)}.get(code, ("?", window))
 
@@ -667,27 +748,27 @@ def _outsider(e: dict) -> bool:
     return bool(e.get("session")) and privwatch._is_admin(e.get("loginuid")) is False
 
 
-def _trace_finding(e: dict, out: dict, who: dict) -> dict:
-    """Una carga de un programa de BPF: negada, o la de un contenedor, que pasó."""
+def _observes_finding(e: dict, out: dict, who: dict, name: str) -> dict:
+    """Una carga de un programa de BPF o una sonda: negada, o la de un contenedor, que pasó."""
     from arx.modules import kshield, modguard
     told, box = int(e.get("target") or 0) >= WIDE, e.get("box")
-    out = {**out, "kind": "bpf_load", "target": {**out["target"], **({"container": box} if box else {})}}
+    out = {**out, "target": {**out["target"], **({"container": box} if box else {})}}
     window = tr("If this server needs it: sudo arx protect modules unlock --minutes 10, start it, and Arx keeps it for this "
                 "server")
     if told:
-        return {**out, "sev": "med", "fp_key": f"coreguard|bpf|told|{box or e.get('exe')}",
-                "detail": tr("{comm} (pid {pid}, uid {uid}), in {place}, loaded a BPF program that can read the kernel's memory "
-                             "({n} time(s))", place=tr("the container {name}", name=box) if box else tr("another root directory"),
-                             comm=who["comm"], pid=who["pid"], uid=who["uid"], n=who["n"]),
+        return {**out, "sev": "med", "fp_key": f"coreguard|{name}|told|{box or e.get('exe')}",
+                "detail": tr("{comm} (pid {pid}, uid {uid}), in {place}, asked the kernel to {what} ({n} time(s))",
+                             place=tr("the container {name}", name=box) if box else tr("another root directory"),
+                             comm=who["comm"], pid=who["pid"], uid=who["uid"], what=who["what"], n=who["n"]),
                 "why": tr("other containers of this server already did when self-protection was turned on, so it was let through; "
                           "this one is new")}
     detail = tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
                 comm=who["comm"], pid=who["pid"], uid=who["uid"], what=who["what"], n=who["n"])
     if e.get("session"):
-        usual = None if _outsider(e) else _only_asks(e)
+        usual = _only_asks(e) if name == NAMES[TRACE] and not _outsider(e) else None
         return {**out, "sev": "info" if usual else "med", "detail": detail, "why": usual or modguard.kmem_why()}
     if box:
-        return {**out, "sev": "high", "fp_key": f"coreguard|bpf|{box}", "why": window,
+        return {**out, "sev": "high", "fp_key": f"coreguard|{name}|{box}", "why": window,
                 "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}), in the container {name}, when it tried to {what} "
                              "({n} time(s))", name=box, comm=who["comm"], pid=who["pid"], uid=who["uid"], what=who["what"],
                              n=who["n"])}
@@ -713,8 +794,8 @@ def _finding(e: dict) -> dict:
            "what": what, "n": e.get("n")}
     out = {"target": {"pid": e.get("sender"), "exe": exe, "comm": e.get("comm"), "uid": e.get("uid")},
            "fp_key": f"coreguard|{NAMES.get(code, code)}|{exe}"}
-    if code == TRACE:
-        return _trace_finding(e, out, who)
+    if code in OBSERVES:
+        return _observes_finding(e, {**out, "kind": KINDS.get(code, "memory_access")}, who, NAMES[code])
     if at >= WIDE:
         return {**out, "kind": "kernel_code_load", "sev": "info", "fp_key": out["fp_key"] + "|told",
                 "detail": tr("{comm} (pid {pid}, uid {uid}) asked the kernel to {what} ({n} time(s))",
@@ -772,8 +853,8 @@ def status_lines(st: dict | None) -> list[str]:
     got = (st or {}).get("coreguard")
     if not isinstance(got, dict):
         return []
-    out = [tr("  kernel memory  reading it or the swap, kexec, modules without a valid signature and BPF programs that can read "
-              "it wait for a window, also while the gate restarts")] if got.get("on") and got.get("rules") else []
+    out = [tr("  kernel memory  reading it or the swap, kexec, modules without a valid signature, probes and BPF programs that "
+              "can read it wait for a window, also while the gate restarts")] if got.get("on") and got.get("rules") else []
     uses = _uses(got.get("base") or {})
     if uses:
         out.append(tr("  in use here    {names}", names="; ".join(uses)))

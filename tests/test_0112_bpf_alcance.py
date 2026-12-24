@@ -250,7 +250,7 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
             (link, old) for link in bpflsm_hist.OLD_BUILDS for old in bpflsm.old_builds(link) if not extra]:
         if link not in ("l_bpf", "l_prog"):                       # (los que llegaron con `knobs` y `judged`)
             run(f"{build.__name__} en un conjunto de antes", lambda b_=build: b_(off, before))
-    for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm")):
+    for lost in ((), ("loginuid",), ("mm",), ("loginuid", "mm"), ("sessionid",), ("s_magic",)):
         for size in (4, 8):
             core = AnyOff({**off, **dict.fromkeys(lost), "kexec_regs": {
                 "nr": 64, "nr_size": size, "load_nr": 246, "load_flags": 80, "load_segs": 96, "file_nr": 320, "file_flags": 88}})

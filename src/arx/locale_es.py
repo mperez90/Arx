@@ -13160,14 +13160,15 @@ ES = {
         "servidor",
     "the container {name}": "el contenedor {name}",
     "another root directory": "otro directorio raíz",
-    "{comm} (pid {pid}, uid {uid}), in {place}, loaded a BPF program that can read the kernel's memory ({n} time(s))":
-        "{comm} (pid {pid}, uid {uid}), en {place}, cargó un programa de BPF que puede leer la memoria del núcleo ({n} "
-        "vez/veces)",
+    "{comm} (pid {pid}, uid {uid}), in {place}, asked the kernel to {what} ({n} time(s))":
+        "{comm} (pid {pid}, uid {uid}), en {place}, le pidió al núcleo {what} ({n} vez/veces)",
     "other containers of this server already did when self-protection was turned on, so it was let through; this one is new":
         "otros contenedores de este servidor ya lo hacían al activar la autoprotección, así que se dejó pasar; este es nuevo",
     "the kernel stopped {comm} (pid {pid}, uid {uid}), in the container {name}, when it tried to {what} ({n} time(s))":
         "el núcleo frenó a {comm} (pid {pid}, uid {uid}), en el contenedor {name}, cuando intentó {what} ({n} vez/veces)",
     "load a BPF program that can read the kernel's memory": "cargar un programa de BPF que puede leer la memoria del núcleo",
+    "set a probe (kprobe or uprobe), which can read the memory of what it stops in":
+        "poner una sonda (kprobe o uprobe), que puede leer la memoria de aquello en lo que se para",
     "load a BPF program that reads the kernel's memory": "cargar un programa de BPF que lee la memoria del núcleo",
     "load a BPF program that writes in the memory of other processes":
         "cargar un programa de BPF que escribe en la memoria de otros procesos",
@@ -13176,10 +13177,10 @@ ES = {
         "estaba en uso mientras una cuenta de Arx tenía la ventana abierta",
     "it was already in use when self-protection was turned on": "ya estaba en uso al activar la autoprotección",
     "this kernel does not take it": "este núcleo no lo admite",
-    "  kernel memory  reading it or the swap, kexec, modules without a valid signature and BPF programs that can read it wait "
-    "for a window, also while the gate restarts":
-        "  memoria núcleo leerla, leer el swap, kexec, los módulos sin una firma válida y los programas de BPF que pueden "
-        "leerla esperan a una ventana, también mientras se reinicia el gate",
+    "  kernel memory  reading it or the swap, kexec, modules without a valid signature, probes and BPF programs that can read "
+    "it wait for a window, also while the gate restarts":
+        "  memoria núcleo leerla, leer el swap, kexec, los módulos sin una firma válida, las sondas y los programas de BPF que "
+        "pueden leerla esperan a una ventana, también mientras se reinicia el gate",
     "  in use here    {names}": "  en uso aquí    {names}",
     "  hibernation    waits for a window; to let this computer hibernate by itself: sudo arx protect hibernate allow":
         "  hibernación    espera a una ventana; para que este equipo hiberne solo: sudo arx protect hibernate allow",
