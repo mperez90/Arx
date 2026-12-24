@@ -11,11 +11,18 @@ se dice cuando además el destino es raro para ese actor:
   · un nombre que parece generado, o una mala reputación;
   · un destino que estrenó cuando Arx ya había aprendido lo suyo, si ese actor no estrena destinos a menudo.
 
+Y lo contrario: quien vuelve a ese destino cada varias horas, o una vez al día, con un intervalo parecido (0.1.3). Un día no da
+para verlo: el cuaderno recuerda en qué medias horas habló en los diez últimos, y se mira con SLOW_BEATS veces o más en cinco
+días. Con pocas veces el azar también parece un ritmo, así que cuantas menos, más parejo se pide (SLOW_CV: medido con 1500 series
+por caso, las llegadas al azar y las de una persona pasan menos del 1 %, y un latido de 3 h a un día con un jitter del 50 %, todas).
+Un trabajo a su hora que estrena destino es lo de siempre de un programa nuevo: solo por eso no se dice.
+
 Es medio y no actúa ni cuenta en la historia de la cuenta: `egressbook.measure` guarda, de todo lo que persiste, cuándo habría
 pasado la prueba con 6, 12 y 24 horas, para ajustarla con el tráfico real. Lo que `beacon` ya aprendió o aceptó no se repite.
 """
 from __future__ import annotations
 
+import math
 import time
 
 SET_KEY = "egress_lasting"
@@ -25,11 +32,16 @@ BEATS_PER_HOUR = 1                # y de media, al menos un minuto con conexione
 QUARTER_SHARE = 0.5
 MANY_NEW, MANY_USED = 20, 40      # quien estrena tantos en una semana, o habla con tantos (un proxy, un monitor): uno más no es noticia
 NEW_SPAN_S = 7 * 86400
+SLOW_BEATS, SLOW_SPAN = 7, 5 * 48  # veces, y medias horas de la primera a la última
+SLOW_EVERY = 4                    # y entre dos, al menos dos horas: con menos lo ve `beacon` en un día
+SLOW_CV = ((20, 0.55), (12, 0.4), (0, 0.25))      # (con tantos intervalos, lo que pueden variar)
+SLOW_TAIL = 2.5
+CLOCK_CV = 0.1                    # a su hora: un cron, un temporizador
 _state: dict = {"cands": []}
 
 
 def offer(cands: list[dict]) -> None:
-    """Lo que vieron `beacon` y `flowwatch` en su análisis: {who, label, user, uid, dest, ip, port, hours, open_h, literal,
+    """Lo que vieron `beacon` y `flowwatch` en su análisis: {who, label, user, uid, dest, ip, port, hours, slots, open_h, literal,
     learns, knew, beats}. Lo recoge `judge` en el mismo barrido."""
     _state["cands"] += cands
 
@@ -52,6 +64,19 @@ def persistence(hours: dict[int, int], now: float, window: int) -> dict | None:
     return {"cov": round(cov, 2), "beats": beats, "quarter": round(quarter, 2)}
 
 
+def slow(slots: list[int]) -> dict | None:
+    """{every, cv, beats, days} si esas medias horas son las de alguien que vuelve cada varias horas con un intervalo parecido."""
+    beats = [s for i, s in enumerate(slots) if not i or s - slots[i - 1] > 1]        # dos seguidas son una vez
+    if len(beats) < SLOW_BEATS or beats[-1] - beats[0] < SLOW_SPAN:
+        return None
+    gaps = sorted(b - a for a, b in zip(beats, beats[1:]))
+    n, mean, mid = len(gaps), sum(gaps) / len(gaps), gaps[len(gaps) // 2]
+    cv = math.sqrt(sum((g - mean) ** 2 for g in gaps) / n) / mean
+    if mid < SLOW_EVERY or cv > next(top for least, top in SLOW_CV if n >= least) or gaps[int((n - 1) * 0.95)] > SLOW_TAIL * mid:
+        return None
+    return {"every": mid / 2, "cv": round(cv, 2), "beats": len(beats), "days": round((beats[-1] - beats[0]) / 48)}
+
+
 def _merge(cands: list[dict]) -> dict[str, dict]:
     """Un candidato por par: sus direcciones, juntas (una API que rota es un destino)."""
     from arx.modules import egressbook
@@ -60,10 +85,11 @@ def _merge(cands: list[dict]) -> dict[str, dict]:
         k = egressbook.key(c["who"], c["dest"], c["port"])
         e = out.get(k)
         if e is None:
-            out[k] = {**c, "hours": dict(c.get("hours") or {}), "open_h": c.get("open_h") or 0.0}
+            out[k] = {**c, "hours": dict(c.get("hours") or {}), "slots": set(c.get("slots") or ()), "open_h": c.get("open_h") or 0.0}
             continue
         for h, n in (c.get("hours") or {}).items():
             e["hours"][h] = min(60, e["hours"].get(h, 0) + n)
+        e["slots"] |= set(c.get("slots") or ())
         e["open_h"] = max(e["open_h"], c.get("open_h") or 0.0)
         for flag in ("literal", "beaconing", "shared"):
             e[flag] = bool(e.get(flag)) or bool(c.get(flag))
@@ -84,7 +110,8 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
         hours = egressbook.hours(k, c["hours"], now)
         passed = {w: persistence(hours, now, w) or ({"cov": 1.0, "beats": sum(hours.values()), "quarter": 1.0}
                                                     if c["open_h"] >= w else None) for w in WINDOWS}
-        marks = [w for w, got in passed.items() if got]
+        beat = slow(egressbook.slots(k, c["slots"], now))
+        marks = [w for w, got in passed.items() if got] + (["slow"] if beat else [])
         if not marks or c.get("shared"):
             continue
         reasons = []
@@ -99,15 +126,22 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
                 egressbook.newcomers(c["who"], now - NEW_SPAN_S) < MANY_NEW and egressbook.newcomers(c["who"], 0) < MANY_USED:
             reasons.append("new")
         got = passed[WINDOWS[-1]]
+        clock = bool(beat) and beat["cv"] <= CLOCK_CV and reasons == ["new"]
+        slowly = beat if beat and not got and not clock else None
         # lo que ya estaba cuando se empezó a apuntar no es de ahora
         c["knew"] = bool(c.get("knew")) or first <= (since or 0) + 3600
         quiet = known.like(k) or accepted.like(k) or accepted.like(f"{c['who']}|{beacon.ANY}|{c['port']}") or c.get("beaconing")
+        learning = c["learns"]
+        if slowly:       # verlo lleva más que aprender: lo que empezó entonces es de entonces, y lo de su primera vuelta ya estaba
+            c["knew"] = c["knew"] or first <= (since or 0) + 1.5 * slowly["every"] * 3600
+            learning = learning or first < (since or 0) + NEW_SPAN_S
         named = not c.get("literal") or c["knew"]
-        learns = c["learns"] and named and not {"reputation", "generated"} & set(reasons)
-        verdict = "known" if quiet else "short" if not got else "learned" if learns else "told" if reasons else "usual"
-        egressbook.measure("lasting", k, marks, now, why=reasons, verdict=verdict, **(got or passed[marks[-1]]),
+        learns = learning and named and not {"reputation", "generated"} & set(reasons)
+        verdict = "known" if quiet else "clock" if clock and not got else "short" if not (got or slowly) else \
+            "learned" if learns else "told" if reasons else "usual"
+        egressbook.measure("lasting", k, marks, now, why=reasons, verdict=verdict, **(got or beat or passed[marks[-1]]),
                            open_h=round(c["open_h"], 1))
-        if quiet or not got:
+        if quiet or not (got or slowly):
             continue
         if learns:
             learn.append(k)
@@ -120,13 +154,19 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
         shown = c["dest"] if c["dest"] == c["ip"] else f"{c['dest']} ({c['ip']})"
         out.append({
             "sev": "med", "kind": "egress_lasting", "set": SET_KEY, "item": k,
-            "detail": tr("{who} has been talking to {dst}:{port} at every hour of the last {h}: {why}", who=c["label"],
-                         dst=shown, port=c["port"], h=f"{WINDOWS[-1]} h", why="; ".join(why[r] for r in reasons)),
-            "why": tr("something that keeps a channel open day and night, without a rhythm, is how a patient implant works; "
-                      "a new integration, a queue or a replica does it too. If it is yours: arx accept"),
+            "detail": tr("{who} goes back to {dst}:{port} about every {h} h, {n} times in {d} days: {why}", who=c["label"], dst=shown,
+                         port=c["port"], h=f"{slowly['every']:g}", n=slowly["beats"], d=slowly["days"],
+                         why="; ".join(why[r] for r in reasons)) if slowly else
+            tr("{who} has been talking to {dst}:{port} at every hour of the last {h}: {why}", who=c["label"],
+               dst=shown, port=c["port"], h=f"{WINDOWS[-1]} h", why="; ".join(why[r] for r in reasons)),
+            "why": tr("something that asks for orders a few times a day looks like this, and so does the check for updates of a "
+                      "program. If it is yours: arx accept") if slowly else
+            tr("something that keeps a channel open day and night, without a rhythm, is how a patient implant works; "
+               "a new integration, a queue or a replica does it too. If it is yours: arx accept"),
             "target": {"principal": c["who"], "label": c["label"], "shown": f"{c['dest']}:{c['port']}", "destination": c["dest"],
-                       "port": c["port"], "reasons": reasons, "coverage": got["cov"], "beats": got["beats"],
-                       "open_hours": round(c["open_h"], 1),
+                       "port": c["port"], "reasons": reasons, "beats": (got or slowly)["beats"],
+                       **({"every_h": slowly["every"], "days": slowly["days"]} if slowly else
+                          {"coverage": got["cov"], "open_hours": round(c["open_h"], 1)}),
                        **({"user": c["user"], "uid": c["uid"]} if c.get("user") else {})},
             "fp_key": f"egress_lasting|{k}"})
     out = _without_ssh(out, inodes)

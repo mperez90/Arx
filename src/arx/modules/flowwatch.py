@@ -720,7 +720,7 @@ def _opened(f: dict) -> float:
 
 def _offer_lasting(long: list, own: set, eyes, cgroup_path, image_of, owner, now: float, beating: set) -> None:
     """A `lasting`, las conexiones largas: en qué horas mandaron datos y cuánto llevan abiertas, tengan ritmo o no."""
-    from arx.modules import beacon, egress, lasting
+    from arx.modules import beacon, egress, egressbook, lasting
     cands = []
     for key, f in long:
         open_h = (now - _opened(f)) / 3600
@@ -740,7 +740,8 @@ def _offer_lasting(long: list, own: set, eyes, cgroup_path, image_of, owner, now
         k = ("out", f["uid"], None, f["dst"], f["port"])
         cands.append({
             "who": who, "label": label, "user": None if boxed else user, "uid": f["uid"], "dest": beacon._dest_name(f["dst"]),
-            "ip": f["dst"], "port": f["port"], "hours": by_hour, "open_h": open_h, "literal": literal and not boxed,
+            "ip": f["dst"], "port": f["port"], "hours": by_hour,
+            "slots": {m * 60 // egressbook.SLOT_S for m in f["m"]}, "open_h": open_h, "literal": literal and not boxed,
             "beaconing": key in beating, "shared": False, "inode": f.get("inode"),
             "learns": eyes.learns(path) if unit else eyes.learning or (boxed and egress.young(who, now)),
             "knew": eyes.knew(path, f["dst"], f["port"]) if unit else eyes.used(k, f["dst"], f["port"])})

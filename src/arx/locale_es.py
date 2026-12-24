@@ -11346,6 +11346,12 @@ ES = {
     "addresses with no name ({ip})": "direcciones sin nombre ({ip})",
     "{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB":
         "{who} mandó {gb} GB a {dst} en las últimas 24 h; su día más alto era de {top} GB",
+    "{who} goes back to {dst}:{port} about every {h} h, {n} times in {d} days: {why}":
+        "{who} vuelve a {dst}:{port} cada {h} h más o menos, {n} veces en {d} días: {why}",
+    "something that asks for orders a few times a day looks like this, and so does the check for updates of a program. If it is yours: "
+    "arx accept":
+        "algo que pide órdenes unas veces al día es así, y también la comprobación de actualizaciones de un programa. Si es tuyo: arx "
+        "accept",
     "a new tunnel: {what}": "un túnel nuevo: {what}",
     "the tunnel {what} talks to a new machine: {to}": "el túnel {what} habla con una máquina nueva: {to}",
     "it has not connected yet": "aún no se ha conectado",

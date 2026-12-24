@@ -7,6 +7,7 @@ reinicios de Arx:
 
   · `uses`: la primera y la última vez (lo que separa un destino nuevo de uno de siempre);
   · `hours`: en qué horas de los dos últimos días habló (lo lee `lasting`);
+  · `slots`: en qué medias horas de los diez últimos días, un bit por cada una (lo lee `lasting`);
   · `days`: lo enviado por hora en las últimas 24 y el día más alto (lo lee `volume`);
   · `listed`: lo aprendido que ya se dio a revisar (lo lee `secondlook`);
   · `busy`: las conexiones de más que cada actor abría mientras se aprendía (lo lee `sensorcap`);
@@ -22,6 +23,8 @@ FILE = "egress.json"
 SAVE_EVERY_S = 600
 USES_MAX, USES_PER_WHO = 4096, 256
 HOURS_MAX, HOURS_KEEP = 1024, 48
+SLOT_S, SLOTS_KEEP = 1800, 480
+SLOTS_MAX, SLOTS_PER_WHO = 1024, 256
 DAYS_MAX = 1024
 BUSY_MAX, LISTED_MAX = 256, 4096
 MEASURE_MAX, MEASURE_KEEP_S = 256, 60 * 86400
@@ -29,7 +32,7 @@ USE_KEEP_S = 100 * 86400          # más de un trimestre: lo que se hace cada me
 SAID_KEEP_S = 30 * 86400
 _lock = threading.RLock()
 _book: dict = {"loaded": False, "saved": 0.0}
-_PARTS = ("uses", "hours", "days", "busy", "listed", "measure")
+_PARTS = ("uses", "hours", "slots", "days", "busy", "listed", "measure")
 
 
 def _path():
@@ -144,6 +147,44 @@ def hours(k: str, seen: dict, now: float) -> dict[int, int]:
             e.pop(h, None)
         _trim(table, HOURS_MAX, lambda v: max((int(h) for h in v), default=0))
         return {int(h): n for h, n in e.items()}
+
+
+def slots(k: str, seen, now: float) -> list[int]:
+    """Suma a un par las medias horas (absolutas) en que se le ve ahora y devuelve, en orden, las que se recuerdan."""
+    this = int(now // SLOT_S)
+    with _lock:
+        table = part("slots")
+        e = table.get(k)
+        bits = 0
+        if e is not None:
+            try:                               # el bit 0 es la media hora `at`; el 1, la anterior…
+                bits, gone = int(str(e["bits"]), 16), this - int(e["at"])
+                bits = 0 if abs(gone) >= SLOTS_KEEP else bits << gone if gone >= 0 else bits >> -gone
+            except (KeyError, ValueError, TypeError):
+                bits = 0
+        for s in seen:
+            if 0 <= this - s < SLOTS_KEEP:
+                bits |= 1 << (this - s)
+        bits &= (1 << SLOTS_KEEP) - 1
+        if not bits:
+            table.pop(k, None)
+            return []
+        if e is None:
+            mine = [x for x in table if x.startswith(k.split("|", 1)[0] + "|")]
+            if len(mine) >= SLOTS_PER_WHO:     # uno que habla con miles no echa a los de los demás
+                table.pop(min(mine, key=lambda x: _slots_rank(table[x])), None)
+        table[k] = {"at": this, "bits": f"{bits:x}"}
+        _trim(table, SLOTS_MAX, _slots_rank)
+        return [this - i for i in range(SLOTS_KEEP - 1, -1, -1) if bits >> i & 1]
+
+
+def _slots_rank(e: dict) -> tuple:
+    """Lo que antes sale si falta sitio: lo de una o dos veces, y lo más viejo."""
+    try:
+        bits = int(str(e["bits"]), 16)
+        return bits.bit_count() >= 3, int(e["at"]) - ((bits & -bits).bit_length() - 1 if bits else SLOTS_KEEP)
+    except (KeyError, ValueError, TypeError):
+        return False, 0
 
 
 # ── lo que se habría dicho ───────────────────────────────────────────────────
