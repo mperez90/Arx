@@ -159,6 +159,12 @@ an older package, even one that knows nothing about permits, before it is unpack
 .B \-\-check upgrade|remove
 is for the package scripts. Upgrading needs nothing.
 .TP
+.B uninstall
+Take Arx off this server before removing the package: its services and units, configuration, accounts, state, audit
+rules, pinned sets and TPM counter, with the permit of
+.BR "authorize-upgrade \-\-remove" .
+The sealed log is closed and the witness and every channel are told. A package purge runs it first.
+.TP
 .BR "config " [ show " [" \-\-all "] | " keys " | " "get \fIkey\fP" " | " "set \fIkey value\fP" " | " "unset \fIkey\fP" ]
 Every setting from the console, checked against its type and limits. Changing one asks for an account with configure unless the new
 value only hardens; each change goes to the sealed log. What has its own command (model keys, accounts, alerts, AI

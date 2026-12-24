@@ -163,9 +163,12 @@ def _state(ctx: dict) -> str | None:
     if why:
         return why
     files = []
+    # /var y /private/var son lo mismo: se compara la carpeta de verdad (y el nombre: un enlace a la marca no es la marca)
+    mark_at = (os.path.realpath(os.path.dirname(mark)), os.path.basename(mark))
     for d in dirs:
         for root, _subdirs, names in os.walk(d):
-            files += [os.path.join(root, n) for n in names if os.path.join(root, n) != mark]
+            here = os.path.realpath(root)
+            files += [os.path.join(root, n) for n in names if (here, n) != mark_at]
     for f in [*sorted(files, key=_trace_rank), mark]:
         try:
             os.unlink(f)
