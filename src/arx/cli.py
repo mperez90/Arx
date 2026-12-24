@@ -403,6 +403,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         n_acc = len(_acc.load()["accounts"])
         if n_acc:   # rc14: quién gobierna Arx aquí
             print(tr("  accounts       {n} · superadmin {o}  (arx account)", n=n_acc, o=_acc.owner() or "?"))
+            from arx.modules import selfprotect as _sp
+            if (line := _sp.unvouched_text()):
+                print(line)
         else:
             print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
     base = baseline.load()
