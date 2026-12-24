@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import glob
 import gzip
+import contextlib
 import hashlib
 import io
 import lzma
@@ -819,15 +820,19 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
 
 
 def apt_download(pkg: str, version: str, arch: str, want_sha: str, want_size: int, dest: str,
-                 budget: list[int] | None = None, why: list | None = None) -> str | None:
+                 budget: list[int] | None = None, why: list | None = None,
+                 timeout: float | None = None) -> str | None:
     """El .deb de esa versión, bajado por apt (`apt-get download`, con sus fuentes y sus credenciales: Arx no las ve) a un
     directorio temporal que escriben sus métodos como _apt; solo queda en `dest` (una copia de root, hecha desde el
     mismo descriptor con que se comprueba) si su tamaño y su sha256 son los firmados. Con tope de tamaño (el firmado y
     `budget`) y de ritmo (APT_DL_LIMIT_KBPS). `why`: [por qué no], ya pasado por redact (la salida de apt puede llevar
-    una URL con credenciales)."""
+    una URL con credenciales). En el slice de mantenimiento (runcmd, via «maintenance»: ni la memoria ni la CPU del
+    guardián). `timeout`: lo que le queda a la pasada (como mucho APT_DL_TIMEOUT_S)."""
     import shutil
     import subprocess
     import tempfile
+
+    from arx import runcmd
 
     def fail(reason: str) -> None:
         if why is not None:
@@ -853,9 +858,10 @@ def apt_download(pkg: str, version: str, arch: str, want_sha: str, want_size: in
         cmd = [APT_GET, "-q", "-o", f"Acquire::http::Dl-Limit={limit}", "-o", f"Acquire::https::Dl-Limit={limit}",
                "-o", f"APT::Sandbox::User={APT_USER}", "download",
                f"{pkg}={version}" if arch == "all" else f"{pkg}:{arch}={version}"]
+        limit_s = APT_DL_TIMEOUT_S if timeout is None else max(1.0, min(float(timeout), APT_DL_TIMEOUT_S))
         try:
-            r = subprocess.run(cmd, cwd=tmp, capture_output=True, timeout=APT_DL_TIMEOUT_S, stdin=subprocess.DEVNULL,
-                               env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+            r = runcmd.run(cmd, cwd=tmp, capture_output=True, timeout=limit_s, stdin=subprocess.DEVNULL,
+                           env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}, via="maintenance")
         except (OSError, subprocess.SubprocessError) as e:
             return fail(f"apt-get: {type(e).__name__}")
         got = [n for n in os.listdir(tmp) if n.endswith(".deb")]
@@ -874,17 +880,24 @@ def apt_download(pkg: str, version: str, arch: str, want_sha: str, want_size: in
                 budget[0] -= st.st_size
             part = dest + ".part"
             h, n = hashlib.sha256(), 0
-            with open(part, "wb", opener=lambda p, f: os.open(p, f | os.O_EXCL, 0o600)) as out:
-                while chunk := os.read(fd, 1 << 20):
-                    n += len(chunk)
-                    if n > want_size:
-                        break
-                    h.update(chunk)
-                    out.write(chunk)
-            if n != want_size or h.hexdigest() != want_sha:
-                os.unlink(part)
-                return fail("not the signed sha256")
-            os.replace(part, dest)
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(part)                 # el de un corte de antes
+                with open(part, "wb", opener=lambda p, f: os.open(p, f | os.O_EXCL, 0o600)) as out:
+                    while chunk := os.read(fd, 1 << 20):
+                        n += len(chunk)
+                        if n > want_size:
+                            break
+                        h.update(chunk)
+                        out.write(chunk)
+                if n != want_size or h.hexdigest() != want_sha:
+                    os.unlink(part)
+                    return fail("not the signed sha256")
+                os.replace(part, dest)
+            except OSError as e:                    # el disco lleno, un .part que no se deja quitar
+                with contextlib.suppress(OSError):
+                    os.unlink(part)
+                return fail(f"the copy: {e.strerror or e}")
             return dest
         finally:
             os.close(fd)

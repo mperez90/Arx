@@ -217,11 +217,12 @@ RESEAL_S = 86400                # el sello se repite cada día aunque no cambie 
 def _seal_from(obj: dict) -> dict:
     anchors = obj.get("anchors")
     distro = obj.get("distro")
-    revoked = obj.get("revoked")
+    revoked, subs = obj.get("revoked"), obj.get("revoked_subs")
     return {"root": obj.get("root"), "prev": obj.get("prev"),
             "anchors": sorted(a for a in anchors if isinstance(a, str)) if isinstance(anchors, list) else None,
             "distro": sorted(d for d in distro if isinstance(d, str)) if isinstance(distro, list) else None,
-            "revoked": sorted(r for r in revoked if isinstance(r, str)) if isinstance(revoked, list) else None}
+            "revoked": sorted(r for r in revoked if isinstance(r, str)) if isinstance(revoked, list) else None,
+            "revoked_subs": sorted(r for r in subs if isinstance(r, str)) if isinstance(subs, list) else None}
 
 
 def last_seal() -> dict | None:
@@ -369,14 +370,32 @@ def revoked_fprs(store: dict | None = None) -> set[str]:
     return set(store.get("revoked_keys") or {}) | set((last_seal() or {}).get("revoked") or [])
 
 
+def revoked_sub_fprs(store: dict | None = None) -> set[str]:
+    """rev-firmas2: las subllaves de las llaves fijadas que Arx ha visto revocadas (estado y último sello), como
+    revoked_fprs. Nunca se olvidan."""
+    store = load() if store is None else store
+    return set(store.get("revoked_subkeys") or {}) | set((last_seal() or {}).get("revoked_subs") or [])
+
+
 def anchor_certs(store: dict, pinned: set[str] | None = None, revoked: bool = False) -> list:
     """Sin `revoked`, sin las llaves que Arx vio revocadas (revoked_fprs) ni las que lo están: con una llave revocada
-    no se verifica nada nuevo (tampoco lo firmado con una fecha de antes de la revocación). Con él, todas."""
+    no se verifica nada nuevo (tampoco lo firmado con una fecha de antes de la revocación). Con él, todas.
+    rev-firmas2: y una subllave que Arx vio revocada (revoked_sub_fprs) no firma nada, aunque el disco ya no lo diga."""
+    import dataclasses
     certs = _anchor_certs(store, pinned)
     if revoked:
         return certs
-    gone = revoked_fprs(store)
-    return [c for c in certs if c.revoked_at is None and c.fpr not in gone]
+    gone, subs = revoked_fprs(store), revoked_sub_fprs(store)
+    out = []
+    for c in certs:
+        if c.revoked_at is not None or c.fpr in gone:
+            continue
+        if any(s.key.fpr in subs and s.revoked_at is None for s in c.subkeys):
+            c = dataclasses.replace(c, subkeys=[dataclasses.replace(s, revoked_at=0, revoked_soft=False)
+                                                if s.key.fpr in subs and s.revoked_at is None else s
+                                                for s in c.subkeys])
+        out.append(c)
+    return out
 
 
 def _anchor_certs(store: dict, pinned: set[str] | None = None) -> list:
@@ -446,82 +465,26 @@ def _copy_blocks() -> dict:
     return out
 
 
-KEEP_REVOCATIONS_MAX = 16      # rev-firmas (H1): revocaciones por llave (y por subllave) que la copia conserva
-KEEP_UIDS_MAX = 8              # y la autofirma más nueva de cada identidad, de tantas
-
-
-def _preserved() -> bytes:
-    """rev-firmas (H1): de la copia de Arx, lo que no puede perderse aunque el disco ya no lo traiga: por llave, su
-    primaria, sus revocaciones, la autofirma más nueva de cada identidad (y la directa) y, de cada subllave con alguna
-    revocación, la subllave, su unión más nueva y sus revocaciones. Con tope. La copia nunca retrocede: root quita una
-    revocación del llavero del disco y Arx la sigue teniendo."""
-    from arx import openpgp, pgpkeys
+def _preserved(want: set | None = None) -> bytes:
+    """rev-firmas (H1) y rev-firmas2: de la copia de Arx, lo que no puede perderse aunque el disco ya no lo traiga: por
+    llave, solo lo que verifica contra su primaria y decide (openpgp.decisive: la revocación, la autofirma más nueva de
+    cada identidad y la directa; de cada subllave revocada, la subllave, su unión y su revocación). Lo que alguien añada
+    sin la llave privada no verifica: ni entra ni desaloja nada. La copia nunca retrocede."""
+    from arx import openpgp
     try:
         with open(config.state_dir() / "pkgseal-keys.gpg", "rb") as fh:
             data = fh.read(openpgp.MAX_KEYRING + 1)
     except OSError:
         return b""
-    keys: dict = {}
-    cur = uid = sub = None
-    try:
-        for tag, body, raw in pgpkeys.raw_packets(data):
-            if tag == 6:
-                try:
-                    fpr = openpgp._pubkey(body, strict=False).fpr
-                except openpgp.Error:
-                    cur = None
-                    continue
-                cur = keys.setdefault(fpr, {"primary": raw, "revs": {}, "uids": {}, "direct": None, "subs": {}})
-                uid = sub = None
-            elif cur is None:
-                continue
-            elif tag in (13, 17):
-                uid, sub = raw, None
-            elif tag == 14:
-                uid, sub = None, raw
-            elif tag == 2:
-                try:
-                    sig = openpgp.parse_signature(body)
-                except openpgp.Error:
-                    continue
-                when = sig.created or 0
-                if sig.type == 0x20:
-                    cur["revs"][raw] = when
-                elif sig.type in (0x18, 0x28) and sub is not None:
-                    st = cur["subs"].setdefault(sub, {"bind": None, "revs": {}})
-                    if sig.type == 0x28:
-                        st["revs"][raw] = when
-                    elif st["bind"] is None or when >= st["bind"][0]:
-                        st["bind"] = (when, raw)
-                elif 0x10 <= sig.type <= 0x13 and uid is not None:
-                    if uid not in cur["uids"] or when >= cur["uids"][uid][0]:
-                        cur["uids"][uid] = (when, raw)
-                elif sig.type == 0x1F and (cur["direct"] is None or when >= cur["direct"][0]):
-                    cur["direct"] = (when, raw)
-    except (pgpkeys.PGPError, IndexError):
-        pass
-
-    def newest(d: dict) -> list:
-        return [r for r, _w in sorted(d.items(), key=lambda kv: kv[1])[-KEEP_REVOCATIONS_MAX:]]
-    out = []
-    for k in keys.values():
-        out.append(k["primary"])
-        out += newest(k["revs"])
-        if k["direct"]:
-            out.append(k["direct"][1])
-        for u, (_w, sig) in sorted(k["uids"].items(), key=lambda kv: kv[1][0])[-KEEP_UIDS_MAX:]:
-            out += [u, sig]
-        for sb, st in k["subs"].items():
-            if st["revs"]:
-                out += [sb] + ([st["bind"][1]] if st["bind"] else []) + newest(st["revs"])
-    return b"".join(out)
+    return openpgp.decisive(data[:openpgp.MAX_KEYRING], want)
 
 
-def _keep_keys(files: list[str], extra: list[bytes] | None = None) -> None:
+def _keep_keys(files: list[str], extra: list[bytes] | None = None, want: set | None = None) -> None:
     """Copia de los llaveros fijados (binarios, concatenados) en el estado de Arx: si root borra o cambia uno, Arx sigue
     pudiendo comprobar con la llave que fijó. `extra`: llaves que no están en ningún fichero (las de la base de rpm).
-    rev-firmas (H1): con lo que la copia de antes no puede perder (_preserved: las revocaciones, la autofirma más
-    nueva)."""
+    rev-firmas (H1): con lo que la copia de antes no puede perder (_preserved), DELANTE; rev-firmas2: cada llavero del
+    disco, normalizado antes de entrar (solo los grupos de `want`, paquetes enteros: uno cortado al final no se traga lo
+    de detrás) y la copia entera, hasta MAX_KEYRING (lo que no cabe del disco se queda fuera, nunca lo conservado)."""
     from arx import openpgp
     blobs = []
     for f in files:
@@ -535,9 +498,11 @@ def _keep_keys(files: list[str], extra: list[bytes] | None = None) -> None:
     blobs += [b for b in extra or [] if b]
     if blobs:
         p = config.state_dir() / "pkgseal-keys.gpg"
-        kept = _preserved()
-        data = b"".join(blobs)
-        data += kept if kept and kept not in data else b""
+        kept = _preserved(want)
+        data = kept
+        for b in blobs:
+            norm = openpgp.normalized(b, want, limit=openpgp.MAX_KEYRING - len(data))
+            data += norm
         digest = hashlib.sha256(data).hexdigest()
         try:   # lo mismo que ya hay: ni se reescribe (cada pasada lo cambiaba de inodo y el gate tenía que mirarlo)
             with open(p, "rb") as fh:
@@ -1003,9 +968,9 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         # la copia de las llaves, DESPUÉS del sello en el registro: una copia sin sello es rastro de un sello borrado
         # (bound la da por manipulada). Escrita antes, una primera pasada cortada (el guardián reiniciado al poner la
         # autoprotección, una actualización) dejaba la copia sin sello y el guardián siguiente daba el crítico
-        keep_first = (files_now, extra)
+        keep_first = (files_now, extra, set(anchors))
     else:
-        _keep_keys(files_now, extra)
+        _keep_keys(files_now, extra, set(anchors))
     store["untrusted_keys"] = untrusted
     store["anchors"] = anchors
     if _backend() == "rpm":
@@ -1087,6 +1052,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     _snap_certs[0] = certs
     _snap_left[0] = SNAPSHOT_PER_RUN
     _apt_left[0] = APT_PER_RUN
+    _apt_until[0] = time.monotonic() + APT_PASS_MAX_S
     _apt_ok[0] = status_path is None and STATUS == _REAL_STATUS and download
     _nodeb.clear()
     wanted = {(inst[k]["name"], inst[k]["arch"], inst[k]["version"]) for k in todo}
@@ -1222,9 +1188,11 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     old_root = before.get("root") if state != "tampered" else None
     sealed_distro = sorted((store.get("distro") or {}).get("sealed") or [])
     sealed_revoked = sorted(store.get("revoked_keys") or {})
+    sealed_subs = sorted(store.get("revoked_subkeys") or {})
     if store["root"] != old_root or first or now - (store.get("sealed_at") or 0) >= RESEAL_S \
             or (last_seal() or {}).get("distro") != sealed_distro \
-            or sorted((last_seal() or {}).get("revoked") or []) != sealed_revoked:
+            or sorted((last_seal() or {}).get("revoked") or []) != sealed_revoked \
+            or sorted((last_seal() or {}).get("revoked_subs") or []) != sealed_subs:
         # C2: primero el registro (con la raíz nueva, la de antes y las huellas fijadas), después el fichero: un corte
         # entre los dos deja un fichero con la raíz anterior, que el registro también nombra
         store["sealed_at"] = int(now)
@@ -1234,6 +1202,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         from arx.modules import response
         entry = {"kind": "pkg_manifest_sealed", "sev": "info", "root": store["root"], "prev": old_root,
                  "anchors": sorted(anchors), "distro": sealed_distro, "revoked": sealed_revoked,
+                 "revoked_subs": sealed_subs,
                  "packages": len(pkgs),
                  "signed": sum(1 for r in pkgs.values() if r.get("lvl") == "signed"),
                  "fp_key": "pkg_manifest_sealed",
@@ -1288,6 +1257,16 @@ def _revocations(store: dict, anchors: dict, now: float) -> None:
             have[fpr] = {**info, "removed": True}
     if have:
         store["revoked_keys"] = have
+    subs = dict(store.get("revoked_subkeys") or {})   # rev-firmas2: las subllaves revocadas, igual
+    for c in every:
+        for sk in c.subkeys:
+            if sk.revoked_at is not None and sk.key.fpr not in subs:
+                subs[sk.key.fpr] = {"key": c.fpr, "since": int(now), "at": int(sk.revoked_at),
+                                    "soft": bool(sk.revoked_soft)}
+    for fpr in (last_seal() or {}).get("revoked_subs") or []:
+        subs.setdefault(fpr, {"since": int(now), "from": "seal"})
+    if subs:
+        store["revoked_subkeys"] = subs
 
 
 def waiting_lines(store: dict | None = None) -> list[str]:
@@ -1464,7 +1443,7 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
     left = [budget[1]]
     tries = [lambda r, dest: aptchain.download(aptchain.release_urls(r["release"]), r["filename"], r["sha256"],
                                                r["size"], dest, left)]
-    if _apt_left[0] > 0 and _may_spawn():
+    if _apt_left[0] > 0 and time.monotonic() < _apt_until[0] and _may_spawn():
         # lo que el espejo no da (un repositorio con credenciales, como ESM): que lo baje apt, que es su dueño
         tries.append(lambda r, dest: _apt_once(s, r, dest, left))
     for attempt in tries:
@@ -1504,6 +1483,8 @@ def previous_file(pkg: str, path: str) -> tuple[str, str] | None:
 
 APT_PER_RUN = 8                 # paquetes por pasada que se piden a apt (`apt-get download`) cuando el espejo no los da
 _apt_left = [APT_PER_RUN]
+APT_PASS_MAX_S = 900.0          # rev-firmas2: y en total, como mucho esto por pasada (un espejo lento no la alarga una hora)
+_apt_until = [0.0]
 _nodeb: dict = {}               # paquete → por qué no se pudo tener su .deb (ya pasado por redact), para el estado
 
 
@@ -1523,7 +1504,8 @@ def _apt_once(s: dict, r: dict, dest: str, left: list[int]) -> str | None:
     from arx.modules import aptchain
     _apt_left[0] -= 1
     why: list = []
-    got = aptchain.apt_download(s["name"], s["version"], s["arch"], r["sha256"], r["size"], dest, left, why)
+    got = aptchain.apt_download(s["name"], s["version"], s["arch"], r["sha256"], r["size"], dest, left, why,
+                                timeout=_apt_until[0] - time.monotonic())
     if not got:
         _nodeb[s["name"]] = why[0] if why else "?"
     return got
@@ -1955,11 +1937,18 @@ def findings(known=None) -> list[dict]:
                               "the repository signed with the new key"),
                     "target": {"key": fpr, "files": files}, "fp_key": f"pkg_key_revoked|{fpr}"})
     for prefix, u in sorted((store.get("indexes_unsupported") or {}).items()):
-        why = str(u.get("why") or "?")
-        item = f"index|{prefix}|{why}"
-        if item in known or not isinstance(u, dict):
+        if not isinstance(u, dict):
             continue
+        why = str(u.get("why") or "?")
         names = sorted({str(k[0]) for k in u.get("pkgs") or [] if k})
+        # rev-firmas2: lo aceptado vale para los paquetes que se enseñaron al aceptarlo; uno que no estaba (y que ese
+        # índice, sin comprobar, dice servir: no sale entre los paquetes sin verificar) vuelve a avisar
+        head = f"index|{prefix}|{why}|"
+        covered = {n for k in known if isinstance(k, str) and k.startswith(head) for n in k[len(head):].split(",")}
+        if names and set(names) <= covered or not names and any(isinstance(k, str) and k.startswith(head)
+                                                                 for k in known):
+            continue
+        item = head + ",".join(names)
         what = tr("OpenPGP v3 signatures") if why == "v3" else \
             tr("signatures with {h}", h=why.partition(":")[2]) if why.startswith("hash:") else \
             tr("{a} signatures", a=why.partition(":")[2]) if why.startswith("algo:") else why

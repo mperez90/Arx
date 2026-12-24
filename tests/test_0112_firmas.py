@@ -495,6 +495,16 @@ class KubeletUpgrade(unittest.TestCase):
         self.assertEqual(self.watch(marks, {3: other}), [])
         self.assertEqual(self.looked, ["kubelet"], "sin kubelet, se mira al recalcular, no cada segundo")
 
+    def test_the_first_install_of_kubelet(self):
+        """rev-firmas2: kubelet que se instala (no estaba): su primera versión, sellada en cuanto dpkg termina."""
+        marks, gen = {"kubelet": None}, ["g1"]
+
+        def installed():
+            marks["kubelet"] = ["kubelet", 1, 1, 1]
+            gen[0] = "g2"
+        self.assertEqual(self.watch(marks, {3: installed}, gen=gen), [("seal", False)])
+        self.assertEqual(self.looked, ["kubelet", "kubelet"])
+
     def test_with_tpm_kubelet_too(self):
         marks = {"systemd": ["systemd", 1, 1, 1], "kubelet": ["kubelet", 1, 1, 1]}
 

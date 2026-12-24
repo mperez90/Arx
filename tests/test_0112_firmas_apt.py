@@ -101,6 +101,26 @@ class AnIndexInAFormatArxDoesNotAccept(unittest.TestCase):
         self.assertTrue(any("http://k8s.test.invalid/deb stable" in ln for ln in pkgseal.waiting_lines()))
         self.assertNotIn(f["item"], {g["item"] for g in pkgseal.findings(known={f["item"]})})   # aceptado: calla
 
+    def test_what_was_accepted_covers_the_packages_shown(self):
+        """rev-firmas2: lo aceptado vale para los paquetes que se enseñaron; uno nuevo de ese índice vuelve a avisar."""
+        self.k8s_index(v3(KeyRSA(), b"Origin: k8s\n"))
+        self.r.update()
+        item = next(f["item"] for f in pkgseal.findings(known=()) if f["kind"] == "pkg_index_unsupported")
+        self.assertTrue(item.endswith("|kubelet"))
+        store = pkgseal.load()
+        u = store["indexes_unsupported"][self.prefix]
+        u["pkgs"] = list(u["pkgs"]) + [["kubeadm", "amd64", "1.31.0-1.1"]]
+        with mock.patch.object(pkgseal, "load", lambda: store):
+            again = [f for f in pkgseal.findings(known={item}) if f["kind"] == "pkg_index_unsupported"]
+            self.assertEqual(len(again), 1)
+            self.assertIn("kubeadm", again[0]["detail"])
+            self.assertEqual(again[0]["item"], item.rpartition("|")[0] + "|kubeadm,kubelet")
+            self.assertEqual([f for f in pkgseal.findings(known={item, again[0]["item"]})
+                              if f["kind"] == "pkg_index_unsupported"], [])
+            u["pkgs"] = [["kubelet", "amd64", "1.31.0-1.1"]]
+            self.assertEqual([f for f in pkgseal.findings(known={again[0]["item"]})
+                              if f["kind"] == "pkg_index_unsupported"], [], "uno menos: sigue aceptado")
+
     def test_not_the_misleading_pending_after_a_day(self):
         self.k8s_index(v3(KeyRSA(), b"Origin: k8s\n"))
         self.r.update()
@@ -143,13 +163,15 @@ class DownloadedByApt(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def apt(self, content=None, rc=0, stderr=b""):
+        from arx import runcmd
+
         def run(cmd, cwd=None, **kw):
             self.calls.append((cmd, cwd, kw))
             if content is not None:
                 with open(os.path.join(cwd, "libfoo_1.0+esm1_amd64.deb"), "wb") as f:
                     f.write(content)
             return subprocess.CompletedProcess(cmd, rc, b"", stderr)
-        return mock.patch.object(subprocess, "run", run)
+        return mock.patch.object(runcmd, "run", run)
 
     def test_the_signed_deb(self):
         with self.apt(self.deb):
@@ -166,6 +188,33 @@ class DownloadedByApt(unittest.TestCase):
         self.assertEqual(os.path.dirname(cwd), self.d)
         self.assertEqual(kw["env"].get("LC_ALL"), "C")
         self.assertNotIn("install", cmd)
+        self.assertEqual(kw["via"], "maintenance", "en el slice de mantenimiento, no con la memoria del guardián")
+        self.assertEqual(kw["timeout"], aptchain.APT_DL_TIMEOUT_S)
+
+    def test_what_is_left_of_the_pass(self):
+        with self.apt(self.deb):
+            aptchain.apt_download("libfoo", "1.0+esm1", "amd64", self.sha, len(self.deb), self.dest, timeout=42.0)
+            aptchain.apt_download("libfoo", "1.0+esm1", "amd64", self.sha, len(self.deb), self.dest, timeout=-3)
+            aptchain.apt_download("libfoo", "1.0+esm1", "amd64", self.sha, len(self.deb), self.dest, timeout=10 ** 6)
+        self.assertEqual([c[2]["timeout"] for c in self.calls], [42.0, 1.0, aptchain.APT_DL_TIMEOUT_S])
+
+    def test_a_part_left_by_a_cut_and_a_full_disk(self):
+        with open(self.dest + ".part", "wb") as f:
+            f.write(b"de antes")
+        with self.apt(self.deb):
+            self.assertEqual(aptchain.apt_download("libfoo", "1.0+esm1", "amd64", self.sha, len(self.deb), self.dest),
+                             self.dest)
+        why = []
+        real = os.open
+
+        def full(path, flags, *a, **k):
+            if str(path).endswith(".part"):
+                raise OSError(28, "No space left on device")
+            return real(path, flags, *a, **k)
+        with self.apt(self.deb), mock.patch.object(aptchain.os, "open", full):
+            self.assertIsNone(aptchain.apt_download("libfoo", "1.0+esm1", "amd64", self.sha, len(self.deb),
+                                                    self.dest + "2", why=why))
+        self.assertEqual(why, ["the copy: No space left on device"])
 
     def test_an_arch_all_package(self):
         with self.apt(self.deb):
@@ -194,7 +243,8 @@ class DownloadedByApt(unittest.TestCase):
             os.symlink(target, os.path.join(cwd, "libfoo_1.0+esm1_amd64.deb"))
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
         why = []
-        with mock.patch.object(subprocess, "run", run):
+        from arx import runcmd
+        with mock.patch.object(runcmd, "run", run):
             self.assertIsNone(aptchain.apt_download("libfoo", "1.0+esm1", "amd64", self.sha, len(self.deb),
                                                     self.dest, why=why))
         self.assertTrue(why[0].startswith("the .deb"))
@@ -237,11 +287,12 @@ class APackageFromBeforeArx(unittest.TestCase):
         self.deb = make_deb("openssh-server", "1:9.2p1-2", "amd64", SSHD)
         self.r.publish(self.deb, "openssh-server", "1:9.2p1-2", "amd64", cache=False)
         self.r.install(self.deb, "openssh-server", "1:9.2p1-2", "amd64")
-        self.asked = []
+        self.asked, self.timeouts = [], []
 
     def update(self, give):
-        def apt(pkg, version, arch, sha, size, dest, budget=None, why=None):
+        def apt(pkg, version, arch, sha, size, dest, budget=None, why=None, timeout=None):
             self.asked.append(pkg)
+            self.timeouts.append(timeout)
             if give:
                 with open(dest, "wb") as f:
                     f.write(self.deb)
@@ -277,6 +328,15 @@ class APackageFromBeforeArx(unittest.TestCase):
         with mock.patch.object(pkgseal, "APT_PER_RUN", 0):
             self.update(give=True)
         self.assertEqual(self.asked, [])
+
+    def test_and_for_so_long_a_pass(self):
+        """rev-firmas2: un espejo lento no alarga la pasada: como mucho APT_PASS_MAX_S en total, y a cada llamada, lo
+        que le queda."""
+        with mock.patch.object(pkgseal, "APT_PASS_MAX_S", -1.0):
+            self.update(give=True)
+        self.assertEqual(self.asked, [])
+        self.update(give=True)
+        self.assertTrue(self.timeouts and 0 < self.timeouts[0] <= pkgseal.APT_PASS_MAX_S)
 
     def test_only_where_it_may(self):
         """El gate no lanza procesos; ni con el dpkg de otro árbol, ni sin bajar."""

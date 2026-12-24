@@ -12577,8 +12577,8 @@ def guardian_tpm_watch(stop=None, sleep=time.sleep, tpm: bool = True) -> None:
     ejecutables o la base de dpkg), el gate recibe lo que diría apt de ellos y rehace su lista (tpm_refresh), sin esperar
     al barrido ni a pkgseal; con las listas quietas TPM_SETTLE_S, otra vez (lo que dejó la transacción). pkgseal lo sella
     después, en su hilo, cuando dpkg termina. Lo espera `arx protect tpm-sync`, que corre al terminar cada operación de
-    dpkg. Lo mismo con los de WATCH_PKGS que hay instalados: su versión nueva, sellada en cuanto dpkg termina. `tpm`:
-    sin TPM, solo eso (nada que decir al gate)."""
+    dpkg. Lo mismo con los de WATCH_PKGS: su versión nueva (o la primera, al instalarse), sellada en cuanto dpkg
+    termina. `tpm`: sin TPM, solo eso (nada que decir al gate)."""
     from arx.modules import pkgdb, provenance, tpmusers
     last, pkgs, pkgs_at, seen, settle, sealer, gate = None, [], -1e9, None, None, None, None
     watched: dict = {}   # las marcas de WATCH_PKGS: solo se miran cuando cambia la base de dpkg, no cada segundo
@@ -12587,7 +12587,7 @@ def guardian_tpm_watch(stop=None, sleep=time.sleep, tpm: bool = True) -> None:
             now_seen = (tpmusers.exe_stats() if tpm else None, pkgdb.generation())
             if now_seen != seen or time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
                 owners = tpmusers.owner_pkgs() if tpm else []
-                watched = {p: m for p in WATCH_PKGS if p not in owners and (m := provenance._pkg_mark(p)) is not None}
+                watched = {p: provenance._pkg_mark(p) for p in WATCH_PKGS if p not in owners}   # None: no instalado
                 pkgs = owners + list(watched)
                 pkgs_at, seen = time.monotonic(), now_seen
             marks = {p: watched[p] if p in watched else provenance._pkg_mark(p) for p in pkgs}

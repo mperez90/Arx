@@ -1206,9 +1206,22 @@ def _real_kubelet(pid: str, proc: str) -> bool:
 _kubelet_stale: dict = {}   # pid → (versión anterior, ruta): un kubelet que corre con su binario ya sustituido
 
 
+def _kubelet_ident(pid: str, proc: str) -> tuple:
+    """(pid, comienzo, inodo del ejecutable): el mismo proceso con el mismo binario (un pid reutilizado es otro)."""
+    stat_line = _read(f"{proc}/{pid}/stat") or ""
+    fields = stat_line.rpartition(")")[2].split()
+    start = fields[19] if len(fields) > 19 else None
+    try:
+        ino = os.stat(f"{proc}/{pid}/exe").st_ino
+    except OSError:
+        ino = None
+    return str(pid), start, ino
+
+
 def _stale_kubelet(pid: str, proc: str, path: str) -> str | None:
     """La versión anterior de kubelet si `pid` corre el binario de esa versión (verificada contra la firma) que ya se
-    sustituyó; None si no lo es o no se puede saber."""
+    sustituyó; None si no lo es o no se puede saber. rev-firmas2: el md5 del binario (decenas de MB), una vez por
+    proceso, binario y md5 sellado de la versión anterior; no en cada vuelta."""
     from arx.modules import pkgseal
     try:
         prev = pkgseal.previous_file("kubelet", path)
@@ -1216,7 +1229,10 @@ def _stale_kubelet(pid: str, proc: str, path: str) -> str | None:
         prev = None
     if prev is None or not _root_only(os.path.dirname(path) or "/"):
         return None
-    if _file_digest(f"{proc}/{pid}/exe", "md5") != prev[0]:   # /proc/<pid>/exe abre el fichero que ya no está
+    key = ("seen", _kubelet_ident(pid, proc), prev[0])
+    if key not in _kubelet_stale:   # /proc/<pid>/exe abre el fichero que ya no está
+        _kubelet_stale[key] = _file_digest(f"{proc}/{pid}/exe", "md5") == prev[0]
+    if not _kubelet_stale[key]:
         return None
     _kubelet_stale[str(pid)] = (prev[1], path)
     return prev[1]
@@ -1240,11 +1256,12 @@ def check_kubelet(proc: str = "/proc") -> None:
         if status.get("Uid") != "0" or cg != "/system.slice/kubelet.service":
             continue
         path = exe[:-len(" (deleted)")]
+        ident = _kubelet_ident(pid, proc)
+        if _kubelet_stale.get(("told", ident)):
+            continue   # ya dicho: ni se vuelve a mirar
         prev = _stale_kubelet(pid, proc, path) or "?"
-        key = f"kubelet_stale|{pid}"
-        if _kubelet_stale.get(("told", key)):
-            continue
-        _kubelet_stale[("told", key)] = True
+        key = f"kubelet_stale|{pid}|{ident[1] or 0}"
+        _kubelet_stale[("told", ident)] = True
         _queue({"sev": "med", "kind": "kubelet_stale", "item": key,
                 "detail": tr("kubelet (pid {pid}) still runs the program of its previous version ({prev}), replaced "
                              "by the update: restart it so it runs the installed one", pid=pid, prev=prev),
