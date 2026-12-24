@@ -226,10 +226,9 @@ for line in open('/var/lib/arx/incidents.jsonl'):
     except ValueError:
         continue
     if e.get('sev') == 'crit':
-        print(e.get('kind'), '·', str(e.get('detail'))[:160])" 2>/dev/null)
-        check "el registro de incidentes se puede leer y tiene algo" test -s /var/lib/arx/incidents.jsonl
-        # testigo: el registro de incidentes está y no está vacío (la comprobación de arriba)
-        check "ningún crítico" test -z "$CRIT"
+        print(e.get('kind'), '·', str(e.get('detail'))[:160])" 2>/dev/null); READ=$?
+        # testigo: el registro se leyó y tiene entradas (la lista sale de él; vacía, solo si ninguna es crítica)
+        check "ningún crítico" bash -c '[ "$1" = 0 ] && [ -s /var/lib/arx/incidents.jsonl ] && [ -z "$2" ]' _ "$READ" "$CRIT"
         [ -n "$CRIT" ] && sed 's/^/      · /' <<<"$CRIT"
         if [ "$NOGUARD" = 1 ]; then
             # sin guardián nadie pasa al gate los secretos de los códigos: protect on y protect status lo dicen
