@@ -265,10 +265,11 @@ def _evict(minute: int) -> None:
     for k in _series:
         by.setdefault((k[0], egress.owner_uid(k[1]) if k[0] == "out" else k[1]), []).append(k)
     left = EVICT_BATCH
+    # lo que le queda a cada uno, si lo tiene: su parte de lo que habrá tras la tanda. Quien tiene menos no pierde nada; con
+    # uno solo ocupándolo casi todo, todo sale de él; y con muchos a partes iguales, entre todos dan la tanda entera
+    part = (KEYS_MAX - EVICT_BATCH) // max(2, len(by))
     for keys in sorted(by.values(), key=len, reverse=True):
-        # como mucho, hasta dejar a quien más tiene con su parte: con uno solo ocupándolo casi todo, todo sale de él
-        spare = max(1, len(keys) - KEYS_MAX // max(2, len(by)))
-        for k in sorted(keys, key=rank)[:min(left, spare)]:
+        for k in sorted(keys, key=rank)[:max(0, min(left, len(keys) - part))]:
             _series.pop(k, None)
             left -= 1
         if left <= 0:
