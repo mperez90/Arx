@@ -2700,7 +2700,9 @@ def cover_lines(c: dict, marks: int = 0) -> list[str]:
     out = []
     kernel = [t for t in (c.get("kernel_roots") or [])]
     if c.get("kernel") and kernel:
-        out.append(tr("  root zones     in the kernel, by their folder: {z}", z=", ".join(printable(t) for t in kernel)))
+        out.append(tr("  root zones     in the kernel, by their folder: {z}", z=", ".join(printable(t) for t in kernel))
+                   + (" · " + tr("it looks {n} folders up; a program deeper than that counts as inside, and it is said",
+                                 n=c["levels"]) if c.get("levels") else ""))
     rest = [t for t in (c.get("tops") or []) if t not in kernel]
     if rest or not c:
         out.append(tr("  directories    {n} marked one by one (at most {cap})", n=c.get("marks", marks),
@@ -3196,6 +3198,7 @@ def _save_status(g: Gate) -> None:
             "silenced": vitals.silenced_status(5),
             # zonas: /tmp y /var/tmp de la raíz (y las añadidas), en el núcleo por su carpeta o por marcas de fanotify
             "cover": {"kernel": bool(g.bpf is not None and getattr(g.bpf, "walking", False)),
+                      "levels": int(getattr(g.bpf, "walk_depth", 0) or 0) if g.bpf is not None else 0,
                       "kernel_roots": sorted(getattr(g.bpf, "roots", None) or {}) if g.bpf is not None else [],
                       "kernel_out": dict(getattr(g, "bpf_roots_out", None) or {}), "tops": list(g.tops),
                       "marks": g.dir_marks, "cap": g.dir_cap(), "unlimited": bool(getattr(g, "unlimited", False)),

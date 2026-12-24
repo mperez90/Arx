@@ -586,6 +586,19 @@ class Marks(unittest.TestCase):
             self.assertEqual(total, 8)                                 # todos, aunque no se marquen
             self.assertEqual(sum(owners.values()), 6)                  # de quién es cada uno (las raíces no)
 
+    def test_a_folder_deeper_than_what_the_kernel_climbs_has_its_mark_too(self):
+        """Las marcas no dependen de que el núcleo decida la zona: el que está más hondo de lo que sube el núcleo (que lo
+        cuenta como dentro, y lo dice) tiene además la suya."""
+        with tempfile.TemporaryDirectory() as a:
+            deep = os.path.join(a, *("d" for _ in range(bpflsm.ZONE_DEPTH + 8)))
+            os.makedirs(deep)
+            g = gate_with(FakeLibc(), [a])
+            g.bpf = mock.Mock(walking=True, walk_depth=bpflsm.ZONE_DEPTH, roots={a: b""})
+            asked = []
+            g._mark = lambda flags, mask, path: asked.append(path) or True
+            self.assertEqual(g._walk_dirs(), bpflsm.ZONE_DEPTH + 9)
+            self.assertIn(deep, asked)
+
     def test_moved_out_is_unmarked_and_the_cap_is_said(self):
         libc = FakeLibc()
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as home:
@@ -715,6 +728,8 @@ class Cover(unittest.TestCase):
              "cap": 20000}
         self.assertIn("en el núcleo", gate.cover_short(k))
         self.assertEqual(len(gate.cover_lines(k)), 1)
+        self.assertNotIn("hacia arriba", gate.cover_lines(k)[0])       # (el estado de un gate que no lo decía)
+        self.assertIn("mira 512 carpetas hacia arriba", gate.cover_lines({**k, "levels": 512})[0])
         f = {"kernel": False, "kernel_roots": [], "tops": ["/tmp", "/var/tmp"], "marks": 30, "cap": 4000,
              "capped": {"seen": 9000, "uid": 0, "n": 8000}}
         self.assertIn("30 de como mucho 4000", gate.cover_short(f))

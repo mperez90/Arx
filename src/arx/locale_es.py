@@ -4044,6 +4044,8 @@ ES = {
         '  directorios    {n} marcados uno a uno',
     '  directories    {n} marked one by one (at most {cap})':
         '  directorios    {n} marcados uno a uno (como mucho {cap})',
+    "it looks {n} folders up; a program deeper than that counts as inside, and it is said":
+        "mira {n} carpetas hacia arriba; un programa más hondo cuenta como dentro, y se dice",
     '  root zones     in the kernel, by their folder: {z}':
         '  zonas raíz     en el núcleo, por su carpeta: {z}',
     '  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}':
