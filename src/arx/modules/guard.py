@@ -3307,11 +3307,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     enforce = telegram.effective_enforce(enforce)  # lo último que dijo el dueño desde el chat
     sens = sensors.available()
     audit_st = sensors.audit_status() if sens.get("auditd") else None
-    dead_audit = audit_st in ("unreachable", "no-daemon")
+    dead_audit = audit_st in ("unreachable", "no-daemon", "off")
     if dead_audit:  # instalado no es activo: en un LXC sin privilegios el banner decía «auditd» sin un evento
         sens["auditd"] = False
     # solo si el núcleo no deja: sin daemon todavía (arranca después que Arx) las reglas se ponen cuando aparezca
-    sensors._audit_watch["disabled"] = audit_st == "unreachable"
+    sensors._audit_watch["disabled"] = not sensors.audit_watch_applies(audit_st)
     active = [k for k, v in sens.items() if v] or [tr("base collectors (/proc)")]
     _quietly(lambda: sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])]), None)
     chans = notify.channels(cfg)
@@ -3323,7 +3323,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  learning: the unequivocal (an intrusion, ransomware, a reverse shell, brute force…) is contained "
                  "from now on; what depends on this server's normal waits for the baseline, which seals itself when "
                  "mature"))
-    if dead_audit:
+    if audit_st == "off":
+        print(tr("  ⚠ the kernel's audit is off now (auditd did not start?): Arx says why and, if it was its own "
+                 "rules, starts it again"))
+    elif dead_audit:
         print(tr("  ⚠ auditd is installed but cannot reach the kernel's audit (an unprivileged container?): "
                  "see arx doctor"))
     print(tr("  alerts: {v}  ·  LLM: only on new findings (max {llm_daily_budget}/day)",

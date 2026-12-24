@@ -483,6 +483,19 @@ class AtBoot(unittest.TestCase):
         self.assertTrue(f[0]["target"]["ours"])
         self.assertEqual(self.started, ["audit-rules.service", "auditd.service"])
 
+    def test_audit_off_after_a_failed_boot_is_watched_not_taken_for_a_container(self):
+        """Tras el arranque fallido, `auditctl -s` dice enabled 0: eso no es un LXC sin privilegios (unreachable),
+        y el guardián tiene que seguir vigilando para decirlo y reponerlo."""
+        with mock.patch.object(sensors.runcmd, "tool", lambda name: f"/sbin/{name}"), \
+                mock.patch.object(sensors, "_is_root", lambda: True), \
+                mock.patch.object(sensors.runcmd, "run", lambda argv, **k: SimpleNamespace(
+                    returncode=0, stdout="enabled 0\nfailure 1\npid 0\n")):
+            st = sensors.audit_status()
+        self.assertEqual(st, "off")
+        self.assertTrue(sensors.audit_watch_applies(st))
+        self.assertTrue(sensors.audit_watch_applies("no-daemon"))
+        self.assertFalse(sensors.audit_watch_applies("unreachable"))
+
     def test_the_check_after_boot_does_not_wait_to_have_seen_auditd_running(self):
         w = {"ident": None, "checked": None, "down_n": 0, "down_since": None, "seen": False, "disabled": False,
              "kernel_at": None}
