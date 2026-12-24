@@ -1294,21 +1294,21 @@ OWN_NAME_SLICES = ("system.slice", "arx.slice")      # las unidades de estas se 
 def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
     """La unidad de un cgroup de segundo nivel, en cualquier slice: su nombre (en system.slice y en arx.slice),
     «slice/unidad» (en otro) o None si es la sesión de alguien (user-UID.slice) o no hay ninguno. «» si ya no existe (una
-    unidad efímera)."""
+    unidad efímera). Desde la copia del árbol (selfprotect._cg_entries)."""
+    from arx.modules import selfprotect
     if not cg_id:
         return None
     try:
-        tops = sorted((e.name for e in os.scandir(root) if e.is_dir(follow_symlinks=False)),
+        tops = sorted((n for n, isdir, _ino in selfprotect._cg_entries(root) if isdir),
                       key=lambda n: (n not in OWN_NAME_SLICES, n))
     except OSError:
         return None
     for top in tops:
         try:
-            with os.scandir(os.path.join(root, top)) as units:
-                for e in units:
-                    if e.is_dir(follow_symlinks=False) and e.inode() == cg_id:
-                        return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", e.name) else \
-                            e.name if top in OWN_NAME_SLICES else f"{top}/{e.name}"
+            for name, isdir, ino in selfprotect._cg_entries(os.path.join(root, top)):
+                if isdir and ino == cg_id:
+                    return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", name) else \
+                        name if top in OWN_NAME_SLICES else f"{top}/{name}"
         except OSError:
             continue
     return ""
@@ -1374,12 +1374,13 @@ def running_exe(pid: int, ino: int, kdev: int, proc: str = "/proc") -> str | Non
 
 def session_uid(slice_id: int, root: str = b.CGROUP_ROOT) -> int | None:
     """De quién es la sesión: el uid de su user-UID.slice (por el id del cgroup, su inodo)."""
+    from arx.modules import selfprotect
     if not slice_id:
         return None
     try:
-        for e in os.scandir(os.path.join(root, "user.slice")):
-            m = re.fullmatch(r"user-(\d+)\.slice", e.name)
-            if m and e.inode() == slice_id:
+        for name, _isdir, ino in selfprotect._cg_entries(os.path.join(root, "user.slice")):
+            m = re.fullmatch(r"user-(\d+)\.slice", name)
+            if m and ino == slice_id:
                 return int(m.group(1))
     except OSError:
         return None
