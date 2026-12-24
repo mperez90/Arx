@@ -396,7 +396,7 @@ class TheGateLoopAndTheTPM(unittest.TestCase):
         antes del primer ready_tick (su keeper.sync puede esperar al TPM)."""
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         body = src[src.index("def ready_tick"):]
         budget = body.index("tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)")
         first = body.index("\n        ready_tick()\n")

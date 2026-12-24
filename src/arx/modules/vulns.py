@@ -26,6 +26,7 @@ mantenimiento de Arx: su memoria y su CPU no son las del guardián.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import gzip
 import json
@@ -119,15 +120,13 @@ def _fetch(url: str, dest, etag_key: str, state: dict, max_bytes: int = ZIP_MAX)
         req.add_header("If-Modified-Since", old["modified"])
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-            tmp = f"{dest}.part"
             n = 0
-            with open(tmp, "wb") as f:
+            with config.writing(dest) as f:   # en el disco antes de apuntar su etiqueta: con ella no se vuelve a bajar
                 while chunk := r.read(1 << 20):
                     n += len(chunk)
                     if n > max_bytes:
                         raise OSError("too big")
                     f.write(chunk)
-            os.replace(tmp, dest)
             state[etag_key] = {"etag": r.headers.get("ETag"), "modified": r.headers.get("Last-Modified"),
                                "at": time.time()}
             return True
@@ -252,17 +251,31 @@ def _ingest(db: sqlite3.Connection, entry: dict, eco: str) -> None:
     db.executemany("INSERT INTO affected VALUES (?, ?, ?, ?, ?)", rows)
 
 
+@contextlib.contextmanager
+def _new_index(db_path: str):
+    """Un índice vacío en un fichero aparte. Al acabar el bloque queda en el disco (sqlite lo asegura al confirmar) y sustituye al
+    anterior; si algo falla, el anterior sigue y del nuevo no queda nada."""
+    tmp = f"{db_path}.new"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    try:
+        with contextlib.closing(sqlite3.connect(tmp)) as db:
+            db.executescript(SCHEMA)
+            yield db
+            db.commit()
+        os.replace(tmp, db_path)
+    except BaseException:
+        for left in (tmp, tmp + "-journal"):
+            with contextlib.suppress(OSError):
+                os.unlink(left)
+        raise
+    config._fsync_dir(os.path.dirname(db_path) or ".")
+
+
 def build_index(zip_path: str, db_path: str, eco: str) -> int:
     """Del `all.zip` a un índice nuevo (en un fichero aparte que sustituye al anterior)."""
-    tmp = f"{db_path}.new"
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    db = sqlite3.connect(tmp)
-    db.executescript(SCHEMA)
     n = 0
-    with zipfile.ZipFile(zip_path) as z:
+    with zipfile.ZipFile(zip_path) as z, _new_index(db_path) as db:
         for info in z.infolist():
             if not info.filename.endswith(".json") or info.file_size > 8 << 20:
                 continue
@@ -274,9 +287,6 @@ def build_index(zip_path: str, db_path: str, eco: str) -> int:
             n += 1
             if n % 5000 == 0:
                 db.commit()
-    db.commit()
-    db.close()
-    os.replace(tmp, db_path)
     return n
 
 
@@ -325,29 +335,20 @@ def build_oval(path: str, db_path: str) -> int:
             elif tag == "constant_variable":
                 variables[el.get("id")] = [(v.text or "").strip() for v in el if local(v.tag) == "value"]
                 el.clear()
-    tmp = f"{db_path}.new"
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    db = sqlite3.connect(tmp)
-    db.executescript(SCHEMA)
     n = 0
-    for usn, cves, title, sev, trefs in defs:
-        rows = []
-        for t in trefs:
-            o, s = tests.get(t, (None, None))
-            fixed = states.get(s)
-            kind, ref = objs.get(o, (None, None))
-            names = variables.get(ref, []) if kind == "var" else [ref] if kind == "name" else []
-            rows += [(name, usn, None, fixed, None) for name in names if name and fixed]
-        if rows:
-            db.execute("INSERT OR REPLACE INTO vuln VALUES (?, ?, ?, ?, ?)", (usn, json.dumps(cves), title, sev, ""))
-            db.executemany("INSERT INTO affected VALUES (?, ?, ?, ?, ?)", rows)
-            n += 1
-    db.commit()
-    db.close()
-    os.replace(tmp, db_path)
+    with _new_index(db_path) as db:
+        for usn, cves, title, sev, trefs in defs:
+            rows = []
+            for t in trefs:
+                o, s = tests.get(t, (None, None))
+                fixed = states.get(s)
+                kind, ref = objs.get(o, (None, None))
+                names = variables.get(ref, []) if kind == "var" else [ref] if kind == "name" else []
+                rows += [(name, usn, None, fixed, None) for name in names if name and fixed]
+            if rows:
+                db.execute("INSERT OR REPLACE INTO vuln VALUES (?, ?, ?, ?, ?)", (usn, json.dumps(cves), title, sev, ""))
+                db.executemany("INSERT INTO affected VALUES (?, ?, ?, ?, ?)", rows)
+                n += 1
     return n
 
 
@@ -542,7 +543,7 @@ def score(v: dict) -> int:
 
 def exposed_sources(inventory=None) -> dict[str, list[str]]:
     """{paquete fuente: ["nginx:443", …]} de lo que escucha en la red (por el ejecutable que escucha)."""
-    from arx.modules import pkgdb, recon
+    from arx.modules import exeid, pkgdb, recon
     out: dict[str, list[str]] = {}
     try:
         ports = recon.collect_ports() or []
@@ -557,8 +558,8 @@ def exposed_sources(inventory=None) -> dict[str, list[str]]:
             exe = os.readlink(f"/proc/{m.group(1)}/exe").removesuffix(" (deleted)") if m else ""
         except OSError:
             exe = ""
-        if not exe:
-            continue
+        if not exe or exeid.of(int(m.group(1)), exe) in (exeid.IMAGE, exeid.OTHER):
+            continue                       # el de un contenedor, por ejemplo: no es el paquete de este servidor
         try:
             binary = pkgdb.owner(exe)
         except Exception:  # noqa: BLE001
@@ -663,10 +664,7 @@ def _finish(d, db_path: str, eco: dict, st: dict, now: float) -> dict:
               "kev": sum(1 for v in found if v["kev"]), "exposed": sum(1 for v in found if v["exposed"]),
               "fixable": sum(1 for v in found if v["fixed"]), "installable": sum(1 for v in found if v["installable"]),
               "items": found[:2000]}
-    tmp = d / "report.json.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(report, f)
-    os.replace(tmp, d / "report.json")
+    config.write_file(d / "report.json", json.dumps(report))
     return {"ok": True, "n": len(found), "kev": report["kev"], "exposed": report["exposed"]}
 
 

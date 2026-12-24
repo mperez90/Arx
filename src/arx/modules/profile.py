@@ -23,7 +23,7 @@ cuando una actualización lo reinicia, que es justo cuando llegaría la versión
 """
 from __future__ import annotations
 
-import contextlib
+import collections
 import gzip
 import hashlib
 import hmac
@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import nftnl, pkgdb, statsig, sweepcache
+from arx.modules import cutchain, nftnl, pkgdb, statsig, sweepcache, vitals
 from arx.modules.maintenance import NoAnswer
 from arx.textio import textlines
 
@@ -101,13 +101,19 @@ _LOLBINS = re.compile(r"^(?:sh|bash|dash|zsh|ksh|ash|busybox|python[0-9.]*|perl[
 _BROAD_DIRS = ("", "/", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/lib",
                "/usr/libexec", "/tmp", "/var/tmp", "/dev/shm", "/opt", "/home", "/root")
 _ONE_INSTANCE_RE = re.compile(r"@[^/]+\.service$")  # sshd@<conexión>.service → sshd@.service
-_SERVICE_PATH_RE = re.compile(r"^(?:[A-Za-z0-9@_.:\\-]+/)*system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # Lanzan lo que se les pida por diseño (tareas programadas) o tienen su propia regla (sshd)
 _EXEC_FREE = re.compile(r"^(?:cron|crond|anacron|atd|ssh|sshd|getty@[\w-]*|serial-getty@[\w-]*)\.service$")
 _PATH_RE = re.compile(r"^system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # Unidades de un solo uso de `systemd-run` (run-u123, run-r9f…): nada que aprender de ellas, nunca son «lo normal»
 # (systemd 257, Debian 13: run-p<pid>-i<n>.service)
 _TRANSIENT_RE = re.compile(r"^run-(?:[ur][0-9a-f]+|p\d+-i\d+)\.service$")
+# 0.1.2 · egreso (B32): hasta qué nivel de cgroup se buscan servicios (a.slice/a-b.slice/a-b-c.slice/x.service es el 4)
+LEVEL_MAX = 5
+MAX_INSTANCES = 32            # instancias de una misma plantilla con perfil propio
+INSTANCE_KEEP_DAYS = 30       # una instancia que no corre desde hace tanto, habiendo otras, se olvida
+_NOT_SERVICES = re.compile(r"^(?:user|machine|arx|arxconfine|arx-maintenance|kubepods[\w-]*|init)\.(?:slice|scope)(?:/|$)")
+_NO_PROFILE_RE = re.compile(r"^(?:systemd-[\w-]+|modprobe|getty|serial-getty|autovt|user|user-runtime-dir|dracut-[\w-]+)@")
+_PER_CONNECTION_RE = re.compile(r"@\d+-(?:.*:\d+-.*:\d+|\d+(?:-\d+)*)\.service$")   # Accept=yes: foo@3-10.0.0.1:22-….service
 # cualquier servicio, también en un slice propio (system-postgresql.slice/postgresql@15-main.service)
 _ANY_SERVICE_PATH_RE = re.compile(r"^(?:[A-Za-z0-9@_.:\\-]+/)*[A-Za-z0-9@_.:\\-]+\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 
@@ -134,6 +140,7 @@ def _package_transaction(pid, unit: str) -> bool:
         return False
     return any(procring.package_manager(p) for p in pids)
 MAX_WRITABLE_SCRIPTS = 16
+_IN_SYSTEM_RE = re.compile(r"^(?:.+/)?system\.slice/")
 # sshd (y sus unidades por conexión) tiene su propia regla: antes de autenticar, solo lo que declara su configuración
 _SSHD_UNIT_RE = re.compile(r"(?:^|/)system-sshd\.slice/|(?:^|/)sshd?(?:@[^/]*)?\.service$")
 _ELEMENT_RE = re.compile(r'(?:"([^"]+)"|(\d+)) \. (tcp|udp) \. ([0-9a-fA-F.:/]+) \. (\d+)')
@@ -201,6 +208,8 @@ def _reset_cadence() -> None:
     _obs_epoch[0] = None
     _ports_pinned.clear()
     _ports_epoch[0] = None
+    _deep_pinned.clear()
+    _deep_state.update(epoch=None, levels=set())
     _setup_state.update(ok_at=None, epoch=None)
 
 
@@ -279,21 +288,13 @@ def _setup_structure(response) -> bool:
     # estructura se listaba dos veces por comprobación)
     listing = response._table_listing() or ""
     output = response._nft_chain(listing, "output")
+    ok = _cut_rules(listing, output)   # lo primero: sus sets los nombran las demás reglas
     cmds = []
     for fam, addr in (("4", "ip"), ("6", "ip6")):
         key = _KEY + [addr, "daddr", ".", "th", "dport"]
         if f"set seen{fam} " not in listing:
             cmds.append(["add", "set", "inet", "arx", f"seen{fam}", "{", "typeof", *key, ";",
                          "flags", "dynamic,timeout;", "timeout", "1d;", "size", "65535;", "}"])
-        if f"set denied{fam} " not in listing:
-            cmds.append(["add", "set", "inet", "arx", f"denied{fam}", "{", "typeof", *key, ";",
-                         "flags", "dynamic,timeout;", "timeout", "1d;", "size", "65535;", "}"])
-        if f"set ok{fam} " not in listing:
-            cmds.append(["add", "set", "inet", "arx", f"ok{fam}", "{", "typeof", *key, ";",
-                         "flags", "interval;", "}"])
-    if "set watched2 " not in listing:
-        cmds.append(["add", "set", "inet", "arx", "watched2", "{", "typeof", "socket", "cgroupv2",
-                     "level", "2;", "}"])
     # B78-b: un servicio cuyo perfil ya es por puertos (tailscaled: ~200 destinos STUN por ventana) no llena `seen` con
     # sus IPs, que no sirven de nada y cuestan ~8 ms de CPU por elemento al listarlas: entra en `seen_ports`, la regla de
     # `seen` lo deja fuera y otra apunta solo (cgroup, protocolo, puerto) en `seenp4/6`.
@@ -331,17 +332,43 @@ def _setup_structure(response) -> bool:
                 cmds.append(["add", "rule", "inet", "arx", "output", *seen_rule])
             if not have_ports:
                 cmds.append(["add", "rule", "inet", "arx", "output", *ports_rule])
-        if f"@ok{fam}" not in output:
-            cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
-                         "2", "@watched2", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
-                         "add", f"@denied{fam}", *key, "drop"])
-        if f"@novel{fam}" not in output:  # detrás de la que corta: con --enforce el corte va primero
-            cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
-                         "2", "@watched_obs", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
-                         "add", f"@novel{fam}", *key])
-    ok = all(_nft(*c) for c in cmds)
+        for outside in (["!=", f"@ok{fam}"], [f"@barred{fam}"]):   # fuera de lo permitido, o quitado de ello
+            if not any(f"add @novel{fam}" in r and "arx-level-" not in r and outside[-1] in r for r in textlines(output)):
+                cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
+                             "2", "@watched_obs", *_KEY, addr, "daddr", ".", "th", "dport", *outside,
+                             "add", f"@novel{fam}", *key])
+    ok = all(_nft(*c) for c in cmds) and ok
     _egress["push"] = _egress_push_rules(output, new)
     return _replace_seen_rules(migrate) if ok and migrate else ok
+
+
+def _new_conn(level: int, fam: str) -> tuple[str, str]:
+    """(la conexión nueva de salida que se mira, la clave con la que se anota) para los servicios de ese nivel de cgroup."""
+    return ("meta oifname != lo ct state new ct direction original meta l4proto { tcp, udp }", cutchain.key(level, fam))
+
+
+def _cut_rules(listing: str, output: str) -> bool:
+    """La cadena del corte (`cutchain`), si falta o es de otra versión. Las reglas que cortaban dentro de `output` se quitan en
+    la misma transacción que pone las de ahora: en ningún momento deja de cortarse."""
+    from arx.modules import tablewatch
+    cutchain.write()   # lo que carga cada servicio antes de arrancar
+    old = [r for r in textlines(output) if _old_cut(r)]
+    if not old:
+        there = cutchain.state()
+        if there == "changed" and tablewatch.repair():   # la cambió alguien: se repone, y se cuenta
+            there = cutchain.state()
+        if there == "whole" or there is None and cutchain.in_listing(listing):
+            return True
+    gone = []
+    if old:
+        handled = _nft_raw("-a", "list", "chain", "inet", "arx", "output") or ""
+        gone = [m.group(1) for r in textlines(handled) if _old_cut(r) and (m := re.search(r"# handle (\d+)", r))]
+    return cutchain.lay("".join(f"delete rule inet arx output handle {h}\n" for h in gone))
+
+
+def _old_cut(rule: str) -> bool:
+    """¿Es una de las reglas del corte que estaban en `output`? (el aviso de NFLOG también nombra `watched2`, y se queda)"""
+    return "@watched2" in rule and "prefix" not in rule
 
 
 def _egress_push_rules(output: str, new: list) -> bool:
@@ -353,11 +380,11 @@ def _egress_push_rules(output: str, new: list) -> bool:
     rules = textlines(output)
     lines = []
     for fam, addr in (("4", "ip"), ("6", "ip6")):
-        for wset in ("watched2", "watched_obs"):
-            if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"@{wset} " in r and f"@ok{fam}" in r for r in rules):
+        for wset, outside in ((w, o) for w in ("watched2", "watched_obs") for o in (["!=", f"@ok{fam}"], [f"@barred{fam}"])):
+            if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"level 2 @{wset} " in r and outside[-1] in r for r in rules):
                 continue
             lines.append(" ".join(["insert", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level", "2",
-                                   f"@{wset}", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
+                                   f"@{wset}", *_KEY, addr, "daddr", ".", "th", "dport", *outside,
                                    "limit", "rate", netnew.EGRESS_RATE, "log", "prefix", f'"{netnew.EGRESS_PREFIX}"',
                                    "group", str(netnew.GROUP)]))
     if not lines:
@@ -392,7 +419,7 @@ def _is_current_seen(rule: str) -> bool:
 def _seen_rule_state(output: str, fam: str) -> tuple[bool, bool, bool]:
     """(hay una regla de `seen` o de `seenp` de antes —sin la exclusión o sin el timeout—, hay la de `seen` de hoy, hay la de
     puertos de hoy) en la cadena `output`."""
-    rules = textlines(output)
+    rules = [r for r in textlines(output) if "@deep" not in r]
     adds = [r for r in rules if re.search(rf"add @seen{fam}\b", r)]
     ports = [r for r in rules if f"add @seenp{fam}" in r]
     return (any(not _is_current_seen(r) for r in adds) or any(f"timeout {SEEN_TIMEOUT}" not in r for r in ports),
@@ -443,6 +470,68 @@ def _replace_seen_rules(migrate: list) -> bool:
     return ok
 
 
+# ── los servicios que no cuelgan directamente de system.slice ────────────────
+# `socket cgroupv2 level N` compara el antepasado de nivel N del cgroup del socket, y su clave es el id de ese cgroup, sea del
+# nivel que sea: los sets de siempre (`watched2`, `ok4`, `seen4`…) valen para todos los niveles y solo hacen falta las reglas.
+# Las reglas de un nivel se ponen cuando aparece un servicio en él. `deep` tiene los servicios que no cubre la regla general
+# de lo aprendido (que mira todo system.slice, nivel 2): así no se anota lo de dentro de los servicios con subgrupos.
+_deep_pinned: dict = {}
+_deep_state: dict = {"epoch": None, "levels": set()}
+
+
+def _level_rules(level: int) -> list[str]:
+    """Las reglas de los servicios de un nivel: lo que se aprende y, a partir del 3, lo mismo que el nivel 2 tiene en esta
+    cadena para los vigilados (el aviso, y anotar en «observar»). El corte es de `cutchain`, para todos los niveles."""
+    from arx.modules import netnew
+    tag, out = f'comment "arx-level-{level}"', []
+    cg = f"socket cgroupv2 level {level}"
+    for fam in ("4", "6"):
+        conn, key = _new_conn(level, fam)
+        nf = "meta nfproto ipv4" if fam == "4" else "meta nfproto ipv6"
+        out += [f"{conn} {nf} {cg} @deep {cg} != @seen_ports add @seen{fam} {{ {key} timeout {SEEN_TIMEOUT} }} {tag}",
+                f"{conn} {nf} {cg} @deep {cg} @seen_ports add @seenp{fam} {{ {cg} . meta l4proto . th dport timeout "
+                f"{SEEN_TIMEOUT} }} {tag}"]
+        if level == 2:
+            continue
+        for outside in (f"!= @ok{fam}", f"@barred{fam}"):
+            out += [f"{conn} {cg} @{wset} {key} {outside} limit rate {netnew.EGRESS_RATE} log prefix \"{netnew.EGRESS_PREFIX}\" "
+                    f"group {netnew.GROUP} {tag}" for wset in ("watched2", "watched_obs")]
+            out.append(f"{conn} {cg} @watched_obs {key} {outside} add @novel{fam} {{ {key} }} {tag}")
+    return out
+
+
+def _sync_levels(subjects: dict, response) -> None:
+    """Las reglas de los niveles que se usan y, en `deep`, sus servicios (otra vez si se reiniciaron o si la tabla es otra)."""
+    epoch = response.tracking_epoch()
+    if _deep_state["epoch"] != epoch:
+        _deep_state.update(epoch=epoch, levels=set())
+        _deep_pinned.clear()
+    want = {p: cid for p in subjects if not _PATH_RE.match(p) and _cgroup_exists(p) and (cid := _cgroup_id(p))}
+    missing = sorted({p.count("/") + 1 for p in want} - _deep_state["levels"])
+    if missing:
+        listing = response._table_listing() or ""
+        lines = [] if "set deep " in listing else \
+            ["add set inet arx deep { typeof socket cgroupv2 level 2; }"]
+        done = set()
+        for level in missing:
+            rules = _level_rules(level)
+            if listing.count(f'comment "arx-level-{level}"') != len(rules):
+                lines += [f"delete rule inet arx output handle {h}" for h in _handles(f'comment "arx-level-{level}"')]
+                lines += [f"add rule inet arx output {r}" for r in rules]
+            done.add(level)
+        if lines and not _nft_script("\n".join(lines) + "\n"):
+            return   # sin sus reglas no se cargan: guard_view dirá que nadie los vigila y los mirarán beacon y flowwatch
+        _deep_state["levels"] |= done
+    todo = [p for p, cid in want.items() if _deep_pinned.get(p) != cid]
+    if todo and _nft("add", "element", "inet", "arx", "deep", "{ " + ", ".join(f'"{p}"' for p in todo) + " }"):
+        _deep_pinned.update({p: want[p] for p in todo})
+
+
+def _handles(mark: str) -> list[str]:
+    listing = _nft_raw("-a", "list", "chain", "inet", "arx", "output") or ""
+    return [m.group(1) for r in textlines(listing) if mark in r and (m := re.search(r"# handle (\d+)", r))]
+
+
 # Los sets dinámicos se leen POR NETLINK (`nftnl`): ni un proceso `nft` (4–12 ms de CPU cada uno, y más en el servicio) ni la
 # resolución de la ruta de cada cgroup. El id de un cgroup v2 es el inodo de su directorio en cgroupfs: con el mapa de los que
 # existen ahora (`_live_cgroups`) cada elemento sale como lo escribía `nft` (la ruta si existe, el número si no). Si el kernel
@@ -453,27 +542,31 @@ _NL_EGRESS = re.compile(r"^(?:seen|denied|novel)[46]$")
 
 
 def _live_cgroups(fresh: bool = False) -> dict[int, str]:
-    """{id: «slice/unidad»} de los cgroups de nivel 2 que existen ahora, de una pasada por cgroupfs (una vez por barrido).
+    """{id: ruta} de los cgroups de nivel 2, y de los servicios de niveles más hondos, que existen ahora (una vez por barrido).
     `fresh`: sin la memoria del barrido. Para decidir quién ha MUERTO no vale un mapa tomado al empezar: un servicio que se
     reinició después, y ya se fijó, parecería muerto."""
     def read() -> dict[int, str]:
         from arx.modules import selfprotect
         out: dict[int, str] = {}
-        with selfprotect._cg_view(CGROUP_ROOT) as (r, base, _real):   # la copia del árbol, no la ruta
+        with selfprotect._cg_view(CGROUP_ROOT, ns=True) as (r, base, _real):   # la copia del árbol, no la ruta
             if r is None:
                 return out
-            try:
-                tops = [n for n, isdir in r.listdir(base) if isdir]
-            except OSError:
-                return out
-            for top in tops:
+            todo = [("", 0)]
+            while todo:
+                rel, depth = todo.pop()
                 try:
-                    for name, isdir in r.listdir(selfprotect._rel(base, top)):
-                        if isdir:
-                            with contextlib.suppress(OSError):
-                                out[r.stat(selfprotect._rel(base, top, name)).st_ino] = f"{top}/{name}"
+                    found = r.entries(selfprotect._rel(base, rel))
                 except OSError:
                     continue  # el slice desapareció entre medias
+                for name, isdir, ino in found:
+                    if not isdir:
+                        continue
+                    sub = f"{rel}/{name}" if rel else name
+                    if depth:
+                        out[ino] = sub
+                    # el nivel 2, de todo; más abajo, solo por los slices del sistema (sin sesiones ni contenedores)
+                    if not depth or (name.endswith(".slice") and depth + 1 < LEVEL_MAX and not _NOT_SERVICES.match(sub)):
+                        todo.append((sub, depth + 1))
         return out
     return read() if fresh else sweepcache.memo(("cgroup", "names"), read) or {}
 
@@ -544,7 +637,7 @@ def egress_watch_start(wake) -> bool:
                 wait = EGRESS_SLOW_S if len(cur) > EGRESS_SLOW_OVER else EGRESS_WATCH_S
         _egress["mode"] = "off"
 
-    threading.Thread(target=loop, name="arx-egress", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(loop,), name="arx-egress", daemon=True).start()
     return True
 
 
@@ -680,11 +773,11 @@ def _observe_pin(items: list) -> None:
         return
     os.makedirs(_files_dir(), mode=0o700, exist_ok=True)
     file = str(_files_dir() / "observe.nft")
-    with open(file, "w", encoding="utf-8") as f:
-        f.write("".join(nft_text(path, s, "watched_obs") for path, s, _ in items))
+    config.write_file(file, "".join(nft_text(path, s, "watched_obs") for path, s, _ in items))
     if _nft("-f", file):
         for path, s, cid in items:
-            _obs_pinned[path] = (cid, _allowed(s))
+            _obs_pinned[path] = (cid, _lists(s))
+            _drop_leftover(path, s)
 
 
 def _element_key(cg: str, proto: str, ip: str, port: int) -> str:
@@ -733,7 +826,7 @@ def _novel_findings(subjects: dict) -> list[dict]:
             path = cg if cg in subjects else by_id.get(cg)  # un servicio reiniciado sale como número
             s = subjects.get(path) if path else None
             if s and s["status"] == "watching" and not s.get("enforced") and not _OBSERVE_ONLY.match(s["unit"]) \
-                    and not _covered(s, proto, ip, port):
+                    and not _covered(s, proto, ip, port) and not _second_time(path, proto, ip, port, subjects, _now()):
                 out.append(_finding_denied(path, proto, ip, port, enforced=False))
         if len(found) >= NOVEL_ALARM:  # casi lleno en un barrido: lo que no quepa no se anota y nada lo corta
             units = sorted({(by_id.get(cg) or cg).rsplit("/", 1)[-1] for cg, *_ in found})
@@ -758,6 +851,47 @@ def _watched_members() -> set[str] | None:
         return {names[i] for i in (nftnl.cgroup_key(e["key"]) for e in raw) if i in names}  # los muertos no tienen ruta
     listing = _nft_out("list", "set", "inet", "arx", "watched2")
     return set(re.findall(r'"([^"]+)"', listing)) if listing else None
+
+
+def _loaded_paths() -> set[str] | None:
+    """Los cgroups cuya salida compara ahora el kernel con su perfil (`watched2`, con corte; `watched_obs`, anotando), leídos
+    del propio kernel. None si no se pudo leer."""
+    names, out = _live_cgroups(), set()
+    for name in ("watched2", "watched_obs"):
+        raw = _nl_elements(name)
+        if raw is None:
+            return None
+        if raw is not nftnl.ABSENT:
+            out |= {names[i] for i in (nftnl.cgroup_key(e["key"]) for e in raw) if i in names}
+    return out
+
+
+def guard_view(subjects: dict | None = None):
+    """`vigila(ruta, abierta=None) -> bool`: ¿compara el kernel la salida de ese cgroup con el perfil de su servicio? Solo si
+    el servicio ya se vigila (no mientras se observa), por destinos (no por puertos: ahí vale cualquier dirección), no es de
+    los que solo se observan y está cargado en el kernel. `abierta`: cuándo se abrió la conexión; el perfil juzga las que se
+    abren mientras vigila, no las de antes. Lo que esto no cubre lo miran `beacon` y `flowwatch`."""
+    from arx.modules import egress
+    if subjects is None:
+        subjects = (load() or {}).get("subjects") or {}
+    loaded = _loaded_paths()
+    if loaded is None:   # sin poder leer el kernel, lo que este proceso cargó
+        loaded = {p for p, s in subjects.items() if isinstance(s, dict) and s.get("enforced")} | set(_obs_pinned)
+
+    names = _live_cgroups()
+
+    def guards(path: str | None, opened: float | None = None) -> bool:
+        at = egress.place(path)
+        if not at.kind and str(path or "").endswith(".slice"):   # el slice de una plantilla: todo lo que corre en él
+            inside = [p for p in names.values() if p.startswith(f"{path}/") and not p.endswith(".slice")]
+            return bool(inside) and all(guards(p, opened) for p in inside)
+        s = subjects.get(at.path) if at.kind == "unit" else None
+        if not isinstance(s, dict) or s.get("status") != "watching" or s.get("mode") == "ports" or \
+                _OBSERVE_ONLY.match(at.unit) or at.path not in loaded:
+            return False
+        since = _parse(s.get("watching_since"))
+        return opened is None or since is None or opened >= since.timestamp()
+    return guards
 
 
 def _by_ports(s: dict) -> bool:
@@ -808,14 +942,22 @@ def _cgroup_id(path: str) -> str | None:
         return None
 
 
+def _wanted(path: str) -> bool:
+    """¿Lleva perfil ese servicio? Los de `system.slice`, como siempre; una instancia de plantilla o uno de otro slice,
+    salvo las piezas de systemd que no salen a la red, sshd (tiene su propia regla) y las instancias por conexión de un
+    socket (viven lo que dura una conexión: no hay nada que aprender de cada una)."""
+    if _PATH_RE.match(path):
+        return True
+    unit = path.rsplit("/", 1)[-1]
+    return bool(_ANY_SERVICE_PATH_RE.match(path)) and path.count("/") < LEVEL_MAX and not _NOT_SERVICES.match(path) \
+        and not _SSHD_UNIT_RE.search(path) and not _NO_PROFILE_RE.match(unit) and not _PER_CONNECTION_RE.search(unit) \
+        and not _TRANSIENT_RE.match(unit)
+
+
 def running_services() -> list[str]:
-    """Los servicios en marcha en system.slice, desde la copia del árbol (un montaje encima no esconde ninguno)."""
-    from arx.modules import selfprotect
-    try:
-        names = selfprotect._cg_list(f"{CGROUP_ROOT}/system.slice")
-    except OSError:
-        return []
-    return sorted(f"system.slice/{n}" for n, isdir in names if isdir and n.endswith(".service"))
+    """Los servicios en marcha, por la ruta de verdad de su cgroup: `system.slice/x.service`, las instancias de una plantilla
+    (`system.slice/system-postgresql.slice/postgresql@15-main.service`) y los de un slice propio (`web.slice/app.service`)."""
+    return sorted(p for p in _live_cgroups().values() if p.endswith(".service") and _wanted(p))
 
 
 def _package_version(unit: str) -> tuple[str | None, str | None]:
@@ -839,27 +981,12 @@ def _warm_unit_owners(units: list[str]) -> None:
 def _host_seed() -> bytes:
     """Secreto propio de este host (0600): con el código a la vista, la ventana de cada servicio sigue
     sin poder calcularse desde fuera, y no cambia aunque se borre el estado para volver a sortearla."""
-    path = config.state_dir() / "profile.seed"
-    try:
-        with open(path, "rb") as f:
-            seed = f.read(64)
-        if len(seed) == 32:
-            return seed
-    except FileNotFoundError:
-        pass
-    seed = os.urandom(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return _host_seed()
-    with os.fdopen(fd, "wb") as f:
-        f.write(seed)
-    return seed
+    return config.secret_once(config.state_dir() / "profile.seed", text=False)
 
 
 def _share(unit: str, what: str) -> float:
     """Un número en [0, 1) que solo sabe este host: HMAC de su secreto con el servicio."""
-    digest = hmac.new(_host_seed(), f"{what}|{unit}".encode(), hashlib.sha256).digest()
+    digest = hmac.new(_host_seed(), os.fsencode(f"{what}|{unit}"), hashlib.sha256).digest()
     return int.from_bytes(digest[:8], "big") / 2**64
 
 
@@ -874,6 +1001,184 @@ def _new_subject(path: str, now: datetime, cfg: dict) -> dict | None:
         return None
     return {"unit": unit, "first_seen": _iso(now), "observe_until": _iso(now + span),
             "status": "observing", "dest": {}, "package": pkg, "version": version, "extensions": []}
+
+
+# ── las instancias de una plantilla ─────────────────────────────────────────
+# Cada instancia (postgresql@15-main, celery@3) es un sujeto con su cgroup de verdad, su carga en el kernel y sus avisos.
+# Diez trabajadores iguales se reparten las tareas: lo que hacen dos de ellos, o lo que aceptó una persona para uno, es de
+# todos. Lo que solo ha hecho uno es suyo hasta que lo hace otro. Iguales son los que corren lo mismo, con la misma cuenta y del
+# mismo paquete (`_kinds`): `uwsgi@tienda` y `uwsgi@blog`, cada uno con su configuración, no comparten nada.
+_SHARED_LISTS = ("execs", "exec_patterns", "exec_parents", "domains", "maps", "preload", "reads", "writable_scripts")
+_SHARED_OPEN = ("exec_open", "dns_open", "maps_open", "reads_open")
+KIND_EVERY_S = 3600
+_KIND_PROPS = "Id,ExecStart,User,Group,DynamicUser,WorkingDirectory,RootDirectory,RootImage,Environment,EnvironmentFiles"
+_kind_cache: dict[str, tuple[float, str]] = {}
+
+
+def _kind_text(block: str, unit: str) -> str:
+    """Cómo está hecha una instancia, según `systemctl show`, sin su nombre donde solo la numera (`--id 3`, `worker3@%h`). En
+    una ruta o en la cuenta, el nombre sí la distingue."""
+    inst = unit.partition("@")[2].removesuffix(".service")
+    names = {inst, re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m.group(1), 16)), inst.replace("-", "/"))}   # %i, %I
+
+    def plain(word: str) -> str:
+        head, eq, value = word.rpartition("=")   # --id=3, INSTANCIA=3
+        if value in names:
+            return f"{head}{eq}%i"
+        return re.sub(rf"(?<!\d){inst}(?!\d)", "%i", word) if inst.isdigit() and "/" not in word else word
+    out = []
+    for line in textlines(block):
+        name, _, value = line.partition("=")
+        if name == "Id":
+            continue
+        if name == "ExecStart":   # sin lo que cambia en cada arranque (cuándo, qué pid)
+            value = " ".join(" ".join(x) for x in re.findall(r"path=(\S+) ; argv\[\]=(.*?) ; ignore_errors=(\w+)", value)) or value
+        if name in ("ExecStart", "Environment"):
+            value = " ".join(plain(w) for w in value.split(" "))
+        out.append(f"{name}={value}")
+    return "\n".join(sorted(out))
+
+
+def _kinds(paths: list[str]) -> dict[str, str]:
+    """{ruta: cómo está hecha} de esas instancias, preguntado a systemd una vez por hora. Falta la que no se sabe: no comparte."""
+    now = time.monotonic()
+    units = {p: p.rsplit("/", 1)[-1] for p in paths}
+    for u in [u for u, (at, _) in _kind_cache.items() if now - at >= KIND_EVERY_S]:
+        _kind_cache.pop(u)
+    ask = sorted({u for u in units.values() if u not in _kind_cache})
+    for i in range(0, len(ask), 64):
+        some = ask[i:i + 64]
+        blocks = [b for b in (provenance_q(["systemctl", "show", "-p", _KIND_PROPS, *some]) or "").split("\n\n") if b.strip()]
+        if len(blocks) == len(some):
+            _kind_cache.update({u: (now, _kind_text(b, u)) for u, b in zip(some, blocks) if "ExecStart=" in b})
+    return {p: _kind_cache[u][1] for p, u in units.items() if u in _kind_cache}
+
+
+def _alike(paths: list[str], subjects: dict, new: dict | None = None) -> list[list[str]]:
+    """Esas instancias, por grupos de iguales: hechas igual y del mismo paquete. `new`: {ruta: sujeto} de las que aún no lo son."""
+    kinds, groups = _kinds(paths), {}
+    for p in paths:
+        if p in kinds:
+            groups.setdefault((kinds[p], ((new or {}).get(p) or subjects.get(p) or {}).get("package")), []).append(p)
+    return list(groups.values())
+
+
+def _family(path: str, subjects: dict) -> list[str]:
+    """Las instancias de la misma plantilla, en el mismo slice, que ya son sujetos (sin contar esta)."""
+    if not _ONE_INSTANCE_RE.search(path):
+        return []
+    template = _ONE_INSTANCE_RE.sub("@.service", path)
+    return [p for p in subjects if p != path and "@" in p and _ONE_INSTANCE_RE.sub("@.service", p) == template]
+
+
+def _mark_accepted(s: dict, key: str, item: str) -> None:
+    """Lo aceptó una persona: vale para todas las instancias iguales sin esperar a que lo haga otra."""
+    mine = s.setdefault("accepted", {}).setdefault(key, [])
+    if item not in mine:
+        mine.append(item)
+
+
+def _common(kin: list[dict]) -> dict:
+    """Lo que es de todas las instancias iguales: lo que han hecho dos, y lo que aceptó una persona para una."""
+    dest, seen = {}, collections.Counter()
+    for s in kin:
+        for k, d in (s.get("dest") or {}).items():
+            seen[k] += 2 if d.get("accepted") else 1
+            old = dest.get(k)
+            if old is None or str(d.get("first")) < str(old.get("first")):
+                dest[k] = {**(old or {}), **d}
+    out: dict = {"dest": {k: d for k, d in dest.items() if seen[k] >= 2}}
+    for key in _SHARED_LISTS:
+        times = collections.Counter(x for s in kin for x in dict.fromkeys(s.get(key) or []))
+        ok = {x for s in kin for x in (s.get("accepted") or {}).get(key) or []}
+        out[key] = [x for x, n in times.items() if n >= 2 or x in ok]
+    for key in _SHARED_OPEN:
+        out[key] = sum(bool(s.get(key)) for s in kin) >= 2
+    return out
+
+
+def _give(s: dict, common: dict) -> bool:
+    """Lo común, a una instancia. ¿Cambió lo que se le permite abrir?"""
+    before = set(s.get("dest") or {})
+    if set(common["dest"]) - before:
+        s["dest"] = {**{k: dict(d) for k, d in common["dest"].items()}, **(s.get("dest") or {})}
+    for key in _SHARED_LISTS:
+        if set(common[key]) - set(s.get(key) or []):
+            s[key] = list(dict.fromkeys([*(s.get(key) or []), *common[key]]))
+    for key in _SHARED_OPEN:
+        if common[key]:
+            s[key] = True
+    return bool(set(common["dest"]) - before)
+
+
+def _like_its_kin(path: str, new: dict | None, kin: list[str], subjects: dict) -> dict | None:
+    """El perfil de una instancia nueva: observa como cualquier servicio nuevo, sabiendo ya lo común de las iguales. Si todo lo
+    que sabe la más avanzada es común, empieza donde está ella."""
+    same = next((g for g in _alike([path, *kin], subjects, {path: new}) if path in g), []) if new and kin else []
+    kin = [p for p in same if p != path]
+    if new is None or not kin:
+        return new
+    common = _common([subjects[p] for p in kin])
+    _give(new, common)
+    best = subjects[max(kin, key=lambda p: (subjects[p].get("status") == "watching", len(subjects[p].get("dest") or {})))]
+    if best.get("status") != "watching" or set(best.get("dest") or {}) - set(common["dest"]) or \
+            any(set(best.get(k) or []) - set(common[k]) for k in _SHARED_LISTS) or \
+            any(best.get(k) and not common[k] for k in _SHARED_OPEN):
+        return new
+    s = json.loads(json.dumps(best))
+    for k in ("ids", "enforced", "updates", "recheck", "recheck_libs", "held", "libs", "libs_probe", "doc_pending", "alive"):
+        s.pop(k, None)   # lo que es de cada una: sus cgroups, lo cargado, lo pendiente
+    s["unit"] = path.rsplit("/", 1)[-1]
+    return s
+
+
+def _share_learned(subjects: dict) -> list[str]:
+    """Lo común de las instancias iguales de una plantilla, a cada una. Devuelve las que cambiaron lo permitido."""
+    families: dict[str, list[str]] = {}
+    for p in subjects:
+        if _ONE_INSTANCE_RE.search(p):
+            families.setdefault(_ONE_INSTANCE_RE.sub("@.service", p), []).append(p)
+    many = [paths for paths in families.values() if len(paths) > 1]
+    changed = []
+    if many:
+        _kinds([p for paths in many for p in paths])   # todas en una pregunta
+    for group in (g for paths in many for g in _alike(paths, subjects) if len(g) > 1):
+        common = _common([subjects[p] for p in group])
+        changed += [p for p in group if _give(subjects[p], common)]
+    return changed
+
+
+def _second_time(path: str, proto: str, ip: str, port: int, subjects: dict, now: datetime) -> bool:
+    """¿Lo que esta instancia abre fuera de lo suyo lo había aprendido otra igual? Entonces ya son dos: es de todas, se apunta y
+    no es noticia. Lo que la revisión de la documentación dejó fuera de alguna, no."""
+    key = f"{proto}|{_net_of(ip)}|{port}"
+    s = subjects.get(path)
+    if s is None or not any(key in (subjects[p].get("dest") or {}) for p in _family(path, subjects)):
+        return False
+    same = next((g for g in _alike([path, *_family(path, subjects)], subjects) if path in g), [])
+    if any(key in (subjects[p].get("excluded") or []) for p in same) or \
+            not any(key in (subjects[p].get("dest") or {}) for p in same if p != path):
+        return False
+    from arx.modules import response
+    s["dest"][key] = {"first": _iso(now), "n": 1}
+    if s.get("enforced") and _cgroup_exists(path):
+        _pin(path, s)
+    response.record({"kind": "profile_shared", "detail": s["unit"], "result": key})
+    return True
+
+
+def _forget_gone_instances(subjects: dict, running: list[str], now: datetime) -> None:
+    """Una instancia que no corre desde hace INSTANCE_KEEP_DAYS y tiene hermanas se olvida; si vuelve, empieza como una nueva."""
+    today, alive = now.date().isoformat(), set(running)
+    for path in [p for p in subjects if _ONE_INSTANCE_RE.search(p)]:
+        s = subjects[path]
+        if path in alive:
+            s["alive"] = today
+        elif str(s.setdefault("alive", today)) < (now - timedelta(days=INSTANCE_KEEP_DAYS)).date().isoformat() \
+                and _family(path, subjects):
+            if s.get("enforced"):
+                _unpin(s["unit"])
+            subjects.pop(path)
 
 
 def _noted_at(item, s: dict, now: datetime) -> datetime:
@@ -988,8 +1293,7 @@ def _doc_ask(s: dict, cfg: dict) -> dict | None:
 def _doc_apply(path: str, s: dict, verdicts: dict) -> list[dict]:
     """Lo que dijo el modelo, aplicado: solo puede QUITAR de la lista permitida."""
     suspicious = sorted(k for k, (v, _) in verdicts.items() if v == "suspicious")
-    if s.get("mode") != "ports":  # por puertos no se puede excluir una red concreta: solo se avisa
-        s["excluded"] = sorted(set(s.get("excluded") or []) | set(suspicious))
+    s["excluded"] = sorted(set(s.get("excluded") or []) | set(suspicious))
     s["doc_review"] = {"suspicious": suspicious,
                        "unexplained": sorted(k for k, (v, _) in verdicts.items() if v == "unexplained")}
     findings = []
@@ -1377,25 +1681,78 @@ def _allowed(s: dict) -> list[tuple[str, str, int]]:
     return sorted(out)
 
 
+def _barred(s: dict) -> list[tuple[str, str, int]]:
+    """(protocolo, red, puerto) que se le quitaron de lo permitido. Manda sobre ello: también en un perfil por puertos, que
+    permite un puerto hacia cualquier dirección."""
+    out = set()
+    for k in s.get("excluded") or []:
+        try:
+            proto, net, port = str(k).split("|")
+            ipaddress.ip_network(net)
+            out.add((proto, net, int(port)))
+        except ValueError:
+            continue
+    return sorted(k for k in out if k[0] in ("tcp", "udp"))
+
+
+def _lists(s: dict) -> dict[str, list[tuple[str, str, int]]]:
+    """{conjunto: lo suyo} de lo que un servicio carga en el núcleo."""
+    return {f"{name}{fam}": [k for k in rows if (":" in k[1]) == (fam == "6")]
+            for name, rows in (("ok", _allowed(s)), ("barred", _barred(s))) for fam in ("4", "6")}
+
+
 def nft_text(path: str, s: dict, watched: str = "watched2") -> str:
     """Lo que el `ExecStartPre` del servicio carga antes de arrancar, y Arx al pasar a vigilarlo. `watched` es el
     conjunto de servicios: `watched2` corta lo que no está permitido; `watched_obs` solo lo anota."""
     lines = [f'add element inet arx {watched} {{ "{path}" }}']
-    for fam in ("4", "6"):
-        elems = [f'"{path}" . {proto} . {net} . {port}' for proto, net, port in _allowed(s)
-                 if (":" in net) == (fam == "6")]
-        if elems:
-            lines.append(f"add element inet arx ok{fam} {{ {', '.join(elems)} }}")
+    for name, rows in _lists(s).items():
+        if rows:
+            mine = ", ".join(f'"{path}" . {proto} . {net} . {port}' for proto, net, port in rows)
+            lines.append(f"add element inet arx {name} {{ {mine} }}")
     return "\n".join(lines) + "\n"
+
+
+def _drop_leftover(path: str, s: dict) -> int:
+    """Quita del núcleo lo que el servicio tiene cargado y ya no está en sus listas: cargarlas solo añade. Cuántos eran."""
+    cid, gone = _cgroup_id(path), 0
+    for name, rows in _lists(s).items() if cid else ():
+        extra = cutchain.leftover(name, int(cid), rows)
+        if extra:
+            nftnl.delete_elements(name, extra)
+            sweepcache.forget(("nft",))
+            gone += len(extra)
+    return gone
+
+
+def _cut_open(path: str, s: dict) -> int:
+    """Corta lo que el servicio tenga abierto hacia lo que se le quitó: la cadena juzga lo que se abre, y esto ya lo estaba.
+    Cuántas conexiones eran."""
+    from arx.modules import egress, flowwatch, response
+    nets = [(proto, ipaddress.ip_network(net), port) for proto, net, port in _barred(s)]
+    if not nets:
+        return 0
+    mine = []
+    for k in flowwatch.dump_out():
+        dst = ipaddress.ip_address(str(k["dst"]).removeprefix("::ffff:"))
+        if any(k["proto"] == proto and k["dport"] == port and dst.version == net.version and dst in net for proto, net, port in nets) \
+                and egress.place(flowwatch._cgroup_path(k.get("cgroup"))).path == path:
+            mine.append(k)
+    cut = flowwatch.close(mine)
+    if cut:
+        response.record({"kind": "profile_cut_open", "detail": s["unit"], "result": cut,
+                         "target": sorted({f"{k['dst']}:{k['dport']}/{k['proto']}" for k in mine})[:16]})
+    return cut
 
 
 def dropin_text(file: str) -> str:
     nft = runcmd.tool("nft") or "/usr/sbin/nft"
-    # «-» el fallo no impide el arranque (la tabla puede no existir aún en el boot);
+    # «-» el fallo no impide el arranque;
     # «+» corre como root: con User=www-data el ExecStartPre heredaría ese usuario y no
     # podría leer el archivo (dir 0700) ni tocar nft sin CAP_NET_ADMIN (B55, prueba real F2)
+    # primero la cadena que corta y sus sets, si faltan (un arranque del sistema, un firewall vaciado: `cutchain`); después, la
+    # lista de este servicio. Si algo falla, el servicio arranca igual y el barrido lo dice (`_started_loose`)
     return ("# Arx: behavior watch. Do not edit; arx service uninstall removes it.\n"
-            f"[Service]\nExecStartPre=-+{nft} -f {file}\n")
+            f"[Service]\nExecStartPre=-+{nft} -f {cutchain.path()}\nExecStartPre=-+{nft} -f {file}\n")
 
 
 def _pin(path: str, s: dict) -> bool:
@@ -1403,16 +1760,18 @@ def _pin(path: str, s: dict) -> bool:
     unit = s["unit"]
     os.makedirs(_files_dir(), mode=0o700, exist_ok=True)
     file = str(_files_dir() / f"{unit}.nft")
-    with open(file, "w", encoding="utf-8") as f:
-        f.write(nft_text(path, s))
+    cutchain.write()
+    config.write_file(file, nft_text(path, s))
     d = os.path.join(SYSTEMD_DIR, f"{unit}.d")
     os.makedirs(d, exist_ok=True)
     text = dropin_text(file)
-    with open(os.path.join(d, DROPIN), "w", encoding="utf-8") as f:
-        f.write(text)
     from arx.modules import integrity
-    integrity.register_own(os.path.join(d, DROPIN), text)  # B73: lo escribió Arx, no es un intruso
-    return _nft("-f", file)
+    integrity.place_own(os.path.join(d, DROPIN), text)  # B73: lo escribió Arx, no es un intruso
+    loaded = _nft("-f", file)
+    if loaded:   # primero lo permitido y luego fuera lo que sobra: lo que sigue valiendo no se corta ni un instante
+        _drop_leftover(path, s)
+        _cut_open(path, s)
+    return loaded
 
 
 def _unpin(unit: str) -> None:
@@ -1423,6 +1782,75 @@ def _unpin(unit: str) -> None:
             os.unlink(p)
         except OSError:
             pass
+
+
+def enforced_now(subjects: dict | None = None) -> dict[str, dict]:
+    """{ruta: {id, fams, text, known}} de los servicios en marcha a los que se corta: su cgroup de ahora, las familias (4, 6) con
+    destinos permitidos, lo que hay que cargar en el núcleo y si ese cgroup ya se conocía en un barrido anterior."""
+    subjects = (load().get("subjects") or {}) if subjects is None else subjects
+    out = {}
+    for path, s in subjects.items():
+        if isinstance(s, dict) and s.get("enforced") and s.get("status") == "watching" and (cid := _cgroup_id(path)):
+            out[path] = {"id": int(cid), "fams": {"6" if ":" in net else "4" for _proto, net, _port in _allowed(s)},
+                         "barred": {"6" if ":" in net else "4" for _proto, net, _port in _barred(s)},
+                         "text": nft_text(path, s), "known": cid in (s.get("ids") or [])}
+    return out
+
+
+def _started_loose(started: list[tuple[str, dict, str]]) -> list[dict]:
+    """De los servicios que estrenan cgroup desde el barrido anterior, los que no están en el núcleo: su `ExecStartPre` no pudo
+    cargar el corte. Se carga ahora y se dice, con lo que tengan abierto fuera de lo permitido."""
+    have = cutchain.loaded("watched2") if started else None
+    if have is None:
+        return []
+    out = []
+    for path, s, cid in started:
+        if int(cid) in have or _cgroup_id(path) != cid:   # otro reinicio entre medias: el barrido siguiente
+            continue
+        back = _pin(path, s)
+        out.append({"sev": "high", "kind": "cut_late",
+                    "detail": tr("{unit} started without the cut of its outbound connections: until now it could open any",
+                                 unit=s["unit"]) + ("" if back else tr("; and it could not be put in place now either")),
+                    "why": tr("a watched service loads its own list before it starts; if that fails, what it opens in the "
+                              "meantime is not cut. Look at  systemctl status {unit}  for what failed", unit=s["unit"]),
+                    "target": {"unit": s["unit"], "restored": back}, "fp_key": f"cut_late|{path}|{cid}"})
+        out += opened_outside([path], {path: s})
+    return out
+
+
+def opened_outside(paths, subjects: dict | None = None, socks=None, cgroup_path=None) -> list[dict]:
+    """Las conexiones TCP abiertas ahora por esos servicios fuera de lo permitido. El corte juzga las nuevas: esto mira lo que
+    se abrió mientras faltaba."""
+    from arx.modules import egress, flowwatch
+    subjects = (load().get("subjects") or {}) if subjects is None else subjects
+    want = {p: subjects[p] for p in paths if p in subjects}
+    if not want:
+        return []
+    socks = flowwatch.dump_tcp(outbound_only=True) if socks is None else socks
+    out, seen = [], set()
+    for k in socks or ():
+        path = egress.place((cgroup_path or flowwatch._cgroup_path)(k.get("cgroup"))).path
+        s, dst, port = want.get(path), str(k.get("dst") or "").removeprefix("::ffff:"), k.get("dport")
+        if s is None or not dst or (path, dst, port) in seen or _covered(s, "tcp", dst, port) or \
+                k.get("src") == k.get("dst") or not _leaves(dst):
+            continue
+        seen.add((path, dst, port))
+        out.append({"sev": "high", "kind": "egress_profile",
+                    "detail": tr("{unit} opened {ip}:{port}/{proto}, outside its usual behavior, while its cut was not in "
+                                 "place, and the connection is still open", unit=s["unit"], ip=dst, port=port, proto="tcp"),
+                    "why": tr("a program that starts talking somewhere new is how a compromised update calls home"),
+                    "target": {"unit": s["unit"], "ip": dst, "port": port, "proto": "tcp"},
+                    "set": "egress_profile", "item": f"{path}|tcp|{dst}|{port}",
+                    "fp_key": f"egress_profile|{path}|tcp|{dst}|{port}"})
+    return out
+
+
+def _leaves(dst: str) -> bool:
+    """¿Sale de este host? (el corte no mira la interfaz local)"""
+    try:
+        return not ipaddress.ip_address(dst).is_loopback
+    except ValueError:
+        return False
 
 
 def _finding_denied(path: str, proto: str, ip: str, port: int, enforced: bool) -> dict:
@@ -1440,19 +1868,21 @@ def _finding_denied(path: str, proto: str, ip: str, port: int, enforced: bool) -
 
 
 def _covered(s: dict, proto: str, ip: str, port: int) -> bool:
-    for p, net, pt in _allowed(s):
-        try:
-            if p == proto and pt == port and ipaddress.ip_address(ip) in ipaddress.ip_network(net):
-                return True
-        except ValueError:
-            continue
-    return False
+    def among(rows) -> bool:
+        for p, net, pt in rows:
+            try:
+                if p == proto and pt == port and ipaddress.ip_address(ip) in ipaddress.ip_network(net):
+                    return True
+            except ValueError:
+                continue
+        return False
+    return among(_allowed(s)) and not among(_barred(s))
 
 
 # ── el barrido ───────────────────────────────────────────────────────────────
 def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None = None) -> list[dict]:
     """Aprende, decide si alargar o empezar a vigilar, y avisa de lo cortado. Devuelve hallazgos."""
-    from arx.modules import provenance, response, vaccines
+    from arx.modules import provenance, response, secondlook, sensorcap, vaccines
     if not (response._is_linux_root() and response._nft_available()):
         return []
     if provenance.system_root():
@@ -1475,15 +1905,18 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         reported = st.setdefault("reported", {})
         with _sec("profile.running"):
             running = running_services()
-        fresh = [p for p in running if p not in subjects and p not in confined and _PATH_RE.match(p)]
+        fresh = [p for p in running if p not in subjects and p not in confined and _wanted(p)]
         if len(fresh) > 1:  # varios servicios nuevos a la vez (el primer arranque): sus unidades, en una consulta
             try:
                 _warm_unit_owners([p.rsplit("/", 1)[-1] for p in fresh])
             except NoAnswer:  # dpkg no contestó: sin paquete conocido no se crea ningún perfil; otro barrido
                 running = []
         for path in running:
-            if path not in subjects and path not in confined and _PATH_RE.match(path):
-                subject = _new_subject(path, now, cfg)
+            if path not in subjects and path not in confined and _wanted(path):
+                kin = _family(path, subjects)
+                if len(kin) >= MAX_INSTANCES:
+                    continue   # decenas de instancias: las que ya tienen perfil; las demás las miran beacon y flowwatch
+                subject = _like_its_kin(path, _new_subject(path, now, cfg), kin, subjects)
                 if subject:
                     subjects[path] = subject
         # versiones solo si dpkg cambió; lo ya actualizado se re-evalúa una hora (el modelo llega después)
@@ -1515,6 +1948,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
             seen = _elements(f"seen{fam}", strict=True)
             if seen is None:
                 unread, seen = True, []
+            sensorcap.note_size("seen", len(seen), 65535)
             by_id = {i: p for p, x in subjects.items() for i in x.get("ids") or []}
             for item in seen:
                 cg, proto, ip, port = item
@@ -1529,12 +1963,14 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                     d = s["dest"].setdefault(key, {"first": _iso(_noted_at(item, s, now) if path in ending else now),
                                                    "n": 0})
                     d["last"], d["n"] = _iso(now), d["n"] + 1
+                    first = _parse(s.get("first_seen"))
+                    secondlook.note(d, ip, path, first.timestamp() if first else None, now.timestamp())
                     if vaccines._vaccine_for_ip(ip, active):
                         s.setdefault("intel", [])
                         if ip not in s["intel"]:
                             s["intel"].append(ip)
                 elif not (enforce and s.get("enforced")) and not _covered(s, proto, ip, port) \
-                        and not _OBSERVE_ONLY.match(s["unit"]):
+                        and not _OBSERVE_ONLY.match(s["unit"]) and not _second_time(path, proto, ip, port, subjects, now):
                     findings.append(_finding_denied(path, proto, ip, port, enforced=False))
             # lo leído se quita DESPUÉS de procesarlo: el conjunto guarda solo lo de la última ventana, no un día
             # entero. Cada elemento cuesta ~8 ms de CPU al listarlo (piloto A: 283 elementos, 2,7 s cada 5 min)
@@ -1552,6 +1988,11 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                                              {"first": _iso(now), "n": 0})
                     d["last"], d["n"] = _iso(now), d["n"] + 1
             _forget_read(f"seenp{fam}", seenp, _port_element_key)
+        with _sec("profile.instances"):
+            _forget_gone_instances(subjects, running, now)
+            repin = [p for p in _share_learned(subjects) if enforce and subjects[p].get("enforced") and _cgroup_exists(p)]
+        for path in repin:
+            _pin(path, subjects[path])
         for path, s in subjects.items():
             until = _parse(s.get("observe_until"))
             if s["status"] != "observing" or not until or now < until:
@@ -1586,8 +2027,12 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                 findings += _doc_apply(path, s, {k: tuple(v) for k, v in pending.items()})
                 if s.get("enforced") and _cgroup_exists(path):
                     _pin(path, s)
+        _sync_levels(subjects, response)
         _sync_seen_ports(subjects, response)
         housekeeping = _due("housekeeping", HOUSEKEEPING_EVERY_S, now)
+        if housekeeping:   # en el núcleo, lo de sus listas y nada más
+            for path in [p for p, s in subjects.items() if s.get("enforced")]:
+                _drop_leftover(path, subjects[path])
         members = None  # los servicios fijados siguen cargados: una lectura de watched2, no un `get` por servicio
         if enforce and any(x.get("enforced") for x in subjects.values()):
             epoch = response.tracking_epoch()
@@ -1595,6 +2040,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                 _pins_epoch[0] = epoch
                 members = _watched_members()
         obs = []  # servicios vigilados en «observar» que el kernel aún no conoce (los demás ya están cargados)
+        started = []   # servicios a los que se corta que estrenan cgroup desde el barrido anterior
         if _obs_epoch[0] != response.tracking_epoch():  # la tabla desapareció y volvió: otra vez todos
             _obs_epoch[0] = response.tracking_epoch()
             _obs_pinned.clear()
@@ -1604,8 +2050,10 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
             cid = _cgroup_id(path)
             if cid and cid not in s.setdefault("ids", []):
                 s["ids"] = (s["ids"] + [cid])[-ID_HISTORY:]
+                if enforce and s.get("enforced"):
+                    started.append((path, s, cid))
             if not enforce and not s.get("enforced") and cid and _cgroup_exists(path) \
-                    and _obs_pinned.get(path) != (cid, _allowed(s)):
+                    and _obs_pinned.get(path) != (cid, _lists(s)):
                 # nuevo, reiniciado con otro cgroup, o con lo permitido cambiado: un `arx accept` corre en la CLI,
                 # otro proceso, y lo aprendido llega del disco (HZ#12)
                 obs.append((path, s, cid))
@@ -1624,13 +2072,16 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                     stale = False
                 if stale:
                     _pin(path, s)  # drop-in escrito por otra versión de Arx (sin «+», B55): se migra solo
+        findings += _started_loose(started)
         if enforce:
             # un servicio que intentó salir y se reinició antes de este barrido sale como número: el
             # corte ya ocurrió, pero el aviso no se puede perder
             by_id = {i: p for p, s in subjects.items() for i in s.get("ids") or []}
             alive = set()
             for fam in ("4", "6"):
-                for cg, proto, ip, port in _elements(f"denied{fam}"):
+                cuts = _elements(f"denied{fam}")
+                sensorcap.note_size("denied", len(cuts), cutchain.DENIED_SIZE)
+                for cg, proto, ip, port in cuts:
                     path = cg if cg in subjects else by_id.get(cg) or (cg if cg.isdigit() else None)
                     if not path:
                         continue
@@ -1641,7 +2092,8 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                     # repite; al día siguiente vuelve a ser noticia (B53, prueba real F2)
                     if not last or (now - last).total_seconds() >= REPORTED_DEDUP_S:
                         reported[key] = _iso(now)
-                        findings.append(_finding_denied(path, proto, ip, port, enforced=True))
+                        if not _second_time(path, proto, ip, port, subjects, now):
+                            findings.append(_finding_denied(path, proto, ip, port, enforced=True))
             for key in list(reported):  # el elemento ya no está en nft: fuera la entrada muerta
                 if key not in alive:
                     del reported[key]
@@ -1773,6 +2225,12 @@ def accept_writable_script(item: str) -> bool:
     return True
 
 
+def _scripts_of(path: str, s: dict | None) -> dict | None:
+    """El perfil que dice qué scripts de sitios escribibles son normales para un servicio. Para una instancia de plantilla de
+    system.slice, ninguno: solo vale lo que aceptó una persona para su plantilla (`_accepted_scripts`), aprenda o no."""
+    return None if _IN_SYSTEM_RE.match(path) and not _PATH_RE.match(path) else s
+
+
 def _hot_writable_script(ev: dict) -> bool:
     """¿Se congela ya este script de un sitio escribible? Solo si el barrido también lo avisaría: no en los servicios
     que lanzan lo que se les pida (cron, atd) ni en los de mantenimiento, no mientras el servicio aprende y no si lo
@@ -1788,7 +2246,9 @@ def _hot_writable_script(ev: dict) -> bool:
         return interp.startswith("|") and interp not in _accepted_scripts(unit)
     if interp in _accepted_scripts(unit):
         return False
-    s = _HOT.get(unit)
+    if not _IN_SYSTEM_RE.match(unit) and unit not in _HOT:
+        return False   # un servicio de otro slice que aún aprende: lo decide el barrido
+    s = _scripts_of(unit, _HOT.get(unit))
     if s is not None:
         current = _hot_subject_now(unit) or s
         return interp not in (s.get("writable_scripts") or []) and \
@@ -1797,7 +2257,7 @@ def _hot_writable_script(ev: dict) -> bool:
         return True   # de un solo uso: nada que aprender, nunca lo tendrá
     # Sin perfil vigilado: si el barrido le hará un perfil (un servicio normal, recién arrancado), aprenderá; lo
     # decide él. Solo lo que nunca tendrá perfil (una instancia de plantilla) se congela ya, como avisaría el barrido.
-    return _hot_subject_now(unit) is None and not _PATH_RE.match(unit)
+    return not _PATH_RE.match(unit)
 
 
 def hot_verdict(ev: dict) -> str | None:
@@ -1821,10 +2281,10 @@ def hot_verdict(ev: dict) -> str | None:
     return None if current and _exec_known(current, ev, set(current.get("execs") or [])) else "webshell"
 
 
-def _verified(exe: str) -> bool:
-    from arx.modules import provenance
+def _verified(exe: str, pid: int | None = None) -> bool:
+    from arx.modules import exeid
     try:
-        return bool(provenance.verify_file(exe).get("verified"))
+        return bool(exeid.verify(pid, exe).get("verified"))
     except Exception:
         return False
 
@@ -2055,13 +2515,23 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
                 seen.append(item)
             continue
         s = subjects.get(ev["unit"])
+        # los servicios de otro slice empiezan a verse ahora: hasta que terminen de aprender, solo aprenden
+        if not _IN_SYSTEM_RE.match(ev["unit"]) and \
+                (s is None or s["status"] == "observing" or _exec_phase(s, now, cfg) == "learn"):
+            if s is not None and not (_EXEC_FREE.match(s["unit"]) or _OBSERVE_ONLY.match(s["unit"])):
+                if ev["exe"] not in s.setdefault("execs", []):
+                    s["execs"].append(ev["exe"])
+                    s["exec_open"] = bool(s.get("exec_open")) or len(s["execs"]) > MAX_EXECS
+                if script := ev.get("script") or execwatch.writable_script(ev):
+                    _writable_script_known(s, _with_script(ev, script), now, cfg)
+            continue
         if ev.get("preauth"):
             why = "sshd"
         elif execwatch.webshell(ev):
             # lo aceptado por una persona no vuelve a sonar: la vía caliente ya lo honraba (B56, F3)
             why = None if s and _exec_known(s, ev, set(s.get("execs") or [])) else "webshell"
         elif (script := ev.get("script") or execwatch.writable_script(ev)) and \
-                not _writable_script_known(s, _with_script(ev, script), now, cfg):
+                not _writable_script_known(_scripts_of(ev["unit"], s), _with_script(ev, script), now, cfg):
             why = "tmp_script"
         else:
             why = None
@@ -2075,7 +2545,7 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
                 if len(s["execs"]) > MAX_EXECS:
                     s["exec_open"] = True
             elif phase == "watch" and not _exec_known(s, ev, known):
-                why = "unexpected" if _LOLBINS.match(os.path.basename(ev["exe"])) or not _verified(ev["exe"]) \
+                why = "unexpected" if _LOLBINS.match(os.path.basename(ev["exe"])) or not _verified(ev["exe"], ev["pid"]) \
                     else "verified"
         # La cola ya tiene cota dura. Un límite de ruido aquí consumía y perdía el resto de la ráfaga:
         # response.handle deduplica por servicio/programa sin borrar ejecutables ni PIDs distintos.
@@ -2105,8 +2575,9 @@ def _dns_events(subjects: dict, now: datetime, cfg: dict) -> list[dict]:
     paths = sorted(p for p, s in subjects.items() if not _OBSERVE_ONLY.match(s["unit"]) and _cgroup_exists(p))
     dnswatch.sync(paths, tuple((p, _cgroup_id(p)) for p in paths))
     findings, said = [], set()
+    by_unit = {p.rsplit("/", 1)[-1]: p for p in paths}   # el nombre de una unidad es único en el gestor del sistema
     for unit, name in dnswatch.drain():
-        path = f"system.slice/{unit}"
+        path = by_unit.get(unit) or f"system.slice/{unit}"
         s = subjects.get(path)
         if not s or _OBSERVE_ONLY.match(unit):
             continue
@@ -2315,7 +2786,7 @@ def _read_events(subjects: dict, now: datetime, cfg: dict) -> list[dict]:
 def accept_read(item: str) -> bool:
     """«Que abra esto es normal»: lo decide una persona."""
     path, sep, f = str(item).partition("|")
-    if not (sep and _SERVICE_PATH_RE.match(path) and f.startswith("/")):
+    if not (sep and _ANY_SERVICE_PATH_RE.match(path) and f.startswith("/")):
         return False
     with config.locked("profiles"):
         st = load()
@@ -2324,6 +2795,7 @@ def accept_read(item: str) -> bool:
             return False
         if f not in s.setdefault("reads", []):
             s["reads"].append(f)
+        _mark_accepted(s, "reads", f)
         _save(st)
     return True
 
@@ -2331,7 +2803,7 @@ def accept_read(item: str) -> bool:
 def accept_library(item: str) -> bool:
     """«Que cargue esto es normal»: lo decide una persona."""
     path, sep, lib = str(item).partition("|")
-    if not (sep and _SERVICE_PATH_RE.match(path) and (lib.startswith("/") or lib.startswith("LD_PRELOAD="))):
+    if not (sep and _ANY_SERVICE_PATH_RE.match(path) and (lib.startswith("/") or lib.startswith("LD_PRELOAD="))):
         return False
     with config.locked("profiles"):
         st = load()
@@ -2340,8 +2812,10 @@ def accept_library(item: str) -> bool:
             return False
         if lib.startswith("LD_PRELOAD="):
             s["preload"] = sorted(set(s.get("preload") or []) | {lib[len("LD_PRELOAD="):]})
+            _mark_accepted(s, "preload", lib[len("LD_PRELOAD="):])
         else:
             s["maps"] = sorted(set(s.get("maps") or []) | {lib})
+            _mark_accepted(s, "maps", lib)
         _save(st)
     return True
 
@@ -2349,7 +2823,7 @@ def accept_library(item: str) -> bool:
 def accept_domain(item: str) -> bool:
     """«Este dominio es normal para este servicio»: lo decide una persona."""
     path, sep, dom = str(item).partition("|")
-    if not (sep and _SERVICE_PATH_RE.match(path) and re.fullmatch(r"[a-z0-9_.-]{1,253}", dom)):
+    if not (sep and _ANY_SERVICE_PATH_RE.match(path) and re.fullmatch(r"[a-z0-9_.-]{1,253}", dom)):
         return False
     with config.locked("profiles"):
         st = load()
@@ -2358,6 +2832,7 @@ def accept_domain(item: str) -> bool:
             return False
         if dom not in s.setdefault("domains", []):
             s["domains"].append(dom)
+        _mark_accepted(s, "domains", dom)
         _save(st)
     return True
 
@@ -2370,11 +2845,12 @@ def _cleanup_dead() -> None:
     usar `nft`, un fallo basta para dejarlo: los demás fallarían igual (un proceso por elemento y por pasada, sin borrar nada)."""
     # Los sets se leen ANTES de mirar qué cgroups existen, y el mapa es de ahora, no el del principio del barrido: lo anotado
     # o fijado después (un servicio recién reiniciado) no está en lo leído, y nada vivo puede parecer muerto.
-    raws = {name: _nl_elements(name) for name in ("ok4", "ok6", "watched2", "watched_obs", "seen_ports")}
+    few = (*cutchain.BARRED, "nested2")   # casi vacíos: si el núcleo no contesta por netlink, no merecen un `nft` cada uno
+    raws = {name: _nl_elements(name) for name in ("ok4", "ok6", "watched2", "watched_obs", "seen_ports", "deep", *few)}
     live = _live_cgroups(fresh=True)
-    for name in ("ok4", "ok6"):
+    for name in ("ok4", "ok6", *cutchain.BARRED):
         dead = _dead_ok(raws[name], live)
-        if dead is not None:
+        if dead is not None or name in few:
             if dead:
                 nftnl.delete_elements(name, dead)
                 sweepcache.forget(("nft",))
@@ -2382,9 +2858,9 @@ def _cleanup_dead() -> None:
         for cg, proto, net, port in _elements(name):
             if cg.isdigit() and not _nft("delete", "element", "inet", "arx", name, f"{{ {cg} . {proto} . {net} . {port} }}"):
                 break
-    for name in ("watched2", "watched_obs", "seen_ports"):
+    for name in ("watched2", "watched_obs", "seen_ports", "deep", "nested2"):
         dead = _dead_members(raws[name], live)
-        if dead is not None:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
+        if dead is not None or name in few:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
             if dead:
                 nftnl.delete_elements(name, dead)
                 sweepcache.forget(("nft",))
@@ -2404,17 +2880,21 @@ def accept_exec(item: str, scope: str | None = None) -> bool:
     from arx.modules import execwatch
     path, sep, exe = str(item).partition("|")
     ssh = bool(execwatch.SSH_UNIT_RE.match(path))  # también sshd@<conexión>, bajo system-sshd.slice (Debian 13)
-    if not (sep and (_SERVICE_PATH_RE.match(path) or ssh) and exe.startswith("/") and "|" not in exe):
+    if not (sep and (_ANY_SERVICE_PATH_RE.match(path) or ssh) and exe.startswith("/") and "|" not in exe):
         return False
     with config.locked("profiles"):
         st = load()
         s = (st.get("subjects") or {}).get(path)
         if s is not None and exe not in s.setdefault("execs", []):
             s["execs"].append(exe)
+        if s is not None:
+            _mark_accepted(s, "execs", exe)
         if s is not None and scope == "dir" and os.path.dirname(exe) not in _BROAD_DIRS:  # nunca todo /usr/bin
             s["exec_patterns"] = sorted(set(s.get("exec_patterns") or []) | {os.path.dirname(exe) + "/*"})
+            _mark_accepted(s, "exec_patterns", os.path.dirname(exe) + "/*")
         if s is not None and scope == "children":
             s["exec_parents"] = sorted(set(s.get("exec_parents") or []) | {exe})
+            _mark_accepted(s, "exec_parents", exe)
         if ssh:
             st["sshd_allowed"] = sorted(set(st.get("sshd_allowed") or []) | {exe})
             # el vigilante lo ve en el login siguiente, sin esperar al barrido (A#11)
@@ -2436,7 +2916,7 @@ def accept(item: str) -> bool:
         if not s:
             return False
         key = f"{proto}|{_net_of(ip)}|{port}"
-        s["dest"].setdefault(key, {"first": _iso(_now()), "n": 0, "accepted": True})
+        s["dest"].setdefault(key, {"first": _iso(_now()), "n": 0})["accepted"] = True
         s["excluded"] = [x for x in s.get("excluded") or [] if x != key]  # decide una persona, no el modelo
         st.get("reported", {}).pop(item, None)
         if s.get("enforced"):
@@ -2447,6 +2927,10 @@ def accept(item: str) -> bool:
 
 def release_all() -> int:
     """Quita los drop-ins y ficheros de vigilancia (al desinstalar el servicio)."""
+    try:
+        os.unlink(cutchain.path())
+    except OSError:   # nunca se cortó a ninguno
+        pass
     st = load()
     n = 0
     for s in (st.get("subjects") or {}).values():

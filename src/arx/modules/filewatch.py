@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import collections
 import ctypes
-import glob
 import os
 import select
+import stat
 import struct
 import threading
 import time
@@ -55,9 +55,14 @@ _RESPONSE = struct.Struct("=iI")    # fanotify_response
 
 
 def sensitive_files() -> list[str]:
+    """Los que hay ahora. Varios están en la casa de una cuenta: se buscan con fsworker, que no entra en lo que sirva el
+    sistema de ficheros de un usuario y contesta en un plazo."""
+    from arx.modules import fsworker
     out = set()
     for pattern in SENSITIVE:
-        out |= {p for p in glob.glob(pattern) if not p.endswith(".pub") and os.path.isfile(p)}
+        for p in fsworker.glob(pattern, 1024) or ():
+            if not p.endswith(".pub") and stat.S_ISREG((fsworker.stat(p) or {}).get("mode") or 0):
+                out.add(p)
     return sorted(out)
 
 
@@ -86,7 +91,7 @@ def _mark(libc, fd: int) -> None:
     for path in sensitive_files():  # un fichero reescrito (passwd) es otro inodo: se vuelve a marcar
         ctypes.set_errno(0)
         rc = libc.fanotify_mark(fd, FAN_MARK_ADD, FAN_OPEN_PERM if PERMISSION else FAN_OPEN, AT_FDCWD,
-                                path.encode())
+                                os.fsencode(path))
         if rc == 0:
             marked.append(path)
         else:
@@ -227,7 +232,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
             if not _state["running"] or _state["fd"] != fd:
                 break  # parado mientras esperaba: lo que haya en ese número ya no es nuestro
             try:
-                data = os.read(fd, 65536)
+                data, _emptied = fanfd.read(fd)
             except BlockingIOError:
                 continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
             except OSError:

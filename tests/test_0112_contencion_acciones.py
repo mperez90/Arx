@@ -39,6 +39,10 @@ from arx import config  # noqa: E402
 from arx.i18n import tr  # noqa: E402
 from arx.modules import (baseline, containers, gate, integrity, intrusion, procid, procsig, response,  # noqa: E402
                          safepath, service)
+from arx.modules.response import freezer  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(__file__))
+import _fakecgroup  # noqa: E402
 
 LINUX = sys.platform.startswith("linux")
 _REAL_TRUSTED = procid.trusted_file
@@ -455,6 +459,7 @@ class HeldInTheFreezer(Isolated):
         self.where = {}   # pid → cgroup (lo que leería /proc/<pid>/cgroup)
         for obj, name, value in (
                 (response, "CGROUP_FS", self.cg),
+                (freezer, "kernel_set", _fakecgroup.kernel_set),
                 (response, "_is_linux_root", lambda: True),
                 (response, "_can_freeze", lambda: True),
                 (response, "_is_own_process", lambda pid: False),
@@ -683,7 +688,7 @@ class ConcreteProcesses(Isolated):
 
     def test_a_system_program_is_not_suspended_all_at_once(self):
         with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4194407, 4194408]), \
-                mock.patch.object(response, "_packaged", lambda exe: True):
+                mock.patch.object(response, "_packaged", lambda exe, *_pid: True):
             status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
         self.assertIsNone(revert)
         self.assertEqual(self.sent, [])
@@ -696,7 +701,7 @@ class ConcreteProcesses(Isolated):
             births.update({4194407: 5, 4194408: 6})
             return [4194407, 4194408]
         with mock.patch.object(response, "_pids_for_exe", pids), \
-                mock.patch.object(response, "_packaged", lambda exe: False):
+                mock.patch.object(response, "_packaged", lambda exe, *_pid: False):
             status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
         self.assertEqual(sorted(p for p, _s, _k in self.sent), [4194407, 4194408])
         self.assertEqual((revert["pids"], revert["births"], revert["pid_only"]), ([4194407, 4194408], {"4194407": 5, "4194408": 6},

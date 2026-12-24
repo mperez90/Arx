@@ -241,6 +241,9 @@ def check_exec_watch(c: dict) -> dict:
     if process.get("lost"):
         detail += tr(" · {n} lost event(s)", n=process["lost"])
         status = _worst(status, WARN)
+    if (process.get("connector") or {}).get("deaf"):
+        detail += tr(" · the kernel is not telling Arx about new processes now")
+        status = _worst(status, FAIL)
     fix = ""
     if status == FAIL:
         fix = tr("the kernel connector or fanotify is not available here (a container or a locked-down kernel?): "
@@ -577,6 +580,12 @@ def _live_verdict(cfg: dict) -> dict:
 # ── 10. alerts ───────────────────────────────────────────────────────────────
 def check_alerts(c: dict) -> dict:
     from arx import notify
+    from arx.modules import selfprotect
+    if selfprotect.held_back():
+        return _check("alerts", WARN, tr("Arx's gate cannot vouch the configuration yet: the alerts wait and go out "
+                                         "once it does; meanwhile only a fixed notice goes by the channels "
+                                         "config.json names"),
+                      tr("look at  sudo arx protect status  and  journalctl -u arx-gate"))
     channels = notify.channels(c["cfg"])
     if not channels:
         return _check("alerts", WARN, tr("no alert channel configured: nobody is told when Arx finds something"),
@@ -724,7 +733,7 @@ def _healthz(endpoint: str) -> dict:
 # ── 12. host ─────────────────────────────────────────────────────────────────
 def _missing_key_sets() -> list[str] | None:
     """Los sets clave que faltan en la tabla `inet arx`; None si no se pudieron listar (solo nombres, sin elementos)."""
-    out = _run(["nft", "list", "sets"])
+    out = _run(["nft", "-t", "list", "sets"])
     if out is None or out[0] != 0:
         return None
     block = re.search(r"table inet arx \{(.*?)\n\}", out[1], re.S)
@@ -813,7 +822,7 @@ def check_host(c: dict) -> dict:
             if missing is None:
                 parts.append(tr("could not list the sets of Arx's table"))
                 statuses.append(WARN)
-                fixes.append(tr("sudo nft list sets"))
+                fixes.append(tr("sudo nft -t list sets"))
             elif missing:
                 parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
                 statuses.append(FAIL if enforce else WARN)
@@ -1104,6 +1113,26 @@ def check_gate_pin(c: dict) -> dict:
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}
+    sealed = [str(x) for x in (st.get("programs_sealed") or []) if x]
+    if sealed:          # gate-vuelve (2): lo que no se vuelve a cargar en este arranque, y qué deja de cubrir
+        from arx.modules import bpflsm
+        covers = [tr(c) for c in (bpflsm.program_covers(n) for n in sealed) if c]
+        return _check("gate_pin", FAIL,
+                      tr("not loaded in this boot (the kernel failed with them): {names}; not covered until the server "
+                         "restarts or Arx or the kernel is updated: {covers}", names=", ".join(sealed),
+                         covers="; ".join(covers) or tr("what those programs do")),
+                      tr("look at  journalctl -k -b | grep -i bpf; a restart of the server loads them again"))
+    from arx.modules import selfprotect
+    gst = selfprotect.ask_gate({"op": "status"}) or {}
+    if gst.get("self_missing"):         # gate-vuelve: la autoprotección sin sus programas LSM, y lo que sigue
+        what = tr("self-protection not in the kernel ({why}); not covered: {missing}; in force: {kept}",
+                  why=str(gst.get("why") or "?")[:200], missing="; ".join(gst["self_missing"]),
+                  kept="; ".join(gst.get("self_kept") or []))
+        if gst.get("why_code") == "no_attach":
+            return _check("gate_pin", WARN, what, tr("a kernel that attaches LSM programs (BPF trampolines) loads them; "
+                                                     "this one is looked at once per gate start"))
+        return _check("gate_pin", WARN, what, tr("the gate tries again by itself; look at  journalctl -u arx-gate  and "
+                                                 "at the policy of the security modules listed"))
     lim = st.get("limits") if isinstance(st.get("limits"), dict) else {}
     limits = tr("the gate cannot put back its limits nor those of Arx's slice: {why}", why=str(lim["why"])[:160]) \
         if lim.get("why") else None    # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups
@@ -1124,6 +1153,38 @@ def check_gate_pin(c: dict) -> dict:
                                          "protection while the gate comes back"))
     return _check("gate_pin", OK, tr("bpf-lsm backend lives with the gate (self-protection off or not pinned yet)"))
 SECRETS_OLD = re.compile(r"^kernel \((?:old programs|not mended): (.*)\)$", re.S)
+
+
+def check_peer_identity(c: dict) -> dict:
+    """V1 (peerid): ¿puede el gate saber quién tiene de verdad el otro extremo de una conexión? Cómo lo comprueba en este
+    núcleo (peerid.method: exacto; de solo lectura con ptrace_scope=3; por eco sin unix_diag; o de ninguna forma) y lo
+    último que el gate no pudo comprobar. Sin poder comprobarlo, lo que solo puede pedir un proceso de Arx concreto (el
+    guardián, la parada de su unidad, el relevo, el canal de un equipo) se niega: FAIL, con la salida."""
+    if not sys.platform.startswith("linux"):
+        return _check("peer_identity", OK, tr("not checked here (Linux only)"))
+    from arx.modules import peerid, selfprotect
+    try:
+        how = peerid.method()
+    except Exception as e:  # noqa: BLE001 - sin poder probarlo, se dice
+        how = f"{type(e).__name__}: {e}"
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    last = str(st.get("peer_why") or "")
+    if how not in ("exact", "read-only", "name") or last.startswith("unverifiable"):
+        why = last[len("unverifiable: "):] if last.startswith("unverifiable") else how
+        return _check("peer_identity", FAIL, tr("the gate cannot tell who holds the other end of its connections ({why}): "
+                                                "what only Arx's guardian, the stop of its unit or its relay may ask "
+                                                "is refused", why=why),
+                      tr("it needs pidfd_getfd (kernel 5.6 or later) or unix_diag:  modprobe unix_diag  (with "
+                         "kernel.modules_disabled=1 it is loaded at the next boot: restart the server)"))
+    if how == "name" or st.get("peer_method") == "pidfd":
+        return _check("peer_identity", WARN, tr("the gate checks who holds the other end of its connections without "
+                                                "unix_diag ({how}): it still works, with less certainty for the roles "
+                                                "systemd gives", how=tr("by naming its end") if how == "name" else
+                                                tr("by the pidfd of the connection")),
+                      tr("load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it "
+                         "in modules-load.d)"))
+    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else ""
+    return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked") + note)
 
 
 def check_gate_secrets(c: dict) -> dict:
@@ -1188,13 +1249,17 @@ def check_kshield(c: dict) -> dict:
     brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
     note = (" · " + tr("kernel brake: this kernel's BTF does not name {args}; it uses their usual place",
                        args=", ".join(str(a) for a in brake["assumed"][:4]))) if brake.get("assumed") else ""
+    lack = [tr("kernel brake: this kernel has the {h} hook but not what Arx reads from it ({what})", h=h, what=str(w)[:120])
+            for h, w in sorted((brake.get("incomplete") or {}).items())]
+    note += "".join(" · " + x for x in lack)
+    level, fix = (WARN, tr("send this report (arx doctor --json)")) if lack else (OK, "")
     st = selfprotect.ask_gate({"op": "status"}) or {}
     if not st:
-        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)") + note)
+        return _check("kshield", level, tr("not checked: the gate does not answer (see the service check)") + note, fix)
     if st.get("kcover") is None and not st.get("kcover_failed"):
         # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
         why = st.get("kcover_why") or tr("the gate did not load it")
-        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]) + note)
+        return _check("kshield", level, tr("kernel shield not active: {why}", why=str(why)[:200]) + note, fix)
     rep = kcover.shield_report(st)
     parts = kcover.shield_parts(rep)
     count = tr("{n} programs loaded", n=rep["loaded"]) + note
@@ -1204,7 +1269,28 @@ def check_kshield(c: dict) -> dict:
         return _check("kshield", WARN, count + " · " + "; ".join(parts),
                       tr("what did not load leaves that limit open on this server; send this report "
                          "(arx doctor --json) and look at: sudo arx protect modules status"))
-    return _check("kshield", OK, count)
+    return _check("kshield", level, count, fix)
+
+
+def check_kernel_switches(c: dict) -> dict:
+    """Los interruptores del núcleo que usan los programas de Arx (ftguard), según el gate."""
+    from arx.modules import ftguard, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("switches", OK, tr("not checked: the gate does not answer (see the service check)"))
+    if st.get("switches") is None:
+        return _check("switches", OK, tr("no kernel program of Arx is used here"))
+    bad = ftguard.problems(st) or ftguard.runs_problems(st)
+    if bad:
+        return _check("switches", FAIL, "; ".join(t for t, _ in bad), bad[0][1])
+    bad = ftguard.sysctl_problems(st)
+    if bad:
+        return _check("switches", WARN, "; ".join(t for t, _ in bad), bad[0][1])
+    keys = ", ".join(sorted(st["switches"]))
+    if (st.get("runs") or {}).get("ok"):
+        return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys}), and checks every second "
+                                         "that they run", keys=keys))
+    return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys})", keys=keys))
 
 
 def check_own_sockets(c: dict) -> dict:
@@ -1396,14 +1482,15 @@ def check_samba(c: dict) -> dict:
                   "sudo arx proposals apply smb-auth-audit")
 
 
-CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets), ("exec_watch", check_exec_watch),
+CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
+          ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("accounts", check_accounts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable),
+          ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("valuable", check_valuable),
           ("own_sockets", check_own_sockets),
           ("dns_boot", check_dns_boot), ("samba", check_samba))
 

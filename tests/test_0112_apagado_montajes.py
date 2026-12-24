@@ -332,11 +332,12 @@ class WhatIsWrittenThroughADescriptorGoesToTheMountOfNow(t._Clean):
         with open(src, "wb") as f:
             f.write(b"x")
         with mock.patch.object(config, "_fd_in_place", lambda fd, path: False):
-            self.assertFalse(safepath.write_file(target, b"x", 0o600))
+            with self.assertRaises(OSError):
+                safepath.create(target, b"x", 0o600)
             self.assertEqual(safepath.replace_file(target, b"x", 0o600), "error")
             self.assertFalse(recovery._restore_one(src, None, target))
         self.assertEqual(os.listdir(self.root), [])
-        self.assertTrue(safepath.write_file(target, b"x", 0o600))
+        safepath.create(target, b"x", 0o600)
 
     def test_the_export_file_looks_at_its_descriptor_before_each_write(self):
         from arx.export import transports
@@ -785,7 +786,7 @@ class TheConfigurationOnceTheDirectoriesAreJudged(t._Clean):
         config.write_json(config.config_path(), {"protect": {"enabled": True}})
 
     def test_with_its_loader_and_the_last_one_read_when_held(self):
-        self.assertEqual(config.config_after_places(), {"protect": {"enabled": True}})
+        self.assertEqual(config.config_after_places(), {"protect": {"enabled": True}, config.IN_FORCE_MARK: True})
         with open(config.config_path(), "w") as f:
             f.write('{"protect": {"enabled": false}}')            # lo de encima
         config._places["held"] = [self.c]

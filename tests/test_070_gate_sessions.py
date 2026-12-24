@@ -59,8 +59,9 @@ class Decide(Base):
         self.session(20, 1001)
         self.assertIsNone(gate.read_admins())
         self.assertFalse(gate.decide("/tmp/x", 20, ZONE, gate.Policy({}))[0])
-        self.proc["/proc/21/cgroup"] = SESSION.format(uid=1001)            # sin uid legible: tampoco
-        self.assertFalse(gate.decide("/tmp/x", 21, ZONE, gate.Policy({}, admins=set()))[0])
+        self.proc["/proc/21/cgroup"] = SESSION.format(uid=1001)            # sin uid legible no hay decisión
+        with self.assertRaises(gate.Unknown):
+            gate.decide("/tmp/x", 21, ZONE, gate.Policy({}, admins=set()))
 
     def test_the_file_the_guard_writes(self):
         self.assertTrue(gate.write_admins([1000, 1002]))

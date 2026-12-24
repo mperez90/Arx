@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 from arx.i18n import tr
 
 DETECTOR_FAIL_AFTER = 3          # fallos de un detector en la ventana hasta avisar (G-N3: no solo seguidos)
@@ -57,6 +57,8 @@ DISK_LOW_BYTES = 256 << 20       # por debajo, aviso: aún cabe todo, pero no po
 DISK_LOW_INODES = 2000
 DETECTORS_MAX = 512              # etiquetas distintas que se recuerdan (acotado)
 SILENCED_MAX = 256               # sitios distintos con errores apartados que se recuerdan (acotado)
+KEEP_WAITS_S = (0.5, 5.0, 30.0, 60.0)   # lo que se espera antes de volver a empezar un hilo que falló, según insista
+KEEP_HEALTHY_S = 600.0           # tanto tiempo sin fallar: lo siguiente es el primer fallo otra vez
 
 _lock = threading.Lock()
 _detectors: dict[str, dict] = {}
@@ -259,6 +261,29 @@ def _count_silenced(where: str, error: BaseException) -> None:
         rec[2] = time.time()
     except Exception:  # noqa: BLE001 - contar nunca puede ser lo que falle
         pass
+
+
+def keep(fn, *args, **kw) -> None:
+    """El cuerpo de un hilo que no tiene quien lo relance: si falla, se cuenta (también un error del sistema: lo que era un
+    vigía ya no lo es) y vuelve a empezar, más despacio si insiste. Acaba cuando `fn` acaba bien."""
+    tries = 0
+    while True:
+        began = time.monotonic()
+        try:
+            fn(*args, **kw)
+            return
+        except Exception as err:  # noqa: BLE001 - se cuenta con el nombre del hilo
+            counted(f"thread:{threading.current_thread().name}", err)
+        tries = 1 if time.monotonic() - began >= KEEP_HEALTHY_S else tries + 1
+        time.sleep(KEEP_WAITS_S[min(tries, len(KEEP_WAITS_S)) - 1])
+
+
+def thread_died(died) -> None:
+    """`threading.excepthook`: un hilo terminó por un error que nadie cogió. Se cuenta con su nombre, además de la traza que ya
+    salía en el diario."""
+    if died.exc_type is not SystemExit:
+        counted(f"thread:{died.thread.name if died.thread else '?'}", died.exc_value or died.exc_type())
+    threading.__excepthook__(died)
 
 
 def silenced_status(limit: int = 10) -> dict:
@@ -511,8 +536,10 @@ def check_writes(now: float | None = None) -> None:
             continue
         code = errno.errorcode.get(e.get("errno") or 0, "?")
         _queue({"sev": "high", "kind": "state_write_failed", "item": path,
-                "detail": tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
-                             "every turn", file=path, code=code, at=_iso(e.get("since"))),
+                "detail": (tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
+                              "every turn", file=path, code=code, at=_iso(e.get("since"))) if e.get("waits", True) else
+                           tr("Arx could not write {file} ({code}) since {at}: it tries again each time it has to write it",
+                              file=path, code=code, at=_iso(e.get("since")))),
                 "why": tr("a failing disk or a file someone made immutable stops Arx from keeping what it sees"),
                 "target": {"file": path, "errno": code, "fails": e.get("fails")},
                 "fp_key": f"state_write_failed|{path}|{code}|{int(now // WRITE_FAIL_TELL_S)}"})
@@ -1215,11 +1242,86 @@ def _real_kubelet(pid: str, proc: str) -> bool:
         exe = os.readlink(f"{proc}/{pid}/exe")
     except OSError:
         return False
-    if exe.endswith(" (deleted)") or not _root_only(exe) or not kubelet_package_file(exe):
-        return False
     cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
               None)
-    return cg == "/system.slice/kubelet.service"
+    if cg != "/system.slice/kubelet.service":
+        return False
+    if exe.endswith(" (deleted)"):
+        # rev-firmas (H3): sigue en marcha con el binario de antes de una actualización: cuenta si es el que se verificó
+        # de la versión anterior (su md5, del registro sellado), y se dice que hay que reiniciarlo
+        return _stale_kubelet(pid, proc, exe[:-len(" (deleted)")]) is not None
+    from arx.modules import exeid
+    return _root_only(exe) and kubelet_package_file(exe) and not exeid.another(int(pid), exe, proc)
+
+
+_kubelet_stale: dict = {}   # pid → (versión anterior, ruta): un kubelet que corre con su binario ya sustituido
+
+
+def _kubelet_ident(pid: str, proc: str) -> tuple:
+    """(pid, comienzo, inodo del ejecutable): el mismo proceso con el mismo binario (un pid reutilizado es otro)."""
+    stat_line = _read(f"{proc}/{pid}/stat") or ""
+    fields = stat_line.rpartition(")")[2].split()
+    start = fields[19] if len(fields) > 19 else None
+    try:
+        ino = os.stat(f"{proc}/{pid}/exe").st_ino
+    except OSError:
+        ino = None
+    return str(pid), start, ino
+
+
+def _stale_kubelet(pid: str, proc: str, path: str) -> str | None:
+    """La versión anterior de kubelet si `pid` corre el binario de esa versión (verificada contra la firma) que ya se
+    sustituyó; None si no lo es o no se puede saber. rev-firmas2: el md5 del binario (decenas de MB), una vez por
+    proceso, binario y md5 sellado de la versión anterior; no en cada vuelta."""
+    from arx.modules import pkgseal
+    try:
+        prev = pkgseal.previous_file("kubelet", path)
+    except Exception:  # noqa: BLE001
+        prev = None
+    if prev is None or not _root_only(os.path.dirname(path) or "/"):
+        return None
+    key = ("seen", _kubelet_ident(pid, proc), prev[0])
+    if key not in _kubelet_stale:   # /proc/<pid>/exe abre el fichero que ya no está
+        got = _file_digest(f"{proc}/{pid}/exe", "md5")
+        if got is None:
+            return None             # no se pudo leer: se vuelve a mirar la próxima vez
+        _kubelet_stale[key] = got == prev[0]
+    if not _kubelet_stale[key]:
+        return None
+    _kubelet_stale[str(pid)] = (prev[1], path)
+    return prev[1]
+
+
+def check_kubelet(proc: str = "/proc") -> None:
+    """En el guardián: un kubelet que sigue en marcha con el binario de su versión anterior (ya sustituido por una
+    actualización) se dice una vez, para que se reinicie (rev-firmas H3)."""
+    for pid in [p for p in os.listdir(proc) if p.isdigit()] if os.path.isdir(proc) else []:
+        if (_read(f"{proc}/{pid}/comm") or "").strip() != "kubelet":
+            continue
+        try:
+            exe = os.readlink(f"{proc}/{pid}/exe")
+        except OSError:
+            continue
+        if not exe.endswith(" (deleted)"):
+            continue
+        status = _kv((_read(f"{proc}/{pid}/status") or "").replace(":\t", " ").replace(":", " "))
+        cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
+                  None)
+        if status.get("Uid") != "0" or cg != "/system.slice/kubelet.service":
+            continue
+        path = exe[:-len(" (deleted)")]
+        ident = _kubelet_ident(pid, proc)
+        if _kubelet_stale.get(("told", ident)):
+            continue   # ya dicho: ni se vuelve a mirar
+        prev = _stale_kubelet(pid, proc, path) or "?"
+        key = f"kubelet_stale|{pid}|{ident[1] or 0}"
+        _kubelet_stale[("told", ident)] = True
+        _queue({"sev": "med", "kind": "kubelet_stale", "item": key,
+                "detail": tr("kubelet (pid {pid}) still runs the program of its previous version ({prev}), replaced "
+                             "by the update: restart it so it runs the installed one", pid=pid, prev=prev),
+                "why": tr("until it restarts, the kubelet that runs is not the one installed:  systemctl restart "
+                          "kubelet"),
+                "target": {"pid": int(pid), "file": path}, "fp_key": key})
 
 
 def slice_mode(cfg: dict | None = None) -> str:
@@ -1350,8 +1452,7 @@ def _check_caps_above(m: dict, slice_caps=None) -> dict:
                         "target": {"file": os.path.join(d, _CAP_FILES[key]), "found": cur, "unit": known.get(key)},
                         "fp_key": f"self_tamper|memcap|{name}|{cur}"})
             try:
-                with open(os.path.join(d, _CAP_FILES[key]), "w", encoding="ascii") as f:
-                    f.write("max" if known.get(key) is None else str(known[key]))
+                kernel_set(os.path.join(d, _CAP_FILES[key]), "max" if known.get(key) is None else known[key])
                 if known.get(key) is None:
                     caps.pop(key, None)
                 else:
@@ -1426,8 +1527,7 @@ def _check_own_caps(m: dict, unit_caps=None) -> dict:
                     "fp_key": f"self_tamper|memcap|{name}|{cur}"})
         if m.get("cgroup"):
             try:
-                with open(os.path.join(m["cgroup"], name), "w", encoding="ascii") as f:
-                    f.write("max" if want.get(key) is None else str(want[key]))
+                kernel_set(os.path.join(m["cgroup"], name), "max" if want.get(key) is None else want[key])
                 m[key] = _norm(key, want.get(key))
             except OSError:
                 pass
@@ -1613,6 +1713,7 @@ def reset() -> None:
         _slice_writer.update(at=float("-inf"), who=None, told=None, seal=None)
         _slice_gate.update(at=float("-inf"), who=None, seal=None)
         _kubelet_pkg.update(sig=None, ok=False)
+        _kubelet_stale.clear()
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────

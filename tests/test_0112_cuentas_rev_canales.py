@@ -29,7 +29,7 @@ class _Channel(_Gate):
             d["accounts"]["luis"]["perms"] = ["read", "operate", "decide", "maintain"]
             accounts._save(d)
         self.assertTrue(accounts.bind_channel("telegram", "luis")[0])
-        self.cfg = {**config.load_config(), "notify": {"telegram_interactive": True, "telegram_chat_id": "1"}}
+        self.cfg = {**(config.load_config_disk() or {}), "notify": {"telegram_interactive": True, "telegram_chat_id": "1"}}
         config.save_config(self.cfg)
         self.start()
         self.unlocked, self.authorized = [], []

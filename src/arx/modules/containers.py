@@ -17,11 +17,12 @@ de su contenedor; congelar el contenedor entero), la base por imagen y la detecc
 from __future__ import annotations
 
 import json
+import errno
 import os
 import re
 
 from arx import redact
-from arx.modules import statsig
+from arx.modules import fusefence, statsig
 from arx.textio import textlines
 
 PROC_ROOT = "/proc"
@@ -119,7 +120,7 @@ def layers(pid: int, box: dict) -> tuple[str | None, str]:
         image = (_docker_image_id(box["id"]) or "")[:19]
     if not image and ov.get("lowerdir"):
         import hashlib
-        image = "lower:" + hashlib.sha256(ov["lowerdir"].encode()).hexdigest()[:12]
+        image = "lower:" + hashlib.sha256(os.fsencode(ov["lowerdir"])).hexdigest()[:12]
     out = (upper if upper.startswith("/") else None, image or f"{box.get('runtime')}:{box['id'][:12]}")
     if len(_upper_cache) >= CONTAINERS_MAX:
         _upper_cache.pop(next(iter(_upper_cache)))
@@ -138,24 +139,26 @@ def _docker_image_id(cid: str) -> str | None:
     return str(image) if isinstance(image, str) and image.startswith("sha256:") else None
 
 
+_NOT_THERE = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+
 def _beneath(upper: str, path: str) -> tuple[int, str] | None:
     """(fd del directorio, último nombre) de `path` dentro de la capa `upper`, recorrido componente a componente SIN
     seguir enlaces: dentro de la capa, un directorio cambiado por un enlace (`/opt/x` → `/etc`) apuntaría al HOST si
-    se siguiera. El que llama cierra el fd."""
+    se siguiera. El que llama cierra el fd. None: ahí no está. Lo que no se pudo mirar, OSError."""
     parts = path.split("/")[1:]
     if not upper.startswith("/") or not path.startswith("/") or not all(parts) or any(p in (".", "..") for p in parts):
         return None
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(upper, flags)
-    except OSError:
-        return None
+    fd = os.open(upper, flags)
     for name in parts[:-1]:
         try:
             nxt = os.open(name, flags, dir_fd=fd)
-        except OSError:
+        except OSError as err:
             os.close(fd)
-            return None
+            if err.errno in _NOT_THERE:
+                return None
+            raise
         os.close(fd)
         fd = nxt
     return fd, parts[-1]
@@ -165,15 +168,18 @@ def drifted(path: str, upper: str | None) -> bool | None:
     """¿El ejecutable `path` (ruta DENTRO del contenedor) está en la capa escribible? None si no se sabe."""
     if not upper or not path.startswith("/") or ".." in path.split("/"):
         return None
-    hit = _beneath(upper, path)
+    try:
+        hit = _beneath(upper, path)
+    except OSError:
+        return None
     if hit is None:
         return False  # algún directorio de la ruta no está en la capa (o es un enlace): no es de la capa
     fd, name = hit
     try:
         import stat
         return stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
-    except OSError:
-        return False
+    except OSError as err:
+        return False if err.errno in _NOT_THERE else None
     finally:
         os.close(fd)
 
@@ -266,7 +272,7 @@ def verify(pid: int, box: dict | None, proc_root: str | None = None) -> dict | N
         if not mine or not theirs or mine == theirs:
             return None
     try:
-        a, b = os.stat(f"{root}/{pid}/root/"), os.stat(f"{root}/self/root/")
+        a, b = fusefence.proc_stat(f"{root}/{pid}/root"), os.stat(f"{root}/self/root/")
     except OSError:
         return None
     if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):

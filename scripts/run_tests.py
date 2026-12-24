@@ -399,6 +399,15 @@ def _left(base: str, skip: tuple) -> list[str]:
     return out
 
 
+def _base() -> str:
+    """El temporal de toda la suite. Como root (en una máquina desechable), otras cuentas también pasan por él: hay
+    pruebas que corren algo como otra cuenta."""
+    base = tempfile.mkdtemp(prefix="arx-tests-")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.chmod(base, 0o711)
+    return base
+
+
 def _base_env(base: str) -> dict:
     default = os.path.join(base, DEFAULT)
     return {**os.environ, "TMPDIR": base, "TEMP": base, "TMP": base,
@@ -419,7 +428,7 @@ def _sealed(argv: list[str], priv: str, log: str) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(log)), exist_ok=True)
     try:
         # 1. la pública, como siempre
-        base = tempfile.mkdtemp(prefix="arx-tests-")
+        base = _base()
         bases.append(base)
         print("▸ suite pública (lo privado va aparte, con la salida sellada)", file=sys.stderr, flush=True)
         r1 = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner-public", ids, *argv], cwd=ROOT,
@@ -437,7 +446,7 @@ def _sealed(argv: list[str], priv: str, log: str) -> int:
             print("✗ la suite pública no llegó a decir qué cargó: lo privado no corre", file=sys.stderr)
             return rc or 2
         # 2. lo privado: toda su salida al fichero sellado
-        base = tempfile.mkdtemp(prefix="arx-tests-")
+        base = _base()
         bases.append(base)
         tree = os.path.join(base, TREE)
         with open(log, "a", encoding="utf-8") as out:
@@ -501,7 +510,7 @@ def main(argv: list[str]) -> int:
     log = os.environ.get(SEALED_ENV, "").strip()
     if has_priv and log:
         return _sealed(argv, priv, log)
-    base = tempfile.mkdtemp(prefix="arx-tests-")
+    base = _base()
     env = _base_env(base)
     keep = bool(os.environ.get("ARX_TESTS_KEEP_TMP"))
     try:

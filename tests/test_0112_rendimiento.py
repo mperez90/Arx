@@ -388,6 +388,7 @@ class OrderlyRestart(StateDir):
         from arx import sdbus
         from arx.modules import selfprotect
         with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"), \
                 mock.patch.object(sdbus, "show_many", lambda units, props: {"arx.service": {"ControlPID": "4242"}}):
             self.assertTrue(selfprotect._stop_post_of_guard(4242))
             self.assertFalse(selfprotect._stop_post_of_guard(999))          # otro proceso del mismo cgroup
@@ -654,8 +655,14 @@ class CapsArxInstallsAndCapsAbove(StateDir):
                  ([exe, "--config", conf_systemd], None),
                  ([exe], None),                                    # sin decirlo, no se supone
                  ([exe, "--cgroup-driver", "systemd"], None))
+        from arx.modules import exeid
         with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(exeid, "another", lambda pid, path, proc: self.other), \
                 mock.patch.object(vitals, "kubelet_package_file", lambda exe: True):
+            self.other = True                                      # con esa ruta, corre otro fichero
+            vitals.reset()
+            self.assertIsNone(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", cases[0][0], exe)}), mode="auto"))
+            self.other = False
             for args, want in cases:
                 vitals.reset()
                 self.assertEqual(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", args, exe)}), mode="auto"),
@@ -1155,9 +1162,8 @@ class SshSocketPortsFromSystemd(unittest.TestCase):
     def setUp(self):
         from arx.modules.response import policy
         self.policy = policy
-        saved = dict(policy._ssh_socket_cache)
-        self.addCleanup(lambda: policy._ssh_socket_cache.update(saved))
-        policy._ssh_socket_cache.update(at=None)
+        policy._ssh_socket_cache.forget()
+        self.addCleanup(policy._ssh_socket_cache.forget)
 
     def test_listen_by_dbus_without_systemctl(self):
         from arx import sdbus
