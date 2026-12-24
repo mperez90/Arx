@@ -180,12 +180,13 @@ class OneThatFailsDoesNotStopTheOthers(_Gate):
             if efd == fds[1]:
                 g.pending_since = 1.0
                 raise RuntimeError("x")
+            g.answered = False
             g._respond(efd, False)
         g.handle = handle
         with mock.patch.object(gate, "parse", lambda data: [(gate.FAN_OPEN_EXEC_PERM, fd, 7) for fd in fds]):
             g.loop_once()
         self.assertEqual(seen, fds)
-        self.assertEqual(answers, [(fds[0], False), (fds[1], True), (fds[2], False)])
+        self.assertEqual(answers, [(fd, False) for fd in fds])
         self.assertEqual((g.counts["errors"], g.pending_since), (1, 0.0))
         for fd in fds:
             self.assertRaises(OSError, os.fstat, fd)          # y sus descriptores, cerrados
