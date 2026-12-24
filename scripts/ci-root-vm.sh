@@ -8,7 +8,8 @@
 # las cuentas de prueba creadas y la lista de saltos .github/skips/root.txt.
 #
 # Uso: scripts/ci-root-vm.sh <imagen> <directorio de trabajo> [argumentos de run_tests.py, p. ej. -k …]
-# Imágenes: debian-13, debian-sid (Debian 13 con el núcleo de sid), ubuntu-26.04, fedora, rocky-10
+# Imágenes: debian-13, debian-sid (Debian 13 con el núcleo de sid), debian-12, ubuntu-26.04, ubuntu-22.04, fedora,
+# rocky-10
 set -euo pipefail
 
 PORT=2222
@@ -22,9 +23,19 @@ case $image in
     URLS=("https://cloud.debian.org/images/cloud/trixie/20261217-2695/$IMG")
     SUM=sha512:95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42
     ;;
+  debian-12)
+    IMG=debian-12-genericcloud-amd64-20261217-2695.qcow2
+    URLS=("https://cloud.debian.org/images/cloud/bookworm/20261217-2695/$IMG")
+    SUM=sha512:13fdbdd402156a8ba32e985c5fdf25288d6be4e0adb24a99ae3201335d0ccc960cdb484dcb9378ed7706cf56f3294bba74a4e81e2def278f3e7881abbd16d368
+    ;;
+  ubuntu-22.04)
+    IMG=ubuntu-22.04-server-cloudimg-amd64.img
+    URLS=("https://cloud-images.ubuntu.com/releases/jammy/release-20261213/$IMG")
+    SUM=sha256:3b788f8261b332ecda073aae2d3eed458b54a824479c045a4902bc4861932143
+    ;;
   ubuntu-26.04)
     IMG=ubuntu-26.04-server-cloudimg-amd64.img
-    URLS=("https://cloud-images.ubuntu.com/releases/26.04/release-20261212/$IMG")
+    URLS=("https://cloud-images.ubuntu.com/releases/resolute/release-20261212/$IMG")
     SUM=sha256:3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0
     ;;
   fedora)

@@ -262,9 +262,10 @@ jobs:
           for i in "${ids[@]}"; do k+=(-k "$i"); done
           bash scripts/ci-root-vm.sh debian-13 "$RUNNER_TEMP/root-vm" -v "${k[@]}"
 
-  # Cada programa que Arx carga en el núcleo, en el último núcleo de varias distribuciones (también corre solo, cada semana)
+  # Cada programa que Arx carga en el núcleo, en el núcleo de varias distribuciones. Aquí, donde se decide una versión; en una
+  # rama de trabajo que toque esos programas, y cada semana, corre solo (kernels.yml)
   kernels:
-    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp' || startsWith(github.ref_name, 'release/')
     uses: ./.github/workflows/kernels.yml
 
   # Labs en contenedores desechables y en el runner, con lo que se instala de verdad. Solo donde importa: tardan más

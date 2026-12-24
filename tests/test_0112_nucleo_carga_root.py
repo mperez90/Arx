@@ -4,7 +4,7 @@ La CI lo corre como root en varios núcleos recientes (scripts/ci-root-vm.sh y .
 se construye entero, como lo construye Arx, y lo que se le pide al núcleo se compara con la lista de sus programas, que
 sale de las tablas del propio módulo. Falla, con el motivo del núcleo y el registro del verificador, si un programa no
 entra, si no se engancha, si no se llegó a pedir (el núcleo no tiene su gancho) o si entró una variante de reserva porque
-rechazó la primera. Lo que un núcleo reciente hace distinto a propósito está en RESERVE, con su porqué.
+rechazó la primera. Lo que solo tienen los núcleos desde una versión está en SINCE, con su porqué.
 
 La lista de cargadores (COVERED) la comprueba una guardiana que lee el código, también sin root."""
 import os
@@ -55,7 +55,31 @@ COVERED = {
     ("modules/smbprobe.py", "_hook_ptrace"): "test_smb_probe",
     ("modules/smbprobe.py", "_hook_task_free"): "test_smb_probe",
 }
-RESERVE: dict[str, str] = {}         # programa → por qué en un núcleo reciente entra una variante de reserva
+# programa → (el núcleo que lo trae seguro, por qué uno más viejo no lo tiene o no toma su primera variante)
+SINCE = {
+    "arx_kc_setgroups": ((6, 0), "el gancho task_fix_setgroups; antes, arx_kc_sgroups_f en su lugar"),
+    "arx_kc_userns": ((6, 1), "el gancho userns_create"),
+    "arx_vt_ftruncate": ((6, 2), "el gancho file_truncate"),
+    "arx_brk_ftruncate": ((6, 2), "el gancho file_truncate"),
+    "arx_self_tpmf": ((6, 2), "el gancho file_truncate"),
+    "arx_vt_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
+    "arx_sec_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
+}
+
+
+def running() -> tuple[int, int]:
+    return tuple(int(n) for n in platform.release().split("-")[0].split(".")[:2])
+
+
+def older(name: str, kernel: tuple[int, int] | None = None) -> bool:
+    """¿Es ese programa de los que este núcleo puede no tener, por viejo?"""
+    since = {n[:15]: v for n, (v, _why) in SINCE.items()}.get(name[:15])
+    return since is not None and (kernel or running()) < since
+
+
+def unexpected(why: dict, *heads: str) -> dict:
+    """De lo que el propio cargador dice que le falta, lo que en este núcleo no tiene que faltar."""
+    return {k: v for k, v in why.items() if not any(older(h + k) for h in heads)}
 
 
 def _ready() -> bool:
@@ -112,25 +136,25 @@ class Watch:
     @contextlib.contextmanager
     def on(self):
         with contextlib.ExitStack() as st:
-            for mod, name, how in ((bpflsm, "prog_load", self.loading), (kshield, "_raw_load", self.loading),
-                                   (bpflsm, "attach", self.attaching), (kshield, "_raw_attach", self.attaching),
-                                   (ownmark, "_link", self.attaching)):
+            # (_raw_load pide por prog_load)
+            for mod, name, how in ((bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
+                                   (kshield, "_raw_attach", self.attaching), (ownmark, "_link", self.attaching)):
                 st.enter_context(mock.patch.object(mod, name, how(getattr(mod, name))))
             yield self
 
-    def wrong(self, want) -> list[str]:
-        """Lo que no es como tiene que ser, programa a programa."""
+    def wrong(self, want, kernel: tuple[int, int] | None = None) -> list[str]:
+        """Lo que no es como tiene que ser en ese núcleo (el que corre), programa a programa."""
         want = collections.Counter(n[:15] for n in want)
         out = [f"{n}: se cargó y no está en la lista de esta prueba" for n in
                sorted({a.name for a in self.asked} - set(want))]
         for name, n in sorted(want.items()):
             tries = [a for a in self.asked if a.name == name]
             for a in tries:
-                if a.error is not None and name not in RESERVE:
+                if a.error is not None and not older(name, kernel):
                     log = getattr(a.error, "log", "")[-LOG_SHOWN:]
                     out.append(f"{name} ({a.insns} instrucciones): el núcleo no lo aceptó: {a.error}\n{log}")
             good = sum(a.attached for a in tries)
-            if good < n:
+            if good < n and (tries or not older(name, kernel)):
                 out.append(f"{name}: " + ("no se pidió al núcleo" if not tries else
                                           f"enganchados {good} de {n}, con {len(tries)} intentos"))
         return out
@@ -139,7 +163,7 @@ class Watch:
 class TheReport(unittest.TestCase):
     """Watch, con un núcleo de mentira: qué cuenta como mal y que el motivo sale entero."""
 
-    def run_with(self, want, refuse=(), detach=(), names=("arx_one", "arx_two")):
+    def run_with(self, want, refuse=(), detach=(), names=("arx_one", "arx_two"), kernel=(6, 12)):
         w = Watch()
         fds = iter(range(1000, 2000))
         given = {}
@@ -161,7 +185,7 @@ class TheReport(unittest.TestCase):
             for n in names:
                 with contextlib.suppress(bpflsm.BpfError):
                     bpflsm.attach(bpflsm.prog_load(b"\0" * 16, 7, n.encode())[0])
-        return w.wrong(want)
+        return w.wrong(want, kernel)
 
     def test_all_in(self):
         self.assertEqual(self.run_with(["arx_one", "arx_two"]), [])
@@ -185,10 +209,12 @@ class TheReport(unittest.TestCase):
             got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"))
         self.assertEqual(len(got), 1, got)
         self.assertIn("una vez", got[0])
-        with mock.patch.dict(RESERVE, {"arx_one": "su porqué"}), \
-                mock.patch.object(bpflsm, "verifier_error", side_effect=[bpflsm.BpfError(13, "una vez")]):
-            seen.clear()
-            self.assertEqual(self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one")), [])
+        for kernel, n in (((6, 0), 0), ((6, 1), 1)):
+            with self.subTest(kernel=kernel), mock.patch.dict(SINCE, {"arx_one": ((6, 1), "su porqué")}), \
+                    mock.patch.object(bpflsm, "verifier_error", side_effect=[bpflsm.BpfError(13, "una vez")]):
+                seen.clear()
+                got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"), kernel=kernel)
+                self.assertEqual(len(got), n, got)
 
     def test_in_but_not_attached(self):
         got = self.run_with(["arx_one", "arx_two"], detach=("arx_one",))
@@ -201,6 +227,15 @@ class TheReport(unittest.TestCase):
                          ["arx_two: se cargó y no está en la lista de esta prueba", "arx_three: no se pidió al núcleo"])
         self.assertEqual(self.run_with(["arx_one", "arx_one", "arx_two"]),
                          ["arx_one: enganchados 1 de 2, con 1 intentos"])
+
+    def test_what_an_older_kernel_does_not_have(self):
+        with mock.patch.dict(SINCE, {"arx_three": ((6, 1), "su gancho"), "arx_two": ((6, 1), "su gancho")}):
+            want = ["arx_one", "arx_two", "arx_three"]
+            self.assertEqual(self.run_with(want, kernel=(5, 15)), [])                  # tenerlo tampoco es un fallo
+            self.assertEqual(self.run_with(want, kernel=(6, 1)), ["arx_three: no se pidió al núcleo"])
+            self.assertEqual(len(self.run_with(want, refuse=("arx_two",), kernel=(5, 15))), 1)      # ni una variante
+            with mock.patch(f"{__name__}.running", lambda: (5, 15)):
+                self.assertEqual(unexpected({"two": "x", "four": "y"}, "arx_"), {"four": "y"})
 
 
 class TheList(unittest.TestCase):
@@ -265,6 +300,13 @@ class TheCi(unittest.TestCase):
         self.assertRegex(self.kernels, r'ci-root-vm\.sh "\$IMAGE" "\$RUNNER_TEMP/kernel-vm" -v -k \'test_0112_nucleo_carga_root\.\*\'')
         self.assertIn("fail-fast: false", self.kernels)
         self.assertRegex(self.kernels, r"(?m)^  schedule:\n    - cron: ")
+        paths = re.findall(r"(?m)^      - (\S+)$", self.kernels.split("    paths:\n", 1)[1].split("\n\n", 1)[0])
+        self.assertLessEqual({f"src/arx/{rel}" for rel, _what in COVERED}, set(paths))      # lo que toca un cargador
+        for rel in paths:
+            self.assertTrue(os.path.isfile(os.path.join(HERE, "..", rel)), rel)
+        when = self.ci.split("\n  kernels:\n", 1)[1].split("\n    uses:", 1)[0]
+        for where in ("github.ref_type == 'tag'", "startsWith(github.ref_name, 'release/')", "== 'workflow_dispatch'"):
+            self.assertIn(where, when)
         self.assertIn("    uses: ./.github/workflows/kernels.yml\n", self.ci)
         self.assertRegex(self.ci, r'ci-root-vm\.sh debian-13 "\$RUNNER_TEMP/root-vm"')
         for job in ("release", "repos"):
@@ -325,8 +367,11 @@ class EveryProgram(unittest.TestCase):
         self.addCleanup(clear)
         store = kshield.PinStore(base=PINS)
         self.assertTrue(store.ok, "sin bpffs en /sys/fs/bpf")
+        hooks = [f"arx_kc_{h}" for h in kguard.HOOKS]
+        if older("arx_kc_setgroups"):
+            hooks[hooks.index("arx_kc_setgroups")] = "arx_kc_sgroups_f"
         want = ["arx_ks_fork", "arx_ks_exit", "arx_ks_exec", "arx_scr_check", "arx_scr_fork", "arx_scr_exec",
-                "arx_scr_free", *(f"arx_kc_{h}" for h in kguard.HOOKS), "arx_ks_trk_exec", "arx_ks_trk_setuid",
+                "arx_scr_free", *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
                 "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
                 *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
         with self.every(*want):
@@ -334,7 +379,7 @@ class EveryProgram(unittest.TestCase):
             kc = self.closing(kguard.KernelCover(lineage=lin))
             kc.shield.refresh()              # quién es Arx: aquí, este proceso; sin él, la guarda de lo clavado espera
             kc.retry_pin_guard()
-            self.assertEqual((lin.why, kc.why, kc.missing()), ({}, {}, {}))
+            self.assertEqual((lin.why, unexpected(kc.why, "arx_kc_", "arx_ks_")), ({}, {}))
             self.assertEqual(kc.verify()["bad"], [])
 
     def test_tree_brake(self):
@@ -346,7 +391,7 @@ class EveryProgram(unittest.TestCase):
             sh = kshield.ShieldMaps()
             self.addCleanup(bpflsm.close_fds, sh.fds)
             vb = self.closing(kshield.ValuableBrake(off, sh.fds_dict()["arxid"], sh.fds_dict().get("exempt")))
-            self.assertEqual((vb.why, vb.__dict__.get("plain", {})), ({}, {}))
+            self.assertEqual((unexpected(vb.why, "arx_"), vb.__dict__.get("plain", {})), ({}, {}))
 
     def test_module_guard(self):
         with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):
