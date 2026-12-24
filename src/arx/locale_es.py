@@ -5871,15 +5871,15 @@ ES = {
     "it is read from a copy of the tree checked to be cgroup2 and PID 1's, never by its path. Look at:  findmnt -R /sys/fs/cgroup":
         "se lee de una copia del árbol comprobada (cgroup2 y la de PID 1), nunca por su ruta. Mira:  findmnt -R /sys/fs/cgroup",
     'the cgroup tree could not be opened ({why}): processes are not compared with their cgroups':
-        'no se pudo abrir el árbol de cgroups ({why}): los procesos no se comparan con sus cgroups',
+        'el árbol de cgroups no se pudo abrir ({why}): los procesos no se comparan con sus cgroups',
     'hidden processes are found by comparing /proc with the cgroups, read from a checked copy of the tree, never by its path':
         'los procesos escondidos se encuentran comparando /proc con los cgroups, leídos de una copia comprobada del árbol, nunca por su ruta',
     'the maintenance scope {scope} could not be looked at ({why}): it is stopped whole':
-        'no se pudo mirar el scope de mantenimiento {scope} ({why}): se para entero',
+        'el scope de mantenimiento {scope} no se pudo mirar ({why}): se para entero',
     'what is left in it is read from a checked copy of the cgroup tree, never by its path':
         'lo que queda en él se lee de una copia comprobada del árbol de cgroups, nunca por su ruta',
     'the cgroup tree could not be opened ({why}): {unit} is not slowed down':
-        'no se pudo abrir el árbol de cgroups ({why}): {unit} no se frena',
+        'el árbol de cgroups no se pudo abrir ({why}): {unit} no se frena',
     'without a checked copy of the cgroup tree, hidden processes are not looked for':
         'sin una copia comprobada del árbol de cgroups, no se buscan procesos escondidos',
     "{n} file(s) of the cgroup of Arx's relay could not be put in its set: they are not guarded":

@@ -55,7 +55,7 @@ APPROVED = {
     # el resto
     "modules/selfprotect:Keeper._write_totp": "temporal, fsync y rename con la llave del gate en medio",
     "modules/selfprotect:_unsaved_mark": "la marca es que el fichero exista",
-    "modules/gate:HeldSliceLimits.__init__": "un fichero del núcleo que se deja abierto",
+    "modules/yara:_build_root": "la raíz de yara, en un tmpfs que solo existe para esa ejecución",
     "modules/landlock:ll_restrict": "un fichero del núcleo que solo se abre",
     "state_migrate:migrate_one": "antes de que el cargador pueda leer: temporal, fsync, rename y fsync del directorio",
     "modules/canaries:_write_local": BAIT, "modules/canaryecho:write_decoy": BAIT, "modules/ransomcanary:place": BAIT,
