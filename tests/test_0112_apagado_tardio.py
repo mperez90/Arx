@@ -1030,13 +1030,13 @@ class TheConfigurationUnderAnotherFilesystem(t._Clean):
         self.addCleanup(p.stop)
         self.addCleanup(config._places.update, held=[])
         config.write_json(config.config_path(), {"protect": {"enabled": True}})
-        self.assertEqual(config.load_config(), {"protect": {"enabled": True}})
+        self.assertEqual(config.load_config_disk(), {"protect": {"enabled": True}})
         with open(config.config_path(), "w") as f:
             f.write('{"protect": {"enabled": false}}')      # lo de encima
         config._places["held"] = [os.path.abspath(c)]
-        self.assertEqual(config.load_config(), {"protect": {"enabled": True}})
+        self.assertEqual(config.load_config_disk(), {"protect": {"enabled": True}})
         config._places["held"] = []
-        self.assertEqual(config.load_config(), {"protect": {"enabled": False}})
+        self.assertEqual(config.load_config_disk(), {"protect": {"enabled": False}})
 
 
 class BeforeWritingItLooks(_Places):

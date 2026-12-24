@@ -299,6 +299,35 @@ class MainAdmission(unittest.TestCase):
                          [("exe", {"path": SMBD, "state": "unowned"}),
                           ("lib", {"path": LIBAUTH, "state": "changed"})])
 
+    def test_an_executable_that_is_not_the_file_at_its_path_keeps_it_out(self):
+        from arx.modules import exeid
+        self.verdicts = {LIBAUTH: "changed"}
+        asked = []
+        with mock.patch.object(exeid, "another", lambda pid, path=None, proc="/proc": asked.append((pid, path, proc)) or True):
+            why = smbprobe.main_trust(100)
+        self.assertEqual(asked, [(100, SMBD, self.proc)])
+        self.assertEqual(why, [("exe", {"path": SMBD, "state": "other"}), ("lib", {"path": LIBAUTH, "state": "changed"})])
+        self.assertIn("lo que tiene cargado no es el fichero de esa ruta", smbprobe.trust_text(*why[0]))
+
+    def test_a_library_that_is_not_the_file_at_its_path_keeps_it_out(self):
+        from arx.modules import exeid
+        for name, code in (("igual", "x"), ("otra", "y")):
+            with open(os.path.join(self.tmp, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(code)
+        maps = os.path.join(self.proc, "100", "map_files")
+        os.makedirs(maps)
+        lib = os.path.realpath(os.path.join(self.tmp, "lib.so"))
+        with open(lib, "w", encoding="utf-8", newline="\n") as f:
+            f.write("x")
+        self.write(maps=CLEAN_MAPS + f"7f60-7f70 r-xp 00000000 08:01 15 {lib}\n")
+        for to, want in ((lib, []), (os.path.join(self.tmp, "igual"), []),
+                         (os.path.join(self.tmp, "otra"), [("lib", {"path": lib, "state": "other"})])):
+            os.symlink(to, os.path.join(maps, "7f60-7f70"))
+            self.assertEqual(smbprobe.main_trust(100), want, to)
+            os.unlink(os.path.join(maps, "7f60-7f70"))
+        self.assertEqual(smbprobe.main_trust(100), [], "sin poder mirarlo, lo que diga la ruta")
+        self.assertTrue(exeid.swapped(lib, lib + ".no-esta"))
+
     def test_only_what_is_admitted_enters_the_map_and_counts_and_the_rest_is_an_alert(self):
         self.write(env=b"LD_PRELOAD=/tmp/x.so\0")
         maps: dict = {}
@@ -365,7 +394,7 @@ class EighthReview(MainAdmission):
         self.write(maps=CLEAN_MAPS, anon={"7f00-7f10": 4})                    # una página de libc, copiada
         self.assertEqual(smbprobe.main_trust(100), [("rewritten", {"path": LIBC, "kb": "4"})])
         seen = []
-        with mock.patch.object(smbprobe, "only_breakpoints", lambda pid, rng, lo, size, off: seen.append(rng) or True):
+        with mock.patch.object(smbprobe, "only_breakpoints", lambda pid, rng, lo, size, off, odd=None: seen.append(rng) or True):
             self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": smbprobe._page_kb()})   # la de la sonda, en libauth
             self.assertEqual(smbprobe.main_trust(100), [])                     # solo su int3, en su sitio
         self.assertEqual(seen, ["7f20000-7f30000"])                            # rev-deteccion10 (5): se mira también
@@ -373,6 +402,23 @@ class EighthReview(MainAdmission):
         self.assertEqual(self.codes(), ["rewritten"])                          # sin ver su contenido, no entra
         self.write(maps=CLEAN_MAPS, anon={"7f30-7f40": 64})                    # memoria de datos: no es código
         self.assertEqual(self.codes(), [])
+
+    def test_b2_a_uprobe_in_the_middle_of_a_function_says_where_and_what_to_do(self):
+        """rev-deteccion2 (bajo 2): un uprobe registrado que no está al inicio de una función (bpftrace func+8, una
+        biblioteca sin símbolos): el aviso da su desplazamiento y qué hacer, no «código reescrito»."""
+        self.write(maps=CLEAN_MAPS, anon={"7f00-7f10": 4})
+
+        def mid(pid, rng, lo, size, off, odd=None):
+            odd.extend([0x1a2b8, 0x1a2c0])
+            return False
+        with mock.patch.object(smbprobe, "only_breakpoints", mid):
+            got = smbprobe.main_trust(100)
+        self.assertEqual(got, [("uprobe_mid", {"path": LIBC, "at": "0x1a2b8", "n": "2"})])
+        text = smbprobe.trust_text(*got[0])
+        self.assertIn("0x1a2b8", text)
+        self.assertIn("bpftrace", text)
+        self.assertIn("reinicia smbd", text)
+        self.assertTrue(smbprobe.blocking(got))                                # mientras, no cuenta
 
     def test_2_a_library_updated_on_disk_that_was_ok_keeps_counting(self):
         d = os.path.join(self.proc, "100", "map_files")

@@ -279,6 +279,14 @@ def needs(hook: str) -> tuple:
 
 
 # ── trozos comunes ───────────────────────────────────────────────────────────
+def _ctime_nsec(off: dict, inode_reg: int, slot: int) -> list:
+    """[slot, slot+4) = los nanosegundos del ctime de ese inodo, como los da stat. Desde Linux 6.13 el bit de arriba solo
+    dice que alguien preguntó por él (I_CTIME_QUERIED: marcas de tiempo de varios granos): no es parte del ctime. Usa r2."""
+    if off["ctime_nsec_w"] == 4:
+        return [b.ldx_w(2, inode_reg, off["ctime_nsec"]), b.and_imm(2, 0x7FFFFFFF), b.stx_w(10, 2, slot)]
+    return [b.ldx_dw(2, inode_reg, off["ctime_nsec"]), b.stx_w(10, 2, slot)]
+
+
 def exe_key(off: dict, slot: int, fail: str, task_reg: int | None = None) -> list:
     """[slot, slot+24) = la clave del ejecutable de quien llama: (i_ino u64, s_dev u32, ctime nsec u32, ctime sec u64).
     El ctime separa dos ficheros con el mismo número de inodo en el mismo superbloque (subvolúmenes de btrfs, L1-7) y
@@ -291,8 +299,7 @@ def exe_key(off: dict, slot: int, fail: str, task_reg: int | None = None) -> lis
             b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, fail),
             b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, slot),
             b.ldx_dw(2, 1, off["ctime_sec"]), b.stx_dw(10, 2, slot + 16)]
-    out += [b.ldx_w(2, 1, off["ctime_nsec"]) if off["ctime_nsec_w"] == 4 else b.ldx_dw(2, 1, off["ctime_nsec"]),
-            b.stx_w(10, 2, slot + 12),
+    out += [*_ctime_nsec(off, 1, slot + 12),
             b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, fail),
             b.ldx_w(2, 1, off["s_dev"]), b.stx_w(10, 2, slot + 8)]
     return out
@@ -302,8 +309,7 @@ def inode_key(off: dict, inode_reg: int, slot: int, fail: str) -> list:
     """[slot, slot+24) = la clave (ino, s_dev, ctime nsec, ctime sec) de ESE inodo, como exe_key. Usa r1-r2."""
     return [b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, slot),
             b.ldx_dw(2, inode_reg, off["ctime_sec"]), b.stx_dw(10, 2, slot + 16),
-            b.ldx_w(2, inode_reg, off["ctime_nsec"]) if off["ctime_nsec_w"] == 4 else
-            b.ldx_dw(2, inode_reg, off["ctime_nsec"]), b.stx_w(10, 2, slot + 12),
+            *_ctime_nsec(off, inode_reg, slot + 12),
             b.ldx_dw(1, inode_reg, off["i_sb"]), ("jeq_imm", 1, 0, fail),
             b.ldx_w(2, 1, off["s_dev"]), b.stx_w(10, 2, slot + 8)]
 
@@ -2744,6 +2750,11 @@ def fork_program(off: dict, fds: dict) -> bytes:
             b.st_dw(10, L_PTR, 0), *_pr(L_PTR, 8, 7, off["group_leader"]),
             b.ldx_dw(4, 10, L_PTR), b.st_dw(10, L_TMP, 0), *_pr(L_TMP, 8, 4, off["start_boottime"]),
             b.st_dw(10, L_BIRTH, 0), *_pr(L_BIRTH, 8, 8, off["start_boottime"])]
+    if "kids" in fds:   # 0.1.2: lo que lanza el PID 1, con su nacimiento. Quien lo lanza es quien hace el fork
+        out += [b.ldx_w(1, 10, L_PTGID), ("jne_imm", 1, 1, "f_kids"),
+                b.ld_map_fd(1, fds["kids"]), b.mov_reg(2, 10), b.add_imm(2, L_CTGID), b.mov_reg(3, 10),
+                b.add_imm(3, L_BIRTH), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+                "f_kids"]
     for i, name in enumerate(("holds", "ctrs")):
         if name not in fds:
             continue
@@ -2951,14 +2962,14 @@ class PinStore:
         return os.path.exists(self.path(name))
 
     def get(self, name: str) -> int | None:
-        p = ctypes.create_string_buffer(self.path(name).encode())
+        p = ctypes.create_string_buffer(os.fsencode(self.path(name)))
         try:
             return b._sys(BPF_OBJ_GET, b._attr([(0, "Q", ctypes.addressof(p)), (8, "I", 0), (12, "I", 0)]))
         except b.BpfError:
             return None
 
     def _pin(self, fd: int, path: str) -> None:
-        p = ctypes.create_string_buffer(path.encode())
+        p = ctypes.create_string_buffer(os.fsencode(path))
         b._sys(BPF_OBJ_PIN, b._attr([(0, "Q", ctypes.addressof(p)), (8, "I", fd)]))
 
     def pin(self, fd: int, name: str) -> bool:
@@ -3218,9 +3229,14 @@ class Lineage:
         "lineage_cnt": ("lcnt_fd", 4, 8, len(LCNT), 0, b.BPF_MAP_TYPE_ARRAY, b"arx_ks_lcnt"),
         # revisión de L1 (#15): la identidad de un setuid que el gancho dejó pasar, hasta que su cred se aplica
         "pending": ("pending_fd", 4, 16, 4096, 0, 9, b"arx_ks_pending"),
+        # los procesos que lanzó el PID 1 (los servicios y el gestor de cada sesión): su tgid y su nacimiento. LRU: quedan
+        # los últimos, también los que ya terminaron
+        "kids": ("kids_fd", 4, 8, 4096, 0, 9, b"arx_ks_kids"),
     }
+    ADDED = ("kids",)   # los que un gate anterior no clavó: se crean, sin soltar los demás
 
     def __init__(self, btf_path: str = b.BTF_PATH, store: PinStore | None = None):
+        self.btf_path = btf_path
         with open(btf_path, "rb") as f:
             self.off = lineage_offsets(b.BTF(f.read()))
         if self.off is None:
@@ -3243,6 +3259,7 @@ class Lineage:
         self.pinned = False
         self.seeded = 0
         self.prev_links: set[str] = set()
+        self.fresh: list[str] = []        # los mapas nuevos de una reutilización (ADDED): faltan por clavar
         try:
             specs = self._specs()
             got = self._reuse(specs) if self.store is not None else None
@@ -3250,6 +3267,10 @@ class Lineage:
                 for name, fd in got.items():
                     setattr(self, specs[name][0], fd)
                     self.fds.append(fd)
+                for name in [n for n in specs if n not in got]:
+                    attr, k, v, n, flags, kind, label = specs[name]
+                    setattr(self, attr, self._map(k, v, n, label, kind=kind, flags=flags))
+                    self.fresh.append(name)
                 self.reused = True
             else:
                 for name, (attr, k, v, n, flags, kind, label) in specs.items():
@@ -3288,6 +3309,7 @@ class Lineage:
                 self.pinned = self._pin_all(specs, links)
             if not self.reused and root:
                 self.seeded = seed_containers(self)
+            self._load_scripts()
             # revisión de L1 (#1): ya no se arma aquí. Lo arma KernelCover (arm) cuando el seguimiento del exec y el de
             # setuid están enganchados; hasta entonces el fork no crea identidades ni credforge juzga nada
             self.load_ns = 0
@@ -3296,6 +3318,34 @@ class Lineage:
             raise
         self.last_esc = 0
         self.next_hold = 1
+
+    def _load_scripts(self) -> None:
+        """0.1.2: qué guion corre cada proceso, dicho por el núcleo en el exec (execscript). Pide el LSM bpf; sin él, o si
+        este núcleo no lo acepta, el resto del linaje sigue y se dice."""
+        from arx.modules import execscript
+        self.scripts = None
+        if self.nested:
+            self.why["scripts"] = tr("Arx runs inside a container with its own pid namespace")
+            return
+        try:
+            if "bpf" not in b.lsm_list():
+                raise b.BpfError(0, tr("the kernel's bpf LSM is off"))
+            with open(self.btf_path, "rb") as f:
+                off = execscript.offsets(b.BTF(f.read()))
+            if off is None:
+                raise b.BpfError(0, tr("this kernel's BTF lacks what telling which script runs needs"))
+            self.scripts = execscript.Scripts(off, self.store)
+            self.loaded["scripts"] = True
+        except (OSError, ValueError) as e:
+            self.why["scripts"] = str(e)[:300]
+
+    def map_fds(self) -> list[int]:
+        """Los mapas clavados, los del linaje y los de los guiones."""
+        return [getattr(self, a) for a, *_r in self.MAPS.values()] + \
+            list(self.scripts.map_fds.values() if getattr(self, "scripts", None) is not None else ())
+
+    def own_fds(self) -> list[int]:
+        return self.fds + (self.scripts.fds if getattr(self, "scripts", None) is not None else [])
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
         a = bytearray(b._attr([(0, "I", kind), (4, "I", k), (8, "I", v), (12, "I", n), (16, "I", flags)]))
@@ -3317,6 +3367,8 @@ class Lineage:
         for name, (_attr, k, v, n, flags, kind, _label) in specs.items():
             fd = self.store.get(name)
             if fd is None:
+                if name in self.ADDED and not self.store.exists(name):
+                    continue
                 ok = False
                 break
             got[name] = fd
@@ -3340,8 +3392,8 @@ class Lineage:
 
     def _pin_all(self, specs: dict, links: dict) -> bool:
         ok = True
-        if not self.reused:
-            for name, spec in specs.items():
+        for name, spec in specs.items():
+            if not self.reused or name in self.fresh:
                 ok = self.store.pin(getattr(self, spec[0]), name) and ok
         for name, lfd in links.items():
             ok = self.store.pin(lfd, name) and ok
@@ -3381,11 +3433,27 @@ class Lineage:
     def fds_dict(self) -> dict:
         return {"credexp": self.credexp_fd, "holds": self.holds_fd, "ctrs": self.ctrs_fd,
                 "escapes": self.escapes_fd, "esc_seq": self.esc_seq_fd, "shield_state": self.state_fd,
-                "lineage_state": self.lstate_fd, "lineage_cnt": self.lcnt_fd, "pending": self.pending_fd}
+                "lineage_state": self.lstate_fd, "lineage_cnt": self.lcnt_fd, "pending": self.pending_fd,
+                "kids": self.kids_fd}
+
+    def born_of_init(self, pid: int, birth_ns: int) -> bool | None:
+        """¿Lanzó el PID 1 a ese proceso (el que nació en ese instante, en ns desde el arranque)? None: no se sabe (nació
+        antes que este seguimiento, o el PID 1 lanzó miles después)."""
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.kids_fd, struct.pack("<I", pid), b"\0" * 8)
+        except (b.BpfError, OSError):
+            return None
+        return True if birth_ns and raw and struct.unpack("<Q", raw[:8])[0] == birth_ns else None
 
     def counters(self) -> dict[str, int]:
-        """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor}."""
+        """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor,
+        «scripts_full»: procesos de los que no cupo su guion}."""
         out = {}
+        if getattr(self, "scripts", None) is not None:
+            try:
+                out["scripts_full"] = self.scripts.lost()
+            except (b.BpfError, OSError):
+                out["scripts_full"] = 0
         for i, name in enumerate(LCNT):
             try:
                 raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.lcnt_fd, struct.pack("<I", i), b"\0" * 8)
@@ -3466,6 +3534,8 @@ class Lineage:
         return n
 
     def close(self) -> None:
+        if getattr(self, "scripts", None) is not None:
+            self.scripts.close()
         for fd in reversed(self.fds):
             try:
                 os.close(fd)
@@ -3683,13 +3753,14 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
     que se reejecuta desde una copia sellada, con un nombre o una ruta que Arx no conocía) → su SHA-256 para `hashes`,
     para la próxima vez. Solo si el ejecutable es de root, nadie más puede reescribirlo y está en disco (no es una vía
     sin fichero: lo que se ejecuta ya existe como fichero)."""
-    from arx.modules import procid
+    from arx.modules import exeid, procid
     try:
         exe = os.path.realpath(f"{proc}/{pid}/exe")
         fds = [f"{proc}/{pid}/fd/{n}" for n in os.listdir(f"{proc}/{pid}/fd") if n.isdigit()][:256]
     except OSError:
         return None
-    if exe.endswith(" (deleted)") or procid.trusted_file(exe) is None:
+    if exe.endswith(" (deleted)") or procid.trusted_file(exe) is None \
+            or exeid.of(pid, exe, proc) not in (exeid.SAME, exeid.COPY):
         return None
     try:
         st = os.stat(exe)
@@ -3786,7 +3857,7 @@ def _trusted_chain(path: str) -> bool:
 
 def running_engines(proc: str = "/proc") -> set[str]:
     """Los nombres de los motores en marcha cuyo programa es de root y nadie más puede reescribirlo."""
-    from arx.modules import procid
+    from arx.modules import exeid, procid
     want = {c for comms in ENGINE_DATA.values() for c in comms}
     out: set[str] = set()
     try:
@@ -3802,7 +3873,7 @@ def running_engines(proc: str = "/proc") -> set[str]:
             exe = os.path.realpath(f"{proc}/{pid}/exe")
         except OSError:
             continue
-        if procid.trusted_file(exe) is not None:
+        if procid.trusted_file(exe) is not None and not exeid.another(int(pid), exe, proc):
             out.add(comm)
     return out
 
@@ -3872,6 +3943,7 @@ def inner_runtimes(proc: str = "/proc") -> list[str]:
     """Docker-in-Docker: los runc/crun que hay en la raíz de un motor de contenedores que corre DENTRO de un contenedor
     (su espacio de pids no es el inicial). Su runc se ejecutará desde un memfd sellado; su resumen entra en `hashes`. Es
     un fichero en el disco de ese contenedor (lo ve la vigilancia de drift): no abre una vía «sin fichero»."""
+    from arx.modules import safepath
     out: list[str] = []
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
@@ -3889,11 +3961,10 @@ def inner_runtimes(proc: str = "/proc") -> list[str]:
         if len(nspid) < 2:
             continue   # un motor del host: sus runtimes son los del host (exempt_paths)
         for path in INNER_RUNTIMES:
-            full = f"{proc}/{pid}/root{path}"
-            try:
-                st = os.stat(full)
-            except OSError:
+            got = safepath.stat_as(f"{proc}/{pid}/root", path)   # sus enlaces, dentro de su raíz: la ruta de verdad
+            if got is None:
                 continue
+            st, full = got[0], f"{proc}/{pid}/root{got[1]}"
             if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= INNER_MAX_BYTES and st.st_uid == 0 and \
                     not st.st_mode & 0o022 and full not in out:
                 out.append(full)
@@ -3921,6 +3992,17 @@ def _root_overlay_upper(pid: int, proc: str = "/proc") -> str | None:
     return None
 
 
+def _on_root_mount(pid: int, path: str, proc: str = "/proc") -> bool:
+    """¿Está esa ruta de la raíz del proceso en el montaje de su raíz, sin otro montado en ella o por encima?"""
+    from arx.modules import fusefence
+    try:
+        with open(f"{proc}/{pid}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            points = {m["point"] for m in fusefence.parse(f.read(4 << 20))}
+    except OSError:
+        return False
+    return "/" in points and not any(p != "/" and (path == p or path.startswith(p.rstrip("/") + "/")) for p in points)
+
+
 def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "") -> list[dict]:
     """Revisión de L1 (punto 5d): Docker dentro de un contenedor (DinD) en núcleos sin bpf_ima_file_hash. Su runc
     interior se VERIFICA en espacio de usuario: vale si es el que trae su imagen (la raíz de ese contenedor es un overlay
@@ -3929,17 +4011,20 @@ def inner_runtime_verdicts(proc: str = "/proc", upper_root: str = "") -> list[di
     contenedor, puede ejecutar su copia sellada. Su resumen NO entra en `hashes` (una excepción por contenido valdría en
     todo el host, y el contenido lo elige quien hizo la imagen). Sin verificación, no se exime y se dice.
     [{path, pid, key, verified, why}]"""
+    from arx.modules import safepath
     out: list[dict] = []
     for full in inner_runtimes(proc):
-        try:
-            pid = int(full[len(proc) + 1:].split("/", 1)[0])
-            st = os.stat(full)
-        except (ValueError, OSError):
+        head, _, rel = full[len(proc) + 1:].partition("/root")
+        pid = int(head)
+        got = safepath.stat_as(f"{proc}/{pid}/root", rel)
+        if got is None or got[1] != rel:   # ya no está, o alguien puso un enlace en el camino
             continue
-        rel = full.split("/root", 1)[1] if "/root/" in full else ""
+        st = got[0]
         upper = _root_overlay_upper(pid, proc)
         if upper is None:
             verified, why = False, "root is not an overlay"
+        elif not _on_root_mount(pid, rel, proc):
+            verified, why = False, "on another mount of the container"
         elif os.path.lexists(upper_root + upper + rel):
             verified, why = False, "changed in the container (in its writable layer)"
         else:
@@ -4270,9 +4355,9 @@ def _own(pid) -> bool:
         return False
 
 
-def _packaged(exe) -> bool | None:
+def _packaged(exe, pid=None) -> bool | None:
     from arx.modules import kguard
-    return kguard._packaged(exe)
+    return kguard._packaged(exe, pid)
 
 
 def _sev(e: dict, cls: str, *, unequivocal: bool) -> str:
@@ -4284,7 +4369,7 @@ def _sev(e: dict, cls: str, *, unequivocal: bool) -> str:
         return "high" if unequivocal else "med"
     if cls == "nonadmin" or e.get("denied") or unequivocal:
         return "crit"
-    return "crit" if _packaged(e.get("exe")) is False else "high"
+    return "crit" if _packaged(e.get("exe"), e.get("pid")) is False else "high"
 
 
 EXEMPT_SET = "kernel_exempt"

@@ -230,7 +230,7 @@ class TheObservations(_Gate):
         try:
             with mock.patch.object(config, "WRITE_LOCK_WAIT_S", 0.3):
                 start = time.monotonic()
-                config.save_config({**config.load_config(), "lang": "es"})
+                config.save_config({**config.load_config_disk(), "lang": "es"})
                 took = time.monotonic() - start
         finally:
             release.set()

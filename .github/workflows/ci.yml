@@ -44,9 +44,13 @@ jobs:
     strategy:
       matrix:
         # 3.10 = Ubuntu 22.04 LTS (mínimo soportado) · 3.12 = 24.04 · 3.13 = actual
-        # En una rama dev/ basta el mínimo soportado: todo lo demás (las cuatro versiones, la familia RHEL, los paquetes y
-        # las cadenas) corre en feat/, release/, la principal, las etiquetas y las pull requests.
-        python-version: ${{ fromJSON(startsWith(github.ref_name, 'dev/') && '["3.10"]' || '["3.10", "3.12", "3.13", "3.14"]') }}
+        # En una rama dev/ basta el mínimo soportado; en una feat/, el mínimo y el más nuevo, y una muestra de las
+        # distribuciones (test-el, chain). Todo, en release/, la principal, las etiquetas y las pull requests: lo que se
+        # publica pasa siempre por ahí.
+        python-version: >-
+          ${{ fromJSON(startsWith(github.ref_name, 'dev/') && '["3.10"]'
+          || startsWith(github.ref_name, 'feat/') && '["3.10", "3.14"]'
+          || '["3.10", "3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Private tests (own push and workflow_dispatch only)
@@ -61,6 +65,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Private tests out of the workspace, if any
+        id: prepare
         run: python scripts/ci_private_tests.py prepare
       - name: Lint (errores reales, no estilo; ruff fijado por versión y hash, 05-A8 y S-H12)
         run: |
@@ -73,8 +78,12 @@ jobs:
               "$RUNNER_TEMP/lint/bin/ruff" check "$ARX_PRIVATE_TESTS/tests" --select F,E9
           fi
       - name: Unit tests
-        # un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py);
-        # con ARX_PRIVATE_LOG (lo pone prepare), la pública a la vista y lo privado aparte, sellado
+        # corre aunque el lint haya fallado (uno no tapa lo que diría el otro); un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py);
+        # con ARX_PRIVATE_LOG (lo pone prepare), la pública a la vista y lo privado aparte, sellado; y si se salta
+        # alguna prueba pública que no está en la lista, con su porqué
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          ARX_TESTS_SKIPS: .github/skips/test.txt
         run: python scripts/run_tests.py -v
       - name: Seal the private log
         id: seal
@@ -107,14 +116,17 @@ jobs:
           path: arx-pruebas
           persist-credentials: false
       - name: Private tests out of the workspace, if any
+        id: prepare
         run: python3 scripts/ci_private_tests.py prepare
       - name: Worker tests (node --test)
         run: docker run --rm -v "$PWD":/src:ro -w /src "$(scripts/ci-image node)" node --test 'tools/network-worker/test/*.test.mjs'
       - name: Private Worker tests (sealed)
-        if: env.ARX_PRIVATE_TESTS != ''
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && env.ARX_PRIVATE_TESTS != '' }}
         run: |
           shopt -s nullglob
-          cd "$ARX_PRIVATE_TESTS" && files=(tools/network-worker/test/*.test.mjs) && cd "$GITHUB_WORKSPACE"
+          cd "$ARX_PRIVATE_TESTS"
+          files=(tools/network-worker/test/*.test.mjs)
+          cd "$GITHUB_WORKSPACE"
           [ ${#files[@]} -gt 0 ] || { echo "pruebas privadas del Worker: ninguna"; exit 0; }
           python3 scripts/ci_private_tests.py tree "$RUNNER_TEMP/arx-tree"
           python3 scripts/ci_private_tests.py sealed --label "pruebas privadas del Worker" -- \
@@ -143,15 +155,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: rocky9
-            py: python3.11
-          - image: alma10
-            py: python3
-          - image: fedora
-            py: python3
-          - image: al2023
-            py: python3.11
+        include: >-
+          ${{ fromJSON(startsWith(github.ref_name, 'feat/')
+          && '[{"image": "rocky9", "py": "python3.11"}, {"image": "fedora", "py": "python3"}]'
+          || '[{"image": "rocky9", "py": "python3.11"}, {"image": "alma10", "py": "python3"},
+          {"image": "fedora", "py": "python3"}, {"image": "al2023", "py": "python3.11"}]') }}
     env:
       ARX_PRIVATE_TESTS_KEY_SET: ${{ secrets.ARX_PRIVATE_TESTS_KEY != '' }}
       ARX_PRIVATE_DEMO: ${{ github.event_name == 'workflow_dispatch' && inputs.private_demo }}
@@ -175,24 +183,33 @@ jobs:
             set -euo pipefail
             dnf -y -q install --allowerasing "$PY" rpm-build rpm-sign gnupg2 shadow-utils util-linux procps-ng findutils >/dev/null
             useradd -m t
-            cp -r /src /home/t/arx && chown -R t /home/t/arx
+            cp -r /src /home/t/arx
+            chown -R t /home/t/arx
             P=off; L=; [ -d /priv/tests ] && P=/priv && L=/privlogs/tests-el.log
             echo "▸ suite como usuario normal con $($PY --version)"
-            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
-              # lo publico, siempre: sus FAIL/ERROR si los hay y la cola del registro aunque no haya ninguno (sin el
-              # || true, pipefail cortaba aqui cuando grep no encontraba nada); lo privado no esta: va a /privlogs
+            S=.github/skips/test.txt
+            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L ARX_TESTS_SKIPS=$S $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
+              # lo publico, siempre: sus FAIL/ERROR si los hay, lo que se salta sin estar en la lista y la cola del
+              # registro aunque no haya nada de eso (sin el || true, pipefail cortaba aqui cuando grep no encontraba
+              # nada); lo privado no esta: va a /privlogs
               grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400 || true
+              grep -A200 "se saltan sin estar en" /tmp/suite.log | grep -E "se saltan sin estar en|^    " || true
               tail -25 /tmp/suite.log
               exit 1
             fi
             grep -E "^(Ran |OK|✓ pruebas privadas: |✗ pruebas privadas: |▸ pública |✗ pública )" /tmp/suite.log
             echo "▸ el .rpm"
-            cd /home/t/arx && bash packaging/build-rpm.sh >/dev/null
+            cd /home/t/arx
+            bash packaging/build-rpm.sh >/dev/null
             dnf -y -q install dist/arx.noarch.rpm >/dev/null
-            rpm -q arx && arx --version && arx status >/dev/null && arx service status
+            rpm -q arx
+            arx --version
+            arx status >/dev/null
+            arx service status
             arx doctor > /tmp/doctor.txt || true   # sin servicio ni base: avisos, no es lo que se prueba
             grep -q "package (rpm)" /tmp/doctor.txt
-            dnf -y -q remove arx >/dev/null && ! rpm -q arx >/dev/null'
+            dnf -y -q remove arx >/dev/null
+            if rpm -q arx >/dev/null; then echo "✗ arx sigue instalado tras quitarlo"; exit 1; fi'
       - name: Seal the private log
         id: seal
         if: always() && env.ARX_PRIVATE_LOGS != ''
@@ -204,6 +221,46 @@ jobs:
           name: private-log-test-el-${{ matrix.image }}
           path: ${{ runner.temp }}/private-log.gpg
           retention-days: 7
+
+  # Lo que solo se prueba como root, contra el núcleo de verdad: lo que .github/skips/test.txt dice que «corre en el
+  # trabajo root». Como root en el runner, lo que no necesita el LSM bpf (nft, NFLOG, el congelador de cgroups,
+  # fanotify, la unidad del gate); lo que sí, en una VM Debian 13 con KVM (scripts/ci-root-vm.sh): el núcleo de Ubuntu
+  # no trae bpf en lsm= y el runner no se reinicia. Con /usr/bin/python3 (de root, en un directorio del sistema), no el
+  # de setup-python. Si se salta algo que no está en .github/skips/root.txt, falla.
+  # Sin esperar al trabajo test: lo que dice uno no tapa lo que diría el otro (son pruebas distintas)
+  root:
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Packages
+        id: packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q nftables libcap2-bin util-linux openssh-client qemu-system-x86 qemu-utils \
+            cloud-image-utils >/dev/null
+          sudo useradd -m arxlimk
+          sudo useradd -m arxcobk
+      - name: As root on the runner
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: |
+          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root$/\1/p' .github/skips/test.txt)
+          [ "${#ids[@]}" -gt 0 ]   # testigo: la lista dice qué corre aquí
+          k=()
+          for i in "${ids[@]}"; do k+=(-k "$i"); done
+          cat /sys/kernel/security/lsm
+          echo
+          sudo env ARX_TESTS_AS_ROOT=1 ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
+            /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
+      - name: As root in a Debian 13 VM (bpf in lsm=)
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: |
+          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en su VM con bpf en lsm=$/\1/p' .github/skips/test.txt)
+          [ "${#ids[@]}" -gt 0 ]   # testigo: la lista dice qué corre aquí
+          k=()
+          for i in "${ids[@]}"; do k+=(-k "$i"); done
+          bash scripts/ci-root-vm.sh "$RUNNER_TEMP/root-vm" -v "${k[@]}"
 
   # Labs en contenedores desechables y en el runner, con lo que se instala de verdad. Solo donde importa: tardan más
   # que toda la suite.
@@ -226,10 +283,13 @@ jobs:
           path: arx-pruebas
           persist-credentials: false
       - name: Private tests out of the workspace, if any
+        id: prepare
         run: python3 scripts/ci_private_tests.py prepare
       # los labs del repositorio privado de pruebas: su lab/ci.sh los lanza en orden, desde una copia del checkout con
       # lo privado encima (fuera del espacio de trabajo) y con la salida sellada; sin lo privado, el lab/ci.sh de aquí
-      # si lo hay (hasta que se parta el repositorio)
+      # si lo hay (hasta que se parta el repositorio). Cada paso de lab corre aunque haya fallado otro antes (uno que
+      # falla no tapa lo que dirían los siguientes) y el trabajo acaba en rojo si falla cualquiera; sin preparar lo
+      # privado, ninguno.
       - name: Private labs (lab/ci.sh)
         run: |
           if [ -n "${ARX_PRIVATE_TESTS:-}" ]; then
@@ -240,13 +300,23 @@ jobs:
           elif [ -f lab/ci.sh ]; then bash lab/ci.sh
           else echo "::warning::lab/ci.sh no está (privado y sin descargar)"; fi
       - name: Lab systemd (servicio, ufw, reinicio, chat)
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: bash lab/systemd-lab.sh
-      - name: Labs 0.1.2 (un resolutor que no contesta; lo que solo se ve dentro de la unidad de Arx; Samba en x86)
+      - name: Labs 0.1.2, lo que necesitan
+        id: lab012
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
+      - name: Lab 0.1.2, un resolutor que no contesta
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
+        run: sudo python3 lab/lim-varios/dns_lab.py "$PWD"
+      - name: Lab 0.1.2, lo que solo se ve dentro de la unidad de Arx
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.lab012.outcome == 'success' }}
+        run: sudo python3 lab/lim-varios/unit_lab.py "$PWD"
+      - name: Lab 0.1.2, Samba en x86
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
-          sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
-          sudo python3 lab/lim-varios/dns_lab.py "$PWD"
-          sudo python3 lab/lim-varios/unit_lab.py "$PWD"
-          sudo apt-get update -qq && sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
           sudo python3 lab/lim-varios/smbprobe_lab.py "$PWD"
       - name: Seal the private log
         id: seal
@@ -288,6 +358,7 @@ jobs:
       # commit (SOURCE_DATE_EPOCH), construidos en el constructor fijado por digest (O-H10): el job reproducible los
       # reconstruye desde cero en el mismo y tienen que salir idénticos.
       - name: Build arx.pyz, .deb and .rpm in the pinned builder (reproducible)
+        id: build
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
@@ -296,6 +367,7 @@ jobs:
           ls -l dist
 
       - name: Smoke test — CLI runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python dist/arx.pyz --version
           python dist/arx.pyz status
@@ -303,6 +375,7 @@ jobs:
           python dist/arx.pyz service status
 
       - name: Install & verify the .rpm on Rocky 9 (python3.11) and Fedora, without systemd
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           for img in rocky9 fedora; do
             docker run --rm -v "$PWD":/src "$(scripts/ci-image $img)" bash -c '
@@ -311,6 +384,7 @@ jobs:
           done
 
       - name: Install & verify on the runner (has systemd)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           sudo dpkg -i dist/arx_all.deb || sudo apt-get install -f -y
           arx --version
@@ -318,6 +392,7 @@ jobs:
 
       # el índice de apt, el del snapshot fijado con los digests (scripts/ci-apt)
       - name: Verify on Ubuntu 22.04 (python 3.10) and 24.04, without systemd
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           export APT_PIN="$(scripts/ci-apt prelude)"
           for img in ubuntu2204 ubuntu2404; do
@@ -329,7 +404,10 @@ jobs:
           done
 
       - name: Checksums
-        run: cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz > SHA256SUMS && cat SHA256SUMS
+        run: |
+          cd dist
+          sha256sum arx_all.deb arx.noarch.rpm arx.pyz > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -347,7 +425,7 @@ jobs:
     # firma (SHA256SUMS.asc, 05-A1), comprobada aquí otra vez contra el llavero publicado; una candidata, sin firma
     # (la firmó una llave desechable). install.sh va como fichero de la release, con su procedencia.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-package, test-el, lab, reproducible, chain, repos]
+    needs: [build-package, test-el, root, lab, reproducible, chain, repos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -373,7 +451,7 @@ jobs:
           if [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             python3 packaging/pgp.py dearmor packaging/arx-archive-keyring.asc "$RUNNER_TEMP/keyring.gpg"
             gpgv --keyring "$RUNNER_TEMP/keyring.gpg" signed/SHA256SUMS.asc signed/SHA256SUMS
-            (cd signed && sha256sum -c SHA256SUMS)
+            (cd signed || exit 1; sha256sum -c SHA256SUMS)
             cmp dist/arx.pyz signed/arx.pyz
             # L3-4: el .deb publicado puede llevar la declaración del mantenedor (_arx-release): mismos miembros que el
             # que construyó la CI, y es ese el que se publica
@@ -382,7 +460,7 @@ jobs:
             cp signed/arx_all.deb signed/arx.noarch.rpm signed/install.sh signed/SHA256SUMS signed/SHA256SUMS.asc dist/
           else
             cp packaging/install.sh dist/
-            (cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz install.sh > SHA256SUMS)
+            (cd dist || exit 1; sha256sum arx_all.deb arx.noarch.rpm arx.pyz install.sh > SHA256SUMS)
           fi
           cat dist/SHA256SUMS
       - name: Build provenance (verify with `gh attestation verify <file> -R mperez90/Arx`)
@@ -499,7 +577,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [debian12, debian13, ubuntu2204, ubuntu2404, rocky9, alma10, fedora, al2023]
+        image: >-
+          ${{ fromJSON(startsWith(github.ref_name, 'feat/') && '["debian12", "ubuntu2404", "rocky9"]'
+          || '["debian12", "debian13", "ubuntu2204", "ubuntu2404", "rocky9", "alma10", "fedora", "al2023"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools
@@ -523,14 +603,14 @@ jobs:
     # SHA256SUMS y el .rpm de la release (05-A1); con una RC o lanzado a mano (workflow_dispatch) se construyen, se
     # firman con una llave desechable y se verifican: un artefacto, nada público, y la llave de release nunca firma
     # código sin publicar.
-    # 05-A3: solo con la suite RHEL, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
+    # 05-A3: solo con la suite RHEL, las pruebas como root, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
     # tags y ramas feat/release: lanzado a mano en otra rama, que se haya saltado no bloquea la comprobación (nunca en
     # un tag).
-    needs: [build-package, test-el, lab, reproducible, chain]
+    needs: [build-package, test-el, root, lab, reproducible, chain]
     if: >-
       ${{ !cancelled()
       && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
-      && needs.build-package.result == 'success' && needs.test-el.result == 'success'
+      && needs.build-package.result == 'success' && needs.test-el.result == 'success' && needs.root.result == 'success'
       && needs.reproducible.result == 'success' && needs.chain.result == 'success'
       && (needs.lab.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped')) }}
     runs-on: ubuntu-latest

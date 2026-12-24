@@ -83,7 +83,7 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def canonical(obj) -> bytes:
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
 
 
 def _hex64(v) -> bool:

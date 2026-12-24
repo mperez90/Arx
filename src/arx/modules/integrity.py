@@ -22,7 +22,7 @@ import stat
 import subprocess
 import time
 
-from arx import config, redact, runcmd
+from arx import config, fsname, redact, runcmd
 from arx.i18n import tr
 from arx.modules import cfgsem
 from arx.modules import statsig
@@ -704,6 +704,8 @@ def ssh_identities(user: str, sealed: dict[str, dict]) -> tuple[set[str], set[st
     ahora no se puede leer como fichero, no se conoce ninguna: nunca se rebaja sin prueba."""
     import pwd
 
+    from arx.modules import remote
+
     try:
         home = pwd.getpwnam(user).pw_dir
     except KeyError:
@@ -717,6 +719,9 @@ def ssh_identities(user: str, sealed: dict[str, dict]) -> tuple[set[str], set[st
                 cas |= {fp for fp, _ in _ssh_entries(s) & _ssh_entries(state(path, "ssh_ca"))}
     for name in _SSH_KEY_FILES:
         path = os.path.join(home, ".ssh", name)
+        if path == remote.AUTH_KEYS:   # lo escribe Arx: sus llaves son las de los equipos dados de alta
+            keys |= set(remote.vouched_keys())
+            continue
         s = sealed.get(path)
         if not s or s.get("g") not in ("authorized_keys_root", "authorized_keys_users"):
             continue
@@ -871,7 +876,7 @@ def pip_template(path: str, data: bytes | None = None) -> bool:
         _meta, data = _read_safely(path)
     for rx_name, rx_body in _PIP_TEMPLATES:
         if rx_name.match(name):
-            return bool(data) and bool(rx_body.match(data.strip() + b"\n" if b"nspkg" in name.encode() else
+            return bool(data) and bool(rx_body.match(data.strip() + b"\n" if b"nspkg" in os.fsencode(name) else
                                                      data.strip()))
     return False
 
@@ -910,7 +915,7 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 adopt[path] = a
                 continue
             findings.append(_finding("crit", group, path, a,
-                                     tr("an Arx file was altered or removed: {path}", path=path),
+                                     tr("an Arx file was altered or removed: {path}", path=fsname.shown(path)),
                                      tr("someone changed Arx itself: it could be switched off or turned against you"),
                                      kind="self_tamper"))
             continue
@@ -918,12 +923,12 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
             # HZ#6 de Q: con un cambio de contenido nulo (un comentario) esto quedaba en silencio
             findings.append(_finding("high", group, path, a,
                                      tr("permissions or owner of {path} changed (now {mode:o}, uid {uid})",
-                                        path=path, mode=a.get("mode", 0), uid=a.get("uid")),
+                                        path=fsname.shown(path), mode=a.get("mode", 0), uid=a.get("uid")),
                                      tr("someone else can now write a critical file"), tag="perm"))
         if b and a and b.get("sha") == a.get("sha") and b.get("link") == a.get("link"):
             continue
         if (a and "special" in a) or (b and "special" in b):
-            findings.append(_finding("high", group, path, a, tr("{path} is no longer a regular file", path=path),
+            findings.append(_finding("high", group, path, a, tr("{path} is no longer a regular file", path=fsname.shown(path)),
                                      tr("a FIFO or device where configuration should be can block or fool readers")))
             continue
         if (a and "link" in a) or (b and "link" in b):
@@ -931,10 +936,10 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                 adopt[path] = {**a, "by_package": True}  # `apt install` de un servicio: su enlace de habilitación
                 continue
             if a is None:
-                sev, msg = "low", tr("link removed: {path}", path=path)
+                sev, msg = "low", tr("link removed: {path}", path=fsname.shown(path))
             else:
                 sev = "high" if group == "systemd" else "med"
-                msg = tr("link {path} → {target}", path=path, target=a.get("link"))
+                msg = tr("link {path} → {target}", path=fsname.shown(path), target=fsname.shown(a.get("link") or ""))
             findings.append(_finding(sev, group, path, a, msg, tr("a link here enables or redirects configuration")))
             continue
         change = cfgsem.classify(group, _parsed(b), _parsed(a))

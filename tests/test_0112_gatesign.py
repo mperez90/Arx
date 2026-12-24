@@ -963,7 +963,7 @@ class TheCliAsksForThePermission(unittest.TestCase):
 
     def test_each_signing_command_asks_for_its_permission(self):
         self.assertEqual(self.run_cli("witness", "add", "https://w.example:8445", "--pin", "ab" * 32,
-                                      "--code", "AAAA"), 1)
+                                      "--code-stdin"), 1)
         self.assertEqual(self.run_cli("witness", "test"), 1)
         self.assertEqual(self.run_cli("log", "anchor"), 1)
         self.assertEqual(self.asked, [("configure", "witness add"), ("maintain", "witness test"),
@@ -992,6 +992,7 @@ class TheStopOfTheUnit(unittest.TestCase):
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service" if cgroup
                                   else "/user.slice"), \
                 mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, root=None: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
                 mock.patch.object(selfprotect, "_exe_argv", lambda pid: (exe, argv or self.ARGV)), \
                 mock.patch.object(arxprog, "programs", lambda: frozenset({("/usr/lib/arx/arx.pyz",)})), \
                 mock.patch.object(arxprog, "why_not", lambda pid, **kw: runs), \
@@ -1645,15 +1646,15 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(renamed, [])                        # ni se reclama
         self.assertEqual(tmp.read_bytes(), b"llave a medias")
         os.unlink(self.state / "otro-nombre")
-        st = selfprotect._stat(os.getppid())
-        if st is None:
-            self.skipTest("sin /proc")
-        self.g.who = {(os.getppid(), bpflsm.ROLE_GATE, st[1])}   # el gate de antes, registrado y vivo
-        self.k.signer.tick()
-        self.assertTrue(tmp.exists())
-        self.assertIsNone(self.k.signer.orphans_gone)
-        self.g.who = {(2 ** 22 + 7, bpflsm.ROLE_GATE, 5)}     # uno que ya no vive no cuenta
-        self.assertFalse(self.k.signer._other_gate())
+        alive = {4242: (1, 777)}                              # un proceso vivo: su padre y su comienzo
+        with mock.patch.object(selfprotect, "_stat", alive.get):
+            self.g.who = {(4242, bpflsm.ROLE_GATE, 777)}     # el gate de antes, registrado y vivo
+            self.k.signer.tick()
+            self.assertTrue(tmp.exists())
+            self.assertIsNone(self.k.signer.orphans_gone)
+            for gone in ((4242, bpflsm.ROLE_GATE, 5), (2 ** 22 + 7, bpflsm.ROLE_GATE, 777)):
+                self.g.who = {gone}                          # otro con su pid, o uno que ya no vive: no cuenta
+                self.assertFalse(self.k.signer._other_gate())
         self.g.who = set()
         self.k.signer.tick()
         self.assertFalse(tmp.exists())

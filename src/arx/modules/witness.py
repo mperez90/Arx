@@ -934,7 +934,7 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
     if not resp.get("ok") or resp.get("agent") != agent_id(pub):
         return {"ok": False, "error": str(resp.get("error") or tr("the witness rejected the pairing"))[:300]}
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         w = cfg.setdefault("witness", {})
         targets = [t for t in w.get("targets") or [] if t.get("url") != url]
         targets.append({"url": url, "pin": pin, "name": str(name or resp.get("witness") or "")[:60],
@@ -942,7 +942,10 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
                         **({"wkey": wkey} if wkey else {}),
                         **({"console": True} if resp.get("console") is True else {})})
         w["targets"] = targets
-        config.save_config(cfg)
+        from arx.modules import config_cli
+        ok, why = config_cli.official_save(cfg, "witness add", asked=True)   # la cuenta la pidió witness_cli
+    if not ok:
+        return {"ok": False, "error": why}
     a = body["anchor"]
     try:
         size = os.stat(_log_path()).st_size
@@ -986,14 +989,17 @@ def remove(which: str) -> bool:
     """Quita un testigo (por URL o nombre). Antes le dice adiós: que lo sepa por ti y no por el silencio."""
     from arx.modules import response
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         targets = (cfg.get("witness") or {}).get("targets") or []
         keep = [t for t in targets if which not in (t.get("url"), t.get("name"))]
         gone = [t for t in targets if t not in keep]
         if not gone:
             return False
         cfg.setdefault("witness", {})["targets"] = keep
-        config.save_config(cfg)
+        from arx.modules import config_cli
+        ok, _why = config_cli.official_save(cfg, "witness remove", asked=True)   # la cuenta la pidió witness_cli
+    if not ok:
+        return False
     sec = _signing_key()
     for t in gone:
         try:

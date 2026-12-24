@@ -41,7 +41,7 @@ from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, vitals, webroots)
-from arx.modules import fusefence, hangguard
+from arx.modules import fusefence, hangguard, pymods
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 from arx.statelock import serialized
 
@@ -102,6 +102,7 @@ SWITCH_INTERVAL_S = 0.001    # B6: el turno del intérprete en el servicio (ver 
 LEARN_SAMPLE_S = 3600
 LEARNING_KINDS = frozenset({
     "canary", "log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
+    "table_emptied", "cut_late",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_pending", "gate_avalanche", "sigma", "log_injection", "block_decisions",
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
@@ -113,7 +114,7 @@ LEARNING_KINDS = frozenset({
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
     "own_memory",   # su memoria cerca del tope
     # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
-    "kernel_shield_degraded",
+    "kernel_shield_degraded", "kernel_switch",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
     "canary_key_read"})
@@ -181,6 +182,9 @@ def _integrity_finding(k: str, detail: str, fp_key: str) -> dict:
             "target": {"file": k}, "set": "integrity", "item": k}
 
 
+_UNJUDGED_TOLD: set = set()
+
+
 def _own_artifacts() -> tuple[dict[str, str], set[str]]:
     """({ruta: contenido esperado} de lo que escribió Arx, rutas que vigila su propia comprobación).
 
@@ -193,6 +197,18 @@ def _own_artifacts() -> tuple[dict[str, str], set[str]]:
     for d in service.DROPIN_DIRS:
         skip.update(glob.glob(f"{d}/*"))
     own = dict(integrity.own_artifacts())
+    mine, unjudged = service.own_dropins_scan()   # sus drop-ins, por lo que dicen (también los del gate)
+    own.update(mine)
+    for path in unjudged:
+        # los topes, sin saber qué aceptó una cuenta (el gate sin contestar): ni se adoptan ni se avisan; se juzgan
+        # cuando conteste, y se dice
+        skip.add(path)
+        if path not in _UNJUDGED_TOLD:
+            _UNJUDGED_TOLD.add(path)
+            print(tr("Arx: {path} waits for Arx's gate to say which limits an account accepted; it is judged then",
+                     path=path), flush=True)
+    for path in [p for p in _UNJUDGED_TOLD if p not in unjudged]:
+        _UNJUDGED_TOLD.discard(path)
     # también las unidades de Arx selladas aparte (arx-gate, el temporizador de learn --auto): Rocky 9, el enlace de
     # `systemctl enable arx-gate` salía como integridad alta
     names = {os.path.basename(p): p for p in (*service._units(), *self_units)
@@ -404,6 +420,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     if not sealed:
         return []  # una base sin nada sellado (formato antiguo): no hay contra qué comparar
     findings: list[dict] = []
+    _quietly(baseline.refresh_door_seals, False)   # rc4 (puertas): la contraseña y los grupos de cada cuenta, sellados
     sensors.poll_writers()  # la autoría al día antes de comparar (y para invalidar la caché)
     now_files, overflow = integrity.snapshot(cached=True, writers=sensors.writers_of)
     for g in overflow:
@@ -1229,6 +1246,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen
     out += _quietly(lambda: _container_exec(base, snap), [])     # W2: lo que sí traía, aprendido por imagen
     out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz
+    out += _quietly(lambda: pymods.sweep(base, sets), [])        # 0.1.2: lo que Python carga y no puso un paquete
     learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     out += _quietly(lambda: authsvc.scan(learning=learning, known=set(sets.get("service_logins") or ())), [])
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
@@ -1319,9 +1337,9 @@ def _mac(sets: dict, snap: dict) -> list[dict]:
 
 def _tamper(sets: dict, snap: dict) -> list[dict]:
     """A4: el cortafuegos del host, los sysctl que protegen el núcleo y los registros clave."""
-    from arx.modules import tamper
+    from arx.modules import tablewatch, tamper
     out = _quietly(tamper.firewall, []) + _quietly(tamper.logs, []) + _quietly(tamper.journal, []) + \
-        _quietly(tamper.journald_storage, [])
+        _quietly(tamper.journald_storage, []) + _quietly(tablewatch.findings, [])
     now = (snap.get("sets") or {}).get("sysctl")
     if now is None:
         now = tamper.sysctl_items()
@@ -1639,8 +1657,8 @@ def _recovery_take() -> list[dict]:
 
 
 def _gate_findings() -> list[dict]:
-    from arx.modules import gate
-    return gate.findings() + gate.health_findings()
+    from arx.modules import ftguard, gate
+    return gate.findings() + gate.health_findings() + ftguard.local_findings()
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
@@ -1832,6 +1850,28 @@ def _how(access: dict, note: dict) -> str:
     return tr("with {method}", method=access.get("method") or "?")
 
 
+def _remote_device(user: str, access: dict | None) -> tuple[str, str] | None:
+    """(id, nombre) del equipo de `arx remote` con cuya llave se entró en la cuenta de `arx remote`; None si no es uno."""
+    import pwd
+
+    from arx.modules import remote
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return None
+    if home != remote.HOME or not (access or {}).get("fingerprint") or access.get("cert"):
+        return None
+    return remote.vouched_devices().get(access["fingerprint"])
+
+
+def _arrived(user: str, access: dict, origin: str) -> None:
+    """Un equipo de `arx remote` entró desde un origen que la base no conoce: `remote.tell_new_networks` dirá si la red es
+    nueva para él."""
+    from arx.modules import remote
+    if who := _remote_device(user, access):
+        remote.arrived(*who, origin)
+
+
 def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identities: dict) -> dict:
     """La severidad de un acceso nuevo (M4). Una clave —o un certificado de una CA— que el `authorized_keys` sellado
     de la cuenta ya autoriza, desde otro origen, es lo normal de un administrador: hallazgo `low` de otro tipo
@@ -1840,7 +1880,8 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
 
     Nunca se rebaja sin prueba: basta UN acceso peor del mismo origen en el barrido para que sea high. Y como un
     acceso con clave conocida es otro hallazgo que el mismo origen sin ella, uno peor que llegue después no se
-    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`)."""
+    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`) y, si no hay
+    nada, se mira qué acaba de apuntar sshd de ella (entró entre la lectura del registro y la de las sesiones)."""
     item = first["item"]
     user, _, origin = item.partition("@")
     accessed = [g["access"] for g in same if "access" in g]
@@ -1850,6 +1891,7 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
             return sensors.known_login_finding(item, None)
         if low_id in stored or high_id in stored:
             return first
+        accessed = sensors.accesses_now(item)
     if user not in identities:
         identities[user] = integrity.ssh_identities(user, base.get("integrity_files") or {})
     keys, cas = identities[user]
@@ -1859,7 +1901,10 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
     note = _access_note(shown, keys, cas) if shown else None
     session = sensors.login_session(user, origin)
     if accessed and all(v == "low" for v in sevs):
-        out = sensors.known_login_finding(item, shown, note)
+        who = _remote_device(user, shown)
+        out = sensors.known_login_finding(item, shown, note, device=who[1] if who else None)
+        for a in {a["fingerprint"]: a for a in accessed}.values():   # cada equipo, desde cada red: se dice una vez
+            _arrived(user, a, origin)
     else:
         out = dict(first)
         out["target"] = dict(first.get("target") or {})
@@ -2289,7 +2334,7 @@ _events: list = [None]  # el vigilante de eventos del bucle (para el estado)
 # que llega dentro de ella no se pierde: se aplaza al final de la pausa (antes, esperaba al intervalo entero). Además,
 # los barridos adelantados tienen un presupuesto de CPU por minuto (WAKE_CPU_BUDGET_S): agotado, los adelantos van en
 # ligero (sin la integridad de ficheros, que vigilan los eventos) y no más a menudo que cada MIN_GAP_BUSY_S.
-WAKE_GAP_S = {"login": 10.0, "gate": 10.0, "exec": 5.0, "port": 5.0, "conn": 5.0, "egress": 5.0}
+WAKE_GAP_S = {"login": 10.0, "gate": 10.0, "exec": 5.0, "port": 5.0, "conn": 5.0, "egress": 5.0, "table": 5.0}
 WAKE_CPU_BUDGET_S = 3.0     # CPU de barridos adelantados en un minuto (5 % de un núcleo) antes de degradar
 WAKE_CPU_WINDOW_S = 60.0
 MIN_GAP_BUSY_S = 10.0
@@ -2558,8 +2603,22 @@ def _daily_report(cfg: dict, now: float | None = None) -> bool:
     return False
 
 
+def _live_cfg(held):
+    """Lo de larga vida: si es una foto de lo en vigor (load_config), lo de ahora (cambia con lo que el gate avala);
+    si no (una configuración dada a mano, las pruebas), esa."""
+    return config.load_config() if isinstance(held, dict) and held.get(config.IN_FORCE_MARK) else held
+
+
 class SlowLayer:
     """Acumula lo nuevo y decide cuándo despertar al LLM y cuándo alertar."""
+
+    @property
+    def cfg(self):
+        return _live_cfg(self._cfg)
+
+    @cfg.setter
+    def cfg(self, value):
+        self._cfg = value
 
     MAX_PENDING = 4    # lotes esperando al modelo: si no caben, se quedan en `queue` y se reintentan en el barrido siguiente
     MAX_QUEUED = 256   # y si ni así caben (el modelo lleva horas sin contestar), lo más viejo avisa SIN modelo: nada se descarta
@@ -2568,7 +2627,7 @@ class SlowLayer:
         """`threaded`: el modelo se consulta en un hilo propio (M5.1): una consulta de 3 minutos no retrasa ningún barrido.
         Los lotes van a una cola acotada, y análisis y veredictos vuelven por otra al hilo que llama a `feed`, donde se
         aplican y se avisa (`response` sigue en un solo hilo). Sin él (`--once`, las pruebas) todo es síncrono."""
-        self.cfg, self.base, self.enforce, self.threaded = cfg, base, enforce, threaded
+        self._cfg, self.base, self.enforce, self.threaded = cfg, base, enforce, threaded
         self.reports: list[dict] = []  # cuentas sobre las que se actuó (o no) en el último lote
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
@@ -2581,6 +2640,36 @@ class SlowLayer:
 
     def _chan(self) -> str:
         return "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
+
+    HELD_NOTICE_EVERY_S = 6 * 3600
+
+    def _held_notice(self, now: float | None = None) -> None:
+        """Mientras el gate no puede avalar la configuración (lo en vigor no tiene destinos: un destino nuevo afloja y
+        sin avalar no vale), por los canales que dice config.json sale UN aviso fijo, sin ningún dato de hallazgos; y
+        otro, por los de lo en vigor, al poder avalarla. Lo que se tenía que avisar se difiere y sale entonces."""
+        from arx.modules import selfprotect
+        now = time.monotonic() if now is None else now
+        held = selfprotect.held_back()
+        st = self.__dict__.setdefault("_held", {"told": False, "at": None, "logged": False})
+        if held:
+            if not st["logged"]:
+                st["logged"] = True
+                print(tr("⚠ Arx cannot check its configuration yet (its gate does not vouch it): alerts wait and go "
+                         "out once it does; a fixed notice goes by the channels config.json names"), flush=True)
+            if st["at"] is not None and 0 <= now - st["at"] < self.HELD_NOTICE_EVERY_S:
+                return
+            ncfg = selfprotect.held_notice_cfg(config.load_config_disk())
+            if not notify.channels(ncfg):
+                return
+            st["at"] = now
+            r = notify.send(tr("⚠ Arx cannot check its configuration: look at  sudo arx doctor"), ncfg)
+            st["told"] = st["told"] or any(v == "ok" for v in r.values())
+            return
+        if st["logged"]:
+            print(tr("✓ Arx can check its configuration again: what waited goes out now"), flush=True)
+        if st["told"] and notify.channels(self.cfg):
+            notify.send(tr("✓ Arx can check its configuration again"), self.cfg)
+        st.update(told=False, at=None, logged=False)
 
     def _flush_deferred(self) -> None:
         """HZ#M7-5: al salir de las horas de silencio se vuelca lo diferido, HAYA o no un lote nuevo (si no, el
@@ -2715,6 +2804,7 @@ class SlowLayer:
         self.queue += [(f, o) for f, o in zip(findings, outcomes)
                        if (o.get("new") or o.get("renotify")) and f.get("kind") != "login_known"
                        and not o.get("learned")]
+        _quietly(self._held_notice, None)   # sin nada avalado: un aviso fijo, y lo demás espera
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
         assessment, fresh, errors = None, [], []
         while True:  # lo que el hilo del modelo terminó desde el barrido anterior, cada lote una vez y en su orden
@@ -2807,6 +2897,10 @@ class SlowLayer:
                 continue  # /callar: silencio manual, no se avisa (ni se difiere)
             else:
                 alert.append((f, o))
+        if alert and not notify.channels(self.cfg):
+            from arx.modules import selfprotect
+            if selfprotect.held_back():   # sin nada avalado, lo en vigor no tiene destinos: espera a que lo haya
+                deferred, alert = deferred + alert, []
         if deferred:
             notify.defer_findings(deferred)
         chan = self._chan()
@@ -2918,6 +3012,10 @@ def _register_sensors(wake) -> None:
     if netnew.status().get("mode") in ("on", "failed"):
         vitals.register_sensor("conn", netnew.health, lambda: netnew.restart(wake),
                                label=tr("new outbound connections watch"))
+    from arx.modules import tablewatch
+    if tablewatch.status().get("mode") in ("on", "failed"):
+        vitals.register_sensor("table", tablewatch.health, lambda: tablewatch.restart(wake),
+                               label=tr("watch over Arx's nftables rules"))
     if sensors.follow_status().get("on"):
         vitals.register_sensor("journal", sensors.follow_health, sensors.follow_restart,
                                label=tr("SSH log follower (journal)"))
@@ -3188,7 +3286,7 @@ def _still_pending(pending: bool, wait, service: bool) -> bool:
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
-        sys.stdout.reconfigure(line_buffering=True)
+        sys.stdout.reconfigure(line_buffering=True)   # lo que no se puede codificar, ya escapado (cli.main)
     if not once and hangguard.in_service():   # el asignador, antes de que arranque ningún hilo
         _quietly(vitals.tune_malloc, False)
     cfg = config.load_config()
@@ -3329,6 +3427,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if _quietly(lambda: portwatch.start(_wakeup), False) else tr("each sweep")))
         print(tr("  cut outbound connections: {mode}", mode=tr("alerted within {s} s", s=int(profile.EGRESS_WATCH_S))
                  if _quietly(lambda: profile.egress_watch_start(_wakeup), False) else tr("each sweep")))
+        from arx.modules import tablewatch   # 0.1.2 · egreso: un firewall vaciado no deja sin corte a nadie
+        print(tr("  Arx's own nftables rules: {mode}", mode=tr("put back at once if someone removes them")
+                 if _quietly(lambda: tablewatch.start(_wakeup), False) else tr("each sweep")))
         from arx.modules import netnew   # W4: cada destino nuevo despierta el barrido (reverse shells, C2)
         print(tr("  new outbound connections: {mode}", mode=tr("seen as they open (NFLOG)")
                  if _quietly(lambda: netnew.start(_wakeup), False) else tr("each sweep")))
@@ -3499,6 +3600,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: repokeys.upkeep_due(record=response.record), [])
             _quietly(lambda: _ai_notices(cfg), None)
             _quietly(lambda: _ai_health_notices(cfg_now), None)   # B106: proveedor caído o de vuelta
+            if not once:   # un equipo de arx remote que entra por primera vez desde una red
+                from arx.modules import remote
+                _quietly(lambda: remote.tell_new_networks(cfg_now), None)
             from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
             _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
             full = _needs_full(woken, last_full)

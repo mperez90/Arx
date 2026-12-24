@@ -36,6 +36,7 @@ import threading
 import time
 import urllib.parse
 
+from arx import fsname
 from arx.modules import webroots
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
@@ -230,7 +231,7 @@ def mark_new(libc=None) -> int:
         if d in _state["marked"] or len(_state["marked"]) >= MARKS_MAX:
             continue
         rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
-                                FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode())
+                                FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, os.fsencode(d))
         if rc == 0:
             _state["marked"].add(d)
             n += 1
@@ -552,8 +553,11 @@ def block_reason(ip: str, log: str | None, status: int | None = 200, share: floa
     need = SEEN_WEB_LOG if forgeable_log(log) else SEEN_TRUSTED_LOG
     if not (saw(ip) if saw else kernel_saw(ip, need)):
         return "not seen by the kernel"
-    if weblog.inprocess() and (budget(ip) if budget else kernel_budget(ip)) < max(1, int(claimed or 1)):
-        return "more requests in the log than the kernel saw from that address"   # revisión, punto 8
+    # revisión, punto 8: con código en el propio servidor, y (rev-caza-012d, W1) con algo sin atribuir en el tramo (un
+    # proceso que salió antes de verlo, avisos perdidos), lo que dice el registro no pasa de lo que el núcleo vio
+    if (weblog.inprocess() or weblog.doubtful(log)) and \
+            (budget(ip) if budget else kernel_budget(ip)) < max(1, int(claimed or 1)):
+        return "more requests in the log than the kernel saw from that address"
     return None
 
 
@@ -593,9 +597,9 @@ def forgeable_log(path: str | None) -> bool:
     if weblog.inprocess():
         return True
     t = weblog.trusted(path)
-    if t is True:
+    if t is True and not weblog.doubtful(path):   # rev-caza-012d (W1): lo sin atribuir, en el régimen limitado
         return False
-    return t is False or log_writable_by_web(path)
+    return t is not None or log_writable_by_web(path)
 
 
 def proxy_like(ip: str) -> bool:
@@ -675,7 +679,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         for p in paths:
             out.append({
                 "sev": "med", "kind": "web_script_modified", "set": "web_script_modified", "item": p,
-                "detail": tr("the web server rewrote an existing script: {path}", path=p),
+                "detail": tr("the web server rewrote an existing script: {path}", path=fsname.shown(p)),
                 "why": tr("code injected into a page of the site runs with every visit and leaves no new file; a "
                           "plugin updated from the panel looks the same. If it was an update: arx accept"),
                 "target": {"path": p, "root": root, "signature": False, "user": user},

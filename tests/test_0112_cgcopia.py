@@ -236,7 +236,8 @@ class TheWritableCopy(_Tree):
         with mock.patch.dict(gate._limit_files, {"files": None, "why": "OSError: Function not implemented"}), \
                 mock.patch.object(gate, "keep_own_limits", lambda limits=None, *a, **kw: asked.append(limits) or []), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **kw: []), \
-                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"):
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"), \
+                mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}"):
             gate._keep_limits(k)
         self.assertEqual(asked, [{}])                               # su OOM, sí; sus topes, no
         st = {"backend": {"kernel": False}, "limits": {"why": "OSError: Function not implemented"}}

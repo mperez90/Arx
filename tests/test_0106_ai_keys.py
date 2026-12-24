@@ -22,13 +22,14 @@ from arx.ai import cli as ai_cli  # noqa: E402
 KEY = "sk-test-" + "x" * 30 + "WXYZ"
 
 
-def _run(*argv, stdin=""):
+def _run(*argv, stdin="", word="palabra"):
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd")
     ai_cli.register(sub)
     args = p.parse_args(["ai", *argv])
     out = io.StringIO()
-    with contextlib.redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO(stdin)):
+    with contextlib.redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+            mock.patch.object(config, "read_word", lambda prompt="": word):
         rc = ai_cli.run(args)
     return rc, out.getvalue()
 
@@ -46,7 +47,8 @@ class Keys(unittest.TestCase):
             old = os.environ.pop(k, None)
             if old is not None:
                 self.addCleanup(os.environ.__setitem__, k, old)
-        config.save_config({"providers": {"openai": "gpt-5.4-mini"}, "fallback_order": ["openai"]})
+        config.save_config({"providers": {"openai": "gpt-5.4-mini"}, "fallback_order": ["openai"],
+                            "auth_word": config.hash_word("palabra")})
         self.asked = []
 
         def post(url, headers, payload, timeout=180):
@@ -94,6 +96,19 @@ class Keys(unittest.TestCase):
         self.assertNotIn("kimi", cfg["providers"])
         self.assertEqual(cfg["fallback_order"], ["openai"])
         self.assertFalse(any("kimi" in v for v in cfg["ai"]["models"].values()))
+
+    def test_without_the_account_nothing_changes(self):
+        """A qué modelo van los incidentes lo decide una cuenta: ni la configuración ni la llave cambian sin ella."""
+        rc, out = _run("key", "set", "kimi", "--stdin", stdin=KEY + "\n", word="otra")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("kimi", config.load_secrets() or {})
+        self.assertNotIn("kimi", config.load_config()["providers"])
+        self.assertEqual(self.asked, [])
+        _run("key", "set", "kimi", "--stdin", "--no-test", stdin=KEY + "\n")
+        rc, out = _run("key", "remove", "kimi", word="otra")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(config.load_secrets()["kimi"], KEY)
+        self.assertIn("kimi", config.load_config()["providers"])
 
     def test_custom_model(self):
         _run("key", "set", "anthropic", "--stdin", "--no-test", "--model", "claude-opus-5-5", stdin=KEY + "\n")

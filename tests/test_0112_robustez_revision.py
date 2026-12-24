@@ -747,6 +747,8 @@ SOFT_CALLS = {
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
     # 0.1.2 · límites (L4-3): la medida de una regla de vacuna sobre el host es una caché (se vuelve a medir si falta)
     "modules/vaccines.py:_note_bench",
+    # 0.1.2 · quién intentó leer lo que solo lee el gate; sin disco va a la capa de /run, y si se pierde el aviso se repite
+    "modules/secretreads.py:_note",
     "modules/vaccines.py:_quarantine",   # revisión L4 (A3): con el disco lleno vale en memoria; nunca «limpio» por error
     # 0.1.2 · estado (04-M7): reanclar los plazos del freno y de la reincidencia a su tiempo observado (los mismos
     # ficheros que ya eran soft en _note_action y _strike) y el propio tiempo observado (obstime: lo perdido se rehace
@@ -755,9 +757,13 @@ SOFT_CALLS = {
     # 0.1.2 · flakes5 (revisión de L2): lo visto del DNS, sus tramos vigilados y cuándo se abrió cada conexión,
     # para el reinicio de Arx (sin disco, sigue lo de memoria)
     "modules/dnstunnel.py:persist", "modules/flowwatch.py:_persist_openings",
+    # 0.1.2 · egreso: el cuaderno de la salida, memoria de lo ya visto (sin disco, sigue en memoria y se escribe después)
+    "modules/egressbook.py:save",
     # 0.1.2 · refactors (05-B R2): el registro del estado pasa el soft de quien llama, y la nota de versiones es soft
     # (sin disco, sigue en memoria; perderla solo hace volver a pasar por migraciones idempotentes)
     "statefile.py:write", "statefile.py:_record",
+    # 0.1.2 · lo ya visto en los directorios de Python; sin disco vale lo de memoria y, si se pierde, se vuelve a juzgar
+    "modules/pymods.py:look",
 }
 
 

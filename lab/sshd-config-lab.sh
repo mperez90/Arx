@@ -14,6 +14,8 @@ step() { echo; echo "══ $1 ══"; }
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1"; FAILED=1; }
 v() { limactl shell "$VM" sudo "$@"; }
+# testigo: la VM contesta y el registro de incidentes está y se lee: «no lo dice» solo vale así
+not_in_incidents() { v test -r /var/lib/arx/incidents.jsonl || return 1; ! v grep -q -- "$1" /var/lib/arx/incidents.jsonl; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
 fresh_login() { ssh -F "$SSHCFG" -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=10 "lima-$VM" true; }
@@ -63,7 +65,7 @@ check "20 logins nuevos, los 20 entran (hechos: $OK)" test "$OK" = 20
 CALLS=$(v sh -c 'wc -l < /tmp/arx-akc-calls' | tr -d ' ')
 check "sshd ejecutó el comando antes de autenticar en cada uno (llamadas: $CALLS)" test "${CALLS:-0}" -ge 20
 sleep 35
-check "ninguna alarma de «sshd antes de autenticar»" sh -c "! limactl shell $VM sudo grep -q 'before authenticating anyone' /var/lib/arx/incidents.jsonl"
+check "ninguna alarma de «sshd antes de autenticar»" not_in_incidents 'before authenticating anyone'
 v sh -c 'grep "before authenticating anyone" /var/lib/arx/incidents.jsonl | cut -c1-300' || true
 check "nada congelado en ssh.service" no_frozen
 
@@ -75,7 +77,7 @@ check "precondición: pasó la ventana de aprendizaje del comando de claves" wai
 OK=$(logins 20)
 check "ya vigilado: envoltorio → real → cat, 20 logins, los 20 entran (hechos: $OK)" test "$OK" = 20
 sleep 35
-check "y en silencio: ninguna alarma de «sshd antes de autenticar»" sh -c "! limactl shell $VM sudo grep -q 'before authenticating anyone' /var/lib/arx/incidents.jsonl"
+check "y en silencio: ninguna alarma de «sshd antes de autenticar»" not_in_incidents 'before authenticating anyone'
 v sh -c 'grep "before authenticating anyone" /var/lib/arx/incidents.jsonl | cut -c1-400' || true
 v bash -c 'cp /usr/bin/cat /usr/local/bin/arx-lab-tool
   printf "#!/bin/sh\nT=/usr/local/bin/arx-lab-tool\nexec \"\$T\" /etc/arx-lab-keys\n" > /usr/local/bin/arx-lab-akc-real'

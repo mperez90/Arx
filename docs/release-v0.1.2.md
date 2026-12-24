@@ -104,11 +104,13 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx canaries echo` shows whether the echo works. A nightly backup that reads the canary key alerts: exclude
     `canary.keys` from it, or mark the backup program with `sudo arx canaries known-reader <program>`.
 13. **Backups and antivirus**: the accounts' code secrets move from `/etc/arx/secrets.json` to
-    `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsync,
-    clamscan, AIDE…) raises one alert a day (high for a program of a signed package, critical for any other, a Python
-    tool such as borg included): exclude that file. Backups do not need it; after restoring on
-    another server, the accounts enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
-    `arx/secrets.json`.
+    `/var/lib/arx/gate-totp.json`, which only the gate opens, like the keys Arx signs with. A tool that walks
+    `/var/lib` (restic, borg, rsnapshot, clamscan, AIDE…) raises a high alert the first time, with the exact line that
+    excludes those files from it: exclude them (or, for the codes, accept the program with `arx accept`; until then,
+    one reminder a week). A program of no package is critical once, and again only if it changes. For `rsync`, `tar`,
+    `cp` and the like, what counts is the script that runs them; bare, they are critical each day. Backups do not need
+    those files; after restoring on another server, the accounts enroll their code again. If `/etc` is kept in a
+    repository (etckeeper), exclude `arx/secrets.json`.
 14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
     of the log seal's key only when all its witnesses announce they know it, so a server updated first keeps working
     and switches on its own later; `arx witness add` warns if you pair an older witness.
@@ -145,7 +147,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   guess); older hashes are upgraded on the next valid login.
 - **The codes' secrets are the gate's alone.** The key each account's authenticator app uses moves from
   `/etc/arx/secrets.json` to the gate's own file, `/var/lib/arx/gate-totp.json`. With self-protection on and the bpf
-  LSM, the kernel refuses to open it to every other process, and each attempt is a critical alert; that guard is
+  LSM, the kernel refuses to open it to every other process, and Arx tells you which program tried (a Python or Perl
+  tool is known by its script and its package, not by the interpreter); that guard is
   pinned in the kernel, so it stays while the gate restarts, and a gate that comes back gets the secrets from the
   guard, which checks it first. The gate's memory never goes to swap, and where there is a TPM2 the file is encrypted
   with a key the TPM seals. A new key goes through `secrets.json` only until the gate takes it. Going back to a
@@ -444,6 +447,18 @@ every Arx.
   domain or the network); and one that talks over a single long connection is read from the kernel's `tcp_info` every
   minute (TCP) or from its QUIC flow. A beacon is a command-and-control step in that account's story, high only towards
   a bare IP or a bad reputation, never contained on its own.
+- **Every outgoing connection has someone looking at it.** Either the behavior profile of its service, which the kernel
+  compares at the first packet, or the watchers of regular, long and persistent connections, which only leave out what a
+  profile is really comparing at that moment: services still being observed and `systemctl --user` units are looked at
+  like an account. Behavior profiles (network, programs, DNS, libraries) follow the real path of the cgroup, so the
+  instances of a template (`postgresql@15-main` on Debian and Ubuntu) and services in a slice of their own have theirs,
+  and the instances of a template share what they learn.
+- **A destination talked to at every hour, and a day's worth of data.** Two medium alerts that act on nothing: whoever
+  keeps talking to an unusual destination day and night, with no rhythm needed, and whoever sends to a destination in 24
+  hours far more than on its highest day. What a server already did is learned for a week, one alert covers each
+  service, and accepting a transfer accepts its size.
+- **Each account has its own room in what Arx notes.** The kernel limits what it writes down per account, per service and
+  for the whole server, so a flood from one does not hide the connections of the others, and Arx says who it was.
 - **Implants with an ordinary rhythm.** A command that arrives and a shell started right after by the program that
   received it is reported (`c2_command`), towards a bare IP, over a lasting connection or to a new destination.
 - **The DNS answers seen from boot.** A small process of its own (`arx-dnsearly.service`) starts before the network
@@ -491,6 +506,10 @@ every Arx.
   line, BLS entries and grubenv (`init=`, `apparmor=0`, `systemd.debug_shell` are critical), `/etc/fstab` and git
   configuration that runs something. What a package manager wrote with the exact content it recorded is adopted
   silently. `arx verify-disk` reports them too.
+- **The modules every Python loads**: Arx works out where each Python of the server looks for modules, without running
+  it, and tells what is new or changed there and no package installed. A `pip install` that Arx saw run is one medium
+  alert for the whole installation; a loose file, bytecode that is not of its source, or packages that say pip installed
+  them when no pip ran, are high. Changing the owner or the date of what was already there says nothing.
 
 ## The kernel cover: escalation, memory and wipers
 
@@ -697,6 +716,8 @@ every Arx.
 - `arx recon` reports the effective `PasswordAuthentication` and `PermitRootLogin`; root with a key only (the OpenSSH
   default) is low, not high.
 - The snap takes its version from the code.
+- A device enrolled with `arx remote` that connects from a network for the first time: Arx tells you once, with its name
+  and the command that removes it.
 
 ## Breaking changes
 

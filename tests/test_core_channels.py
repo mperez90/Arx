@@ -701,7 +701,7 @@ class TelemetryTests(unittest.TestCase):
 
     def test_the_report_never_carries_host_names_ips_paths_users_or_secrets(self):
         self.join()
-        cfg = self.config.load_config()
+        cfg = self.config.load_config_disk()
         cfg.update({"providers": {"openai": "gpt"}, "notify": {"webhook_url": "https://hooks.example/T0SECRET",
                                                                 "telegram_chat_id": "987654321"}})
         self.config.save_config(cfg)

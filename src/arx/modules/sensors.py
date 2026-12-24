@@ -474,6 +474,46 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
     return True
 
 
+def arx_audit_keys() -> set:
+    """Las claves de las reglas de auditd de Arx: las suyas de siempre y las que lleve su fichero de reglas (una
+    versión anterior pudo poner otras). Nunca una que no sea de Arx."""
+    keys = set(AUDIT_KEYS) | {CANARYKEY_KEY}
+    try:
+        from arx.modules import landlock
+        keys.add(landlock.TRIAL_KEY)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("sensors.arx_audit_keys", _err)
+    try:
+        with open(ARX_AUDIT_RULES, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        text = ""
+    for line in text.split("\n"):
+        words = line.split()
+        for i, w in enumerate(words[:-1]):
+            if w == "-k" and re.fullmatch(r"arx[_-][a-z0-9_-]{1,40}", words[i + 1]):
+                keys.add(words[i + 1])
+    return keys
+
+
+def remove_loaded_rules() -> int:
+    """Quita del núcleo las reglas de auditd de Arx (por cada clave suya, como `auditctl -D -k`); las de otros se
+    quedan. Sin netlink de auditoría, con auditctl. Devuelve cuántas quitó (por netlink; con auditctl, cuántas claves)."""
+    from arx.modules import auditnl
+    keys = sorted(arx_audit_keys())
+    rules = auditnl.list_rules()
+    if rules is None:
+        tool = runcmd.tool("auditctl")
+        if not tool:
+            return 0
+        n = 0
+        for k in keys:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                n += runcmd.run([tool, "-D", "-k", k], capture_output=True, check=False, timeout=15).returncode == 0
+        return n
+    return sum(auditnl.remove_key(k, rules) for k in keys)
+
+
 def remove_audit_rules_file() -> None:
     from arx.modules import integrity
     try:   # antes de borrar: su desaparición no es un aviso
@@ -957,7 +997,7 @@ def _audit_value(key: str, value: str) -> str:
         return value.strip('"')
     if key in _AUDIT_HEX_FIELDS and len(value) % 2 == 0 and re.fullmatch(r"(?:[0-9A-F]{2})+", value):
         try:
-            return bytes.fromhex(value).decode("utf-8", "replace")
+            return os.fsdecode(bytes.fromhex(value))   # los bytes del nombre, sin perder ninguno (fsname.shown al enseñarlo)
         except ValueError:
             return value
     return value
@@ -2147,14 +2187,18 @@ def access_severity(access: dict, known_keys, known_cas) -> str:
     return "low" if access["fingerprint"] in known_keys else "high"
 
 
-def known_login_finding(item: str, access: dict | None, note: dict | None = None) -> dict:
+def known_login_finding(item: str, access: dict | None, note: dict | None = None,
+                        device: str | None = None) -> dict:
     """El acceso de origen nuevo con una clave (o una CA) que el sellado ya autoriza: se registra y entra en el
     resumen, sin Tier 2 ni alerta. Es un tipo propio (`login_known`): nada de lo que actúa sobre un `login_users`
     —bloquear, preguntar al modelo, marcar los procesos de esa cuenta— lo ve. Mantiene `set`/`item` para que una
-    persona pueda aceptar ese origen como normal."""
+    persona pueda aceptar ese origen como normal. `device`: el equipo de `arx remote` dado de alta con esa llave."""
     user, _, origin = item.partition("@")
     cert = (access or {}).get("cert")
-    if cert:
+    if device and not cert:
+        detail = tr("{user} from {origin} with the key of the arx remote device {name} ({fp})", user=user, origin=origin,
+                    name=device, fp=access["fingerprint"])
+    elif cert:
         detail = tr("{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)",
                     user=user, origin=origin, ca=cert["ca_fingerprint"])
     elif access and access.get("fingerprint"):
@@ -2163,7 +2207,8 @@ def known_login_finding(item: str, access: dict | None, note: dict | None = None
     else:
         detail = tr("{user} from {origin} with a key known since sealing", user=user, origin=origin)
     return {"sev": "low", "kind": "login_known", "detail": detail,
-            "why": tr("the key is one the sealed authorized_keys already trusts: only the origin is new"),
+            "why": tr("the key belongs to a device enrolled with arx remote: only the origin is new") if device else
+            tr("the key is one the sealed authorized_keys already trusts: only the origin is new"),
             "target": {"user": item, **({"access": note} if note else {})}, "set": "login_users", "item": item,
             "fp_key": f"login_known|{item}"}
 
@@ -2226,6 +2271,22 @@ def accepted_logins(since: str = "-30d") -> set[str]:
     if text is None:
         return set()
     return {f"{m.group(1)}@{m.group(2)}" for line in _sshd_entries(text) if (m := AUTH_OK_RE.match(line))}
+
+
+_just: dict = {"at": None, "got": []}
+
+
+def accesses_now(item: str) -> list[dict]:
+    """Los accesos de `cuenta@origen` que sshd acaba de apuntar, para una sesión que `who` ya ve y cuyo registro este
+    barrido leyó justo antes de que entrara. Solo lo que avala el journal (vouched): esto puede rebajar un aviso. Las
+    sesiones de un barrido se miran una detrás de otra: se pregunta una vez por todas."""
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+        return []
+    if _just["at"] is None or not 0 <= time.monotonic() - _just["at"] < 1.0:
+        text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", "-10min", *_SSHD_COMM], timeout=10)
+        _just.update(got=[{**access, "vouched": True} for line in _sshd_entries(text or "")
+                          if vouched(line) and (access := parse_accepted(line))], at=time.monotonic())
+    return [dict(a) for a in _just["got"] if f"{a['user']}@{a['origin']}" == item]
 
 
 def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:
@@ -3528,7 +3589,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
       proceso, que en un contenedor es la suya), es una actualización pendiente de reinicio: no se avisa.
     Se agrupa por programa: varios procesos del mismo implante son un aviso."""
     groups: dict[tuple, list[int]] = {}
-    from arx.modules import proctable
+    from arx.modules import proctable, safepath
     live = proc_root == "/proc"   # 0.1.2 (04-M5): la pasada única del barrido
     try:
         entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
@@ -3549,7 +3610,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
             if "runc_cloned" in path or _RUNTIME_RE.match(_proc_exe_name(_proc_ppid(pid) or 0) or ""):
                 continue
             kind = "memfd"
-        elif link.endswith(" (deleted)") and not os.path.exists(f"{proc_root}/{name}/root{path}"):
+        elif link.endswith(" (deleted)") and safepath.stat_as(f"{proc_root}/{name}/root", path) is None:
             if path in known:
                 continue  # aprendido (o aceptado): un borrado que ya era así al aprender
             kind = "deleted"
@@ -3627,19 +3688,25 @@ def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
         rate = None
     cache[cg] = rate
     return rate
-_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo)
+_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo, cómo estaba el fichero)
 
 
-def _verified_exe(exe: str, now: float) -> bool:
+def _verified_exe(exe: str, now: float, pid: int | None = None, proc_root: str = "/proc") -> bool:
+    """¿Es el de un paquete firmado, sin cambios? Con el pid, lo que corre ese proceso y no solo lo que hay en su ruta."""
+    from arx.modules import exeid
+    if exeid.another(pid, exe, proc_root):
+        return False
+    from arx.modules import fusefence, provenance
+    st = fusefence.safe_stat(exe)
+    sig = statsig.settling(st) if st else None
     hit = _verified_cache.get(exe)
-    if hit and now - hit[1] < 3600:
+    if hit and now - hit[1] < 3600 and hit[2] == sig:
         return hit[0]
-    from arx.modules import provenance
     try:
         ok = bool(provenance.verify_file(exe).get("verified"))
     except Exception:
         ok = False
-    _verified_cache[exe] = (ok, now)
+    _verified_cache[exe] = (ok, now, sig)
     return ok
 
 
@@ -3770,7 +3837,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
             cmd = " ".join(argv)
             seen["exe"] = exe
             if _MINER_ARGS.search(cmd) or (_MINER_WORDS.search(cmd) and not response.shared_exe(exe)
-                                           and not _verified_exe(exe, now)):
+                                           and not _verified_exe(exe, now, pid, proc_root)):
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
@@ -3807,7 +3874,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
         if seen["marked"]:
             hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
         elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid), pid) \
-                and not _verified_exe(exe, now):
+                and not _verified_exe(exe, now, pid, proc_root):
             hits.setdefault(exe, {"pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not "
                                                                       "from any package"),
                                   "rate": rate, "heuristic": True})["pids"].append(pid)
@@ -4156,7 +4223,10 @@ def set_known_agents(items) -> None:
     _known_agents = set(items or ())
 
 
-def _remote_agent(exe: str) -> bool:
+def _remote_agent(exe: str, pids=()) -> bool:
+    from arx.modules import exeid
+    if any(exeid.another(p, exe) for p in pids):
+        return False
     if exe in _known_agents:
         return True
     if os.path.basename(exe or "") not in _REMOTE_AGENTS:
@@ -4232,7 +4302,7 @@ def detect_reverse_shell(owners: list[dict] | None = None,
     for (exe, ip, port), info in by_behaviour.items():
         if (exe, ip, port) in channels:
             continue  # ya avisado por nombre (bash, nc, socat): un canal, un aviso
-        if info["rule"] == "pty" and _remote_agent(exe):
+        if info["rule"] == "pty" and _remote_agent(exe, info["pids"]):
             continue
         pids = sorted(info["pids"])
         where, sev = _revshell_context(pids[0])
