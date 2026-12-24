@@ -338,7 +338,7 @@ class TheBudget(_Base):
             self.assertIsNone(recovery._store_bytes(pathlib.Path(self.base())))
             name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
         self.assertIsNone(name)
-        self.assertIn("no se pudo contar lo que ya ocupan las copias", why)
+        self.assertIn("lo que ya ocupan las copias no se pudo contar", why)
 
 
 class WhatTheCopiesTakeUp(_Base):
