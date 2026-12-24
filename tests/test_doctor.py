@@ -33,7 +33,8 @@ IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_wat
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
        "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
        "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
-       "samba"]                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
+       "samba",                    # S4 (cuarta revisión de detección): los rechazos de Samba, dentro de smbd
+       "yara"]                     # rev-cierre (yara): con qué motor juzga arx scan las reglas importadas
 
 
 def _isolate(test):

@@ -68,9 +68,10 @@ def _strip_comments(text: str) -> str:
         elif ch == "/" and i + 1 < n and text[i + 1] == "/":
             while i < n and text[i] != "\n":
                 i += 1
-        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":   # un comentario separa como un espacio («rule/**/x»)
             end = text.find("*/", i + 2)
             i = n if end < 0 else end + 2
+            out.append(" ")
         else:
             out.append(ch)
             i += 1
@@ -432,8 +433,57 @@ def rules_dir():
     return config.config_dir() / "yara"
 
 
+INCLUDE_RE = re.compile(r'^[ \t]*include[ \t]+"((?:[^"\\\n]|\\.)*)"[ \t]*$', re.M)
+INCLUDE_DEPTH = 8
+
+
+def includes(text: str) -> list[str]:
+    """Los ficheros que incluye (include "…"), fuera de comentarios."""
+    return INCLUDE_RE.findall(_strip_comments(text))
+
+
+def stored_includes() -> list[str]:
+    """Los ficheros de reglas guardados que aún usan include (los guardó una versión de antes): ni el hijo de yara ni
+    el motor propio tienen lo incluido."""
+    out = []
+    for f in files():
+        try:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
+                if includes(fh.read(MAX_RULES_BYTES)):
+                    out.append(f)
+        except OSError:
+            continue
+    return out
+
+
+def _inline(path: str, text: str, seen: tuple = (), depth: int = 0) -> str:
+    """rev-cierre (yara, remate 2): cada `include "…"` sustituido por su fichero (relativo al que lo incluye), con su
+    propio contenido incluido también: lo guardado no depende de otros ficheros (el hijo de yara solo ve sus reglas, y
+    el motor propio, lo que se guarda). YaraError si no se puede leer, si se repite en círculo o si crece de más."""
+    if depth > INCLUDE_DEPTH:
+        raise YaraError(tr("too many nested includes"))
+    real = os.path.realpath(path)
+    seen = (*seen, real)
+
+    def one(m: re.Match) -> str:
+        target = os.path.join(os.path.dirname(real), m.group(1).replace('\\"', '"'))
+        if os.path.realpath(target) in seen:
+            raise YaraError(tr("include \"{f}\" includes itself again", f=m.group(1)))
+        try:
+            with open(target, encoding="utf-8", errors="replace", newline="\n") as fh:
+                inner = fh.read(MAX_RULES_BYTES + 1)
+        except OSError as e:
+            raise YaraError(tr("include \"{f}\" cannot be read ({e})", f=m.group(1),
+                               e=e.strerror or type(e).__name__)) from None
+        return f"// include \"{m.group(1)}\" (Arx: inlined)\n" + _inline(target, inner, seen, depth + 1) + "\n"
+    out = INCLUDE_RE.sub(one, text) if includes(text) else text
+    if len(out) > MAX_RULES_BYTES:
+        raise YaraError(tr("the rules file is too big"))
+    return out
+
+
 def import_path(path: str) -> list[tuple[str, str | None, int]]:
-    """[(fichero, motivo si se rechazó o None, nº de reglas)]."""
+    """[(fichero, motivo si se rechazó o None, nº de reglas)]. Sus `include "…"` van dentro del fichero guardado."""
     files = [path] if os.path.isfile(path) else sorted(
         os.path.join(r, f) for r, _d, fs in os.walk(path) for f in fs if f.endswith((".yar", ".yara")))
     d = rules_dir()
@@ -442,7 +492,7 @@ def import_path(path: str) -> list[tuple[str, str | None, int]]:
     for f in files:
         try:
             with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
-                text = fh.read()
+                text = _inline(f, fh.read())
             rules = parse(text)
         except (OSError, YaraError) as e:
             out.append((f, str(e), 0))
@@ -818,7 +868,9 @@ def _launch(argv: list, pass_fds: tuple, preexec) -> tuple[int | None, str]:
     return (None if timed_out else rc), out.decode("utf-8", "replace")
 
 
-RULE_NAME = re.compile(rb"\brule\s+([A-Za-z_][A-Za-z0-9_]{0,127})\b")
+def rule_names(text: bytes) -> set[str]:
+    """Los nombres de las reglas de un fichero, sin sus comentarios (lo que yara puede decir que casó)."""
+    return {m.group(1) for m in _RULE_RE.finditer(_strip_comments(text.decode("utf-8", "replace")))}
 
 
 def _system_yara(data: bytes) -> list[dict] | None:
@@ -850,7 +902,12 @@ def _system_yara(data: bytes) -> list[dict] | None:
         for f in fs:
             with open(f, "rb") as fh:
                 texts.append(fh.read(MAX_RULES_BYTES + 1)[:MAX_RULES_BYTES])
-        names = [{m.decode("ascii") for m in RULE_NAME.findall(t)} for t in texts]
+        names = [rule_names(t) for t in texts]
+        if any(includes(t.decode("utf-8", "replace")) for t in texts):
+            # guardado por una versión de antes, sin sus include dentro: en la raíz del hijo no están, y el motor
+            # propio no tiene sus reglas: sin veredicto («include»), nunca «limpio» (arx yara import lo arregla)
+            _last["why"] = "include"
+            return None
         plan = root_plan(exe, texts, data)
         # cada fichero de reglas en su espacio de nombres (n0, n1…): dos reglas con el mismo nombre no chocan, y la
         # salida dice de qué fichero es cada una
@@ -876,11 +933,40 @@ def _system_yara(data: bytes) -> list[dict] | None:
     for line in textlines(out):
         ns, _, name = line.split(" ", 1)[0].partition(":")
         idx = int(ns[1:]) if ns[:1] == "n" and ns[1:].isdigit() else -1
-        if name and 0 <= idx < len(fs) and name in names[idx]:
-            hits.append({"rule": f"yara:{name}", "sev": "malicious",
-                         "why": tr("YARA rule {n} ({f})", n=name, f=os.path.basename(fs[idx]))})
+        if not (name and 0 <= idx < len(fs)):
+            continue
+        if name not in names[idx]:   # una regla que yara dice y Arx no ve en su fichero: no se tira en silencio
+            _last["why"] = "unmatched"
+            return None
+        hits.append({"rule": f"yara:{name}", "sev": "malicious",
+                     "why": tr("YARA rule {n} ({f})", n=name, f=os.path.basename(fs[idx]))})
     _last.update(engine="system", why=None)
     return hits
+
+
+def confinement_problem() -> str | None:
+    """Por qué el programa yara no podría correr encerrado aquí (lo que comprueba _system_yara antes de lanzarlo, y que
+    este contexto deje crear los espacios de nombres y montar), o None. Para doctor: con qué motor se juzga."""
+    if not hasattr(os, "setresuid") or os.geteuid() != 0:
+        return tr("it needs root")
+    if os.uname().machine not in AUDIT_ARCH:
+        return tr("this architecture has no call filter for it ({arch})", arch=os.uname().machine)
+    if free_uid() is None:
+        return tr("no free uid for the analysis")
+    mnt = _mountpoint()
+    if mnt is None:
+        return tr("its mount point is not a folder of root only")
+    unshare = runcmd.tool("unshare")
+    if unshare:
+        try:
+            r = runcmd.run([unshare, "--mount", "--net", "--ipc", "--propagation", "private", "mount", "-t", "tmpfs",
+                            "-o", "size=4k", "arx-yara-probe", mnt], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            return tr("its namespaces could not be tried ({e})", e=type(e).__name__)
+        if r.returncode != 0:
+            return tr("this context does not let it create its namespaces or mount ({err})",
+                      err=str(r.stderr or "").strip()[:120] or r.returncode)
+    return None
 
 
 def last() -> dict:
@@ -894,6 +980,8 @@ def last_text() -> str | None:
     if _last.get("engine") == "own":
         why = {"unprivileged": tr("the yara program could not run without privileges"),
                "failed": tr("the yara program failed"),
+               "unmatched": tr("the yara program named a rule Arx does not find in its file"),
+               "include": tr("a rules file still uses include: import it again with  arx yara import"),
                "timeout": tr("the yara program ran out of time"),
                "killed": tr("the yara program was killed by a signal")}.get(_last.get("why") or "")
         return tr("Arx's own engine ({why})", why=why) if why else tr("Arx's own engine")

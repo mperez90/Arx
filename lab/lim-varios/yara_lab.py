@@ -91,6 +91,17 @@ def main() -> int:
               f"{hits} · {yara.last()}")
         hits = yara._system_yara(b"nada que ver")
         check("un análisis limpio", hits == [] and yara.last()["engine"] == "system", f"{hits} · {yara.last()}")
+        extra = os.path.join(tmp, "incluida.yar")
+        with open(extra, "w") as f:
+            f.write('rule /* nombre tras un comentario */ LabIncluida { strings: $a = "cadena-incluida" condition: $a }\n')
+        main_ = os.path.join(tmp, "principal.yar")
+        with open(main_, "w") as f:
+            f.write('include "incluida.yar"\nrule LabPrincipal { strings: $a = "cadena-principal" condition: $a }\n')
+        got = yara.import_path(main_)
+        hits = yara._system_yara(b"x cadena-incluida y")
+        check("include: lo incluido va dentro del guardado, y un nombre tras un comentario cuenta",
+              got and got[0][1] is None and hits is not None and [h["rule"] for h in hits] == ["yara:LabIncluida"],
+              f"{got} · {hits} · {yara.last()}")
         slow = os.path.join(tmp, "opt", "bin", "yara-lento")   # fuera de /usr: el hijo monta su carpeta (opt)
         os.makedirs(os.path.dirname(slow))
         with open(slow, "w") as f:

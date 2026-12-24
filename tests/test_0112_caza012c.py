@@ -64,7 +64,7 @@ class SystemYara(unittest.TestCase):
 
     def test_y1_yara_judges_the_bytes_arx_read_in_its_own_root_in_one_run_without_privileges(self):
         with mock.patch.object(yara, "_LIBC", []):
-            hits, seen = self.run_with((0, "n1:r /target\nn7:fuera /target\nn0:inventada /target\nbasura\n"))
+            hits, seen = self.run_with((0, "n1:r /target\nn7:fuera /target\nbasura\n"))
             self.assertTrue(yara._LIBC)                                         # la libc, cargada en el padre
         argv = seen["argv"]
         exe, rules, data = self.plans[-1]
@@ -75,7 +75,8 @@ class SystemYara(unittest.TestCase):
         self.assertIn("--print-namespace", argv)
         self.assertEqual(seen["pass_fds"], ())                                 # nada heredado
         self.assertTrue(callable(seen["preexec"]))                             # el hijo sin privilegios
-        # b08: n1 es el segundo fichero; un espacio que no es de ninguno, o una regla que no está en él, no cuenta
+        # b08: n1 es el segundo fichero; un espacio que no es de ninguno no cuenta (una regla que no está en él:
+        # RemainingYara)
         self.assertEqual(hits, [{"rule": "yara:r", "sev": "malicious", "why": "regla YARA r (b.yar)"}])
         self.assertEqual(yara.last()["engine"], "system")
 
@@ -369,6 +370,148 @@ class WhatYaraSees(unittest.TestCase):
         self.assertEqual(rep["verdict"], "malicious")
         rep, _seen = self.analyze(raw, meta, why="failed")
         self.assertNotEqual(rep.get("rules_incomplete"), True)
+
+
+class RemainingYara(unittest.TestCase):
+    """Remates de yara: el nombre de una regla también tras un comentario (y uno que no se reconoce no se tira), las
+    reglas con include (dentro de lo guardado; lo de antes, nunca «limpio») y con qué motor se juzga (doctor)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": os.path.join(self.d, "config"),
+                                         "ARX_STATE_DIR": os.path.join(self.d, "state")})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write(self, name, text):
+        path = os.path.join(self.d, name)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_names_after_comments_count_and_an_unknown_one_is_not_dropped(self):
+        text = (b"rule /* c */ uno { condition: true }\nprivate rule // c\n dos : t { condition: true }\n"
+                b"rule/**/tres { condition: true }\n")
+        self.assertEqual(yara.rule_names(text), {"uno", "dos", "tres"})
+        self.assertEqual([r.name for r in yara.parse(text.decode())], ["uno", "dos", "tres"])
+        rules = self.write("a.yar", text.decode())
+        seen = {}
+
+        def launch(argv, pass_fds, preexec, out="n0:tres /target\n"):
+            return 0, seen.get("out", out)
+        with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
+                mock.patch.object(yara, "files", lambda: [rules]), \
+                mock.patch.object(yara.os, "setresuid", create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara.os, "uname", lambda: SimpleNamespace(machine="x86_64")), \
+                mock.patch.object(yara, "free_uid", lambda: 1900000000), \
+                mock.patch.object(yara, "_mountpoint", lambda: "/run/arx/yara-root"), \
+                mock.patch.object(yara, "_launch", launch):
+            self.assertEqual([h["rule"] for h in yara._system_yara(b"x")], ["yara:tres"])
+            seen["out"] = "n0:tres /target\nn0:cuatro /target\n"
+            self.assertIsNone(yara._system_yara(b"x"))                         # no se tira: juzga el motor propio
+        self.assertEqual(yara.last()["why"], "unmatched")
+        self.assertIn("no encuentra en su fichero", yara.last_text())
+
+    def test_include_goes_inside_what_is_stored(self):
+        os.makedirs(os.path.join(self.d, "sub"))
+        self.write("sub/otra.yar", 'rule incluida { strings: $a = "dentro" condition: $a }\n')
+        main = self.write("main.yar", '// include "nada.yar" en un comentario no cuenta\ninclude "sub/otra.yar"\n'
+                                      'rule principal { condition: true }\n')
+        got = yara.import_path(main)
+        self.assertEqual(got, [(main, None, 2)])
+        with open(yara.files()[0]) as f:
+            stored = f.read()
+        self.assertEqual(yara.includes(stored), [])
+        self.assertIn("rule incluida", stored)
+        self.assertEqual(yara.stored_includes(), [])
+        loop = self.write("loop.yar", 'include "loop.yar"\nrule l { condition: true }\n')
+        self.assertIn("vuelve a incluirse", yara.import_path(loop)[0][1])
+        gone = self.write("gone.yar", 'include "no-esta.yar"\nrule g { condition: true }\n')
+        self.assertIn("no se puede leer", yara.import_path(gone)[0][1])
+
+    def test_a_stored_include_from_before_is_never_clean(self):
+        os.makedirs(yara.rules_dir(), exist_ok=True)
+        with open(yara.rules_dir() / "viejo.yar", "w") as f:
+            f.write('include "otra.yar"\nrule v { condition: false }\n')
+        self.assertEqual(len(yara.stored_includes()), 1)
+        with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
+                mock.patch.object(yara.os, "setresuid", create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara.os, "uname", lambda: SimpleNamespace(machine="x86_64")), \
+                mock.patch.object(yara, "free_uid", lambda: 1900000000), \
+                mock.patch.object(yara, "_mountpoint", lambda: "/run/arx/yara-root"), \
+                mock.patch.object(yara, "_launch", side_effect=AssertionError):
+            self.assertIsNone(yara._system_yara(b"x"))                         # ni se lanza
+        self.assertEqual(yara.last()["why"], "include")
+        with mock.patch("arx.modules.fsworker.stat", lambda path, follow=True: {"mode": 0o100644}), \
+                mock.patch("arx.modules.fsworker.sample",
+                           lambda path, h, t: ({"head": 4, "size": 4, "sha256": "0" * 64}, b"hola")), \
+                mock.patch.object(yara.runcmd, "tool", lambda name: None):
+            rep = sandbox._analyze("/x", with_yara=True)                       # sin el programa: igual
+        self.assertEqual(rep["verdict"], "unknown")
+
+    def test_the_cli_says_what_was_inlined_and_marks_what_is_not(self):
+        from arx.modules import yara_cli
+        self.write("otra.yar", "rule incluida { condition: true }\n")
+        main = self.write("main.yar", 'include "otra.yar"\nrule principal { condition: true }\n')
+        buf = io.StringIO()
+        with redirect_stdout(buf), mock.patch("arx.accounts.exist", lambda: False):
+            yara_cli.run(SimpleNamespace(yara_cmd="import", path=main))
+        self.assertIn("se copió dentro", buf.getvalue())
+        self.assertIn("otra.yar", buf.getvalue())
+        with open(yara.rules_dir() / "viejo.yar", "w") as f:
+            f.write('include "x.yar"\nrule v { condition: true }\n')
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            yara_cli.run(SimpleNamespace(yara_cmd="list"))
+        self.assertIn("usa include", buf.getvalue())
+
+    def test_doctor_says_which_engine_judges(self):
+        from arx.modules import doctor
+        self.assertIn("no hay reglas YARA", doctor.check_yara({})["detail"])
+        os.makedirs(yara.rules_dir(), exist_ok=True)
+        with open(yara.rules_dir() / "a.yar", "w") as f:
+            f.write("rule a { condition: true }\n")
+        with mock.patch.object(doctor.runcmd, "tool", lambda name: None):
+            c = doctor.check_yara({})
+        self.assertEqual(c["status"], doctor.OK)
+        self.assertIn("motor propio", c["detail"])
+        with mock.patch.object(doctor.runcmd, "tool", lambda name: "/usr/bin/yara"), \
+                mock.patch.object(yara, "confinement_problem", lambda: "aquí no se le deja montar"):
+            c = doctor.check_yara({})
+        self.assertEqual(c["status"], doctor.WARN)
+        self.assertIn("aquí no se le deja montar", c["detail"])
+        with mock.patch.object(doctor.runcmd, "tool", lambda name: "/usr/bin/yara"), \
+                mock.patch.object(yara, "confinement_problem", lambda: None):
+            c = doctor.check_yara({})
+        self.assertEqual(c["status"], doctor.OK)
+        self.assertIn("juzgados por el programa yara", c["detail"])
+        with open(yara.rules_dir() / "viejo.yar", "w") as f:
+            f.write('include "x.yar"\nrule v { condition: true }\n')
+        self.assertEqual(doctor.check_yara({})["status"], doctor.WARN)
+
+    def test_the_confinement_problem_says_why(self):
+        with mock.patch.object(yara.os, "geteuid", lambda: 1000):
+            self.assertIn("root", yara.confinement_problem())
+        fail = SimpleNamespace(returncode=1, stderr="unshare: unshare failed: Operation not permitted\n")
+        with mock.patch.object(yara.os, "setresuid", create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara.os, "uname", lambda: SimpleNamespace(machine="aarch64")), \
+                mock.patch.object(yara, "free_uid", lambda: 1900000000), \
+                mock.patch.object(yara, "_mountpoint", lambda: "/run/arx/yara-root"), \
+                mock.patch.object(yara.runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
+                mock.patch.object(yara.runcmd, "run", lambda argv, **k: fail):
+            self.assertIn("Operation not permitted", yara.confinement_problem())
+        with mock.patch.object(yara.os, "setresuid", create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara.os, "uname", lambda: SimpleNamespace(machine="aarch64")), \
+                mock.patch.object(yara, "free_uid", lambda: 1900000000), \
+                mock.patch.object(yara, "_mountpoint", lambda: "/run/arx/yara-root"), \
+                mock.patch.object(yara.runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
+                mock.patch.object(yara.runcmd, "run", lambda argv, **k: SimpleNamespace(returncode=0, stderr="")):
+            self.assertIsNone(yara.confinement_problem())
 
 
 class SameWait(_Auth):

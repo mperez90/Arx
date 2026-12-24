@@ -1301,13 +1301,38 @@ def check_samba(c: dict) -> dict:
                   "sudo arx proposals apply smb-auth-audit")
 
 
+def check_yara(c: dict) -> dict:
+    """rev-cierre (yara, remate 3): con qué juzga arx scan las reglas YARA importadas: el programa yara encerrado (sin
+    privilegios, red ni más ficheros que los suyos) o el motor propio, y por qué."""
+    from arx.modules import yara
+    fs = yara.files()
+    if not fs:
+        return _check("yara", OK, tr("no YARA rules imported (arx yara import <file|folder>)"))
+    stale = yara.stored_includes()
+    if stale:
+        return _check("yara", WARN, tr("{f} still uses include: with it, arx scan does not declare a file clean",
+                                       f=os.path.basename(stale[0])),
+                      tr("import the original file again:  sudo arx yara import <file>"))
+    if not runcmd.tool("yara"):
+        return _check("yara", OK, tr("{n} YARA rules file(s), judged by Arx's own engine (the yara program is not "
+                                     "installed)", n=len(fs)))
+    why = yara.confinement_problem()
+    if why:
+        return _check("yara", WARN, tr("{n} YARA rules file(s), judged by Arx's own engine: the yara program cannot "
+                                       "run confined here ({why})", n=len(fs), why=why),
+                      tr("arx scan as root, outside a container that forbids namespaces:  sudo arx scan <file>"))
+    return _check("yara", OK, tr("{n} YARA rules file(s), judged by the yara program, without privileges, network or "
+                                 "other files", n=len(fs)))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba),
+          ("yara", check_yara))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────
