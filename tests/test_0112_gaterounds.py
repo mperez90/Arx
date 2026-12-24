@@ -41,7 +41,8 @@ class _Rounds(unittest.TestCase):
         self.did, self.hold, self.held = [], {}, threading.Event()
         g = self.g = types.SimpleNamespace(
             stop=threading.Event(), written=threading.Event(), queue=collections.deque(), counts=collections.Counter(),
-            zones={}, tops=[], dirwatch_fd=-1, rewalk_due=False, failed=[], authorship=None, _walk_due=lambda: False)
+            zones={}, tops=[], dirwatch_fd=-1, rewalk_due=False, failed=[], authorship=None, _walk_due=lambda: False,
+            chosen_dirs=lambda: [])
         g._not_marked = lambda path, why: g.failed.append(f"{path}: {why}")
         for name in ("mark_data", "mark_files", "mark_canaries", "mark_zones", "_walk_dirs", "_dirwatch_read"):
             setattr(g, name, lambda name=name: self.work(name))
@@ -187,8 +188,86 @@ class AStepThatDoesNotComeBack(_Rounds):
             self.held.clear()
             self.assertTrue(self.check(gaterounds.STUCK_S), i)
             self.assertTrue(self.held.wait(5), i)
-        self.assertFalse(self.check(gaterounds.STUCK_S))
-        self.assertEqual(len(self.r.waiting), gaterounds.WAITING_MAX)
+        self.assertEqual((self.r.state, [e["action"] for e in self.g.queue]),
+                         ("local", ["rounds_stuck"] * gaterounds.WAITING_MAX + ["rounds_local"]))
+        self.assertFalse(self.check(gaterounds.STUCK_S - 1))
+        self.assertEqual(self.r.state, "local")
+        self.g.queue.clear()
+        for _ in range(3):                                        # y si el último tampoco vuelve, se dice una vez
+            self.assertFalse(self.check(gaterounds.STUCK_S))
+        self.assertEqual((len(self.r.waiting), self.r.state), (gaterounds.WAITING_MAX, "stopped"))
+        (e,) = self.g.queue
+        self.assertEqual((e["action"], e["n"]), ("rounds_stopped", gaterounds.WAITING_MAX + 1))
+        out = self.out.getvalue()
+        self.assertIn("3 sistemas de ficheros no contestan; hasta que lo haga uno, el gate solo repasa las marcas de los", out)
+        self.assertIn("4 sistemas de ficheros no contestan; hasta que lo haga uno, el gate no repasa ninguna marca", out)
+        for action, sev, says in (("rounds_local", "high", "discos de esta máquina"), ("rounds_stopped", "crit", "ninguna marca")):
+            (f,) = gate.findings([{"at": 1, "action": action, "n": 3, "path": "/x"}])
+            self.assertEqual((f["kind"], f["sev"], f["fp_key"]), ("gate_rounds_stuck", sev, f"gate|{action}"))
+            self.assertIn(says, f["detail"])
+        self.hold.pop("mark_zones").set()                         # vuelven: el último sigue, y otra vez todo
+        self.assertTrue(until(lambda: not any(t.is_alive() for t in self.r.waiting)))
+        self.did.clear()
+        self.assertFalse(self.check(0))
+        self.assertEqual((self.r.state, self.r.waiting), ("", []))
+        self.r._poke(self.r.wake_w)
+        self.assertTrue(until(lambda: set(self.did) >= {"mark_data", "mark_files", "mark_canaries", "mark_zones"}))
+
+    def test_where_the_last_one_goes(self):
+        """Con los demás esperando, ni a la red ni a un FUSE; en las zonas, nunca a un FUSE que no se eligió."""
+        nfs = {"id": 3, "dev": 5, "point": "/srv/nfs", "fstype": "nfs4", "opts": {"rw"}}
+        fuse = {"id": 4, "dev": 6, "point": "/mnt/datos", "fstype": "fuse.mergerfs", "opts": {"allow_other", "user_id=0"}}
+        table = {"mounts": (DISK, nfs, fuse), "untrusted": ()}
+        got = {}
+
+        def look(name):
+            got[name] = [bool(fusefence.risky(p)) for p in ("/srv/nfs/a", "/mnt/datos/zona/b", "/tmp/c")]
+        for name in ("mark_data", "mark_zones", "_walk_dirs"):
+            setattr(self.g, name, lambda name=name: look(name))
+        self.g._walk_due = lambda: "_walk_dirs" not in got
+        with mock.patch.object(fusefence, "_table", lambda: table):
+            for waiting, chosen, data, zones in ((0, [], [False] * 3, [False, True, False]),
+                                                 (0, ["/mnt/datos/zona"], [False] * 3, [False] * 3),
+                                                 (3, ["/mnt/datos/zona"], [True, True, False], [True, True, False])):
+                got.clear()
+                self.g.chosen_dirs = lambda: chosen
+                self.r.waiting = [threading.current_thread()] * waiting
+                self.r.start("data", "zones")
+                self.assertTrue(until(lambda: len(got) == 3))
+                self.assertEqual(got, {"mark_data": data, "mark_zones": zones, "_walk_dirs": zones}, (waiting, chosen))
+                old, self.r.thread = self.r.thread, None
+                self.r._poke(self.r.wake_w)
+                old.join(5)
+            self.assertFalse(fusefence.risky("/srv/nfs/a"))       # lo que evita es de cada hilo
+            self.r.waiting = []
+
+    def test_one_that_answers_again_is_looked_at_again(self):
+        """El disco de red que vuelve, o el que montó root; el de una cuenta, no."""
+        nfs = {"id": 3, "dev": 5, "point": "/srv/nfs", "fstype": "nfs4", "opts": {"rw"}}
+        for mount, again in ((nfs, True), ({**FUSE, "opts": {"user_id=0"}}, True), (FUSE, False)):
+            free = []
+            self.did.clear()
+            self.held.clear()
+            hold = self.hold["mark_data"] = threading.Event()
+            self.r.start("data")
+            self.assertTrue(self.held.wait(5))
+            first = self.r.thread
+            self.out = io.StringIO()
+            with mock.patch.object(fusefence, "mount_for", lambda p: mount), \
+                    mock.patch.object(fusefence, "note_hung", lambda *a, **k: None), \
+                    mock.patch.object(fusefence, "forget_hung", lambda *a: free.append(a)):
+                del self.hold["mark_data"]
+                self.assertTrue(self.check(gaterounds.STUCK_S))
+                self.assertTrue(until(lambda: self.did == ["mark_data"]))
+                self.did.clear()
+                hold.set()
+                first.join(5)
+                self.assertFalse(self.r.check())
+            self.assertEqual((free, self.r.waiting, self.r.away), ([(mount["point"], mount["dev"])] if again else [], [], {}))
+            self.assertEqual(until(lambda: self.did == ["mark_data"], 5.0 if again else 0.2), again)
+            self.end()
+            self.g.stop.clear()
+            self.r = self.g.rounds = gaterounds.Rounds(self.g)
 
     def test_one_that_dies_is_started_again(self):
         self.r.start("files")
@@ -271,6 +350,27 @@ class TheLoopTouchesNoTree(unittest.TestCase):
         (limit,) = re.findall(r"^TimeoutStartSec=(\d+)$", gate.unit_text("/usr/bin/arx gate run"), re.M)
         self.assertLessEqual(gate.READY_MARKS_S + gate.READY_HANDOVER_S, int(limit) - 10)
 
+    def test_the_state_says_how_far_they_go(self):
+        with mock.patch.object(gate, "_libc", lambda: None):
+            g = gate.Gate({}, mode="prevent")
+        g.rounds, saved = types.SimpleNamespace(state=""), []
+
+        def update(fill):
+            saved.append({})
+            fill(saved[-1])
+            return True
+        with mock.patch.object(gate, "_update_state", update):
+            for state, says in (("", None), ("local", "solo las de los discos de esta máquina"), ("stopped", "no se repasan")):
+                g.rounds.state = state
+                gate._save_status(g)
+                gate._save_status(g)
+                cover = saved[-1]["cover"]
+                self.assertEqual(cover["rounds"], state)
+                self.assertEqual([x for x in gate.cover_lines(cover) if "marcas  " in x and says and says in x] != [],
+                                 says is not None, gate.cover_lines(cover))
+                self.assertEqual("⚠" in "".join(gate.cover_lines(cover)), says is not None)
+        self.assertEqual(len(saved), 3)
+
     def test_the_loop_wakes_up_with_what_they_tell(self):
         with mock.patch.object(gate, "_libc", lambda: None):
             g = gate.Gate({}, mode="prevent")
@@ -322,7 +422,7 @@ class WhatAnAccountServesIsNotTouched(unittest.TestCase):
         self.assertEqual(self.g._walk_dirs(), 3)
         self.assertEqual(sorted(self.marks), [os.fsencode(os.path.join(self.tmp, d)) for d in ("", "a", "z")])
         self.assertEqual(self.g.dirs_unread["n"], 1)
-        self.assertIn("la sirve el sistema de ficheros de una cuenta", self.g.dirs_unread["why"])
+        self.assertIn("la sirve un programa (FUSE) o la red: el gate no entra", self.g.dirs_unread["why"])
 
     def test_the_zones_the_baits_and_the_files(self):
         from arx.modules import filewatch, ransomcanary, ransomware

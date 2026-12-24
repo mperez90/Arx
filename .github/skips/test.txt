@@ -83,6 +83,7 @@ test_0112_lim_kernel_root.Shield.test_setuid_program_mapping_user_code_refused  
 test_0112_lim_kernel_root.Shield.test_setuid_programs_run_during_the_load_are_not_forged  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_shared_executable_memfd_is_a_jit_and_passes  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_without_its_trackers_credforge_is_not_armed  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_lim_varios_fuse.ThoseOfTheKernel.test_a_process_in_a_chroot_and_another_mount_namespace  # corre en el trabajo root
 test_0112_limred_ownmark.OwnSocketsAreMarked.test_the_kernel_keeps_the_mark_on_the_socket  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_refused_subscription_is_deaf_and_vitals_sees_it  # corre en el trabajo root
 test_0112_robustez_nflog_root.RealKernel.test_g1_a_second_subscription_with_the_old_one_open_is_refused_loudly  # corre en el trabajo root

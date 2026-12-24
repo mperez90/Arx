@@ -4074,8 +4074,25 @@ ES = {
         '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
     'the file system does not answer':
         'el sistema de ficheros no contesta',
-    "served by an account's own file system":
-        'la sirve el sistema de ficheros de una cuenta',
+    'served by a program (FUSE) or over the network: the gate does not go in':
+        'la sirve un programa (FUSE) o la red: el gate no entra',
+    '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
+        '⚠ gate: {n} sistemas de ficheros no contestan; hasta que lo haga uno, el gate no repasa ninguna marca',
+    '⚠ gate: {n} file systems do not answer; until one does, the gate looks after the marks of the disks of this machine only':
+        '⚠ gate: {n} sistemas de ficheros no contestan; hasta que lo haga uno, el gate solo repasa las marcas de los '
+        'discos de esta máquina',
+    '  ⚠ marks        nobody looks after them: several file systems do not answer (findmnt)':
+        '  ⚠ marcas       no se repasan: varios sistemas de ficheros no contestan (findmnt)',
+    '  ⚠ marks        only those of the disks of this machine: several file systems do not answer (findmnt)':
+        '  ⚠ marcas       solo las de los discos de esta máquina: varios sistemas de ficheros no contestan (findmnt)',
+    '{n} file systems do not answer and the gate looks after no marks: it goes on deciding with those it had':
+        '{n} sistemas de ficheros no contestan y el gate no repasa ninguna marca: sigue decidiendo con las que tenía',
+    '{n} file systems do not answer: until one does, the gate looks after the marks of the disks of this machine only':
+        '{n} sistemas de ficheros no contestan: hasta que lo haga uno, el gate solo repasa las marcas de los discos de esta '
+        'máquina',
+    'what is new in the temporary folders, the decoys and the data disks is without its mark; look at what does not answer and whose it is (findmnt; arx gate status)':
+        'lo nuevo de las carpetas temporales, los cebos y los discos de datos está sin su marca; mira qué no contesta y de '
+        'quién es (findmnt; arx gate status)',
     'thousands of directories of one account in a temporary folder is a signal by itself; look at what account {who} keeps there and what runs from it (arx gate log)':
         'miles de directorios de una cuenta en una carpeta temporal ya son una señal; mira qué guarda ahí la cuenta {who} '
         'y qué se ejecuta desde ahí (arx gate log)',

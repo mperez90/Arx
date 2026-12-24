@@ -31,6 +31,7 @@ from __future__ import annotations
 import errno
 import os
 import stat as _stat
+import struct
 import sys
 import threading
 import time
@@ -190,7 +191,7 @@ def devs() -> frozenset:
     return _table()["devs"]
 
 
-def _under(path: str, point: str) -> bool:
+def under(path: str, point: str) -> bool:
     return path == point or point == "/" or path.startswith(point.rstrip("/") + "/")
 
 
@@ -199,11 +200,11 @@ def risky(path: str) -> dict | None:
     ruta normalizada: no toca nada. Quien sigue enlaces por el camino tiene que comprobar también lo que resuelve."""
     if not isinstance(path, str) or not path.startswith("/"):
         return None
-    bad = _table()["untrusted"]
+    bad = _kept_out()
     if not bad:
         return None
     norm = os.path.normpath(path)
-    return next((m for m in bad if _under(norm, m["point"])), None)
+    return next((m for m in bad if under(norm, m["point"])), None)
 
 
 def resolve_mount(path: str) -> dict | None:
@@ -251,7 +252,7 @@ def mount_for(path: str) -> dict | None:
     if not isinstance(path, str) or not path.startswith("/"):
         return None
     norm = os.path.normpath(path)
-    deeper = [m for m in _table()["mounts"] if _under(norm, m["point"])]
+    deeper = [m for m in _table()["mounts"] if under(norm, m["point"])]
     return max(deeper, key=lambda m: len(m["point"])) if deeper else None
 
 
@@ -263,25 +264,104 @@ def mount_by_id(mnt_id) -> dict | None:
         return None
 
 
-def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
-    """El montaje de un descriptor por su `mnt_id` (/proc/self/fdinfo): sin llamar al sistema de ficheros. Si el montaje
-    es de otro espacio de montajes (un enlace mágico de un proceso en un contenedor), se busca en el de ese proceso."""
+def mnt_id(fd: int, proc: str | None = None) -> int | None:
+    """El número del montaje de un descriptor (/proc/self/fdinfo); None fuera de Linux."""
     try:
-        with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            mnt = next((int(line.split()[1]) for line in f if line.startswith("mnt_id:")), None)
+        with open(f"{proc or PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
+            return next((int(line.split()[1]) for line in f if line.startswith("mnt_id:")), None)
     except (OSError, ValueError, IndexError):
         return None
+
+
+def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
+    """El montaje de un descriptor por su `mnt_id`: sin llamar al sistema de ficheros. Si el montaje es de otro espacio de
+    montajes (un enlace mágico de un proceso en un contenedor), se busca en el de ese proceso. None: no sale en ninguna
+    tabla (`_unlisted`)."""
+    mnt = mnt_id(fd)
     if mnt is None:
         return None
     hit = _table().get("by_id", {}).get(mnt)
-    if hit is None and pid and _other_mounts(pid):   # el de un contenedor: su línea, sin releer antes la tabla de Arx
-        hit = _mount_there(mnt, pid)
-    if hit is None:   # un montaje recién hecho (la tabla tiene hasta TTL_S): se relee una vez antes de concluir nada
-        invalidate()
-        hit = _table().get("by_id", {}).get(mnt)
-    if hit is None and pid:
-        hit = _mount_there(mnt, pid)
-    return hit
+    if hit is not None or mnt in _kernel_mounts():
+        return hit
+    if pid and _other_mounts(pid):   # el de un contenedor: su línea, sin releer la tabla de Arx (sus números son otros)
+        return _mount_there(mnt, pid)
+    invalidate()                     # un montaje recién hecho (la tabla tiene hasta TTL_S): se relee una vez
+    hit = _table().get("by_id", {}).get(mnt)
+    return hit if hit is not None or not pid else _mount_there(mnt, pid)
+
+
+# Hay montajes que no salen en la tabla de quien pregunta, y no por eso son de una cuenta:
+#   · los que hace el propio núcleo para lo que no tiene ruta (un memfd, una tubería, un socket): por su número, comparado
+#     con el de uno de Arx;
+#   · los que quedan fuera de la raíz de un proceso enjaulado (chroot) en otro espacio de montajes: su mountinfo no los
+#     enseña, pero el disco es el mismo que Arx ve montado en el suyo, y su dispositivo lo da el núcleo sin preguntar a
+#     quien lo sirve (statx sin pedir ningún dato). En btrfs ese dispositivo es el del subvolumen: ahí lo dice el tipo
+#     de su handle, que también pone el núcleo.
+_kernel_ids: list = []
+AT_EMPTY_PATH, AT_STATX_DONT_SYNC = 0x1000, 0x4000
+STATX_DEV = 136                      # struct statx: stx_dev_major, stx_dev_minor
+BTRFS_HANDLES = (0x4D, 0x4E, 0x4F)   # include/linux/exportfs.h: FILEID_BTRFS_*
+
+
+def _kernel_mounts() -> frozenset:
+    """Los números de los montajes que hace el núcleo para lo que no tiene ruta. No cambian mientras está en marcha."""
+    if not _kernel_ids:
+        import select
+        import socket
+        ids = set()
+        for make in (lambda: os.memfd_create("arx"), lambda: os.memfd_create("arx", 0x5),      # MFD_CLOEXEC|MFD_HUGETLB
+                     os.pipe, lambda: socket.socketpair(), lambda: select.epoll()):
+            try:
+                got = make()
+            except (OSError, AttributeError):      # sin memfd_create, sin páginas grandes o fuera de Linux
+                continue
+            each = got if isinstance(got, tuple) else (got,)
+            ids.add(mnt_id(each[0] if isinstance(each[0], int) else each[0].fileno(), "/proc"))
+            for one in each:
+                os.close(one) if isinstance(one, int) else one.close()
+        _kernel_ids.append(frozenset(ids - {None}))
+    return _kernel_ids[0]
+
+
+def _libc():
+    import ctypes
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def disk_of(fd: int) -> int | None:
+    """El dispositivo del sistema de ficheros de un descriptor (también O_PATH), sin preguntar a quien lo sirve; None si el
+    núcleo o la libc no traen statx."""
+    import ctypes
+    buf = ctypes.create_string_buffer(256)
+    try:
+        if _libc().statx(fd, b"", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, 0, buf) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return os.makedev(*struct.unpack_from("=II", buf, STATX_DEV))
+
+
+def _handle_type(fd: int) -> int | None:
+    import ctypes
+    buf, mnt = ctypes.create_string_buffer(8 + 128), ctypes.c_int(0)
+    struct.pack_into("=I", buf, 0, 128)
+    try:
+        if _libc().name_to_handle_at(fd, b"", buf, ctypes.byref(mnt), AT_EMPTY_PATH) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return struct.unpack_from("=i", buf, 4)[0]
+
+
+def _unlisted(fd: int) -> dict | None:
+    """Qué es el montaje de un descriptor que no sale en ninguna tabla; None si no se puede probar."""
+    if mnt_id(fd) in _kernel_mounts():
+        return {"fstype": "", "opts": (), "point": None}
+    dev = disk_of(fd)
+    same = [m for m in _table()["mounts"] if m["dev"] == dev]
+    if same:
+        return next((m for m in same if untrusted(m)), same[0])
+    return {"fstype": "btrfs", "opts": (), "point": None} if _handle_type(fd) in BTRFS_HANDLES else None
 
 
 def _other_mounts(pid: int) -> bool:
@@ -307,28 +387,49 @@ def _mount_there(mnt: int, pid: int) -> dict | None:
 _thread = threading.local()
 
 
+def keep_out(which=None) -> None:
+    """Desde ahora, este hilo tampoco entra en los montajes para los que `which(montaje)` es cierto (None: solo quedan
+    fuera los que no son de fiar)."""
+    _thread.avoid = which
+
+
+def _avoided(m: dict) -> bool:
+    which = getattr(_thread, "avoid", None)
+    return which is not None and bool(which(m))
+
+
+def _kept_out() -> tuple:
+    """Los montajes en los que este hilo no entra. Se guardan mientras no cambien la tabla ni lo que evita: un repaso
+    pregunta por cada carpeta."""
+    t, which = _table(), getattr(_thread, "avoid", None)
+    if which is None:
+        return t["untrusted"]
+    had = getattr(_thread, "bad", None)
+    if had is None or had[0] is not t["mounts"] or had[1] is not which:
+        had = _thread.bad = (t["mounts"], which, tuple(m for m in t["mounts"] if untrusted(m) or which(m)))
+    return had[2]
+
+
 def worker_thread(on_step=None) -> None:
     """Este hilo es un trabajador de fsworker en el gate: no entra en ningún FUSE y avisa a `on_step` del montaje en el
     que va a entrar (como `_on_step`, pero solo para este hilo)."""
-    _thread.no_fuse = True
+    keep_out(is_fuse)
     _thread.on_step = on_step
 
 
 def fd_risky(fd: int, pid: int | None = None) -> bool:
     """¿Está este descriptor en un FUSE que no es de fiar? Un FUSE de otro espacio de montajes (montado dentro de un
-    espacio de usuario, donde su `user_id=0` es el root de ESE espacio) no lo es nunca. Un mnt_id que no se encuentra en
-    ninguna tabla: por si acaso, sí (no se puede probar que no lo sea). En un hilo trabajador del gate
-    (`worker_thread`), cualquier FUSE."""
+    espacio de usuario, donde su `user_id=0` es el root de ESE espacio) no lo es nunca. Uno que no sale en ninguna tabla y
+    del que no se puede probar qué es (`_unlisted`): por si acaso, sí. Y los que evita este hilo (`keep_out`)."""
     m = mount_of_fd(fd, pid)
-    if m is not None and getattr(_thread, "no_fuse", False) and is_fuse(m):
-        return True
     if m is None:
-        try:
-            with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-                has = any(line.startswith("mnt_id:") for line in f)
-        except OSError:
+        if mnt_id(fd) is None:
             return False   # sin /proc (fuera de Linux): no hay FUSE que mirar
-        return has
+        m = _unlisted(fd)
+        if m is None:
+            return True
+    if _avoided(m):
+        return True
     if m.get("foreign_ns"):
         return is_fuse(m)
     return untrusted(m)
@@ -660,6 +761,14 @@ def hung_list() -> list:
     now = time.monotonic()
     with _lock:
         return [[p, d, round(u - now, 1)] for p, (u, d) in _hung.items() if u > now]
+
+
+def forget_hung(point: str, dev: int | None = None) -> None:
+    """Ese montaje volvió a contestar: se puede entrar otra vez."""
+    with _lock:
+        if point in _hung and _hung[point][1] == dev:
+            del _hung[point]
+            _cache["at"] = None
 
 
 def adopt_hung(items) -> None:

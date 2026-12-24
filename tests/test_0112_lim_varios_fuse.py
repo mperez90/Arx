@@ -72,6 +72,41 @@ class Fence(_Host):
         self.mountinfo(ROOT_LINE, USER_FUSE.format(p=spaced.replace(" ", "\\040")))
         self.assertIsNotNone(fusefence.risky(os.path.join(spaced, "x")))
 
+    def test_a_thread_keeps_out_of_more(self):
+        """keep_out: lo que además evita un hilo, por la ruta y por el descriptor, sin mirar la tabla entera cada vez."""
+        lxcfs, asked = "/var/lib/lxcfs/proc", []
+
+        def avoid(m):
+            asked.append(m["point"])
+            return m["point"] == "/var/lib/lxcfs"
+        self.addCleanup(fusefence.keep_out)
+        with mock.patch.object(fusefence, "mount_of_fd", lambda fd, pid=None: fusefence.mount_for(lxcfs)):
+            self.assertEqual((fusefence.risky(lxcfs), fusefence.fd_risky(3)), (None, False))
+            fusefence.keep_out(avoid)
+            self.assertTrue(fusefence.fd_risky(3))
+            asked.clear()
+            for _ in range(3):
+                self.assertEqual(fusefence.risky(lxcfs)["point"], "/var/lib/lxcfs")
+                self.assertEqual(fusefence.risky(self.point)["point"], self.point)
+                self.assertIsNone(fusefence.risky("/home/bob/gvfs"))
+            self.assertEqual(len(asked), 3)                 # uno por montaje, y no uno por pregunta
+            self.mountinfo(ROOT_LINE, ROOT_FUSE.replace("0:64", "0:99"))
+            self.assertEqual(fusefence.risky(lxcfs)["dev"], os.makedev(0, 99))
+            self.assertIsNone(fusefence.risky(self.point))
+            fusefence.keep_out(lambda m: False)
+            self.assertIsNone(fusefence.risky(lxcfs))
+            fusefence.keep_out()
+            self.assertEqual((fusefence.risky(lxcfs), fusefence.fd_risky(3)), (None, False))
+
+    def test_a_mount_that_answers_again(self):
+        fusefence.note_hung("/var/lib/lxcfs")
+        self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/x"))
+        fusefence.forget_hung("/var/lib/lxcfs", os.makedev(0, 1))      # otro que hubo en ese sitio
+        fusefence.forget_hung("/nada", None)
+        self.assertIsNotNone(fusefence.risky("/var/lib/lxcfs/x"))
+        fusefence.forget_hung("/var/lib/lxcfs", os.makedev(0, 64))
+        self.assertIsNone(fusefence.risky("/var/lib/lxcfs/x"))
+
     def test_risky_is_by_the_path_text_only(self):
         self.assertIsNotNone(fusefence.risky(self.point))
         self.assertIsNotNone(fusefence.risky(self.point + "/a/b/../c"))
@@ -343,6 +378,98 @@ class TheUnitLetsItAbort(unittest.TestCase):
         text = service.unit_text("/usr/bin/arx guard")
         rw = " ".join(line.split("=", 1)[1] for line in text.splitlines() if line.startswith("ReadWritePaths="))
         self.assertIn("-/sys/fs/fuse/connections", rw.split())
+
+
+class ThoseThatAreInNoTable(_Host):
+    """Un montaje que no sale en la tabla de quien pregunta: por lo que el núcleo dice de él, sin preguntar a nadie."""
+
+    def fds(self, **mnt):
+        os.makedirs(os.path.join(self.proc, "self", "fdinfo"), exist_ok=True)
+        for fd, n in mnt.items():
+            with open(os.path.join(self.proc, "self", "fdinfo", fd[1:]), "w") as f:
+                f.write(f"pos:\t0\nmnt_id:\t{n}\n")
+
+    def test_what_it_is(self):
+        self.fds(f3=22, f4=900, f5=900, f6=101)
+        disk, handle, root = {4: os.makedev(252, 1)}, {}, "/var/lib/lxcfs"
+        for name, fn in (("disk_of", lambda fd: disk.get(fd)), ("_handle_type", lambda fd: handle.get(fd)),
+                         ("_kernel_mounts", lambda: frozenset({7}))):
+            p = mock.patch.object(fusefence, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertEqual([fusefence.fd_risky(fd) for fd in (3, 4, 5, 6, 9)], [False, False, True, True, False])
+        disk[5] = os.makedev(0, 64)                         # el FUSE de root que Arx ve montado
+        self.assertFalse(fusefence.fd_risky(5))
+        fusefence.note_hung(root)
+        self.assertTrue(fusefence.fd_risky(5))
+        disk[5] = os.makedev(0, 63)                         # el de una cuenta
+        self.assertTrue(fusefence.fd_risky(5))
+        del disk[5]
+        for kind, risky in ((0x81, True), (1, True), (0x4D, False), (0x4F, False)):
+            handle[5] = kind                                # btrfs: su tipo de handle no lo da ningún otro
+            self.assertIs(fusefence.fd_risky(5), risky, kind)
+        handle.clear()
+        self.fds(f5=7)                                      # un memfd, una tubería
+        with mock.patch.object(fusefence, "invalidate", side_effect=AssertionError("la tabla no lo va a traer")):
+            self.assertFalse(fusefence.fd_risky(5))
+            self.assertIsNone(fusefence.mount_of_fd(5))
+
+    def test_the_same_disk_mounted_twice(self):
+        again = ROOT_FUSE.replace("102 22", "104 22").replace("/var/lib/lxcfs", "/srv/otra")
+        self.mountinfo(ROOT_LINE, ROOT_FUSE, again)
+        self.fds(f5=900)
+        fusefence.note_hung("/srv/otra")
+        with mock.patch.object(fusefence, "disk_of", lambda fd: os.makedev(0, 64)), \
+                mock.patch.object(fusefence, "_kernel_mounts", frozenset):
+            self.assertTrue(fusefence.fd_risky(5))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "statx, memfd y /proc")
+class ThoseOfTheKernel(unittest.TestCase):
+    def test_a_file_in_memory_and_a_pipe(self):
+        fd = os.memfd_create("prueba")
+        self.addCleanup(os.close, fd)
+        os.write(fd, b"hola")
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        self.assertEqual(fusefence.proc_stat(f"/proc/{os.getpid()}/fd/{fd}").st_size, 4)
+        with fusefence.proc_open(f"/proc/{os.getpid()}/fd/{fd}") as f:
+            self.assertEqual(f.read(), b"hola")
+        self.assertFalse(fusefence.fd_risky(r))
+
+    def test_the_disk_of_a_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(d, os.O_PATH)
+            self.addCleanup(os.close, fd)
+            self.assertEqual(fusefence.disk_of(fd), os.fstat(fd).st_dev)
+        self.assertIsNone(fusefence.disk_of(9999))
+        self.assertIsNone(fusefence._handle_type(9999))
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "root: chroot y un espacio de montajes")
+    def test_a_process_in_a_chroot_and_another_mount_namespace(self):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:                                        # sin exec: lo que corre queda fuera de su raíz
+            try:
+                if libc.unshare(0x00020000) == 0:           # CLONE_NEWNS
+                    os.chroot(d)
+                    os.chdir("/")
+                    os.write(w, b"x")
+                    time.sleep(60)
+            finally:
+                os._exit(1)
+        self.addCleanup(os.waitpid, pid, 0)
+        self.addCleanup(os.kill, pid, 9)
+        os.close(w)
+        self.addCleanup(os.close, r)
+        self.assertEqual(os.read(r, 1), b"x")
+        self.assertEqual(fusefence.proc_stat(f"/proc/{pid}/root").st_ino, os.stat(d).st_ino)
+        self.assertEqual(fusefence.stat_proc_exe(pid).st_ino, os.stat("/proc/self/exe").st_ino)
 
 
 if __name__ == "__main__":
