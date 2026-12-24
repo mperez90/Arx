@@ -11614,6 +11614,8 @@ def _session_anchor(pid, ses) -> dict:
         cur = _ppid(sid)
     try:
         for name in sorted(os.listdir(LOGIND_SESSIONS)):
+            if not _SESSION_FILE.fullmatch(name):
+                continue              # junto a cada ficha, logind deja una tubería («3.ref»): no es una ficha
             fields = _kv_file(os.path.join(LOGIND_SESSIONS, name))
             if fields.get("AUDIT") == str(ses):
                 return {"logind": name}
@@ -11635,12 +11637,25 @@ def _session_alive(w: dict) -> bool:
     return True
 
 
+_SESSION_FILE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def _kv_file(path: str) -> dict:
+    """Un fichero «CLAVE=valor», solo si es un fichero normal: leer una tubería espera a quien escribe en ella, y aquí lee el
+    gate con el cerrojo de su estado cogido."""
     try:
-        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
-            return {k: v for k, _, v in (line.rstrip("\n").partition("=") for line in f) if k}
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return {}
+    try:
+        if os.fstat(fd).st_mode & 0o170000 != 0o100000:
+            return {}
+        text = os.read(fd, 65536).decode("utf-8", "replace")
+    except OSError:
+        return {}
+    finally:
+        os.close(fd)
+    return {k: v for k, _, v in (line.partition("=") for line in textlines(text)) if k}
 
 
 def _audit_ses(pid: int) -> int | None:
