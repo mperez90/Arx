@@ -179,6 +179,41 @@ class ARootThatHoldsTheCopies(_Base):
             self.assertEqual(idx.db.execute("SELECT COUNT(*) FROM f").fetchone()[0], 3, i)
 
 
+    def test_also_if_it_is_a_mount_point(self):
+        """En un punto de montaje (un disco aparte para las copias), el listado da el inodo de la carpeta tapada: se
+        mira con stat."""
+        self.files(3)
+        real = os.scandir
+
+        class Covered:
+            def __init__(self, e):
+                self.e = e
+
+            def __getattr__(self, name):
+                return getattr(self.e, name)
+
+            def inode(self):
+                return self.e.inode() + 12345
+
+        class Listing:
+            def __init__(self, d):
+                self.it = real(d)
+
+            def __enter__(self):
+                return (Covered(e) for e in self.it.__enter__())
+
+            def __exit__(self, *a):
+                return self.it.__exit__(*a)
+        b = {"root": self.d, "kind": "copies"}
+        with mock.patch.object(fswalk.os, "scandir", Listing):
+            for i in range(2):
+                name, why = recovery.copy_version(b, f"arx-20261224T0{i}0000", {})
+                self.assertIsNone(why)
+                idx = recovery._Index(os.path.join(self.out, recovery._rootkey(self.d), name))
+                self.addCleanup(idx.close)
+                self.assertEqual(idx.db.execute("SELECT COUNT(*) FROM f").fetchone()[0], 3, i)
+
+
 class TheWalkEnds(_Base):
     def test_a_folder_that_does_not_stop_filling(self):
         self.files(10)
@@ -277,6 +312,19 @@ class TheBudget(_Base):
         with mock.patch.object(recovery, "_disk_budget", lambda *a: used + 1 + len("a/nuevo")):
             name, why = recovery.copy_version(self.b, "arx-20261224T010000", {})
         self.assertIn("1 fichero(s) fuera", why)
+
+    def test_a_version_that_could_be_made_can_be_counted(self):
+        """Las rutas de una versión son más largas que las de su origen: al contarla, el doble de cola."""
+        got = []
+
+        def spooled(top, spool, unreadable=None, max_bytes=fswalk.SPOOL_MAX, **k):
+            got.append(max_bytes)
+            return iter(())
+        self.files(1)
+        recovery.copy_version(self.b, "arx-20261224T000000", {})
+        with mock.patch.object(recovery.fswalk, "spooled", spooled):
+            recovery._store_bytes(pathlib.Path(self.base()))
+        self.assertEqual(got, [2 * fswalk.SPOOL_MAX])
 
     def test_what_the_copies_take_up_cannot_be_counted(self):
         def cut(top, spool, unreadable=None, **k):

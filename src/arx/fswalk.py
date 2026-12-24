@@ -210,7 +210,6 @@ def spooled(top, spool, skip=(), unreadable: list | None = None, skip_ids=(), ma
     pudieron listar (las que ya no están, no) y de las que no cupieron en la cola: `max_bytes` acota lo que se escribe
     en ella, así que el recorrido termina aunque el árbol crezca mientras se recorre."""
     q = _Spool(spool, max_bytes)
-    inos = {ino for _dev, ino in skip_ids}
     try:
         q.put(os.fspath(top))
         while (d := q.get()) is not None:
@@ -226,7 +225,9 @@ def spooled(top, spool, skip=(), unreadable: list | None = None, skip_ids=(), ma
                             continue
                         if e.name in skip:
                             continue
-                        if inos and e.inode() in inos:
+                        if skip_ids:
+                            # stat de cada una, no e.inode(): en un punto de montaje, el listado da el inodo de la
+                            # carpeta tapada, no el de lo montado
                             try:
                                 st = e.stat(follow_symlinks=False)
                             except OSError:

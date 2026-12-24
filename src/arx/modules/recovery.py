@@ -357,7 +357,10 @@ def _store_bytes(base) -> int | None:
     except OSError:
         return None
     for n in names:
-        for _d, e in fswalk.spooled(Path(base) / n, _spool(Path(base).parent), unreadable=left):
+        # las rutas de una versión son más largas que las de su origen: el doble de cola, o una versión que se pudo
+        # hacer no se podría contar (y sin contarla no hay otra, ni se rota)
+        for _d, e in fswalk.spooled(Path(base) / n, _spool(Path(base).parent), unreadable=left,
+                                    max_bytes=2 * fswalk.SPOOL_MAX):
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
