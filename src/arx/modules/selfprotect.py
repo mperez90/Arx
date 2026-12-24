@@ -598,6 +598,32 @@ def _soft_count() -> int:
     return soft & 0xFFFFFFFF if isinstance(soft, int) and not isinstance(soft, bool) else 0
 
 
+N2_PERMITTED_EXITS = ("off", "remove", "window", "package")   # las salidas del gate con permiso (leave_mark)
+
+
+def n2_roots() -> list[tuple[int, int, int]]:
+    """N2: las raíces que guardan los programas de los árboles, como (inodo, dispositivo del núcleo, clase): los árboles
+    de Arx (/etc/arx, el directorio de estado, /usr/lib/arx), los directorios de unidades de systemd y el temporal de
+    cada árbol (<raíz>/.arx-tmp). Lo que no está, no va (un árbol que aún no existe no ocupa sitio)."""
+    from arx.modules import bpflsm
+    trees = [str(config.config_dir()), str(config.state_dir()), "/usr/lib/arx"]
+    units = ["/etc/systemd/system", "/run/systemd/system", "/etc/systemd/system.control", "/run/systemd/system.control"]
+    out: list[tuple[int, int, int]] = []
+    for kind, paths in ((bpflsm.N2_TREE, trees), (bpflsm.N2_UNITS, units),
+                        (bpflsm.N2_TMP, [os.path.join(t, ".arx-tmp") for t in trees])):
+        for p in paths:
+            try:
+                fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                out.append((st.st_ino, bpflsm.kernel_dev_of(fd, st.st_dev), kind))
+            finally:
+                os.close(fd)
+    return out
+
+
 def _arx_sets(sets) -> list:
     """pinroot (H1, A1): de los conjuntos fijados, los de Arx (_set_shape_why: sus programas, por tag, gancho y mapas).
     Un directorio con mapas sueltos, o con programas que no son los de Arx, no aporta anclas."""
@@ -3303,6 +3329,7 @@ class Keeper:
         drop = getattr(self.sec, "not_gone", None)
         if callable(drop):
             drop(bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1]))   # P2: vivo, fuera de `gone`
+        self._n2_sync()
         self._sight_check()
         guard = self._live_guard()
         if guard is not None:
@@ -3342,6 +3369,33 @@ class Keeper:
         with contextlib.suppress(OSError):
             put(bpflsm.ANCHOR_SET_MADE, _soft_count(), 0, time.time(), _made_digest(_boot_id(), os.path.basename(path)),
                 only=True)
+
+    def _n2_sync(self) -> None:
+        """N2, en cada vuelta: lo que los programas de los árboles de Arx leen del conjunto. Registrado por primera vez,
+        ni la muerte ni el permiso del gate anterior (left_clear). Las raíces (n2_roots), si cambiaron. La ventana de una
+        cuenta, en el reloj del núcleo. Las autorizaciones de una sola vez ya caducadas, fuera. Un conjunto sin esos
+        mapas (de antes, aún sin subir) no hace nada."""
+        sec = self.sec
+        fds = getattr(sec, "fds", None) if sec is not None else None
+        if not isinstance(fds, dict) or "left" not in fds:
+            return
+        try:
+            if getattr(self, "_n2_cleared", None) is not sec:
+                sec.left_clear()
+                self._n2_cleared = sec
+            roots = n2_roots()
+            if roots != getattr(self, "_n2_roots", None) and sec.set_roots(roots):
+                self._n2_roots = roots
+            until = float(getattr(self, "unlocked_until", 0.0) or 0.0)
+            now = time.time()
+            want = int(time.monotonic_ns() + (until - now) * 1e9) if until > now else None
+            if (want is None) != (getattr(self, "_n2_window", None) is None) or \
+                    (want is not None and abs(want - (self._n2_window or 0)) > 1_000_000_000):
+                sec.window_until(want)
+                self._n2_window = want
+            sec.allow_expire(time.monotonic_ns())
+        except (OSError, ValueError) as e:
+            vitals.counted("selfprotect.Keeper._n2_sync", e)
 
     def _sight_check(self) -> None:
         """P3 (rev-pinancla): cada SIGHT_EVERY_S, si lo que hay en /sys/fs/bpf es lo que hay en el núcleo. Un bpffs
@@ -4455,6 +4509,11 @@ class Keeper:
 
     def _leave_held(self, sec, reason: str | None) -> None:
         try:
+            if reason in N2_PERMITTED_EXITS:
+                # N2: una salida con permiso (la protección apagada, quitar Arx con permiso, la ventana de una cuenta, la
+                # transacción del paquete): los programas de los árboles abren en el acto. Una caída no pasa por aquí
+                with contextlib.suppress(OSError):
+                    sec.leave_mark(True)
             if reason not in ("off", "remove"):
                 with contextlib.suppress(OSError):
                     self._leave_to_guard(sec)
