@@ -26,6 +26,41 @@ from arx.modules import selfprotect  # noqa: E402
 from test_0112_bajada_vuelta import BORN, MANAGER, _RoundTrip  # noqa: E402
 
 
+class TheMarkOfThePermittedReturnSurvivesAnotherRestart(_RoundTrip):
+    """Punto 4 (cut1fix2): el gate que llega toma el disco por la marca de la bajada con permiso y la da por gastada al
+    sellar; si vuelve a arrancar antes de que el guardián lo vea (el paquete lo reinicia otra vez), el guardián
+    comparaba con las cuentas de antes de la bajada sin la marca que lo explica: un crítico falso."""
+
+    def test_the_guardian_sees_the_return_after_two_starts_of_the_gate(self):
+        from test_0112_bajada_vuelta import _carla_from_0111
+        self.go_down()
+        before = self.k.started
+        self.by_hand(_carla_from_0111)
+        selfprotect._gate_seen.update(started=None, accounts=None)
+        self.start()                                          # el gate que llega: toma el disco y la marca
+        self.k.started = before + 5
+        self.k.close()
+        self.start()                                          # y otra vez, antes de que el guardián lo vea
+        self.k.started = before + 9
+        f = self.sweep()
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("info", "self_accounts")], f)
+
+    def test_once_seen_another_change_of_accounts_is_not_that_return(self):
+        from test_0112_bajada_vuelta import _carla_from_0111
+        self.go_down()
+        with self.as_guardian():
+            self.assertEqual([x["sev"] for x in self.come_back(_carla_from_0111)], ["info"])
+        self.assertNotIn("returned", self.k.sealed, "vista: el gate deja de decirla")
+        before = self.k.started
+        self.k.close()
+        self.by_hand(lambda d: d["accounts"].pop("carla", None))           # root, sin cuenta, y reinicia el gate
+        self.start()
+        self.k.started = before + 7
+        f = [(x["sev"], x["kind"]) for x in self.sweep()]
+        self.assertNotIn(("info", "self_accounts"), f, "ya no es la vuelta con permiso")
+        self.assertTrue([k for sev, k in f if k == "self_tamper" and sev in ("high", "crit")], f)
+
+
 class TheDatabaseOfThePackageManager(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="arx-locks-")
@@ -67,10 +102,15 @@ class TheGateSeesTheTransactionDie(_RoundTrip):
         self.started = []
         self.busy = False
         self.manager = None
+        self.others = []
+        self.lockfiles = {"/var/lib/dpkg/lock-frontend": (1, 11), "/var/lib/dpkg/lock": (1, 12)}
         for p in (mock.patch.object(selfprotect, "PLANNED_STOP", self.planned),
                   mock.patch.object(selfprotect, "UPGRADE_ACTIVE", self.active_mark),
                   mock.patch.object(selfprotect, "package_db_busy", lambda *a, **k: self.busy),
                   mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: self.manager),
+                  mock.patch.object(selfprotect, "arx_managers", lambda proc="/proc": [self.manager] if self.manager
+                                    else list(self.others)),
+                  mock.patch.object(selfprotect, "lock_ids", lambda locks=None: dict(self.lockfiles)),
                   mock.patch.object(selfprotect, "_systemd_show",
                                     lambda unit, props: {"ActiveState": self.units.get(unit, "inactive")}),
                   mock.patch.object(selfprotect.Keeper, "_start_units",
@@ -107,7 +147,8 @@ class TheGateSeesTheTransactionDie(_RoundTrip):
         self.assertNotIn("downgrade", self.k.permits, "el permiso, gastado")
         self.assertFalse(self.k._totp_handed_back(), "los secretos vuelven a ser del gate: el guardián los quita")
         self.assertFalse(os.path.exists(self.planned) or os.path.exists(self.active_mark))
-        self.assertEqual(self.started, ["arx.service"], "lo que estaba parado, y solo eso")
+        self.assertEqual(self.started, ["arx.service", "arx-codes-scrub.service"],
+                         "lo que estaba parado, y la unidad que saca de secrets.json lo devuelto")
         self.assertEqual(len(self.said("self_package_tx_dead")), 1)
         self.check(300.0)
         self.assertEqual(len(self.said("self_package_tx_dead")), 1, "dicho una vez")
@@ -146,6 +187,28 @@ class TheGateSeesTheTransactionDie(_RoundTrip):
             self.assertIn("downgrade", self.k.permits, (busy, manager))
         self.assertEqual(self.started, [])
 
+    def test_not_while_any_real_manager_installs_arx_even_in_two_chains(self):
+        """Revisión de c4fffe0b: el dpkg huérfano de apt sigue, y otro `dpkg -s arx` parado hace dos cadenas: «no hay
+        uno único» no es «no hay ninguno»."""
+        self.downgrade_used()
+        self.alive = False
+        self.others = [4001, 5000]
+        self.check(10.0)
+        self.check(10.0 + selfprotect.TX_DEAD_S * 3)
+        self.assertIn("downgrade", self.k.permits)
+
+    def test_lock_files_replaced_in_the_middle_are_said_and_it_is_not_taken_for_dead(self):
+        self.downgrade_used()
+        self.check(5.0)                                      # vivo: lo que hay, apuntado
+        self.lockfiles["/var/lib/dpkg/lock"] = (1, 99)       # quitado y vuelto a crear
+        self.alive = False
+        for t in (10.0, 10.0 + selfprotect.TX_DEAD_S * 2, 10.0 + selfprotect.TX_DEAD_S * 4):
+            self.check(t)
+        self.assertIn("downgrade", self.k.permits)
+        said = self.said("self_package_locks_replaced")
+        self.assertEqual([e["files"] for e in said], [["/var/lib/dpkg/lock"]], "una vez")
+        self.assertEqual(selfprotect.findings(said)[0]["sev"], "high")
+
     def test_with_rpm_too(self):
         """dnf muerto a mitad: el permiso atado a dnf (su pid y nacimiento), lo mismo; la orden, la de dnf."""
         self.downgrade_used()
@@ -178,6 +241,78 @@ class TheGateSeesTheTransactionDie(_RoundTrip):
         self.manager = None
         self.check(6.0)
         self.assertFalse(os.path.exists(self.planned))
+
+
+class ALockHeldByARealManagerCountsEvenWithAnotherInode(unittest.TestCase):
+    def test_by_the_pid_of_its_holder(self):
+        d = tempfile.mkdtemp(prefix="arx-locks2-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        lock = os.path.join(d, "lock")
+        open(lock, "w").close()
+        locks = os.path.join(d, "locks")
+        with open(locks, "w") as f:
+            f.write("1: POSIX  ADVISORY  WRITE 4001 fd:00:424242 0 EOF\n")     # el inodo del fichero de antes
+        with mock.patch.object(selfprotect, "_true_manager", lambda proc, pid, idents=None: pid == 4001), \
+                mock.patch("arx.modules.upgrade_permit._manager_idents", lambda: set()):
+            self.assertTrue(selfprotect.package_db_busy((lock,), locks))
+        with mock.patch.object(selfprotect, "_true_manager", lambda proc, pid, idents=None: False), \
+                mock.patch("arx.modules.upgrade_permit._manager_idents", lambda: set()):
+            self.assertFalse(selfprotect.package_db_busy((lock,), locks))
+
+
+class TheCodesDoNotStayReadable(unittest.TestCase):
+    """El gate no escribe /etc/arx: lo devuelto sale de secrets.json en arx-codes-scrub.service, que arranca él."""
+
+    def test_its_unit_writes_only_etc_arx_and_runs_only_that(self):
+        from arx.modules import service
+        text = service.scrub_unit_text("/usr/bin/arx")
+        self.assertIn("ExecStart=/usr/bin/arx service scrub-codes\n", text)
+        self.assertEqual([ln for ln in text.splitlines() if ln.startswith("Exec")],
+                         ["ExecStart=/usr/bin/arx service scrub-codes"])
+        self.assertIn("ReadWritePaths=/etc/arx\n", text)
+        self.assertIn("ProtectSystem=strict\n", text)
+        self.assertIn("CapabilityBoundingSet=\n", text)
+        self.assertIn(service.SCRUB_UNIT_PATH, service._units(), "se instala, se sella y se quita con las demás")
+        self.assertIn(service.SCRUB_UNIT_PATH, service._unit_texts("/usr/bin/arx", False))
+        self.assertEqual(os.path.basename(service.SCRUB_UNIT_PATH), service.SCRUB_UNIT)
+
+    def test_it_takes_out_what_the_gate_holds(self):
+        from arx import config
+        from arx.modules import service
+        d = tempfile.mkdtemp(prefix="arx-scrub-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        with mock.patch.object(config, "config_dir", lambda: __import__("pathlib").Path(d)), \
+                mock.patch.object(config, "state_dir", lambda: __import__("pathlib").Path(d)):
+            config.save_secrets({"accounts_totp": {"labadmin": "JBSWY3DP", "otra": "NOESDEL"}, "keep": 1})
+            held = selfprotect.totp_prints({"labadmin": "JBSWY3DP"})
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True, "totp_held": held}):
+                self.assertEqual(service.scrub_codes(), 0)
+            self.assertEqual(config.load_secrets(), {"accounts_totp": {"otra": "NOESDEL"}, "keep": 1})
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):    # sin gate: nada
+                self.assertEqual(service.scrub_codes(), 0)
+            self.assertEqual(config.load_secrets()["accounts_totp"], {"otra": "NOESDEL"})
+
+
+from test_0112_bajada_paquete import _Down  # noqa: E402
+
+
+class AStopRefusedAtOnceIsTriedAgain(_Down):
+    """a1de566 (0.1.1.1 → rc9): un scope de mantenimiento con BindsTo=arx.service tenía un «start» en cola y systemd
+    rechazó al instante la transacción con Conflicts=arx.service; `|| true` y la unidad seguía: «did not stop»."""
+    UNIT = "arx.service"
+    SYSTEMD_RUN = _Down.SYSTEMD_RUN.replace(
+        'echo "systemd-run $*" >> "$FAKE/calls"\n',
+        'echo "systemd-run $*" >> "$FAKE/calls"\n'
+        'n=$(cat "$FAKE/busy.n" 2>/dev/null || echo 0)\n'
+        'if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE/busy.n"; echo destructive >&2; exit 1; fi\n', 1)
+
+    def test_twice_destructive_and_then_it_stops(self):
+        from _pkg_scripts import inline
+        self.put("busy.n", "2")
+        self.alive_in_cgroup(self.UNIT)
+        r, calls = self.run_script(inline("@ARX_PKG_STOP@\n") + f'arx_stop_unit {self.UNIT}; echo "rc=$?"\n')
+        self.assertTrue(r.stdout.strip().endswith("rc=0"), r.stdout + r.stderr)
+        self.assertEqual(len([c for c in calls if c.startswith("systemd-run")]), 3)
 
 
 if __name__ == "__main__":

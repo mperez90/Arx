@@ -37,8 +37,20 @@ arx_stop_unit() {
   arx_stop_cg=$(systemctl show -p ControlGroup --value "$1" 2>/dev/null) || arx_stop_cg=""
   if [ "$(systemctl show -p RefuseManualStop --value "$1" 2>/dev/null)" = yes ] && command -v systemd-run >/dev/null 2>&1
   then
-    $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
-      -p DefaultDependencies=no -p Conflicts="$1" -p After="$1" /bin/true 2>/dev/null || true
+    # A job of a unit bound to it (one of its maintenance scopes, BindsTo=) can be queued right then: systemd refuses the
+    # transaction at once as destructive. That job ends in a moment: a refusal that came at once is tried again, a few
+    # times, while the unit is still there (one that took its time is the unit's own answer)
+    arx_try=0
+    while :; do
+      arx_try=$((arx_try + 1)); arx_t0=$(date +%s); arx_rc=0
+      $arx_to systemd-run --quiet --wait --collect --unit="arx-pkg-stop-$$-$(echo "$1" | tr '.@' '--')" -p Type=oneshot \
+        -p DefaultDependencies=no -p Conflicts="$1" -p After="$1" /bin/true 2>/dev/null || arx_rc=$?
+      [ "$arx_rc" = 0 ] && break
+      [ $(( $(date +%s) - arx_t0 )) -ge 3 ] && break
+      [ "$arx_try" -ge 6 ] && break
+      arx_unit_gone "$1" "$arx_stop_cg" && break
+      sleep 1
+    done
   else
     $arx_to systemctl stop "$1" 2>/dev/null || true
   fi

@@ -611,6 +611,9 @@ def _program_id() -> list | None:
     return [digest, arx.__version__] if digest else None
 
 
+RETURNED_TTL_S = 6 * 3600   # lo que dura, sin que el guardián lo vea, «volví de una bajada o retirada con permiso»
+
+
 def _reseal_valid(mark) -> bool:
     """Y3/F2: la marca de «tomar el disco al arrancar» vale si desde que se dejó cambió el programa instalado (su
     contenido o su versión), o si el gate se fue por ese permiso (B1: lo selló al irse; en la ida y vuelta el programa del
@@ -6109,13 +6112,33 @@ class Keeper:
         y nadie instala Arx durante TX_DEAD_S, se da por muerta: _package_tx_dead. Después, si el guardián vuelto a
         arrancar no está en marcha, se dice en crítico con la orden que lo arregla (_revive_followup)."""
         now = time.monotonic() if now is None else now
-        dead = None
+        dead = bound = None
         for what in ("downgrade", "remove"):
             p = self.permits.get(what)
-            if isinstance(p, dict) and _bound_dead(p):
-                dead = (what, p)
+            if isinstance(p, dict) and isinstance((p.get("used_by") or {}).get("via_pid"), int) and p.get("used_at"):
+                bound = (what, p)
+                if _bound_dead(p):
+                    dead = (what, p)
                 break
-        if dead is None or package_manager(strict=True) is not None or package_db_busy():
+        if bound is not None:
+            # los ficheros de cerrojo de dpkg y rpm, como los vio el gate desde que el permiso quedó atado (vivo aún)
+            seen = self.__dict__.setdefault("_tx_locks", {})
+            key = (bound[0], (bound[1].get("used_by") or {}).get("via_pid"))
+            now_ids = lock_ids()
+            if key not in seen:
+                seen.clear()
+                seen[key] = now_ids
+            elif seen[key] != now_ids:
+                # alguien quitó y volvió a crear un fichero de cerrojo a mitad de la transacción: no se da por muerta, y
+                # se dice una vez
+                if not self.__dict__.get("_tx_locks_said") == key:
+                    self.__dict__["_tx_locks_said"] = key
+                    self._event("self_package_locks_replaced", what=bound[0], to=bound[1].get("to"),
+                                files=sorted(p for p in set(seen[key]) | set(now_ids)
+                                             if seen[key].get(p) != now_ids.get(p)))
+                self.__dict__.pop("_tx_dead_since", None)
+                return
+        if dead is None or arx_managers() or package_db_busy():
             self.__dict__.pop("_tx_dead_since", None)
             self._revive_followup(now)
             if dead is None:
@@ -6140,6 +6163,11 @@ class Keeper:
         units = ["arx.service"] + ([dnsearly.UNIT] if dnsearly.installed(ask=False) else [])
         down = [u for u in units if (_systemd_show(u, ("ActiveState",)).get("ActiveState") or "") in STOPPED]
         started = self._start_units(down, "replace") if down else []
+        if p.get("totp_back"):
+            # el gate no escribe /etc/arx: lo devuelto para la bajada sale de secrets.json en su unidad de un solo uso
+            # (sin esperar a que vuelva el guardián: los códigos no se quedan legibles mientras tanto)
+            from arx.modules import service
+            started += self._start_units([service.SCRUB_UNIT], "replace")
         by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
         self._event("self_package_tx_dead", what=what, to=p.get("to"), account=p.get("by"), via=by.get("via"),
                     via_pid=by.get("via_pid"), started=started, down=down)
@@ -6155,7 +6183,7 @@ class Keeper:
         instalando Arx ni con la base de dpkg o de rpm, fuera. Solo se mira si está."""
         if not os.path.exists(PLANNED_STOP):
             return
-        if package_manager(strict=True) is not None or package_db_busy():
+        if arx_managers() or package_db_busy():
             return
         if (_systemd_show("arx.service", ("ActiveState",)).get("ActiveState") or "") != "active":
             return
@@ -8922,6 +8950,13 @@ class Keeper:
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "lock":
             reply = self._unlock_until(0.0, pid, "lock")
+        elif op == "returned_seen" and is_service(pid):
+            # punto 4: el guardián ya dijo la vuelta con permiso: desde aquí, otras cuentas son otra cosa
+            with self.state_lock:
+                self._return_seen = True
+                if (self.sealed or {}).pop("returned", None) is not None:
+                    self._persist_auth()
+            reply = {"ok": True}
         elif op == "forget_dns_watch":
             reply = self._forget_dns_watch()
         elif op == "downgrade_refused":
@@ -8981,7 +9016,8 @@ class Keeper:
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
-                     **({"resealed": self._resealed()} if (self.sealed or {}).get("reseal") else {}),
+                     **({"resealed": self._resealed()} if not getattr(self, "_return_seen", False) and
+                        ((self.sealed or {}).get("reseal") or (self.sealed or {}).get("returned")) else {}),
                      "trusted": getattr(self, "trusted", None),
                      "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
                      # lo escrito: lo que el guardián puede quitar (nada mientras están devueltos para una bajada)
@@ -9335,6 +9371,12 @@ class Keeper:
                     self.sealed[k] = d.get(k)
             if d.get("reseal") and _reseal_valid(d.get("reseal")):
                 self.sealed["reseal"] = d.get("reseal")
+                if isinstance(d["reseal"].get("left"), dict):
+                    # punto 4: la vuelta con permiso se dice hasta que el guardián la ve, aunque el gate vuelva a arrancar
+                    # antes (la marca se gasta al sellar)
+                    self.sealed["returned"] = {**d["reseal"], "until": time.time() + RETURNED_TTL_S}
+            elif isinstance(d.get("returned"), dict) and float(d["returned"].get("until") or 0) > time.time():
+                self.sealed["returned"] = d.get("returned")
             elif d.get("reseal"):
                 # Y3: el permiso se consultó, pero el programa instalado es el mismo: no hubo otra versión. La marca no
                 # vale (se compara con lo sellado, como siempre), se quita y se dice
@@ -10153,6 +10195,9 @@ class Keeper:
         out["photos"] = photos
         if getattr(self, "_reseal", None):
             out["reseal"] = self._reseal
+        ret = (getattr(self, "sealed", None) or {}).get("returned")
+        if isinstance(ret, dict) and float(ret.get("until") or 0) > time.time():
+            out["returned"] = ret
         return out
 
     def _persist_if_changed(self) -> None:
@@ -10922,7 +10967,7 @@ class Keeper:
     def _resealed(self) -> dict:
         """B1: este gate tomó el disco al arrancar por la marca de una bajada o retirada con permiso (Y3). Qué era y qué
         cuentas cambiaron respecto a la foto sellada de antes (las escribió la otra versión, o se hicieron mientras)."""
-        mark = (self.sealed or {}).get("reseal") or {}
+        mark = (self.sealed or {}).get("reseal") or (self.sealed or {}).get("returned") or {}
         before = ((self.sealed or {}).get("accounts_photo") or {}).get("accounts") or {}
         now_ = (self.accts or {}).get("accounts") or {}
         changed = sorted(n for n in set(before) | set(now_) if before.get(n) != now_.get(n))[:32]
@@ -13905,25 +13950,47 @@ PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/rpm/
 UPGRADE_ACTIVE = "/run/arx/package-upgrade-active"
 
 
-def package_db_busy(locks=PKG_LOCKS, proc_locks: str = "/proc/locks") -> bool:
-    """¿Tiene alguien la base de dpkg o de rpm (un cerrojo puesto en alguno de sus ficheros, según /proc/locks)? Sin
-    poder leer /proc/locks, sí (no se da por acabado lo que no se puede ver)."""
-    ids = set()
+def lock_ids(locks=PKG_LOCKS) -> dict:
+    """{fichero de cerrojo: (dispositivo, inodo)} de los de dpkg y rpm que hay."""
+    out = {}
     for path in locks:
         try:
             st = os.stat(path)
         except OSError:
             continue
-        ids.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
-    if not ids:
-        return False
+        out[path] = (st.st_dev, st.st_ino)
+    return out
+
+
+def arx_managers(proc: str = "/proc") -> list[int]:
+    """Todos los gestores de paquetes de verdad (por inodo) de root que instalan, actualizan o quitan Arx, sean una
+    cadena o varias: para dar por muerta una transacción no tiene que quedar NINGUNO."""
+    from arx.modules import upgrade_permit as up
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return []
+    idents = up._manager_idents()
+    return [int(p) for p in pids if _is_arx_manager(proc, p) and _true_manager(proc, int(p), idents)]
+
+
+def package_db_busy(locks=PKG_LOCKS, proc_locks: str = "/proc/locks", proc: str = "/proc") -> bool:
+    """¿Tiene alguien la base de dpkg o de rpm (un cerrojo puesto en alguno de sus ficheros, según /proc/locks), o un
+    cerrojo cualquiera que tenga un gestor de paquetes de verdad de root (los ficheros de cerrojo se pueden quitar y
+    volver a crear: el del gestor ya no casaría por inodo)? Sin poder leer /proc/locks, sí (no se da por acabado lo que
+    no se puede ver)."""
+    ids = {(os.major(d), os.minor(d), i) for d, i in lock_ids(locks).values()}
     try:
         with open(proc_locks, encoding="ascii", errors="replace") as f:
             text = f.read()
     except OSError:
         return True
+    holders = set()
     for line in text.splitlines():
-        for tok in line.split():
+        words = [w for w in line.split() if w != "->"]
+        if len(words) > 4 and words[4].isdigit():
+            holders.add(int(words[4]))
+        for tok in words:
             parts = tok.split(":")
             if len(parts) != 3:
                 continue
@@ -13932,6 +13999,11 @@ def package_db_busy(locks=PKG_LOCKS, proc_locks: str = "/proc/locks") -> bool:
                     return True
             except ValueError:
                 continue
+    if holders:
+        from arx.modules import upgrade_permit as up
+        idents = up._manager_idents()
+        if any(_true_manager(proc, pid, idents) for pid in holders if pid > 1):
+            return True
     return False
 
 
@@ -14829,6 +14901,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("to go back to that version, ask for the permit again:  sudo arx authorize-upgrade "
                                   "--to <version>"),
                         "fp_key": f"self_permit|tx_dead|{int(float(e.get('at') or 0))}"})
+        elif a == "self_package_locks_replaced":   # revisión de c4fffe0b: los cerrojos de dpkg o rpm, otros
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("the lock files of the package database were replaced while a package transaction "
+                                     "that uses the permit of an account was running ({files}): Arx's gate does not "
+                                     "take it for finished", files=", ".join(e.get("files") or []) or "?"),
+                        "why": tr("dpkg and rpm do not do that; someone may be trying to make Arx's gate give the "
+                                  "permit up in the middle of the transaction"),
+                        "fp_key": f"self_tamper|pkg_locks|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_package_tx_broken":   # B1 (corte 1): el código del disco, a medias
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's guardian did not start again after the package transaction died ({state}):"
@@ -17662,6 +17742,10 @@ def _permitted_return(st: dict) -> bool:
 
 
 def _permitted_return_finding(st: dict) -> dict:
+    try:      # punto 4: dicha; el gate deja de decirla (otra vuelta con otras cuentas ya no es esta)
+        ask_gate({"op": "returned_seen"}, timeout=1.5)
+    except Exception as _err:  # noqa: BLE001 - sin poder decírselo, caduca sola
+        vitals.swallowed("selfprotect._permitted_return_finding", _err)
     r = st.get("resealed") or {}
     names = ", ".join(str(n) for n in (r.get("changed") or [])[:32])
     return {"sev": "info", "kind": "self_accounts",
