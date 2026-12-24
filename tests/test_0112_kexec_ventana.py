@@ -685,6 +685,9 @@ class Told(unittest.TestCase):
         self.assertIn("cron.service", told()[0]["detail"])
         self.assertEqual(told(window="open")[0]["sev"], "info")
         self.assertEqual(told(shutdown=True), [])
+        f, = told(window="update")
+        self.assertEqual(f["sev"], "info")
+        self.assertIn("se actualiza su paquete", f["detail"])
         self.assertIn("se descargó", told(pid=None)[0]["detail"])
 
     def test_attaching_to_kexec(self):

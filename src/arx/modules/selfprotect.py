@@ -6158,13 +6158,25 @@ class Keeper:
         except OSError:
             return False
 
+    def kdump_loaded_at(self) -> float | None:
+        """Cuándo se gastó la vez de este arranque (la última carga del kdump de la distribución); None si no se sabe."""
+        from arx.modules import bpflsm
+        at = [self.__dict__["kdump_spent"]] if self.__dict__.get("kdump_spent") else []
+        try:
+            at += [v[0] for k, v in (self.sec.anchors() if self.sec is not None else {}).items()
+                   if k[0] == bpflsm.ANCHOR_KDUMP]
+        except OSError as e:
+            vitals.swallowed("selfprotect.Keeper.kdump_loaded_at", e)
+            return None
+        return max(at, default=None)
+
     def kdump_done(self) -> None:
         """Ya cargó el suyo: la vez de este arranque queda gastada, también para el gate siguiente."""
         from arx.modules import bpflsm
-        self.kdump_spent = True
+        self.kdump_spent = now = time.time()
         try:
             if self.sec is not None:
-                self.sec.anchor_put(bpflsm.ANCHOR_KDUMP, 0, 0, time.time(), bytes(32), only=True)
+                self.sec.anchor_put(bpflsm.ANCHOR_KDUMP, 0, 0, now, bytes(32), only=True)
         except OSError as e:
             vitals.swallowed("selfprotect.Keeper.kdump_done", e)
 
@@ -6181,7 +6193,7 @@ class Keeper:
                 if e["kind"] in (bpflsm.ANCHOR_KDUMP, bpflsm.ANCHOR_KDUMP_WAIT) and e["set"] != self.sec.path:
                     self.sec.anchor_put(e["kind"], e["aux"], e["id"], e["at"], e["digest"])
         except OSError as e:
-            self.kdump_spent = True
+            self.kdump_spent = time.time()
             vitals.swallowed("selfprotect.Keeper._keep_kdump", e)
 
     def kdump_window(self) -> tuple | None:
@@ -6317,6 +6329,7 @@ class Keeper:
 
     def _kexec_context(self, a: dict) -> dict:
         """Lo que el gate sabe de esa carga y el núcleo no: qué comprobó kdumpid, y de quién era la ventana."""
+        from arx.modules import kdumpid
         out: dict = {}
         if a["kind"] == "kdump_unload":
             self.crash_told = time.monotonic()
@@ -6324,6 +6337,8 @@ class Keeper:
                 out["window"] = "open"
             elif shutting_down() is not False:
                 out["shutdown"] = True
+            elif (kd := self.__dict__.get("kd")) is not None and kd.renewed(kdumpid.UPDATING_S):
+                out["window"] = "update"
             return out
         kd = self.__dict__.get("kd")
         if a["kind"] != "module" and kd is not None:
