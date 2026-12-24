@@ -401,11 +401,11 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((unexpected(vb.why, "arx_"), vb.__dict__.get("plain", {})), ({}, {}))
 
     def test_module_guard(self):
-        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):
+        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf", "arx_mod_request", "arx_mod_kexmem"):
             maps = kguard.SessionMaps()
             self.addCleanup(bpflsm.close_fds, maps.fds)
             mg = self.closing(modguard.ModGuard(maps=maps))
-            self.assertEqual((mg.bpf_loads, mg.who_why), (True, None))
+            self.assertEqual((mg.bpf_loads, mg.who_why, mg.requests_why, mg.kdump_why), (True, None, None, None))
         me = {(os.getpid(), kshield.start_ticks(os.getpid()))}
         mg.close()
         with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):
