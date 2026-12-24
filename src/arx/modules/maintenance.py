@@ -109,11 +109,12 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
         "--property=BindsTo=arx.service", "--property=After=arx.service",
         "--property=TimeoutStopSec=15",
     ]
-    # con el entorno ya preparado (runcmd: mínimo, o el de la distribución para el gestor de paquetes), entero; sin él,
-    # lo de siempre del proceso
+    # En la línea de órdenes solo lo que no es secreto (_ENV_KEYS, LC_*): la ve cualquiera en /proc/<pid>/cmdline y
+    # auditd la guarda. Lo demás del entorno preparado (el proxy del sistema, que puede llevar usuario y clave) lo hereda
+    # lo que se lanza en el scope del propio systemd-run, que lo ejecuta con su entorno (Popen, launcher_env)
     source = os.environ if env is None else env
     for key, value in source.items():
-        if (env is not None or key in _ENV_KEYS or key.startswith("LC_")) and isinstance(value, str) \
+        if (key in _ENV_KEYS or key.startswith("LC_")) and isinstance(value, str) \
                 and "\0" not in value and "=" not in key and key not in _NOTIFY_KEYS:
             launch.append(f"--setenv={key}={value}")
     return [*launch, "--", *argv], scope
@@ -317,7 +318,20 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
             if isinstance(exc, OSError):
                 raise MaintenanceUnavailable(f"could not create {scope}: {exc}") from exc
         raise
+    if isolated:
+        _tell(raw, scope)
     return MaintenanceProcess(raw, list(argv), scope=scope, serialized=isolated, lock=lock)
+
+
+def _tell(raw: subprocess.Popen, scope: str) -> None:
+    """Es de Arx y lo sigue siendo si el guardián se reinicia con él en marcha (systemd-run --scope se convierte en la
+    orden: mismo pid, mismo comienzo)."""
+    try:
+        from arx.modules import selfprotect
+        selfprotect.tell_launched(raw.pid, scope)
+    except Exception as _err:  # noqa: BLE001 - apuntarlo nunca impide usarlo
+        from arx.modules import vitals
+        vitals.swallowed("maintenance._tell", _err)
 
 
 def run(argv: list[str], input=None, capture_output: bool = False,

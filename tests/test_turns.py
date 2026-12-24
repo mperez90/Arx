@@ -393,8 +393,7 @@ class Covering(Clean):
         super().setUp()
         self.k = k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock, k.events, k.maps, k.accounts, k.mg, k.kc = threading.Lock(), [], None, None, None, None
-        k._sync_kcover = k._lineage_tick = lambda: None
-        self.stop = SystemExit                                    # lo que no es un Exception sale del bucle
+        k._sync_kcover = k._lineage_tick = k._peek_readers = lambda: None
 
     def loop(self, *waits, **over):
         """Una vuelta por cada valor de `waits` (lo que devuelve o lanza la espera), y sale."""
@@ -439,7 +438,7 @@ class Covering(Clean):
             if ev["pid"] == 11:
                 raise KeyError("exe")
             return {**ev, "exe": "/x"}
-        self.k.kc = mock.Mock(seq=lambda: 7, last_seq=1, drain=lambda: rows)
+        self.k.kc = mock.Mock(retry_pin_guard=lambda: False, seq=lambda: 7, last_seq=1, drain=lambda: rows)
         self.k.accounts = mock.Mock(seen=set())
         self.k._learn_self_clones = mock.Mock(side_effect=TypeError("raro"))
         with mock.patch.object(kguard, "act", act), mock.patch.object(kguard, "mounted_devs", side_effect=lambda **k: {}), \
@@ -453,6 +452,19 @@ class Covering(Clean):
         self.assertEqual(self.k.accounts.seen, {1005})
         self.assertEqual(turns._turns["kcover"].fails, 1)
         self.assertEqual(self.counted(), {"selfprotect.Keeper._kc_loop": 2})
+
+    def test_a_step_that_always_fails_does_not_leave_the_kernel_unread(self):
+        for step in ("_lineage_tick", "_peek_readers"):
+            with self.subTest(step):
+                self.k.events = []
+                self.k.kc = mock.Mock(retry_pin_guard=lambda: False, seq=lambda: 7, last_seq=1, drain=lambda: [{"pid": 12, "hook": "b"}])
+                self.k._valuable_sync = self.k._shield_refresh = self.k._shield_verify = lambda *a: None
+                self.k._own_managers = self.k._learn_self_clones = self.k._classify_root = self.k._valuable_tick = lambda *a: None
+                with mock.patch.object(self.k, step, mock.Mock(side_effect=TypeError("raro"))), \
+                        mock.patch.object(kguard, "act", lambda ev: ev):
+                    self.assertEqual(self.loop(set()), [kguard.POLL_S])
+                self.assertEqual([(e["action"], e["pid"]) for e in self.k.events], [("kcover", 12)])
+                self.assertEqual(turns._turns["kcover"].last, None)
 
     def test_a_turn_that_could_not_be_told_is_not_a_good_one(self):
         self.k._kc_tell = mock.Mock(side_effect=TypeError("raro"))

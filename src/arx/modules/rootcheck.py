@@ -32,6 +32,7 @@ import sys
 import time
 
 from arx.i18n import tr
+from arx.modules import vitals
 from arx.redact import printable
 from arx.textio import textlines
 from arx.statelock import serialized
@@ -855,6 +856,19 @@ def _kcore_mark(boot: str | None = None) -> str | None:
     return boot
 
 
+KCORE_WAITS = 3            # veces seguidas que se espera a que el gate reconozca al guardián antes de darlo por tapado
+KCORE_WAIT_S = 60.0
+
+
+def _known_to_gate() -> bool | None:
+    try:
+        from arx.modules import selfprotect
+        return selfprotect.known_to_gate()
+    except Exception as _err:  # noqa: BLE001 — sin saberlo, se intenta leer igual
+        vitals.swallowed("rootcheck._known_to_gate", _err)
+        return None
+
+
 def _kcore_gone(st: dict, boot: str, why: str) -> list[dict]:
     """La memoria del kernel no se puede leer. Si en este mismo arranque se pudo, algo la está tapando (Singularity
     bloquea /proc/kcore para que no lo lean AVML ni nadie): eso solo ya es un aviso."""
@@ -880,10 +894,18 @@ def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | N
         st["status"] = "no-kallsyms"
         return []
     boot = _read(f"{proc_root}/sys/kernel/random/boot_id", 64).strip()
+    known = _known_to_gate() if kcore == KCORE else None
     try:
         fd = os.open(kcore, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError as e:
+        if known is False and e.errno in (errno.EPERM, errno.EACCES) and st.get("waits", 0) < KCORE_WAITS:
+            # el gate contesta y aún no da a este guardián por comprobado (recién arrancado): su propio núcleo se lo niega.
+            # No es que alguien la tape: se vuelve a mirar en un minuto, y si sigue así, se dice como siempre
+            st["waits"] = st.get("waits", 0) + 1
+            st["status"] = "waiting"
+            return []
         return _kcore_gone(st, boot, str(e))   # sin CAP_SYS_RAWIO, o lockdown=confidentiality… o alguien lo tapa
+    st["waits"] = 0
     out = []
     try:
         segs = kcore_segments(fd)
@@ -1082,6 +1104,12 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         _state["deep_next"] = now + random.uniform(DEEP_MIN_S, DEEP_MAX_S)
         _state["runs"]["deep"] += 1
         out += check_ports() + check_kernel_text() + check_files()
+    elif _state.get("kcore_again") is not None and now >= _state["kcore_again"]:
+        out += check_kernel_text()               # solo esto: el gate aún no reconocía al guardián la vez anterior
+    else:
+        return out
+    waiting = (_state.get("kcore") or {}).get("status") == "waiting"
+    _state["kcore_again"] = now + KCORE_WAIT_S if waiting else None
     return out
 
 

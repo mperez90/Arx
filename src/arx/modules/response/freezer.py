@@ -277,7 +277,7 @@ def _freeze_held(revert: dict) -> list[str]:
     dentro). Devuelve las celdas (vacío si aquí no se puede: sigue el SIGSTOP)."""
     births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
     pids = [p for p in revert.get("pids") or [] if isinstance(p, int) and not isinstance(p, bool) and p > 1
-            and p != os.getpid() and not actuators._is_own_process(p)]
+            and p != os.getpid() and not actuators._spared(p)]
     if not pids or not _can_freeze():
         return []
     area = _hold_area()
@@ -315,7 +315,7 @@ def _freeze_held(revert: dict) -> list[str]:
         extra += _hold_marked(mark)
         extra += _presumed_orphans(origins, held, revert.get("hold_marked_at"))
     for c, b in extra:
-        if not isinstance(c, int) or c in held or c <= 1 or actuators._is_own_process(c):
+        if not isinstance(c, int) or c in held or c <= 1 or actuators._spared(c):
             continue
         b = b if isinstance(b, int) else procsig.birth_of(c)
         if not isinstance(b, int) or procsig.birth_of(c) != b:
@@ -490,7 +490,7 @@ def _presumed_orphans(origins: dict, held: list[int], since: int | None) -> list
     for cg in cgs:
         unit = _unit_pids(cg)   # revisión de L1 (#21): el proceso principal que systemd relanzó no es un huérfano
         for pid in _cgroup_procs(cg)[:4096]:
-            if pid in held or pid <= 1 or pid in unit or actuators._is_own_process(pid):
+            if pid in held or pid <= 1 or pid in unit or actuators._spared(pid):
                 continue
             birth = procsig.birth_of(pid)
             if not isinstance(birth, int) or birth < since:

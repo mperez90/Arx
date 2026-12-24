@@ -707,6 +707,8 @@ def ssh_identities(user: str, sealed: dict[str, dict]) -> tuple[set[str], set[st
     ahora no se puede leer como fichero, no se conoce ninguna: nunca se rebaja sin prueba."""
     import pwd
 
+    from arx.modules import remote
+
     try:
         home = pwd.getpwnam(user).pw_dir
     except KeyError:
@@ -720,6 +722,9 @@ def ssh_identities(user: str, sealed: dict[str, dict]) -> tuple[set[str], set[st
                 cas |= {fp for fp, _ in _ssh_entries(s) & _ssh_entries(state(path, "ssh_ca"))}
     for name in _SSH_KEY_FILES:
         path = os.path.join(home, ".ssh", name)
+        if path == remote.AUTH_KEYS:   # lo escribe Arx: sus llaves son las de los equipos dados de alta
+            keys |= set(remote.vouched_keys())
+            continue
         s = sealed.get(path)
         if not s or s.get("g") not in ("authorized_keys_root", "authorized_keys_users"):
             continue

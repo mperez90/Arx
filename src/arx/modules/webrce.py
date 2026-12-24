@@ -552,8 +552,11 @@ def block_reason(ip: str, log: str | None, status: int | None = 200, share: floa
     need = SEEN_WEB_LOG if forgeable_log(log) else SEEN_TRUSTED_LOG
     if not (saw(ip) if saw else kernel_saw(ip, need)):
         return "not seen by the kernel"
-    if weblog.inprocess() and (budget(ip) if budget else kernel_budget(ip)) < max(1, int(claimed or 1)):
-        return "more requests in the log than the kernel saw from that address"   # revisión, punto 8
+    # revisión, punto 8: con código en el propio servidor, y (rev-caza-012d, W1) con algo sin atribuir en el tramo (un
+    # proceso que salió antes de verlo, avisos perdidos), lo que dice el registro no pasa de lo que el núcleo vio
+    if (weblog.inprocess() or weblog.doubtful(log)) and \
+            (budget(ip) if budget else kernel_budget(ip)) < max(1, int(claimed or 1)):
+        return "more requests in the log than the kernel saw from that address"
     return None
 
 
@@ -593,9 +596,9 @@ def forgeable_log(path: str | None) -> bool:
     if weblog.inprocess():
         return True
     t = weblog.trusted(path)
-    if t is True:
+    if t is True and not weblog.doubtful(path):   # rev-caza-012d (W1): lo sin atribuir, en el régimen limitado
         return False
-    return t is False or log_writable_by_web(path)
+    return t is not None or log_writable_by_web(path)
 
 
 def proxy_like(ip: str) -> bool:

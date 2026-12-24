@@ -204,7 +204,7 @@ class Mended(Units):
         for left, mode in ((" guard", False), (" guard --enforce\n", True)):      # ni eso: el que se lea en lo que queda
             self.cut(service.UNIT_PATH, self.texts[service.UNIT_PATH].index(" guard --enforce") + len(left))
             with mock.patch.object(guard, "mode_seen", lambda: None):
-                service.mend_units()
+                self.assertEqual(service.mend_units(), [service.UNIT_PATH])
             self.assertEqual("guard --enforce" in self.read(service.UNIT_PATH).decode(), mode)
             self.assertEqual(service.place_units(self.texts)[1], [])
 
@@ -272,7 +272,7 @@ class Mended(Units):
         self.cut(gate.UNIT_PATH)
         seen = []
         with mock.patch.object(selfprotect, "_keep_unit_files", lambda: seen.append(self.read(gate.UNIT_PATH)) or ([], [])), \
-                mock.patch.multiple(selfprotect, keep_slices=lambda *a, **k: ([], []), settings=lambda cfg: {"enabled": True},
+                mock.patch.multiple(selfprotect, keep_slices=lambda *a, **k: [], settings=lambda cfg: {"enabled": True},
                                     _in_guard_unit=lambda: True, foreign_dropins=lambda *a, **k: []), \
                 mock.patch.object(gate, "keep_own_limits", lambda *a, **k: []):
             out = selfprotect.keep_units({}, st={})

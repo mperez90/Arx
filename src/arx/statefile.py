@@ -269,6 +269,7 @@ _ENTRIES = (
     StateFile("recovery.json", "recovery"),
     StateFile("redact-evidence.key", "redact", shape="bin"),   # S1: la llave del HMAC del original de un repaso rápido
     StateFile("release-statements", "relsig", shape="dir"),
+    StateFile("remote-origins.json", "remote"),
     StateFile("remote-queue.json", "remote"),
     StateFile("retro.json", "intrusion", lock="intrusion"),
     StateFile("review-applied.json", "review", lock="review"),
@@ -276,6 +277,7 @@ _ENTRIES = (
     StateFile("rootcheck.json", "rootcheck", run_overlay=True, lock="rootcheck"),
     StateFile("rpm-ops.json", "pkgtx", run_overlay=True),
     StateFile("self-next.json", "service", lock="self_seal"),
+    StateFile("secret-readers.json", "secretreads", run_overlay=True, lock="secret_readers"),
     StateFile("self.json", "service", lock="self_seal"),
     StateFile("selfnet.json", "selfnet"),
     StateFile("sensor-window-authsvc.json", "authsvc", lock="authsvc"),

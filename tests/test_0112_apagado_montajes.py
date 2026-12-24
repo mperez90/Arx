@@ -358,11 +358,23 @@ class WhatIsWrittenThroughADescriptorGoesToTheMountOfNow(t._Clean):
     def test_what_is_mounted_inside_it_on_purpose_keeps_its_writes(self):
         fd = self.other_fs_fd()
         os.symlink("/dev", os.path.join(self.root, "dentro"))        # otro sistema de ficheros dentro de su directorio
-        config.write_check(os.path.join(self.root, "dentro", "x"), fd)   # el de ese directorio, ahora: escribe
+        looked = []
+        real = config._cover_targets
+        with mock.patch.object(config, "_cover_targets", lambda t: looked.append(t) or real(t)):
+            config.write_check(os.path.join(self.root, "dentro", "x"), fd)   # el de ese directorio, ahora: escribe
+            with self.assertRaises(OSError) as cm:                           # el mismo descriptor, a otro sitio: no
+                config.write_check(os.path.join(self.root, "x"), fd)
+        self.assertEqual(cm.exception.errno, errno.EROFS)
+        self.assertEqual([p for p, _fd in looked[0]], [os.path.join(self.root, "dentro", "x")], "se miró el descriptor")
 
     def test_outside_arxs_directories_nothing_is_looked_at(self):
         fd = self.other_fs_fd()
-        config.write_check(os.path.join(self.d, "fuera", "x"), fd)
+        with mock.patch.object(config, "_cover_targets", side_effect=AssertionError("se miró")), \
+                mock.patch.object(config, "_fd_in_place", side_effect=AssertionError("se miró")):
+            config.write_check(os.path.join(self.d, "fuera", "x"), fd)
+        with self.assertRaises(AssertionError):                    # y dentro, sí
+            with mock.patch.object(config, "_cover_targets", side_effect=AssertionError("se miró")):
+                config.write_check(os.path.join(self.root, "x"), fd)
 
 
 class TheExpectedMountByWhatItIs(tt._Places):

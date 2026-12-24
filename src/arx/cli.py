@@ -1012,7 +1012,12 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     if args.faction == "enroll" and not _account_ok("configure", "fleet enroll"):
         return 1
     if args.faction == "enroll":
-        r = fleet.enroll(args.console, args.token)
+        from arx import config
+        token = config.read_secret(tr("Enrollment token (shown as ***): "), getattr(args, "token_stdin", False))
+        if not token:
+            print(tr("No enrollment token: copy it from the console and type it when asked."))
+            return 1
+        r = fleet.enroll(args.console, token)
         if r.get("ok"):
             print(tr("✓ Host enrolled in the console. agent_id: {agent_id}", agent_id=r['agent_id']))
             return 0
@@ -1049,7 +1054,11 @@ def cmd_license(args: argparse.Namespace) -> int:
     if args.laction in ("activate", "deactivate") and not _account_ok("configure", f"license {args.laction}"):
         return 1
     if args.laction == "activate":
-        res = lic.activate(args.key, socket.gethostname(), platform.platform(), __version__)
+        key = config.read_secret(tr("License key (shown as ***): "), getattr(args, "key_stdin", False))
+        if not key:
+            print(tr("No license key: type the key you bought when asked."))
+            return 1
+        res = lic.activate(key, socket.gethostname(), platform.platform(), __version__)
         if not res.get("ok"):
             print(tr("Could not activate:"), res.get("reason", tr("unknown error")))
             return 1
@@ -1070,7 +1079,7 @@ def cmd_license(args: argparse.Namespace) -> int:
     # status
     st = lic.load()
     if not st.get("key"):
-        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate <KEY>"))
+        print(tr("No license: Arx runs as Core (free). Activate with:  arx license activate  (it asks for the key)"))
         return 0
     tier, why = lic.effective_tier()
     cache = st.get("cache", {})
@@ -1337,13 +1346,15 @@ def build_parser() -> argparse.ArgumentParser:
     fsub = p_fleet.add_subparsers(dest="faction", required=True)
     p_fe = fsub.add_parser("enroll", help=tr("enroll this host in the central console"))
     p_fe.add_argument("--console", required=True, metavar="URL", help=tr("URL of the fleet console"))
-    p_fe.add_argument("--token", required=True, metavar="TOKEN", help=tr("enrollment token"))
+    p_fe.add_argument("--token-stdin", dest="token_stdin", action="store_true",
+                      help=tr("read the enrollment token from standard input (without it, it is asked, not shown)"))
     fsub.add_parser("status", help=tr("enrollment status"))
     fsub.add_parser("sync", help=tr("send heartbeat + incidents to the console"))
     p_lic = sub.add_parser("license", help=tr("activate / view / release the license"))
     lsub = p_lic.add_subparsers(dest="laction", required=True)
     p_la = lsub.add_parser("activate", help=tr("activate a Pro/Business license on this server"))
-    p_la.add_argument("key", help=tr("the key you bought (Polar)"))
+    p_la.add_argument("--key-stdin", dest="key_stdin", action="store_true",
+                      help=tr("read the key you bought (Polar) from standard input (without it, it is asked, not shown)"))
     lsub.add_parser("status", help=tr("show status and effective tier"))
     lsub.add_parser("deactivate", help=tr("release the local activation (when reinstalling the "
                                           "server)"))
