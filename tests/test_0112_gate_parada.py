@@ -439,7 +439,7 @@ class ProtectOn(_Env):
             selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
         return ran
 
-    def _in_force(self, replies, lsm=True, accounts_exist=True):
+    def _in_force(self, replies, lsm=True, accounts_exist=True, guard=True):
         from arx import accounts
         asked = []
 
@@ -447,6 +447,7 @@ class ProtectOn(_Env):
             asked.append(1)
             return replies(len(asked))
         with mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(selfprotect, "guard_running", lambda: guard), \
                 mock.patch.object(bpflsm, "available", lambda: (lsm, "")), \
                 mock.patch.object(accounts, "exist", lambda: accounts_exist), \
                 mock.patch.object(accounts, "gate_fix", lambda: "sudo systemctl start arx-gate"):

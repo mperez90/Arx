@@ -5436,6 +5436,8 @@ ES = {
         "  ventana con una cuenta: aún no: el guardián de Arx no está en marcha, y es quien pasa al gate los secretos de los códigos:  sudo arx service install",
     "the gate waits for the set that guards the accounts' code secrets and Arx's guard, the one that hands it over, is not running: no account code can be checked":
         "el gate espera el conjunto que guarda los secretos de los códigos de las cuentas y el guardián de Arx, que es quien lo pasa, no está en marcha: no se puede comprobar el código de ninguna cuenta",
+    "  window with an account: not yet: Arx's gate does not have the accounts: they are handed to it at the end of  arx setup, or it takes them when it starts:  sudo systemctl restart arx-gate":
+        "  ventana con una cuenta: aún no: el gate de Arx no tiene las cuentas: se le entregan al final de  arx setup, o las toma al arrancar:  sudo systemctl restart arx-gate",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':

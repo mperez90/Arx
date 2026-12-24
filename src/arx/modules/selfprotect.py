@@ -12491,6 +12491,11 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
         # el que pasa los secretos al gate es el guardián: sin él, ninguna cuenta puede abrir una ventana; no se calla
         return InForceButNoWindowYet(tr("  window with an account: not yet: Arx's guard is not running, and it is the "
                                         "one that hands the gate the secrets of the codes:  sudo arx service install"))
+    if (st.get("loaded") or not lsm) and not st.get("totp_wait") and accounts.exist() and not st.get("accounts"):
+        # puesta de verdad, pero el gate aún no tiene las CUENTAS (no los secretos): sin ellas, ninguna abre una ventana
+        return InForceButNoWindowYet(tr("  window with an account: not yet: Arx's gate does not have the accounts: "
+                                        "they are handed to it at the end of  arx setup, or it takes them when it "
+                                        "starts:  sudo systemctl restart arx-gate"))
     if st.get("loaded") or not lsm:
         # puesta de verdad: lo que falta es la ventana de una cuenta (el gate toma aún los secretos de sus códigos)
         return InForceButNoWindowYet(tr("  window with an account: Arx's gate is still taking the secrets of the "

@@ -71,6 +71,18 @@ class Replay(_Replay):
         self.assertEqual(out[-1], "  ventana: aún no (kernel, 61 s)")
 
 
+class WhatIsMissingIsSaidForWhatItIs(_Replay):
+    def test_the_gate_without_the_accounts_is_not_said_as_the_secrets(self):
+        got = self.run_in_force([RESTARTING, {**READY, "accounts": None}])
+        self.assertIsInstance(got, selfprotect.InForceButNoWindowYet)
+        self.assertIn("no tiene las cuentas", got)
+        self.assertNotIn("secretos", got)
+
+    def test_the_secrets_are_said_as_the_secrets(self):
+        got = self.run_in_force([RESTARTING, IN_KERNEL_WAITING])
+        self.assertIn("secretos", got)
+
+
 class WithoutTheGuardian(_Replay):
     def test_it_says_that_the_guard_is_not_running(self):
         got = self.run_in_force([RESTARTING, IN_KERNEL_WAITING], guard=False)
