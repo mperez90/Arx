@@ -19,6 +19,8 @@ Uso:
   obstime.wall_of(m)                       # la hora de pared que corresponde hoy a esa marca (para reanclar)
   obstime.elapsed_for(m, wall_s, ends_loosening=...)   # lo que cuenta para decidir, con las dos medidas
   obstime.observe()                        # en cada vuelta del guardián: guarda, y dice cuánto se ha ido la pared
+  obstime.reading()                        # (época, segundos), siempre: para lo que no puede quedarse sin reloj
+  obstime.Own(kept)                        # lo mismo para quien guarda su propia base (el gate, la consola)
 
 Lo que se reancla con esto (los campos de pared se reescriben desde su marca en cada vuelta, idempotente): los
 vencimientos de los bloqueos y su plazo largo en el kernel, el freno, la reincidencia y lo visto de cada hallazgo (la
@@ -31,6 +33,7 @@ ahora no vale para medir nada.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import secrets
 import threading
@@ -72,6 +75,16 @@ def _load() -> dict:
     return d if isinstance(d, dict) else {}
 
 
+O_MAX = 1e11       # más de tres mil años: un número así en el fichero no es un tiempo observado
+
+
+def _seconds(x) -> float | None:
+    """Los segundos que dice un estado guardado, o None si no son unos segundos (texto, infinito, negativo)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    return float(x) if math.isfinite(x) and 0 <= x <= O_MAX else None
+
+
 def _state(boot: float, boot_id: str) -> dict:
     """La base de este arranque (observado = base + BOOTTIME). La fija el primero que mira tras arrancar."""
     c = _cache
@@ -81,8 +94,8 @@ def _state(boot: float, boot_id: str) -> dict:
         try:
             with config.locked("obstime"):
                 d = _load()
-                if d.get("boot") != boot_id or not isinstance(d.get("base"), (int, float)) or not d.get("epoch"):
-                    last = float(d.get("last_o") or 0.0) if d.get("epoch") else 0.0
+                if d.get("boot") != boot_id or _seconds(d.get("base")) is None or not d.get("epoch"):
+                    last = (_seconds(d.get("last_o")) or 0.0) if d.get("epoch") else 0.0
                     # revisión N11: desde el arranque del kernel la máquina ya estaba encendida (CLOCK_BOOTTIME empieza
                     # en 0 al arrancar): lo observado sigue desde lo guardado MÁS ese rato, no desde que mira Arx
                     d = {"epoch": d.get("epoch") or secrets.token_hex(6), "boot": boot_id, "base": last,
@@ -106,6 +119,46 @@ def now(boot: float | None = None, boot_id: str | None = None) -> tuple[str, flo
     if not st:
         return None
     return st["epoch"], st["base"] + boot
+
+
+def reading() -> tuple[str, float]:
+    """(época, segundos observados), siempre: como `now()` y, si el estado no se deja escribir, lo que se pueda leer de él;
+    sin nada guardado, el reloj de este arranque con una época que solo es suya (lo de otra época no se da por
+    cumplido)."""
+    _w, boot, boot_id = _readings()
+    n = now(boot, boot_id)
+    if n is not None:
+        return n
+    d = _load()
+    base = _seconds(d.get("base" if d.get("boot") == boot_id else "last_o"))
+    if d.get("epoch") and base is not None:
+        return str(d["epoch"]), base + boot
+    return "b" + boot_id, boot
+
+
+class Own:
+    """El tiempo observado de quien guarda su propia base: el gate, en su estado sellado, y la consola, en su fichero. Ni lee
+    ni escribe obstime.json, que es del guardián. `kept`: lo que guardó la vez anterior, {"e", "o", "b"} (la época, los segundos observados y el
+    CLOCK_BOOTTIME de ese momento). Sin él, o si no es suyo, una época nueva.
+
+    Si el reloj de arranque va por delante del guardado se cuenta la diferencia; si va por detrás, la máquina se reinició
+    y se cuenta lo que lleva encendida. Un arranque largo tras otro corto cuenta de menos, nunca de más."""
+
+    def __init__(self, kept=None):
+        boot = _readings()[1]
+        k = kept if isinstance(kept, dict) else {}
+        o, b = _seconds(k.get("o")), _seconds(k.get("b"))
+        if not isinstance(k.get("e"), str) or not k["e"] or o is None or b is None:
+            self.epoch, self.base = secrets.token_hex(6), 0.0
+        else:
+            self.epoch, self.base = k["e"][:32], o - b if boot >= b else o
+
+    def now(self) -> tuple[str, float]:
+        return self.epoch, self.base + _readings()[1]
+
+    def kept(self) -> dict:
+        boot = _readings()[1]
+        return {"e": self.epoch, "o": round(self.base + boot, 3), "b": round(boot, 3)}
 
 
 def mark(offset: float = 0.0) -> dict | None:
