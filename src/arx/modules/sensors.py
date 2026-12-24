@@ -3648,7 +3648,7 @@ def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
         rate = None
     cache[cg] = rate
     return rate
-_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo)
+_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo, cómo estaba el fichero)
 
 
 def _verified_exe(exe: str, now: float, pid: int | None = None, proc_root: str = "/proc") -> bool:
@@ -3656,15 +3656,17 @@ def _verified_exe(exe: str, now: float, pid: int | None = None, proc_root: str =
     from arx.modules import exeid
     if exeid.another(pid, exe, proc_root):
         return False
+    from arx.modules import fusefence, provenance
+    st = fusefence.safe_stat(exe)
+    sig = statsig.settling(st) if st else None
     hit = _verified_cache.get(exe)
-    if hit and now - hit[1] < 3600:
+    if hit and now - hit[1] < 3600 and hit[2] == sig:
         return hit[0]
-    from arx.modules import provenance
     try:
         ok = bool(provenance.verify_file(exe).get("verified"))
     except Exception:
         ok = False
-    _verified_cache[exe] = (ok, now)
+    _verified_cache[exe] = (ok, now, sig)
     return ok
 
 

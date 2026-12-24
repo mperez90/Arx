@@ -1,7 +1,6 @@
 """Los módulos que Python carga de sus directorios y que no puso un paquete (0.1.2): se dicen una vez, agrupados por
 instalación, y no lo que instaló un paquete ni el bytecode que Python guarda de sus fuentes."""
 import base64
-import contextlib
 import hashlib
 import importlib.util
 import json
@@ -38,9 +37,11 @@ class _Host(unittest.TestCase):
         self.put(self.std + "/json/__init__.py", self.std + "/os.py", pkg="libpython")
         self.put(self.dist + "/apt/__init__.py", self.dist + "/six.py", pkg="python3-apt")
         state = tempfile.mkdtemp(dir=self.root)
-        self.now = [time.time() + 3600]
+        self.now, self.runs = [None], []
         for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": state, "ARX_LOG_DIR": state}),
                   mock.patch.object(fsworker, "INPROC", True),
+                  mock.patch.object(pymods, "QUIET_S", 0.0),
+                  mock.patch.object(pymods.piprun, "runs", lambda: list(self.runs)),
                   mock.patch.object(pymods, "interpreters", lambda: {}),
                   mock.patch.object(pymods, "places", lambda _pythons: dict(self.where)),
                   mock.patch.object(pkgdb, "owners", lambda ps: {p: self.owner(p) for p in ps}),
@@ -77,9 +78,23 @@ class _Host(unittest.TestCase):
             if pkg:
                 self.packages[path] = pkg
 
-    def install(self, name, ver, d=None, **files):
+    def ran(self, exe="/usr/bin/pip3", born=1.0):
+        """Se vio correr ese instalador."""
+        self.runs.append([time.time(), exe, born])
+
+    def later(self):
+        """Pasó el rato en que aún puede estar instalando."""
+        self.runs.clear()
+        with open(pymods._store(), encoding="utf-8", newline="\n") as f:
+            saved = json.load(f)
+        with open(pymods._store(), "w", encoding="utf-8", newline="\n") as f:
+            json.dump({**saved, "runs": []}, f)
+
+    def install(self, name, ver, d=None, seen=True, **files):
         """Como pip: los ficheros, y su RECORD al final."""
         d = d or self.pip
+        if seen:
+            self.ran()
         rows = []
         for rel, code in (files or {f"{name}/__init__.py": f"v = {ver!r}\n", f"{name}/core.py": "y = 2\n"}).items():
             self.put(f"{d}/{rel}", code=code)
@@ -98,6 +113,7 @@ class _Host(unittest.TestCase):
         got = self.look()
         self.assertEqual([f["sev"] for f in got if f["sev"] != "info"], [])
         self.assertEqual(self.look(), [])
+        time.sleep(0.02)                                           # la fecha de un fichero va a saltos de unos milisegundos
 
 
 class WhatChanges(_Host):
@@ -240,6 +256,9 @@ class WhatPipInstalls(_Host):
     def test_while_it_installs(self):
         """Sin el RECORD, que se escribe al final, todavía no se juzga; y no se espera para siempre."""
         self.sealed()
+        quiet = mock.patch.object(pymods, "QUIET_S", 60.0)
+        quiet.start()
+        self.addCleanup(quiet.stop)
         self.put(self.pip + "/flask/__init__.py")
         self.now[0] = time.time() + 5
         self.assertEqual(self.look(), [])
@@ -260,6 +279,110 @@ class WhatPipInstalls(_Host):
         self.assertEqual([f["sev"] for f in got], ["high"])
         self.assertIn("flask==3.0@", self.accepted[0])
         self.assertEqual([r["kind"] for r in self.records], ["adopted_while_maturing"])
+        self.later()
+        self.install("click", "8.1", seen=False)
+        self.assertEqual([f["sev"] for f in self.look(maturing=True)], ["high", "high"], "no se vio a pip")
+        self.assertEqual(len(self.accepted), 1)
+
+    def test_that_pip_ran_is_seen_not_read(self):
+        """El RECORD lo puede escribir quien pone los ficheros."""
+        self.sealed()
+        self.install("flask", "3.0", seen=False)
+        got = self.look()
+        self.assertEqual([f["sev"] for f in got], ["high"])
+        self.assertIn(f"paquetes de Python en {self.pip} que dicen que los instaló pip, y Arx no lo vio correr: flask 3.0",
+                      got[0]["detail"])
+        self.accept(pymods.SET, got[0]["item"])
+        self.assertEqual(self.look(), [])
+        self.install("click", "8.1")
+        self.install("jinja2", "3.1")
+        self.assertEqual([(f["sev"], ": click 8.1, jinja2 3.1" in f["detail"]) for f in self.look()], [("med", True)])
+
+    def test_when_it_ran(self):
+        for at, sev in ((-5, "med"), (-1700, "med"), (-2000, "high"), (30, "high")):
+            with self.subTest(at):
+                self.setUp()
+                self.sealed()
+                self.runs.append([time.time() + at, "/usr/bin/pip3", 1.0])
+                self.install("flask", "3.0", seen=False)
+                self.assertEqual([f["sev"] for f in self.look()], [sev])
+
+    def test_which_installer(self):
+        """El de un paquete, el que ya estaba, o el que puso una instalación que se vio."""
+        self.sealed()
+        mine = self.root + "/bin/pip"
+        self.put(mine, code="# otro\n")
+        self.ran(mine, os.stat(mine).st_ctime)
+        self.install("flask", "1", seen=False)
+        self.assertEqual([f["sev"] for f in self.look()], ["high"], "un fichero cualquiera que se llama pip")
+        self.packages[mine] = "python3-pip"
+        self.install("flask", "2", seen=False)
+        self.assertEqual(sorted(f["sev"] for f in self.look()), ["high", "med"])
+        self.touched.add(mine)
+        self.install("flask", "3", seen=False)
+        self.assertEqual(self.look()[-1]["sev"], "high", "de un paquete, y cambiado")
+
+    def test_an_installer_that_pip_updated(self):
+        self.sealed()
+        self.ran()
+        self.install("pip", "25.0", seen=False, **{"pip/__init__.py": "v = 25\n", "../../../bin/pip": "# pip 25\n"})
+        self.assertEqual([f["sev"] for f in self.look()], ["med"])
+        self.runs.clear()
+        exe = os.path.normpath(self.pip + "/../../../bin/pip")
+        self.ran(exe, os.stat(exe).st_ctime)
+        self.install("flask", "3.0", seen=False)
+        self.assertEqual([f["sev"] for f in self.look()], ["med", "med"])
+        self.put(exe, code="# otra cosa\n")
+        self.later()
+        self.ran(exe, os.stat(exe).st_ctime)
+        self.install("click", "8.1", seen=False)
+        self.assertEqual([f["sev"] for f in self.look()], ["med", "med", "high"], "no es como lo dejó pip")
+
+    def test_the_same_content_is_not_a_change(self):
+        """Cambiar el dueño o los permisos de todo, o volver a copiarlo, no cambia lo que se carga."""
+        self.install("flask", "3.0", seen=False)
+        self.put(self.pip + "/mio.py", self.pip + "/grande/a.py")
+        self.sealed()
+        self.assertFalse(self.half)
+
+        def again():
+            for at, _dirs, files in os.walk(self.pip):
+                for name in files:
+                    shutil.copy(f"{at}/{name}", self.root + "/copia")
+                    os.replace(self.root + "/copia", f"{at}/{name}")
+        again()
+        self.assertEqual(self.look(), [])
+        self.install("click", "8.1")
+        self.put(self.pip + "/otro.py")
+        got = self.look()
+        self.assertEqual(sorted(f["sev"] for f in got), ["high", "med"])
+        again()
+        self.assertEqual(sorted(f["item"] for f in self.look()), sorted(f["item"] for f in got), "sigue sin aceptarse")
+        for f in got:
+            self.accept(pymods.SET, f["item"])
+        self.assertEqual(self.look(), [])
+        self.put(self.pip + "/nuevo.py")
+        self.accept(pymods.SET, self.look()[0]["item"])
+        again()
+        self.assertEqual(self.look(), [], "lo que había y lo que se aceptó, cada cosa por su lado")
+        self.put(self.pip + "/mio.py", code="x = 'otra'\n")
+        self.assertEqual([f["sev"] for f in self.look()], ["high"])
+        self.assertIn("mio.py", self.look()[0]["detail"])
+
+    def test_what_was_installed_while_it_was_being_learned(self):
+        self.put(self.pip + "/mio.py")
+        with mock.patch.object(pymods, "_learn", lambda d, tree, sums, began, done, until: done):
+            self.look()
+            self.assertTrue(self.half)
+        time.sleep(0.02)
+        self.install("flask", "3.0", seen=False)
+        self.put(self.pip + "/mio.py", code="x = 2\n")
+        got = self.look()
+        self.assertFalse(self.half)
+        self.assertEqual([f["sev"] for f in got], ["high", "high"])
+        os.utime(self.pip + "/mio.py")
+        os.utime(self.pip + "/flask/core.py")
+        self.assertEqual(sorted({f["sev"] for f in self.look()}), ["high"])
 
     def test_many_are_said_in_parts(self):
         self.sealed()
@@ -295,37 +418,51 @@ class TheBytecode(_Host):
 
     def test_of_a_python_that_is_not_known(self):
         self.sealed()
-        self.kept(self.dist + "/six.py")
+        at = self.kept(self.dist + "/six.py")
         with mock.patch.object(pycache, "_CODE", ()):
             got = self.look()
-        self.assertEqual([f["sev"] for f in got], ["low"])
-        self.assertIn("que Arx no puede comparar con su fuente", got[0]["detail"])
-        self.accept(pymods.SET, got[0]["item"])
-        self.kept(self.std + "/os.py")
-        self.tx["libpython"] = {"t0": 1}                           # lo escribió la instalación del paquete de su fuente
-        with mock.patch.object(pycache, "_CODE", ()):
+            self.assertEqual([f["sev"] for f in got], ["med"])
+            self.assertIn(f"bytecode de Python guardado que Arx no puede comparar con su fuente: {at}", got[0]["detail"])
+            self.accept(pymods.SET, got[0]["item"])
+            os.utime(at)
+            self.assertEqual(self.look(), [], "el mismo")
+            with open(at, "ab") as f:
+                f.write(b"mas")
+            self.assertEqual([f["sev"] for f in self.look()], ["med"], "y otro, se vuelve a decir")
+            os.unlink(at)
+            self.kept(self.std + "/os.py")
+            self.tx["libpython"] = {"t0": 1}                       # lo escribió la instalación del paquete de su fuente
             self.assertEqual(self.look(), [])
+            self.packages[at] = "python3-apt"                      # el de un paquete, y no como lo dejó
+            self.kept(self.dist + "/six.py")
+            self.touched.add(at)
+            self.assertEqual([f["sev"] for f in self.look()], ["high"])
 
-    def test_of_another_python_of_this_server(self):
-        """Lo compila él, sin ejecutarlo."""
-        source, cache = b"import os\nK = {'a', ('b', 2)}\n", None
-        by = fsworker._Compiler(sys.executable, b"\x01\x02\r\n")
-        self.addCleanup(by.close)
-        code = by.compile(source, 0)
-        cache = b"\x01\x02\r\n" + bytes(12) + code
-        same = lambda src, data=cache, name="a.cpython-399.pyc", **kw: pycache.compiled_from(src, data, name, **kw)  # noqa: E731
-        with mock.patch.object(pycache, "known", lambda _c: True), \
-                mock.patch.object(pycache, "_CODE", ((0, 9999, 5, "ooooo-oonoo"),)) if sys.version_info >= (3, 11) else \
-                contextlib.nullcontext():
-            self.assertIs(same(source, by=by), True)
-            self.assertIs(same(source + b"x = 1\n", by=by), False)
-            self.assertIs(same(b"print 'no'\n", by=by), False)
-            self.assertIsNone(same(source))
-            self.assertIsNone(same(source, by=mock.Mock(magic=b"otra")))
-            self.assertIs(same(source, by=by), True, "sigue contestando")
-            by.close()
-            self.assertIs(same(source, by=by), False)
-        self.assertEqual(pycache.level("a.cpython-313.opt-2.pyc"), 2)
+    def test_of_another_version_with_what_was_installed(self):
+        """Se dice con la instalación, o con el fichero, de los que es."""
+        self.sealed()
+        self.install("flask", "3.0")
+        self.put(self.pip + "/suelto.py")
+        for rel in ("/flask/core.py", "/flask/__init__.py", "/suelto.py"):
+            self.kept(self.pip + rel)
+        with mock.patch.object(pycache, "_CODE", ()):
+            got = {f["sev"]: f for f in self.look()}
+            self.assertEqual(sorted(got), ["high", "med"])
+            self.assertIn("2 de sus ficheros compilados (.pyc) son de otra versión de Python", got["med"]["why"])
+            self.assertIn("1 de sus ficheros compilados (.pyc) son de otra versión de Python", got["high"]["why"])
+            for f in got.values():
+                self.accept(pymods.SET, f["item"])
+            for at, _dirs, files in os.walk(self.pip):
+                for name in files:
+                    os.utime(f"{at}/{name}")
+            self.assertEqual(self.look(), [])
+            for rel in ("/flask/core.py", "/flask/__init__.py"):       # la misma instalación, con otro bytecode
+                os.utime(self.pip + rel)
+            with open(pycache_of(self.pip + "/flask/core.py"), "ab") as f:
+                f.write(b"mas")
+            got = self.look()
+            self.assertEqual([f["sev"] for f in got], ["med"])
+            self.assertIn("flask/__pycache__/core", got[0]["detail"])
 
     def test_the_worker_says_the_same(self):
         at, src = self.kept(self.dist + "/six.py"), self.dist + "/six.py"
@@ -333,16 +470,15 @@ class TheBytecode(_Host):
         shutil.copy(at, other)
         self.put(self.dist + "/apt.py", code="z = 9\n")
         pairs = [[at, src], [other, self.dist + "/apt.py"], [at, self.root + "/no"]]
-        magic = importlib.util.MAGIC_NUMBER.hex()
-        here = fsworker.kept(pairs, None, magic, 9.0)
+        here = fsworker.kept(pairs, 9.0)
         self.assertEqual([k[0] for k in here], [True, False, None])
         self.assertEqual(here[0][1][1], os.stat(at).st_ino)
         with mock.patch.object(fsworker, "INPROC", False), mock.patch.dict(os.environ, {"ARX_FSWORKER": "1"}):
-            self.assertEqual(fsworker.kept(pairs, None, magic, 9.0), here)
+            self.assertEqual(fsworker.kept(pairs, 9.0), here)
             self.assertEqual(fsworker.tree(self.dist), (lambda: fsworker._tree(self.dist, None, 99))())
-        self.assertEqual(len(fsworker.kept(pairs, None, magic, 0.0)), 1, "siempre uno, para acabar algún día")
+        self.assertEqual(len(fsworker.kept(pairs, 0.0)), 1, "siempre uno, para acabar algún día")
         with mock.patch.object(fsworker, "KEPT_SOURCE", 2):
-            self.assertIsNone(fsworker.kept(pairs[:1], None, magic, 9.0)[0][0])
+            self.assertIsNone(fsworker.kept(pairs[:1], 9.0)[0][0])
 
 
 class TheTree(_Host):
@@ -372,50 +508,92 @@ class TheTree(_Host):
 
 
 class WhereItLooks(_Host):
-    def test_the_real_ones_of_this_python(self):
-        said = pymods._ask(sys.executable)
-        self.assertEqual(said["magic"], importlib.util.MAGIC_NUMBER.hex())
-        self.assertIn(os.path.dirname(os.path.realpath(json.__file__)), {os.path.join(os.path.realpath(p), "json")
-                                                                         for p in said["path"]})
-        self.assertTrue(set(said["site"]) <= set(said["path"]))
-        with mock.patch.object(pymods.runcmd, "run", return_value=mock.Mock(stdout="nada")):
-            self.assertIsNone(pymods._ask(sys.executable))
-
-    def test_only_a_python_of_a_package_is_asked(self):
-        from arx.modules import procid
+    def test_the_pythons_of_the_system(self):
+        """Los que hay en los directorios de órdenes, los pusiera quien los pusiera, y sin ejecutar ninguno."""
         exe = self.root + "/usr/bin/python3.13"
-        self.put(exe, pkg="python3.13")
+        self.put(exe, self.root + "/usr/bin/python3.14t", self.root + "/usr/bin/python3-config",
+                 self.root + "/usr/bin/python3.9-dbg", self.root + "/opt/py/bin/python3.12")
         os.symlink("python3.13", self.root + "/usr/bin/python3")
-        self.put(self.root + "/usr/bin/python3-config", self.root + "/usr/bin/python3.9-dbg")
-        asked = []
-        with mock.patch.object(pymods, "_WHERE", (self.root + "/usr/bin/",)), \
-                mock.patch.object(procid, "trusted_file", lambda p: p), \
-                mock.patch.object(pymods, "_ask", lambda p: asked.append(p) or {"path": ["/a"], "site": [], "magic": "aa"}):
+        os.symlink("../../opt/py/bin/python3.12", self.root + "/usr/bin/python3.12")
+        with mock.patch.object(pymods, "_WHERE", (self.root + "/usr/bin/",)):
             got = REAL_INTERPRETERS()
-            self.assertEqual((list(got), got[exe]["path"], asked), ([exe], ["/a"], [exe]))
-            self.assertEqual(got[exe]["steers"], sorted([exe + "._pth", self.root + "/usr/bin/python3._pth",
-                                                         self.root + "/usr/bin/pyvenv.cfg", self.root + "/usr/pyvenv.cfg"]))
-            REAL_INTERPRETERS()
-            self.assertEqual(asked, [exe], "no cambió: no se le pregunta otra vez")
-            self.put(self.root + "/usr/bin/pyvenv.cfg")            # le cambia dónde busca: no se lanza
-            self.assertEqual((REAL_INTERPRETERS()[exe]["path"], asked), ([], [exe]))
-            os.unlink(self.root + "/usr/bin/pyvenv.cfg")
-            self.assertEqual((REAL_INTERPRETERS()[exe]["path"], len(asked)), (["/a"], 2))
-            self.touched.add(exe)
-            self.put(exe, code="otro")
-            self.assertEqual((REAL_INTERPRETERS()[exe]["path"], len(asked)), ([], 2))
+        self.assertEqual(got, {exe: [self.root + "/usr/bin/python3", exe],
+                               self.root + "/usr/bin/python3.14t": [self.root + "/usr/bin/python3.14t"],
+                               self.root + "/opt/py/bin/python3.12": [self.root + "/usr/bin/python3.12"]})
+        with open(pymods.__file__, encoding="utf-8", newline="\n") as f:
+            code = f.read()
+        for way in ("runcmd", "subprocess", "os.system", "Popen", "os.exec", "posix_spawn"):
+            self.assertNotIn(way, code)
+
+    def test_what_changes_where_it_looks(self):
+        """pyvenv.cfg y ._pth, leídos como texto."""
+        at = self.root + "/opt/v"
+        exe = at + "/bin/python3"                                  # una copia, sin la versión en el nombre
+        self.put(exe)
+        dirs, steers = pymods.search(exe, [], 0)
+        self.assertIn(at + "/lib/python3*/site-packages", dirs)
+        self.assertIn(at + "/bin/pyvenv.cfg", steers)
+        self.assertIn(at + "/pyvenv.cfg", steers)
+        self.put(at + "/pyvenv.cfg", code=f"Home = {self.root}/py/bin\nversion_info = 3.12.4.final.0\n")
+        dirs, _steers = pymods.search(exe, [], 0)
+        for d in (at + "/lib/python3.12/site-packages", self.root + "/py/lib/python3.12",
+                  self.root + "/py/lib/python3.12/lib-dynload", self.root + "/py/lib64/python312.zip",
+                  at + "/bin/lib/python3.12", "/usr/local/lib/python3.12/dist-packages"):
+            self.assertIn(d, dirs)
+        self.assertNotIn(at + "/lib/python3*", dirs)
+        self.put(exe + "._pth", code="# nota\nlib.zip\nimport site\n/srv/mas\n")
+        dirs, _steers = pymods.search(exe, [], 0)
+        self.assertEqual(dirs[:2], [at + "/bin/lib.zip", "/srv/mas"])
+        dirs, _steers = pymods.search("/usr/bin/python3.13t", [], 0)
+        for d in ("/usr/lib/python313t.zip", "/usr/lib64/python3.13t/site-packages"):
+            self.assertIn(d, dirs)
 
     def test_the_places_of_each(self):
         venv = self.root + "/opt/app/venv"
         site = venv + "/lib/python3.13/site-packages"
-        self.put(site + "/m.py", self.root + "/opt/linked/n.py")
-        self.put(self.pip + "/x.pth", code=f"# nota\nimport sys\n{self.root}/opt/linked\nno/esta\n")
-        pythons = {"/usr/bin/python3.13": {"path": [self.std, self.pip], "site": [self.pip], "magic": "", "steers": []}}
+        self.put(site + "/m.py", self.root + "/opt/linked/n.py", self.root + "/py/lib/python3.12/site-packages/z.py")
+        self.put(site + "/x.pth", code=f"# nota\nimport sys\n{self.root}/opt/linked\nno/esta\n")
+        pythons = {self.root + "/py/bin/python3": []}
         with mock.patch.object(pymods, "_running", lambda: {("/usr/bin/python3.13", venv + "/bin/python", 0)}):
             got = REAL_PLACES(pythons)
-        self.assertEqual({p: k for p, k in got.items() if p.startswith(self.root)},
-                         {self.std: "system", self.pip: "system", site: "program", venv + "/lib/python3.13": "program",
-                          self.root + "/opt/linked": "program"})
+        there = {p: k for p, k in got.items() if p.startswith(self.root) and os.path.exists(p)}
+        self.assertEqual(there, {self.root + "/py/lib/python3.12": "system", site: "program",
+                                 self.root + "/py/lib/python3.12/site-packages": "system",
+                                 venv + "/lib/python3.13": "program", self.root + "/opt/linked": "program"})
+        for p, kind in ((venv + "/pyvenv.cfg", "program"), (venv + "/lib/python3.13/dist-packages", "program"),
+                        ("/usr/lib/python313.zip", "program"), (self.root + "/py/bin/python3._pth", "system")):
+            self.assertEqual(got.get(p), kind, "aunque aún no exista")
+
+    def test_the_ones_of_root_first(self):
+        """Con más sitios de los que caben, los que faltan son de otras cuentas, y se dice."""
+        mine, other = self.root + "/z/bin/python3.13", self.root + "/a/bin/python3.13"
+        with mock.patch.object(pymods, "_running", lambda: {(other, None, 33), (mine, None, 0)}):
+            REAL_PLACES({})
+            self.assertFalse(pymods._state["crowded"])
+            with mock.patch.object(pymods, "DIRS_MAX", 8):
+                got = REAL_PLACES({})
+            self.assertTrue(pymods._state["crowded"])
+            self.assertIn(self.root + "/z/lib/python3.13", got)
+            self.assertNotIn(self.root + "/a/lib/python3.13", got)
+            site = self.root + "/z/lib/python3.13/site-packages"
+            self.put(site + "/x.pth", code="".join(f"no/{i}\n" for i in range(pymods.DIRS_MAX + 1)))
+            REAL_PLACES({})
+            self.assertTrue(pymods._state["crowded"], "un .pth con demasiadas líneas")
+
+    def test_a_program_that_is_gone(self):
+        self.sealed()
+        venv = self.root + "/opt/venv/lib/python3.13"
+        self.put(venv + "/site-packages/m.py")
+        self.where[venv + "/site-packages"] = "program"
+        self.look()
+        del self.where[venv + "/site-packages"]
+        self.look()
+        self.assertIn(venv + "/site-packages", json.load(open(pymods._store()))["dirs"])
+        shutil.rmtree(self.root + "/opt/venv")
+        self.look()
+        saved = json.load(open(pymods._store()))
+        self.assertNotIn(venv + "/site-packages", saved["dirs"])
+        self.assertNotIn(venv + "/site-packages", saved["taken"])
 
     def test_a_program_that_appears_is_normal_and_then_what_changes_is_told(self):
         self.sealed()
@@ -468,6 +646,8 @@ class HowItGoes(_Host):
         with mock.patch.object(pymods, "FILES_MAX", 1):
             got = self.look()
         self.assertEqual({(f["sev"], f["item"].split("|")[0]) for f in got}, {("low", "crowd")})
+        with mock.patch.dict(pymods._state, crowded=True):
+            self.assertEqual([(f["sev"], f["item"]) for f in self.look()], [("low", "crowd|dirs")])
         self.put(self.pip + "/paq/a.py", self.pip + "/paq/b.py")
         with mock.patch.object(pymods, "ENTRY_MAX", 1):
             got = self.look()
@@ -518,6 +698,10 @@ class HowItGoes(_Host):
         self.assertIn("python_module_new", __import__("arx.kinds", fromlist=["x"]).FINDING_KINDS)
         with open(baseline.__file__, encoding="utf-8", newline="\n") as f:
             self.assertIn('"python_modules"', f.read())
+
+
+def pycache_of(source):
+    return importlib.util.cache_from_source(source)
 
 
 REAL_INTERPRETERS, REAL_PLACES = pymods.interpreters, pymods.places

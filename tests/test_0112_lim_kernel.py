@@ -763,6 +763,21 @@ class NestedAndFull(unittest.TestCase):
         self.assertIn("lineage.containers", f["target"]["missing"])
         self.assertEqual(f["target"]["full"], {"ctrs_full": 3})
         self.assertIn("contenedores 3", f["detail"])
+        self.assertNotIn("guion", f["detail"])
+        st["lineage_counters"] = {"scripts_full": 7}
+        kcover._state["shield_at"] = 0.0
+        with mock.patch.object(selfprotect, "ask_gate", return_value=st):
+            (f,) = kcover.shield_health(1e9)
+        self.assertIn("procesos de los que el núcleo no pudo apuntar su guion (mapa lleno): 7", f["detail"])
+        self.assertNotIn("retención 0", f["detail"])
+
+    def test_the_counters_of_the_lineage(self):
+        lin = kshield.Lineage.__new__(kshield.Lineage)
+        lin.lcnt_fd = 3
+        with mock.patch.object(b, "_elem", lambda *_a: struct.pack("<Q", 2)):
+            self.assertEqual(lin.counters(), dict.fromkeys(kshield.LCNT, 2))
+            lin.scripts = mock.Mock(lost=lambda: 5)
+            self.assertEqual(lin.counters()["scripts_full"], 5)
 
 
 class Pinned(unittest.TestCase):

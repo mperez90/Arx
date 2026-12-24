@@ -380,59 +380,22 @@ def _tree(top: str, only: str | None, limit: int, caches: bool = True) -> dict |
     return out if only else {name: "".join(sorted(marks)) for name, marks in out.items()}
 
 
-class _Compiler:
-    """Otro Python de este servidor, que compila lo que se le da y devuelve su marshal. No lo ejecuta."""
-    CODE = ("import marshal, sys\nr, w = sys.stdin.buffer, sys.stdout.buffer\nwhile len(h := r.read(5)) == 5:\n"
-            "    s = r.read(int.from_bytes(h[:4], 'big'))\n    try:\n        b = marshal.dumps(compile(s, 'x', 'exec', "
-            "dont_inherit=True, optimize=h[4]))\n    except Exception:\n        b = b''\n"
-            "    w.write(len(b).to_bytes(4, 'big') + b)\n    w.flush()\n")
-
-    def __init__(self, exe: str, magic: bytes):
-        self.magic = magic
-        self.p = subprocess.Popen([exe, "-I", "-S", "-W", "ignore", "-c", self.CODE], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}, cwd="/")
-
-    def compile(self, source: bytes, optimize: int) -> bytes | None:
-        """None si no compila (o si ese Python ya no contesta)."""
-        try:
-            self.p.stdin.write(len(source).to_bytes(4, "big") + bytes([optimize]) + source)
-            self.p.stdin.flush()
-            n = int.from_bytes(self.p.stdout.read(4), "big")
-            got = self.p.stdout.read(n)
-        except (OSError, ValueError):
-            return None
-        return got if n and len(got) == n else None
-
-    def close(self) -> None:
-        for act in (self.p.stdin.close, self.p.kill, self.p.wait, self.p.stdout.close):
-            try:
-                act()
-            except (OSError, ValueError):
-                pass
-
-
-def _kept(pairs: list, exe: str | None, magic: str, seconds: float) -> list:
-    """De cada [bytecode, su fuente]: [si es lo que sale de compilarla (None, no se sabe), la firma de lo que se leyó]. `exe`:
-    el Python que los hizo, si no es este, y con qué empiezan los suyos. Los que no dio tiempo, no están."""
+def _kept(pairs: list, seconds: float) -> list:
+    """De cada [bytecode, su fuente]: [si es lo que sale de compilarla (None, no se sabe), la firma de lo que se leyó]. Los
+    que no dio tiempo, no están."""
     from arx.modules import pycache
-    out, until, by = [], time.monotonic() + seconds, None
-    try:
-        for cache, source in pairs:
-            if out and time.monotonic() > until:
-                break
-            got, data = _do({"op": "read", "path": cache, "limit": KEPT_CACHE + 1})
-            src, code = _do({"op": "read", "path": source, "limit": KEPT_SOURCE + 1})
-            _beat()
-            if exe and by is None:
-                by = _Compiler(exe, bytes.fromhex(magic))
-            is_it = pycache.compiled_from(code, data, os.path.basename(cache), by=by) if got and src and \
-                len(data) <= KEPT_CACHE and len(code) <= KEPT_SOURCE else None
-            st = got["st"] if got else None
-            out.append([is_it, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None])
-            _beat()
-    finally:
-        if by is not None:
-            by.close()
+    out, until = [], time.monotonic() + seconds
+    for cache, source in pairs:
+        if out and time.monotonic() > until:
+            break
+        got, data = _do({"op": "read", "path": cache, "limit": KEPT_CACHE + 1})
+        src, code = _do({"op": "read", "path": source, "limit": KEPT_SOURCE + 1})
+        _beat()
+        is_it = pycache.compiled_from(code, data, os.path.basename(cache)) if got and src and \
+            len(data) <= KEPT_CACHE and len(code) <= KEPT_SOURCE else None
+        st = got["st"] if got else None
+        out.append([is_it, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None])
+        _beat()
     return out
 
 
@@ -511,8 +474,7 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
     if op == "tree":
         return {"tree": _tree(path, req.get("only"), int(req.get("limit") or 0))}, b""
     if op == "kept":
-        return {"kept": _kept(req.get("pairs") or [], req.get("exe"), str(req.get("magic") or ""),
-                              float(req.get("seconds") or 0.0))}, b""
+        return {"kept": _kept(req.get("pairs") or [], float(req.get("seconds") or 0.0))}, b""
     if op == "fqdn":
         import socket
         return {"fqdn": socket.getfqdn(path or "")}, b""
@@ -909,8 +871,8 @@ def tree(path: str, only: str | None = None, limit: int = 100_000) -> dict | boo
     return (got[0] or {}).get("tree") if got and got[0] else None
 
 
-def kept(pairs: list, exe: str | None = None, magic: str = "", seconds: float = WALK_S) -> list | None:
+def kept(pairs: list, seconds: float = WALK_S) -> list | None:
     """Si cada bytecode guardado es el de su fuente (ver _kept): los que dio tiempo, en orden. None si no se sabe de ninguno."""
-    got = call({"op": "kept", "path": pairs[0][0], "pairs": pairs, "exe": exe, "magic": magic, "seconds": seconds},
-               deadline_s=DEADLINE_S * 2) if pairs else None
+    got = call({"op": "kept", "path": pairs[0][0], "pairs": pairs, "seconds": seconds}, deadline_s=DEADLINE_S * 2) \
+        if pairs else None
     return (got[0] or {}).get("kept") if got and got[0] else None

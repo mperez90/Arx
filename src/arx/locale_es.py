@@ -9781,6 +9781,8 @@ ES = {
         "Arx corre dentro de un contenedor con su propio espacio de pids: los pids del núcleo no son los que ve, así que los escapes y la retención quedan para el barrido",
     "the host's root could not be read: escapes are left to the sweep":
         "la raíz del host no se pudo leer: los escapes quedan para el barrido",
+    "processes whose script the kernel could not note (map full): {n}":
+        "procesos de los que el núcleo no pudo apuntar su guion (mapa lleno): {n}",
     "kernel marks that did not fit (map full): holds {h}, containers {c}":
         "marcas del núcleo que no cupieron (mapa lleno): retención {h}, contenedores {c}",
     "could not pin the lineage in bpffs ({p}): a restart of the gate starts it afresh":
@@ -10068,12 +10070,23 @@ ES = {
     "for who writes it":
         "Python lo carga en lugar de la fuente si su fecha casa. Bórralo y Python lo escribe otra vez; si vuelve a salir, busca "
         "quién lo escribe",
-    "in {dir} there is saved Python bytecode ({n}) that Arx cannot compare with its source":
-        "en {dir} hay bytecode de Python guardado ({n}) que Arx no puede comparar con su fuente",
-    "it is of a Python that no package of this server installed, or too big. Arx does not take it as good; if that Python is "
-    "yours, accept it (arx accept)":
-        "es de un Python que no instaló ningún paquete de este servidor, o demasiado grande. Arx no lo da por bueno; si ese "
-        "Python es tuyo, acéptalo (arx accept)",
+    "new saved Python bytecode that Arx cannot compare with its source: {names}":
+        "nuevo bytecode de Python guardado que Arx no puede comparar con su fuente: {names}",
+    "its source did not change, and it is of another version of Python than the one Arx runs on, or too big. Python loads it "
+    "instead of the source if its date matches. Delete it and Python writes it again; if it was you, accept it (arx accept)":
+        "su fuente no cambió, y es de otra versión de Python que la que usa Arx, o demasiado grande. Python lo carga en lugar "
+        "de la fuente si su fecha casa. Bórralo y Python lo escribe otra vez; si fuiste tú, acéptalo (arx accept)",
+    "{n} of its compiled files (.pyc) are of another version of Python, and Arx cannot compare them with their source":
+        "{n} de sus ficheros compilados (.pyc) son de otra versión de Python, y Arx no puede compararlos con su fuente",
+    "Python packages in {dir} that say pip installed them, and Arx did not see it run: {names}":
+        "paquetes de Python en {dir} que dicen que los instaló pip, y Arx no lo vio correr: {names}",
+    "they match the list next to them (RECORD), but whoever puts files there can write that list too. Python programs of this "
+    "server load from there, also the ones of root. If it was you, accept it (arx accept)":
+        "casan con la lista que tienen al lado (RECORD), pero quien ponga ficheros ahí también puede escribir esa lista. De "
+        "ahí cargan los programas de Python de este servidor, también los de root. Si fuiste tú, acéptalo (arx accept)",
+    "the Pythons that are running load from more directories than Arx compares ({n})":
+        "los Python que están corriendo cargan de más directorios de los que Arx compara ({n})",
+    "what changes in the rest is not told": "lo que cambie en los demás no se dice",
     "{dir} has more Python files than Arx compares ({n})": "{dir} tiene más ficheros de Python de los que Arx compara ({n})",
     "what changes in it is not told": "lo que cambie en él no se dice",
     "Python code that no package installed was already there, and Arx takes it as normal: {names}":

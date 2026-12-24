@@ -577,7 +577,7 @@ def _command(comm: str, key: str) -> str | None:
 
 def _lib_dirs(exe: str, argv0: str | None, uid) -> list[str]:
     """Dónde tiene ese Python su biblioteca estándar y los paquetes instalados (con `python3*` si no se sabe la versión)."""
-    m = re.search(r"([0-9]+\.[0-9]+)$", os.path.basename(exe))
+    m = re.search(r"([0-9]+\.[0-9]+t?)$", os.path.basename(exe))
     py = f"python{m.group(1) if m else '3*'}"
     dirs = ["/usr/lib/python3/dist-packages"]
     prefixes = {"/usr", "/usr/local"} | {os.path.dirname(os.path.dirname(p)) for p in (exe, argv0) if p}

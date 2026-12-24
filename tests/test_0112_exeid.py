@@ -179,6 +179,26 @@ class WhatAProcessRuns(_Procs):
         self.assertIn(self.path, got["reason"])
         self.assertIn("no es el fichero", got["reason"])
 
+    def test_what_was_verified_is_the_file_that_was_there(self):
+        """Lo dicho de una ruta vale mientras el fichero sea ese."""
+        from arx.modules import sensors
+        self.runs[7], asked = (self.path, self.path), []
+        ok = [True]
+        with mock.patch.object(provenance, "verify_file", lambda p, deep=False: asked.append(p) or {"verified": ok[0]}), \
+                mock.patch.object(sensors, "_verified_cache", {}):
+            self.assertTrue(sensors._verified_exe(self.path, 10.0, 7))
+            self.assertTrue(sensors._verified_exe(self.path, 20.0, 7))
+            self.assertEqual(len(asked), 1)
+            ok[0] = False
+            self.file("usr/bin/prog", "z" * 100)
+            self.assertFalse(sensors._verified_exe(self.path, 30.0, 7))
+            self.assertFalse(sensors._verified_exe(self.path, 40.0, 7))
+            self.assertEqual(len(asked), 2)
+            ok[0] = True
+            self.assertTrue(sensors._verified_exe(self.path, 40.0 + 3600, 7), "y cada hora, otra vez")
+            self.runs[7] = (self.path, self.file("otro", "y"))
+            self.assertFalse(sensors._verified_exe(self.path, 40.0 + 3601, 7), "corre otro fichero")
+
 
 class TheOneOfAnImage(_Procs):
     """El de la imagen de un contenedor del sistema: en el overlay de su raíz, y no en la capa donde se escribe."""

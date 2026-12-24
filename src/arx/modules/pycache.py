@@ -134,23 +134,18 @@ def level(name: str) -> int:
     return int(got[1]) if got else 0
 
 
-def compiled_from(source: bytes, cache: bytes, name: str, mark: str | None = None, by=None) -> bool | None:
+def compiled_from(source: bytes, cache: bytes, name: str, mark: str | None = None) -> bool | None:
     """¿`cache` (un .pyc entero, que se llama `name`) es lo que sale de compilar `source`? `mark`: su resumen, si ya se
-    tiene. `by`: quien compila con su versión (`magic` y `compile`), si no es la de este Python. None: no se puede saber (es
-    de otro Python que no está, o de uno que no se conoce); no es un sí."""
-    ours = cache[:4] == importlib.util.MAGIC_NUMBER
-    if not known(cache) or not (ours or by is not None and cache[:4] == by.magic):
+    tiene. None: no se puede saber (es de otra versión de Python que la que corre Arx, o de una que no se conoce)."""
+    if not known(cache) or cache[:4] != importlib.util.MAGIC_NUMBER:
         return None
     got = mark or digest(cache)
     if got is None:
         return False
     try:
-        if ours:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                code = marshal.dumps(compile(source, "x", "exec", dont_inherit=True, optimize=level(name)))
-        else:
-            code = by.compile(source, level(name))
-        return code is not None and got == digest(cache[:HEAD] + code)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            code = marshal.dumps(compile(source, "x", "exec", dont_inherit=True, optimize=level(name)))
+        return got == digest(cache[:HEAD] + code)
     except _ERRORS:
         return False

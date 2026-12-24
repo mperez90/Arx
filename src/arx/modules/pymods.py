@@ -3,13 +3,16 @@
 Un fichero en un directorio donde Python busca (`sys.path`) corre dentro de cada programa de Python que lo importe, también
 en los de root. Aquí se compara lo que hay con lo que había al sellar la base:
 
-  · Dónde: lo que dice cada Python instalado por un paquete (preguntado con `-I -S`, que no ejecuta nada de esos
-    directorios), los directorios que añaden sus `.pth`, y los de los Python que están corriendo para root o para un servicio
-    (entornos virtuales, conda, el directorio de su cuenta).
+  · Dónde: lo que recorre cada Python del sistema según dónde está y su versión (la biblioteca estándar, su zip, los
+    directorios de paquetes y el de la cuenta de root), lo que dicen su `pyvenv.cfg`, su `._pth` y los `.pth`, y lo mismo
+    de los Python que están corriendo para root o para un servicio (entornos virtuales, conda). Se deduce leyendo: no se
+    ejecuta ninguno. test_0112_donde_busca_python lo compara con lo que dicen los de verdad.
   · Qué: `.py`, `.so` y `.pyc`, y los ficheros que cambian dónde busca un Python (`pyvenv.cfg` y `._pth` junto a él, y el zip
     de la biblioteca estándar). Los `.pth`, `sitecustomize.py` y `usercustomize.py` los sigue integrity.
   · De lo nuevo o cambiado no se dice: lo que un paquete instaló y sigue como lo instaló, y el bytecode que sale de compilar
-    su fuente. Lo que pip apuntó en su RECORD, y casa con él, se dice una vez por instalación (medio); lo demás, alto.
+    su fuente. Lo que casa con lo que pip apuntó en su RECORD se dice una vez por instalación: medio si se vio correr a pip
+    (piprun) o si el RECORD ya estaba al sellar la base; alto si no. Lo demás, alto. Lo que se da por normal se recuerda
+    por su contenido: cambiarle el dueño o los permisos, o volver a dejarlo como estaba, no es un cambio.
 
 Lo que cambia se mira cuando lleva un minuto quieto y ningún gestor de paquetes está a medias. El recorrido va en un hilo
 aparte, y lo que hay que leer de cada fichero, en el trabajador de fsworker.
@@ -20,15 +23,15 @@ import base64
 import csv
 import glob
 import hashlib
-import json
 import os
 import re
+import sys
 import threading
 import time
 
-from arx import config, runcmd
+from arx import config
 from arx.i18n import tr
-from arx.modules import vitals
+from arx.modules import piprun, vitals
 from arx.textio import textlines
 
 SET = "python_modules"            # el conjunto de la base con lo aceptado
@@ -40,21 +43,22 @@ SHARE = 400                       # lo que se descansa por cada segundo que cost
 QUIET_S = 60.0                    # lo que tiene que llevar sin cambiar para juzgarlo
 WAIT_MAX_S = 900.0                # y lo más que se espera a que pare
 SPEND_S = 12.0                    # lo que se juzga en cada vuelta: lo que quede, en la siguiente
-DIRS_MAX = 96
+DIRS_MAX = 1024                   # sitios donde mirar, contando los que aún no existen
 FILES_MAX = 100_000               # en cada directorio
 ENTRY_MAX = 30_000                # y en cada paquete de un directorio
 OPEN_MAX = 40                     # avisos sin aceptar a la vez
 TOGETHER = 40                     # instalaciones de pip en un aviso
 NAMED = 8                         # nombres que se dicen
-_ASK = ("import importlib.util as u, json, site, sys\n"
-        "print(json.dumps([sys.path, site.getsitepackages(), site.getusersitepackages(), u.MAGIC_NUMBER.hex()]))\n")
-_PYTHON = re.compile(r"^(?:platform-)?python3(?:\.\d+)?$")
+SUMS_MAX = 40_000                 # ficheros de los que se recuerda el contenido
+RUNS = 64                         # las veces que corrió un instalador que se recuerdan
+RUN_S = 1800.0                    # lo que puede tardar en escribir lo que instala
+_PYTHON = re.compile(r"^(?:platform-)?python3?(?:\.\d+)?t?$")
+_VERSION = re.compile(r"(3\.\d+t?)$")
 _WHERE = ("/usr/bin/", "/usr/local/bin/", "/usr/libexec/")
 _ELSEWHERE = re.compile(r"(?:^|/)(?:site|user)customize\.py$")
 
 _lock = threading.Lock()
-_state: dict = {"next": 0.0, "running": False, "open": None}
-_asked: dict[str, tuple] = {}     # lo que dijo cada Python, mientras no cambien él ni lo que mira al arrancar
+_state: dict = {"next": 0.0, "running": False, "open": None, "crowded": False}
 _wait: dict[tuple, float] = {}    # desde cuándo espera cada entrada
 _told: dict[str, tuple] = {}      # lo ya juzgado de una entrada a medias: {marca: veredicto}
 
@@ -65,22 +69,17 @@ def _store():
 
 def reset() -> None:
     """Las pruebas: como recién arrancado."""
-    _state.update(next=0.0, running=False, open=None)
-    for d in (_asked, _wait, _told):
+    _state.update(next=0.0, running=False, open=None, crowded=False)
+    for d in (_wait, _told):
         d.clear()
 
 
 # ── dónde busca ──────────────────────────────────────────────────────────────
-def _sig(path: str) -> list | None:
-    from arx.modules import fsworker
-    st = fsworker.stat(path)
-    return [st["dev"], st["ino"], st["size"], st["mtime_ns"], st["ctime_ns"]] if st else None
-
-
 def _steers(exe: str) -> list[str]:
     """Los ficheros que, junto a un Python, le cambian dónde busca."""
     at = os.path.dirname(exe)
-    return [exe + "._pth", f"{at}/pyvenv.cfg", f"{os.path.dirname(at)}/pyvenv.cfg"]
+    return [exe + "._pth", f"{at}/pyvenv.cfg", f"{os.path.dirname(at)}/pyvenv.cfg", f"{at}/pybuilddir.txt",
+            f"{at}/Modules/Setup.local"]
 
 
 def _intact(path: str) -> str | None:
@@ -90,49 +89,51 @@ def _intact(path: str) -> str | None:
     return pkg if pkg and provenance.intact(path, pkg) is True else None
 
 
-def interpreters() -> dict[str, dict]:
-    """{ruta: {path, site, magic, steers}} de cada Python instalado por un paquete y sin cambiar."""
-    from arx.modules import fsworker, procid
-    names: dict[str, list[str]] = {}
+def interpreters() -> dict[str, list[str]]:
+    """{ruta real: los nombres que tiene} de cada Python de los directorios de órdenes del sistema."""
+    from arx.modules import fsworker
+    out: dict[str, list[str]] = {}
     for d in _WHERE:
-        for path in fsworker.glob(d + "*python3*") or []:
+        for path in sorted(fsworker.glob(d + "*python3*") or []):
             if _PYTHON.match(os.path.basename(path)) and (real := fsworker.realpath(path)):
-                names.setdefault(real, []).append(path)
-    out = {}
-    for real, every in sorted(names.items()):
-        steers = sorted({s for p in (real, *every) for s in _steers(p)})
-        key = (repr(_sig(real)), repr([_sig(s) for s in steers]))
-        if real not in _asked or _asked[real][0] != key:
-            said = None
-            if procid.trusted_file(real) is not None and _intact(real) and not any(_sig(s) for s in steers):
-                said = _ask(real)
-            _asked[real] = (key, said)
-        said = _asked[real][1]
-        out[real] = {**(said or {"path": [], "site": [], "magic": ""}), "steers": steers}
-    for gone in [p for p in _asked if p not in names]:
-        _asked.pop(gone)
+                out.setdefault(real, []).append(path)
     return out
 
 
-def _ask(exe: str) -> dict | None:
-    """Lo que dice él: -I y -S, para que no lea el entorno ni ejecute lo que haya en esos directorios."""
-    try:
-        r = runcmd.run([exe, "-I", "-S", "-c", _ASK], capture_output=True, text=True, timeout=20, cwd="/",
-                       env={"PATH": "/usr/bin:/bin", "HOME": _home(0) or "/root", "LC_ALL": "C.UTF-8"})
-        path, site, user, magic = json.loads(r.stdout)
-        ok = [p for p in (*path, *site, user) if isinstance(p, str) and p.startswith("/")]
-        return {"path": list(dict.fromkeys(ok)), "site": [p for p in (*site, user) if p in ok], "magic": str(magic)}
-    except Exception as _err:  # noqa: BLE001 - no contesta: se mira donde es costumbre
-        vitals.swallowed("pymods._ask", _err)
-        return None
+def _lines(path: str) -> list[str]:
+    from arx.modules import fsworker
+    got = fsworker.read(path, 1 << 16)
+    return [line.strip() for line in textlines(got[1].decode("utf-8", "replace"))] if got else []
 
 
-def _home(uid) -> str | None:
-    import pwd
-    try:
-        return pwd.getpwuid(int(uid)).pw_dir
-    except (KeyError, ValueError, TypeError, OverflowError):
-        return None
+def search(exe: str, names, uid) -> tuple[list[str], list[str]]:
+    """(dónde busca, los ficheros que se lo cambian) de ese Python, al que se llama por `names`, corriendo para `uid`: los
+    sitios que él recorre, existan o no. Sin preguntárselo: por dónde está, por su versión y por esos ficheros."""
+    from arx.modules import secretreads
+    every = dict.fromkeys(p for p in (exe, *names) if p)
+    steers = list(dict.fromkeys(s for p in every for s in _steers(p)))
+    ver = next((m.group(1) for p in every if (m := _VERSION.search(os.path.basename(p)))), None)
+    at, out = list(dict.fromkeys(os.path.dirname(p) for p in every)), []
+    for path in steers:
+        if path.endswith("._pth"):
+            out += [os.path.normpath(os.path.join(os.path.dirname(path), ln)) for ln in _lines(path)
+                    if ln and not ln.startswith(("#", "import "))]
+        elif path.endswith("pyvenv.cfg"):
+            conf = {k.strip().lower(): v.strip() for k, eq, v in (ln.partition("=") for ln in _lines(path)) if eq}
+            if conf.get("home", "").startswith("/"):
+                at.append(os.path.normpath(conf["home"]))          # el Python del que salió el entorno
+            if ver is None and (m := re.match(r"3\.\d+", conf.get("version") or conf.get("version_info") or "")):
+                ver = m.group()
+    base = f"python{ver}" if ver else "python3"
+    for d in dict.fromkeys(at):
+        # su prefijo, y antes su propio directorio, que también mira
+        out += [p for near in (f"{d}/{base}", f"{d}/bin/{base}") for p in secretreads._lib_dirs(near, None, uid)]
+    if ver:
+        num = ver.replace(".", "")
+        for prefix in dict.fromkeys(["/usr", "/usr/local", *(p for d in at for p in (os.path.dirname(d), d))]):
+            out += [f"{prefix.rstrip('/')}/{lib}/python{n}.zip" for lib in ("lib", "lib64")
+                    for n in dict.fromkeys((num, num.rstrip("t")))]
+    return list(dict.fromkeys(out)), steers
 
 
 def _running(proc: str = "/proc") -> set[tuple]:
@@ -161,35 +162,41 @@ def _running(proc: str = "/proc") -> set[tuple]:
     return out
 
 
-def places(pythons: dict[str, dict]) -> dict[str, str]:
-    """{directorio, zip o fichero: "system", de un Python instalado, o "program", de uno que corre}, con su ruta real."""
-    from arx.modules import fsworker, secretreads
+def places(pythons: dict[str, list[str]]) -> dict[str, str]:
+    """{directorio, zip o fichero: "system", de un Python del sistema, o "program", de uno que corre}, con su ruta real. Los
+    del sistema y los de root, primero: si no caben todos (`_state["crowded"]`), los que faltan son de otras cuentas."""
+    from arx.modules import fsworker
     out: dict[str, str] = {}
     site: list[tuple[str, str]] = []
 
     def add(path, kind):
         real = fsworker.realpath(path) or path
-        if len(out) < DIRS_MAX and real not in out:
+        if real not in out:
             out[real] = kind
             if os.path.basename(real) in fsworker._SITES:
                 site.append((real, kind))
-    for exe, said in pythons.items():
-        for p in said["path"] or secretreads._lib_dirs(exe, None, 0):
-            for one in (fsworker.glob(p) or []) if "*" in p else [p]:
-                add(one, "system")
-    for exe, argv0, uid in sorted(_running(), key=repr):
-        for p in secretreads._lib_dirs(exe, argv0, uid):
-            for one in fsworker.glob(p) or []:
-                add(one, "program")
+    for kind, every in (("system", [(exe, names, 0) for exe, names in sorted(pythons.items())]),
+                        ("program", [(exe, [argv0], uid) for exe, argv0, uid in
+                                     sorted(_running(), key=lambda r: (r[2] != 0, repr(r)))])):
+        for exe, names, uid in every:
+            if len(out) > DIRS_MAX:
+                break
+            dirs, steers = search(exe, names, uid)
+            for p in dirs:
+                for one in (fsworker.glob(p) or []) if "*" in p else [p]:
+                    add(one, kind)
+            for p in steers:
+                out.setdefault(p, kind)
+    asked = 0
     for d, _kind in list(site):            # lo que añaden sus .pth: una línea que es una ruta
         for pth in fsworker.glob(f"{glob.escape(d)}/*.pth", limit=256) or []:
-            got = fsworker.read(pth, 1 << 16)
-            for line in textlines(got[1].decode("utf-8", "replace")) if got else ():
-                line = line.strip()
+            for line in _lines(pth):
                 if line and not line.startswith(("#", "import ", "import\t")):
+                    asked += 1
                     to = os.path.normpath(os.path.join(d, line))
-                    if fsworker.stat(to):
+                    if asked <= DIRS_MAX and fsworker.stat(to):
                         add(to, "program")
+    _state["crowded"] = asked > DIRS_MAX or len(out) > DIRS_MAX
     return out
 
 
@@ -199,10 +206,12 @@ def _split(marks: str) -> set[str]:
     return {marks[i:i + MARK] for i in range(0, len(marks), MARK)}
 
 
-def _records(d: str) -> dict[str, tuple]:
-    """{ruta: (nombre==versión, sha256, tamaño)} de lo que pip apuntó en cada RECORD de ese directorio."""
+def _records(d: str) -> tuple[dict[str, tuple], dict[str, tuple]]:
+    """({ruta: (nombre==versión, sha256)} de lo que pip apuntó en cada RECORD de ese directorio, {nombre==versión: (ese RECORD,
+    cuándo se escribió, su sha256)})."""
     from arx.modules import fsworker
     out: dict[str, tuple] = {}
+    lists: dict[str, tuple] = {}
     for rec in fsworker.glob(f"{glob.escape(d)}/*.dist-info/RECORD", limit=8192) or []:
         name = os.path.basename(os.path.dirname(rec))[:-len(".dist-info")]
         name, _, ver = name.rpartition("-")
@@ -211,14 +220,33 @@ def _records(d: str) -> dict[str, tuple]:
             rows = list(csv.reader(textlines(got[1].decode("utf-8", "replace")))) if got else []
         except csv.Error:
             continue
+        if got:
+            lists[f"{name}=={ver}"] = (rec, got[0]["st"]["ctime_ns"] / 1e9, hashlib.sha256(got[1]).hexdigest())
         for row in rows:
             if len(row) >= 3 and row[1].startswith("sha256="):
                 try:
                     sha = base64.urlsafe_b64decode(row[1][7:] + "=" * (-len(row[1][7:]) % 4)).hex()
                 except ValueError:
                     continue
-                out[os.path.normpath(os.path.join(d, row[0]))] = (f"{name}=={ver}", sha, row[2])
-    return out
+                out[os.path.normpath(os.path.join(d, row[0]))] = (f"{name}=={ver}", sha)
+    return out, lists
+
+
+def _ran(runs: list, since: float, records: dict, lists: dict, sums: dict, known: set[str]) -> list[float]:
+    """Cuándo corrió un instalador de los que valen: el de un paquete, uno que ya estaba cuando ese directorio se dio por
+    normal (`since`), o el que puso allí una instalación que también se vio, o que se aceptó."""
+    from arx.modules import fsworker
+    good: dict[tuple, bool] = {}
+    for _at, exe, born in runs:
+        if (exe, born) not in good:
+            ok = born is not None and born < since or bool(_intact(exe))
+            name, sha = records.get(exe, (None, None))
+            if not ok and name:
+                was = sums.get(lists[name][0])
+                ok = bool(was and was[0] == lists[name][2] and (len(was) > 2 or _normal(sums, known, *lists[name][::2]))
+                          and (fsworker.file_hash(exe) or {}).get("hex") == sha)
+            good[(exe, born)] = ok
+    return [at for at, exe, born in runs if good[(exe, born)]]
 
 
 def _source(path: str) -> str | None:
@@ -233,48 +261,55 @@ class _Later(Exception):
     """No dio tiempo, o sigue cambiando: se sigue en la siguiente vuelta."""
 
 
-def _judge(files: list, until: float, by: dict[str, str]) -> None:
+def _normal(sums: dict, known: set[str], path: str, sha: str | None) -> bool:
+    """¿Es, byte a byte, lo que ya se dio por normal: lo que había al sellar la base, o lo que se aceptó?"""
+    was = sums.get(path)
+    return bool(sha and was and was[0] == sha and (not was[1] or was[1] in known))
+
+
+def _judge(files: list, until: float, sums: dict, known: set[str]) -> None:
     """Pone en _told el veredicto de cada fichero: ("ok",), ("code", sha256 o None, paquete o None) si no es de un paquete o no
-    está como lo dejó, ("kept",) el bytecode que no es de su fuente, ("unread", versión) el que no se puede comparar.
-    _Later si no dio tiempo."""
+    está como lo dejó, ("kept",) el bytecode que no es de su fuente, ("unread", sha256 o None) el que no se puede comparar
+    porque es de otra versión de Python. _Later si no dio tiempo."""
     from arx.modules import fsworker, pkgdb
     todo = [f for f in files if f[3] not in _told]
     owners = pkgdb.owners([f[1] for f in todo])
-    pairs: dict[str, list] = {}
-    for path, real, sig, mark in todo:
-        if time.monotonic() > until:
-            raise _Later
-        pkg = owners.get(real)
-        if pkg and _as_installed(real, pkg, sig):
-            _told[mark] = ("ok",)
-            continue
-        source = _source(path)
-        if source and fsworker.stat(source):
-            head = fsworker.read(path, 4)
-            pairs.setdefault(head[1].hex() if head else "", []).append((path, source, sig, mark))
-            continue
-        if source:
-            _told[mark] = ("ok",)          # sin su fuente al lado Python no lo mira
-            continue
+    pairs: list = []
+
+    def sha(path, sig):
         got = fsworker.file_hash(path) if sig else None
         if got and [got["st"][k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] != sig[:5]:
             raise _Later
-        _told[mark] = ("code", (got or {}).get("hex"), pkg)
-    ours = _magic()
-    for magic, every in pairs.items():
-        for i in range(0, len(every), 200):
-            left = until - time.monotonic()
-            if left <= 0:
+        return (got or {}).get("hex")
+    for path, real, sig, mark in todo:
+        if time.monotonic() > until:
+            raise _Later
+        pkg, source = owners.get(real), _source(path)
+        if pkg and _as_installed(real, pkg, sig):
+            _told[mark] = ("ok",)
+        elif source and fsworker.stat(source):
+            pairs.append((path, source, sig, mark, pkg))
+        elif source:
+            _told[mark] = ("ok",)          # sin su fuente al lado Python no lo mira
+        else:
+            got = sha(path, sig)
+            _told[mark] = ("ok",) if _normal(sums, known, path, got) else ("code", got, pkg)
+    for i in range(0, len(pairs), 200):
+        left = until - time.monotonic()
+        if left <= 0:
+            raise _Later
+        some = pairs[i:i + 200]
+        got = fsworker.kept([[p[0], p[1]] for p in some], left) or []
+        for (path, source, sig, mark, pkg), (is_it, seen) in zip(some, got):
+            if seen is not None and seen != sig[:5]:
                 raise _Later
-            some = every[i:i + 200]
-            got = fsworker.kept([[c, s] for c, s, _sig_, _m in some], None if magic == ours else by.get(magic), magic, left)
-            for (_path, source, sig, mark), (is_it, seen) in zip(some, got or []):
-                if seen is not None and seen != sig[:5]:
-                    raise _Later
-                _told[mark] = ("ok",) if is_it or is_it is None and _with_its_package(source, sig) else \
-                    ("unread", magic) if is_it is None else ("kept",)
-            if len(got or []) < len(some):
-                raise _Later
+            if is_it is None and not _with_its_package(source, sig):
+                it = sha(path, sig)
+                _told[mark] = ("ok",) if _normal(sums, known, path, it) else ("code", it, pkg) if pkg else ("unread", it)
+            else:
+                _told[mark] = ("kept",) if is_it is False else ("ok",)
+        if len(got) < len(some):
+            raise _Later
 
 
 def _as_installed(path: str, pkg: str, sig: list | None) -> bool:
@@ -284,11 +319,6 @@ def _as_installed(path: str, pkg: str, sig: list | None) -> bool:
     if ok is None and sig and not provenance._md5sums_files(pkg):
         ok = pkgtx.transaction(pkg, sig[4] / 1e9) is not None
     return ok is True
-
-
-def _magic() -> str:
-    import importlib.util
-    return importlib.util.MAGIC_NUMBER.hex()
 
 
 def _with_its_package(source: str, sig: list) -> bool:
@@ -325,35 +355,63 @@ def _shadowed(path: str, d: str, dirs: list[str]) -> str | None:
     return None
 
 
-def _tell(d: str, files: list, known: set[str], dirs: list[str]) -> list[dict]:
-    """Los avisos de lo que cambió en un directorio: [[ruta, a dónde lleva, firma, marca]…], ya juzgado."""
-    out, records, dists, loose, kept, unread = [], None, {}, [], [], {}
-    for path, _real, _sig_, mark in files:
-        told = _told.get(mark, ("ok",))
-        if told[0] == "code":
-            records = _records(d) if records is None else records
-            name, sha, _size = records.get(path, (None, None, None))
-            if name and sha == told[1] and not told[2]:
-                dists.setdefault(name, []).append((path[len(d):], sha))
-            else:
-                loose.append((path, told[1], told[2]))
-        elif told[0] == "kept":
+def _tell(d: str, files: list, known: set[str], dirs: list[str], runs: list, since: float,
+          sums: dict) -> list[dict]:
+    """Los avisos de lo que cambió en un directorio: [[ruta, a dónde lleva, firma, marca]…], ya juzgado. `runs`: cuándo corrió
+    un instalador; `since`: cuándo se dio por normal lo que había; `sums`: el contenido de lo ya visto (aquí se le suma lo que
+    se dice)."""
+    out: list[dict] = []
+    told = [(path, sig, _told.get(mark, ("ok",))) for path, _real, sig, mark in files]
+    records, lists = _records(d) if any(t[0] == "code" for _p, _s, t in told) else ({}, {})
+    dists: dict[str, dict] = {}
+    of: dict[str, str] = {}                # la fuente, y a qué instalación pertenece ("" si a ninguna)
+    loose, kept = [], []
+    for path, sig, what in told:
+        if what[0] == "code":
+            name, sha = records.get(path, (None, None))
+            if name and sha == what[1] and not what[2] and _normal(sums, known, lists[name][0], lists[name][2]):
+                continue                   # como lo apuntó una instalación que ya se dio por buena
+            if name and sha == what[1] and not what[2]:
+                one = dists.setdefault(name, {"parts": [], "other": [], "last": 0.0})
+                one["parts"].append((path[len(d):], sha))
+                one["last"] = max(one["last"], sig[4] / 1e9)
+                of[path] = name
+            elif not (_ELSEWHERE.search(path) and os.path.dirname(path) == d):     # eso lo dice integrity
+                loose.append((path, what[1], what[2]))
+                of[path] = ""
+        elif what[0] == "kept":
             kept.append(path)
-        elif told[0] == "unread":
-            unread.setdefault(told[1], []).append(path)
-    loose = [x for x in loose if not (_ELSEWHERE.search(x[0]) and os.path.dirname(x[0]) == d)]   # eso lo dice integrity
-    new = sorted(f"{name}@{_digest(parts)}" for name, parts in dists.items())
-    new = [n for n in new if f"{d}|{n}" not in known]
-    for i in range(0, len(new), TOGETHER):
-        some = new[i:i + TOGETHER]
-        names = [n.partition("@")[0].replace("==", " ") for n in some]
-        out.append(_finding("med", f"pip|{d}|" + ",".join(some),
-                            tr("Python packages installed with pip in {dir}, after the baseline: {names}", dir=d,
-                               names=_names(names)),
-                            tr("Python programs of this server load from there, also the ones of root. What is installed "
-                               "matches what pip wrote down; whether it is what you asked for, only you know. If it was "
-                               "you, accept it (arx accept)"),
-                            [f"{d}/{n.partition('@')[0].replace('==', '-')}.dist-info" for n in some]))
+    each = {name: f"{name}@{_digest(one['parts'])}" for name, one in dists.items()}
+    items = {name: item for name, item in each.items() if f"{d}|{item}" not in known}
+    alone, other = [], []                  # el bytecode de otra versión: con lo que cambió su fuente, o por su cuenta
+    for path, _sig, what in told:
+        if what[0] == "unread":
+            name = of.get(_source(path) or "")
+            (other if name == "" else dists[name]["other"] if name in items else alone).append((path, what[1]))
+    ran = _ran(runs, since, records, lists, sums, known) if items else []
+
+    def seen(name):
+        at, last = lists[name][1], dists[name]["last"]
+        return at < since or any(t - 2 <= min(at, last) and max(at, last) <= t + RUN_S for t in ran)
+    for sure in (True, False):
+        some_of = sorted(n for n in items if seen(n) is sure)
+        for i in range(0, len(some_of), TOGETHER):
+            some = some_of[i:i + TOGETHER]
+            names = _names([n.replace("==", " ") for n in some])
+            if sure:
+                detail = tr("Python packages installed with pip in {dir}, after the baseline: {names}", dir=d, names=names)
+                why = tr("Python programs of this server load from there, also the ones of root. What is installed matches what "
+                         "pip wrote down; whether it is what you asked for, only you know. If it was you, accept it "
+                         "(arx accept)")
+            else:
+                detail = tr("Python packages in {dir} that say pip installed them, and Arx did not see it run: {names}", dir=d,
+                            names=names)
+                why = tr("they match the list next to them (RECORD), but whoever puts files there can write that list too. "
+                         "Python programs of this server load from there, also the ones of root. If it was you, accept it "
+                         "(arx accept)")
+            out.append(_finding("med" if sure else "high", f"pip|{d}|" + ",".join(items[n] for n in some), detail,
+                                why + _uncompared(sum(len(dists[n]["other"]) for n in some)),
+                                [f"{d}/{n.replace('==', '-')}.dist-info" for n in some]))
     if loose:
         paths = sorted(x[0] for x in loose)
         changed = sorted(p for p, _sha, pkg in loose if pkg)
@@ -366,20 +424,40 @@ def _tell(d: str, files: list, known: set[str], dirs: list[str]) -> list[dict]:
             why += "  · " + tr("It has the same name as {path}, which is of a package", path=hides)
         out.append(_finding("high", f"loose|{d}|{_digest([(p, s) for p, s, _pkg in loose])}",
                             tr("new or changed Python code in {dir}: {names}", dir=d,
-                               names=_names([p[len(d):].strip("/") or p for p in paths])), why, paths))
+                               names=_names([p[len(d):].strip("/") or p for p in paths])), why + _uncompared(len(other)), paths))
     if kept:
         out.append(_finding("high", f"kept|{d}|{_digest(kept)}",
                             tr("saved Python bytecode that is not what its source compiles to: {names}",
                                names=_names(sorted(kept))),
                             tr("Python loads it instead of the source if its date matches. Delete it and Python writes it "
                                "again; if it comes back, look for who writes it"), sorted(kept)))
-    for magic, paths in sorted(unread.items()):
-        out.append(_finding("low", f"unread|{d}|{magic}",
-                            tr("in {dir} there is saved Python bytecode ({n}) that Arx cannot compare with its source", dir=d,
-                               n=len(paths)),
-                            tr("it is of a Python that no package of this server installed, or too big. Arx does not take it as "
-                               "good; if that Python is yours, accept it (arx accept)"), sorted(paths)))
+    if alone:
+        paths = sorted(p for p, _sha in alone)
+        out.append(_finding("med", f"unread|{d}|{_digest(alone)}",
+                            tr("new saved Python bytecode that Arx cannot compare with its source: {names}",
+                               names=_names(paths)),
+                            tr("its source did not change, and it is of another version of Python than the one Arx runs on, or "
+                               "too big. Python loads it instead of the source if its date matches. Delete it and Python writes "
+                               "it again; if it was you, accept it (arx accept)"), paths))
+    for n, item in each.items():
+        _note(sums, lists[n][0], lists[n][2], f"{d}|{item}", seen(n))
+        for path, sha in dists[n]["other"]:
+            _note(sums, path, sha, f"{d}|{item}")
+    for path, sha in [x[:2] for x in loose] + other:
+        _note(sums, path, sha, f"loose|{d}|{_digest([(p, s) for p, s, _pkg in loose])}")
+    for path, sha in alone:
+        _note(sums, path, sha, f"unread|{d}|{_digest(alone)}")
     return [f for f in out if f["item"] not in known]
+
+
+def _note(sums: dict, path: str, sha: str | None, item: str, seen: bool = False) -> None:
+    if sha and (path in sums or len(sums) < SUMS_MAX):
+        sums[path] = [sha, item, 1] if seen else [sha, item]
+
+
+def _uncompared(n: int) -> str:
+    return "  · " + tr("{n} of its compiled files (.pyc) are of another version of Python, and Arx cannot compare them with "
+                       "their source", n=n) if n else ""
 
 
 def _known(sets: dict) -> set[str]:
@@ -404,27 +482,62 @@ def _first(d: str, tree: dict) -> list[str]:
     return [p for p, real in one.items() if not owners.get(real)]
 
 
+def _learn(d: str, tree: dict, sums: dict, began: float, done: str, until: float) -> str | bool:
+    """Apunta el contenido de lo que se dio por normal en un directorio (en `began`) y no es de un paquete, mientras siga como
+    estaba. Hasta qué entrada llegó: True, a la última."""
+    from arx.modules import fsworker
+    names = [os.path.basename(p) for p in _first(d, tree)]
+    records, lists = _records(d) if names else ({}, {})
+    if done == "":
+        for rec, at, sha in lists.values():
+            if at < began:
+                _note(sums, rec, sha, "")
+    for name in names:
+        if name <= done:
+            continue
+        if time.monotonic() > until:
+            return done
+        got = fsworker.tree(d, only=name, limit=ENTRY_MAX)
+        was = _split(tree[name]) if name in tree else set()
+        for path, _real, sig, mark in (got or {}).get(name) or []:
+            ours = path.endswith(".pyc") and f".{sys.implementation.cache_tag}." in os.path.basename(path)
+            if sig and mark in was and path not in records and not ours:
+                it = fsworker.file_hash(path)
+                if it and it["st"]["ctime_ns"] == sig[4]:
+                    _note(sums, path, it.get("hex"), "")
+        done = name
+    return True
+
+
 def look(sets: dict, learning: bool = False, maturing: bool = False, now: float | None = None) -> bool:
     """Una vuelta: compara, y guarda lo visto y lo que haya que decir. True si algo quedó a medias. `learning`: aún se aprende
     la base, y lo que hay es lo normal; `maturing`: lo que instala pip, también."""
     from arx.modules import baseline, fsworker, response
     now = time.time() if now is None else now
     until = time.monotonic() + SPEND_S
-    pythons = interpreters()
-    by = {p["magic"]: exe for exe, p in pythons.items() if p["magic"]}
-    where = places(pythons)
-    where.update({s: "system" for p in pythons.values() for s in p["steers"]})
+    where = places(interpreters())
     with config.locked("python_modules"):
         saved = config.read_json(_store(), {}) or {}
         dirs = saved.get("dirs") if isinstance(saved.get("dirs"), dict) else {}
         still = [f for f in saved.get("open") or [] if isinstance(f, dict) and f.get("sev") != "info"
                  and not str(f.get("item")).startswith("crowd|")]      # si sigue siendo así, sale otra vez
+        here = set(where)
         for d in dirs:                     # los de un programa que ahora no corre se siguen mirando
             where.setdefault(d, "program")
         known, fresh, half, adopted, again = _known(sets), [], False, [], set()
         start = learning or SET not in sets
         lost = not start and not dirs
+        since = now if start or lost else float(saved.get("since") or 0.0)
+        runs = [r for r in saved.get("runs") or [] if isinstance(r, list) and len(r) == 3]
+        runs += [r for r in piprun.runs() if r not in runs]
+        runs = [r for r in runs if now - r[0] < RUN_S + 2 * WAIT_MAX_S + EVERY_S * 6][-RUNS:]
+        sums, taken = ({}, {}) if start or lost else (dict(saved.get("sums") or {}), dict(saved.get("taken") or {}))
+        if _state["crowded"]:
+            fresh.append(_finding("low", "crowd|dirs", tr("the Pythons that are running load from more directories than Arx "
+                                                          "compares ({n})", n=DIRS_MAX),
+                                  tr("what changes in the rest is not told"), []))
         for d, kind in where.items():
+            began = time.time()
             tree = fsworker.tree(d, limit=FILES_MAX)
             if tree is None:
                 vitals.swallowed("pymods.look", ValueError(f"{d}: could not be looked at"))
@@ -434,9 +547,13 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
                                                               n=FILES_MAX), tr("what changes in it is not told"), [d]))
                 continue
             before = dirs.get(d)
+            if not tree and d not in here and before is not None and not fsworker.stat(os.path.dirname(d)):
+                dirs.pop(d), taken.pop(d, None)       # el programa ya no corre, y su entorno se borró
+                continue
             if start or lost or before is None and kind == "program":
                 if not learning and tree:
                     adopted += _first(d, tree)
+                    taken[d] = [began, ""]
                 dirs[d] = tree
                 continue
             before = dict(before or {})
@@ -446,7 +563,7 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
                     _wait.pop((d, name), None)
                     continue
                 try:
-                    files, marks = _entry(d, name, _split(before.get(name, "")), until, by, now)
+                    files, marks = _entry(d, name, _split(before.get(name, "")), until, now, sums, known)
                     changed += files
                     before[name] = marks or tree[name]
                     _wait.pop((d, name), None)
@@ -455,12 +572,17 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
             for name in [n for n in before if n not in tree]:
                 before.pop(name)
             dirs[d] = before
-            fresh += _tell(d, changed, known, [p for p, k in where.items() if k == "system"])
+            if changed:
+                fresh += _tell(d, changed, known, [p for p, k in where.items() if k == "system"], runs,
+                               (taken.get(d) or [since])[0], sums)
             for f in changed:
                 _told.pop(f[3], None)
                 again.add(f[0])
+        for d in [d for d, (_at, done) in taken.items() if done is not True and d in dirs]:
+            taken[d] = [taken[d][0], _learn(d, dirs[d], sums, *taken[d], until)]
+            half = half or taken[d][1] is not True
         if maturing:
-            for f in [f for f in fresh if f["item"].startswith("pip|")]:
+            for f in [f for f in fresh if f["item"].startswith("pip|") and f["sev"] == "med"]:
                 if baseline.accept(SET, f["item"]):
                     fresh.remove(f)
                     response.record({"kind": "adopted_while_maturing", "sev": "info",
@@ -478,7 +600,7 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
         still = [f for f in still if f.get("item") not in known | items and        # sigue ahí, y no se ha vuelto a juzgar
                  any(p not in again and fsworker.stat(p, follow=False) for p in f.get("paths") or ())]
         every = (still + fresh)[-OPEN_MAX:]
-        new = {"dirs": dirs, "open": every}
+        new = {"dirs": dirs, "open": every, "since": since, "runs": runs, "sums": sums, "taken": taken}
         if new != saved:
             config.write_json(_store(), new, soft=True)
         if start and not learning:
@@ -488,7 +610,8 @@ def look(sets: dict, learning: bool = False, maturing: bool = False, now: float 
     return half
 
 
-def _entry(d: str, name: str, seen: set[str], until: float, by: dict, now: float) -> tuple[list, str]:
+def _entry(d: str, name: str, seen: set[str], until: float, now: float, sums: dict,
+           known: set[str]) -> tuple[list, str]:
     """Los ficheros de una entrada que no estaban así, ya juzgados, y las marcas de todos. _Later si aún no se puede."""
     from arx.modules import fsworker
     from arx.modules.response import policy
@@ -503,7 +626,7 @@ def _entry(d: str, name: str, seen: set[str], until: float, by: dict, now: float
     last = max((at for f in files if f[2] for at in f[2][4::5]), default=0) / 1e9      # el ctime, y el del enlace
     if time.monotonic() - since < WAIT_MAX_S and (0 <= now - last < QUIET_S or policy._package_manager_running()):
         raise _Later
-    _judge(files, until, by)
+    _judge(files, until, sums, known)
     return files, "".join(sorted(f[3] for f in every))
 
 

@@ -290,9 +290,11 @@ def shield_parts(rep: dict) -> list[str]:
     parts += [tr("link no longer its own: {h}", h=h) for h in rep["bad"]]
     if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
-    if rep["full"]:
+    if set(rep["full"]) - {"scripts_full"}:
         parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
                         h=rep["full"].get("holds_full", 0), c=rep["full"].get("ctrs_full", 0)))
+    if rep["full"].get("scripts_full"):
+        parts.append(tr("processes whose script the kernel could not note (map full): {n}", n=rep["full"]["scripts_full"]))
     return parts
 
 

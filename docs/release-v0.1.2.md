@@ -489,9 +489,10 @@ every Arx.
   line, BLS entries and grubenv (`init=`, `apparmor=0`, `systemd.debug_shell` are critical), `/etc/fstab` and git
   configuration that runs something. What a package manager wrote with the exact content it recorded is adopted
   silently. `arx verify-disk` reports them too.
-- **The modules every Python loads**: each Python of the server is asked where it looks for modules, and Arx tells what
-  is new or changed there and no package installed. `pip install` is one alert for the whole installation; a loose file
-  or bytecode that is not of its source is high.
+- **The modules every Python loads**: Arx works out where each Python of the server looks for modules, without running
+  it, and tells what is new or changed there and no package installed. A `pip install` that Arx saw run is one medium
+  alert for the whole installation; a loose file, bytecode that is not of its source, or packages that say pip installed
+  them when no pip ran, are high. Changing the owner or the date of what was already there says nothing.
 
 ## The kernel cover: escalation, memory and wipers
 

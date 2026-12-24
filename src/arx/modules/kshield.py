@@ -1957,8 +1957,14 @@ class Lineage:
         return True if birth_ns and raw and struct.unpack("<Q", raw[:8])[0] == birth_ns else None
 
     def counters(self) -> dict[str, int]:
-        """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor}."""
+        """Revisión de L1 (#22): {«holds_full»: marcas de retención que no cupieron, «ctrs_full»: de contenedor,
+        «scripts_full»: procesos de los que no cupo su guion}."""
         out = {}
+        if getattr(self, "scripts", None) is not None:
+            try:
+                out["scripts_full"] = self.scripts.lost()
+            except (b.BpfError, OSError):
+                out["scripts_full"] = 0
         for i, name in enumerate(LCNT):
             try:
                 raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.lcnt_fd, struct.pack("<I", i), b"\0" * 8)
