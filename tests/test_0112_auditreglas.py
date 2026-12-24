@@ -339,7 +339,7 @@ class AtBoot(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "state"))
         saved = dict(sensors._audit_watch)
         self.addCleanup(lambda: (sensors._audit_watch.clear(), sensors._audit_watch.update(saved)))
-        for k in ("boot_told", "fixed_file", "boot_down_n", "boot_pending"):
+        for k in ("boot_told", "fixed_file", "boot_down_n", "boot_pending", "pending_read"):
             sensors._audit_watch.pop(k, None)
         auditrules._known.clear()
         auditrules._stamp_at.clear()
@@ -390,6 +390,24 @@ class AtBoot(unittest.TestCase):
         self.assertIn("vuelve a estar en marcha", f[0]["detail"])
         self.assertEqual(sensors._boot_result(), [])
         self.assertEqual(sensors.auditd_boot_findings(sd=self.sd()), [])       # una vez por arranque
+
+    def test_a_guard_restarted_before_the_next_check_still_gives_the_alert(self):
+        """Remate 4: lo repuesto queda en audit-rules-fix.json: un guardián nuevo da el aviso de ese arranque."""
+        with mock.patch.object(sensors, "persist_audit_rules", self.fix):
+            sensors.auditd_boot_findings(sd=self.sd())
+            sensors.auditd_boot_findings(sd=self.sd())
+        self.assertEqual(sensors._fix_state()["pending"]["boot"], "b1")
+        for k in ("boot_pending", "boot_told", "pending_read", "boot_down_n"):   # otro guardián: sin su memoria
+            sensors._audit_watch.pop(k, None)
+        with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: (77, 1)):
+            f = sensors._boot_result()
+            self.assertEqual(sensors._boot_result(), [])
+        self.assertEqual((f[0]["target"]["ours"], f[0]["target"]["started"]), (True, True))
+        self.assertNotIn("pending", sensors._fix_state())
+        self.assertEqual(sensors.auditd_boot_findings(sd=self.sd()), [])       # ese arranque ya está dicho
+        sensors._fix_state_update(pending={"boot": "b0", "cause": "c", "why": "w"})   # el de otro arranque: nada
+        sensors._audit_watch.pop("pending_read", None)
+        self.assertEqual(sensors._boot_result(), [])
 
     def test_it_says_so_when_auditd_still_does_not_start(self):
         with mock.patch.object(sensors, "persist_audit_rules", self.fix):
@@ -590,26 +608,71 @@ class OtherRules(unittest.TestCase):
             self.addCleanup(p.stop)
         saved = dict(sensors._audit_watch)
         self.addCleanup(lambda: (sensors._audit_watch.clear(), sensors._audit_watch.update(saved)))
-        sensors._audit_watch.pop("foreign_told", None)
-        sensors._audit_watch.pop("revalidated", None)
+        for k in ("foreign_told", "revalidated", "audit_major"):
+            sensors._audit_watch.pop(k, None)
 
-    def test_only_what_surely_does_not_load_is_said_once_with_its_file_and_line(self):
+    def test_only_what_surely_does_not_load_is_said_once_per_file_with_its_lines(self):
         got = sensors.foreign_rule_problems()
         self.assertEqual([(os.path.basename(p), n, pr[0]) for p, n, _r, pr in got],
                          [("30-stig.rules", 2, "syscall"), ("30-stig.rules", 3, "folder")])
         f = sensors.foreign_rules_findings()
-        self.assertEqual([(x["kind"], x["sev"], x["target"]["line"]) for x in f],
-                         [("audit_rules_unfit", "med", 2), ("audit_rules_unfit", "med", 3)])
-        self.assertIn(f"{self.other}, línea 2", f[0]["detail"])
+        self.assertEqual([(x["kind"], x["sev"], x["target"]["lines"], x["target"]["n"]) for x in f],
+                         [("audit_rules_unfit", "med", [2, 3], 2)])
+        self.assertIn(f"{self.other}: 2 regla(s)", f[0]["detail"])
+        self.assertIn("línea 2: la llamada", f[0]["detail"])
+        self.assertIn("línea 3: la carpeta", f[0]["detail"])
         self.assertIn("Arx no toca las reglas ajenas", f[0]["detail"])
         self.assertEqual(sensors.foreign_rules_findings(), [])                 # una vez
+        with open(self.other, "a") as fh:
+            fh.write("-a always,exit -F arch=b64 -S chmod -k nueva\n")
+        f2 = sensors.foreign_rules_findings()                                   # otro, solo por la nueva
+        self.assertEqual([(x["target"]["lines"], x["target"]["n"]) for x in f2], [([9], 3)])
+        self.assertNotEqual(f2[0]["fp_key"], f[0]["fp_key"])
         with open(self.other) as fh:
             self.assertIn("-S open ", fh.read())                               # no se toca
+
+    def test_a_whole_file_of_another_architecture_is_one_alert(self):
+        """Remate 1: un STIG de x86 en arm64 (decenas de llamadas que no existen) no inunda: uno, con las primeras."""
+        with open(os.path.join(self.tmp, "40-x86.rules"), "w") as fh:
+            fh.write("".join(f"-a always,exit -F arch=b64 -S {sc} -k x86\n"
+                             for sc in ["open", "creat", "chmod", "chown", "rename", "unlink", "mkdir"] * 6))
+        f = [x for x in sensors.foreign_rules_findings() if x["target"]["path"].endswith("40-x86.rules")]
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[0]["target"]["lines"], [1, 2, 3])
+        self.assertIn("y 4 más", f[0]["detail"])                              # las 7 reglas distintas: 3 y 4 más
+        self.assertEqual(f[0]["target"]["n"], 42)
+
+    def test_with_i_before_it_is_not_a_boot_failure_and_with_c_it_is(self):
+        """Remate 2: «-i» antes en el conjunto de augenrules: auditctl sale bien y auditd arranca. «-c», no."""
+        with open(os.path.join(self.tmp, "10-base.rules"), "w") as fh:
+            fh.write("-D\n-i\n")
+        self.assertEqual(sensors.foreign_rule_problems(), [])
+        self.assertEqual(len(sensors.foreign_rule_problems(include_ignored=True)), 2)
+        self.assertEqual(sensors.foreign_rules_findings(), [])
+        with open(os.path.join(self.tmp, "10-base.rules"), "w") as fh:
+            fh.write("-D\n-c\n")
+        self.assertEqual(len(sensors.foreign_rule_problems()), 2)
+        with open(os.path.join(self.tmp, "99-fin.rules"), "w") as fh:
+            fh.write("-i\n")                                                   # «-i» después: no salva las de antes
+        self.assertEqual(len(sensors.foreign_rule_problems()), 2)
+
+    def test_what_it_does_at_the_next_boot_depends_on_the_audit_version(self):
+        """Remate 3: con audit 3, auditd arranca (solo esa regla no carga); con 4, no arranca."""
+        self.assertIn("no arrancará en el próximo inicio (audit 4)", sensors.boot_effect_text(4))
+        self.assertIn("auditd sí arranca (audit 3)", sensors.boot_effect_text(3))
+        self.assertIn("con audit 4 o posterior", sensors.boot_effect_text(None))
+        with mock.patch.object(sensors.runcmd, "tool", lambda name: "/sbin/auditctl"), \
+                mock.patch.object(sensors.runcmd, "run", lambda argv, **k: SimpleNamespace(
+                    returncode=0, stdout="auditctl version 3.1.2\n", stderr="")):
+            self.assertEqual(sensors.audit_major(now=1.0), 3)
+            f = sensors.foreign_rules_findings()
+        self.assertEqual(f[0]["sev"], "low")
+        self.assertIn("auditd sí arranca (audit 3)", f[0]["detail"])
 
     def test_the_guard_says_it_also_without_a_file_of_arx(self):
         os.unlink(self.arx)
         f = sensors.revalidate_persisted(now=1.0)
-        self.assertEqual(len(f), 2)
+        self.assertEqual(len(f), 1)
         self.assertTrue(all(x["target"]["ours"] is False for x in f))
 
     def test_doctor_says_it_when_the_rest_is_fine_and_does_not_hide_a_failure(self):
@@ -632,10 +695,22 @@ class OtherRules(unittest.TestCase):
                     mock.patch.object(sensors, "_audit_log_path", lambda: log), \
                     mock.patch.object(doctor, "_audit_lag", lambda p: None):
                 return doctor.check_auditd({})
-        c = check("".join(f"-w /x -p wa -k {k}\n" for k in doctor.AUDIT_KEYS))
+        loaded = "".join(f"-w /x -p wa -k {k}\n" for k in doctor.AUDIT_KEYS)
+        with open(os.path.join(self.tmp, "10-base.rules"), "w") as fh:
+            fh.write("-i\n")                                                   # con -i antes: informativo
+        with open(self.arx, "w") as fh:
+            fh.write("-c\n-a always,exit -F arch=b64 -S open -k arx_denied\n")
+        c = check(loaded)
+        self.assertEqual(c["status"], doctor.OK, c)
+        self.assertIn("-i deja arrancar a auditd", c["detail"])
+        self.assertIn("3 regla(s)", c["detail"])                               # las dos ajenas y la de Arx
+        os.unlink(os.path.join(self.tmp, "10-base.rules"))
+        with open(self.arx, "w") as fh:
+            fh.write("-c\n")
+        c = check(loaded)
         self.assertEqual(c["status"], doctor.WARN)
         self.assertIn(f"{self.other}, línea 2", c["detail"])
-        self.assertIn("(1 más)", c["detail"])
+        self.assertIn("(1 más, en 1 fichero(s))", c["detail"])
         self.assertIn("augenrules --load", c["fix"])
         self.assertEqual(check("")["status"], doctor.FAIL)                    # sin las reglas de Arx: eso primero
 

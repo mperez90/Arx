@@ -147,7 +147,7 @@ _ENTRIES = (
     StateFile("audit-held.json", "auditnl"),
     StateFile("audit-tail.json", "sensors", run_overlay=True),
     # auditreglas: lo que se reescribió de 50-arx.rules porque no cargaba (en este arranque): la causa al arrancar
-    StateFile("audit-rules-fix.json", "sensors"),
+    StateFile("audit-rules-fix.json", "sensors", lock="audit_rules_fix"),
     StateFile("authsvc-cursors.json", "authsvc", run_overlay=True, lock="authsvc"),
     StateFile("authsvc-origins.json", "authsvc", run_overlay=True, lock="authsvc"),
     StateFile("authsvc-pg.json", "authsvc", run_overlay=True, lock="authsvc"),

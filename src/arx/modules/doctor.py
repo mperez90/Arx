@@ -334,20 +334,24 @@ def _audit_rules_unfit(planted: list[str]) -> dict | None:
         return _check("auditd", WARN, tr("Arx's audit rules could not be checked against this machine ({e})",
                                          e=type(e).__name__), "sudo arx doctor")
     dropped = sensors.dropped_rules()
-    in_file = auditrules.file_problems(sensors.ARX_AUDIT_RULES) if os.path.exists(sensors.ARX_AUDIT_RULES) else []
-    if in_file:
-        n, rule, p = in_file[0]
+    every = sensors.rule_problems_everywhere()
+    own = [x for x in every if x["ours"] and not x["ignored"]]
+    if own:
+        x = own[0]
         return _check("auditd", FAIL, tr("{path} has {k} rule(s) that do not load on this machine (line {n}: {why}): "
-                                         "auditd may not start at the next boot", path=sensors.ARX_AUDIT_RULES,
-                                         k=len(in_file), n=n, why=auditrules.problem_text(p)),
+                                         "{effect}", path=sensors.ARX_AUDIT_RULES, k=len(own), n=x["line"],
+                                         why=auditrules.problem_text(x["problem"]), effect=sensors.boot_effect_text()),
                       tr("the guard rewrites it within a minute; now:  sudo arx service install"))
-    foreign = sensors.foreign_rule_problems()
+    foreign = [x for x in every if not x["ours"] and not x["ignored"]]
     if foreign:   # B5: una regla ajena que no carga también deja sin auditd al arrancar; Arx no la toca
-        path, n, rule, p = foreign[0]
+        x = foreign[0]
+        files = {y["path"] for y in foreign}
         return _check("auditd", WARN, tr("{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); "
-                                         "with audit 4, auditd will not start at the next boot", path=path, n=n,
-                                         why=auditrules.problem_text(p), rule=" ".join(rule)[:120])
-                      + (tr(" ({k} more)", k=len(foreign) - 1) if len(foreign) > 1 else ""),
+                                         "{effect}", path=x["path"], n=x["line"],
+                                         why=auditrules.problem_text(x["problem"]), rule=" ".join(x["rule"])[:120],
+                                         effect=sensors.boot_effect_text())
+                      + (tr(" ({k} more, in {f} file(s))", k=len(foreign) - 1, f=len(files)) if len(foreign) > 1
+                         else ""),
                       tr("fix or remove that line (Arx does not touch other rules), then:  sudo augenrules --load"))
     other = {r: p for r, p in dropped.items() if p[0] != "syscall"}   # por la arquitectura: es lo normal, se dice al final
     if other:
@@ -360,10 +364,20 @@ def _audit_rules_unfit(planted: list[str]) -> dict | None:
 
 
 def _audit_arch_note() -> str:
-    """Las reglas que no existen en esta arquitectura (open en arm64), dichas en la línea buena de auditd."""
-    from arx.modules import sensors
+    """Las reglas que no existen en esta arquitectura (open en arm64), dichas en la línea buena de auditd; y (remate 2)
+    las que no cargan pero un «-i» deja pasar al arrancar, en informativo."""
+    from arx.modules import auditrules, sensors
     calls = sorted({p[1] for p in sensors.dropped_rules().values() if p[0] == "syscall"})
-    return tr(" · left out here, by architecture: {calls}", calls=", ".join(calls)) if calls else ""
+    out = tr(" · left out here, by architecture: {calls}", calls=", ".join(calls)) if calls else ""
+    try:
+        ignored = [x for x in sensors.rule_problems_everywhere() if x["ignored"]]
+    except Exception:  # noqa: BLE001 - doctor dice lo que puede
+        ignored = []
+    if ignored:
+        x = ignored[0]
+        out += tr(" · {k} rule(s) do not load but -i lets auditd start (first: {path}, line {n}: {why})",
+                  k=len(ignored), path=x["path"], n=x["line"], why=auditrules.problem_text(x["problem"]))
+    return out
 
 
 def check_auditd(c: dict) -> dict:

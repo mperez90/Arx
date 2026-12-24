@@ -11665,8 +11665,8 @@ ES = {
         "sin auditd no llega nada al registro de auditoría: la autoría, los señuelos, los bits SUID y las lecturas denegadas quedan ciegos mientras todo lo demás parece normal",
     "Arx's audit rules could not be checked against this machine ({e})":
         "las reglas de auditoría de Arx no se pudieron comprobar contra esta máquina ({e})",
-    "{path} has {k} rule(s) that do not load on this machine (line {n}: {why}): auditd may not start at the next boot":
-        "{path} tiene {k} regla(s) que no cargan en esta máquina (línea {n}: {why}): puede que auditd no arranque en el próximo inicio",
+    "{path} has {k} rule(s) that do not load on this machine (line {n}: {why}): {effect}":
+        "{path} tiene {k} regla(s) que no cargan en esta máquina (línea {n}: {why}): {effect}",
     "the guard rewrites it within a minute; now:  sudo arx service install":
         "el guardián lo reescribe en menos de un minuto; ya:  sudo arx service install",
     "{k} of Arx's audit rules do not load on this machine and are left out ({why}: {rule})":
@@ -11681,12 +11681,24 @@ ES = {
         "-e 0 en {path}, línea {n}",
     "auditing is off in the kernel since boot ({cause}): that is how this machine is configured, and Arx leaves it so. If it was not you, remove it and reboot":
         "la auditoría del núcleo está apagada desde el arranque ({cause}): así está configurada esta máquina, y Arx lo deja así. Si no fuiste tú, quítalo y reinicia",
-    "{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); with audit 4, auditd will not start at the next boot. Arx does not touch other rules: fix or remove that line":
-        "{path}, línea {n}: una regla que no carga en esta máquina ({why}: {rule}); con audit 4, auditd no arrancará en el próximo inicio. Arx no toca las reglas ajenas: corrige o quita esa línea",
-    "{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); with audit 4, auditd will not start at the next boot":
-        "{path}, línea {n}: una regla que no carga en esta máquina ({why}: {rule}); con audit 4, auditd no arrancará en el próximo inicio",
+    "{path}: {k} rule(s) that do not load on this machine ({listed}{more}); {effect}. Arx does not touch other rules: fix or remove them":
+        "{path}: {k} regla(s) que no cargan en esta máquina ({listed}{more}); {effect}. Arx no toca las reglas ajenas: corrígelas o quítalas",
+    "line {n}: {why} ({rule})":
+        "línea {n}: {why} ({rule})",
+    " and {k} more":
+        " y {k} más",
+    "{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); {effect}":
+        "{path}, línea {n}: una regla que no carga en esta máquina ({why}: {rule}); {effect}",
+    " ({k} more, in {f} file(s))":
+        " ({k} más, en {f} fichero(s))",
+    "with audit 4 or later, auditd will not start at the next boot; with older ones, that rule does not load":
+        "con audit 4 o posterior, auditd no arrancará en el próximo inicio; con los de antes, esa regla no carga",
+    "auditd will not start at the next boot (audit {v})":
+        "auditd no arrancará en el próximo inicio (audit {v})",
+    "that rule will not load at the next boot, nor, without -c, the ones after it; auditd does start (audit {v})":
+        "esa regla no cargará en el próximo inicio, ni, sin -c, las que la siguen; auditd sí arranca (audit {v})",
+    " · {k} rule(s) do not load but -i lets auditd start (first: {path}, line {n}: {why})":
+        " · {k} regla(s) no cargan, pero -i deja arrancar a auditd (la primera: {path}, línea {n}: {why})",
     "fix or remove that line (Arx does not touch other rules), then:  sudo augenrules --load":
         "corrige o quita esa línea (Arx no toca las reglas ajenas) y después:  sudo augenrules --load",
-    " ({k} more)":
-        " ({k} más)",
 }
