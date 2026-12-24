@@ -2257,7 +2257,8 @@ def maybe_arx(pid) -> bool:
     """¿Se está comprobando aún si este proceso es un servicio de Arx? Mientras tanto no se le para, y se registra y se avisa
     como a cualquiera. La espera termina cuando la unidad tiene a su proceso principal comprobado o a los MAYBE_S de
     nacer; el que systemd nombra como proceso principal no tiene plazo. Con la unidad parada, según lo último que dijo
-    systemd, no hay nada que esperar: en el gate, el guardián que arranca se anuncia antes (is_service_now)."""
+    systemd, no hay nada que esperar: en el gate, el guardián que arranca se anuncia antes (is_service_now). Conteste o no
+    systemd, el núcleo tiene que decir que corre el programa de Arx y solo ese (arxprog)."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return False
     st = _stat(pid)
@@ -2267,7 +2268,11 @@ def maybe_arx(pid) -> bool:
         if in_unit_cgroup(_proc_cgroup(pid), unit, unsure=True) and _looks_like_arx(pid, unit):
             if _main_pid(unit) is not None or (_unit_cache["data"].get(unit) or {}).get("ActiveState") in STOPPED:
                 return False
-            return _systemd_main(unit) == pid or _boot_clock() - st[1] / _clk_tck() < MAYBE_S
+            named = _systemd_main(unit) == pid
+            if not named and _boot_clock() - st[1] / _clk_tck() >= MAYBE_S:
+                return False
+            why = arxprog.why_not(pid, defer=_unit_cache["on"])
+            return why in (None, arxprog.PENDING) or named and why == arxprog.REPLACED
     return False
 
 

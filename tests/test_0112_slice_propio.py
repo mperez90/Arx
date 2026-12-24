@@ -159,6 +159,12 @@ class WhatSystemdSays(unittest.TestCase):
         self.now += selfprotect.UNIT_AT_S
         self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
 
+    def test_the_verified_one_does_not_count_where_systemd_says_it_is_not(self):
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 90)), mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.CG):
+            selfprotect._main_cache[GATE] = (40, 90, 0.0)
+            self.shown[GATE] = {"ActiveState": "active", "ControlGroup": "/system.slice/" + GATE}
+            self.assertFalse(selfprotect.in_unit_cgroup(self.CG, GATE))
+
     def test_without_the_id_of_the_directory_it_is_asked_each_time(self):
         self.ids.clear()
         self.assertTrue(selfprotect.in_unit_cgroup(self.CG, GATE) and selfprotect.in_unit_cgroup(self.CG, GATE))

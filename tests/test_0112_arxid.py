@@ -33,6 +33,7 @@ class Machine(unittest.TestCase):
                      310: (300, 710)}
         self.mains = {GUARD: 100, GATE: 200}
         self.cgroup, self.looks, self.placed = {}, set(), {}      # …y el cgroup en que systemd tiene cada unidad
+        self.runs = {}                                            # por qué no corre el programa de Arx, y solo ese
         self.now, self.systemd = 75.0, {}                # segundos desde el arranque; el proceso que nombra systemd
         for name, new in (("_stat", lambda pid: self.stat.get(pid)),
                           ("_boot_clock", lambda: self.now), ("_clk_tck", lambda: 10),
@@ -41,8 +42,9 @@ class Machine(unittest.TestCase):
                           ("_identity_units", lambda: (GUARD, GATE)),
                           ("_proc_cgroup", lambda pid: self.cgroup.get(pid)),
                           ("systemd_unit_cgroup", lambda unit: self.placed.get(unit)),
-                          ("_looks_like_arx", lambda pid, unit: pid in self.looks)):
-            p = mock.patch.object(selfprotect, name, new)
+                          ("_looks_like_arx", lambda pid, unit: pid in self.looks),
+                          ("why_not", lambda pid, defer=False, strict=False: self.runs.get(pid))):
+            p = mock.patch.object(arxprog if name == "why_not" else selfprotect, name, new)
             p.start()
             self.addCleanup(p.stop)
         selfprotect.forget_identity()
@@ -125,8 +127,15 @@ class WhoIsArx(Machine):
         for state, may in (("inactive", False), ("failed", False), ("activating", True), ("active", True), ("deactivating", True)):
             with mock.patch.dict(selfprotect._unit_cache, data={GUARD: {"ActiveState": state}}):
                 self.assertEqual(selfprotect.maybe_arx(300), may, state)      # parada, no hay nada que esperar
+        for named, replaced in ((300, True), (None, False)):    # con Python actualizado después, solo el que nombra systemd
+            self.systemd[GUARD], self.now = named, 71.0
+            for why, may in ((None, True), (arxprog.PENDING, True), (arxprog.GONE, False), (arxprog.REPLACED, replaced),
+                             ("traced by 7", False), ("environment: PYTHONPATH", False)):
+                self.runs[300] = why
+                self.assertEqual(selfprotect.maybe_arx(300), may, (named, why))       # lo que dice el núcleo, conteste o no systemd
+        self.runs.clear()
         self.looks.discard(300)
-        self.assertFalse(selfprotect.maybe_arx(300))     # ni corre el programa de Arx
+        self.assertFalse(selfprotect.maybe_arx(300))     # ni lleva la orden de la unidad
 
     def test_what_was_verified_stays_while_it_is_the_same_process(self):
         with mock.patch.object(selfprotect, "arx_identity", lambda: {(100, 50), (200, 60)}):
