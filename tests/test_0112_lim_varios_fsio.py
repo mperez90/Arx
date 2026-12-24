@@ -132,6 +132,8 @@ MAY_FOLLOW = {
     ("modules/fusefence.py", "safe_stat"): "por safe_open; el os.stat, solo donde no existe O_PATH",
     ("modules/exeid.py", "_shipped"): "O_PATH, y de ahí solo su montaje: no pregunta",
     ("modules/zonewalk.py", "open_root"): "la raíz de un contenedor, con O_PATH, y su montaje antes que nada",
+    ("modules/modguard.py", "running_exe"): "O_PATH, y su montaje antes que nada",
+    ("modules/peerid.py", "_sockprotoname"): "O_PATH, y su montaje antes que nada; lo demás, por ese descriptor",
     ("modules/safepath.py", "open_in_root"): "la raíz, con O_PATH; quien la pasa la miró antes (_foreign_fuse)",
 }
 BUILTIN = {m for t in (list, dict, set, str) for m in dir(t)}     # x.append(…) no es el append de ningún módulo

@@ -15,12 +15,13 @@ import socket  # noqa: E402
 import stat  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import peerid  # noqa: E402
+from arx.modules import fusefence, peerid  # noqa: E402
 
 
 class _Conn:
@@ -545,6 +546,67 @@ class TheReadOnlyWay(unittest.TestCase):
     def test_without_proc_it_cannot_be_checked(self):
         with self.assertRaises(peerid.Unverifiable):
             self.run_ro(cands=None)
+
+
+class TheProtocolOfADescriptor(unittest.TestCase):
+    """Un proceso cambia lo que tiene en un número cuando quiere: lo que se mira y se lee es lo que se abrió."""
+
+    def proto(self, there, risky=False, call=lambda: peerid._sockprotoname(500, 5)):
+        """(lo que dice de /proc/500/fd/5 si al abrirlo está `there`; las rutas a las que se pidió el xattr)."""
+        real, asked, opened = os.open, [], []
+
+        def open_(path, flags, *a, **k):
+            if path != "/proc/500/fd/5":
+                return real(path, flags, *a, **k)
+            if there is None:
+                raise OSError(errno.ENOENT, "x")
+            opened.append(os.dup(there))
+            return opened[-1]
+
+        def getxattr(path, name):
+            asked.append((path.rpartition("/")[0], int(path.rpartition("/")[2]) in opened, name))
+            return b"UNIX-STREAM\0"
+        with mock.patch.object(peerid.os, "open", open_), mock.patch.object(peerid.os, "getxattr", getxattr, create=True), \
+                mock.patch.object(fusefence, "fd_risky", lambda fd, pid=None: risky and (fd, pid) == (opened[-1], 500)):
+            got = call()
+        for fd in opened:
+            with self.assertRaises(OSError):       # cerrado
+                os.fstat(fd)
+        return got, asked
+
+    def test_a_socket(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        self.assertEqual(self.proto(a.fileno()), (b"UNIX-STREAM", [("/proc/self/fd", True, "system.sockprotoname")]))
+
+    def test_another_thing_in_its_place_is_not_asked(self):
+        """Entre leer el enlace («socket:[…]») y abrirlo hay ya otra cosa en ese número."""
+        with tempfile.TemporaryFile() as f:
+            for risky in (True, False):            # un fichero que sirve otro, o uno cualquiera
+                self.assertEqual(self.proto(f.fileno(), risky), (None, []))
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        self.assertEqual(self.proto(a.fileno(), True), (None, []))
+        self.assertEqual(self.proto(None), (None, []))
+
+    def test_what_is_not_known_does_not_hold_it(self):
+        with tempfile.TemporaryFile() as f, mock.patch.object(peerid, "diag_all", side_effect=AssertionError):
+            self.assertEqual(self.proto(f.fileno(), True, lambda: peerid.holds_read_only(9, 500, 100, 200, [5], True)),
+                             ("does not hold it", []))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux: sockfs")
+    def test_for_real(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        before = len(os.listdir("/proc/self/fd"))
+        self.assertTrue(peerid._sockprotoname(os.getpid(), a.fileno()).startswith(b"UNIX"))
+        with tempfile.TemporaryFile() as f:
+            self.assertIsNone(peerid._sockprotoname(os.getpid(), f.fileno()))
+        self.assertIsNone(peerid._sockprotoname(os.getpid(), 9999))
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
 
 def _dump_reply(socks):
