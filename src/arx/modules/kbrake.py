@@ -46,6 +46,7 @@ INODE_FROM = {"permission": ("file", "file"), "open": ("file", "file"), "ftrunca
 # hay nadie congelado); file_permission, el de cada read() y write() del sistema (0,3-0,5 µs más por llamada enganchado,
 # medido), solo mientras haya alguien congelado, y se suelta tras IDLE_DETACH_S sin nadie.
 ON_DEMAND = ("permission",)
+LINKS_EVERY_S = 5.0            # sin nadie a quien frenar, cada cuánto se mira si ya se puede soltar el enganche
 IDLE_DETACH_S = 60
 MAY_WRITE = 0x2
 FMODE_WRITE = 0x2
@@ -344,7 +345,7 @@ class Brake:
     def _links_loop(self) -> None:
         """Engancha file_permission en cuanto hay alguien congelado; lo suelta tras IDLE_DETACH_S sin nadie."""
         while not self.stop.is_set():
-            self.wake.wait(5)
+            self.wake.wait(LINKS_EVERY_S)
             self.wake.clear()
             if self.stop.is_set():
                 break

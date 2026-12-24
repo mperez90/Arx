@@ -1797,20 +1797,26 @@ def _quiet_env() -> dict:
 # El gate contesta a fanotify desde su hilo principal, y ese hilo preguntaba a systemd con `systemctl show` (quién es el
 # guardián, en qué estado está cada unidad): un hijo que espera a un permiso que solo puede dar quien espera al hijo.
 # Ahora: (1) a systemd se le pregunta por su socket privado de D-Bus (arx.sdbus), sin procesos hijos; y (2) en el gate,
-# un hilo propio (arx-gate-units) trae cada UNIT_CACHE_S lo de las dos unidades, por una sola conexión, y el resto del
-# gate lo lee de esa caché, sin esperar a nadie. Fuera del gate (la CLI, el guardián) se pregunta al momento, por D-Bus
+# un hilo propio (arx-gate-units) tiene al día cada UNIT_CACHE_S lo de las dos unidades, por una sola conexión, y el resto
+# del gate lo lee de esa caché, sin esperar a nadie. Fuera del gate (la CLI, el guardián) se pregunta al momento, por D-Bus
 # si es root y si no con `systemctl show`. El gate nunca lanza `systemctl`: sin respuesta de systemd, no sabe (y no barre).
 # Verificación de 0c8abc4: la caché caduca. Lo traído hace más de UNIT_STALE_S no se sabe (no da identidad nueva ni
-# deja barrer) y el gate avisa en alto de que no puede preguntar a systemd. Cada 2 s (antes 1: medido ≈0,3 % de un
-# núcleo); y cuando el gate no reconoce a quien debería (un guardián recién arrancado), pide traerlo ya (`refresh_soon`,
-# como mucho cada UNIT_SOON_S).
+# deja barrer) y el gate avisa en alto de que no puede preguntar a systemd. Cada 2 s; y cuando el gate no reconoce a
+# quien debería (un guardián recién arrancado), pide mirarlo ya (`refresh_soon`, como mucho cada UNIT_SOON_S).
+# Cada 2 s se preguntan solo las MARCAS (_unit_marks): cuándo cambió de estado cada unidad, su proceso principal y cuándo
+# leyó systemd los ficheros de las unidades. Con las de antes, lo que hay en la caché es lo de ahora, y se da por
+# confirmado; si alguna cambió, si una unidad está cambiando de estado, o si por la conexión pasó una señal que la nombra,
+# se pide entera. Y entera de todos modos cada UNIT_FULL_S.
 UNIT_CACHE_S = 2.0
+UNIT_FULL_S = 60.0
 UNIT_STALE_S = 5.0
 UNIT_SOON_S = 0.25
 _UNITS = ("arx.service", "arx-gate.service")
 RELAY_UNIT = "arx-gate-relay.service"        # gaterelay.UNIT (aquí sin importarlo: lo lee la caché del gate)
 _dns_known: dict = {"gate": None}   # en el gate: si el vigía del DNS está instalado según su estado sellado
 _unit_cache: dict = {"on": False, "data": {}, "at": {}}
+# lo último que se pidió entero (cuándo, de cuáles) y lo que había justo antes: las marcas y la última señal
+_unit_full: dict = {"at": -1e18, "units": (), "marks": None, "heard": None}
 _unit_wake = threading.Event()
 
 
@@ -1839,14 +1845,52 @@ def _gate_props() -> tuple[str, ...]:
         tuple(p for p in LAUNCH_PROPS if p not in ("InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
 
 
-def _refresh_units() -> None:
-    from arx import sdbus
+def _followed_units() -> tuple[str, ...]:
     # gatepin: el relevo de una actualización (su proceso principal), solo mientras está (su socket): preguntar por una
     # unidad transitoria que ya no existe hace que systemd intente cargarla cada vez y lo diga en el diario
-    units = _identity_units() + ((RELAY_UNIT,) if _relay_present() else ())
+    return _identity_units() + ((RELAY_UNIT,) if _relay_present() else ())
+
+
+def _unit_marks(units: tuple[str, ...]) -> tuple | None:
+    """Lo que cambia en systemd cuando cambia algo de esas unidades: cuándo cambió de estado cada una, su proceso principal,
+    y cuándo leyó sus ficheros (None si esta versión no lo dice: lo dice entonces su señal). None si no contesta."""
+    from arx import sdbus
+    got = sdbus.ask([(*sdbus.MANAGER, "UnitsLoadTimestampMonotonic"),
+                     *((sdbus.unit_path(u), iface, name) for u in units for iface, name in (
+                         ("org.freedesktop.systemd1.Unit", "StateChangeTimestampMonotonic"),
+                         ("org.freedesktop.systemd1.Service", "MainPID")))])
+    return None if got is None else tuple(got)
+
+
+def _keep_units() -> None:
+    """Un repaso del hilo: confirma lo que hay en la caché o, si cambió algo, lo pide entero."""
+    from arx import sdbus
+    units, now = _followed_units(), time.monotonic()
+    if units != _unit_full["units"]:
+        sdbus.follow(units)
+    marks = _unit_marks(units)
+    if marks is None:
+        return                                    # sin respuesta: lo que hay caduca (UNIT_STALE_S)
+    data, heard = _unit_cache["data"], sdbus.heard()
+    if heard is not _unit_full["heard"] or marks != _unit_full["marks"] or units != _unit_full["units"] or \
+            now - _unit_full["at"] >= UNIT_FULL_S or any(data.get(u, {}).get("ActiveState") in TRANSIENT_STATES for u in units):
+        if _refresh_units(units):                 # si no sale entera, nada se da por visto: se vuelve a pedir
+            _unit_full.update(at=now, units=units, marks=marks, heard=heard)
+        return
+    for unit in units:
+        if unit != RELAY_UNIT:
+            data[unit] = {**data[unit], "_code": _read_unit_code(unit, data[unit])}   # sus ficheros, si cambiaron en el disco
+        _unit_cache["at"][unit] = now
+    arxprog.verify_pending()
+
+
+def _refresh_units(units: tuple[str, ...] | None = None) -> bool:
+    """Lo de las unidades, entero. True si systemd contestó por todas."""
+    from arx import sdbus
+    units = _followed_units() if units is None else units
     got = sdbus.show_many(units, _gate_props())
     if got is None:
-        return
+        return False
     now = time.monotonic()
     for unit in units:
         if isinstance(got.get(unit), dict):
@@ -1855,6 +1899,7 @@ def _refresh_units() -> None:
             _unit_cache["data"][unit] = got[unit]
             _unit_cache["at"][unit] = now
     arxprog.verify_pending()                      # los intérpretes que el hilo principal dejó por comprobar
+    return all(isinstance(got.get(unit), dict) for unit in units)
 
 
 def _units_loop() -> None:
@@ -1866,10 +1911,9 @@ def _units_loop() -> None:
             time.sleep(max(0.0, UNIT_SOON_S - (time.monotonic() - last)))
         last = time.monotonic()
         try:
-            _refresh_units()
+            _keep_units()
         except Exception as _err:  # noqa: BLE001 - la caché se queda con lo último (y caduca); nunca tumba al gate
             vitals.swallowed("selfprotect._units_loop", _err)
-            pass
 
 
 def refresh_soon() -> None:
@@ -1921,10 +1965,9 @@ def start_unit_cache() -> None:
         return
     _unit_cache["on"] = True
     try:
-        _refresh_units()
+        _keep_units()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.start_unit_cache", _err)
-        pass
     threading.Thread(target=_units_loop, name="arx-gate-units", daemon=True).start()
 
 
@@ -3647,6 +3690,9 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
             for p in _lineage(cand):
                 out.setdefault(p, child)
     return out
+
+
+PROCS_AGAIN_S = 10.0   # aunque no haya nacido ningún proceso, cada cuánto se recorren otra vez los descendientes de Arx
 
 
 # ── lo ajeno en los cgroups de Arx (verificación 0.1.2, S-N3; verificación final N3) ─────────────────────────────
@@ -6199,6 +6245,18 @@ class Keeper:
             self.events.append({"at": time.time(), "action": "self_cgroup_view", "missing": missing,
                                 "verified": bool(v.get("verified")), "why": v.get("why")})
 
+    def _arx_procs(self) -> dict[int, int]:
+        """arx_procs. Los descendientes se recorren (cada hilo de cada proceso, en /proc) solo si ha nacido alguien en el
+        sistema desde la vez anterior, o si el proceso principal de una unidad es otro."""
+        from arx.modules import procid
+        now, born = time.monotonic(), procid.births()     # antes de mirar: lo que nazca entre medias se ve la vez siguiente
+        of = (born, [(_main_pid(unit), tuple(_ambiguous.get(unit) or ())) for unit, _role in PROTECTED_UNITS])
+        seen = self.__dict__.setdefault("_procs_seen", {"of": None, "at": -1e18, "procs": {}})
+        if born is None or of != seen["of"] or now - seen["at"] >= PROCS_AGAIN_S:
+            seen.update(of=of, at=now, procs={p: (role, st[1]) for p, role in arx_procs().items() if (st := _stat(p))})
+            return {p: role for p, (role, _start) in seen["procs"].items()}
+        return {p: role for p, (role, start) in seen["procs"].items() if (st := _stat(p)) and st[1] == start}   # y no otro con su pid
+
     def _cgview_blind(self) -> None:
         v = _cgfiles_view
         st = self.__dict__.setdefault("_cgblind", {"n": {}, "told": None})
@@ -7145,7 +7203,7 @@ class Keeper:
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.arx_procs"):
-            procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
+            procs = self._arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
         with section("keeper.identity"):
             try:
                 self._identity_events(procs)
@@ -7334,13 +7392,13 @@ class Keeper:
             rl = self.rl
             try:
                 if rl is None:
-                    time.sleep(1.0)
-                elif rl.wait(1.0):
+                    time.sleep(READERS_WAIT_S)
+                elif rl.wait(READERS_WAIT_S):
                     self._peek_readers()
             except Exception as _err:  # noqa: BLE001 - lo mira también el repaso de cada 200 ms (arx-kcover)
                 if rl is self.rl:          # si no, se cerró mientras se esperaba: lo sustituyó otro
                     vitals.swallowed("selfprotect.Keeper._readers_loop", _err)
-                time.sleep(0.2)
+                time.sleep(READERS_AGAIN_S)
 
     def _sg_status(self) -> dict:
         """Para arx protect status y arx doctor: sin los programas LSM, qué sigue en vigor y qué no; si no cargó, cuándo
@@ -8315,7 +8373,7 @@ class Keeper:
                         # O7: al terminar una transacción de dpkg/rpm, el inodo nuevo de cada fcap entra ya, no a los
                         # 60-90 s del barrido del guardián. L1-7: cada segundo (la clave lleva el ctime: un chmod o un
                         # enlace de root la cambia y, comprobada otra vez la capacidad, vuelve a valer al momento)
-                        maps.set_fcaps(kguard.fcap_keys(self.fcap_paths))
+                        maps.set_fcaps(kguard.fcap_keys(self.fcap_paths, seen=self.__dict__.setdefault("_fcap_seen", {})))
                     # revisión de L1 (#3): las excepciones de kshield, al momento si cambió la base de paquetes o se
                     # actualizó un runtime conocido (antes, hasta 30 s sin poder arrancar contenedores)
                     shield = getattr(kc, "shield", None) if kc is not None else None
@@ -13715,6 +13773,7 @@ PLANNED_STOP = "/run/arx/planned-stop"
 # abrió la ventana de una cuenta): cada STOP_RECHECK_S, mientras systemd tenga esa parada pendiente y como mucho
 # STOP_RECHECK_MAX_S (más de lo que espera systemd: TimeoutStopSec=90 en las unidades de Arx).
 STOP_RECHECK_S = 1.0
+STOP_LOOK_S = 1.0        # sin nada que lo despierte, cada cuánto mira arx-stop si le apuntaron algo
 STOP_AGAIN_S = 1.0       # y lo que se espera antes de volver a esperar, si esperar es lo que falló
 ACCEPT_AGAIN_S = 0.2     # tras una conexión que no se pudo atender (sin descriptores, sin tareas), antes de la siguiente
 STOP_RECHECK_MAX_S = 120.0
@@ -15087,7 +15146,7 @@ class StopPolicy:
         while not self._closed:
             asked = False
             try:
-                self._woken(1.0)       # la tubería lo despierta en el acto; sin ella, mira lo apuntado cada segundo
+                self._woken(STOP_LOOK_S)       # la tubería lo despierta en el acto; sin ella, mira lo apuntado cada segundo
                 self._drain()
                 if self._closed:
                     return
@@ -15513,6 +15572,8 @@ UNCHECKED_EVERY_S = 3600.0  # y otra vez cada hora mientras dure
 
 READERS_MAX = 32               # cuántos de una vez se miran al momento (_peek_readers)
 READS_KEEP_S = 60.0            # lo apuntado cuyo intento aún no ha salido, y lo que se vio de cada proceso
+READERS_WAIT_S = 1.0           # arx-readers: lo que espera una lectura nueva antes de volver a mirar qué conjunto hay
+READERS_AGAIN_S = 0.2          # y tras un fallo
 KEY_NAMES = 64                 # inodos de las llaves de Arx cuyo nombre se recuerda (_name_keys)
 
 
@@ -18272,11 +18333,14 @@ def secrets_handover(st: dict) -> list[dict]:
 
 
 SECRETS_RELAY_S = 2.0
-_relay = {"on": False}
+SECRETS_CALM_S = 20.0     # sin nada nuevo desde hace esto, al gate se le pregunta cada SECRETS_SURE_S y no en cada vuelta
+SECRETS_SURE_S = 10.0
+_relay: dict = {"on": False}
+_relay_seen: dict = {"marks": None, "since": -1e18, "asked": -1e18}
 
 
 def start_secrets_relay() -> None:
-    """En el guardián: un hilo que pregunta cada SECRETS_RELAY_S si el gate espera los secretos y, si es así, hace el
+    """En el guardián: un hilo que mira cada SECRETS_RELAY_S si el gate espera los secretos y, si es así, hace el
     relevo ya (el barrido, cada 30 s, dejaba el gate sin poder comprobar códigos hasta medio minuto tras reiniciarse).
     Los avisos los sigue dando el barrido."""
     if _relay["on"]:
@@ -18468,10 +18532,20 @@ def _wait_guard_registered(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sl
 
 def _secrets_relay_once() -> None:
     """Una vuelta del hilo de los secretos: si el gate espera los secretos o perdió su registro en el conjunto (lab de
-    gatepin), el paso ya."""
+    gatepin), el paso ya. Se le pregunta en cada vuelta mientras el gate o las cuentas son nuevos o algo le falta; cuando
+    todo lleva SECRETS_CALM_S igual, cada SECRETS_SURE_S."""
+    now, marks, seen = time.monotonic(), (statsig.settling_at(SOCK), _watch_sig("accounts")), _relay_seen
+    if marks != seen["marks"]:                 # otro gate (crea su socket al arrancar), o cambió una cuenta
+        seen.update(marks=marks, since=now)
+    elif now - seen["since"] >= SECRETS_CALM_S and now - seen["asked"] < SECRETS_SURE_S:
+        return
+    seen["asked"] = now
     st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
-    if (st.get("totp_wait") or st.get("registered") is False) and st.get("started"):
+    missing = st.get("totp_wait") or st.get("registered") is False
+    if missing and st.get("started"):
         _try_handover(st)          # los avisos, del barrido (secrets_handover)
+    if missing or not st.get("started"):
+        seen["since"] = now
     _refresh_seen(st)
 
 
