@@ -13214,4 +13214,14 @@ ES = {
         "✓ Hibernar espera a una ventana: sudo arx protect modules unlock --minutes 10",
     "{account} let this server hibernate without a window": "{account} dejó que este servidor hiberne sin una ventana",
     "{account} made hibernating wait for a window": "{account} hizo que hibernar espere a una ventana",
+    "{units} asks systemd to open it and hand it over": "{units} le pide a systemd que lo abra y se lo dé",
+    "to close it, stop that unit; if it is yours, nothing to do":
+        "para cerrarlo, detén esa unidad; si es tuyo, no hay que hacer nada",
+    "to close it, end that program or restart its service; if it is yours, nothing to do":
+        "para cerrarlo, termina ese programa o reinicia su servicio; si es tuyo, no hay que hacer nada",
+    "{comm} (pid {pid}, uid {uid}) has had {path} open since before; opening it now waits for a window":
+        "{comm} (pid {pid}, uid {uid}) tiene {path} abierto desde antes; abrirlo ahora espera a una ventana",
+    "  already open   ⚠ {comm} (pid {pid}) has had {path} open since before":
+        "  ya abierto     ⚠ {comm} (pid {pid}) tiene {path} abierto desde antes",
+    "  already open   ⚠ and {n} more": "  ya abierto     ⚠ y {n} más",
 }

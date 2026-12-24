@@ -49,7 +49,7 @@ PROBE = 11                      # una sonda en el núcleo (kprobe) o en un progr
 NAMES = {KCORE: "kcore", DEVMEM: "devmem", MODULE: "module", KEXEC: "kexec", HIBERNATE: "hibernate", SWAP: "swap",
          CRASH: "kdump", TRACE: "bpf", BPFREAD: "bpf-read", BPFWRITE: "bpf-write", PROBE: "probe"}
 OBSERVES = (TRACE, PROBE)       # lo que también hacen los contenedores, los agentes de un servidor y Arx al arrancar
-BY_INIT = (SWAP, TRACE)         # lo que hace el PID 1 por sus unidades
+SWAP_CALLS = {"x86_64": (167, 168), "aarch64": (224, 225)}      # swapon y swapoff
 # el valor de `core`: qué se hace, un dato de ese código (con PROBE, el tipo de la PMU de uprobes), hasta cuándo dura la ventana
 # de toda la autoprotección, hasta cuándo la de módulos, y de quién es esta (loginuid | sesión de auditoría << 32)
 RULE = struct.Struct("<IIQQQ")
@@ -120,7 +120,7 @@ def needs(btf) -> tuple[dict, dict]:
             {"loginuid": m("task_struct", "loginuid"), "sessionid": m("task_struct", "sessionid"), "mm": m("task_struct", "mm"),
              "exe_file": m("mm_struct", "exe_file"), "kexec_regs": modguard.kexec_regs(btf) if typed else None,
              "f_path": m("file", "f_path"), "d_name": m("dentry", "d_name"), "qstr_name": m("qstr", "name"),
-             "s_magic": m("super_block", "s_magic")})
+             "s_magic": m("super_block", "s_magic"), "swap_calls": SWAP_CALLS.get(os.uname().machine)})
 
 
 def _has(off: dict, names) -> bool:
@@ -184,6 +184,25 @@ def _only(codes, of, then: list, end: str) -> list:
     return [*[("jeq_imm", 8, c, f"in_{end}") for c in some], ("ja", end), f"in_{end}", *then, end] if some else []
 
 
+def _nr(regs: dict, unread: str) -> list:
+    """r2 = el número de la llamada en la que está quien corre, y r0 = sus registros; a `unread` si no se pueden leer."""
+    from arx.modules import modguard as mg
+    return [b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(1, 0), b.call(mg.HELPER_TASK_PT_REGS), ("jeq_imm", 0, 0, unread),
+            (b.ldx_w if regs["nr_size"] == 4 else b.ldx_dw)(2, 0, regs["nr"])]
+
+
+def _init(off: dict, codes) -> list:
+    """Lo que hace el PID 1 por sus unidades: cargar sus programas, y poner y quitar el swap, que lo abre dentro de esas dos
+    llamadas (donde no se puede leer cuál es, siempre). Lo demás que abra es para dárselo a una unidad, y se juzga como lo de
+    cualquier servicio."""
+    first = [b.ldx_w(1, 10, -16)]
+    regs, calls = off.get("kexec_regs"), off.get("swap_calls")
+    swap = [("jeq_imm", 1, 1, "allow")] if not regs or not calls else [
+        ("jne_imm", 1, 1, "started"), *_nr(regs, "started"), *[("jeq_imm", 2, n, "allow") for n in calls], "started"]
+    return [*_only(codes, (TRACE,), [*first, ("jeq_imm", 1, 1, "allow")], "loader"),
+            *_only(codes, (SWAP,), [*first, *swap], "swapper")]
+
+
 def _whose(off: dict) -> list:
     """Hay una ventana de módulos: a `allow` si es de la sesión de quien lo pide o no es de ninguna; r6 = la tarea."""
     if not _has(off, ("loginuid", "sessionid")):
@@ -213,8 +232,7 @@ def _judge(off: dict, m: dict, codes) -> list:
         b.ldx_dw(7, 0, 8), b.ldx_dw(1, 0, 16), b.stx_dw(10, 1, AT_MINE), b.ldx_dw(1, 0, 24), b.stx_dw(10, 1, AT_WHOSE),
         *b._sec_vacant(m["occupied"], "allow"),
         *b._sec_who(off, m["who"], (b.ROLE_GATE, b.ROLE_GUARD), "allow"),       # [r10-16] = quién lo pide
-        # pid 1 abre el swap al montarlo y al quitarlo, sin ejecutar nada, y carga los programas de sus unidades
-        *_only(codes, BY_INIT, [b.ldx_w(1, 10, -16), ("jeq_imm", 1, 1, "allow")], "asker"),
+        *_init(off, codes),
         b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(6, 0),
         b.call(b.HELPER_KTIME), ("jgt_reg", 7, 0, "allow"),
         b.ldx_dw(1, 10, AT_MINE), ("jgt_reg", 1, 0, "open"), ("ja", "shut"), "open", *_whose(off), "shut",
@@ -266,9 +284,7 @@ def _kexec_kind(regs: dict | None) -> list:
     if regs is None:
         return [b.mov_imm(8, CRASH)]
     return [
-        b.mov_imm(8, KEXEC),
-        b.call(b.HELPER_CURRENT_TASK_BTF), b.mov_reg(1, 0), b.call(mg.HELPER_TASK_PT_REGS), ("jeq_imm", 0, 0, "typed"),
-        (b.ldx_w if regs["nr_size"] == 4 else b.ldx_dw)(2, 0, regs["nr"]),
+        b.mov_imm(8, KEXEC), *_nr(regs, "typed"),
         ("jeq_imm", 2, regs["file_nr"], "byfile"), ("jne_imm", 2, regs["load_nr"], "typed"),
         b.ldx_dw(2, 0, regs["load_segs"]), ("jeq_imm", 2, 0, "allow"),
         b.ldx_dw(2, 0, regs["load_flags"]), b.and_imm(2, mg.KEXEC_ON_CRASH), ("jne_imm", 2, 0, "crash"), ("ja", "typed"),
@@ -778,8 +794,11 @@ def _observes_finding(e: dict, out: dict, who: dict, name: str) -> dict:
 
 def denied_finding(e: dict) -> dict:
     """El hallazgo de un intento con CORE_MARK (`self_denied`): lo que se negó (crítico si lo pidió una cuenta que no
-    administra) o, con WIDE, lo que se dejó pasar."""
+    administra) o, con WIDE, lo que se dejó pasar. Si lo pidió el PID 1, para qué unidad."""
+    from arx.modules import heldfds
     out = _finding(e)
+    if (units := heldfds.units_text(e)):
+        out["why"] = f"{units}; {out['why']}"
     if _outsider(e) and int(e.get("target") or 0) < WIDE:
         out.update(sev="crit", target={**out["target"], "session": "nonadmin", "loginuid": e["loginuid"]})
     return out

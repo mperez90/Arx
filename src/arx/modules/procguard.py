@@ -161,12 +161,11 @@ def sigio_program(off: dict, protect_fd: int, tries_fd: int, owners_fd: int) -> 
         "allow", b.mov_imm(0, 0), b.exit_()])
 
 
-def _others(mark: int, code: int | None = None) -> list:
-    """Sigue si quien corre no es el propio proceso (r8) ni pid 1. Deja r7 = la marca y, con `code`, ese código en los 32
-    bits de arriba de r8."""
+def _others(mark: int, code: int) -> list:
+    """Sigue si quien corre no es el propio proceso (r8) ni pid 1. Deja r7 = la marca y ese código en los 32 bits de arriba
+    de r8."""
     return [b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), ("jeq_reg", 0, 8, "allow"), ("jeq_imm", 0, 1, "allow"),
-            *([b.mov_imm(1, code), b.lsh_imm(1, 32), b.or_reg(8, 1)] if code is not None else []),
-            b.mov_imm(7, mark)]
+            b.mov_imm(1, code), b.lsh_imm(1, 32), b.or_reg(8, 1), b.mov_imm(7, mark)]
 
 
 def limit_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, what: str) -> bytes:
@@ -195,7 +194,8 @@ def _read(base: int, offset: int, size: int) -> list:
 def files_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, kfiles_fd: int,
                   daemons_fd: int | None = None) -> bytes:
     """file_open: abrir PARA ESCRIBIR un fichero de /proc/<pid> de Arx (r8 = su tgid; el de un hilo lleva a su proceso) o
-    uno de `kfiles` (r8 = su código; si su valor dice que no se niega, solo se apunta)."""
+    uno de `kfiles` (r8 = su código; si su valor dice que no se niega, solo se apunta). Lo que abre el PID 1 puede ser para
+    dárselo a una unidad: uno de `kfiles`, como de cualquiera; lo de /proc/<pid>, se apunta."""
     memory = [] if any(off.get(k) is None for k in ("f_path", "p_dentry", "d_name", "q_name")) else [
         b.ldx_dw(1, 6, 0), b.ldx_dw(1, 1, off["f_path"] + off["p_dentry"]),
         b.ldx_dw(7, 1, off["d_name"] + off["q_name"]),
@@ -234,7 +234,9 @@ def files_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, kfil
         b.ldx_w(1, 0, 0), b.stx_w(10, 1, -8),
         b.st_w(10, -112, 1),
         *memory,
-        *_others(PROCF_MARK),
+        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), ("jeq_reg", 0, 8, "allow"),
+        ("jne_imm", 0, 1, "marked"), b.st_w(10, -112, 0),
+        "marked", b.mov_imm(7, PROCF_MARK),
         ("ja", "decide"),
         "kernel",
         b.stx_dw(10, 3, -120),                                     # qué sistema de ficheros
@@ -246,7 +248,6 @@ def files_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, kfil
         *daemons,
         "listed",
         b.st_w(10, -8, 0),                                         # ni los hijos de Arx
-        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), ("jeq_imm", 0, 1, "allow"),
         b.mov_imm(7, KFILE_MARK),
         "decide",
         *b._self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, target_is_task=False, strict_slot=-112)])
@@ -408,9 +409,10 @@ class ProcGuard:
     def own_path(self, code: int) -> str | None:
         return self.paths[code - 1] if 0 < code <= len(self.paths) else None
 
-    def noted(self, sig: int, target: int) -> bool:
+    def noted(self, sig: int, target: int, sender: int | None = None) -> bool:
         """¿Ese intento solo se apuntó, sin negarlo?"""
-        return sig == KFILE_MARK and not self.denies(target) or sig in (PERF_MARK, NOTIFY_MARK) and target >= WIDE
+        return sig == KFILE_MARK and not self.denies(target) or sig in (PERF_MARK, NOTIFY_MARK) and target >= WIDE \
+            or sig == PROCF_MARK and sender == 1
 
     def guard_kernel_files(self, sysrq_allowed: bool = False) -> None:
         """Los de KERNEL_FILES que hay en este núcleo. `sysrq_allowed`: escribir en /proc/sysrq-trigger solo se apunta (un
@@ -610,8 +612,12 @@ def _what(e: dict) -> tuple[str, str, str, str]:
 
 
 def denied_finding(e: dict) -> dict:
-    """El hallazgo de un intento de `MARKS` (`self_denied`); con `noted`, uno que se apuntó sin negarlo."""
+    """El hallazgo de un intento de `MARKS` (`self_denied`); con `noted`, uno que se apuntó sin negarlo. Si lo pidió el PID 1,
+    para qué unidad."""
+    from arx.modules import heldfds
     sev, what, why, item = _what(e)
+    if (units := heldfds.units_text(e)):
+        why = f"{units}; {why}"
     out = {"kind": "self_tamper", "sev": sev, "why": why,
            "target": {"pid": e.get("sender") or None, "exe": e.get("exe"), "comm": e.get("comm")},
            "fp_key": f"self_tamper|procguard|{e.get('exe')}|{item}"}

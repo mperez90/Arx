@@ -28,7 +28,7 @@ from arx.modules import bpflsm, doctor, procguard, selfprotect, tpmusers  # noqa
 
 NOW = 10 ** 9
 PROTECT, STATE, TRIES, OWNERS, KFILES, DAEMONS, WHO, OWN = 3, 4, 5, 6, 7, 8, 9, 10
-ARX, HELPER, SHELL = 500, 501, 900             # el guardián, un hijo suyo y alguien de fuera
+ARX, HELPER, DNS, SHELL = 500, 501, 502, 900        # el guardián, un hijo suyo, el vigía del DNS y alguien de fuera
 # un núcleo inventado: dónde está cada campo
 OFF = {**{n: 1000 + i for i, n in enumerate(procguard.HOOKS)},
        "tgid": 0x10, "mm": 0x18, "real_parent": 0x20, "pid_links": 0x30, "exe_file": 0x40, "tasks": 0x50,
@@ -55,7 +55,7 @@ class Programs(unittest.TestCase):
         self.window, self.off = 0, dict(OFF)
 
     def vm(self, pid, *args):
-        roles = {u32(ARX): u32(bpflsm.ROLE_GUARD), u32(HELPER): u32(bpflsm.ROLE_CHILD)}
+        roles = {u32(ARX): u32(bpflsm.ROLE_GUARD), u32(HELPER): u32(bpflsm.ROLE_CHILD), u32(DNS): u32(bpflsm.ROLE_WATCH)}
         vm = VM({PROTECT: HashMap(4, 4, roles), STATE: HashMap(4, 24, {u32(0): u64(self.window, 0, 0)}),
                  TRIES: self.tries, OWNERS: self.owners, KFILES: self.kfiles, DAEMONS: self.daemons}, pid=pid, now=NOW,
                 comm=b"tarea-con-nombre", uid=33)
@@ -242,9 +242,14 @@ class Files(Programs):
     def test_what_is_of_a_process_of_arx(self):
         self.assertEqual(self.open(), (-errno.EPERM, {(SHELL, procguard.PROCF_MARK): (1, ARX)}))
         self.tries.items.clear()
-        for pid in (1, ARX):
-            self.assertEqual(self.open(pid=pid), (0, {}))
+        self.assertEqual(self.open(pid=ARX), (0, {}))
+        self.assertEqual(self.open(pid=1, of=1), (0, {}))
+        self.assertEqual(self.open(pid=1), (0, {(1, procguard.PROCF_MARK): (1, ARX)}))      # puede ser para una unidad
+        self.tries.items.clear()
         self.assertEqual(self.open(pid=HELPER, of=HELPER), (0, {}))
+        self.assertEqual(self.open(pid=DNS, of=DNS), (0, {}))
+        self.assertEqual(self.open(pid=DNS), (-errno.EPERM, {(DNS, procguard.PROCF_MARK): (1, ARX)}))
+        self.tries.items.clear()
         self.assertEqual(self.open(mode=1), (0, {}))            # leer
         self.assertEqual(self.open(of=SHELL + 1), (0, {}))
         self.assertEqual(self.open(of=0), (0, {}))
@@ -267,10 +272,10 @@ class Files(Programs):
     def test_a_file_of_the_kernel(self):
         self.kfile(1, True)
         self.assertEqual(self.open(of=None), (-errno.EPERM, {(SHELL, procguard.KFILE_MARK): (1, 1)}))
-        self.assertEqual(self.open(of=None, pid=HELPER)[0], -errno.EPERM)
+        for pid in (HELPER, 1):
+            self.assertEqual(self.open(of=None, pid=pid)[0], -errno.EPERM, pid)
         self.tries.items.clear()
-        for pid in (1, ARX):
-            self.assertEqual(self.open(of=None, pid=pid), (0, {}), pid)
+        self.assertEqual(self.open(of=None, pid=ARX), (0, {}))
         self.assertEqual(self.open(of=None, ino=78), (0, {}))
         self.assertEqual(self.open(of=None, mode=1), (0, {}))
         self.assertEqual(self.open(magic=procguard.SYSFS_MAGIC, of=None), (0, {}))   # el mismo inodo, en sysfs
@@ -280,6 +285,8 @@ class Files(Programs):
     def test_one_that_is_only_noted(self):
         self.kfile(3, False, magic=procguard.SYSFS_MAGIC)
         self.assertEqual(self.open(magic=procguard.SYSFS_MAGIC), (0, {(SHELL, procguard.KFILE_MARK): (1, 3)}))
+        self.tries.items.clear()
+        self.assertEqual(self.open(magic=procguard.SYSFS_MAGIC, pid=1), (0, {(1, procguard.KFILE_MARK): (1, 3)}))
 
     def test_the_services_that_retire_memory(self):
         self.kfile(2, True, magic=procguard.SYSFS_MAGIC)
@@ -524,6 +531,8 @@ class Loading(unittest.TestCase):
                                   (procguard.NOTIFY_MARK, 2, False), (procguard.NOTIFY_MARK, procguard.WIDE, True),
                                   (procguard.LIMIT_MARK, 3 << 32 | 500, False), (procguard.PROCF_MARK, 3, False)):
             self.assertIs(g.noted(sig, target), want, (sig, target))
+            self.assertIs(g.noted(sig, target, 1), want or sig == procguard.PROCF_MARK, (sig, target))
+            self.assertIs(g.noted(sig, target, 9), want, (sig, target))
 
     def test_without_the_program_nothing_to_write(self):
         k, g = self.guard({**OFF, "files": None, "notify": None})
@@ -692,7 +701,7 @@ class InTheKeeper(unittest.TestCase):
         self.assertEqual(self.k.auth, {})
 
     def test_what_an_attempt_carries(self):
-        self.guard.noted = lambda sig, target: target >= procguard.WIDE
+        self.guard.noted = lambda sig, target, sender: target >= procguard.WIDE
         self.guard.own_path = {2: "/etc/arx"}.get
         exe = ["/usr/sbin/clamd"]
         ask = lambda sig, target, sg=self.k.sg: selfprotect._procguard_extra(  # noqa: E731
@@ -709,7 +718,7 @@ class InTheKeeper(unittest.TestCase):
             self.assertEqual(ask(procguard.NOTIFY_MARK, 2, types.SimpleNamespace()), {})
 
     def test_an_attempt_that_was_noted(self):
-        self.guard.noted = lambda sig, target: True
+        self.guard.noted = lambda sig, target, sender: True
         self.k.sg.attempts = lambda: [{"sender": 9, "comm": "sbd", "uid": 0, "sig": procguard.KFILE_MARK, "n": 1, "target": 1}]
         self.k.sec = self.k.mg = self.k.kc = None
         with mock.patch.object(selfprotect, "_tries_full", return_value=[]):

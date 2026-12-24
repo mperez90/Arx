@@ -21,6 +21,7 @@ class VM:
     def __init__(self, maps: dict, pid: int = 100, now: int = 10 ** 9, name: bytes = b"", value: bytes = b"",
                  comm: bytes = b"prueba", uid: int = 0, task: int = TASK, tid: int | None = None):
         self.mem: dict[int, int] = {}
+        self.unset: set[int] = set()                        # lo de la pila que el programa no ha escrito
         self.maps, self.pid, self.now, self.name, self.value = maps, pid, now, name, value
         self.comm, self.uid, self.task, self.tid = comm, uid, task, pid if tid is None else tid
         self.heap, self.live, self.regs = 0x800000, {}, 0
@@ -30,8 +31,11 @@ class VM:
     def put(self, at: int, data: bytes) -> None:
         for i, c in enumerate(data):
             self.mem[at + i] = c
+        self.unset.difference_update(range(at, at + len(data)))
 
     def get(self, at: int, n: int) -> bytes:
+        if not self.unset.isdisjoint(range(at, at + n)):
+            raise AssertionError(f"r10{at - STACK} se lee sin haberlo escrito")
         return bytes(self.mem.get(at + i, 0) for i in range(n))
 
     def items(self, fd: int) -> dict:
@@ -42,7 +46,7 @@ class VM:
     def run(self, code: bytes, ctx: int = CTX, limit: int = 20000) -> int:
         r = [0] * 11
         r[1], r[10], pc = ctx, STACK, 0
-        self.put(STACK - 512, b"\xA5" * 512)                # la pila no llega a ceros: lo que se lee, antes se escribió
+        self.unset = set(range(STACK - 512, STACK))         # lo que se lee de la pila, antes se escribió
         insns = [struct.unpack("<BBhi", code[i:i + 8]) for i in range(0, len(code), 8)]
         for _ in range(limit):
             op, regs, off, imm = insns[pc]

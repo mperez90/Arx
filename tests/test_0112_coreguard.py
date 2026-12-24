@@ -42,7 +42,7 @@ OFF = {"tgid": 0x10, "group_leader": 0x18, "start": 0x28, "loginuid": 0x30, "mm"
        "real_parent": 0x50, "task_fs": 0x58, "thread_pid": 0x60, "cgroups": 0x68, "fs_root": 0x18, "path_dentry": 0x08,
        "pid_level": 0x04, "pid_numbers": 0x60, "upid_ns": 0x08, "child_reaper": 0x40, "dfl_cgrp": 0x88, "cg_level": 0xEC,
        "kn": 0x100, "cg_self": 0x10, "css_parent": 0xD0, "kn_name": 0x70, "sessionid": 0x34, "f_path": 0x40, "d_name": 0x20,
-       "qstr_name": 0x08, "s_magic": 0x60, "event_attr": 0xD0, "attr_type": 0x04}
+       "qstr_name": 0x08, "s_magic": 0x60, "event_attr": 0xD0, "attr_type": 0x04, "swap_calls": (224, 225)}
 MM, EXE, EXE_INODE, EXE_SB, FILE, INODE, PT = (0x100000 * i for i in range(2, 9))
 KEY = bpflsm.file_key(0x800002, 77, 5)
 WAYS = {cg.KCORE: 20, cg.DEVMEM: 2, cg.MODULE: 1, cg.HIBERNATE: 5, cg.BPFREAD: 23, cg.BPFWRITE: 16, cg.PROBE: 22}
@@ -247,8 +247,39 @@ class TheSwap(Programs):
         for session in (True, False):
             self.assertEqual(self.ask(FILE, flags=self.RULE, session=session, swaps=(0x800003,), file=file, exe=(cg.SWAP,)),
                              (0, {}))
-        self.assertEqual(self.ask(FILE, flags=self.RULE, swaps=(0x800003,), file=file, pid=1), (0, {}))
         self.assertEqual(self.ask(FILE, flags=self.RULE, swaps=(0x800003,), file=file, until=NOW + 1), (0, {}))
+        for calls in cg.SWAP_CALLS.values():
+            for nr, want in ((calls[0], 0), (calls[1], 0), (calls[0] - 1, -1), (257, -1), (437, -1)):
+                for size in (8, 4):
+                    got = self.ask(FILE, flags=self.RULE, swaps=(0x800003,), file=file, pid=1, call=(nr, 0, 0),
+                                   off={**OFF, "swap_calls": calls, "kexec_regs": {**REGS, "nr_size": size}})
+                    self.assertEqual(got[0], want, (nr, size))
+                    self.assertEqual(got[1], {} if want == 0 else {cg.CORE_MARK: cg.SWAP})
+            # la llamada solo cuenta en el PID 1
+            self.assertEqual(self.ask(FILE, flags=self.RULE, swaps=(0x800003,), file=file, call=(calls[1], 0, 0),
+                                      off={**OFF, "swap_calls": calls})[0], -1)
+        self.assertEqual(self.ask(FILE, flags=self.RULE, swaps=(0x800003,), file=file, pid=1)[0], -1)     # sin registros
+
+    def test_pid_1_only_opens_the_swap(self):
+        """Lo demás de coreguard que no es de sus unidades, como de cualquiera."""
+        for program, args, codes in ((cg.reason_program, (WAYS[cg.KCORE],), (cg.KCORE,)),
+                                     (cg.reason_program, (WAYS[cg.DEVMEM],), (cg.DEVMEM,)),
+                                     (cg.load_program, (modguard.READING_KEXEC_IMAGE,), (cg.KEXEC, cg.CRASH)),
+                                     (cg.read_program, (0, modguard.READING_KEXEC_IMAGE), (cg.KEXEC, cg.CRASH))):
+            self.program = program
+            for call in ((REGS["load_nr"], 0, 1), (REGS["load_nr"], 1, 1), (cg.SWAP_CALLS["aarch64"][1], 0, 0)):
+                got, tried = self.ask(*args, flags=dict.fromkeys(codes, S | O), pid=1, call=call)
+                self.assertEqual((got, tried[cg.CORE_MARK] in codes), (-1, True), (program, call))
+
+    def test_pid_1_where_its_call_cannot_be_read(self):
+        file = (1, self.BLK, 0, 0x800003)
+        for lost in ("kexec_regs", "swap_calls"):
+            self.assertEqual(self.ask(FILE, flags=self.RULE, swaps=(0x800003,), file=file, pid=1, off={**OFF, lost: None}),
+                             (0, {}))
+
+    def test_the_numbers_of_swapon_and_swapoff(self):
+        self.assertEqual(cg.SWAP_CALLS, {"x86_64": (167, 168), "aarch64": (224, 225)})
+        self.assertEqual(set(cg.SWAP_CALLS), set(modguard.KEXEC_CALLS))
 
 
 class WhereItRuns(Programs):
@@ -479,6 +510,11 @@ class TheTables(unittest.TestCase):
             self.assertEqual((extra["s_magic"], extra["sessionid"]) == (None, None), "s_magic" in gone)
             self.assertEqual(extra["kexec_regs"], REGS)
             self.assertEqual(extra["loginuid"], None if "loginuid" in gone else 0x30)
+        for machine, calls in (("x86_64", (167, 168)), ("aarch64", (224, 225)), ("riscv64", None)):
+            with mock.patch.object(kshield, "enum_values", lambda t, name: known), \
+                    mock.patch.object(modguard, "kexec_regs", lambda t: REGS), \
+                    mock.patch.object(cg.os, "uname", lambda: types.SimpleNamespace(machine=machine)):
+                self.assertEqual(cg.needs(btf)[1]["swap_calls"], calls)
 
 
 class WhatThisServerUses(unittest.TestCase):

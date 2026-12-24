@@ -29,6 +29,7 @@ cuando aparece un montaje así (`findings`).
 from __future__ import annotations
 
 import errno
+import functools
 import os
 import stat as _stat
 import struct
@@ -299,7 +300,9 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
 #     de su handle, que también pone el núcleo.
 _kernel_ids: list = []
 AT_EMPTY_PATH, AT_STATX_DONT_SYNC = 0x1000, 0x4000
-STATX_DEV = 136                      # struct statx: stx_dev_major, stx_dev_minor
+STATX_BASIC = 0x7FF                  # lo mismo que da stat
+# struct statx: stx_mode, stx_ino, stx_rdev_major y stx_rdev_minor, stx_dev_major y stx_dev_minor
+STATX_MODE, STATX_INO, STATX_RDEV, STATX_DEV = 28, 32, 128, 136
 BTRFS_HANDLES = (0x4D, 0x4E, 0x4F)   # include/linux/exportfs.h: FILEID_BTRFS_*
 
 
@@ -323,22 +326,45 @@ def _kernel_mounts() -> frozenset:
     return _kernel_ids[0]
 
 
+@functools.lru_cache(maxsize=1)
 def _libc():
     import ctypes
     return ctypes.CDLL(None, use_errno=True)
 
 
-def disk_of(fd: int) -> int | None:
-    """El dispositivo del sistema de ficheros de un descriptor (también O_PATH), sin preguntar a quien lo sirve; None si el
-    núcleo o la libc no traen statx."""
+def _statx(fd: int, mask: int = 0) -> bytes | None:
+    """La `struct statx` de un descriptor (también O_PATH), sin preguntar a quien lo sirve; None si el núcleo o la libc no la
+    traen."""
     import ctypes
     buf = ctypes.create_string_buffer(256)
     try:
-        if _libc().statx(fd, b"", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, 0, buf) != 0:
+        if _libc().statx(fd, b"", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, mask, buf) != 0:
             return None
     except (OSError, AttributeError):
         return None
-    return os.makedev(*struct.unpack_from("=II", buf, STATX_DEV))
+    return buf.raw
+
+
+def disk_of(fd: int) -> int | None:
+    """El dispositivo del sistema de ficheros de un descriptor; None si no se sabe (_statx)."""
+    got = _statx(fd)
+    return None if got is None else os.makedev(*struct.unpack_from("=II", got, STATX_DEV))
+
+
+def attributes(fd: int) -> tuple[int, int, int, int] | None:
+    """(tipo y permisos, inodo, dispositivo, qué dispositivo es si es un nodo) de un descriptor, sin preguntar a quien lo
+    sirve. Sin statx, por fstat y solo si nadie puede hacer esperar por él."""
+    got = _statx(fd, STATX_BASIC)
+    if got is not None:
+        return (struct.unpack_from("=H", got, STATX_MODE)[0], struct.unpack_from("=Q", got, STATX_INO)[0],
+                os.makedev(*struct.unpack_from("=II", got, STATX_DEV)), os.makedev(*struct.unpack_from("=II", got, STATX_RDEV)))
+    try:
+        if markable(mount_of_fd(fd)):
+            return None
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    return st.st_mode, st.st_ino, st.st_dev, st.st_rdev
 
 
 def _handle_type(fd: int) -> int | None:
