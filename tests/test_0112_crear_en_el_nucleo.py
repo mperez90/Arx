@@ -19,7 +19,8 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 from arx.modules import bpflsm, kshield, piprun, selfprotect, webopen  # noqa: E402
 
-CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "sec_map_create"),   # la de un mapa del conjunto ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "_prog_load"),
+CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "_prog_load"),
+         ("modules/bpflsm.py", "sec_map_create"),      # los árboles: un mapa del conjunto, con su tipo
          ("modules/bpflsm.py", "attach"),
          ("modules/kshield.py", "_raw_load"), ("modules/kshield.py", "_raw_attach"), ("modules/ownmark.py", "_link"),
          ("modules/sysctlguard.py", "load"), ("modules/sysctlguard.py", "attach")}
