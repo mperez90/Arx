@@ -533,6 +533,16 @@ def _take_start(starts: list, at: float | None, key=None, fits=None) -> tuple | 
     return None
 
 
+def _not_of(main: int | None, starts: list, uid: int) -> list:
+    """Los arranques de `user@UID.service` que no son el del proceso que systemd tiene ahora por principal, si el suyo aún no
+    valió por él: es el último, y no es de antes de que naciera (`btime` va en segundos: started_at se queda corto, nunca
+    largo)."""
+    from arx.modules import procid
+    born = procid.started_at(main) if main and (_state.get("login_main") or {}).get(uid) != main else None
+    mine = max((s for s in starts if born is not None and s[1] == uid and s[0] >= born), default=None)
+    return [s for s in starts if s is not mine]
+
+
 def _uid_of(user: str) -> int | None:
     if str(user).isdigit():
         return int(user)
@@ -568,18 +578,20 @@ def _opened_by_pid1(pid: int, ppid: int | None, old: int | None, new: int | None
     alive = born is not None and at is not None and born <= at + START_SLACK_S[0]
     here = [p for p in _cgroup_text(pid).strip().rsplit(":", 1)[-1].split("/") if p.endswith(".service")] \
         if alive else []
-    silent = False
+    silent, main = False, None                   # el principal de ahora de `user@UID.service`, si es otro
     for unit in dict.fromkeys([own, *here]):
         d = selfprotect._systemd_show(unit, (*_UNIT_PIDS, "User", "PAMName", "Transient"))
         if not d:
             silent = True
             continue
         if pid not in {_int(d.get(k)) for k in _UNIT_PIDS}:
+            main = _int(d.get("MainPID")) if unit == own else main
             continue
         name = unit.removesuffix(".service")
         if unit == own:
             if _take_start(starts, at, new) is None:
                 owed.append((at, new))
+            _state.setdefault("login_main", {})[new] = pid
             return True
         if d.get("Transient") == "yes":
             if d.get("PAMName") == RUN0_PAM and _int(d.get("MainPID")) == pid and _uid_of(d.get("User") or "root") == new:
@@ -592,8 +604,11 @@ def _opened_by_pid1(pid: int, ppid: int | None, old: int | None, new: int | None
         def asked(name) -> bool:
             who = kexec.requester_of(name, None) if isinstance(name, str) else None
             return bool(who) and _uid_of(who.get("run0") or "") == new
-        if comm == USER_MANAGER and _take_start(starts, at, new):
-            return True
+        if comm == USER_MANAGER and not silent:       # con uno vivo, el arranque de ese no es de este
+            hit = _take_start(_not_of(main, starts, new), at, new)
+            if hit is not None:
+                starts.remove(hit)
+                return True
         hit = _take_start(starts, at, fits=asked)
         if hit is not None:
             return kexec.requester_of(hit[1], None) or {}
