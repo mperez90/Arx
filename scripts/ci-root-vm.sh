@@ -97,9 +97,14 @@ stop_vm() {
 }
 trap stop_vm EXIT
 
+# cada paso, con su hora: si uno se alarga, el registro dice cuál
+step() {
+  echo "── $(date -u +%H:%M:%S) $*"
+}
+# (una VM que deja de contestar corta la sesión en un minuto, no al acabar el plazo del trabajo)
 vm() {
-  ssh -q -p "$PORT" -i "$work/key" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null ci@127.0.0.1 "$@"
+  ssh -q -p "$PORT" -i "$work/key" -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=10 \
+    -o ServerAliveCountMax=6 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ci@127.0.0.1 "$@"
 }
 boot_id() {
   vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true
@@ -118,12 +123,14 @@ wait_boot() {
   sudo tail -40 "$work/console.log"
   return 1
 }
+step "primer arranque de $image"
 wait_boot ""
 vm cloud-init status --wait >/dev/null || true
 vm 'mkdir -p arx'
 tar -C "$repo" --exclude=.git -cf - . | vm 'tar -C arx -xf -'
 
 # el núcleo al día, el último que da la distribución
+step "el sistema al día"
 case $image in
   debian-* | ubuntu-*)
     vm 'sudo tee /etc/apt/apt.conf.d/99arx-ci >/dev/null' <<'EOF'
@@ -162,8 +169,9 @@ if ! vm 'tr , "\n" </sys/kernel/security/lsm | grep -qx bpf'; then
     vm "sudo grubby --update-kernel=ALL --args=lsm=$lsm"
   fi
 fi
+step "reinicio"
 before=$(boot_id)
-vm 'sudo systemctl reboot' || true
+vm 'sudo systemctl reboot' || true      # (en Ubuntu, la sesión no se cierra al apagarse: la corta ServerAlive)
 wait_boot "$before"
 
 # testigo: la VM es la que se pide (el núcleo más nuevo de los que tiene, el LSM bpf activo, BTF y una sesión con
@@ -180,5 +188,6 @@ fi
 vm 'sudo useradd -m arxlimk'
 vm 'sudo useradd -m arxcobk'
 
+step "las pruebas"
 args=$(printf '%q ' "$@")
 vm "cd arx || exit 1; sudo env ARX_TESTS_AS_ROOT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt /usr/bin/python3 scripts/run_tests.py $args"
