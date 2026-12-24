@@ -483,7 +483,7 @@ class TheStateFile(Base):
             def serve(self, *a, **k):
                 return True
 
-            start_follow = close = accept_ok = serve
+            start_follow = close = accept_ok = check_runs = serve
 
             def loose(self):
                 return None
@@ -516,7 +516,7 @@ class TheStateFile(Base):
             def serve(self, *a, **k):
                 return True
 
-            start_follow = close = accept_ok = sync = keep_loose = serve
+            start_follow = close = accept_ok = sync = keep_loose = check_runs = serve
 
             def loose(self):
                 return {"apart": {}, "breaks": None} if len(laps) > 1 else None

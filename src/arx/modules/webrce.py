@@ -40,6 +40,7 @@ import threading
 import time
 import urllib.parse
 
+from arx import fsname
 from arx.modules import webroots, webworkers
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
@@ -878,7 +879,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         for p in paths:
             out.append({
                 "sev": "med", "kind": "web_script_modified", "set": "web_script_modified", "item": p,
-                "detail": tr("the web server rewrote an existing script: {path}", path=p),
+                "detail": tr("the web server rewrote an existing script: {path}", path=fsname.shown(p)),
                 "why": tr("code injected into a page of the site runs with every visit and leaves no new file; a "
                           "plugin updated from the panel looks the same. If it was an update: arx accept"),
                 "target": {"path": p, "root": root, "signature": False, "user": user},

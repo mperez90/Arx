@@ -248,6 +248,24 @@ def version_of(pkg: str) -> str | None:
     return found.version if found else None
 
 
+def installed_at(pkg: str) -> float | None:
+    """Cuándo se instaló lo que hay ahora de ese paquete: en dpkg, la fecha de su lista de ficheros (la reescribe en cada
+    instalación); en rpm, el INSTALLTIME de su cabecera. None si no consta."""
+    if backend() == "rpm":
+        from arx.modules import rpmtrust
+        at = rpmtrust.installed_at(pkg)
+        return at.timestamp() if at else None
+    found = lookup(pkg)
+    base = pkg.partition(":")[0]
+    names = [f"{base}:{found.arch}.list", f"{base}.list"] if found else [f"{pkg}.list"]
+    for name in names:
+        try:
+            return os.stat(os.path.join(INFO_DIR, name)).st_mtime
+        except OSError:
+            continue
+    return None
+
+
 # ── dueños de ficheros ───────────────────────────────────────────────────────
 def variants(path: str) -> list[str]:
     """La misma ruta antes y después de la fusión de /usr: dpkg puede conocer cualquiera."""

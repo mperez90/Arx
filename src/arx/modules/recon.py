@@ -1075,7 +1075,8 @@ def collect_firewall() -> dict | None:
         if out:
             d["ufw"] = textlines(out)
     if not d and _has("nft"):
-        out = _run(["nft", "list", "ruleset"], timeout=5)
+        from arx.modules import nftrules
+        out = nftrules.host_listing(timeout=5)
         if out is not None:
             d["nftables_rules"] = len(textlines(out))
     return d or None

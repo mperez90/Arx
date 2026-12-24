@@ -167,7 +167,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def serve(self, *a, **k):
             return None
 
-        start_follow = sync = close = loose = serve
+        start_follow = sync = close = loose = check_runs = serve
 
         def poll(self, *a, **k):
             return []
@@ -851,7 +851,7 @@ class AStuckWriterIsSaid(_Env):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = sync = close = loose = serve
+            start_follow = sync = close = loose = check_runs = serve
 
             def poll(self, *a, **k):
                 return []

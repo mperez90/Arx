@@ -453,17 +453,26 @@ def contain_session(finding: dict, decided_by: str, reason: str, cfg: dict | Non
 
 
 def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None,
-                     cfg: dict | None = None, indefinite_origin: bool = False, origin_proven: bool = False) -> dict:
+                     cfg: dict | None = None, indefinite_origin: bool = False, origin_proven: bool = False,
+                     accept_lockout: bool = False) -> dict:
     """Cierra todo acceso de una cuenta: contraseña, llave SSH, sesiones abiertas e IP de origen.
 
     Si no se puede bloquear (root, última cuenta admin…) no se cierra nada: cortarle la sesión a
     alguien a quien no se puede impedir que vuelva solo avisa. El informe es para el dueño: debe
-    bastarle para decidir sin abrir otra pantalla.
+    bastarle para decidir sin abrir otra pantalla. Si no se bloquea por ser la última que puede entrar, nunca en
+    silencio (rc4, puertas): el porqué, quién queda como puerta y la orden exacta para bloquearla igualmente.
     """
     import pwd
 
     user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
-    locked, lock_msg = accounts_lock._lock_account(user, finding)
+    # la opción solo cuando se acepta: quien sustituye _lock_account (sus dobles de prueba) sigue igual
+    locked, lock_msg = accounts_lock._lock_account(user, finding, **({"accept_lockout": True} if accept_lockout
+                                                                    else {}))
+    if not locked and accounts_lock.refused_last_admin(user):
+        pid = _lockout_pending(finding)
+        if pid:
+            lock_msg += "\n  " + tr("To lock it anyway (if nobody else can get in, only your provider's console will):"
+                                    "  sudo arx authorize {pid} --accept-lockout", pid=pid)
     rep = {"user": user, "origin": origin, "locked": locked, "decided_by": decided_by,
            "verdict": verdict, "detail": finding.get("detail"), "lock": lock_msg,
            "closed": [], "survivors": [], "origin_block": None}
@@ -479,6 +488,18 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
             "detail": finding.get("detail"), "result": rep["summary"], "decided_by": decided_by,
             "verdict": verdict, "closed": rep["closed"], "survivors": rep["survivors"]})
     return rep
+
+
+def _lockout_pending(finding: dict) -> str | None:
+    """El pendiente con el que una persona puede bloquear igualmente la cuenta (`arx authorize <id> --accept-lockout`):
+    el que ya hay para ese hallazgo o uno nuevo, con el plan de siempre (bloquear el origen y cerrar esa sesión)."""
+    from arx.modules import response
+    try:
+        f = finding if finding.get("kind") == "login_users" else {**finding, "kind": "login_users"}
+        return response._add_pending(f, policy.classify(f))
+    except Exception as _err:  # noqa: BLE001 - sin pendiente, el aviso sale igual, sin la orden
+        vitals.swallowed("response._lockout_pending", _err)
+        return None
 
 
 LOGIND_SESSIONS = "/run/systemd/sessions"

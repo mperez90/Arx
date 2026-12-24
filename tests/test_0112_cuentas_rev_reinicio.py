@@ -137,7 +137,7 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         self.start()
         self.sweep()
         g1 = selfprotect.gate_beat()
-        self.assertEqual(set(g1), {"started", "accounts", "files", "auth"})
+        self.assertEqual(set(g1), {"started", "accounts", "files", "auth", "runs"})
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
         self.restart_gate(without_its_state=True)
         self.sweep()

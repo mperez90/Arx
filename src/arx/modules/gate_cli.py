@@ -116,6 +116,8 @@ def _observed_habits(days: int = 30) -> dict[tuple, int]:
         if e.get("action") not in ("would_deny", "denied", "pending") or float(e.get("at") or 0) < cut:
             continue
         w = e.get("who") or {}
+        if w.get("rule") == "unknown":   # no hay costumbre que permitir: no se supo qué era
+            continue
         who = gate.service_of(w) or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
         key = (who, gate.shape(str(e.get("path") or "")))
         out[key] = out.get(key, 0) + 1
@@ -316,7 +318,7 @@ def run(args: argparse.Namespace) -> int:
             at = datetime.fromtimestamp(float(e.get("at") or 0), timezone.utc).isoformat(timespec="seconds")[:19]
             w = e.get("who") or {}
             svc = gate.service_of(w)
-            actor = (unitpath.label(svc) if svc else None) or w.get("container") or w.get("kind") or "?"
+            actor = (unitpath.label(svc) if svc else None) or w.get("container") or w.get("group") or w.get("kind") or "?"
             print(f"  {at}  {e.get('action', '?'):10}  {printable(actor)[:30]:30}  {printable(e.get('path') or '')}")
         return 0
     st = gate.status()
@@ -356,6 +358,8 @@ def run(args: argparse.Namespace) -> int:
     c = st.get("counts") or {}
     print(tr("  decided        {d} · denied {x} · would deny {w}", d=c.get("decided", 0), x=c.get("denied", 0),
              w=c.get("would_deny", 0)))
+    if c.get("unknown"):
+        print(tr("  not known      {n} could not be decided (arx gate log)", n=c["unknown"]))
     if st.get("failed"):
         print(tr("  not marked     {f}", f="; ".join(printable(f) for f in st["failed"][:5])))
     habits = {k: n for k, n in _observed_habits(gate.OBSERVE_DAYS).items() if k not in wait and not _covered(k, s)}

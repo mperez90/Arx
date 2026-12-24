@@ -467,6 +467,18 @@ every Arx.
   domain or the network); and one that talks over a single long connection is read from the kernel's `tcp_info` every
   minute (TCP) or from its QUIC flow. A beacon is a command-and-control step in that account's story, high only towards
   a bare IP or a bad reputation, never contained on its own.
+- **Every outgoing connection has someone looking at it.** Either the behavior profile of its service, which the kernel
+  compares at the first packet, or the watchers of regular, long and persistent connections, which only leave out what a
+  profile is really comparing at that moment: services still being observed and `systemctl --user` units are looked at
+  like an account. Behavior profiles (network, programs, DNS, libraries) follow the real path of the cgroup, so the
+  instances of a template (`postgresql@15-main` on Debian and Ubuntu) and services in a slice of their own have theirs,
+  and the instances of a template share what they learn.
+- **A destination talked to at every hour, and a day's worth of data.** Two medium alerts that act on nothing: whoever
+  keeps talking to an unusual destination day and night, with no rhythm needed, and whoever sends to a destination in 24
+  hours far more than on its highest day. What a server already did is learned for a week, one alert covers each
+  service, and accepting a transfer accepts its size.
+- **Each account has its own room in what Arx notes.** The kernel limits what it writes down per account, per service and
+  for the whole server, so a flood from one does not hide the connections of the others, and Arx says who it was.
 - **Implants with an ordinary rhythm.** A command that arrives and a shell started right after by the program that
   received it is reported (`c2_command`), towards a bare IP, over a lasting connection or to a new destination.
 - **The DNS answers seen from boot.** A small process of its own (`arx-dnsearly.service`) starts before the network
@@ -522,6 +534,10 @@ every Arx.
   line, BLS entries and grubenv (`init=`, `apparmor=0`, `systemd.debug_shell` are critical), `/etc/fstab` and git
   configuration that runs something. What a package manager wrote with the exact content it recorded is adopted
   silently. `arx verify-disk` reports them too.
+- **The modules every Python loads**: Arx works out where each Python of the server looks for modules, without running
+  it, and tells what is new or changed there and no package installed. A `pip install` that Arx saw run is one medium
+  alert for the whole installation; a loose file, bytecode that is not of its source, or packages that say pip installed
+  them when no pip ran, are high. Changing the owner or the date of what was already there says nothing.
 
 ## The kernel cover: escalation, memory and wipers
 

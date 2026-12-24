@@ -32,6 +32,11 @@ test_0112_contencion_acciones_r3.ScriptOfAnEndedProcess.test_a_chrooted_process_
 test_0112_contencion_acciones_r3.VirtualByType.test_another_proc_instance_is_not_opened  # corre en el trabajo root
 test_0112_contencion_acciones_r3.ZombieLeader.test_the_freezer_holds_a_zombie_leader_against_kill_cont  # corre en el trabajo root
 test_0112_contencion_acciones_rev.AsRoot.test_a_user_owned_link_is_not_trusted_even_by_root  # corre en el trabajo root
+test_0112_exec_root.TheArgumentsOfAPython.test_an_installer_is_noted  # corre en el trabajo root
+test_0112_exec_root.TheArgumentsOfAPython.test_the_last_exec_of_a_process  # corre en el trabajo root
+test_0112_exec_root.TheArgumentsOfAPython.test_what_it_was_given  # corre en el trabajo root
+test_0112_exec_root.TheScriptOfAProcess.test_which_one_it_is  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_exec_root.TheScriptOfAProcess.test_who_opens_a_file  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_gatefix5.TheRealUnitSandbox.test_the_gate_sandbox_can_bind_its_socket_and_keeps_the_rest_read_only  # corre en el trabajo root
 test_0112_lim_confianza_revision.D_Toctou.test_zstd_control_is_read_without_dpkg_deb  # sin compression.zstd (solo la trae 3.14)
 test_0112_lim_confianza_robustez_compactacion.GapResyncCompactando.test_n1_a_retention_gap_across_several_epochs  # variante «solo con borrado» de una prueba cuya base corre

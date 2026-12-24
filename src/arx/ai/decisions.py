@@ -177,6 +177,7 @@ NEVER_LEARN = frozenset({
     "reverse_shell", "fileless_exec", "ptrace_attach", "injected_library", "log_tamper", "self_tamper",
     "self_stopped", "kernel_module_hidden", "cryptominer", "attack_tool", "webshell_file", "canary", "uid0_account",
     "mac_weakened", "firewall_reset", "audit_blind", "sensitive_read", "firewall_weakened", "sysctl_weakened",
+    "table_emptied",
     "canary_echo", "canary_echo_hijack", "canary_echo_flooded", "canary_key_read",   # 0.1.2 · canarios: nunca normal
     "bot_token_shared",
 })

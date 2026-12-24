@@ -1003,7 +1003,7 @@ def _audit_value(key: str, value: str) -> str:
         return value.strip('"')
     if key in _AUDIT_HEX_FIELDS and len(value) % 2 == 0 and re.fullmatch(r"(?:[0-9A-F]{2})+", value):
         try:
-            return bytes.fromhex(value).decode("utf-8", "replace")
+            return os.fsdecode(bytes.fromhex(value))   # los bytes del nombre, sin perder ninguno (fsname.shown al enseñarlo)
         except ValueError:
             return value
     return value
@@ -3595,7 +3595,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
       proceso, que en un contenedor es la suya), es una actualización pendiente de reinicio: no se avisa.
     Se agrupa por programa: varios procesos del mismo implante son un aviso."""
     groups: dict[tuple, list[int]] = {}
-    from arx.modules import proctable
+    from arx.modules import proctable, safepath
     live = proc_root == "/proc"   # 0.1.2 (04-M5): la pasada única del barrido
     try:
         entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
@@ -3616,7 +3616,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
             if "runc_cloned" in path or _RUNTIME_RE.match(_proc_exe_name(_proc_ppid(pid) or 0) or ""):
                 continue
             kind = "memfd"
-        elif link.endswith(" (deleted)") and not os.path.exists(f"{proc_root}/{name}/root{path}"):
+        elif link.endswith(" (deleted)") and safepath.stat_as(f"{proc_root}/{name}/root", path) is None:
             if path in known:
                 continue  # aprendido (o aceptado): un borrado que ya era así al aprender
             kind = "deleted"
@@ -3694,19 +3694,25 @@ def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
         rate = None
     cache[cg] = rate
     return rate
-_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo)
+_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo, cómo estaba el fichero)
 
 
-def _verified_exe(exe: str, now: float) -> bool:
+def _verified_exe(exe: str, now: float, pid: int | None = None, proc_root: str = "/proc") -> bool:
+    """¿Es el de un paquete firmado, sin cambios? Con el pid, lo que corre ese proceso y no solo lo que hay en su ruta."""
+    from arx.modules import exeid
+    if exeid.another(pid, exe, proc_root):
+        return False
+    from arx.modules import fusefence, provenance
+    st = fusefence.safe_stat(exe)
+    sig = statsig.settling(st) if st else None
     hit = _verified_cache.get(exe)
-    if hit and now - hit[1] < 3600:
+    if hit and now - hit[1] < 3600 and hit[2] == sig:
         return hit[0]
-    from arx.modules import provenance
     try:
         ok = bool(provenance.verify_file(exe).get("verified"))
     except Exception:
         ok = False
-    _verified_cache[exe] = (ok, now)
+    _verified_cache[exe] = (ok, now, sig)
     return ok
 
 
@@ -3837,7 +3843,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
             cmd = " ".join(argv)
             seen["exe"] = exe
             if _MINER_ARGS.search(cmd) or (_MINER_WORDS.search(cmd) and not response.shared_exe(exe)
-                                           and not _verified_exe(exe, now)):
+                                           and not _verified_exe(exe, now, pid, proc_root)):
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
@@ -3874,7 +3880,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
         if seen["marked"]:
             hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
         elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid), pid) \
-                and not _verified_exe(exe, now):
+                and not _verified_exe(exe, now, pid, proc_root):
             hits.setdefault(exe, {"pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not "
                                                                       "from any package"),
                                   "rate": rate, "heuristic": True})["pids"].append(pid)
@@ -4223,7 +4229,10 @@ def set_known_agents(items) -> None:
     _known_agents = set(items or ())
 
 
-def _remote_agent(exe: str) -> bool:
+def _remote_agent(exe: str, pids=()) -> bool:
+    from arx.modules import exeid
+    if any(exeid.another(p, exe) for p in pids):
+        return False
     if exe in _known_agents:
         return True
     if os.path.basename(exe or "") not in _REMOTE_AGENTS:
@@ -4299,7 +4308,7 @@ def detect_reverse_shell(owners: list[dict] | None = None,
     for (exe, ip, port), info in by_behaviour.items():
         if (exe, ip, port) in channels:
             continue  # ya avisado por nombre (bash, nc, socat): un canal, un aviso
-        if info["rule"] == "pty" and _remote_agent(exe):
+        if info["rule"] == "pty" and _remote_agent(exe, info["pids"]):
             continue
         pids = sorted(info["pids"])
         where, sev = _revshell_context(pids[0])

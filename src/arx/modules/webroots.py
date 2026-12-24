@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 
-from arx import config
+from arx import config, fsname
 from arx.i18n import tr
 from arx.modules import safepath, statsig, webwalk, webworkers
 from arx.textio import textlines
@@ -664,7 +664,7 @@ def _blind(path: str, root: str) -> dict | None:
     if f["sev"] == "low":
         f["why"] = tr("it belongs to the account that serves that site; a deployment looks the same. If it is not yours, "
                       "take it out")
-    return {**f, "detail": tr("a new script appeared in {root}, and it was not seen who wrote it: {path}", root=root, path=path),
+    return {**f, "detail": tr("a new script appeared in {root}, and it was not seen who wrote it: {path}", root=root, path=fsname.shown(path)),
             "target": {**f["target"], "writer": "unknown"}}
 
 
@@ -673,8 +673,8 @@ def _unseen(path: str, root: str, author: str = "unknown", changed: bool = False
     avisa y no se mueve. `changed`: ya estaba, y la firma no."""
     return {"sev": "high", "kind": "webshell_file",
             "detail": tr("a script that was already in {root} now carries the signature of a webshell: {path}", root=root,
-                         path=path) if changed else
-            tr("a new script with the signature of a webshell appeared in {root}: {path}", root=root, path=path),
+                         path=fsname.shown(path)) if changed else
+            tr("a new script with the signature of a webshell appeared in {root}: {path}", root=root, path=fsname.shown(path)),
             "why": tr("another program wrote it (a scheduled task, a deployment), not the web server nor someone who logged "
                       "in: nothing is moved. If it is not yours, take it out and look at what that account has scheduled "
                       "(crontab, at, timers)") if author == "other" else
@@ -698,7 +698,7 @@ def _finding(path: str, root: str, sig: bool | None = None) -> dict | None:
            tr("a script in an upload directory: code does not go there") if upload else
            tr("written by the web server itself; a plugin installed from the panel does this too"))
     return {"sev": sev, "kind": "webshell_file",
-            "detail": tr("the web server wrote a new script in {root}: {path}", root=root, path=path),
+            "detail": tr("the web server wrote a new script in {root}: {path}", root=root, path=fsname.shown(path)),
             "why": why, "target": {"path": path, "root": root, "signature": sig},
             "fp_key": f"webshell_file|{path}"}
 
@@ -707,7 +707,7 @@ def injected(path: str, root: str, uid: int, **more) -> dict:
     """Código de un webshell metido por el servidor web en un script que ya estaba."""
     from arx.modules import webrce
     return {"sev": "crit", "kind": "web_script_modified",
-            "detail": tr("the web server injected webshell code into an existing script: {path}", path=path),
+            "detail": tr("the web server injected webshell code into an existing script: {path}", path=fsname.shown(path)),
             "why": tr("it carries the signature of a webshell (code that runs what the request sends)") + " · " +
             tr("an existing page of the site: moving it to quarantine would take that page down, so that is your call "
                "(arx authorize)"),

@@ -27,6 +27,7 @@ import struct
 import tempfile
 import time
 
+from arx import fswalk
 from arx.i18n import tr
 from arx.modules import ext4raw
 from arx.redact import printable
@@ -482,7 +483,7 @@ def _list_live(top: str) -> list[str]:
     if os.path.isfile(top) and not os.path.islink(top):
         return [top]
     out = []
-    for dirpath, dirs, names in os.walk(top):
+    for dirpath, dirs, names in fswalk.tree(top):
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(dirpath, d))]
         out += [os.path.join(dirpath, n) for n in names]
         if len(out) > MAX_MANIFEST:
