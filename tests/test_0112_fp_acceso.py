@@ -146,7 +146,11 @@ class GrantedLoads(unittest.TestCase):
         mg = modguard.ModGuard.__new__(modguard.ModGuard)
         mg.loads_fd = FD["loads"]
         store = self.tables.get("loads", {})
-        with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
+
+        def items(fd, ks, vs, limit=0):
+            self.assertEqual((fd, ks, vs), (FD["loads"], KEYS["loads"], modguard.LOADS_VALUE))
+            return dict(store)
+        with mock.patch.object(modguard.b, "map_items", items), \
                 mock.patch.object(modguard.b, "map_delete", lambda fd, k: store.pop(k)):
             return mg.loads()
 
@@ -155,6 +159,18 @@ class GrantedLoads(unittest.TestCase):
             with self.subTest(asks=asks):
                 self.assertEqual(self.request(self.grant(asks), BOB, ptype=CGROUP_SKB, insns=2), "allow")
                 self.assertEqual(self.records(), [])
+
+    def test_the_objects_of_arx_are_still_its_own(self):
+        self.tables.update(ids={struct.pack("<II", modguard.OBJ_MAP, 7): u32(1)}, procs={u32(500): u32(1)})
+        for asks in (False, True):
+            self.tables.pop("denied", None)
+            code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"],
+                                        grant=self.grant(asks))
+            for pid, obj, said in ((300, 7, "deny"), (300, 7, "deny"), (300, 8, "allow"), (500, 7, "allow")):
+                with self.subTest(asks=asks, pid=pid, obj=obj):
+                    vm = self.machine(0, pid=pid, ptype=obj)
+                    vm.put(CTX, 8, modguard.BPF_MAP_GET_FD_BY_ID)
+                    self.assertEqual(vm.run(code, CTX), said)
 
     def test_a_granted_load_from_an_account_that_does_not_administer_is_refused_and_recorded(self):
         g = self.grant()
@@ -234,7 +250,7 @@ class Attaching(unittest.TestCase):
     """ModGuard: el gancho de la carga concedida, enganchado antes que el de la petición; si no se puede, decide ese."""
 
     def build(self, asks=True, refuse=(), maps=True, refusals=99):
-        self.log, self.fds, self.closed = [], iter(range(100, 200)), []
+        self.log, self.fds, self.closed, self.maps = [], iter(range(100, 200)), [], {}
         left = [refusals]
 
         def load(code, btf_id, name=b"", **_kw):
@@ -258,7 +274,11 @@ class Attaching(unittest.TestCase):
             return real(*a, **kw)
         m = mock.Mock()
         m.fds_dict = lambda: MAPS
-        with mock.patch.object(modguard.b, "map_create", lambda *a, **kw: next(self.fds)), \
+
+        def create(ks, vs, n, name, *a, **kw):
+            self.maps[name] = (ks, vs)
+            return next(self.fds)
+        with mock.patch.object(modguard.b, "map_create", create), \
                 mock.patch.object(modguard.b, "prog_load", load), mock.patch.object(modguard.b, "attach", attach), \
                 mock.patch.object(modguard, "load_program", lambda *a, **kw: b""), \
                 mock.patch.object(modguard, "bpf_program", program), \
@@ -281,6 +301,9 @@ class Attaching(unittest.TestCase):
         self.assertEqual([p["asked_fd"] for p in self.programs], [mg.grant["asked_fd"]])
         self.assertIn(mg.grant["asked_fd"], mg.own_fds())        # lo suyo es de Arx: nadie más lo pide por su id
         self.assertIn(grant, mg.own_fds())
+        self.assertEqual(len(mg.links), 4)                       # los cuatro enganches se guardan: cerrar uno lo suelta
+        self.assertTrue(set(mg.links) <= set(mg.own_fds()))
+        self.assertEqual((self.maps[b"arx_mod_loads"], self.maps[b"arx_mod_asked"]), ((8, modguard.LOADS_VALUE), (8, 8)))
 
     def test_if_the_kernel_does_not_take_it_the_request_decides(self):
         mg = self.build(refuse=(b"arx_mod_grant",))
@@ -410,6 +433,18 @@ class WhoSetsALoginuid(unittest.TestCase):
         for other in (started(uid=ADMIN), started(pid=812), started(after=300), started(after=-30)):
             self.assertEqual(self.records(login(), syscall(), starts=[other]), [("med", BOB)], other)
 
+    def test_one_that_already_ended_and_systemd_remembers(self):
+        """Al terminar, systemd quita el principal de ahora y guarda cuál fue."""
+        self.units[f"user@{BOB}.service"] = {"MainPID": "0", "ExecMainPID": str(PID), "ControlPID": "0"}
+        self.assertEqual(self.records(login(), syscall()), [])
+
+    def test_only_root_opens_the_session_of_a_unit(self):
+        self.alive()
+        self.units[f"user@{BOB}.service"] = {"MainPID": str(PID)}
+        got = kcover.login_records([[login(uid=BOB), syscall()]])
+        self.assertEqual([f["sev"] for f in got], ["med"])
+        self.assertNotIn("systemd no lo lanzó", got[0]["detail"])
+
     def test_each_start_stands_for_one_process(self):
         two = [[login(), syscall()], [login(pid=PID + 1, serial=13), syscall(pid=PID + 1, serial=13)]]
         self.assertEqual([f["target"]["pid"] for f in kcover.login_records(two, [(AT + 0.4, BOB)])], [PID + 1])
@@ -419,6 +454,10 @@ class WhoSetsALoginuid(unittest.TestCase):
         self.alive("nginx.service", "system.slice")
         self.born = AT + 40
         self.assertEqual(self.records(login(), syscall(), starts=[started()]), [])
+        self.units["nginx.service"] = {"MainPID": str(PID), "PAMName": "login", "User": str(BOB), "Transient": "no"}
+        self.asked.clear()
+        self.assertEqual(self.records(login(), syscall()), [("med", BOB)])     # lo que sea el de ahora no dice nada del de antes
+        self.assertEqual(self.asked, [f"user@{BOB}.service"])
 
     def test_it_waits_while_systemd_does_not_answer(self):
         self.units = None
@@ -448,6 +487,9 @@ class WhoSetsALoginuid(unittest.TestCase):
             self.units, self.born, self.cgroup = {}, None, ""
             self.assertEqual(kcover.login_records(), [])
             self.assertEqual((kcover._state["login_wait"], kcover._state["login_starts"]), ([], []))
+            queue["arx_units"] = [[started()]]
+            self.assertEqual(kcover.login_records(), [])
+            self.assertEqual(kcover._state["login_starts"], [])       # nadie espera: un arranque no vale para más tarde
 
     def test_the_audit_reader_keeps_the_sessions_pid_1_started(self):
         tmp = tempfile.mkdtemp()
@@ -464,6 +506,8 @@ class WhoSetsALoginuid(unittest.TestCase):
                 f.write("\n".join([login(), syscall(), started(), started(pid=812, serial=15),
                                    started().replace("user@1001", "cron"),
                                    "type=SYSCALL msg=audit(1797607299.000:16): pid=1 exe=\"/bin/true\""]) + "\n")
+            sensors._audit_poll()
+            self.assertEqual(sensors._audit_pending["arx_units"], [[started()]])     # solo eso ocupa sitio en la cola
             self.assertEqual(kcover.login_records(), [])
             self.assertNotIn("arx_units", sensors._audit_pending)
 
