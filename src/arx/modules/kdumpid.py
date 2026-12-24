@@ -358,12 +358,17 @@ def edition_id(ed: dict[str, str] | None) -> bytes:
     return _half(*sorted(f"{p} {v}" for p, v in ed.items())) if ed else bytes(16)
 
 
+def changes_of(unit: str) -> list[str]:
+    """Lo que cambia una unidad, fuera de su paquete."""
+    return [f"/etc/systemd/system/{unit}", f"/etc/systemd/system/{unit}.d", f"/run/systemd/system/{unit}.d"]
+
+
 def conf_files(unit: str | None = None, generators: bool = False) -> list[str]:
     """Lo que decide qué carga kdump y no trae su paquete tal cual: su configuración y lo que cambia su unidad; con
     `generators`, también lo que entra en el initramfs que genera."""
     paths = _walk(CONF if generators else LOAD_CONF)
     for u in ([unit] if unit else UNITS):
-        paths += _walk([f"/etc/systemd/system/{u}", f"/etc/systemd/system/{u}.d", f"/run/systemd/system/{u}.d"])
+        paths += _walk(changes_of(u))
     if generators:
         paths += _walk(GENERATORS)
     return paths
@@ -977,11 +982,11 @@ class Watch:
         return why is None
 
     def _service(self, unit: str) -> Refused | None:
-        """None si esa unidad es el servicio de kdump de este servidor: cargada, con el fichero de un paquete de la
-        distribución (o aceptado) o con uno de /etc avalado. Si aún no se sabe qué hay avalado, vale: se mira otra vez
-        antes de reiniciarla. Si no, por qué."""
+        """None si esa unidad es el servicio de kdump de este servidor, como en `judge`: cargada, con el fichero de un
+        paquete de la distribución (o aceptado) o uno de /etc avalado, igual que lo que la cambia, y con la orden que dice
+        ese fichero. Si aún no se sabe qué hay avalado, vale: se mira otra vez antes de reiniciarla. Si no, por qué."""
         from arx import sdbus
-        got = sdbus.show(unit, ("LoadState", "FragmentPath"))
+        got = sdbus.show(unit, ("LoadState", "FragmentPath", "DropInPaths", "ExecStart"))
         if got is None:
             return Refused("late")
         try:
@@ -991,13 +996,16 @@ class Watch:
             return r
         if not frag:
             return Refused("unit", unit)
-        box = self.gate.kdump_box()
-        if packaged([frag]).get(frag):
-            bad = trust(ids_of(pkgs), box.get("pkgs") or {})[0] if box else []
-            return Refused("unsigned", " ".join(bad)) if bad else None
-        if box is False:
-            return Refused("state")
-        return Refused("conf", frag) if box and unproven([frag]).get(frag) != (box.get("conf") or {}).get(frag) else None
+        for argv in re.findall(r"argv\[\]=(.*?) ; ", got.get("ExecStart") or ""):
+            if not exec_matches(argv.split(), self._text(frag)):
+                return Refused("unitfile", argv[:120])
+        box, where = self.gate.kdump_box(), tuple(d + "/" for d in changes_of(unit))
+        files = [frag, *(p for p in (got.get("DropInPaths") or "").split() if p.startswith(where))]
+        news = {p: d for p, d in unproven(files).items() if not box or (box.get("conf") or {}).get(p) != d}
+        if news and box is not None and box != {}:
+            return Refused("conf", sorted(news)[0]) if box else Refused("state")
+        bad = trust(ids_of(pkgs), box.get("pkgs") or {})[0] if box else []
+        return Refused("unsigned", " ".join(bad)) if bad else None
 
     def coming(self) -> bool:
         """¿Va a reiniciar Arx el servicio de kdump en cuanto pueda?"""

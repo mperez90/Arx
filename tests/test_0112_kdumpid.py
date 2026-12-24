@@ -256,7 +256,7 @@ class Judged(Case):
         self.patch(kd, "_stat", lambda pid: (20, 300))
         self.patch(kd, "_mapped", lambda pid: ["/usr/sbin/kexec", "/usr/lib/libc.so.6"])
         self.patch(kd, "packaged", lambda paths: {p: p not in self.unpacked for p in paths})
-        self.patch(kd, "unproven", lambda paths: dict(self.changed))
+        self.patch(kd, "unproven", lambda paths: {p: d for p, d in self.changed.items() if p in paths})
         self.patch(kd, "_walk", lambda paths: ["/etc/default/kdump-tools"])
         self.patch(kd, "lease", lambda fd: self.lease)
         self.patch(kd, "HOLD_S", 0.0)
@@ -789,6 +789,31 @@ class Judged(Case):
         w._is_ready()
         w._follow()
         self.assertEqual(self.gate.restarted, [UNIT])
+
+    def test_what_changes_the_service(self):
+        """Un drop-in vale como cualquier cambio de kdump: avalado, o de un paquete; y la orden, la de su fichero."""
+        drop, run = f"/etc/systemd/system/{UNIT}.d/zz.conf", f"/run/systemd/system/{UNIT}.d/zz.conf"
+        order = "{ path=%s ; argv[]=%s start ; ignore_errors=no ; start_time=[n/a] ; }"
+        ours = {"ExecStart": order % (INIT, INIT)}
+        for more, changed, sealed, code in (
+                (ours, {}, {}, None), ({"DropInPaths": drop}, {}, {}, None),                       # el de un paquete
+                ({"DropInPaths": drop}, {drop: "d"}, {}, ("conf", drop)),
+                ({"DropInPaths": f"/usr/lib/systemd/system/service.d/a.conf {run}"}, {run: "d"}, {}, ("conf", run)),
+                ({"DropInPaths": drop}, {drop: "d"}, {drop: "e"}, ("conf", drop)),
+                ({"DropInPaths": drop}, {drop: "d"}, {drop: "d"}, None),
+                ({"DropInPaths": drop}, {drop: "d"}, None, None), ({"DropInPaths": drop}, {drop: "d"}, False, ("state", "")),
+                ({"DropInPaths": "/etc/systemd/system/service.d/a.conf", **ours},                 # de todos los servicios
+                 {"/etc/systemd/system/service.d/a.conf": "d"}, {}, None),
+                ({"ExecStart": order % ("/bin/x", "/bin/x")}, {}, {}, ("unitfile", "/bin/x start"))):
+            with self.subTest(more=more, sealed=sealed):
+                self.changed = changed
+                self.units[UNIT] = {"LoadState": "loaded", "FragmentPath": FRAG, **more}
+                self.gate.box = {"v": 1, "conf": sealed} if isinstance(sealed, dict) else sealed
+                why = self.w._service(UNIT)
+                self.assertEqual(why and (why.code, why.what), code)
+                w = kd.Watch(self.gate)
+                self.assertIs(self.early(w=w), code is None)
+                self.assertEqual(bool(w.early_wait), code is None or code[0] == "state")
 
     def test_two_services_each_its_turn(self):
         self.units["kdump.service"] = {"LoadState": "loaded", "FragmentPath": "/usr/lib/systemd/system/kdump.service"}
