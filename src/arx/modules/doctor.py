@@ -327,6 +327,62 @@ def _net_watch_problems(w: dict) -> list[str]:
 
 
 # ── 5. auditd ────────────────────────────────────────────────────────────────
+def _audit_rules_unfit(planted: list[str]) -> dict | None:
+    """rev auditreglas (1): las reglas de Arx que no cargan en esta máquina (una llamada que no existe en su
+    arquitectura, una carpeta que no está), y si el fichero de reglas del arranque tiene alguna. None si ninguna."""
+    from arx.modules import auditrules, sensors
+    try:
+        sensors._wanted_rules(planted)
+    except Exception as e:  # noqa: BLE001 - doctor dice lo que puede
+        return _check("auditd", WARN, tr("Arx's audit rules could not be checked against this machine ({e})",
+                                         e=type(e).__name__), "sudo arx doctor")
+    dropped = sensors.dropped_rules()
+    every = sensors.rule_problems_everywhere()
+    own = [x for x in every if x["ours"] and not x["ignored"]]
+    if own:
+        x = own[0]
+        return _check("auditd", FAIL, tr("{path} has {k} rule(s) that do not load on this machine (line {n}: {why}): "
+                                         "{effect}", path=sensors.ARX_AUDIT_RULES, k=len(own), n=x["line"],
+                                         why=auditrules.problem_text(x["problem"]), effect=sensors.boot_effect_text()),
+                      tr("the guard rewrites it within a minute; now:  sudo arx service install"))
+    foreign = [x for x in every if not x["ours"] and not x["ignored"]]
+    if foreign:   # B5: una regla ajena que no carga también deja sin auditd al arrancar; Arx no la toca
+        x = foreign[0]
+        files = {y["path"] for y in foreign}
+        return _check("auditd", WARN, tr("{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); "
+                                         "{effect}", path=x["path"], n=x["line"],
+                                         why=auditrules.problem_text(x["problem"]), rule=" ".join(x["rule"])[:120],
+                                         effect=sensors.boot_effect_text())
+                      + (tr(" ({k} more, in {f} file(s))", k=len(foreign) - 1, f=len(files)) if len(foreign) > 1
+                         else ""),
+                      tr("fix or remove that line (Arx does not touch other rules), then:  sudo augenrules --load"))
+    other = {r: p for r, p in dropped.items() if p[0] != "syscall"}   # por la arquitectura: es lo normal, se dice al final
+    if other:
+        first, p = next(iter(other.items()))
+        return _check("auditd", WARN, tr("{k} of Arx's audit rules do not load on this machine and are left out "
+                                         "({why}: {rule})", k=len(other), why=auditrules.problem_text(p),
+                                         rule=first[:120]),
+                      tr("nothing to do: the rest are loaded and written for the next boot"))
+    return None
+
+
+def _audit_arch_note() -> str:
+    """Las reglas que no existen en esta arquitectura (open en arm64), dichas en la línea buena de auditd; y (remate 2)
+    las que no cargan pero un «-i» deja pasar al arrancar, en informativo."""
+    from arx.modules import auditrules, sensors
+    calls = sorted({p[1] for p in sensors.dropped_rules().values() if p[0] == "syscall"})
+    out = tr(" · left out here, by architecture: {calls}", calls=", ".join(calls)) if calls else ""
+    try:
+        ignored = [x for x in sensors.rule_problems_everywhere() if x["ignored"]]
+    except Exception:  # noqa: BLE001 - doctor dice lo que puede
+        ignored = []
+    if ignored:
+        x = ignored[0]
+        out += tr(" · {k} rule(s) do not load but -i lets auditd start (first: {path}, line {n}: {why})",
+                  k=len(ignored), path=x["path"], n=x["line"], why=auditrules.problem_text(x["problem"]))
+    return out
+
+
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
     if not runcmd.tool("auditctl"):
@@ -345,6 +401,9 @@ def check_auditd(c: dict) -> dict:
         return _check("auditd", WARN, tr("could not read the audit rules"), "sudo auditctl -l")
     wanted = list(AUDIT_KEYS)
     planted = [str(c.get("path")) for c in canaries._load().get("canaries") or [] if isinstance(c, dict) and c.get("path")]
+    unfit = _audit_rules_unfit(planted)
+    if unfit and unfit["status"] == FAIL:   # rev auditreglas (1): lo que no carga en esta máquina no se escribe ni se carga
+        return unfit
     gone = [p for p in planted if not os.path.exists(p)]
     if len(gone) < len(planted):  # el guardián solo vigila los señuelos que existen: sin ninguno, no hay regla que pedir
         wanted.append("arx_canary")
@@ -373,7 +432,10 @@ def check_auditd(c: dict) -> dict:
                                          n=len(gone), paths=", ".join(gone[:3])),
                       tr("Arx already raised a high alert; if it was not you, investigate. New ones:  "
                          "sudo arx canaries plant"))
-    return _check("auditd", OK, tr("auditd running · rules loaded ({keys}) · log readable", keys=", ".join(wanted)))
+    if unfit:   # un aviso de reglas (las ajenas que no cargan, las de Arx que se quedan fuera), si lo demás va bien
+        return unfit
+    return _check("auditd", OK, tr("auditd running · rules loaded ({keys}) · log readable", keys=", ".join(wanted))
+                  + _audit_arch_note())
 
 
 def _audit_lag(log: str) -> int | None:
@@ -622,6 +684,11 @@ def check_alerts(c: dict) -> dict:
         if bad:
             status = WARN
             fixes.append(tr("a test message did not arrive: sudo arx setup (step 6)"))
+    from arx.modules import telegram
+    if "telegram" in channels and telegram.shared_token():
+        status = WARN
+        parts.append(tr("another program reads the messages of the Telegram bot: its token is in other hands"))
+        fixes.insert(0, telegram.renew_text())
     return _check("alerts", status, " · ".join(parts), fixes[0] if fixes else "")
 
 
@@ -1061,9 +1128,8 @@ def check_tpm(c: dict) -> dict:
     gate = (selfprotect.ask_gate({"op": "status"}) or {}).get("tpm")
     st = gate if isinstance(gate, dict) and "tpm2" in gate else tpmseal.status()
     if not st["tpm2"]:   # es el hardware, no una configuración: se dice sin pedir nada
-        return _check("tpm", OK, tr("no TPM2 here: the gate state is not sealed to this machine (a restored copy of "
-                                     "it is not detected); with or without it, no code from before the gate started "
-                                     "is accepted"))
+        return _check("tpm", OK, tr("no TPM2 here: the gate keeps its state without sealing it to the hardware; with or "
+                                     "without it, no code from before the gate started is accepted"))
     try:
         users = tpmusers.detect()
     except Exception:  # noqa: BLE001
@@ -1097,8 +1163,8 @@ def check_tpm(c: dict) -> dict:
                       tr("turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it "
                          "(ext4, xfs, btrfs)"))
     if not st["nv"]:
-        return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): a restored copy of the gate "
-                                     "state is not detected", why=st.get("nv_why") or "?") + extra)
+        return _check("tpm", WARN, tr("TPM2 without a usable monotonic counter ({why}): the gate state is sealed "
+                                     "without it", why=st.get("nv_why") or "?") + extra)
     if st.get("secure_boot") is not True:
         return _check("tpm", WARN, tr("gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so "
                                      "PCR 7 does not tell a trusted boot from another") + extra,
@@ -1496,6 +1562,30 @@ def check_samba(c: dict) -> dict:
                   "sudo arx proposals apply smb-auth-audit")
 
 
+def check_yara(c: dict) -> dict:
+    """rev-cierre (yara, remate 3): con qué juzga arx scan las reglas YARA importadas: el programa yara encerrado (sin
+    privilegios, red ni más ficheros que los suyos) o el motor propio, y por qué."""
+    from arx.modules import yara
+    fs = yara.files()
+    if not fs:
+        return _check("yara", OK, tr("no YARA rules imported (arx yara import <file|folder>)"))
+    stale = yara.stored_includes()
+    if stale:
+        return _check("yara", WARN, tr("{f} still uses include: with it, arx scan does not declare a file clean",
+                                       f=os.path.basename(stale[0])),
+                      tr("import the original file again:  sudo arx yara import <file>"))
+    if not runcmd.tool("yara"):
+        return _check("yara", OK, tr("{n} YARA rules file(s), judged by Arx's own engine (the yara program is not "
+                                     "installed)", n=len(fs)))
+    why = yara.confinement_problem()
+    if why:
+        return _check("yara", WARN, tr("{n} YARA rules file(s), judged by Arx's own engine: the yara program cannot "
+                                       "run confined here ({why})", n=len(fs), why=why),
+                      tr("arx scan as root, outside a container that forbids namespaces:  sudo arx scan <file>"))
+    return _check("yara", OK, tr("{n} YARA rules file(s), judged by the yara program, without privileges, network or "
+                                 "other files", n=len(fs)))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
           ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
@@ -1506,7 +1596,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
           ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("valuable", check_valuable),
           ("own_sockets", check_own_sockets),
-          ("dns_boot", check_dns_boot), ("samba", check_samba))
+          ("dns_boot", check_dns_boot), ("samba", check_samba), ("yara", check_yara))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

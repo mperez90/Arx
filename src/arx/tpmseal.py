@@ -1033,6 +1033,19 @@ def state_missing(name: str) -> str:
     return "previous" if seen > 0 else "empty"
 
 
+def _state_mac(key: bytes, body: dict, seal_: dict) -> str:
+    return hmac.new(key, _canonical(body) + json.dumps({k: v for k, v in seal_.items() if k != "mac"},
+                                                       sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+
+def state_signed(name: str, obj) -> bool:
+    """¿Lleva ese estado un sello que casa con su llave, del TPM o en claro sin él? «plain» lo dice state_open también de uno
+    sin sello: para tomar algo que afloja, eso no basta."""
+    seal_ = obj.get("tpm") if isinstance(obj, dict) else None
+    key = _state_key(name, create=False)[0] if isinstance(seal_, dict) else None
+    return key is not None and hmac.compare_digest(str(seal_.get("mac") or ""), _state_mac(key, obj, seal_))
+
+
 def can_verify(name: str) -> bool:
     """¿Hay con qué comprobar un estado sellado con `name` (su llave, del TPM o en claro sin él)? Sin ella, state_open
     da «plain» también a lo que no ha comprobado."""
@@ -1071,9 +1084,7 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
     if key is None:
         # un estado sellado con el TPM cuya llave ya no está (el .tpmkey borrado) tampoco se puede comprobar
         return ("key_lost" if kind == "lost" or seal_.get("kind") == "tpm2" else "plain"), body
-    want = hmac.new(key, _canonical(body) + json.dumps({k: v for k, v in seal_.items() if k != "mac"},
-                                                      sort_keys=True).encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(str(seal_.get("mac") or ""), want):
+    if not hmac.compare_digest(str(seal_.get("mac") or ""), _state_mac(key, body, seal_)):
         return "forged", body
     nv = seal_.get("nv")
     if kind == "tpm2" and isinstance(nv, int):

@@ -64,8 +64,12 @@ def settings(cfg: dict | None = None) -> dict:
 
 
 def key() -> str | None:
+    """La llave de AbuseIPDB, si es la que avaló una cuenta (selfprotect.dest_secret_ok); si no, ninguna."""
     v = config.load_secrets().get(SECRET)
-    return v if isinstance(v, str) and v else None
+    if not (isinstance(v, str) and v):
+        return None
+    from arx.modules import selfprotect
+    return v if selfprotect.dest_secret_ok("intel.abuseipdb", v) else None
 
 
 def public_ip(ip) -> str | None:

@@ -18,7 +18,7 @@ from arx.modules import response  # noqa: E402
 
 # las claves que quedan guardadas en el estado: no se renombran nunca
 TOOLS = {"nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
-         "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet", "ufw", "ufw_ip", "ufw_limit", "nft_exfil", "cpuquota", "sigstop", "confine", "ctr_freeze",
+         "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet", "ufw", "ufw_ip", "ufw_limit", "nft_exfil", "cpuquota", "sigstop", "confine", "ctr_freeze", "acct_freeze",
          "pkg_rollback", "usermod"}
 
 
@@ -100,7 +100,7 @@ class EachTool(unittest.TestCase):
         self.assertEqual(response._revert_argv(rv), ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", "7"])
 
     def test_tools_without_an_order_have_no_argv(self):
-        for tool in ("sigstop", "confine", "ctr_freeze", "pkg_rollback", "usermod"):
+        for tool in ("sigstop", "confine", "ctr_freeze", "acct_freeze", "pkg_rollback", "usermod"):
             self.assertIsNone(response._revert_argv({"tool": tool}), tool)
 
 

@@ -32,7 +32,7 @@ from _fulldisk import FullDisk  # noqa: E402
 
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
-from arx.modules import response  # noqa: E402
+from arx.modules import response, selfprotect  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 DEAD_PID = 4_194_000 + 777   # por encima de pid_max por defecto (4194304 en 64 bits): nunca un proceso vivo
@@ -124,6 +124,7 @@ class IntentBeforeAction(Base):
         from arx.modules import pressure
         self.patch(pressure, "unit_of", lambda cg: cg)
         self.patch(pressure, "throttleable", lambda cg: True)
+        self.patch(selfprotect, "_cg_text", lambda *a, **k: "max 100000\n")       # sin un límite propio
         status, revert = response._throttle("user.slice/user-1001.slice", {"kind": "sensor_loss", "detail": "x"})
         self.assertEqual(revert["tool"], "cpuquota", status)
         sysd = [s for s in self.seen if s[0].startswith("systemctl")]

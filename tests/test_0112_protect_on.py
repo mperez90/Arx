@@ -67,6 +67,7 @@ class Replay(_Replay):
         with mock.patch.object(selfprotect, "_protect_in_force",
                                lambda *a, **k: selfprotect.InForceButNoWindowYet("  ventana: aún no (kernel, 61 s)")), \
                 mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=0, stdout="")), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {p: "yes" for p in props}), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
                 mock.patch.object(selfprotect.config, "load_config_disk", lambda: {}, create=True), \
                 mock.patch.object(selfprotect.config, "load_config", lambda: {}), \

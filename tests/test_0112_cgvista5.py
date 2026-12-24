@@ -100,7 +100,7 @@ class RootcheckFromTheCopy(_Copy):
             self.assertIsNone(rootcheck.cgroup_pids(REAL))
             got = rootcheck.check_processes(listing=lambda: ["1"], raw=lambda: ["1"])
         self.assertEqual([f["kind"] for f in got], ["rootkit_cgroups_unseen"])
-        self.assertIn("no se pudo abrir el árbol de cgroups", got[0]["detail"])
+        self.assertIn("el árbol de cgroups no se pudo abrir", got[0]["detail"])
 
 
 class MaintenanceFromTheCopy(_Copy):

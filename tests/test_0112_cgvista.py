@@ -1073,9 +1073,9 @@ class TheGateLoadsIt(unittest.TestCase):
         devs = []
         real = bpflsm.remount_program
 
-        def prog(off, p, s, t, arg, dev=None):
+        def prog(off, p, s, t, arg, dev=None, ring=None):
             devs.append((arg, dev))
-            return real(off, p, s, t, arg, dev)
+            return real(off, p, s, t, arg, dev, ring)
         with mock.patch.object(cgroupfs, "cgroup2_dev", lambda paths=None: 27), \
                 mock.patch.object(bpflsm, "remount_program", prog):
             g, loaded = self.guard({**self.BASE, "mount": None, "mount_arg": None, "move_mount": None,
@@ -1268,6 +1268,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/gate.py", "keep_own_limits"): COPY,
         ("modules/gate.py", "open_limit_files"): LIMITFILES,
         ("modules/gate.py", "service_cgroups"): COPY,
+        ("modules/gate.py", "_box_settled"): COPY,
         ("modules/gate.py", "throttle_mark"): COPY,
         ("modules/gate.py", "unit_text"): TEXT,
         ("modules/gate.py", "user_cgroups"): COPY,
@@ -1342,6 +1343,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "_unit_root"): NAME,
         ("modules/selfprotect.py", "arx_cgfiles"): COPY,
         ("modules/selfprotect.py", "arx_procs"): COPY,
+        ("modules/selfprotect.py", "capless_main_pid"): NAME,
         ("modules/selfprotect.py", "cg_is_unified"): COPY,
         ("modules/selfprotect.py", "cg_mount_points"): COPY,
         ("modules/selfprotect.py", "cg_mounts_watch"): MOUNTINFO,

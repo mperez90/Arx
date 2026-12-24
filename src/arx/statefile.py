@@ -146,6 +146,8 @@ _ENTRIES = (
     StateFile("audit-deferred.json", "pkgtx", run_overlay=True),
     StateFile("audit-held.json", "auditnl"),
     StateFile("audit-tail.json", "sensors", run_overlay=True),
+    # auditreglas: lo que se reescribió de 50-arx.rules porque no cargaba (en este arranque): la causa al arrancar
+    StateFile("audit-rules-fix.json", "sensors", lock="audit_rules_fix"),
     StateFile("authsvc-cursors.json", "authsvc", run_overlay=True, lock="authsvc"),
     StateFile("authsvc-origins.json", "authsvc", run_overlay=True, lock="authsvc"),
     StateFile("authsvc-pg.json", "authsvc", run_overlay=True, lock="authsvc"),
@@ -306,6 +308,8 @@ _ENTRIES = (
     StateFile("verdict_stats.json", "metrics", run_overlay=True),
     StateFile("vulns", "vulns", shape="dir"),
     StateFile("watch.json", "guard", run_overlay=True),
+    StateFile("webroots-lap.json", "webroots", lock="webroots"),
+    StateFile("webroots-signed.json", "webroots", lock="webroots"),
     StateFile("webroots.json", "webroots", run_overlay=True, lock="webroots"),
     StateFile("witness", "witness_server", shape="dir"),
     StateFile("witness.key", "witness", shape="bin", kernel_guarded=True),
