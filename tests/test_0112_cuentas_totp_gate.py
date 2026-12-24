@@ -772,6 +772,7 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertTrue(self.downgrade_to("0.1.1")[0])
         self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.LEGACY_SCRYPT_N)
         self.k.permits["downgrade"]["until"] = time.time() - 1
+        self.k.permits["downgrade"]["plazo"] = __import__("arx.obstime", fromlist=["x"]).stamp(-1, persist=False)
         self.assertEqual(self.login("mperez", KEY), "mperez")
         self.assertEqual(accounts.load()["accounts"]["mperez"]["pw"]["n"], accounts.SCRYPT_N)
 
@@ -779,6 +780,7 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.held_and_scrubbed()
         self.assertTrue(self.downgrade_to("0.1.1")[0])
         self.k.permits["downgrade"]["until"] = time.time() - 1
+        self.k.permits["downgrade"]["plazo"] = __import__("arx.obstime", fromlist=["x"]).stamp(-1, persist=False)
         with self.as_guardian():
             selfprotect.gate_restart_findings(self.ask({"op": "status"}))
         self.assertEqual(disk_secrets(), {})
@@ -1097,8 +1099,10 @@ class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):
         self.assertEqual(service.isolated("/usr/bin/python3 -I /usr/lib/arx/arx.pyz"),
                          "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz")
         # y la orden de la unidad se sigue reconociendo como de Arx (el programa va el quinto)
-        self.assertTrue(selfprotect._own_stop_post(
-            "{ path=/usr/bin/env ; argv[]=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz service stopped ; }"))
+        forms = selfprotect.own_exec_forms("arx.service", {"ExecStart": "{ path=/usr/bin/env ; argv[]=/usr/bin/env "
+                                                                     "python3 -I -S /usr/lib/arx/arx.pyz guard ; "
+                                                                     "ignore_errors=no ; }"})
+        self.assertIn("/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz guard", forms.get("ExecStart", ()))
 
 
 class C0d_Small(_Held):

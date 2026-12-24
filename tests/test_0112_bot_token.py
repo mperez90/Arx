@@ -37,6 +37,10 @@ class Base(unittest.TestCase):
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = d + "/s", d + "/c"
         self.token("uno")
         telegram._read_by_other.update(at=[], clean=[], webhook=False, started=None, ok=False, token=None)
+        self.seen = 0.0                              # el tiempo observado: solo lo mueve la prueba
+        clock = mock.patch.object(telegram.obstime, "now", lambda *a, **k: ("e", self.seen))
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def token(self, t):
         config.save_secrets({"telegram_bot_token": t})
@@ -63,6 +67,7 @@ class WhenItIsClear(Base):
     def test_one_now_and_then_within_a_week_even_across_restarts(self):
         got = []
         for i in range(4):
+            self.seen = 1050 + i * 3 * DAY
             telegram._read_by_other.update(at=[], clean=[], started=None, ok=False, token=None)      # otro arranque
             telegram.note_poll("ok", 0, wall=1e9 + i * 3 * DAY)
             telegram.note_poll("ok", 1000, wall=1e9 + i * 3 * DAY + 1000)
@@ -73,7 +78,19 @@ class WhenItIsClear(Base):
         telegram.note_poll("ok", 0)
         self.assertEqual(telegram._read_by_other["clean"], [])
 
-    def test_what_is_older_than_a_week_or_from_a_wrong_clock_does_not_count(self):
+    def test_what_is_older_than_a_week_does_not_count_and_the_wall_clock_moves_nothing(self):
+        telegram.note_poll("ok", 0, wall=1e9)
+        got = []
+        for i, seen in enumerate((0, 8 * DAY, 8 * DAY + 60, 8 * DAY + 120)):
+            self.seen, wall = seen, 1e9 + (-1) ** i * 400 * DAY
+            telegram.note_poll("ok", 1000 * (i + 1), wall=wall)
+            got.append(telegram.note_poll("conflict", 1000 * (i + 1) + 1, wall=wall))
+        self.assertEqual(got, [False, False, False, True])
+
+    def test_without_the_mark_of_this_epoch_the_wall_clock_and_never_from_the_future(self):
+        clock = mock.patch.object(telegram.obstime, "now", lambda *a, **k: None)
+        clock.start()
+        self.addCleanup(clock.stop)
         telegram.note_poll("ok", 0, wall=1e9)
         got = []
         for i, wall in enumerate((1e9 - 8 * DAY, 1e9 + 30 * DAY, 1e9, 1e9 + 60, 1e9 + 120)):
@@ -121,12 +138,19 @@ class WhatIsSaid(Base):
         self.assertEqual(response.classify(f)["tier"], 0)
         self.assertNotIn("uno", json.dumps([f, telegram._load()]))
         self.assertEqual(telegram.findings(1200.0)[0]["fp_key"], f["fp_key"])
+        self.seen = DAY
         telegram._note_shared(True, 1000.0 + DAY)
         (g,) = telegram.findings(1100.0 + DAY)
         self.assertNotEqual(g["fp_key"], f["fp_key"])
         self.assertNotEqual(g["detail"], f["detail"])
         self.assertEqual(telegram.shared_token(1100.0 + DAY)["since"], 1000.0)
-        self.assertEqual(telegram.findings(1100.0 + 3 * DAY), [])            # ya no pasa
+        self.assertTrue(telegram.findings(1100.0 + 30 * DAY))                # la pared sola no lo da por acabado
+        self.seen = 2 * DAY + 1
+        self.assertEqual(telegram.findings(1100.0 + DAY), [])                # ya no pasa
+        self.assertIsNotNone(telegram.shared_token(1100.0 - 30 * DAY))
+        self.seen = 9 * DAY
+        self.assertIsNone(telegram.shared_token(1100.0 + DAY))
+        self.seen = DAY
         self.token("dos")
         self.assertIsNone(telegram.shared_token(1100.0 + DAY))
 

@@ -586,7 +586,8 @@ def assess(pkg: str, deep: bool = False, now: datetime | None = None) -> dict:
         return {"score": 1.0, "trusted": True, "checks": [], "concerns": [], "facts": f,
                 "reason": tr("accepted by a person for this exact version")}
     hit = cache.get(key)
-    fresh = not (hit and hit.get("v") == CACHE_V and time.time() - hit.get("t", 0) < CACHE_DAYS * 86400)
+    # C2-5: un veredicto guardado caduca también con la pared atrás (uno «del futuro» no vale)
+    fresh = not (hit and hit.get("v") == CACHE_V and 0 <= time.time() - hit.get("t", 0) < CACHE_DAYS * 86400)
     if fresh:
         names = list(CHECKS) if deep else list(_QUICK)
         checks = [CHECKS[n](f) if n != "fresh" else check_fresh(f, now) for n in names]
@@ -628,7 +629,7 @@ def cached(pkg: str, deep: bool = False) -> dict | None:
         cache = config.read_json(_cache_path(), {}) or {}
     hit = cache.get(f"{f['package']}={f['version']}|{'deep' if deep else 'quick'}")
     if f"{f['package']}={f['version']}|accepted" in cache or \
-            (hit and hit.get("v") == CACHE_V and time.time() - hit.get("t", 0) < CACHE_DAYS * 86400):
+            (hit and hit.get("v") == CACHE_V and 0 <= time.time() - hit.get("t", 0) < CACHE_DAYS * 86400):
         return assess(pkg, deep=deep)
     return None
 

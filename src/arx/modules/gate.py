@@ -2494,7 +2494,7 @@ class Gate:
         uid, many = owners.most_common(1)[0] if owners else (None, 0)
         self.dirs_capped = {"cap": cap, "seen": total, "uid": uid, "n": many}
         now = time.time()
-        if now - getattr(self, "dirs_capped_at", 0.0) >= DIRS_CAPPED_EVERY_S:
+        if not 0 <= now - getattr(self, "dirs_capped_at", 0.0) < DIRS_CAPPED_EVERY_S:
             self.dirs_capped_at = now
             self.queue.append({"at": now, "action": "dirs_capped", **self.dirs_capped, "user": _uid_name(uid),
                                "tops": list(self.tops)})
@@ -4687,7 +4687,7 @@ class _Writer:
         if stuck is not None:
             out["stuck_since"] = stuck["since"]
             out["queued"] = len(self.g.queue) + len(self.g.files)
-        if drops is not None and time.time() - drops["last"] < DROPS_TOLD_S:
+        if drops is not None and 0 <= time.time() - drops["last"] < DROPS_TOLD_S:
             out["dropped"] = dict(drops)
         return out
 

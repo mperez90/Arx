@@ -441,7 +441,7 @@ def note_ssh_port(uid: int, port: int, now: float | None = None) -> None:
 def _ssh_owner_ports(now: float, owners=None, identity=None) -> None:
     """Revisión S13: cada 5 min, los puertos de las conexiones que tiene abiertas el cliente SSH de verdad (por la
     identidad del fichero): un `Port 2200` del ~/.ssh/config no sale en la línea de órdenes."""
-    if owners is None and now - _ssh_owner["at"] < 300:
+    if owners is None and 0 <= now - _ssh_owner["at"] < 300:
         return
     _ssh_owner["at"] = now
     if owners is None:

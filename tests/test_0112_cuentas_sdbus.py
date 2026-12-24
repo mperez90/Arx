@@ -21,7 +21,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, selfprotect  # noqa: E402
+from arx.modules import selfprotect  # noqa: E402
 
 UNIT_PROPS = {"ActiveState": ("s", "active"), "InactiveExitTimestampMonotonic": ("t", 381046402),
               "ActiveEnterTimestampMonotonic": ("t", 381046402), "DropInPaths": ("as", ["/etc/systemd/system/x.d/a.conf",
@@ -173,9 +173,6 @@ class WhatSystemdSays(_Fake):
         self.assertEqual(got["InvocationID"], "6e279787545e4fcd99e7de76c2dc0f26")
         self.assertEqual(got["ExecStopPost"], "{ path=/usr/bin/arx ; argv[]=/usr/bin/arx service stopped ; pid=77 ; }")
         self.assertEqual(got["ExecReload"], "")
-        for program, own in (("/usr/bin/arx", True), ("/opt/otro/arx", False)):
-            with mock.patch.object(arxprog, "programs", lambda: frozenset({(program,)})):
-                self.assertIs(selfprotect._own_stop_post(got["ExecStopPost"]), own, program)
         self.assertEqual(self.sd.calls[0], ("/org/freedesktop/systemd1/unit/arx_2eservice",
                                             "org.freedesktop.systemd1.Unit"))
 
