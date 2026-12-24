@@ -745,8 +745,10 @@ def refresh_maintenance() -> int:
             _install_dnsearly(isolated(m.group(1)))
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
     from arx.modules import selfprotect
-    if selfprotect.settings(config.load_config())["enabled"]:   # B4: el preinst lo quitó para parar; vuelve
+    if selfprotect.settings(config.load_config())["enabled"]:   # B4: con el texto de esta versión (por rename)
         selfprotect.write_dropin()
+    # el proxy de Arx, como lo dice su configuración (network.proxy): su drop-in, o ninguno
+    write_proxy_dropin(((config.load_config() or {}).get("network") or {}).get("proxy") or None)
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
         m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
@@ -819,6 +821,58 @@ def _refresh_own_units(sealed: dict) -> list[str]:
 
 # ── autoprotección (DoD-6): parar o tocar a Arx se avisa fuera del host ───────
 PLANNED_STOP = "/run/arx/planned-stop"
+# 0.1.2: el proxy de las conexiones de Arx (arx config set network.proxy): un drop-in de Arx en su unidad, con el texto
+# exacto que sale de la configuración avalada; keep_units lo reconoce como suyo (selfprotect.foreign_dropins)
+PROXY_DROPIN = "/etc/systemd/system/arx.service.d/60-arx-proxy.conf"
+_PROXY_URL = re.compile(r"^https?://(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\])"
+                        r":[0-9]{1,5}/?$")
+
+
+def proxy_url_problem(url: str) -> str | None:
+    """Por qué esa URL no vale como proxy de Arx, o None. http o https, un host y su puerto; ni espacios, ni saltos, ni
+    comillas, ni nada más (una ruta, una consulta). Usuario y clave no: irían en un drop-in que lee cualquiera."""
+    if not isinstance(url, str) or not url:
+        return tr("empty")
+    if any(ch.isspace() or ch in "\"'`\\$;" or ord(ch) < 32 for ch in url):
+        return tr("no spaces, line breaks, quotes or shell characters")
+    if "@" in url:
+        return tr("a proxy with a user and a password would be readable by anyone in the unit of Arx: not accepted "
+                  "(use a proxy that accepts Arx's address, or one on this host)")
+    if not _PROXY_URL.match(url):
+        return tr("http://host:port or https://host:port")
+    port = int(url.rstrip("/").rsplit(":", 1)[1])
+    if not 0 < port < 65536:
+        return tr("the port goes from 1 to 65535")
+    return None
+
+
+def proxy_dropin_text(url: str | None) -> str | None:
+    """El drop-in del proxy para esa URL (ya comprobada), o None sin proxy o con una que no vale."""
+    if not url or proxy_url_problem(url) is not None:
+        return None
+    u = url.rstrip("/")
+    return ("# Arx (arx config set network.proxy): the proxy of Arx's own connections. To change it:  arx config set "
+            "network.proxy <URL>\n[Service]\n"
+            f"Environment=https_proxy={u} http_proxy={u} no_proxy=localhost,127.0.0.1,::1\n")
+
+
+def write_proxy_dropin(url: str | None) -> bool:
+    """El drop-in del proxy como lo dice la configuración: escrito (de una vez) si hay proxy, quitado si no. True si
+    quedó así (y systemd lo volvió a leer)."""
+    from arx.modules import safepath
+    text = proxy_dropin_text(url)
+    try:
+        if text is None:
+            if not os.path.exists(PROXY_DROPIN):
+                return True
+            os.unlink(PROXY_DROPIN)
+        else:
+            os.makedirs(os.path.dirname(PROXY_DROPIN), mode=0o755, exist_ok=True)
+            if safepath.replace_file(PROXY_DROPIN, text.encode(), 0o644) != "ok":
+                return False
+    except OSError:
+        return False
+    return runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60).returncode == 0
 # 0.1.2: el guardián que se va lo dice él (goodbye); el ExecStopPost solo deja anotado lo que no dijo
 GOODBYE = "/run/arx/goodbye"
 UNSAID = "/run/arx/stopped-unsaid"

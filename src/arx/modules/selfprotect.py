@@ -6379,6 +6379,8 @@ class Keeper:
                      # gatesign: el conjunto de este arranque sin sitio para una llave que firma (hasta reiniciar)
                      "keys_full": getattr(getattr(self, "signer", None), "full", None),
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
+                     # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
+                     "proxy": ((self.cfg.get("network") or {}).get("proxy") if isinstance(self.cfg, dict) else None),
                      # H2: los topes que systemd volvió a poner durante la transacción avalada del paquete (sin aviso)
                      "pkg_limits_quiet": int(getattr(self, "pkg_limits_quiet", 0) or 0),
                      # el guardián que este gate tiene registrado (otro arx.service que arranque mira si sigue vivo)
@@ -14177,11 +14179,13 @@ def _dropin_dirs(unit: str) -> list[str]:
     return [os.path.join(root, n) for root in UNIT_DROPIN_ROOTS for n in names]
 
 
-def foreign_dropins(unit: str, accepted: dict | None = None) -> list[str]:
+def foreign_dropins(unit: str, accepted: dict | None = None, proxy=None) -> list[str]:
     """Los drop-ins de una unidad de Arx que Arx no puso: los que systemd ya leyó (unit_foreign) y los que esperan en
-    sus directorios a la próxima lectura. El de los topes que aceptó una cuenta, con su contenido, es de Arx."""
+    sus directorios a la próxima lectura. El de los topes que aceptó una cuenta, con su contenido, es de Arx; el del
+    proxy, con el texto exacto que sale del proxy que avala el gate (`proxy`), también."""
     own = {"arx.service": DROPIN, "arx-dnsearly.service": DROPIN_DNS, "arx-gate.service": DROPIN_GATE}.get(unit)
     mine = dropin_limits(unit) if own_limits_dropin(unit, accepted) else None
+    proxy_own = service_proxy_dropin() if unit == "arx.service" and _proxy_dropin_is(proxy) else None
     found = set(unit_foreign(unit, accepted)[0])
     for d in _dropin_dirs(unit):
         try:
@@ -14189,8 +14193,41 @@ def foreign_dropins(unit: str, accepted: dict | None = None) -> list[str]:
         except OSError:
             continue
         found.update(os.path.join(d, n) for n in names if n.endswith(".conf"))
-    return sorted(p for p in found if p not in (own, mine) and p.endswith(".conf")
+    return sorted(p for p in found if p not in (own, mine, proxy_own) and p.endswith(".conf")
                   and os.path.basename(os.path.dirname(p)).startswith("arx"))
+
+
+def service_proxy_dropin() -> str:
+    from arx.modules import service
+    return service.PROXY_DROPIN
+
+
+def _proxy_dropin_is(proxy) -> bool:
+    """¿El drop-in del proxy de arx.service tiene el texto exacto que sale de ese proxy (el que avala el gate)?"""
+    from arx.modules import service
+    want = service.proxy_dropin_text(proxy if isinstance(proxy, str) else None)
+    if want is None:
+        return False
+    try:
+        with open(service.PROXY_DROPIN, "rb") as f:
+            return f.read(4096) == want.encode()
+    except OSError:
+        return False
+
+
+def _only_proxy(path: str) -> bool:
+    """¿Ese drop-in solo pone variables de proxy en el entorno? (para decir la vía de Arx al quitarlo)"""
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = [x.strip() for x in f.read(8192).split("\n")]
+    except OSError:
+        return False
+    body = [x for x in lines if x and not x.startswith(("#", ";", "["))]
+    env = [x for x in body if x.lower().startswith("environment=")]
+    if not env or len(env) != len(body):
+        return False
+    names = [kv.split("=", 1)[0].lower() for x in env for kv in x.split("=", 1)[1].split()]
+    return bool(names) and all(n.strip("\"") in ("http_proxy", "https_proxy", "no_proxy", "all_proxy") for n in names)
 
 
 def _arx_unit_files() -> list[str]:
@@ -14356,9 +14393,14 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     unknown = accepted is None
     if unknown:
         accepted = {u: p for u in LIMITS_UNITS.values() if (p := plausible_limits(u))}
-    removed, stuck = [], []
+    removed, stuck, proxies = [], [], []
+    proxy = None if blind else st.get("proxy")
     for unit in _identity_units():
-        for path in foreign_dropins(unit, accepted):
+        for path in foreign_dropins(unit, accepted, proxy=proxy):
+            if blind and unit == "arx.service" and path == service_proxy_dropin():
+                continue    # a ciegas no se sabe qué proxy avala el gate: se juzga cuando conteste
+            if _only_proxy(path):
+                proxies.append(path)
             try:
                 os.unlink(path)
                 removed.append(path)
@@ -14394,6 +14436,9 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
                     "why": tr("lowering the limits of Arx's units (systemctl set-property) or adding orders to them makes "
                               "Arx look hung or stop without an account: look at who wrote them"),
                     "fp_key": f"self_tamper|unit_dropins|{hour}"})
+        if proxies:
+            out[-1]["fix"] = tr("for a proxy of Arx's own connections, its own way (with your account):  arx config "
+                                "set network.proxy http://host:port")
     if slice_dropins or slice_limits:
         out.append({"sev": "crit", "kind": "self_tamper",
                     "detail": tr("the limits of the slice above Arx's units were below what Arx needs ({what}): put "
