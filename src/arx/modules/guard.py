@@ -182,6 +182,9 @@ def _integrity_finding(k: str, detail: str, fp_key: str) -> dict:
             "target": {"file": k}, "set": "integrity", "item": k}
 
 
+_UNJUDGED_TOLD: set = set()
+
+
 def _own_artifacts() -> tuple[dict[str, str], set[str]]:
     """({ruta: contenido esperado} de lo que escribió Arx, rutas que vigila su propia comprobación).
 
@@ -194,6 +197,18 @@ def _own_artifacts() -> tuple[dict[str, str], set[str]]:
     for d in service.DROPIN_DIRS:
         skip.update(glob.glob(f"{d}/*"))
     own = dict(integrity.own_artifacts())
+    mine, unjudged = service.own_dropins_scan()   # sus drop-ins, por lo que dicen (también los del gate)
+    own.update(mine)
+    for path in unjudged:
+        # los topes, sin saber qué aceptó una cuenta (el gate sin contestar): ni se adoptan ni se avisan; se juzgan
+        # cuando conteste, y se dice
+        skip.add(path)
+        if path not in _UNJUDGED_TOLD:
+            _UNJUDGED_TOLD.add(path)
+            print(tr("Arx: {path} waits for Arx's gate to say which limits an account accepted; it is judged then",
+                     path=path), flush=True)
+    for path in [p for p in _UNJUDGED_TOLD if p not in unjudged]:
+        _UNJUDGED_TOLD.discard(path)
     # también las unidades de Arx selladas aparte (arx-gate, el temporizador de learn --auto): Rocky 9, el enlace de
     # `systemctl enable arx-gate` salía como integridad alta
     names = {os.path.basename(p): p for p in (*service._units(), *self_units)

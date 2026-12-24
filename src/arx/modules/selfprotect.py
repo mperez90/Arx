@@ -175,14 +175,15 @@ def accepted_limits(st) -> dict | None:
     return None if _accepted_seen["limits"] is None else dict(_accepted_seen["limits"])
 
 
-def plausible_limits(unit: str, path: str | None = None) -> dict | None:
+def plausible_limits(unit: str, path: str | None = None, text: str | None = None) -> dict | None:
     """Los topes del drop-in de topes de esa unidad si tiene la forma exacta que escribe Arx y valen para ella
     (limits_why: el suelo por unidad); None si no. Sin saber qué aceptó una cuenta, no se juzga hasta que conteste
-    el gate."""
-    try:
-        text = textread(Path(path or dropin_limits(unit)))
-    except OSError:
-        return None
+    el gate. Con `text`, se juzga ese texto (el ya leído), sin volver a abrir el fichero."""
+    if text is None:
+        try:
+            text = textread(Path(path or dropin_limits(unit)))
+        except OSError:
+            return None
     props = {}
     for line in textlines(text):
         k, sep, v = line.partition("=")
@@ -12015,6 +12016,14 @@ def _dropins_wanted() -> dict[str, str]:
     return out
 
 
+def _retire_own(path: str) -> None:
+    try:
+        from arx.modules import integrity
+        integrity.retire_own(path)
+    except Exception as _err:  # noqa: BLE001 - retirarlo de la base nunca impide quitar el fichero
+        vitals.swallowed("selfprotect._retire_own", _err)
+
+
 def write_dropin() -> bool:
     try:
         from arx.modules import safepath
@@ -12030,6 +12039,8 @@ def write_dropin() -> bool:
 def remove_dropin() -> bool:
     removed, ok = False, True
     for path in dropins():
+        if os.path.exists(path):
+            _retire_own(path)          # Arx quita lo suyo: que la base no lo eche en falta
         try:
             os.unlink(path)
             removed = True
