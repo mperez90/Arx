@@ -22,7 +22,9 @@ Un programa nuevo (o una variante nueva de uno que ya está):
   3. Lo que diga esta prueba se arregla en el programa: tras cargar el campo, ("jeq_imm", reg, 0, <etiqueta>) antes de
      leer de él, sumarle, compararlo o pasárselo a una llamada (cada carga, aunque otra del mismo campo ya se mirara). La
      etiqueta es la que da lo mismo que daba antes leer a través de ese nulo (una lectura a través de NULL da 0): no un
-     «allow» en un camino que negaba.
+     «allow» en un camino que negaba. En esa rama el registro no vale 0 para todos los núcleos: uno que no da el campo
+     por anulable lo deja como un puntero. Si se usa después (cuentas, comparación, una llamada), se le pone el valor a
+     mano: ("jeq_imm", r, 0, "x") … "x", mov_imm(r, 0). La prueba mira las dos formas de verlo.
   4. Si el núcleo añade un campo a sus listas (BTF_TYPE_SAFE_*_OR_NULL de kernel/bpf/verifier.c), a KERNEL_FIELDS.
   5. Si el programa llama a una función del núcleo que no está en HELPER_ARGS (o a un kfunc que no está en KFUNC_ARGS),
      con cuántos argumentos y cuáles aceptan cualquier valor (como el puntero que lee probe_read_kernel).
@@ -84,10 +86,15 @@ EXTRA = {**SENTINELS, "kf_rdonly_cast": KF_RDONLY_CAST}
 def null_problems(code: bytes, watch: dict[int, str] = WATCH) -> list[str]:
     """Cada uso de un puntero cargado de un campo de `watch` (desplazamiento → nombre) antes de compararlo con 0: leer o
     escribir a través de él, sumarle, compararlo con otra cosa o devolverlo. El puntero se sigue por copias (mov) y por
-    la pila (un derrame de 8 bytes); la comparación con 0 lo da por mirado en las dos ramas, a él y a todas sus copias
-    (como mark_ptr_or_null_regs). Pasárselo a una llamada, salvo en un argumento que acepta cualquier valor
-    (HELPER_ARGS, KFUNC_ARGS), también cuenta; después, r0-r5 quedan sin nada que seguir. Se recorre desde la 0, desde
-    cada llamada de vuelta (ld_imm64 con BPF_PSEUDO_FUNC) y cada subrutina; lo que quede sin recorrer, se dice."""
+    la pila (un derrame de 8 bytes). Pasárselo a una llamada, salvo en un argumento que acepta cualquier valor
+    (HELPER_ARGS, KFUNC_ARGS), también cuenta; después, r0-r5 quedan sin nada que seguir.
+    La comparación con 0 lo da por mirado en la rama de «no es nulo», a él y a todas sus copias (mark_ptr_or_null_regs).
+    En la rama de «es nulo», un núcleo que lo marca anulable lo hace 0, pero uno que no (el campo de confianza de hoy,
+    o el de antes de 6.17) lo deja como un puntero: ahí no se puede leer a través de él (en el primero es un 0) ni
+    hacer cuentas con él, compararlo con otra cosa que 0, pasarlo a una llamada o devolverlo (en el segundo es un
+    puntero: «pointer arithmetic prohibited»). Lo que siga en esa rama tiene que poner el valor que quiera (mov r, 0).
+    Se recorre desde la 0, desde cada llamada de vuelta (ld_imm64 con BPF_PSEUDO_FUNC) y cada subrutina; lo que quede
+    sin recorrer, se dice."""
     n = len(code) // 8
     ins = [struct.unpack_from("<BBhi", code, 8 * i) for i in range(n)]
     out: set[str] = set()
@@ -103,30 +110,35 @@ def null_problems(code: bytes, watch: dict[int, str] = WATCH) -> list[str]:
         op, regs, off, imm = ins[pc]
         dst, src = regs & 0x0F, regs >> 4
         cls, m = op & 0x07, dict(st)
-        nxt = [pc + 1]
+        nxt = [(pc + 1, None)]
 
-        def bad(r):
+        def held(r):
             return ("r", r) in m
 
         def say(what, r):
-            at, field = m[("r", r)]
-            out.add(f"insn {pc}: {what} r{r}, que puede ser nulo ({field}, cargado en la insn {at}), sin mirarlo antes")
+            at, field, kind = m[("r", r)]
+            if kind == "maybe":
+                out.add(f"insn {pc}: {what} r{r}, que puede ser nulo ({field}, cargado en la insn {at}), sin mirarlo "
+                        "antes")
+            else:
+                out.add(f"insn {pc}: {what} r{r} en la rama en que {field} (cargado en la insn {at}) es nulo: para un "
+                        "núcleo que no lo da por anulable sigue siendo un puntero (ponle el valor: mov r, 0)")
 
         if op == 0x18:                                             # ld_imm64
             m.pop(("r", dst), None)
-            nxt = [pc + 2]
+            nxt = [(pc + 2, None)]
         elif cls == 0x01:                                          # LDX
-            if bad(src):
+            if held(src):
                 say("lee de", src)
             dw = op & 0x18 == 0x18
             got = m.get(("s", off)) if src == 10 and dw else None
             m.pop(("r", dst), None)
             if got:
                 m[("r", dst)] = got
-            elif src != 10 and dw and off in watch and not bad(src):
-                m[("r", dst)] = (pc, watch[off])
+            elif src != 10 and dw and off in watch and not held(src):
+                m[("r", dst)] = (pc, watch[off], "maybe")
         elif cls in (0x02, 0x03):                                  # ST, STX
-            if bad(dst):
+            if held(dst):
                 say("escribe en", dst)
             if dst == 10:
                 spilled = m.get(("r", src)) if cls == 0x03 and op & 0xE0 == 0x60 and op & 0x18 == 0x18 else None
@@ -137,21 +149,21 @@ def null_problems(code: bytes, watch: dict[int, str] = WATCH) -> list[str]:
             x = op & 0x08
             if op & 0xF0 == 0xB0:                                  # mov
                 got = m.get(("r", src)) if x and cls == 0x07 and off == 0 else None
-                if x and not got and bad(src):
+                if x and not got and held(src):
                     say("copia a medias", src)
                 m.pop(("r", dst), None)
                 if got:
                     m[("r", dst)] = got
             else:
-                if bad(dst):
+                if held(dst):
                     say("hace cuentas con", dst)
-                if x and bad(src):
+                if x and held(src):
                     say("hace cuentas con", src)
                 m.pop(("r", dst), None)
         elif cls in (0x05, 0x06):                                  # JMP, JMP32
             jop, x = op & 0xF0, op & 0x08
             if op == 0x95:                                         # exit
-                if bad(0):
+                if held(0):
                     say("devuelve", 0)
                 nxt = []
             elif op == 0x85:                                       # call (bpf a bpf: su cuerpo, aparte)
@@ -167,26 +179,28 @@ def null_problems(code: bytes, watch: dict[int, str] = WATCH) -> list[str]:
                     if imm not in HELPER_ARGS:
                         out.add(f"insn {pc}: la función {imm} del núcleo no está en HELPER_ARGS")
                 for r in range(1, nargs + 1):
-                    if bad(r) and r not in anything:
+                    if held(r) and r not in anything:
                         say("se lo pasa a una llamada en", r)
                 for r in range(6):
                     m.pop(("r", r), None)
             elif op == 0x05:
-                nxt = [pc + 1 + off]
+                nxt = [(pc + 1 + off, None)]
             elif op == 0x06 and jop == 0x00:                       # gotol
-                nxt = [pc + 1 + imm]
+                nxt = [(pc + 1 + imm, None)]
+            elif cls == 0x05 and not x and imm == 0 and jop in (0x10, 0x50) and held(dst):
+                ident = m[("r", dst)][:2]
+                ok = {k: v for k, v in m.items() if v[:2] != ident}                       # mirado: no es nulo
+                null = {**ok, **{k: (*v[:2], "null") for k, v in m.items() if v[:2] == ident}}
+                taken, fall = (null, ok) if jop == 0x10 else (ok, null)
+                nxt = [(pc + 1, fall), (pc + 1 + off, taken)]
             else:
-                if cls == 0x05 and not x and imm == 0 and jop in (0x10, 0x50) and bad(dst):
-                    ident = m[("r", dst)]
-                    m = {k: v for k, v in m.items() if v != ident}   # mirado: él y sus copias, en las dos ramas
-                else:
-                    if bad(dst):
-                        say("compara", dst)
-                    if x and bad(src):
-                        say("compara", src)
-                nxt = [pc + 1, pc + 1 + off]
+                if held(dst):
+                    say("compara", dst)
+                if x and held(src):
+                    say("compara", src)
+                nxt = [(pc + 1, None), (pc + 1 + off, None)]
         after = frozenset(m.items())
-        todo.extend((t, after) for t in nxt)
+        todo.extend((t, after if s is None else frozenset(s.items())) for t, s in nxt)
     walked, i = {pc for pc, _st in seen}, 0
     while i < n:                                                   # lo que no se recorrió no se calla
         if i not in walked:
@@ -280,6 +294,32 @@ class Analyzer(unittest.TestCase):
         self.assertEqual(null_problems(self.code(bpflsm.call(9999))),
                          ["insn 0: la función 9999 del núcleo no está en HELPER_ARGS"])
         self.assertEqual(null_problems(self.code(bpflsm.insn(0x85, 0, 2, 0, 7))), ["insn 0: el kfunc 7 no está en KFUNC_ARGS"])
+
+    def test_in_the_null_branch_it_is_still_a_pointer_for_a_kernel_that_does_not_mark_it(self):
+        """CI root de e4fe73e9 (6.12.122): current_ident saltaba la carga con jeq r1, 0 y dividía r1 después. Un núcleo
+        que no da group_leader por anulable no lo hace 0 en esa rama: «R1 pointer arithmetic with /= operator
+        prohibited» en todo lo que lo usaba. Lo de antes muere; con el 0 a mano, no."""
+        G = SENTINELS["group_leader"]
+        before = null_problems(self.code(bpflsm.ldx_dw(1, 0, G), bpflsm.insn(0x15, 1, 0, 1, 0), bpflsm.ldx_dw(1, 1, 8),
+                                         bpflsm.div_imm(1, 10)))
+        self.assertEqual(len(before), 1)
+        self.assertIn("hace cuentas con r1 en la rama en que task_struct->group_leader", before[0])
+        now = null_problems(self.code(bpflsm.ldx_dw(1, 0, G), bpflsm.insn(0x15, 1, 0, 2, 0), bpflsm.ldx_dw(1, 1, 8),
+                                      bpflsm.insn(0x05, 0, 0, 1, 0), bpflsm.mov_imm(1, 0), bpflsm.div_imm(1, 10)))
+        self.assertEqual(now, [])
+
+    def test_what_the_null_branch_may_not_do(self):
+        def null_branch(*use):
+            return null_problems(self.code(bpflsm.ldx_dw(2, 7, self.D), ("jne_imm", 2, 0, "ok"), *use, "ok"))
+        self.assertIn("lee de r2 en la rama", null_branch(bpflsm.ldx_dw(3, 2, 8))[0])        # (jne: la que sigue)
+        self.assertIn("compara r2 en la rama", null_branch(("jeq_reg", 2, 7, "ok"))[0])
+        self.assertIn("devuelve r0 en la rama", null_problems(bpflsm.assemble([
+            bpflsm.ldx_dw(0, 7, self.D), ("jeq_imm", 0, 0, "z"), bpflsm.mov_imm(0, 0), "z", bpflsm.exit_()]))[0])
+        self.assertIn("se lo pasa a una llamada en r1 en la rama", null_problems(self.code(
+            bpflsm.ldx_dw(1, 7, self.D), ("jne_imm", 1, 0, "ok"), bpflsm.call(1), "ok"))[0])
+        self.assertEqual(null_branch(("jeq_imm", 2, 0, "ok")), [])                          # otra vez con 0: sí
+        self.assertEqual(null_branch(bpflsm.mov_imm(2, 0), bpflsm.add_imm(2, 1)), [])        # con su valor: sí
+        self.assertEqual(null_branch(bpflsm.mov_reg(3, 2), bpflsm.mov_imm(3, 1)), [])        # copiarlo y pisarlo: sí
 
     def test_other_fields_are_not_followed(self):
         self.assertEqual(null_problems(self.code(bpflsm.ldx_dw(1, 7, 64), bpflsm.ldx_dw(2, 1, 64))), [])
