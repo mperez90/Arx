@@ -117,7 +117,11 @@ LEARNING_KINDS = frozenset({
     "kernel_shield_degraded", "kernel_switch",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
-    "canary_key_read"})
+    "canary_key_read",
+    # 0.1.3 (F1, §9-5): las cuentas nuevas y los cambios de nivel se avisan también mientras Arx aprende
+    "account_new_powerful", "account_new", "account_level_changed"})
+# 0.1.3 (F1, §9-5): de las cuentas, a los canales va lo de nivel 2 o más (medio); lo de nivel 0-1 queda en el resumen
+ACCOUNT_PUSH_KINDS = frozenset({"account_new_powerful", "account_new", "account_level_changed"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -148,6 +152,12 @@ def _never_normal(finding: dict) -> bool:
         return False
     item = str(finding.get("item") or (finding.get("target") or {}).get("exe") or "")
     return item.startswith(baseline._NEVER_LEARN_EXEC) or "/." in item or item.endswith(" (deleted)")
+
+
+def _account_push(finding: dict) -> bool:
+    """§9-5: una cuenta nueva o un cambio de nivel de nivel 2 o más (medio, alto, crítico) va a los canales aunque el
+    umbral general sea más alto; lo informativo (nivel 0-1, o un nivel que baja) queda en el resumen diario."""
+    return finding.get("kind") in ACCOUNT_PUSH_KINDS and _SEV_RANK.get(finding.get("sev"), 9) <= _SEV_RANK["med"]
 
 
 def learning_keeps(finding: dict) -> bool:
@@ -1710,6 +1720,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
+    from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
+    findings += _quietly(lambda: users.account_findings(base=base), [])
     try:   # 0.1.2 · lim-kernel: con --enforce y la base madura, kshield niega también a los servicios no aprendidos
         from arx.modules import kcover
         kcover.set_shield_mode(bool(enforce) and bool((base.get("meta") or {}).get("sealed"))
@@ -2887,7 +2899,7 @@ class SlowLayer:
         quiet, muted = notify.in_quiet_hours(self.cfg), notify.muted()
         alert, deferred = [], []
         for f, o in batch:
-            if not notify.passes_min_sev(f.get("sev"), self.cfg):
+            if not (notify.passes_min_sev(f.get("sev"), self.cfg) or _account_push(f)):
                 continue
             if f.get("sev") == "crit":
                 alert.append((f, o))

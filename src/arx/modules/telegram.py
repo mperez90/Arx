@@ -464,13 +464,22 @@ def _m7_day() -> str:
     from arx.modules import logcursor   # 0.1.2 (04-M9): las 24 h desde el final, no el fichero entero
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     groups = adopted_mat = adopted_pkg = 0
+    acc_new: dict = {}
+    acc_lvl: list = []
     for e in logcursor.recent(config.state_dir() / "incidents.jsonl", since=since.isoformat()):
         k = e.get("kind")
         groups += k == "incident_group"
         adopted_mat += k == "adopted_while_maturing"
         adopted_pkg += k == "package_update_adopted"
+        t = e.get("target") if isinstance(e.get("target"), dict) else {}
+        if e.get("finding_kind") in ("account_new", "account_new_powerful") and t.get("user"):
+            acc_new[str(t["user"])] = t.get("level")
+        elif e.get("finding_kind") == "account_level_changed" and t.get("user"):
+            acc_lvl.append((str(t["user"]), t.get("previous"), t.get("level")))
     out = [tr("Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.",
               groups=groups, mat=adopted_mat, pkg=adopted_pkg)]
+    if acc_new or acc_lvl:   # 0.1.3 (§9-5): las cuentas nuevas y los cambios de nivel, también los que no se empujaron
+        out.append(_accounts_day(acc_new, acc_lvl))
     base = baseline.load()
     if base:
         mt = baseline.maturity(base)
@@ -502,6 +511,23 @@ def _m7_day() -> str:
         out.append(tr("Deferred during quiet hours: {d}",
                       d=", ".join(f"{n} {s}" for s, n in deferred.items())))
     return "\n".join(out)
+
+
+def _accounts_day(new: dict, changed: list) -> str:
+    """Las cuentas del día en una línea: las nuevas y los cambios de nivel (con su nivel), hasta 6 de cada."""
+    from arx.modules import users
+    from arx.redact import printable
+
+    def lv(n):
+        return users.level_name(n) if isinstance(n, int) and n in users.LEVELS else "?"
+    parts = []
+    if new:
+        names = [f"{printable(u)[:32]} ({lv(n)})" for u, n in list(new.items())[:6]]
+        parts.append(tr("new: {names}", names=", ".join(names) + (" …" if len(new) > 6 else "")))
+    if changed:
+        moves = [f"{printable(u)[:32]} ({lv(a)} → {lv(b)})" for u, a, b in changed[:6]]
+        parts.append(tr("level changes: {moves}", moves=", ".join(moves) + (" …" if len(changed) > 6 else "")))
+    return tr("Accounts: {parts} (arx users)", parts=" · ".join(parts))
 
 
 def _arx_cpu_s():

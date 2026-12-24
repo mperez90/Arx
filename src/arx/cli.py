@@ -887,6 +887,20 @@ def cmd_triage(args: argparse.Namespace) -> int:
     return triage.run_cli(as_json=args.json)
 
 
+def cmd_users(args: argparse.Namespace) -> int:
+    """0.1.3 (F1): quién puede entrar o actuar en el servidor, con su nivel de peligro y sus señales (solo lectura)."""
+    from arx.modules import users
+    if getattr(args, "uaction", None) == "explain":
+        return users.explain_cli(args.account, ai=not args.no_ai, as_json=getattr(args, "json", False))
+    return users.run_cli(as_json=getattr(args, "json", False), show_all=args.all)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """0.1.3 (F1): el informe de lo que Arx encuentra en el servidor y de lo que está limpio (solo lectura)."""
+    from arx.modules import report
+    return report.run_cli(fmt=args.format, output=args.output, ai=not args.no_ai)
+
+
 def cmd_ai(args: argparse.Namespace) -> int:
     from arx.ai import cli as ai_cli
     return ai_cli.run(args)
@@ -1242,6 +1256,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri = sub.add_parser("triage", help=tr("is this server already compromised? A one-time check that needs no "
                                              "baseline (processes, network, persistence, accounts, binaries, kernel)"))
     p_tri.add_argument("--json", action="store_true", help=tr("the findings as JSON"))
+    # 0.1.3 (F1): el inventario de cuentas y el informe (solo lectura)
+    p_users = sub.add_parser("users", help=tr("who can log in or act on this server, how much harm each account could "
+                                              "do and what looks suspicious (nothing is changed)"))
+    p_users.add_argument("--json", action="store_true", help=tr("machine-readable output"))
+    p_users.add_argument("--all", action="store_true", help=tr("also the accounts that cannot log in or act"))
+    usub = p_users.add_subparsers(dest="uaction")
+    p_ue = usub.add_parser("explain", help=tr("one account in depth: what it can do, its timeline, what does not fit "
+                                              "and a recommendation (with your AI if there is one)"))
+    p_ue.add_argument("account", help=tr("the account name"))
+    p_ue.add_argument("--no-ai", action="store_true", help=tr("Arx's template, without asking the AI"))
+    p_ue.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    p_rep = sub.add_parser("report", help=tr("what Arx finds on this server: intrusions, miners, backdoors, rootkits, "
+                                             "files no package installed, ports and accounts, and what is clean"))
+    p_rep.add_argument("--format", choices=["text", "md", "json", "pdf"], default="text",
+                       help=tr("text (default), md, json or pdf"))
+    p_rep.add_argument("-o", "--output", metavar=tr("FILE"), help=tr("write it to a file (0600) instead of the screen"))
+    p_rep.add_argument("--no-ai", action="store_true", help=tr("Arx's template, without asking the AI"))
     p_blk = sub.add_parser("blocks", help=tr("what an intrusion left blocked with no time limit: keep it, make it "
                                              "permanent or lift it"))
     p_blk.add_argument("what", nargs="?", choices=["keep", "permanent", "share", "lift"], default=None)
@@ -1419,6 +1450,8 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     raw = sys.argv[1:] if argv is None else argv
     if any(a in _MACHINE_FLAGS or a.startswith("--json=") for a in raw):
         return True
+    if getattr(args, "cmd", None) == "report" and (getattr(args, "format", "text") != "text" or args.output):
+        return True   # 0.1.3: el informe en Markdown, JSON o PDF, o a un fichero, sin colores
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
@@ -1443,7 +1476,8 @@ def main(argv: list[str] | None = None) -> int:
         canaryops.mark_cli()
     if not _machine_output(args, argv):
         term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
-    handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
+    handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "users": cmd_users, "report": cmd_report,
+                "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "block": cmd_block, "unblock": cmd_unblock,
                 "recover": cmd_recover,

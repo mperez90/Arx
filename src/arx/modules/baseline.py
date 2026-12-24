@@ -1173,6 +1173,11 @@ def auto_tick() -> int:
         else:
             msg = tr("Arx: auto-learn finished — the baseline is mature and sealed. To guard 24/7:  "
                      "sudo arx service install")
+        from arx.modules import report   # 0.1.3 (F1): con la frase del informe que se hizo al sellar
+        rep = report.last()
+        fresh = rep.get("at") and rep["at"] >= time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        if fresh and rep.get("moment") == "seal" and (rep.get("summary") or {}).get("sentence"):
+            msg += " " + tr("Report: {sentence} (arx report)", sentence=rep["summary"]["sentence"])
         print(msg)
         if cfg and notify.channels(cfg):
             notify.send(msg, cfg)
@@ -1315,6 +1320,13 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
             print(tr("✓ The Arx service was waiting for the seal: it is guarding now."))
         elif started == "failed":
             print(tr("⚠ The Arx service was waiting for the seal but did not start. Check:  systemctl status arx"))
+        # 0.1.3 (F1): el informe, ya con lo aprendido, y la foto de las cuentas al sellar (lo nuevo se mide contra ella)
+        from arx.modules import report
+        try:
+            report.after_seal()
+        except Exception as _err:  # noqa: BLE001 - la base ya está sellada: el informe se repite con arx report
+            from arx.modules import vitals
+            vitals.swallowed("baseline.seal.report", _err)
         return 0
 
     from arx.modules import sensors
