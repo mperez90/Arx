@@ -428,7 +428,7 @@ class ReadyOnceItHasItsSet(_Gate):
             def serve(self, *a, **k):
                 return None
 
-            start_follow = close = serve
+            start_follow = close = loose = serve
 
             def sync(self, *a, **k):
                 order.append("sync")
