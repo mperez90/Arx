@@ -52,7 +52,7 @@ BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
 BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT = 26, 24, 25
 BPF_LSM_MAC = 27
-BPF_ANY = 0
+BPF_ANY, BPF_NOEXIST = 0, 1
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
 HELPER_MAP_DELETE = 3
@@ -566,8 +566,8 @@ def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int 
     return vbuf.raw if vbuf is not None else None
 
 
-def map_update(fd: int, key: bytes, value: bytes) -> None:
-    _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, BPF_ANY)
+def map_update(fd: int, key: bytes, value: bytes, flags: int = BPF_ANY) -> None:
+    _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, flags)
 
 
 BPF_MAP_FREEZE = 22
@@ -586,23 +586,32 @@ def map_delete(fd: int, key: bytes) -> bool:
         return False
 
 
-def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) -> dict[bytes, bytes]:
+def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED, whole: bool = False) -> dict[bytes, bytes]:
+    """Lo que hay en el mapa. `whole`: entero o un error (OSError), nunca lo que dio tiempo a leer: para quien decide por lo
+    que NO está."""
     out: dict[bytes, bytes] = {}
     key = None
-    for _ in range(limit):
+    for _ in range(limit + 1 if whole else limit):
         cur = ctypes.create_string_buffer(key_size) if key is None else ctypes.create_string_buffer(key, key_size)
         nxt = ctypes.create_string_buffer(key_size)
         attr = _attr([(0, "I", fd), (8, "Q", 0 if key is None else ctypes.addressof(cur)),
                       (16, "Q", ctypes.addressof(nxt))])
         try:
             _sys(BPF_MAP_GET_NEXT_KEY, attr)
-        except BpfError:
+        except BpfError as e:
+            if whole and e.errno != errno.ENOENT:
+                raise
             break
         key = nxt.raw
         try:
             out[key] = _elem(BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * value_size)[:value_size]
-        except BpfError:
+        except BpfError as e:
+            if whole and e.errno != errno.ENOENT:      # ENOENT: la quitaron entre medias
+                raise
             continue
+    else:
+        if whole:
+            raise BpfError(errno.EAGAIN, "the map changed while it was read")
     return out
 
 
@@ -2612,7 +2621,7 @@ def anchor_entries(root: str | None = None) -> list[dict] | None:
                 continue
             return None
         try:
-            items = map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2])
+            items = map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2], whole=True)
         except OSError:
             return None
         finally:
@@ -3463,8 +3472,10 @@ class SecretGuard:
         map_update(fd, episode_key(kind, eid), episode_value(since, sha))
         return True
 
-    def anchor_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes, only: bool = False) -> bool:
-        """Anota un ancla en este conjunto; con `only`, quita antes las demás de ese tipo. False sin el mapa."""
+    def anchor_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes, only: bool = False,
+                   new: bool = False) -> bool:
+        """Anota un ancla en este conjunto; con `only`, quita antes las demás de ese tipo; con `new`, solo si no está (si
+        está, se queda como estaba). False sin el mapa."""
         fd = self.fds.get("anchors")
         if fd is None:
             return False
@@ -3472,16 +3483,20 @@ class SecretGuard:
             for k in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]):
                 if struct.unpack("<IIQ", k)[0] == int(kind):
                     map_delete(fd, k)
-        map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
+        try:
+            map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest), *((BPF_NOEXIST,) if new else ()))
+        except OSError as e:
+            if not new or e.errno != errno.EEXIST:
+                raise
         return True
 
     def anchors(self) -> dict:
-        """Las de este conjunto: {(tipo, aux, id): (at, digest)}."""
+        """Las de este conjunto: {(tipo, aux, id): (at, digest)}. OSError si no se pueden leer todas."""
         fd = self.fds.get("anchors")
         if fd is None:
             return {}
         out = {}
-        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]).items():
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2], whole=True).items():
             out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
         return out
 

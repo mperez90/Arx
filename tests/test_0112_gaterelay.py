@@ -2614,7 +2614,7 @@ class RevGatepin8(unittest.TestCase):
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)
-        guard.generation = lambda: 3
+        guard.generation, guard.anchors = lambda: 3, dict
 
         def set_files(files, gen=None):         # como SecretGuard: con la generación de antes de calcular la lista
             self.assertEqual(gen, 3)
@@ -2622,6 +2622,7 @@ class RevGatepin8(unittest.TestCase):
             return True
         guard.set_files = set_files
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: None), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
