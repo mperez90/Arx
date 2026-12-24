@@ -730,7 +730,7 @@ SOFT_CALLS = {
     "modules/response.py:remind_decisions", "modules/response.py:_never_block_ips",
     "modules/response.py:note_own_write", "modules/response.py:_save_pending",
     "modules/guard.py:_spend_budget", "modules/guard.py:persist_watch_status", "modules/guard.py:_ai_notices",
-    "modules/guard.py:_ai_health_notices", "modules/guard.py:_daily_report", "modules/guard.py:run",
+    "modules/guard.py:_ai_health_notices", "modules/guard.py:_daily_report", "modules/guard.py:_say_mode",
     "modules/guard.py:_start_learning",
     "modules/sensors.py:_tail_new", "modules/sensors.py:_writers_save", "modules/sensors.py:_win_write",
     "modules/sensors.py:_log_vanished", "modules/sensors.py:_audit_save",
