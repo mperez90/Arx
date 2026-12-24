@@ -121,6 +121,7 @@ def _abuseipdb(args) -> int:
         if not key or len(key) < 32 or not key.isalnum():
             print(tr("That does not look like an AbuseIPDB key (letters and digits, about 80 characters)."))
             return 1
+        # la llave decide a qué cuenta van los informes: con una cuenta, y el gate guarda su huella con ese pase
         if accounts.authorize("configure", "intel abuseipdb key") is None or not _set(asked=True, off=None):
             return 1
         sec = config.load_secrets()
