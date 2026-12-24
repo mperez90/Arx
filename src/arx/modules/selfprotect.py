@@ -6699,6 +6699,10 @@ class Keeper:
         gate. La pide el guardián; se anota en el estado sellado y se dice (el guardián, en el registro y en arx status
         hasta que una cuenta la dé por vista)."""
         from arx.modules import selfnet
+        if not isinstance(self.auth.get("egress_seeded"), dict) and getattr(self, "auth_seal", None) in STRICT_AT_START:
+            # sin referencia (el estado del gate borrado, falsificado, de antes o de otra instalación): no se siembra
+            # «lo de ahora», que pudo poner cualquiera; solo lo que acepte una cuenta (accept egress HOST)
+            return {"ok": False, "why": "no_reference", "egress_hosts": self.egress_trusted()}
         if not isinstance(self.auth.get("egress_seeded"), dict):
             self.auth["egress_seeded"] = {"at": time.time(), "hosts": sorted(selfnet.system_egress_hosts()),
                                           "seen": None}

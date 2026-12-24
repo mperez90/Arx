@@ -8335,6 +8335,10 @@ ES = {
         "este guardián ya conocía siguen entre los destinos que Arx nunca corta",
     "Arx took as its own the package mirrors and proxies the system declared when it was updated: {hosts}":
         "Arx tomó como suyos los espejos de paquetes y proxies que declaraba el sistema al actualizarse: {hosts}",
+    "▸ selfnet: Arx's gate started without its previous state: the package mirrors and proxies the system declares are "
+    "not among the destinations Arx never cuts until an account accepts them (arx accept)":
+        "▸ selfnet: el gate de Arx arrancó sin su estado de antes: los espejos de paquetes y proxies que declara el "
+        "sistema no están entre los destinos que Arx nunca corta hasta que una cuenta los acepte (arx accept)",
     "Arx's gate did not take it ({why}): nothing was changed":
         "el gate de Arx no lo tomó ({why}): no se cambió nada",
     "no answer":

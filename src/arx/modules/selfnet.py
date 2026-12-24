@@ -248,6 +248,11 @@ def sealed_egress() -> set[str]:
     if isinstance(st, dict) and isinstance(st.get("egress_hosts"), list):
         if st.get("egress_seeded") is None:
             r = selfprotect.ask_gate({"op": "egress_seed"}, timeout=5.0)
+            if isinstance(r, dict) and r.get("why") == "no_reference" and not _egress_known.get("no_ref_told"):
+                _egress_known["no_ref_told"] = True
+                print(tr("▸ selfnet: Arx's gate started without its previous state: the package mirrors and proxies "
+                         "the system declares are not among the destinations Arx never cuts until an account accepts "
+                         "them (arx accept)"), flush=True)
             if isinstance(r, dict) and r.get("ok"):
                 st = {**st, "egress_hosts": r.get("egress_hosts") or [], "egress_seeded": r.get("egress_seeded")}
                 if r.get("new"):

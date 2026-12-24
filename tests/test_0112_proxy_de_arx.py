@@ -278,6 +278,24 @@ class TheSystemsEgressIsTheGates(unittest.TestCase):
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None), mock.patch("builtins.print"):
             self.assertEqual(self.selfnet.sealed_egress(), set())
 
+    def test_a_gate_without_its_previous_state_does_not_seed(self):
+        for seal in selfprotect.STRICT_AT_START:
+            self.k.auth, self.k.auth_seal = {}, seal
+            got = self.k._egress_seed()
+            self.assertEqual((got["ok"], got["why"]), (False, "no_reference"), seal)
+            self.assertNotIn("egress_seeded", self.k.auth)
+        self.k.auth_seal = "ok"
+        self.assertTrue(self.k._egress_seed()["ok"])
+
+    def test_only_the_guardian_asks_the_gate_for_the_seeding(self):
+        k = selfprotect.Keeper({})
+        k._persist_auth = lambda now=False: True
+        with mock.patch.object(selfprotect, "is_service", lambda pid: pid == 500):
+            k._dispatch("egress_seed", {}, 501)                  # otro proceso: nada
+            self.assertIsNone(k.auth.get("egress_seeded"))
+            k._dispatch("egress_seed", {}, 500)                  # el guardián
+        self.assertEqual(k.auth["egress_seeded"]["hosts"], ["deb.debian.org", "proxy.corp.example"])
+
     def grant(self, op, full=True):
         return lambda token, pid, use=None: ({"op": op, "full": full, "account": "ana", "perm": "decide"}
                                              if use == "egress_accept" else None)
