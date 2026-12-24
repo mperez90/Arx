@@ -1000,9 +1000,10 @@ class Pins(unittest.TestCase):
                 kc2.shield.refresh()
                 kc2.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.SHIELD_HOOKS)
                 self.assertIs(self.ks.canary(lin2), True)       # y credforge sigue negando
-                # comprobado el gate (aquí, este proceso), su guarda se pone; mientras vive, quien no es Arx no lo quita
-                # ni toma sus mapas
-                self.assertTrue(kc2.retry_pin_guard(), kc2.why)
+                # comprobado el gate (aquí, este proceso), su guarda está puesta, desde el principio o ahora; mientras
+                # vive, quien no es Arx no lo quita ni toma sus mapas
+                kc2.retry_pin_guard()
+                self.assertLessEqual(set(self.ks.PIN_GUARD), set(kc2.loaded), kc2.why)
                 other = subprocess.run([sys.executable, "-c", self.NOT_ARX.format(base=PIN_BASE)], capture_output=True,
                                        text=True, timeout=60, env={**os.environ, "PYTHONPATH": SRC})
                 self.assertEqual(other.returncode, 0, other.stderr)

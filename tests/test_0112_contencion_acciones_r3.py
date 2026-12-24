@@ -516,8 +516,8 @@ class ScriptOfAnEndedProcess(Isolated):
     @unittest.skipUnless(LINUX and ROOT, "lab: root")
     def test_a_chrooted_process_that_ended_does_not_copy_the_hosts_file(self):
         """Con un ELF estático propio (verificación final, N4): copiar /bin/sleep no vale con coreutils-single
-        (RHEL 10, Alma 10, Fedora: es un script) ni con el coreutils de Rust. Sin unshare(1) ni chroot(1): en Ubuntu,
-        unshare lleva un perfil de AppArmor que se queda lo que corre."""
+        (RHEL 10, Alma 10, Fedora: es un script) ni con el coreutils de Rust. Sin unshare(1) ni chroot(1), que no
+        están en todas partes ni con los mismos permisos."""
         import ctypes
         from arx.modules import execwatch
         from test_0112_contencion_acciones import tiny_elf
