@@ -522,6 +522,7 @@ class BpfLoads(unittest.TestCase):
         lu = loginuid()
         mg.maps.set_accounts({0: 1}, {lu})
         mg.set(True, modguard.user_slice_id(), 0)
+        mg.loads()                                       # los que el propio ModGuard cargó después de enganchar este
         self.assertFalse(load())
         from arx.modules import kshield
         self.assertTrue(mg.off["who"], "el verificador no aceptó leer quién hace la carga")
