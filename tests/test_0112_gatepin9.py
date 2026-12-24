@@ -36,7 +36,8 @@ class TheDoctorSaysHowTheSetIs(unittest.TestCase):
 
     def check(self, st):
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st), \
-                mock.patch.object(selfprotect, "guard_running", lambda: True):
+                mock.patch.object(selfprotect, "guard_running", lambda: True), \
+                mock.patch.object(selfprotect, "secrets_orphaned", lambda: []):
             return doctor.check_gate_secrets({})
 
     def test_the_states(self):
@@ -418,8 +419,9 @@ class EarlierProgramsAreKnown(unittest.TestCase):
             self.assertTrue(bpflsm.old_builds(link), link)
         self.assertIn(h._v_open_ce9c4381, bpflsm.old_builds("l_open"), "el open del esquema 1, con relevo")
         self.assertIn(h._v_open_c5c46f5e, bpflsm.old_builds("l_open"), "y el de release")
+        off = {**h.DIGEST_OFF, "s_magic": 20, "d_name": 21, "qstr_name": 22, "p_dentry": 23, "d_parent": 24, "pid": 25}
+        m = {**h.DIGEST_MAPS, "lead": 10, "gone": 11}
         for _hook, link, build, _n in bpflsm.SEC_PROGRAMS:
-            off, m = h.DIGEST_OFF, h.DIGEST_MAPS
             self.assertNotIn(build(off, m), [b(off, m) for b in bpflsm.old_builds(link)], "el de ahora no es anterior")
 
 
