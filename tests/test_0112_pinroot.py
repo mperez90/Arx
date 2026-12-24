@@ -172,7 +172,6 @@ class ANameOfTheSetsInBpffs(_Kernel, unittest.TestCase):
 
     def test_not_its_guardian_even_registered(self):
         guard = 7780
-        self.v = vm = None
         tables = self.tables()
         tables["who"][bpflsm.who_key(guard, bpflsm.ROLE_GUARD, self.TICKS)] = struct.pack("<I", 1)
         orig = self.tables
