@@ -34,6 +34,13 @@ fail() { echo "[FAIL] $1"; FAILED=1; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 v() { limactl shell "$VM" sudo "$@"; }
 vsh() { limactl shell "$VM" sudo sh -c "$1"; }
+# testigo: systemd de la VM contesta el estado (inactive o failed); no basta con que limactl o systemctl fallen
+unit_stopped() { local s; s=$(v systemctl show -p ActiveState --value "$1") || return 1; s=${s%$'\r'}
+  [ "$s" = inactive ] || [ "$s" = failed ]; }
+# testigo: la VM contesta antes de que cuente que algo no está
+vm_absent() { v true || return 1; ! v test -e "$1"; }
+# testigo: tras el intento, systemd dice que la unidad sigue activa (no basta con que limactl falle)
+stop_refused() { v true || return 1; ! v systemctl stop "$1" 2>/dev/null && v systemctl is-active -q "$1"; }
 vpy() { limactl shell "$VM" sudo python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); $1"; }
 # con plazo de reloj (si el Mac se duerme, no un bucle sin fin)
 within() { local end=$((SECONDS + $1)); shift; while [ $SECONDS -lt $end ]; do "$@" && return 0; sleep 3; done; return 1; }
@@ -193,7 +200,7 @@ clients_first() {
        t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value \$u); [ \$t -gt 0 ] && [ \$t -lt \$g ] || exit 1; done"
 }
 check "los dos clientes del lab conectaron antes que el guardián" clients_first
-check "el vigía no corre (enmascarado)" bash -c "! limactl shell $VM sudo systemctl is-active -q arx-dnsearly"
+check "el vigía no corre (enmascarado)" unit_stopped arx-dnsearly
 check "c2_command hacia $C2A visto" within 240 has_any "$C2A"
 echo "  c2_command hacia $C2A: $(c2_seen "$C2A" | tr '\n' ' ') · hacia $OKA: $(c2_seen "$OKA" | tr '\n' ' ')"
 check "sin el vigía, Arx no afirma «nadie la resolvió» hacia $C2A" no_literal "$C2A"
@@ -206,6 +213,7 @@ v systemctl enable arx-dnsearly >/dev/null 2>&1
 step "B · con el vigía: la conexión del arranque, sin DNS, es alta"
 B0=$(boot_id); reboot_vm; B1=$(boot_id)
 check "reinicio real (otro boot_id)" test "$B0" != "$B1"
+# testigo: el reinicio fue de verdad (otro boot_id: la comprobación de arriba), así que STOP_S midió un apagado
 check "apagado en $STOP_S s (el vigía se va en un apagado sin esperar a nadie)" test "$STOP_S" -lt 60
 vsh "journalctl -b 0 -o short-monotonic --no-pager -u arx-dnsearly -u network-pre.target -u lab-direct -u arx \
      | grep -E 'Started|Reached|listening' | head -8 | sed 's/^/  /'"
@@ -256,7 +264,7 @@ step "C · autoprotección: no se para sin una cuenta"
 v arx protect on 2>&1 | tail -1
 check "el drop-in del vigía está" v test -f /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf
 P=$(wpid)
-check "systemctl stop arx-dnsearly: negado" bash -c "! limactl shell $VM sudo systemctl stop arx-dnsearly 2>/dev/null"
+check "systemctl stop arx-dnsearly: negado" stop_refused arx-dnsearly
 v systemctl kill -s TERM arx-dnsearly >/dev/null 2>&1
 sleep 3
 check "systemctl kill -s TERM: sigue el mismo proceso" test "$(wpid)" = "$P"
@@ -295,6 +303,7 @@ guard_stopped() { shutdown_says "Stopped arx.service"; }
 check "el guardián, parado en el apagado ($STOP_S s)" guard_stopped
 if guard_stopped; then   # el vigía se para después del guardián (Before=arx.service)
   check "el vigía se fue por el apagado (consola: $(basename "$LAST"))" shutdown_says "DNS watch: stopping (shutdown)"
+  # testigo: la consola vio parar al guardián en el apagado (guard_stopped, la condición de este bloque)
   check "apagado en $STOP_S s con la protección puesta" test "$STOP_S" -lt 60
 fi
 check "y en este arranque vuelve a escuchar desde antes de la red" within 60 vpy "
@@ -309,10 +318,11 @@ check "el gate contesta (su socket en /run/arx)" within 180 gate_answers
 acct protect unlock 2>&1 | tail -1 | sed 's/^/  /'
 acct authorize-upgrade --remove 2>&1 | tail -1 | sed 's/^/  /'
 v env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq arx 2>&1 | grep -iE "arx:|error" | sed 's/^/  /'
-check "el paquete, fuera" bash -c "! limactl shell $VM dpkg-query -W -f='\${Status}' arx 2>/dev/null | grep -q installed"
-check "sin la unidad del vigía" bash -c "! limactl shell $VM sudo test -e /etc/systemd/system/arx-dnsearly.service"
-check "sin su proceso" bash -c "! limactl shell $VM sudo systemctl is-active -q arx-dnsearly"
-check "sin su drop-in" bash -c "! limactl shell $VM sudo test -e /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"
+# testigo: dpkg contesta por el paquete y dice que no está (un, pn o rc: quitado), o que no lo conoce
+check "el paquete, fuera" bash -c "limactl shell $VM dpkg-query -W -f='\${db:Status-Abbrev}' arx 2>&1 | grep -qE '^(un|pn|rc)|no packages found'"
+check "sin la unidad del vigía" vm_absent /etc/systemd/system/arx-dnsearly.service
+check "sin su proceso" unit_stopped arx-dnsearly
+check "sin su drop-in" vm_absent /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf
 
 echo
 if [ "$FAILED" = 0 ]; then echo "LAB DNSEARLY: OK"; else echo "LAB DNSEARLY: FALLOS"; fi

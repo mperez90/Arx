@@ -220,8 +220,8 @@ ARXRESCUE
 fi
 exit 0
 EOF
-sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst" \
-  && rm -f "$PKG/DEBIAN/preinst.bak"
+sed -i.bak -e "s/@ARX_DEB_VERSION@/$VERSION/" -e "s/@ARX_PY_VERSION@/$PYVER/" "$PKG/DEBIAN/preinst"
+rm -f "$PKG/DEBIAN/preinst.bak"
 # gatefix: el auxiliar que para un arx-gate anterior a 0.1.2, en base64 (líneas de 76: ni $ ni comillas ni %)
 # 0.1.2: y lo que para las unidades de Arx sin fiarse del código de `systemctl stop` (packaging/pkg-stop.sh), y lo que
 # dice antes de nada si las cuentas van a necesitar sus 12 palabras (packaging/pkg-recovery.sh y tpm-precheck.py)
@@ -380,7 +380,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 fi
 exit 0
 EOF
-sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm" && rm -f "$PKG/DEBIAN/prerm.bak"
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/prerm"
+rm -f "$PKG/DEBIAN/prerm.bak"
 python3 - "$PKG/DEBIAN/prerm" "$ROOT/packaging/pkg-stop.sh" <<'PY'
 import sys
 path, stop = sys.argv[1], sys.argv[2]
