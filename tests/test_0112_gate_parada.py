@@ -189,7 +189,7 @@ class TheGateSaysItIsAlive(unittest.TestCase):
     def test_the_orderly_exit_leaves_the_set_before_the_beat_is_over(self):
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertLess(src.index("keeper.leave_secrets()"), src.index("_decided_to_leave(g)"))
         self.assertLess(src.index("_decided_to_leave(g)"), src.index("g.bpf_exit(reason)"))
 
@@ -374,7 +374,7 @@ class TheSelfProtectionGoesLast(unittest.TestCase):
     def test_the_gate_closes_it_after_its_writer(self):
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertIn("keeper.close(clock, keep_self=True)", src)
         self.assertLess(src.index("side.join("), src.index("keeper.close_self(clock)"))
         self.assertLess(src.index("writer.finish()"), src.index("keeper.close_self(clock)"))
@@ -929,7 +929,7 @@ class TheReviveTimer(unittest.TestCase):
         text = service.revive_unit_text().splitlines()
         cond = [x for x in text if x.startswith("ExecCondition=")]
         self.assertEqual(len(cond), 1)
-        self.assertTrue(cond[0].endswith("is-failed -q arx.service arx-gate.service"))
+        self.assertTrue(cond[0].endswith(" service revive-due"))       # en fallo, o la ventana de la parada cerrada
         starts = [x.split("=", 1)[1] for x in text if x.startswith("ExecStart=")]
         self.assertEqual([x.lstrip("-").split()[1:] for x in (starts[0], starts[1], starts[3])],
                          [["reset-failed", "arx-gate.service"], ["reset-failed", "arx.service"],

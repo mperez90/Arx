@@ -1,6 +1,100 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "signals that would kill or stop Arx": "las señales que matarían o pararían a Arx",
+    "tracing Arx": "trazar a Arx",
+    "freezing, killing or limiting Arx through its cgroups": "congelar, matar o limitar a Arx por sus cgroups",
+    "Arx's own sealed files": "los ficheros sellados de Arx",
+    "the TPM Arx seals with": "el TPM con el que sella Arx",
+    "cgroups created inside Arx's": "los cgroups creados dentro de los de Arx",
+    "mounts over Arx's cgroup tree": "lo que se monte sobre el árbol de cgroups de Arx",
+    "mounts moved over Arx's cgroup tree": "lo que se mueva sobre el árbol de cgroups de Arx",
+    "changes to the times of Arx's cgroups": "los cambios de las horas de los cgroups de Arx",
+    "Arx's processes moved out of their cgroup": "los procesos de Arx que alguien saque de su cgroup",
+    "what those programs do": "lo que hacen esos programas",
+    "▸ gate: waiting for the TPM, which answers slowly: that time does not count toward getting ready":
+        "▸ gate: esperando al TPM, que contesta despacio: ese tiempo no cuenta para estar listo",
+    "systemd brings Arx's services back if they die": "systemd vuelve a arrancar los servicios de Arx si mueren",
+    "systemctl stop of Arx's services refused (drop-in)": "systemctl stop de los servicios de Arx, negado (drop-in)",
+    "this kernel does not attach LSM programs (error {n}): {e}": "este núcleo no engancha programas LSM (error {n}): {e}",
+    "⚠ gate: this kernel does not attach LSM programs (error {n}): the self-protection programs are not in the kernel "
+    "with this kernel (not covered: {missing}); in force: {kept}":
+        "⚠ gate: este núcleo no engancha programas LSM (error {n}): los programas de la autoprotección no están en el "
+        "núcleo con este núcleo (sin cubrir: {missing}); en vigor: {kept}",
+    "the kernel refused loading it before checking it ({e}): a security module or the system's policy decides; "
+    "loaded: {lsms}":
+        "el núcleo negó cargarla antes de comprobarla ({e}): lo decide un módulo de seguridad o la política del sistema; "
+        "cargados: {lsms}",
+    "⚠ gate: self-protection could not load ({e}); it tries again by itself, waiting longer each time (up to {m:.0f} s)":
+        "⚠ gate: la autoprotección no pudo cargar ({e}); lo vuelve a intentar solo, esperando más cada vez (hasta "
+        "{m:.0f} s)",
+    "  not covered    {what}": "  sin cubrir     {what}",
+    "  in force       {what}": "  en vigor       {what}",
+    "  next try       in {s:.0f} s (the gate tries again by itself)":
+        "  otro intento   en {s:.0f} s (el gate lo vuelve a intentar solo)",
+    "  next try       with another kernel (this one does not attach LSM programs)":
+        "  otro intento   con otro núcleo (este no engancha programas LSM)",
+    "self-protection not in the kernel ({why}); not covered: {missing}; in force: {kept}":
+        "autoprotección fuera del núcleo ({why}); sin cubrir: {missing}; en vigor: {kept}",
+    "a kernel that attaches LSM programs (BPF trampolines) loads them; this one is looked at once per gate start":
+        "un núcleo que engancha programas LSM (trampolines BPF) los carga; este se mira una vez por arranque del gate",
+    "the gate tries again by itself; look at  journalctl -u arx-gate  and at the policy of the security modules listed":
+        "el gate lo vuelve a intentar solo; mira  journalctl -u arx-gate  y la política de los módulos de seguridad de "
+        "la lista",
+    "Arx's gate is not loading {names} in this boot: the kernel failed with them. Until the server restarts or Arx or "
+    "the kernel is updated, Arx does not cover: {covers}":
+        "el gate de Arx no carga {names} en este arranque: el núcleo falló con ellos. Hasta reiniciar el equipo o "
+        "actualizar Arx o el núcleo, Arx no cubre: {covers}",
+    "look at:  journalctl -k -b | grep -i bpf  and  sudo arx doctor":
+        "mira:  journalctl -k -b | grep -i bpf  y  sudo arx doctor",
+    "the kernel did not accept {program} after a change since the last good start of Arx's gate ({changed}): it is "
+    "not sealed and is loaded again when that is back":
+        "el núcleo no aceptó {program} tras un cambio desde el último arranque bueno del gate de Arx ({changed}): no "
+        "se sella y se vuelve a cargar cuando eso vuelva a su sitio",
+    "those settings decide what the kernel accepts from Arx; if you did not change them, look at who did":
+        "esos ajustes deciden lo que el núcleo acepta de Arx; si no los cambiaste tú, mira quién fue",
+    "not loaded in this boot (the kernel failed with them): {names}; not covered until the server restarts or Arx or "
+    "the kernel is updated: {covers}":
+        "sin cargar en este arranque (el núcleo falló con ellos): {names}; sin cubrir hasta reiniciar el equipo o "
+        "actualizar Arx o el núcleo: {covers}",
+    "look at  journalctl -k -b | grep -i bpf; a restart of the server loads them again":
+        "mira  journalctl -k -b | grep -i bpf; al reiniciar el equipo se vuelven a cargar",
+    "  ⚠ not loaded   {names}: the kernel failed with them in this boot; that protection is missing until the "
+    "server restarts or Arx or the kernel is updated":
+        "  ⚠ sin cargar   {names}: el núcleo falló con ellos en este arranque; esa protección falta hasta reiniciar el "
+        "equipo o actualizar Arx o el núcleo",
+    "Arx's gate died while it was loading one of its kernel programs: it does not load that one again until the server "
+    "restarts or Arx or the kernel is updated, and the protection it gives is missing until then":
+        "el gate de Arx murió mientras cargaba uno de sus programas del núcleo: no lo vuelve a cargar hasta reiniciar el "
+        "equipo o actualizar Arx o el núcleo, y la protección que da falta hasta entonces",
+    "the kernel failed with that program (look at:  journalctl -k -b | grep -i bpf). The rest of Arx keeps working; arx "
+    "protect status says which one is missing":
+        "el núcleo falló con ese programa (mira:  journalctl -k -b | grep -i bpf). El resto de Arx sigue; arx protect "
+        "status dice cuál falta",
+    "⚠ gate: not ready after {s} s: it leaves and systemd starts it again":
+        "⚠ gate: sin estar listo a los {s} s: sale y systemd lo vuelve a arrancar",
+    "▸ gate: the last {n} start(s) did not get ready: waiting {s} s before trying again":
+        "▸ gate: los últimos {n} arranques no llegaron a estar listos: espera {s} s antes de volver a intentarlo",
+    "Arx's gate was stopped with the window of {account}: it comes back when the window closes ({t} UTC)":
+        "el gate de Arx se paró con la ventana de {account}: vuelve cuando se cierre ({t} UTC)",
+    "an account's window lets Arx be stopped for that while; to stop it for good:  arx protect off":
+        "la ventana de una cuenta deja parar a Arx durante ese rato; para pararlo del todo:  arx protect off",
+    "Arx's gate came back when the window of {account} closed":
+        "el gate de Arx volvió al cerrarse la ventana de {account}",
+    "Arx's gate was started again before the window of {account} closed":
+        "el gate de Arx se volvió a arrancar antes de que se cerrara la ventana de {account}",
+    "a stop with an account's window lasts as long as the window":
+        "una parada con la ventana de una cuenta dura lo que dura la ventana",
+    "whether arx-revive has to start Arx again (systemd runs it)":
+        "si arx-revive tiene que volver a arrancar Arx (lo lanza systemd)",
+    "during a shutdown, systemd tried {n} time(s) to freeze, kill or limit Arx through its cgroup; the kernel held it, "
+    "and Arx stays until the end":
+        "durante un apagado, systemd intentó {n} vez/veces congelar, matar o limitar a Arx por su cgroup; el núcleo lo "
+        "frenó y Arx sigue hasta el final",
+    "it is how systemd stops the units of a shutdown; if it was cancelled, Arx came back with the rest":
+        "es como systemd para las unidades de un apagado; si se canceló, Arx volvió con lo demás",
+    "⚠ gate: its thread \"{name}\" died: the gate leaves and systemd starts it again":
+        "⚠ gate: su hilo «{name}» murió: el gate sale y systemd lo vuelve a arrancar",
     "Arx's gate cannot take its own copy of the cgroup tree ({why}): it keeps protecting what it protected before "
     "and takes nothing away":
         "el gate de Arx no puede tomar su propia copia del árbol de cgroups ({why}): sigue protegiendo lo que protegía "
