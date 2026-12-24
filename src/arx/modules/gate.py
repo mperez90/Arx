@@ -2586,9 +2586,9 @@ class Gate:
     def _eased(self, w: dict, uid, owner, efd: int, start: float) -> bool:
         """¿Corre por ser de una unidad rota que el guardián confirmó? Un hash maligno, nunca, ni lo que no dejó leer su huella.
         Lo que no se supo decidir por otra cosa, solo si su huella se sabe ahora, en lo que queda de HASH_S.
-        Esta es la única salida de lo que no se llega a saber, unidad a unidad y con la palabra del guardián: por mucho que se
-        niegue, el gate no vuelve solo a observar, porque eso lo podría provocar cualquiera y valdría para todos. Un servicio
-        que hace lo de siempre no la necesita: lo suyo corre aunque se tarde en decidir o en leer su fichero (Policy.allowed)."""
+        Lo que no se llega a saber se niega siempre: el gate nunca vuelve solo a observar por lo que haya negado, y solo corre
+        así, unidad a unidad y con la palabra del guardián. Un servicio que hace lo de siempre no lo necesita: lo suyo corre
+        aunque se tarde en decidir o en leer su fichero (Policy.allowed)."""
         if w.get("kind") != "service" or w.get("rule") in ("hash", "unread") or not self.breaks.lets(service_of(w), uid, owner):
             return False
         return w.get("rule") != "unknown" or self.policy.clean(efd, start + HASH_S)
