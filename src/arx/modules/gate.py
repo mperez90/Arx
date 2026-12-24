@@ -280,9 +280,21 @@ def _read(path: str, limit: int = 8192) -> str:
         os.close(fd)
 
 
-# El propio Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE, que
-# el gate no importa para no cargar el módulo de respuesta).
+# Dónde corre lo de Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE,
+# que el gate no importa para no cargar el módulo de respuesta). Estar ahí no hace a nadie Arx: solo dice a quién merece la
+# pena comprobar (_arx_proc)
 _OWN_CG = re.compile(r"^(?:(?:arx|system)\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
+
+
+def _arx_proc(pid: int, cgroup: str | None) -> str | None:
+    """«arx»: es de Arx por su identidad (selfprotect.is_arx: un servicio suyo comprobado, o lo que lanzó); «maybe»: puede
+    ser un servicio suyo recién arrancado o en duda (no se para, y se apunta como cualquiera); None: no es de Arx."""
+    if not _OWN_CG.match(cgroup or ""):
+        return None
+    from arx.modules import selfprotect
+    return "arx" if selfprotect.is_arx(pid) else "maybe" if selfprotect.maybe_arx(pid) else None
+
+
 # Una sesión de alguien (su login o un systemd-run): su cgroup entero se frena con el proceso (un cifrador que lanza un
 # proceso por fichero); un servicio no (pararía a todos sus clientes)
 _SESSION_CG = re.compile(r"/(?:session-\d+|run-[A-Za-z0-9_.-]+)\.scope$")
@@ -1445,12 +1457,15 @@ class Gate:
         try:
             w = who(pid) if pid != os.getpid() else None
             tampered = _bait_tampered(efd, pid) if w is not None else None
+            ours = _arx_proc(pid, w.get("cgroup")) if w is not None and not tampered else None
             if tampered:   # enlazado, con otros permisos, o lo abre quien no es su dueño: una trampa, no un cifrador
                 rec = {"at": time.time(), "action": "bait", "intent": "tampered", "why": tampered, "pid": pid,
                        "path": _fd_path(efd), "who": w, "stopped": False, "start": _start_of(pid)}
-            elif w is not None and not _OWN_CG.match(w.get("cgroup") or ""):
+            elif w is not None and ours != "arx":
                 intent = open_intent(pid)
-                if intent == "write":
+                if ours == "maybe":
+                    pass
+                elif intent == "write":
                     stopped = self._halt(pid)
                 elif intent == "unknown" and self._halt(pid):
                     how = "fdinfo"
@@ -1605,7 +1620,8 @@ class Gate:
         now = time.monotonic() if now is None else now
         w = who(pid)
         cg = w.get("cgroup") or ""
-        if _OWN_CG.match(cg):
+        ours = _arx_proc(pid, cg)
+        if ours == "arx":
             return
         # por proceso y por grupo de control: un cifrador que lanza un proceso por fichero (cada uno destruye uno)
         # suma en su sesión o su servicio
@@ -1637,10 +1653,10 @@ class Gate:
         # no su nombre; y de acciones, el arranque leído antes (start is None: se fue o se reutilizó el pid)
         if _protected(exe_link, pid) or str(owner) not in uids or start is None:
             return
-        stopped = self._halt(pid, start)
+        stopped = self._halt(pid, start) if ours != "maybe" else False      # un servicio de Arx, comprobándose: se avisa
         if stopped:
             self.stopped_pids.add(pid)
-        parent = self._stop_spawner(pid, uids, cg) if len({k for _t, _p, k in q}) > 1 else None
+        parent = self._stop_spawner(pid, uids, cg) if ours != "maybe" and len({k for _t, _p, k in q}) > 1 else None
         self.destroyed.pop(pid, None)
         self.destroyed.pop(f"cg:{cg}", None)
         self.counts["destroyed_stop"] += 1

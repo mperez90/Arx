@@ -3531,8 +3531,8 @@ ES = {
         'un módulo del kernel',
     'unsigned module for this kernel: {p}':
         'módulo sin firma para este kernel: {p}',
-    "this kernel's BTF lacks the hooks the module guard needs":
-        'al BTF de este kernel le faltan los ganchos que necesita el guardián de módulos',
+    "this kernel's BTF lacks the hooks or the fields the module guard needs":
+        'al BTF de este kernel le faltan los ganchos o los campos que necesita el guardián de módulos',
     "only signed kernel modules load from now on (the distribution's: Docker, iptables and disks keep working); a module built at home, every rootkit, is refused":
         'desde ahora solo cargan módulos del kernel firmados (los de la distribución: Docker, iptables y los discos siguen funcionando); uno compilado en casa, todo rootkit, se rechaza',
     'Arx did not switch on «only signed kernel modules»: {why}':
@@ -10103,8 +10103,12 @@ ES = {
         "espacios de procesos y de montaje; nació en el contenedor (el fork de su padre, como lo avisó el núcleo), haga lo que haya hecho después",
     "{exe} (pid {pid}, uid {uid}) marks its connection to {ip}:{port} with Arx's own mark":
         "{exe} (pid {pid}, uid {uid}) marca su conexión con {ip}:{port} con la marca propia de Arx",
-    "only Arx's service marks its sockets so its channels survive its own blocks; anyone else doing it is trying to slip past them (it does not work: the exemption also requires Arx's cgroup)":
-        "solo el servicio de Arx marca sus sockets para que sus canales sobrevivan a sus propios bloqueos; que otro lo haga es intentar colarse (no sirve: la exención exige además el cgroup de Arx)",
+    "only Arx's guardian marks its sockets, so that its channels survive its own blocks; anyone else doing it is trying to slip past them":
+        "solo el guardián de Arx marca sus sockets, para que sus canales sobrevivan a sus propios bloqueos; que otro lo haga es intentar saltárselos",
+    "the kernel dropped {n} packet(s) with Arx's own mark from a socket Arx did not open, inside Arx's service":
+        "el núcleo descartó {n} paquete(s) con la marca propia de Arx de un socket que Arx no abrió, dentro del servicio de Arx",
+    "waiting until the gate is verified as Arx's own process":
+        "esperando a que el gate esté comprobado como proceso propio de Arx",
     "a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried":
         "un proceso fuera de Arx pone la marca de sockets de Arx: no gana nada, pero lo intentó",
     "account {user} keeps more long outbound connections than Arx follows per account ({max}): new ones only take the place of silent ones":
@@ -11577,6 +11581,30 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    "Arx's gate does not take process {pid} as {unit}: {why}":
+        "el gate de Arx no toma el proceso {pid} como {unit}: {why}",
+    "a process of Arx runs Arx's own program with the system's Python and nothing else, started by a unit whose settings do not change what it runs. If you changed the unit, keep only limits, priorities, order, restarts, isolation or a proxy; if it was not you, look at:  systemctl cat {unit}":
+        "un proceso de Arx corre el programa de Arx con el Python del sistema y nada más, lanzado por una unidad cuyas opciones no cambian lo que corre. Si cambiaste tú la unidad, deja solo topes, prioridades, orden, reinicios, aislamiento o un proxy; si no fuiste tú, mira:  systemctl cat {unit}",
+    "Arx's own connections do not have their exemption from its blocks: the kernel program that vouches for them is not in place ({why})":
+        "las conexiones de Arx no tienen su exención de sus propios bloqueos: el programa del núcleo que responde por ellas no está puesto ({why})",
+    "Arx tries again on each sweep, and meanwhile it still does not block the addresses it uses. See: arx doctor":
+        "Arx lo vuelve a intentar en cada barrido, y mientras tanto sigue sin bloquear las direcciones que usa. Mira: arx doctor",
+    "the system runs {path}, which starts Arx, through another program: {interpreter} (binfmt_misc rule {name})":
+        "el sistema ejecuta {path}, que arranca a Arx, a través de otro programa: {interpreter} (regla {name} de binfmt_misc)",
+    "such a rule applies to the whole system: that program runs in place of Arx's own at its next start":
+        "una regla así vale para todo el sistema: ese programa se ejecuta en lugar del de Arx en su próximo arranque",
+    "not checked: the gate has not heard from the guardian yet":
+        "sin comprobar: el guardián aún no se lo ha dicho al gate",
+    "Arx's own connections go ahead of its blocks":
+        "las conexiones de Arx pasan por delante de sus bloqueos",
+    "Arx's own connections do not go ahead of its blocks: this system does not give each service its own cgroup v2":
+        "las conexiones de Arx no pasan por delante de sus bloqueos: este sistema no da a cada servicio su cgroup v2",
+    "boot with systemd.unified_cgroup_hierarchy=1; meanwhile Arx does not block the addresses it uses":
+        "arranca con systemd.unified_cgroup_hierarchy=1; mientras tanto, Arx no bloquea las direcciones que usa",
+    "Arx's own connections do not go ahead of its blocks: {why}":
+        "las conexiones de Arx no pasan por delante de sus bloqueos: {why}",
+    "Arx tries again on its own, and meanwhile it does not block the addresses it uses; if it lasts, send this report (arx doctor --json)":
+        "Arx lo vuelve a intentar solo, y mientras tanto no bloquea las direcciones que usa; si dura, manda este informe (arx doctor --json)",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
     "it stays out of it until the next reboot":
         "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "

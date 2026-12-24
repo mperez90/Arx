@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import selfprotect  # noqa: E402
+from arx.modules import arxprog, selfprotect  # noqa: E402
 
 GUARD_ARGV = ["/usr/bin/python3.12", "/usr/lib/arx/arx.pyz", "guard"]
 GATE_ARGV = ["/usr/bin/python3.12", "/usr/lib/arx/arx.pyz", "gate", "run"]
@@ -61,6 +61,9 @@ class _Launch(unittest.TestCase):
             return {k: d[k] for k in props if k in d}
         for p in (mock.patch.object(selfprotect, "_stat", stat),
                   mock.patch.object(selfprotect, "_exe_argv", ident),
+                  mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: None),
+                  mock.patch.object(arxprog, "image", lambda pid: ("0",)),
+                  mock.patch.object(selfprotect, "_unit_code", lambda unit: []),
                   mock.patch.object(selfprotect, "_systemd_main", lambda unit: self.main.get(unit)),
                   mock.patch.object(selfprotect, "_systemd_show", show),
                   mock.patch.object(selfprotect, "_all_pids", lambda: list(self.procs)),

@@ -120,6 +120,27 @@ LEARNING_KINDS = frozenset({
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
+_own_rule_at = [float("-inf")]
+
+
+def _own_sockets(first: bool = False) -> None:
+    """La exención de los sockets de Arx (ownmark): se engancha al arrancar el servicio, se entrega al gate y, en cada
+    barrido, se vuelve a intentar lo que falte. La regla se repone cuando empieza o deja de valer, y al arrancar: va atada
+    al cgroup de ESTE arranque (su id cambia en cada uno)."""
+    from arx.modules import ownmark, selfnet, selfprotect
+    if not first and not ownmark.ran():
+        return
+    was = ownmark.status()["active"]
+    if not ownmark.attached():
+        with selfprotect.creating_bpf():
+            _quietly(lambda: ownmark.start(selfnet.own_cgroup(), selfnet.OWN_MARK), False)
+    _quietly(lambda: ownmark.settle(selfprotect.hand_own_links), False)
+    now = time.monotonic()
+    if first or ownmark.status()["active"] != was or (ownmark.active() and not was and now - _own_rule_at[0] >= 600):
+        _own_rule_at[0] = now                      # con el programa puesto y la regla rechazada, cada 10 min
+        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
+
+
 def _never_normal(finding: dict) -> bool:
     """Un programa que la base nunca aprenderá (aprendizaje limpio): su novedad es señal también mientras se aprende."""
     if finding.get("kind") not in ("executables", "processes"):
@@ -1705,6 +1726,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     _quietly(response.note_inbound_peers, 0)   # 0.1.2 (S6): quién ya completó conexiones con el servidor
     _quietly(lambda: response.sync_public_ports(cfg), False)   # 0.1.2 · lim-red (L2-9): lo público pasa un escaneo
     _quietly(response.sync_c2u_peers, False)   # 0.1.2 · lim-red (revisión #13): lo levantado deja de tirarse
+    _quietly(_own_sockets, None)
     if response.save_net_memory(force=False):   # 0.1.2 · lim-red (L2-8): a disco cada pocos minutos
         from arx.modules import netnew as _netnew
         _quietly(_netnew.save_memory, False)
@@ -3230,9 +3252,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
         from arx.modules import netnew as _netnew, selfnet
+        # quién es socket de Arx lo decide este proceso (ownmark), enganchado antes de marcar el primero y de poner la
+        # exención; y el gate, si está, ya conoce a este guardián antes de lo que solo Arx puede hacer
+        _quietly(lambda: _own_sockets(first=True), None)
         _quietly(selfnet.mark_own_sockets, False)
-        # la exención va atada al cgroup de ESTE arranque del servicio (su id cambia en cada uno): se repone
-        _quietly(lambda: response.ensure_own_exemption(fresh=True), False)
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado

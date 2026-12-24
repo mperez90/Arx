@@ -3147,7 +3147,8 @@ sudo arx doctor --network      # además comprueba que el recolector del program
 
 Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, los vigilantes de
 procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
-que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
+que no se haya alterado Arx, si las conexiones de Arx pasan por delante de sus propios bloqueos (`own_sockets`), el
+modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 (`mac`: el modo, los dominios puestos en permissive, cuántos perfiles están en enforce y si la política le
 negó algo a Arx), el host (reloj, disco, nftables, cgroup v2, y cada programa que Arx usa y que solo está fuera de las carpetas del
 sistema, como un docker de snap o un zfs compilado a mano, con lo que Arx deja de hacer por eso; un fichero del que saldría el
@@ -3720,11 +3721,18 @@ Medido en un servidor en la nube (Debian 13, como root): `kill -9`, `kill -STOP`
 `/proc/<pid>/mem` fallaron, el guardián conservó su pid y cada intento llegó al registro de incidentes.
 
 **Quién es Arx.** Para el gate, Arx es el proceso que systemd lanzó con la unidad (hijo del PID 1, nacido al arrancar la
-unidad, con el programa de Arx); si systemd nombra otro proceso principal, ese es un aviso crítico y el guardián de
-verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los dos, no le da a ninguno los derechos del
-guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de sus cgroups lo para el gate en dos
-segundos, y una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`, `TimeoutSec=infinity`, otros ajustes
-de recursos) es un aviso.
+unidad) y que corre el programa de Arx y nada más: el Python del sistema, el fichero que instaló el paquete de Arx, la
+orden exacta de la unidad y código de las carpetas del sistema. Si systemd nombra otro proceso principal, ese es un
+aviso crítico y el guardián de verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los dos, no le da a
+ninguno los derechos del guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de sus cgroups lo
+para el gate en dos segundos, y una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`,
+`TimeoutSec=infinity`, otros ajustes de recursos) es un aviso.
+
+Un ajuste que no cambia lo que corre la unidad (topes, prioridades, orden de arranque, reinicios, más aislamiento o un
+proxy: `Environment=HTTPS_PROXY=…`, y lo mismo con `HTTP_PROXY`, `ALL_PROXY` y `NO_PROXY`) es ese aviso y nada más: el
+proceso sigue siendo Arx. Con cualquier otra directiva o variable, el gate no toma ese proceso por Arx, y el aviso dice
+cuál es y en qué fichero está. Un intérprete registrado en el núcleo (binfmt_misc) para un programa que arranca a Arx es un aviso
+alto, con el comando que lo quita.
 
 Sin el LSM `bpf`, `arx protect` lo dice y cómo activarlo; quedan las dos primeras paredes y los avisos.
 
