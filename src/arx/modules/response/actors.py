@@ -108,7 +108,7 @@ def _actor_unknown(f: dict) -> dict:
 def _actor_parent(pid: int, t: dict) -> dict | None:
     """El actor del proceso que lanzó lo del hallazgo, si el que hoy tiene ese número ya estaba cuando nació lo que lanzó."""
     births = t["births"].values() if isinstance(t.get("births"), dict) else ()
-    child = min((b for b in (t.get("start"), *births) if isinstance(b, int) and not isinstance(b, bool)), default=None)
+    child = min((b for b in (t.get("start"), *births) if isinstance(b, int)), default=None)
     born = procsig.birth_of(pid)
     if child is None or born is None or born > child:
         return None
@@ -711,7 +711,7 @@ def _rest_of(uid: int) -> list[tuple[int, int]]:
             continue
         cg, birth = confinement._cgroup_of(pid) or "", procsig.birth_of(pid)
         if birth is None or f"{confinement._CONFINE_SLICE}/" in f"/{cg}/" or freezer._cgroup_frozen(cg) \
-                or actuators._is_own_process(pid) or policy.protected_daemon(None, pid):
+                or actuators._spared(pid) or policy.protected_daemon(None, pid):
             continue
         out.append((pid, birth))
         if len(out) >= 512:

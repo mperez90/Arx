@@ -1551,7 +1551,7 @@ cuenta con el permiso `accounts`).
 
 **Dónde están los secretos de los códigos.** La clave que usa la app de autenticación de cada cuenta la guarda el gate,
 en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el
-núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un aviso crítico. Esa guarda está fijada en
+núcleo niega abrir ese fichero a cualquier otro proceso y Arx avisa de quién lo intentó. Esa guarda está fijada en
 bpffs (`/sys/fs/bpf/arx-sec-…`) y sigue aunque el gate se pare. Un gate que vuelve recibe los secretos del guardián,
 que antes lo comprueba. Las dos unidades corren con `python3 -I -S` y sin `LD_PRELOAD` ni `PYTHON*` en su entorno.
 La memoria del gate está bloqueada (nunca va al swap), y donde el servidor tiene TPM2 el fichero va cifrado con una
@@ -1569,10 +1569,22 @@ código. Para volver a una versión anterior a 0.1.2 (`arx authorize-upgrade --t
 `/etc/arx/secrets.json`, justo antes de la bajada, el secreto de esa cuenta, y guarda su clave de forma que esa versión
 la compruebe: con ella entras en esa versión, y desde ella das de alta de nuevo a las demás cuentas. Si `/etc` va en un
 repositorio (etckeeper), excluye `arx/secrets.json`. Una herramienta de copias o un antivirus que recorre `/var/lib`
-(restic, borg, rsync, clamscan, AIDE…) tropieza con ese fichero: Arx avisa una vez al día, y basta con excluirlo. El
-aviso es alto si su ejecutable es el de un paquete firmado, sin cambios; si no lo es, o si la herramienta es un programa
-de Python o Perl (borg, por ejemplo: lo que corre es el intérprete), es crítico y dice también cómo excluirlo. Las copias
-no llevan esos secretos, y al restaurar en otro servidor las cuentas vuelven a dar de alta su código.
+(restic, borg, rsnapshot, clamscan, AIDE…) tropieza con ese fichero. El núcleo se lo niega siempre; el aviso depende de
+qué programa es, y un programa de Python, Perl o shell es su guion y el paquete que lo instaló, no el intérprete:
+
+- **De un paquete firmado y sin cambios**: un aviso alto la primera vez, con la línea exacta para excluir los ficheros de
+  Arx de esa herramienta (`--exclude …` en restic o borg, `exclude` en `rsnapshot.conf`…). Mientras no lo excluyas ni lo
+  aceptes, un recordatorio por semana.
+- **De ningún paquete, o cambiado** (un guion tuyo, un agente en Java por su `.jar`…): crítico una vez, y otra solo si el
+  programa cambia.
+- **Una orden que copia o lee lo que se le diga** (`cat`, `cp`, `rsync`, `tar`, `rclone`…): cuenta el guion que la lanza,
+  con esa orden. Suelta, sin un guion detrás, es crítica cada día y no se puede aceptar: ponla en un guion de root.
+- **Aceptado** (`sudo arx accept <id>`): el núcleo lo sigue negando y Arx deja de avisar mientras el programa, su paquete y
+  lo que carga no cambien. `arx doctor` cuenta los intentos. Se aceptan los intentos sobre los secretos de los códigos; las
+  llaves propias de Arx (`tpm-auth.key`, que abre lo que sella en el TPM, y las que usa para firmar: `witness.key`,
+  `node.key`, `node.x25519`, `logchain.key` y `logchain.sign`), nunca: exclúyelas.
+
+Las copias no llevan esos secretos, y al restaurar en otro servidor las cuentas vuelven a dar de alta su código.
 
 Lo que el gate devuelve por una credencial buena es un pase de un solo uso que solo vive en su memoria: vale 120
 segundos, para ese proceso y para esa acción (con una llave, la acción que se firmó). El gate no se va mientras las
@@ -3160,7 +3172,8 @@ sudo arx doctor --network      # además comprueba que el recolector del program
 
 Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, los vigilantes de
 procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
-que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
+que no se haya alterado Arx, si las conexiones de Arx pasan por delante de sus propios bloqueos (`own_sockets`), el
+modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 (`mac`: el modo, los dominios puestos en permissive, cuántos perfiles están en enforce y si la política le
 negó algo a Arx), el host (reloj, disco, nftables, cgroup v2, y cada programa que Arx usa y que solo está fuera de las carpetas del
 sistema, como un docker de snap o un zfs compilado a mano, con lo que Arx deja de hacer por eso; un fichero del que saldría el
@@ -3223,7 +3236,7 @@ sudo arx witness verify <servidor>           # comprobar su copia del registro d
 En cada servidor a proteger:
 
 ```bash
-sudo arx witness add https://testigo:8445 --pin <sha256> --code <código> --key <llave>   # emparejar (cuenta; lo imprime `pair`)
+sudo arx witness add https://testigo:8445 --pin <sha256> --key <llave>   # emparejar (cuenta): pide el código que imprime `pair` (o --code-stdin)
 sudo arx witness status                      # testigos, último latido aceptado, cuánto registro se envió
 sudo arx witness test                        # un latido ahora (cuenta)
 sudo arx witness pause 30m --reason "actualizar el kernel"   # vas a parar Arx (cuenta; como mucho 24 h)
@@ -3616,7 +3629,7 @@ sudo arx console passkey                     # un código de un solo uso para a�
 sudo arx console password                    # la clave de la consola: con el código de 6 dígitos, la otra forma de entrar
 ```
 
-En cada servidor: `sudo arx witness add https://consola:8445 --pin <sha256> --code <código>` (se reconoce sola
+En cada servidor: `sudo arx witness add https://consola:8445 --pin <sha256>`, escribiendo el código cuando lo pida (se reconoce sola
 como consola). Luego abre la pantalla desde tu ordenador por un túnel SSH:
 
 ```bash
@@ -3746,11 +3759,18 @@ Medido en un servidor en la nube (Debian 13, como root): `kill -9`, `kill -STOP`
 `/proc/<pid>/mem` fallaron, el guardián conservó su pid y cada intento llegó al registro de incidentes.
 
 **Quién es Arx.** Para el gate, Arx es el proceso que systemd lanzó con la unidad (hijo del PID 1, nacido al arrancar la
-unidad, con el programa de Arx); si systemd nombra otro proceso principal, ese es un aviso crítico y el guardián de
-verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los dos, no le da a ninguno los derechos del
-guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de sus cgroups lo para el gate en dos
-segundos, y una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`, `TimeoutSec=infinity`, otros ajustes
-de recursos) es un aviso.
+unidad) y que corre el programa de Arx y nada más: el Python del sistema, el fichero que instaló el paquete de Arx, la
+orden exacta de la unidad y código de las carpetas del sistema. Si systemd nombra otro proceso principal, ese es un
+aviso crítico y el guardián de verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los dos, no le da a
+ninguno los derechos del guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de sus cgroups lo
+para el gate en dos segundos, y una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`,
+`TimeoutSec=infinity`, otros ajustes de recursos) es un aviso.
+
+Un ajuste que no cambia lo que corre la unidad (topes, prioridades, orden de arranque, reinicios, más aislamiento o un
+proxy: `Environment=HTTPS_PROXY=…`, y lo mismo con `HTTP_PROXY`, `ALL_PROXY` y `NO_PROXY`) es ese aviso y nada más: el
+proceso sigue siendo Arx. Con cualquier otra directiva o variable, el gate no toma ese proceso por Arx, y el aviso dice
+cuál es y en qué fichero está. Un intérprete registrado en el núcleo (binfmt_misc) para un programa que arranca a Arx es un aviso
+alto, con el comando que lo quita.
 
 Sin el LSM `bpf`, `arx protect` lo dice y cómo activarlo; quedan las dos primeras paredes y los avisos.
 
@@ -3906,6 +3926,8 @@ comandos de Arx.
 
 - `sudo arx remote init` crea una cuenta de sistema, `arx-admin`, sin contraseña y sin una shell que sirva. Su
   `authorized_keys` es de root, así que la cuenta no puede cambiar sus propias llaves.
+- Cuando un equipo dado de alta entra por primera vez desde una red, Arx te lo dice una vez por tus canales, con su
+  nombre, la red y la orden que lo retira (`sudo arx remote remove <id>`).
 - Cada equipo dado de alta tiene ahí una línea con `restrict` (sin reenvío de puertos, agente, X11 ni rc de usuario) y
   una **orden forzada**. Pida lo que pida el equipo, SSH ejecuta `sudo -n /usr/bin/arx remote serve --device <id>`, y
   Arx lee la petición (`SSH_ORIGINAL_COMMAND`) como datos, partida en palabras.
@@ -4008,7 +4030,7 @@ Core es gratis y no necesita clave. Pro y Business se abren tras la fase de prue
 
 ```bash
 sudo arx license status                # nivel, clave (tapada), caducidad, última comprobación
-sudo arx license activate <CLAVE>      # activar una clave Pro/Business en este servidor
+sudo arx license activate              # activar una clave Pro/Business en este servidor (la pide; o --key-stdin)
 sudo arx license deactivate            # liberar la activación (antes de reinstalar el servidor)
 ```
 
@@ -4018,7 +4040,7 @@ como mucho, baja a Core: la defensa nunca se detiene.
 **Flota (Business):**
 
 ```bash
-sudo arx fleet enroll --console <URL> --token <TOKEN>
+sudo arx fleet enroll --console <URL>   # pide el token (o --token-stdin)
 sudo arx fleet status
 sudo arx fleet sync            # latido e incidentes ahora
 ```
@@ -4231,9 +4253,9 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
-| `arx license` | `activate <CLAVE>`, `status`, `deactivate` | licencia |
-| `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | consola de flota (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --code <código> [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
+| `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | licencia |
+| `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | consola de flota (Business) |
+| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |

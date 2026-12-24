@@ -14,7 +14,7 @@ from datetime import timedelta
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import selfnet, vitals
+from arx.modules import ownmark, selfnet, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem, policy
 from arx.textio import textlines
 from arx.statelock import serialized
@@ -1371,10 +1371,12 @@ def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> boo
     ruleset = _table_listing() if ruleset is None else ruleset
     if ruleset is None:
         return False
-    cgroup = selfnet.own_cgroup()
+    if not ownmark.ran():
+        return True   # la exención es del guardián, que abre los sockets que la llevan: una orden de `arx` no la toca
+    # la regla y el programa que mira lo que exime van juntos: sin él (ownmark), la regla se quita
+    cgroup = selfnet.own_cgroup() if ownmark.active() else None
     present = f"mark 0x{selfnet.OWN_MARK:08x}" in ruleset
-    current = bool(cgroup) and present and f'cgroupv2 level 2 "{cgroup}"' in ruleset
-    if not fresh and (current or (not cgroup and not present)):
+    if not fresh and (selfnet.exempted(ruleset, cgroup) if cgroup else not present):
         # ya está (o no puede estar y no queda nada de antes): sin listar nada. Lo que se inserta en cabeza son
         # aceptaciones o cortes de otros cgroups; CrowdSec va detrás de la exención (revisión #13)
         return True
@@ -1386,7 +1388,9 @@ def ensure_own_exemption(ruleset: str | None = None, fresh: bool = False) -> boo
     except (OSError, subprocess.TimeoutExpired):
         handled = None
     cmds = selfnet.mark_rules(ruleset, cgroup, handled, fresh)
-    return _run_nft_cmds(cmds) if cmds else True
+    ok = _run_nft_cmds(cmds) if cmds else True
+    ownmark.note_rule(ok if cgroup else None)
+    return ok
 
 
 def _old_tarpit_rules() -> list[list[str]]:

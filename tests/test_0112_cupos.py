@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.ai import corpus, decisions  # noqa: E402
-from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable  # noqa: E402
+from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable, selfprotect  # noqa: E402
 from arx.modules import response as r  # noqa: E402
 from arx.modules.response import actors  # noqa: E402
 import _fakeproc  # noqa: E402
@@ -241,13 +241,23 @@ class TheQuotaIsOfWhoSpendsIt(Base):
                 self.assertIsNone(o.get("revert"))
         self.assertEqual((self.signals[n:], len(r._load_blocks())), ([], blocks))
 
-    def test_what_comes_back_with_the_total_used_up_is_contained_too(self):
-        pid, first = self.site(5)[0]
-        fp = first["fp"]
+    def came_back(self, i):
+        pid, first = self.site(i)[0]
         r._save_blocks([])
         st = r.load_findings()
-        st[fp]["blocked_before"] = True
+        st[first["fp"]]["blocked_before"] = True
         r._save_findings(st)
+        return pid
+
+    def test_what_comes_back_is_an_action_of_the_hour(self):
+        pid = self.came_back(5)
+        spent = len(r.recent_actions(NOW))
+        o = self.handle(self.program(pid, "/home/sitio5/m0", "cryptominer"))
+        self.assertIsNotNone(o.get("revert"), o["status"])
+        self.assertEqual(len(r.recent_actions(NOW)), spent + 1)
+
+    def test_what_comes_back_with_the_total_used_up_is_contained_too(self):
+        pid = self.came_back(5)
         for i in range(r.MAX_TIER1_PER_HOUR // r.ACTOR_TOTAL):
             self.site(i, r.ACTOR_TOTAL)
         n, spent = len(self.signals), len(r.recent_actions(NOW))
@@ -722,8 +732,10 @@ class TheWholeActor(Base):
         self.host.add(63, 1002, 1001, cron, "/usr/bin/dash")                              # corre con otra
         self.host.add(64, 1001, 1001, cron, "/usr/sbin/sshd")
         self.host.add(65, 1001, 1001, cron, "/usr/bin/arx")
+        self.host.add(66, 1001, 1001, "system.slice/arx.service", "/usr/bin/arx")        # se está comprobando si es de Arx
         with mock.patch.object(r, "protected_daemon", lambda exe, pid=None: "sshd" if pid == 64 else None), \
-                mock.patch.object(r, "_is_own_process", lambda pid: pid == 65):
+                mock.patch.object(r, "_is_own_process", lambda pid: pid == 65), \
+                mock.patch.object(selfprotect, "maybe_arx", lambda pid: True):
             self.assertEqual(actors._rest_of(1001), [(mine, 1060)])
 
     def test_what_counts_as_clear_signs(self):

@@ -249,6 +249,7 @@ for N in "$N2" "$N3"; do
     echo "  $(n "$N" hostname): $V"
     case "$V" in confirm) CONFIRM=$((CONFIRM + 1));; none) ;; *) OTHER=$((OTHER + 1));; esac
 done
+# testigo: al menos un jurado confirmó (CONFIRM ≥ 1): sus votos se leyeron
 [ "$CONFIRM" -ge 1 ] && [ "$OTHER" -eq 0 ] && ok "el jurado sorteado confirmó con su propia evidencia y su IA ($CONFIRM)" \
     || ko "el jurado no confirmó ($CONFIRM confirmaciones, $OTHER otros votos)"
 echo "  tiempos: contención ${C:-?} s · informe $(( T_REPORT - T0 )) s tras la intrusión · sorteo ${DRAWN:-?} s · aprobación ${APPROVED:-?} s · vacuna ${PUB:-?} s (desde el informe)"

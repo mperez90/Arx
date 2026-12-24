@@ -298,6 +298,22 @@ class WhoWrites(Base):
         rows.pop()
         self.assertTrue(webworkers._entered(said))
 
+    def test_being_this_server_only_takes_trust_away(self):
+        """Dos conexiones con los puertos cruzados no hacen de nadie una persona: al contrario. Y no hace falta que ningún nombre
+        de este servidor lleve a esa dirección."""
+        self.patch(recon, "local_ips", lambda: {"10.0.0.5"})
+        rows = []
+        self.patch(recon, "collect_connections", lambda: [
+            {"local_port": here, "remote_ip": ip, "remote_port": there, "state": "ESTABLISHED"} for here, ip, there in rows])
+        other, public = "198.51.100.66", "203.0.113.9"
+        for name, ip in (("uno de fuera", other), ("la suya, sin nombre que lleve a ella", public)):
+            with self.subTest(name), mock.patch.object(webworkers, "_own_names", side_effect=AssertionError("no hace falta")):
+                said = {"CLASS": "user", "SERVICE": "sshd", "REMOTE": "1", "REMOTE_HOST": ip}
+                rows[:] = [(443, ip, 5000)]
+                self.assertTrue(webworkers._entered(said))
+                rows.append((5000, ip, 443))
+                self.assertFalse(webworkers._entered(said))
+
     def test_what_comes_out_of_the_ssh_of_the_system(self):
         unit, sftp = "system.slice/ssh.service", ("sftp-server", "sshd-session", "sshd")
         self.assertEqual(self.writer(unit, sftp, sshd={4244}), "session")

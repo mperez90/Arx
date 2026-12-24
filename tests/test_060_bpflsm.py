@@ -70,6 +70,14 @@ class BTFParse(unittest.TestCase):
                          {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "i_uid": 4, "s_magic": 96, "s_dev": 16})
         self.assertGreater(off["hook"], 0)
 
+    def test_the_size_of_a_struct_or_a_union(self):
+        b = BTFBuilder()
+        u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))
+        b.struct_("inode", 24, [("i_mode", u64, 0)])
+        b.struct_("bpf_attr", 168, [("cmd", u64, 0)], kind=5)
+        btf = bpflsm.BTF(b.blob())
+        self.assertEqual([btf.size(n) for n in ("inode", "bpf_attr", "unsigned long", "no_esta")], [24, 168, None, None])
+
     def test_not_btf(self):
         with self.assertRaises(ValueError):
             bpflsm.BTF(b"\0" * 64)

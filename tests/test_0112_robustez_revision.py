@@ -750,6 +750,8 @@ SOFT_CALLS = {
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
     # 0.1.2 · límites (L4-3): la medida de una regla de vacuna sobre el host es una caché (se vuelve a medir si falta)
     "modules/vaccines.py:_note_bench",
+    # 0.1.2 · quién intentó leer lo que solo lee el gate; sin disco va a la capa de /run, y si se pierde el aviso se repite
+    "modules/secretreads.py:_note",
     "modules/vaccines.py:_quarantine",   # revisión L4 (A3): con el disco lleno vale en memoria; nunca «limpio» por error
     # 0.1.2 · estado (04-M7): reanclar los plazos del freno y de la reincidencia a su tiempo observado (los mismos
     # ficheros que ya eran soft en _note_action y _strike) y el propio tiempo observado (obstime: lo perdido se rehace
