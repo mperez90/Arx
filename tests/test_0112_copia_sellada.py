@@ -510,9 +510,9 @@ class TheThread(unittest.TestCase):
         self.assertIsNot(self.a._thread, first)
 
     def test_close_leaves_nothing_open(self):
+        sealedcopy.BEAT_S = 30                         # no espera al próximo latido
         self.a.start()
         fds = [*self.a.fds, *self.a._wake]
-        sealedcopy.BEAT_S = 30                         # no espera al próximo latido
         self.until(lambda: self.beats)
         t0 = time.monotonic()
         self.a.close()
