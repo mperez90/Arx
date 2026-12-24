@@ -247,7 +247,11 @@ class Root:
 
     def checkable(self) -> bool:
         """¿Se ve ahora un montaje en el camino? Con openat2, siempre; sin él, si se sabe el montaje de cada descriptor
-        (mnt_id) o mountinfo se puede leer."""
+        (mnt_id) o mountinfo se puede leer. Pedida la copia separada y sin poder hacerla (clone_why), no: por la ruta,
+        lo montado debajo en este espacio de montajes taparía lo de debajo, y quien lo usa no quita nada de lo que
+        protege (y lo dice, con el motivo)."""
+        if getattr(self, "clone_why", None):
+            return False
         return bool(self.openat2) or getattr(self, "mnt", None) is not None or self.mounts_below() is not None
 
     def _no_mount_on(self, rel: str) -> None:

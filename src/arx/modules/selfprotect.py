@@ -2384,6 +2384,7 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None, procs: bool = False)
     out: dict[int, int] = {}
     seen: list[str] = []
     verified = True
+    why = None
     by_root: dict[str, list] = {}
     for unit, role in PROTECTED_UNITS:      # S1: cada unidad, en el slice en que está (el suyo, o aún system.slice)
         by_root.setdefault(_unit_root(unit, root), []).append((unit, role))
@@ -2419,8 +2420,9 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None, procs: bool = False)
                 except OSError:
                     continue
             verified = verified and r.checkable()
+            why = why or getattr(r, "clone_why", None)
             _cg_caps_above(r, base, out, writer_mode, own=where == CGROUP)
-    _cgfiles_view.update(units=tuple(seen), verified=verified, real=real, why=None)
+    _cgfiles_view.update(units=tuple(seen), verified=verified, real=real, why=why)
     return out
 
 
@@ -11628,6 +11630,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("only Arx tells systemd its main process. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_cgroup_view" and str(e.get("why") or "").startswith("open_tree"):   # H1: sin su copia
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's gate cannot take its own copy of the cgroup tree ({why}): it keeps "
+                                     "protecting what it protected before and takes nothing away",
+                                     why=e.get("why")),
+                        "why": tr("without that copy, what is mounted under /sys/fs/cgroup in its mount namespace "
+                                  "would hide what is under it. Look at:  sudo arx doctor"),
+                        "fp_key": f"self_tamper|cgview|open_tree|{e.get('why')}"})
         elif a == "self_cgroup_view":   # cgvista (M1)
             what = ", ".join(e.get("missing") or []) or (tr("the view cannot be checked without crossing mounts")
                                                          if not e.get("verified") else "—")
