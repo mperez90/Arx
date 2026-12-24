@@ -105,7 +105,7 @@ class Walk(unittest.TestCase):
     def test_what_is_denied_by_its_folder_also_says_whose_it_is(self):
         """La subida gasta los registros y la pila que usa la cuenta de lo negado: con las dos, cada una con lo suyo."""
         for off in (OFF, {**OFF, "btrfs": BTRFS}):
-            for loop in (True, False):
+            for loop in (bpflsm.ZONE_LOOP_DEPTH, 0):
                 disk = Disk(off, loop=loop)
                 tmp = disk.dir(disk.root)
                 disk.zone_root(tmp)

@@ -68,8 +68,8 @@ def ask_branch(off: dict, grant: dict) -> list:
 
 
 def _asked_what(off: dict, asked_fd: int | None) -> list:
-    """En r4, lo que este hilo dejó apuntado en el gancho `bpf`; 0 si no está. Si era una pregunta, queda dicho en el
-    registro como lo deja modguard._question."""
+    """En r4, lo que este hilo dejó apuntado en el gancho `bpf`; 0 si no está. Sirve para una carga: al leerlo se quita, y
+    lo de una no se queda para la siguiente. Si era una pregunta, queda dicho en el registro como lo deja modguard._question."""
     from arx.modules import modguard as m
     if asked_fd is None:
         return [b.mov_imm(4, 0)]
@@ -79,7 +79,9 @@ def _asked_what(off: dict, asked_fd: int | None) -> list:
         if off.get("who") else []
     return [b.call(b.HELPER_PID_TGID), b.stx_dw(10, 0, KEY_AT),
             b.ld_map_fd(1, asked_fd), b.mov_reg(2, 10), b.add_imm(2, KEY_AT), b.call(b.HELPER_MAP_LOOKUP),
-            b.mov_imm(4, 0), ("jeq_imm", 0, 0, "asked"), b.ldx_dw(4, 0, 0),
+            b.mov_imm(4, 0), ("jeq_imm", 0, 0, "asked"), b.ldx_dw(4, 0, 0), b.stx_dw(10, 4, VALUE_AT),
+            b.ld_map_fd(1, asked_fd), b.mov_reg(2, 10), b.add_imm(2, KEY_AT), b.call(b.HELPER_MAP_DELETE),
+            b.ldx_dw(4, 10, VALUE_AT),
             *form,
             "asked"]
 

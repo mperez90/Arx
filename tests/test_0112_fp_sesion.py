@@ -101,6 +101,10 @@ class LoadVM(ByteVM):
                 return -17 & self.M64                              # BPF_NOEXIST: ya está
             self.tables["loads"][key] = bytes(self.mem.get(r[3] + i, 0) for i in range(modguard.LOADS_VALUE))
             return 0
+        if n == bpflsm.HELPER_MAP_DELETE:
+            name = self._name(r[1])
+            self.tables[name].pop(bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS[name])))
+            return 0
         return super().helper(n, r)
 
     def run(self, code, ctx):

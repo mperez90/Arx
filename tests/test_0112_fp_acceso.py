@@ -122,6 +122,11 @@ class Machine(ByteVM):
             key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS[name]))
             self.tables.setdefault(name, {})[key] = bytes(self.mem.get(r[3] + i, 0) for i in range(VALUES.get(name, 8)))
             return 0
+        if n == bpflsm.HELPER_MAP_DELETE:
+            name = self._name(r[1])
+            key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS[name]))
+            self.found = [f for f in self.found if f[:2] != (name, key)]
+            return 0 if self.tables.get(name, {}).pop(key, None) is not None else -2 & self.M64
         got = super().helper(n, r)
         if n == bpflsm.HELPER_MAP_LOOKUP and got:
             name = self._name(r[1])
@@ -208,6 +213,16 @@ class GrantedLoads(unittest.TestCase):
         self.assertEqual(self.request(g, ADMIN, pid=301, ptype=CGROUP_SKB, insns=2), "allow")
         self.assertEqual(self.granted(g, BOB, pid=300), "deny")
         self.assertEqual([(e["pid"], e["prog_type"], e["insns"]) for e in self.records()], [(300, KPROBE, 40)])
+
+    def test_what_was_asked_for_a_load_is_not_left_for_the_next(self):
+        g = self.grant(asks=True)
+        self.request(g, BOB, pid=300, ptype=KPROBE, insns=40)
+        self.request(g, BOB, pid=301, ptype=CGROUP_SKB, insns=2)
+        self.assertEqual(self.granted(g, BOB, pid=300), "deny")
+        self.assertEqual(len(self.tables["asked"]), 1)           # la del otro hilo sigue ahí
+        self.assertEqual([(e["prog_type"], e["insns"]) for e in self.records()], [(KPROBE, 40)])
+        self.assertEqual(self.granted(g, BOB, pid=300), "deny")  # sin apuntar qué pide: decide igual, sin tipo
+        self.assertEqual([(e["prog_type"], e["insns"]) for e in self.records()], [(0, 0)])
 
     def test_the_older_hook_decides_the_same_without_it(self):
         for asked in (True, False):

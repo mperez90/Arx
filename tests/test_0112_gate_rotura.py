@@ -217,6 +217,8 @@ class TheRule(Base):
         b.told({u: CLEAN for u in UNITS[4:]})
         self.assertEqual(b.settle(self.t + 2 * week + 1)[0]["units"], UNITS[4:])
         self.assertEqual(b.units() & set(UNITS[:4]), set())
+        (over,) = b.settle(self.t + 2 * week + 2 + gatebreak.EASE_S)            # esta acaba sola: no la cerró nadie
+        self.assertEqual((over["action"], over.get("asked")), ("break_over", None))
         self.assertEqual(self.refused(b, 3 * week, UNITS[:4])[0], {True})      # una semana entera sin nada
 
     def test_what_ended_by_itself_counts_again(self):
@@ -241,6 +243,18 @@ class TheRule(Base):
             self.assertEqual(gatebreak.Breaks({"shut": bad}).dump(), {})
         many = gatebreak.Breaks({"shut": [[f"u{i}.service", 0, None] for i in range(2 * gatebreak.SHUT_MAX)]})
         self.assertEqual(len(many.dump()["shut"]), gatebreak.SHUT_MAX)
+        b, _ = self.opened()
+        b._shut = many._shut                             # y lo de otras veces, mientras hay una mirada abierta
+        self.assertEqual(len(b.dump()["shut"]), gatebreak.SHUT_MAX)
+        b.close(b.at + 1)
+        b.settle()
+        self.assertEqual([r[0] for r in b.dump()["shut"]][-5:], [f"u{gatebreak.SHUT_MAX - 1}.service", *UNITS[:4]])
+        self.assertEqual(len(b.dump()["shut"]), gatebreak.SHUT_MAX)          # el último, siempre
+
+    def test_what_does_not_say_when_is_still_what_a_person_decided(self):
+        new = gatebreak.Breaks({"shut": [["s0.service", None, None], ["s1.service", "x", None]]})
+        self.assertEqual({new.note(time.monotonic() + 60, u, 0, 0) for u in UNITS[:2]}, {False})
+        self.assertEqual([r[1] for r in gatebreak.Breaks({"shut": [["s0.service", None, None]]}).dump()["shut"]], [0])
 
     def test_it_is_saved_when_it_changes_and_at_most_once_a_day_after(self):
         b, _ = self.opened()

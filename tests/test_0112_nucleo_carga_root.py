@@ -401,15 +401,17 @@ class EveryProgram(unittest.TestCase):
             self.assertEqual((unexpected(vb.why, "arx_"), vb.__dict__.get("plain", {})), ({}, {}))
 
     def test_module_guard(self):
-        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):
+        want = ("arx_mod_read", "arx_mod_load", "arx_mod_grant", "arx_mod_bpf", "arx_mod_kexmem", "arx_mod_request")
+        with self.every(*want):
             maps = kguard.SessionMaps()
             self.addCleanup(bpflsm.close_fds, maps.fds)
             mg = self.closing(modguard.ModGuard(maps=maps))
-            self.assertEqual((mg.bpf_loads, mg.who_why), (True, None))
+            self.assertEqual((mg.bpf_loads, mg.who_why, mg.kdump_why, mg.requests_why), (True, None, None, None))
+            self.assertIsNotNone(mg.grant)
         me = {(os.getpid(), kshield.start_ticks(os.getpid()))}
         mg.close()
-        with self.every("arx_mod_read", "arx_mod_load", "arx_mod_bpf"):
-            self.closing(modguard.ModGuard(maps=maps, provisional=me))      # el de los primeros segundos
+        with self.every(*want[:4]):                                         # el de los primeros segundos: lo que decide
+            self.closing(modguard.ModGuard(maps=maps, provisional=me))
 
     def test_brake(self):
         with self.every(*(f"arx_brk_{h}" for h in kbrake.HOOKS)):
