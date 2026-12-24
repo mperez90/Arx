@@ -221,9 +221,9 @@ class Judged(Case):
         self.assertTrue(self.judge()["window"])
 
     def test_who_runs_it(self):
-        self.traced = 99
-        self.refused("traced")
-        self.traced = 0
+        for seen in ([99, 0], [0, 99]):                                     # al empezar a mirarlo, o al terminar
+            with mock.patch.object(kd, "_tracer", lambda pid, _s=seen: _s.pop(0)):
+                self.refused("traced")
         for path in ("/usr/lib/libc.so.6", "/usr/bin/dash"):
             self.unpacked = {path}
             self.refused("maps", path)
@@ -242,6 +242,8 @@ class Judged(Case):
         self.links[1]["script"] = ""
         self.refused("script")
         self.links = boot_chain(start=301)
+        self.refused("gone")
+        self.links = boot_chain(id=(8, 78))                                 # en su sitio hay otro ejecutable
         self.refused("gone")
         self.links = []
         self.refused("gone")
