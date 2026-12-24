@@ -24,7 +24,7 @@ FILE = "egress.json"
 SAVE_EVERY_S = 600
 USES_MAX, USES_PER_WHO = 4096, 256
 HOURS_MAX, HOURS_KEEP = 1024, 48
-SLOT_S, SLOTS_KEEP = 1800, 480
+SLOT_S, SLOTS_KEEP, LASTING = 1800, 480, 3
 SLOTS_MAX, SLOTS_PER_WHO = 1024, 256
 DAYS_MAX = 1024
 BUSY_MAX, LISTED_MAX = 256, 4096
@@ -126,10 +126,12 @@ def use(who: str, dest: str, port, now: float) -> float:
         return e["first"]
 
 
-def newcomers(who: str, since: float) -> int:
-    """Cuántos destinos estrenó ese actor desde `since` (0: todos los que se le conocen)."""
+def newcomers(who: str, since: float, lasting: bool = False) -> int:
+    """Cuántos destinos estrenó ese actor desde `since` (0: todos los que se le conocen). Con `lasting`, solo aquellos con los que
+    habló en LASTING medias horas distintas o más."""
     with _lock:
-        return sum(1 for v in part("uses").values() if v.get("who") == who and v["first"] >= since)
+        its = [k for k, v in part("uses").items() if v.get("who") == who and v["first"] >= since]
+        return sum(1 for k in its if _slots_rank(part("slots").get(k) or {})[0]) if lasting else len(its)
 
 
 def say(items, now: float) -> None:
@@ -197,7 +199,7 @@ def _slots_rank(e: dict) -> tuple:
     """Lo que antes sale si falta sitio: lo de una o dos veces, y lo más viejo."""
     try:
         bits = int(str(e["bits"]), 16)
-        return bits.bit_count() >= 3, int(e["at"]) - ((bits & -bits).bit_length() - 1 if bits else SLOTS_KEEP)
+        return bits.bit_count() >= LASTING, int(e["at"]) - ((bits & -bits).bit_length() - 1 if bits else SLOTS_KEEP)
     except (KeyError, ValueError, TypeError):
         return False, 0
 

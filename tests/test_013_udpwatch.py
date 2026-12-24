@@ -15,7 +15,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx.modules import beacon, boxnet, egress, egressbook, lasting, netcover, nftnl, sensorcap, tunnels, udpwatch  # noqa: E402
+from arx.modules import beacon, boxnet, dnstunnel, egress, egressbook, lasting, netcover, netroles, nftnl, sensorcap, tunnels, udpwatch  # noqa: E402
 
 OUT, OUT6 = "45.10.20.30", "2606:4700::1111"
 MAC = "02:42:ac:11:00:02"
@@ -43,9 +43,9 @@ class Rules(unittest.TestCase):
         text = udpwatch.rules_text(BASE)
         jumps = [ln for ln in text.split("\n") if "jump udpwatch" in ln]
         self.assertEqual(jumps[0], "add rule inet arx output meta l4proto udp meta oifname != lo ct direction original udp dport != "
-                                   "{ 53, 123, 443, 853, 5353 } meta nfproto ipv4 ip daddr != @beacon_ng4 jump udpwatch comment \"arx-udp-1cb\"")
+                                   "{ 53, 443 } meta nfproto ipv4 ip daddr != @beacon_ng4 jump udpwatch comment \"arx-udp-1cb\"")
         self.assertEqual(jumps[2], "add rule inet arx forward meta l4proto udp iifname @box_if ct direction original udp dport != "
-                                   "{ 53, 123, 443, 853, 5353 } meta nfproto ipv4 ip daddr != @beacon_ng4 jump udpwatchf comment \"arx-udp-1cb\"")
+                                   "{ 53, 443 } meta nfproto ipv4 ip daddr != @beacon_ng4 jump udpwatchf comment \"arx-udp-1cb\"")
         self.assertEqual((len(jumps), "@beacon_ng6" in jumps[1], "@beacon_ng6" in jumps[3]), (4, True, True))
         key = "meta skuid . socket cgroupv2 level 2 . ip daddr . udp dport"
         self.assertIn(f"add rule inet arx udpwatch meta nfproto ipv4 {key} @udpo4 update @udpo4 {{ {key} counter }} return", text)
@@ -93,7 +93,7 @@ class Case(unittest.TestCase):
                               (beacon, "_dest_name", lambda ip: self.names.get(ip, ip)), (beacon, "_own_destinations", set),
                               (beacon, "principal", lambda key, *a: self.who[key[1]]), (boxnet, "who", lambda iif, mac, *a: self.boxes.get(mac)),
                               (boxnet, "of_mac", lambda mac: "image:web"), (beacon, "_bad_reputation", lambda ip: False),
-                              (tunnels, "carriers", set)):
+                              (tunnels, "carriers", dict)):
             q = mock.patch.object(obj, name, fn)
             q.start()
             self.addCleanup(q.stop)
@@ -137,6 +137,21 @@ class Read(Case):
             got = self.read(NOW + 60 + h * 3600)
             self.assertEqual(len(got), h < udpwatch.KEEP_H, h)
 
+    def test_how_many_it_sent_and_for_how_long(self):
+        self.read(NOW, out(1001, OUT, 4500, 10))
+        for i, n in enumerate((12, 12, 30, 4)):                              # 2, nada, 18 y, tras caducar, 4
+            got = self.read(NOW + 60 * (i + 1), out(1001, OUT, 4500, n))
+        (f,) = got.values()
+        self.assertEqual(f["all"], 24)
+        for d in range(1, 13):                                               # una vez al día: lo de hace más de diez días se olvida
+            (f,) = self.read(NOW + d * DAY, out(1001, OUT, 4500, d * 2 + 40)).values()
+        self.assertEqual(len(f["s"]), egressbook.SLOTS_KEEP // 48)
+
+    def test_ports_of_the_local_network_towards_the_internet_count(self):
+        self.read(NOW)
+        got = self.read(NOW + 60, *(out(1001, OUT, p, 5) for p in (67, 123, 853, 1900, 5353)))
+        self.assertEqual(sorted(k[4] for k in got), [67, 123, 853, 1900, 5353])
+
     def test_there_is_a_top(self):
         self.read(NOW)
         with mock.patch.object(udpwatch, "FLOWS_MAX", 3):
@@ -164,10 +179,10 @@ class Read(Case):
 
 
 class Told(Case):
-    def talk(self, dst, port=4500, uid=1001, days=1.0, every=60, now=NOW, kind="out"):
+    def talk(self, dst, port=4500, uid=1001, days=1.0, every=60, now=NOW, kind="out", sent=1000):
         """Lo que quedaría apuntado de hablar así hasta `now`."""
         key = (kind, uid, 9, dst, port) if kind == "out" else ("box", "docker0", MAC, dst, port)
-        f = {"n": 1, "at": 0, "h": {}, "s": set(), "seen": int(now // 60)}
+        f = {"n": 1, "all": sent, "at": 0, "h": {}, "s": set(), "seen": int(now // 60)}
         t = now - days * DAY
         while t <= now:
             f["h"][int(t // 3600)] = f["h"].get(int(t // 3600), 0) + 1
@@ -233,12 +248,94 @@ class Told(Case):
 
     def test_who_talks_to_many_with_no_name_does_it_by_design(self):
         self.began(30)
-        for i in range(udpwatch.MESH):
+        for i in range(udpwatch.MESH + 1):
             self.talk(f"45.10.21.{i}", 6881 + i)
         self.assertEqual(self.judge(), ([], []))
         udpwatch._flows.pop(("out", 1001, 9, "45.10.21.0", 6881))                     # con uno menos ya son pocos
         got, _l = self.judge()
         self.assertEqual(sum(f["target"].get("count", 1) for f in got) >= 1, True)
+
+    def test_but_not_with_a_packet_to_each(self):
+        self.began(30)
+        self.talk(OUT)
+        for days, told in ((0.01, 1), (0.3, 1), (0.6, 0)):                             # lo que duran las demás, frente a un día entero
+            for i in range(30):
+                self.talk(f"45.10.21.{i}", 6881, days=days)
+            self.assertEqual([f["item"] for f in self.judge()[0]], [f"uid:deploy|{OUT}|4500"] * told, days)
+            egressbook.reset()
+            egressbook._path().unlink(missing_ok=True)
+            self.began(30)
+        udpwatch.reset()
+        self.talk(OUT)
+        for i in range(30):                                                            # ni preguntando la hora a muchos
+            self.talk(f"45.10.21.{i}", 123)
+        self.assertIn(f"uid:deploy|{OUT}|4500", str(self.judge()[0]))
+
+    def test_a_new_named_one_among_many_seen_once(self):
+        self.began(30)
+        self.names[OUT] = "c2.example.com"
+        egressbook.use("uid:deploy", "x", 1, NOW - 29 * DAY)
+        self.talk(OUT)
+        for i in range(lasting.MANY_NEW + 5):
+            egressbook.use("uid:deploy", f"h{i}.example.com", 5060, NOW - DAY)
+        self.assertEqual([f["target"]["reasons"] for f in self.judge()[0]], [["new"]])
+        for some, told in ((lasting.MANY_NEW - 2, 1), (lasting.MANY_NEW, 0)):          # los que duran sí cuentan (y él mismo es uno)
+            egressbook.reset()
+            egressbook._path().unlink(missing_ok=True)
+            self.began(30)
+            for i in range(some):
+                egressbook.use("uid:deploy", f"h{i}.example.com", 5060, NOW - DAY)
+                egressbook.slots(egressbook.key("uid:deploy", f"h{i}.example.com", 5060), [int(NOW // 1800) - j for j in range(3)], NOW)
+            self.assertEqual(len(self.judge()[0]), told, some)
+
+    def test_the_time(self):
+        self.began(30)
+        self.who[0] = ("unit:chrony.service", "service chrony.service", "root")
+        self.talk(OUT, 123, uid=0)
+        asked = []
+        with mock.patch.object(netroles, "all_verified", lambda unit, path: asked.append((unit, path)) or True):
+            udpwatch.offer(self.eyes(NOW), lambda cg: "system.slice/chrony.service", None, NOW)
+        self.assertEqual((asked, lasting._state["cands"]), ([("chrony.service", "system.slice/chrony.service")], []))
+        self.talk(OUT, 4500, uid=0)                                                    # lo suyo es la hora, no lo demás
+        with mock.patch.object(netroles, "all_verified", lambda *a: True):
+            self.assertIn("4500", str(self.judge()[0]))
+        egressbook.reset()
+        udpwatch.reset()
+        self.began(30)
+        self.talk(OUT, 123, uid=0)
+        with mock.patch.object(netroles, "all_verified", lambda *a: False):            # se llama igual y no es el del paquete
+            self.assertEqual([f["target"]["reasons"] for f in self.judge()[0]], [["bare", "new"]])
+
+    def test_the_time_asked_by_another(self):
+        self.began(30)
+        egressbook.use("uid:deploy", "x", 1, NOW - 29 * DAY)
+        self.talk(OUT, 123)
+        self.assertEqual([f["target"]["reasons"] for f in self.judge()[0]], [["bare", "new"]])
+        for port in (123, 853):
+            egressbook.reset()
+            egressbook._path().unlink(missing_ok=True)
+            udpwatch.reset()
+            self.began(30)
+            self.names[OUT] = "time.example.com"
+            self.talk(OUT, port)
+            self.assertEqual(self.judge(), ([], []), port)                             # con nombre, es un servidor más
+            with mock.patch.object(beacon, "_bad_reputation", lambda ip: True):
+                self.assertEqual([f["target"]["reasons"] for f in self.judge()[0]], [["reputation"]])
+
+    def test_the_encrypted_dns_of_a_known_resolver(self):
+        self.began(30)
+        self.talk("9.9.9.9", 853)
+        self.assertEqual(udpwatch.offer(self.eyes(NOW), None, None, NOW), 0)
+        self.assertTrue(dnstunnel.doh_resolver("9.9.9.9"))
+        self.talk("9.9.9.9", 854)
+        self.assertEqual(udpwatch.offer(self.eyes(NOW), None, None, NOW), 1)
+
+    def test_the_addresses(self):
+        self.who[0] = ("unit:networking.service", "service networking.service", "root")
+        self.talk(OUT, 67, uid=0)
+        for ok, n in ((True, 0), (False, 1)):
+            with mock.patch.object(netroles, "all_verified", lambda *a, ok=ok: ok):
+                self.assertEqual(udpwatch.offer(self.eyes(NOW), None, None, NOW), n)
 
     def test_many_named_ones_do_not_hide_one_with_no_name(self):
         self.began(30)
@@ -253,9 +350,19 @@ class Told(Case):
         self.began(30)
         self.who[0] = ("unit:tailscaled.service", "service tailscaled.service", "root")
         self.talk(OUT, uid=0)
-        with mock.patch.object(tunnels, "carriers", lambda: {"unit:tailscaled.service"}):
+        with mock.patch.object(tunnels, "carriers", lambda: {"unit:tailscaled.service": True}):
             self.assertEqual(self.judge(), ([], []))
         self.assertEqual(len(self.judge()[0]), 1)
+
+    def test_and_if_it_is_not_the_one_of_a_package_only_the_other_end(self):
+        self.began(30)
+        self.talk(OUT, sent=100000)
+        self.talk("45.10.20.31", 4501, sent=11300)
+        self.talk("45.10.20.32", 4502, sent=900)
+        with mock.patch.object(tunnels, "carriers", lambda: {"uid:deploy": False}):
+            self.assertEqual([f["item"] for f in self.judge()[0]], ["uid:deploy|45.10.20.32|4502"])
+        with mock.patch.object(tunnels, "carriers", lambda: {"uid:other": False}):
+            self.assertIn(OUT, str(self.judge()[0]))
 
     def test_neither_arx_nor_what_a_profile_watches(self):
         self.began(30)
@@ -281,9 +388,11 @@ class Told(Case):
         self.assertEqual((f["target"]["principal"], f["target"]["reasons"]), ("image:web", ["new"]))      # su DNS no pasa por aquí: que no tenga nombre no dice nada
         udpwatch.reset()
         self.boxes[MAC] = ("network:docker0", "los contenedores de la red docker0")
-        egressbook.use("network:docker0", "x", 1, NOW - 29 * DAY)
+        self.assertFalse(egress.young("network:docker0", NOW))         # donde se cuenta lo que no se sabe de quién es, no hay recién llegados
+        self.assertTrue(egress.young("image:nueva", NOW))
         self.talk(OUT, kind="box")
-        self.assertEqual(self.judge(), ([], []))                       # de una red entera, uno nuevo no dice nada
+        (f,), learn = self.judge()
+        self.assertEqual((f["target"]["principal"], f["target"]["reasons"], learn), ("network:docker0", ["new"], []))
         udpwatch.reset()
         self.boxes.clear()
         self.talk(OUT, kind="box")                                     # una máquina virtual: no es de este host
@@ -304,11 +413,13 @@ class Told(Case):
 class Carriers(unittest.TestCase):
     def test_only_of_a_tunnel_that_is_there_and_a_service(self):
         self.addCleanup(tunnels._state.update, {"now": None, "carriers": {}})
-        tunnels._state.update(now=[{"name": "tun0"}, {"name": "tun1"}], carriers={
-            "tun0": "unit:openvpn@x.service", "tun1": "session:ana", "tun9": "unit:gone.service"})
-        self.assertEqual(tunnels.carriers(), {"unit:openvpn@x.service"})
+        tunnels._state.update(now=[{"name": f"tun{i}"} for i in range(4)], carriers={
+            "tun0": ("unit:openvpn@x.service", 5), "tun1": ("session:ana", 6), "tun2": ("image:vpn", 7), "tun3": ("unit:mine.service", 8),
+            "tun9": ("unit:gone.service", 9)})
+        with mock.patch.object(netroles, "verified", lambda unit, pid: {("openvpn@x.service", 5): True}.get((unit, pid))):
+            self.assertEqual(tunnels.carriers(), {"unit:openvpn@x.service": True, "image:vpn": False, "unit:mine.service": False})
         tunnels._state.update(now=None)
-        self.assertEqual(tunnels.carriers(), set())
+        self.assertEqual(tunnels.carriers(), {})
 
     def test_the_service_of_the_program(self):
         with tempfile.TemporaryDirectory() as root, mock.patch.object(netcover, "image_of", lambda what: None):

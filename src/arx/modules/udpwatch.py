@@ -1,4 +1,4 @@
-"""Arx · udpwatch — con quién habla cada cuenta y cada contenedor por UDP, fuera del DNS, la hora y el HTTP/3 (0.1.3).
+"""Arx · udpwatch — con quién habla cada cuenta y cada contenedor por UDP, fuera del DNS y el HTTP/3 (0.1.3).
 
 Lo que va por UDP no tiene conexiones que contar ni sockets con destino que mirar: un programa manda desde uno solo a quien
 quiera. Aquí se apunta lo que sí se ve por la red:
@@ -9,9 +9,15 @@ quiera. Aquí se apunta lo que sí se ve por la red:
   · cada minuto se lee por netlink qué destinos crecieron, y se guarda en qué horas y medias horas;
   · `lasting` decide, con las mismas reglas que para el resto: a todas horas o cada varias horas, y con un destino raro.
 
-Un programa que habla con muchas direcciones sin nombre (una red de pares, una malla) lo hace por diseño: con MESH o más a la vez,
-que nadie las resolviera no dice nada. Y el que lleva un túnel ya lo cuenta `tunnels`. Lo que ya se
-usaba cuando Arx empezó a mirarlo, y los destinos con nombre de la primera semana, son lo de siempre."""
+Un programa que habla con muchas direcciones sin nombre (una red de pares, una malla) lo hace por diseño: que nadie resolviera una no
+dice nada si hay otras MESH con las que habla, por lo menos, la mitad de horas. Mandar un paquete suelto a muchas no la hace.
+
+  · La hora la pide el servicio de la hora de este host, comprobado contra su paquete (`netroles`): lo suyo no se mira. De otro, a un
+    servidor con nombre, solo cuenta que tenga mala fama. El DNS cifrado hacia un resolutor público lo mira `dnstunnel`.
+  · De quien lleva un túnel, con su extremo ya cuenta `tunnels`: todo lo suyo si es el servicio de un paquete; si no, los destinos que
+    se llevan CARRIED o más de lo que manda.
+
+Lo que ya se usaba cuando Arx empezó a mirarlo, y los destinos con nombre de la primera semana, son lo de siempre."""
 from __future__ import annotations
 
 import struct
@@ -20,15 +26,17 @@ import time
 
 SETS_OUT, SETS_BOX = ("udpo4", "udpo6"), ("udpf4", "udpf6")
 SET_TIMEOUT = "20m"
-SKIP = "{ 53, 123, 443, 853, 5353 }"   # el DNS y la hora tienen su sensor o no dicen nada; el HTTP/3 lo mira `flowwatch`
+SKIP = "{ 53, 443 }"          # el DNS lo mira `dnstunnel`; el HTTP/3, `flowwatch`
+DHCP, CLOCK, DNS_SAFE = 67, 123, 853
 TAG = "arx-udp-1"
 FLOWS_MAX = 4096
 KEEP_H = 48
 OFFER_EACH = 128              # los destinos de un actor que se ofrecen, los que más horas llevan
 HOURS_FEW = 3                 # con menos horas distintas no hay nada que mirar
 MESH = 8
+CARRIED = 0.1
 _lock = threading.Lock()
-_flows: dict[tuple, dict] = {}         # clave → {"n": paquetes, "at": minuto, "h": {hora: minutos}, "s": {media hora}, "who"}
+_flows: dict[tuple, dict] = {}         # clave → {"n": paquetes, "all": los de siempre, "at": minuto, "h": {hora: minutos}, "s": {media hora}, "who"}
 _state: dict = {"reads": 0}
 
 
@@ -99,14 +107,15 @@ def ingest(elements, now: float) -> None:
     with _lock:
         first, _state["reads"] = not _state["reads"], _state["reads"] + 1
         for key, n in elements:
-            if key is None or beacon._skip(key[3], key[4]):
+            if key is None or beacon._skip(key[3], 0):
                 continue
             f = _flows.get(key)
             if f is None:
                 if len(_flows) >= FLOWS_MAX:
                     continue
-                f = _flows[key] = {"n": n if first else 0, "at": None, "h": {}, "s": set(), "seen": minute}
-            grew, f["n"], f["seen"] = n != f["n"], n, minute
+                f = _flows[key] = {"n": n if first else 0, "all": 0, "at": None, "h": {}, "s": set(), "seen": minute}
+            grew = n - f["n"] if n >= f["n"] else n
+            f["n"], f["all"], f["seen"] = n, f["all"] + grew, minute
             if grew and f["at"] != minute:
                 f["at"] = minute
                 f["h"][hour] = f["h"].get(hour, 0) + 1
@@ -114,6 +123,7 @@ def ingest(elements, now: float) -> None:
         for k, f in list(_flows.items()):
             for h in [h for h in f["h"] if hour - h >= KEEP_H]:
                 f["h"].pop(h)
+            f["s"] = {s for s in f["s"] if s > now // egressbook.SLOT_S - egressbook.SLOTS_KEEP}
             if not f["h"] and minute - f["seen"] > 60:
                 _flows.pop(k)
 
@@ -147,6 +157,21 @@ def _owners() -> None:
 
 
 # ── lo que se ofrece a `lasting` ─────────────────────────────────────────────
+def _its_job(k: tuple, who: str, path: str | None) -> bool:
+    """¿Es de lo que se encarga ese servicio (la hora, las direcciones), o de lo que mira otro sensor?"""
+    from arx.modules import dnstunnel, netroles
+    if k[4] == DNS_SAFE:
+        return dnstunnel.doh_resolver(k[3])
+    names = {CLOCK: netroles.CLOCKS, DHCP: netroles.NETWORK}.get(k[4])
+    unit = netroles.named(who, names) if names else None
+    return unit is not None and netroles.all_verified(unit, path)
+
+
+def _meshed(slots: int, bare: dict[str, int], ip: str) -> bool:
+    """¿Habla también, al menos la mitad de veces, con otras MESH direcciones sin nombre?"""
+    return sum(1 for other, n in bare.items() if other != ip and n >= max(HOURS_FEW, slots / 2)) >= MESH
+
+
 def offer(eyes, cgroup_path=None, image_of=None, now: float | None = None) -> int:
     """A `lasting`, en qué horas habló cada quién con cada destino. Devuelve cuántos ofreció."""
     from arx.modules import beacon, egress, egressbook, lasting, tunnels
@@ -161,25 +186,31 @@ def offer(eyes, cgroup_path=None, image_of=None, now: float | None = None) -> in
         if k[:3] not in who_of:
             path = cgroup_path(k[2]) if k[0] == "out" and k[2] is not None and cgroup_path else None
             who = f.get("who") if k[0] == "box" else beacon.principal(k[:3], cgroup_path, image_of)
-            who_of[k[:3]] = None if who is None or egress.own(path) or who[0] in carriers or who[0].startswith("pod:qos:") or \
+            who_of[k[:3]] = None if who is None or egress.own(path) or carriers.get(who[0]) or who[0].startswith("pod:qos:") or \
                 eyes.skip(who[0], path) else (who[0], who[1], who[2] if len(who) > 2 else None, path)
         if who_of[k[:3]] is not None:
             by.setdefault(who_of[k[:3]][0], []).append((k, f))
     cands = []
     for who, mine in by.items():
         boxed = who.startswith(("image:", "container:", "pod:", "network:"))
-        bare = {k[3] for k, _f in mine if not boxed and beacon._resolved(k[3]) is False}
-        mesh = len({k[3] for k, _f in mine}) >= MESH and len(bare) >= MESH
+        named = {k[3]: beacon._resolved(k[3]) is not False for k, _f in mine}
+        bare: dict[str, int] = {}
+        for k, f in mine:
+            if not boxed and not named[k[3]] and k[4] not in (CLOCK, DNS_SAFE):
+                bare[k[3]] = max(bare.get(k[3], 0), len(f["s"]))
+        sent = sum(f.get("all", 0) for _k, f in mine) if who in carriers else 0
+        mine = [(k, f) for k, f in mine if not (sent and f.get("all", 0) >= CARRIED * sent) and not _its_job(k, who, who_of[k[:3]][3])]
         mine.sort(key=lambda kf: len(kf[1]["h"]), reverse=True)
         for k, f in mine[:OFFER_EACH]:
             if len(f["s"]) < HOURS_FEW and len(mine) > MESH:
                 continue                                                # uno de tantos, de una vez
             _w, label, user, path = who_of[k[:3]]
-            unit = who.startswith("unit:")
+            unit, mesh = who.startswith("unit:"), _meshed(len(f["s"]), bare, k[3])
             cands.append({
                 "who": who, "label": label, "user": user, "uid": k[1] if k[0] == "out" else None, "dest": beacon._dest_name(k[3]),
                 "ip": k[3], "port": k[4], "udp": True, "hours": f["h"], "slots": f["s"], "open_h": 0.0, "beaconing": False, "shared": False,
-                "literal": k[3] in bare and not mesh, "mesh": mesh, "since": since,
+                "literal": not boxed and not named[k[3]] and not mesh, "since": since,
+                "mesh": mesh or k[4] in (CLOCK, DNS_SAFE) and named[k[3]],
                 "learns": settling or (eyes.learns(path) if unit else eyes.learning or (boxed and egress.young(who, now))), "knew": False})
     lasting.offer(cands)
     return len(cands)

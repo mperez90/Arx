@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from arx.modules import baseline, containers, execwatch, flowwatch, netcover, nethooks, tunnels, volume  # noqa: E402
 
 OUT, IN, OTHER = "45.10.20.30", "10.0.0.9", "93.184.216.34"
+WAS_THERE = tunnels._ipsec_there
 
 
 def nla(kind: int, value: bytes) -> bytes:
@@ -50,8 +51,27 @@ def peer(key: str, endpoint: str | None = OUT, sent: int = 0, wide: bool = False
     return {"key": key, "endpoint": endpoint, "port": 51820, "sent": sent, "wide": wide or every, "all": every}
 
 
-def tunnel(name: str = "wg0", kind: str = "wireguard", peers=(), remote=None, index: int = 7) -> dict:
-    return {"index": index, "name": name, "kind": kind, "remote": remote, "peers": list(peers)}
+def tunnel(name: str = "wg0", kind: str = "wireguard", peers=(), remote=None, index: int = 7, sent=None) -> dict:
+    return {"index": index, "name": name, "kind": kind, "remote": remote, "peers": list(peers),
+            "flows": [("", remote, sent)] if sent is not None else [(p["key"], p["endpoint"], p["sent"]) for p in peers]}
+
+
+def policy(net: str, *ends, way: int = 1, action: int = 0, if_id: int = 0, mode: int = 1) -> tuple[int, bytes]:
+    n = ipaddress.ip_network(net)
+    sel = n.network_address.packed.ljust(16, b"\0") + bytes(24) + struct.pack("=HBB", 2 if n.version == 4 else 10, n.prefixlen, 0) + bytes(12)
+    tmpl = b"".join(ipaddress.ip_address(e).packed.ljust(16, b"\0") + bytes(8) + struct.pack("=HH", 2 if ":" not in e else 10, 0) + bytes(20) +
+                    bytes([mode, 0, 0, 0]) + bytes(12) for e in ends)
+    body = sel + bytes(104) + bytes([way, action, 0, 0]) + bytes(4)
+    assert (len(sel), len(body), len(tmpl)) == (56, 168, 64 * len(ends))
+    return 19, body + (nla(5, tmpl) if ends else b"") + (nla(31, struct.pack("=I", if_id)) if if_id else b"")
+
+
+def sa(end: str, spi: int, sent: int, if_id: int = 0, mode: int = 1) -> tuple[int, bytes]:
+    a = ipaddress.ip_address(end)
+    body = bytes(56) + a.packed.ljust(16, b"\0") + struct.pack("!I", spi) + bytes(4) + bytes(80) + struct.pack("=Q", sent) + bytes(24) + bytes(20) + \
+        struct.pack("=HB", 2 if a.version == 4 else 10, mode) + bytes(9)
+    assert len(body) == 224
+    return 16, body + nla(1, b"clave secreta") + (nla(31, struct.pack("=I", if_id)) if if_id else b"")
 
 
 class Netlink(unittest.TestCase):
@@ -136,6 +156,74 @@ class Netlink(unittest.TestCase):
                 tunnels._generic(30, 0, 1, b"", True)
 
 
+class Ipsec(unittest.TestCase):
+    """Las políticas y las asociaciones que contesta el núcleo."""
+
+    def setUp(self):
+        self.policies, self.sas, self.asked = [], [], []
+        for obj, name, fn in ((tunnels, "_ipsec_there", lambda: True), (nethooks, "_dump", self.dump)):
+            p = mock.patch.object(obj, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def dump(self, kind, body, family=0, one=False):
+        self.asked.append((kind, family))
+        return {21: self.policies, 18: self.sas}.get(kind, [])
+
+    def test_where_the_policies_send(self):
+        self.policies = [policy("192.168.5.0/24", OUT), policy("10.11.0.0/16", OUT, way=0), policy("0.0.0.0/0", OTHER), policy("10.8.0.2/32", OUT),
+                         policy("10.8.0.3/32", OTHER), policy("fd00::/64", "2001:db8::1"), policy("10.9.0.0/16", OUT, action=1),
+                         policy("10.9.0.0/16", OUT, mode=0), policy("10.10.0.0/16")]
+        self.sas = [sa(OUT, 0xc1, 700), sa(OUT, 0xc2, 50), sa(IN, 0xc3, 9), sa("2001:db8::1", 0xc4, 8), sa(OUT, 0xc5, 7, mode=0)]
+        (got,) = tunnels.ipsec()
+        self.assertEqual(got["if_id"], 0)
+        self.assertEqual([(p["key"], p["endpoint"], p["wide"], p["all"]) for p in got["peers"]],
+                         [("192.168.5.0/24", OUT, True, False), ("0.0.0.0/0", OTHER, True, True), ("client", OUT, False, False),
+                          ("fd00::/64", "2001:db8::1", True, False)])
+        self.assertEqual(got["flows"], [("000000c1 " + OUT, OUT, 700), ("000000c2 " + OUT, OUT, 50), ("000000c4 2001:db8::1", "2001:db8::1", 8)])
+        self.assertNotIn("secreta", repr(got))
+        self.assertEqual(self.asked, [(21, 6), (18, 6)])
+
+    def test_nothing_is_asked_without_it(self):
+        self.assertEqual(tunnels.ipsec(), [])
+        self.assertEqual(self.asked, [(21, 6)])                              # sin políticas, tampoco por las asociaciones
+        with mock.patch.object(tunnels, "_ipsec_there", lambda: False):
+            self.assertEqual(tunnels.ipsec(), [])
+        self.assertEqual(len(self.asked), 1)
+
+    def test_with_its_interface_or_without(self):
+        self.policies = [policy("192.168.5.0/24", OUT, if_id=42), policy("192.168.6.0/24", OTHER), policy("192.168.7.0/24", "198.51.100.1"),
+                         policy("192.168.8.0/24", OTHER, if_id=43)]
+        self.sas = [sa(OUT, 1, 700, if_id=42), sa(OTHER, 2, 60), sa("198.51.100.1", 3, 5)]
+        here = [{"index": 5, "name": "xfrm0", "kind": "xfrm", "remote": None, "if_id": 42}, {"index": 6, "name": "vti1", "kind": "vti", "remote": "198.51.100.1", "if_id": 0}]
+        with mock.patch.object(tunnels, "links", lambda: here), mock.patch.object(tunnels, "_sent_by", lambda index: 5):
+            got = {t["name"]: ([p["key"] for p in t["peers"]], [f[1:] for f in t["flows"]]) for t in tunnels._look()}
+        self.assertEqual(got, {"xfrm0": (["192.168.5.0/24"], [(OUT, 700)]), "vti1": ([], []), "ipsec": (["192.168.6.0/24"], [(OTHER, 60)]),
+                               "ipsec43": (["192.168.8.0/24"], [])})
+
+    def test_what_an_interface_sent(self):
+        with mock.patch.object(tunnels, "links", lambda: [{"index": i, "name": f"gre{i}", "kind": "gre", "remote": r, "if_id": 0}
+                                                          for i, r in ((1, OUT), (2, IN), (3, None), (4, OTHER))]), \
+                mock.patch.object(tunnels, "_sent_by", lambda index: {1: 900}.get(index)):
+            self.assertEqual([t["flows"] for t in tunnels._look()], [[("", OUT, 900)], [], [], []])
+        body = struct.pack("=BxHiII", 0, 1, 5, 0, 0) + nla(23, struct.pack("=QQQQ", 1, 2, 3, 4444) + bytes(100))
+        with mock.patch.object(nethooks, "_dump", lambda kind, b, one: [(nethooks.RTM_NEWLINK, body)] if one and struct.unpack_from("=i", b, 4)[0] == 5 else []):
+            self.assertEqual((tunnels._sent_by(5), tunnels._sent_by(6)), (4444, None))
+
+    def test_the_id_of_its_interface(self):
+        with mock.patch.object(nethooks, "_dump", lambda kind, body: [link(5, "xfrm0", "xfrm", nla(1, struct.pack("=I", 2)) + nla(2, struct.pack("=I", 42))),
+                                                                       link(6, "gre1", "gre", nla(2, struct.pack("=I", 7)))]):
+            self.assertEqual([t["if_id"] for t in tunnels.links()], [42, 0])
+
+    def test_whether_the_kernel_has_it(self):
+        head = "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n"
+        for rows, want in (("0000 0   1  0 0 0 0 2 0 5\n0000 6   0  0 0 0 0 2 0 6\n", True), ("0000 16  6  0 0 0 0 2 0 6\n", False), ("\n", False)):
+            with mock.patch("builtins.open", mock.mock_open(read_data=head + rows)):
+                self.assertIs(WAS_THERE(), want)
+        with mock.patch("builtins.open", side_effect=OSError(2, "x")):
+            self.assertIs(WAS_THERE(), False)
+
+
 class Holders(unittest.TestCase):
     def test_the_program_that_has_it_open(self):
         with tempfile.TemporaryDirectory() as root:
@@ -153,7 +241,7 @@ class Holders(unittest.TestCase):
             self.addCleanup(tunnels._state.update, {"carriers": {}})
             tunnels._state["carriers"] = {}
             self.assertEqual(tunnels.holders({"tun0", "tun1"}, root), {"tun0": "openvpn"})
-            self.assertEqual(tunnels._state["carriers"], {"tun0": "unit:openvpn.service"})
+            self.assertEqual(tunnels._state["carriers"], {"tun0": ("unit:openvpn.service", 10)})
             self.assertEqual(tunnels.holders({"tun1"}, root), {})
 
 
@@ -278,6 +366,37 @@ class Told(Case):
         self.assertEqual((f["item"], f["target"]["holder"]), ("tun tun0 openvpn", "openvpn"))
         self.assertIn("abierto por openvpn", f["detail"])
 
+    def test_its_program_started_again_and_the_interface_stayed(self):
+        self.addCleanup(tunnels._state.update, {"carriers": {}})
+        self.base, asked = {}, []
+        with mock.patch.object(tunnels, "holders", lambda names: asked.append(names) or {"tun0": "openvpn"}), \
+                mock.patch.object(tunnels.os.path, "exists", lambda p: p == "/proc/8"):
+            for pid, times in ((8, 1), (8, 1), (7, 2)):
+                self.turn(tunnel("tun0", "tun"))
+                tunnels._state["carriers"] = {"tun0": ("unit:openvpn.service", pid)}
+                self.assertEqual(len(asked), 1)
+            self.turn(tunnel("tun0", "tun"))
+        self.assertEqual(len(asked), 2)
+
+    def test_the_policies_of_ipsec(self):
+        def ipsec(*ps):
+            return tunnel("ipsec", "esp", peers=[{**peer(k, end, wide=k != "client"), "port": 0} for k, end in ps], index=0)
+        self.base = {}
+        self.turn()
+        self.assertEqual(self.turn(ipsec(("10.1.0.0/16", IN))), [])                          # entre máquinas de la misma red
+        f, = self.turn(ipsec(("10.1.0.0/16", IN), ("192.168.5.0/24", OUT)))
+        self.assertEqual(f["item"], "esp ipsec")
+        self.assertTrue(f["detail"].startswith("un túnel nuevo: ipsec (esp) → "), f["detail"])
+        self.assertIn(f", {OUT}", f["detail"])
+        self.assertNotIn(":0", f["detail"])
+        self.accept(f)
+        there = [("10.1.0.0/16", IN), ("192.168.5.0/24", OUT)]
+        self.assertEqual(self.turn(ipsec(*there)), [])
+        self.assertEqual(self.turn(ipsec(*there, ("client", OTHER))), [])                    # un cliente de la VPN
+        self.assertEqual(self.turn(ipsec(("10.1.0.0/16", IN), ("192.168.5.0/24", OTHER))), [])       # la misma sede, con otra IP
+        f, = self.turn(ipsec(*there, ("192.168.9.0/24", OTHER)))
+        self.assertEqual(f["item"], "esp ipsec 192.168.9.0/24")
+
     def test_a_tun_is_the_same_before_its_program_opens_it(self):
         for known, now in (("tun tun1", "tun1"), ("tun tun0", "tun0"), ("tun tun1 openvpn", "tun1")):
             tunnels._state.update(now=None, last={})
@@ -310,6 +429,13 @@ class Counted(Case):
         self.assertEqual(len(self.noted), 1)
         self.turn(tunnel(peers=[peer("AAAA", sent=300)]))                                    # se rehízo y empezó de cero
         self.assertEqual(self.noted[-1][-1], 300)
+
+    def test_and_what_an_interface_or_an_association_sent(self):
+        many = {**tunnel("ipsec", "esp", index=0), "flows": [("c1 x", OUT, 500), ("c2 x", OUT, 10)]}
+        self.turn(tunnel("gre1", "gre", remote=OUT, sent=100), many)
+        many["flows"] = [("c2 x", OUT, 15), ("c3 x", OUT, 7), ("c4 y", IN, 99)]               # una caducó y otra la sustituyó
+        self.turn(tunnel("gre1", "gre", remote=OUT, sent=350), many)
+        self.assertEqual([(n[0], n[2], n[3]) for n in self.noted], [("tunnel:gre1", OUT, 250), ("tunnel:ipsec", OUT, 5), ("tunnel:ipsec", OUT, 7)])
 
     def test_a_container_that_does_not_answer_does_not_start_again(self):
         self.inside = {"net:[5]": [tunnel(peers=[peer("AAAA", sent=5000)])]}

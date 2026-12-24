@@ -123,8 +123,10 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
         if c["dest"] != c["ip"] and dnswatch.dga_like(c["dest"]):
             reasons.append("generated")
         fresh = first >= start + NEW_SPAN_S and now - first < 4 * NEW_SPAN_S
-        if fresh and not c["learns"] and not c.get("mesh") and not c["who"].startswith(("container:", "network:")) and \
-                egressbook.newcomers(c["who"], now - NEW_SPAN_S) < MANY_NEW and egressbook.newcomers(c["who"], 0) < MANY_USED:
+        # por UDP, mandar un paquete a muchos no cuesta nada: cuentan los que duran
+        many = [egressbook.newcomers(c["who"], when, bool(c.get("udp"))) for when in (now - NEW_SPAN_S, 0)] if fresh else []
+        if fresh and not c["learns"] and not c.get("mesh") and not c["who"].startswith("container:") and \
+                many[0] < MANY_NEW and many[1] < MANY_USED:
             reasons.append("new")
         got = passed[WINDOWS[-1]]
         clock = bool(beat) and beat["cv"] <= CLOCK_CV and reasons == ["new"]

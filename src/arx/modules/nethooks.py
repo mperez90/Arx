@@ -52,11 +52,11 @@ _ids: dict = {}                                    # {lo que hay: ids de sus pro
 
 
 # ── netlink ──────────────────────────────────────────────────────────────────
-def _dump(kind: int, body: bytes) -> list[tuple[int, bytes]]:
-    """[(tipo, mensaje)] de un volcado de rtnetlink. OSError si el núcleo no quiere."""
-    with socket.socket(_AF_NETLINK, socket.SOCK_RAW, NETLINK_ROUTE) as s:
+def _dump(kind: int, body: bytes, family: int = NETLINK_ROUTE, one: bool = False) -> list[tuple[int, bytes]]:
+    """[(tipo, mensaje)] de un volcado de rtnetlink (o de otra familia), o de un solo objeto. OSError si el núcleo no quiere."""
+    with socket.socket(_AF_NETLINK, socket.SOCK_RAW, family) as s:
         s.settimeout(3.0)
-        s.send(struct.pack("=IHHII", 16 + len(body), kind, 0x301, 1, 0) + body)
+        s.send(struct.pack("=IHHII", 16 + len(body), kind, 0x1 if one else 0x301, 1, 0) + body)
         out: list[tuple[int, bytes]] = []
         while True:
             data, off = s.recv(1 << 18), 0
@@ -68,7 +68,7 @@ def _dump(kind: int, body: bytes) -> list[tuple[int, bytes]]:
                     raise OSError(-struct.unpack_from("=i", data, off + 16)[0], "rtnetlink")
                 out.append((typ, data[off + 16:off + size]))
                 off += (size + 3) & ~3
-            if not data:
+            if one or not data:
                 return out
 
 
