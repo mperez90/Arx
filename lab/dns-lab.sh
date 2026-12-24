@@ -13,6 +13,8 @@ step() { echo; echo "══ $1 ══"; }
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1"; FAILED=1; }
 v() { limactl shell "$VM" sudo "$@"; }
+# testigo: la VM contesta y el registro de incidentes está y se lee: «no lo dice» solo vale así
+not_in_incidents() { v test -r /var/lib/arx/incidents.jsonl || return 1; ! v grep -q -- "$1" /var/lib/arx/incidents.jsonl; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
 incident() { local out; out=$(v cat /var/lib/arx/incidents.jsonl 2>/dev/null); grep -q "$1" <<<"$out"; }
@@ -38,7 +40,8 @@ v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx
 v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
 v arx service install --enforce >/dev/null 2>&1
 check "Arx en guardia con --enforce" v systemctl is-active -q arx
-dns_on() { local out; out=$(v journalctl -u arx --no-pager -n 200); grep -q "DNS watch: on" <<<"$out"; }
+# lo de esta invocación de arx, no lo que dijo otra anterior
+dns_on() { local out; out=$(v sh -c 'journalctl --no-pager _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value arx)'); grep -q "DNS watch: on" <<<"$out"; }
 check "lee el DNS de cada servicio desde el kernel (NFLOG)" wait_for 20 dns_on
 
 step "aprender"
@@ -52,7 +55,7 @@ check "y pasa a vigilado" wait_for 420 watching
 step "vigilar"
 name archive.ubuntu.com
 sleep 40
-check "un subdominio de lo aprendido no avisa" sh -c "! limactl shell $VM sudo grep -q 'looked up archive.ubuntu.com' /var/lib/arx/incidents.jsonl"
+check "un subdominio de lo aprendido no avisa" not_in_incidents 'looked up archive.ubuntu.com'
 name github.com
 check "un dominio nuevo se avisa" wait_for 60 incident "acme-dns.service looked up github.com"
 name xk3j9qz7vw2mrt8p.com

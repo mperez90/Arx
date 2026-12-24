@@ -397,7 +397,7 @@ def summary() -> dict:
 
 
 def set_enabled(on: bool) -> None:
-    cfg = config.load_config() or {}
+    cfg = config.load_config_disk() or {}
     r = cfg.get("ransomware") if isinstance(cfg.get("ransomware"), dict) else {}
     cfg["ransomware"] = {**r, "canaries": bool(on)}
     config.save_config(cfg)

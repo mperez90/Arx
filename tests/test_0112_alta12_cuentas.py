@@ -42,7 +42,7 @@ class TheTracesOfAGovernedServer(Base):
         self.assertFalse(accounts.ever_governed())
 
     def test_each_trace_by_its_name(self):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg["accounts_since"] = "2026-12-01T00:00:00Z"
         config.save_config(cfg)
         self.assertIn("accounts_since", accounts.governed_traces())
@@ -84,7 +84,7 @@ class TheTracesOfAGovernedServer(Base):
 class NoFreeFirstAccount(Base):
     def setUp(self):
         super().setUp()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg["accounts_since"] = "2026-12-01T00:00:00Z"   # tuvo cuentas; accounts.json, vacío
         config.save_config(cfg)
 
@@ -144,7 +144,7 @@ class TheSuperadminComesBackWithItsWords(_Gate):
     def setUp(self):
         super().setUp()
         self.start()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.pop("accounts_since", None)
         with accounts.unannounced():
             config.save_config(cfg)
@@ -210,7 +210,7 @@ class TheStrictestIsForWhereThereWereAccounts(Base):
 
     def setUp(self):
         super().setUp()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.setdefault("accounts", {})["require_key"] = False   # lo que contestó root en setup
         config.save_config(cfg)
         for p in (mock.patch.object(selfprotect, "_state_traces", lambda: True),
@@ -224,7 +224,7 @@ class TheStrictestIsForWhereThereWereAccounts(Base):
         self.assertIs(selfprotect.gate_config()["accounts"]["require_key"], False)
 
     def test_governed_takes_the_strictest(self):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg["accounts_since"] = "2026-12-01T00:00:00Z"
         config.save_config(cfg)
         self.assertEqual(selfprotect._missing_verdict(), "gone")

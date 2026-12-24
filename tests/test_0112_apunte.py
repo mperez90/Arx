@@ -4,7 +4,8 @@ En la CI de la release 4faf0432 (test-el, rocky9, Python 3.11), `test_a_new_proc
 falló con `KeyError: 'stopped'` dentro de la ejecución auditada de test_0112_refactors_statefile. En el contenedor los pids
 empiezan en 1 y, a esa altura de la suite, el proceso de la prueba era el 7000 que la prueba inventa: Arx no se para a sí
 mismo, así que el bloqueo era una suspensión del 7002 (apuntada) y no el confinamiento que la prueba esperaba. Reproducido
-con `os.getpid` en 7000. Lo parado quedaba apuntado: el producto no perdía nada, la prueba miraba otra cosa.
+con `os.getpid` en 7000. Lo parado quedaba apuntado: el producto no perdía nada, la prueba miraba otra cosa. Una prueba
+así corre ahora en otro proceso, donde su pid inventado no es el suyo.
 """
 import os
 import sys
@@ -39,12 +40,19 @@ def _run(own: set[int]) -> unittest.TestResult:
 
 
 class APidThatIsThisProcess(unittest.TestCase):
-    def test_it_is_skipped_and_says_why(self):
+    def test_it_runs_in_another_process_and_not_here(self):
+        sent = []
+        with mock.patch.object(_fakeproc, "_in_another_process", lambda test: (
+                sent.append(test._testMethodName), setattr(test, "_callTestMethod", lambda method: None))):
+            result = _run({7000})
+        self.assertEqual((result.skipped, result.errors, result.failures), ([], [], []))
+        self.assertEqual((sent, RAN), (["test_with_its_pid"], []))
+
+    def test_what_fails_there_fails_here(self):
+        """La de dentro de una función no se puede cargar por su nombre en otro proceso: no pasa por buena."""
         result = _run({7000})
-        self.assertEqual(RAN, [])
-        (_test, why), = result.skipped
-        self.assertIn("7000", why)
-        self.assertIn("el propio proceso", why)
+        self.assertEqual((len(result.failures), result.skipped, RAN), (1, [], []))
+        self.assertIn("en otro proceso", result.failures[0][1])
 
     def test_otherwise_it_runs(self):
         result = _run({4_200_000})
@@ -60,14 +68,16 @@ class APidThatIsThisProcess(unittest.TestCase):
         self.assertIn(os.getpid(), _fakeproc._own_ids())
         self.assertTrue(_fakeproc._own_ids() <= {os.getpid(), *map(int, os.listdir("/proc/self/task"))})
 
-    def test_the_ci_case_is_skipped_with_its_reason_and_not_failed(self):
+    def test_the_ci_case_runs_to_its_end(self):
         import test_core_actuators as t
         test = t.ConfinementTests("test_a_new_process_that_cannot_be_confined_is_held_until_you_decide")
-        with mock.patch.object(os, "getpid", lambda: 7000):
+        real, sent = _fakeproc._in_another_process, []
+        with mock.patch.object(os, "getpid", lambda: 7000), \
+                mock.patch.object(_fakeproc, "_in_another_process", lambda one: (sent.append(1), real(one))):
             result = unittest.TestResult()
             test.run(result)
-        self.assertEqual((result.errors, result.failures), ([], []))
-        self.assertEqual(len(result.skipped), 1)
+        self.assertEqual((result.errors, result.failures, result.skipped), ([], [], []))
+        self.assertEqual((sent, result.testsRun), ([1], 1))
 
 
 if __name__ == "__main__":

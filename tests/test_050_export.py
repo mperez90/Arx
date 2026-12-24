@@ -743,6 +743,13 @@ class PromTests(Base):
 
 # ── CLI y validación ─────────────────────────────────────────────────────────
 class CliTests(Base):
+    def setUp(self):
+        super().setUp()
+        config.save_config({"auth_word": config.hash_word("palabra")})
+        p = mock.patch("arx.config.read_word", return_value="palabra")
+        self.word = p.start()
+        self.addCleanup(p.stop)
+
     def run_cli(self, *argv, stdin=""):
         from arx import cli
         out = io.StringIO()
@@ -764,6 +771,14 @@ class CliTests(Base):
         self.assertIn(sec["export_ops_hmac"], out)               # se enseña una vez
         from arx import redact
         self.assertNotIn("SECRETPATH", redact.scrub("posting to https://hooks.example.com/T0/SECRETPATH"))
+
+    def test_a_refused_add_leaves_neither_the_destination_nor_its_secrets(self):
+        self.word.return_value = "mal"
+        rc, out = self.run_cli("export", "add", "webhook", "ops", "--url-stdin", "--hmac", "--no-test",
+                               stdin="https://hooks.example.com/T0/SECRETPATH\n")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("export", config.load_config())
+        self.assertEqual([k for k in config.load_secrets() if k.startswith("export_ops")], [])
 
     def test_add_rejects_bad_specs(self):
         rc, out = self.run_cli("export", "add", "syslog", "s1", "--no-test")
