@@ -6,6 +6,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
+import re  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -745,6 +746,33 @@ class When(Tables):
                 over.set()
                 others[0].join(30)
                 self.assertEqual(self.saved("block_ipv4"), ["192.0.2.51"])
+
+    def test_while_it_looks_for_what_does_not_go_in_anyone_blocks_and_releases(self):
+        self.whole()
+        self.do("add element inet arx block_tcp { 22, 23, 24, 25 }")
+        self.other("block_tcp", "type inet_service;")
+        real, load, left, busy = self.saved, self.k.load, [], []
+
+        def fits(text):
+            """Mientras se busca: otro hilo suelta el 22, bloquea el 26, y a cada uno le va quedando menos."""
+            def other_process():
+                try:
+                    with config.locked(timeout=0):
+                        self.k.tables["arx"]["sets"]["block_tcp"]["elements"][:] = ["23", "24", "25", "26"]
+                except config.LockTimeout as err:
+                    busy.append(err)
+            t = threading.Thread(target=other_process)
+            t.start()
+            t.join(30)
+            return "24 timeout" not in text
+
+        def saved(name):
+            left.append(name)
+            return [f"{x} timeout {900 - len(left)}s" for x in real(name) or ()]
+        with mock.patch.object(tablestate, "_saved", saved), mock.patch.object(nftrules, "fits", fits), \
+                mock.patch.object(nftrules, "_load", lambda t: "24 timeout" not in t and load(re.sub(r" timeout \d+s", "", t))):
+            self.put()
+        self.assertEqual((busy, self.saved("block_tcp")), ([], ["23", "25", "26"]))
 
     def test_with_the_blocks_busy_it_waits_for_the_next_round_and_then_says_it(self):
         self.whole()
