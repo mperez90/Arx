@@ -11667,6 +11667,28 @@ ES = {
         "el gate espera a que el guardián le pase el conjunto que guarda los secretos de los códigos de las cuentas ({state}): mientras, no se puede comprobar el código de ninguna cuenta",
     "look at  arx protect status":
         "mira  arx protect status",
+    "not checked here (Linux only)":
+        "aquí no se comprueba (solo Linux)",
+    "the gate cannot tell who holds the other end of its connections ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused":
+        "el gate no puede saber quién tiene el otro extremo de sus conexiones ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega",
+    "it needs pidfd_getfd (kernel 5.6 or later) or unix_diag:  modprobe unix_diag  (with kernel.modules_disabled=1 it is loaded at the next boot: restart the server)":
+        "hace falta pidfd_getfd (núcleo 5.6 o posterior) o unix_diag:  modprobe unix_diag  (con kernel.modules_disabled=1 se carga en el arranque siguiente: reinicia el servidor)",
+    "the gate checks who holds the other end of its connections without unix_diag ({how}): it still works, with less certainty for the roles systemd gives":
+        "el gate comprueba quién tiene el otro extremo de sus conexiones sin unix_diag ({how}): sigue funcionando, con menos certeza para los papeles que da systemd",
+    "by naming its end":
+        "poniendo nombre a su extremo",
+    "⚠ gate: sock_diag of unix sockets answered in this boot and does not any more (someone unloaded unix_diag): the gate checks who is at the other end of its connections in another way; look at who did it":
+        "⚠ gate: sock_diag de los sockets unix contestó en este arranque y ya no (alguien descargó unix_diag): el gate comprueba de otra forma quién está al otro lado de sus conexiones; mira quién lo hizo",
+    "by the pidfd of the connection":
+        "por el pidfd de la conexión",
+    "load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it in modules-load.d)":
+        "cárgalo:  modprobe unix_diag  (con kernel.modules_disabled=1, en el arranque siguiente: Arx lo deja en modules-load.d)",
+    " (read-only: kernel.yama.ptrace_scope=3)":
+        " (de solo lectura: kernel.yama.ptrace_scope=3)",
+    "⚠ gate: it cannot tell who holds the other end of a connection ({why}): what only Arx's guardian, the stop of its unit or its relay may ask is refused until it can. Way out: restart the server (see arx doctor)":
+        "⚠ gate: no puede saber quién tiene el otro extremo de una conexión ({why}): lo que solo pueden pedir el guardián de Arx, la parada de su unidad o su relevo se niega hasta que pueda. Salida: reiniciar el servidor (mira arx doctor)",
+    "who is at the other end of each connection of the gate is checked":
+        "se comprueba quién está al otro lado de cada conexión del gate",
     "the accounts' code secrets are guarded in the kernel only while the gate runs ({state})":
         "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state})",
     "mount bpffs at /sys/fs/bpf to keep them guarded when it stops":
