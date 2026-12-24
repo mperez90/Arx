@@ -36,7 +36,7 @@ SETTLE_S, SETTLES = 0.5, 4             # algo mal se mira otra vez tras una paus
 AGAIN_S = 600.0                        # escribirla no la dejó bien: no se repite antes de esto (se dice)
 STATE = "nft_table.json"
 PORTS_MAX = 16
-SERVICE = "system.slice/arx.service"
+SERVICE = ("arx.slice/arx.service", "system.slice/arx.service")     # en su slice, o donde estaba antes de tenerlo
 SOCKET = b"socket".hex()               # lo que llevan todas las que dejan pasar algo
 _OUT = frozenset(("return", "goto"))   # en una cadena enganchada acaban con ella; en las demás se vuelve a la que llamó
 
@@ -82,7 +82,7 @@ def _passes(sets, ports: list[list[int]]) -> dict[str, tuple[str, list[str]]]:
     from arx.modules import selfnet
     from arx.modules.response import confinement
     out = {}
-    if own := selfnet.own_cgroup() or (SERVICE if os.path.isdir(f"/sys/fs/cgroup/{SERVICE}") else None):
+    if own := selfnet.own_cgroup() or next((c for c in SERVICE if os.path.isdir(f"/sys/fs/cgroup/{c}")), None):
         out["own"] = ("", _lines(selfnet.mark_rules("", own)))
     for level, name in confinement._CONFINE_SETS.items():
         if confinement._allow_set(level, 4) in sets:

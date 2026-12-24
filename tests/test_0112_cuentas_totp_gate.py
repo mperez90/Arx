@@ -338,7 +338,8 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
                  "ptrace": bpflsm.PTRACE_MARK,
                  # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
-                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK}
+                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
+                 "ioctl32": bpflsm.SECRET_MARK}   # (los ioctl de 32 bits, con la regla de file_ioctl)
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8
@@ -463,7 +464,10 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.k._sync_secrets()
         self.k._sync_totp()
         self.assertEqual(os.stat(path).st_ino, before)
-        self.assertEqual(self.created[-1].files, {selfprotect._totp_ident()})   # su inodo, antes de nada
+        # su inodo, antes de nada; junto a él, las llaves que firman que haya ya (0.1.2, gatesign)
+        keys = {os.stat(p).st_ino for p in (config.state_dir() / n for n in ("witness.key", "node.key", "node.x25519",
+                                                                            "logchain.key", "logchain.sign")) if p.exists()}
+        self.assertEqual({f for f in self.created[-1].files if f[1] not in keys}, {selfprotect._totp_ident()})
 
     def test_a_file_it_cannot_open_is_waited_for_never_overwritten(self):
         self.held_and_scrubbed()

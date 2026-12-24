@@ -473,7 +473,7 @@ class Protection(unittest.TestCase):
         roles = selfprotect._arx_cgfiles(root)
         ino = os.stat(os.path.join(root, "arx-dnsearly.service", "cgroup.kill")).st_ino
         self.assertEqual(roles[ino], 3)
-        self.assertIn(("arx-dnsearly.service", os.stat(os.path.join(root, "arx-dnsearly.service")).st_ino),
+        self.assertIn(("arx-dnsearly.service", root, os.stat(os.path.join(root, "arx-dnsearly.service")).st_ino),
                       selfprotect._cgfiles_key(root))
 
     def test_its_drop_in_comes_and_goes_with_the_guards(self):
@@ -546,8 +546,9 @@ class Unit(unittest.TestCase):
             f.write("[Unit]\nDescription=old\n")
         with mock.patch.object(service, "UNIT_PATH", paths["UNIT_PATH"]), \
                 mock.patch.object(dnsearly, "UNIT_PATH", old), mock.patch("sys.stdout"):
-            texts = service._units_to_refresh({old: service._sha(old)})
-        self.assertEqual(texts, {old: dnsearly.unit_text(service.isolated(exe))})   # -I -S, como las demás
+            texts = service._units_to_refresh({p: service._sha(p) for p in (old, *paths.values())})
+        new = service.isolated(exe)      # -I -S, como las demás
+        self.assertEqual(texts, {old: dnsearly.unit_text(new), paths["UNIT_PATH"]: service.unit_text(new)})
 
     def test_install_writes_seals_puts_its_rule_and_starts_it(self):
         d = _isolate(self)

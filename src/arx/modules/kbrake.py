@@ -35,6 +35,7 @@ HOOKS = {"permission": "bpf_lsm_file_permission", "open": "bpf_lsm_file_open", "
          "rename": "bpf_lsm_inode_rename", "truncate": "bpf_lsm_path_truncate",
          "ftruncate": "bpf_lsm_file_truncate", "mmap": "bpf_lsm_mmap_file"}
 REQUIRED = ("permission", "open", "unlink", "rename")
+RENAME_NEW_DEFAULT = 3   # inode_rename(old_dir, old_dentry, new_dir, new_dentry): la firma desde 5.7
 # de dónde sale el inodo en cada gancho: (nombre del parámetro, qué es)
 INODE_FROM = {"permission": ("file", "file"), "open": ("file", "file"), "ftruncate": ("file", "file"),
               "mmap": ("file", "file"), "unlink": ("dentry", "dentry"), "rename": ("old_dentry", "dentry"),
@@ -104,6 +105,12 @@ def offsets(btf: b.BTF) -> dict | None:
             out["mmap_prot"], out["mmap_flags"] = params.index("prot"), params.index("flags")
         if hook == "permission":
             out["perm_mask"] = params.index("mask") if "mask" in params else 1
+        if hook == "rename":   # lo que había en el destino, si había algo; sin su nombre en el BTF, su sitio de siempre
+            if "new_dentry" in params:
+                out["rename_new"] = params.index("new_dentry")
+            else:
+                out["rename_new"] = RENAME_NEW_DEFAULT
+                out.setdefault("assumed", []).append("inode_rename.new_dentry")
         out["hooks"][hook] = tid
         out["arg"][hook] = params.index(name)
     if any(k not in out["hooks"] for k in REQUIRED):
@@ -125,6 +132,12 @@ def _filter(hook: str, off: dict) -> list:
         out += [b.ldx_dw(2, 6, arg), ("jeq_imm", 2, 0, "allow"),            # sin fichero: memoria anónima
                 b.ldx_dw(2, 6, 8 * off["mmap_prot"]), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
                 b.ldx_dw(2, 6, 8 * off["mmap_flags"]), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow")]
+    if hook == "rename":
+        # un renombre escribe en el fichero regular que mueve y en el que había en el destino, que sustituye
+        out += _regular_dentry(off, arg, "regular", "dst")
+        new = off.get("rename_new", RENAME_NEW_DEFAULT)
+        out += ["dst", *_regular_dentry(off, 8 * new, "regular", "allow"), "regular"]
+        return out
     # el inodo, y que sea un fichero regular (no un pipe, un socket o un terminal)
     out += [b.ldx_dw(2, 6, arg), ("jeq_imm", 2, 0, "allow")]
     kind = INODE_FROM[hook][1]
@@ -139,6 +152,13 @@ def _filter(hook: str, off: dict) -> list:
             ("jne_imm", 3, S_IFBLK, "allow"),      # un disco entero (un borrador o un cifrador de disco), también
             "regular"]
     return out
+
+
+def _regular_dentry(off: dict, at: int, yes: str, no: str) -> list:
+    """r6 = ctx: salta a `yes` si el dentry de ctx[at] tiene un fichero regular o un disco; si no, a `no`."""
+    return [b.ldx_dw(2, 6, at), ("jeq_imm", 2, 0, no), b.ldx_dw(2, 2, off["d_inode"]), ("jeq_imm", 2, 0, no),
+            ldx_h(3, 2, off["i_mode"]), b.and_imm(3, S_IFMT), ("jeq_imm", 3, S_IFREG, yes), ("jeq_imm", 3, S_IFBLK, yes),
+            ("ja", no)]
 
 
 def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_fd: int) -> bytes:
@@ -303,7 +323,7 @@ class Brake:
                     elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
                         os.close(self.links.pop(hook))
                 except Exception as err:  # noqa: BLE001 - se cuenta, y se intenta otra vez en la vuelta siguiente
-                    vitals.swallowed("kbrake.Brake._links_loop", err, always=True)
+                    vitals.counted("kbrake.Brake._links_loop", err)
 
     def _armed(self) -> None:
         """El contador del núcleo, solo cuando cambia; al quedarse sin nadie empieza la cuenta para soltar. Y la lista

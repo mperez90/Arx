@@ -233,17 +233,23 @@ def detectors_status() -> dict:
 
 
 # ── errores apartados (05-B R7) ──────────────────────────────────────────────
-def swallowed(where: str, error: BaseException, always: bool = False) -> None:
+def swallowed(where: str, error: BaseException) -> None:
     """Un `except Exception` que sigue sin decir nada lo anota aquí. Solo cuenta lo que no es del sistema: un OSError
     (un proceso que terminó, un fichero que se movió) es lo esperable al leer /proc o el disco; un TypeError, un
-    KeyError o un AttributeError es un error del código que, apartado, no se veía. `always`: también los del sistema,
-    donde no son lo esperable (el descriptor de un vigía). Sin cerrojo: se llama también desde manejadores de señal y en el camino
-    de cada evento del gate."""
-    if always or not isinstance(error, OSError):
-        _count(where, error)
+    KeyError o un AttributeError es un error del código que, apartado, no se veía. Sin cerrojo: se llama también desde
+    manejadores de señal y en el camino de cada evento del gate."""
+    if isinstance(error, OSError):
+        return
+    _count_silenced(where, error)
 
 
-def _count(where: str, error: BaseException) -> None:
+def counted(where: str, error: BaseException) -> None:
+    """0.1.2 (gatesign): como swallowed, también con un error del sistema que no debe pasar en silencio aunque se siga
+    (el conjunto fijado sin sitio, ENOSPC; poner a ceros una llave sustituida que falló)."""
+    _count_silenced(where, error)
+
+
+def _count_silenced(where: str, error: BaseException) -> None:
     try:
         rec = _silenced.get(where)
         if rec is None:
@@ -267,7 +273,7 @@ def keep(fn, *args, **kw) -> None:
             fn(*args, **kw)
             return
         except Exception as err:  # noqa: BLE001 - se cuenta con el nombre del hilo
-            _count(f"thread:{threading.current_thread().name}", err)
+            counted(f"thread:{threading.current_thread().name}", err)
         tries = 1 if time.monotonic() - began >= KEEP_HEALTHY_S else tries + 1
         time.sleep(KEEP_WAITS_S[min(tries, len(KEEP_WAITS_S)) - 1])
 
@@ -276,7 +282,7 @@ def thread_died(died) -> None:
     """`threading.excepthook`: un hilo terminó por un error que nadie cogió. Se cuenta con su nombre, además de la traza que ya
     salía en el diario."""
     if died.exc_type is not SystemExit:
-        _count(f"thread:{died.thread.name if died.thread else '?'}", died.exc_value or died.exc_type())
+        counted(f"thread:{died.thread.name if died.thread else '?'}", died.exc_value or died.exc_type())
     threading.__excepthook__(died)
 
 
@@ -684,6 +690,8 @@ def _bak_diff_text(diff: dict) -> str:
 
 # ── la memoria del propio proceso ───────────────────────
 CGROUP_ROOT = "/sys/fs/cgroup"
+ARX_SLICE = "arx.slice"          # S1: las unidades de Arx, en su propio slice de primer nivel
+LEGACY_SLICE = "system.slice"    # donde corre una unidad de Arx instalada antes, hasta que vuelve a arrancar
 # los topes del cgroup que se comparan con los de la unidad (revisión A3, R4) y su propiedad en systemd
 _CAP_FILES = {"high": "memory.high", "max": "memory.max", "swap_max": "memory.swap.max", "pids_max": "pids.max"}
 _CAP_PROPS = {"high": "MemoryHigh", "max": "MemoryMax", "swap_max": "MemorySwapMax", "pids_max": "TasksMax"}
@@ -1013,7 +1021,9 @@ def check_caps(m: dict, unit_caps=None, slice_caps=None) -> dict:
     m = _check_own_caps(m, unit_caps)
     m = _check_caps_above(m, slice_caps)
     _check_factory_caps(m)
-    who = effective_slice_writer() if m.get("above") is not None else None
+    # lo que escribe kubelet es de system.slice: solo cuenta mientras el guardián aún corre ahí
+    legacy = LEGACY_SLICE in str(m.get("cgroup") or "").split("/")
+    who = effective_slice_writer() if m.get("above") is not None and legacy else None
     if not who:
         _slice_writer["told"] = None   # se fue: si vuelve a aparecer, se vuelve a decir
     elif _slice_writer["told"] != who:   # aparece un escritor que exime topes de los slices: alto, y por qué
@@ -1330,7 +1340,7 @@ def _check_caps_above(m: dict, slice_caps=None) -> dict:
             if not _lower(cur, known.get(key), key):
                 continue
             name = f"{unit}/{_CAP_FILES[key]}"
-            writer = effective_slice_writer() if key in SLICE_WRITER_KEYS else None
+            writer = effective_slice_writer() if key in SLICE_WRITER_KEYS and unit == LEGACY_SLICE else None
             if writer:   # lo escribe kubelet (cgroupfs) fuera de systemd: se dice, sin
                 # reponer ni pelear con él; memory.high y memory.swap.max no los escribe: esos, como siempre
                 tag = ("writer", name, cur)
@@ -1532,12 +1542,14 @@ def memory_status() -> dict:
     with _lock:
         m = dict(_mem.get("reading") or {})
         level, reason, held = _mem["level"], _mem["reason"], _mem.get("held")
-    m.pop("cgroup", None)
+    # lo que kubelet escribe es de system.slice: solo le llega al guardián que aún corre ahí (instalado antes de su
+    # slice propio y sin volver a arrancar)
+    legacy = LEGACY_SLICE in str(m.pop("cgroup", None) or "").split("/")
     hist = _history()
     last = max((float(e.get("wall") or 0) for e in hist), default=0.0)
     return {**m, "cap": memory_limit(m), "level": level, "reason": reason, "held": held,
             "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status(),
-            "slice_writer": effective_slice_writer()}
+            "slice_writer": effective_slice_writer() if legacy else None}
 
 
 def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
@@ -1580,7 +1592,7 @@ def with_live_memory(v: dict | None, unit: str = "arx.service") -> dict:
 def unit_memory(unit: str = "arx.service") -> dict | None:
     """La memoria de una unidad de Arx leída en vivo de su cgroup (para `arx status` y `arx doctor`: no depende de que
     el guardián, quizá ahogado, haya podido escribir watch.json)."""
-    for cg in (f"{CGROUP_ROOT}/system.slice/{unit}",):
+    for cg in (f"{CGROUP_ROOT}/{ARX_SLICE}/{unit}", f"{CGROUP_ROOT}/{LEGACY_SLICE}/{unit}"):
         if os.path.isdir(cg):
             return own_memory(cg)
     return None

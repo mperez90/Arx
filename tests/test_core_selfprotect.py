@@ -316,6 +316,7 @@ class SelfProtectionTests(unittest.TestCase):
                             ("REVIVE_UNIT_PATH", os.path.join(self.d, "arx-revive.service")),
                             ("REVIVE_TIMER_PATH", os.path.join(self.d, "arx-revive.timer")),
                             ("MAINTENANCE_SLICE_PATH", os.path.join(self.d, "arx-maintenance.slice")),
+                            ("SLICE_PATH", os.path.join(self.d, "arx.slice")),
                             ("PLANNED_STOP", os.path.join(self.d, "planned-stop"))]:
             p = mock.patch.object(service, name, value)
             p.start()

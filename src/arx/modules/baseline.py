@@ -74,7 +74,8 @@ def _arx_own(cgroup_text: str | None) -> bool:
 
 
 def _service_cgroup(cgroup_text: str | None) -> bool:
-    """¿Es ese /proc/<pid>/cgroup el del servicio del guardián (system.slice/arx.service)?"""
+    """¿Es ese /proc/<pid>/cgroup el del servicio del guardián (arx.slice/arx.service; system.slice/arx.service si aún
+    corre ahí, instalado antes de su slice propio)?"""
     line = next((ln for ln in textlines((cgroup_text or "")) if ln.startswith("0::")), None)
     if line is None:
         return False
@@ -82,7 +83,7 @@ def _service_cgroup(cgroup_text: str | None) -> bool:
     cg, own = line[3:].strip().strip("/"), containers.own_root()
     if own and cg.startswith(own + "/"):
         cg = cg[len(own) + 1:]
-    return cg == "system.slice/arx.service" or cg.startswith("system.slice/arx.service/")
+    return any(cg == f"{s}/arx.service" or cg.startswith(f"{s}/arx.service/") for s in ("arx.slice", "system.slice"))
 
 
 def _launched_by_arx(pid: int) -> bool:

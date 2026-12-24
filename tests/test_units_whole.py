@@ -24,7 +24,7 @@ from arx.modules import dnsearly, gate, guard, response, safepath, selfprotect, 
 EXE = "/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz"
 MAIN = {"UNIT_PATH": "arx.service", "EARLY_UNIT_PATH": "arx-firewall.service", "DOWN_UNIT_PATH": "arx-down.service",
         "REVIVE_UNIT_PATH": "arx-revive.service", "REVIVE_TIMER_PATH": "arx-revive.timer",
-        "MAINTENANCE_SLICE_PATH": "arx-maintenance.slice", "AUTO_SERVICE_PATH": "arx-learn.service",
+        "SLICE_PATH": "arx.slice", "MAINTENANCE_SLICE_PATH": "arx-maintenance.slice", "AUTO_SERVICE_PATH": "arx-learn.service",
         "AUTO_TIMER_PATH": "arx-learn.timer"}
 
 
@@ -52,7 +52,7 @@ class Units(unittest.TestCase):
             self.addCleanup(p.__exit__, None, None, None)
         self.addCleanup(config._note_written)
         self.enforce = True
-        self.texts = {**service._unit_texts(EXE, True), service.MAINTENANCE_SLICE_PATH: service.maintenance_slice_text()}
+        self.texts = {**service._slice_texts(), **service._unit_texts(EXE, True)}
         self.assertEqual(service.place_units(self.texts), (list(self.texts), []))
 
     def systemctl(self, *a, **kw):
@@ -191,11 +191,30 @@ class Mended(Units):
                 with mock.patch.object(guard, "mode_seen", lambda mode=mode: mode):
                     self.assertEqual(service.mend_units(), [service.UNIT_PATH])
                 self.assertEqual("guard --enforce" in self.read(service.UNIT_PATH).decode(), mode)
+        self.cut(service.UNIT_PATH, self.texts[service.UNIT_PATH].index(" guard --enforce") + len(" guard"))   # no dice el modo
+        with mock.patch.object(guard, "mode_seen", lambda: True):
+            self.assertEqual(service.mend_units(), [service.UNIT_PATH])
+        self.assertIn("guard --enforce", self.read(service.UNIT_PATH).decode())
         self.cut(service.UNIT_PATH)      # sin haber corrido nunca: el que se pidió al instalar
         config.write_json(service._pending_path(), {"enforce": True})
         with mock.patch.object(guard, "mode_seen", lambda: None):
             service.mend_units()
         self.assertIn("guard --enforce", self.read(service.UNIT_PATH).decode())
+        service._pending_path().unlink()
+        for left, mode in ((" guard", False), (" guard --enforce\n", True)):      # ni eso: el que se lea en lo que queda
+            self.cut(service.UNIT_PATH, self.texts[service.UNIT_PATH].index(" guard --enforce") + len(left))
+            with mock.patch.object(guard, "mode_seen", lambda: None):
+                service.mend_units()
+            self.assertEqual("guard --enforce" in self.read(service.UNIT_PATH).decode(), mode)
+            self.assertEqual(service.place_units(self.texts)[1], [])
+
+    def test_how_arx_is_started_is_read_from_a_unit_of_its_own(self):
+        with open(gate.UNIT_PATH, "w") as f:
+            f.write(self.texts[gate.UNIT_PATH].replace(EXE, "/opt/otro"))
+        self.cut(service.UNIT_PATH)
+        with mock.patch.object(service, "_default_exec", lambda: "/opt/desde/aqui"), mock.patch.object(guard, "mode_seen", lambda: True):
+            self.assertEqual(service.mend_units(), [service.UNIT_PATH])
+        self.assertEqual(self.read(service.UNIT_PATH).decode(), self.texts[service.UNIT_PATH])
 
     def test_all_of_them_at_once(self):
         for path in self.texts:
@@ -217,6 +236,18 @@ class Mended(Units):
         os.unlink(service.DOWN_UNIT_PATH)        # quitada: no está cortada (lo dice self_check)
         self.assertEqual(service.mend_units(), [])
         self.assertFalse(os.path.exists(service.DOWN_UNIT_PATH))
+
+    def test_the_others_are_mended_even_if_the_guard_s_is_something_else(self):
+        for exec_start in ("/bin/true", "/opt/otro guard --enforce"):
+            other = f"[Service]\nExecStart={exec_start}\n".encode()
+            with open(service.UNIT_PATH, "wb") as f:
+                f.write(other)
+            self.cut(gate.UNIT_PATH)
+            self.assertEqual(gate._main_exec(), EXE)      # lo que dice una unidad que Arx no selló no cuenta
+            self.assertEqual(service.mend_units(), [gate.UNIT_PATH])
+            self.assertEqual(self.read(gate.UNIT_PATH).decode(), self.texts[gate.UNIT_PATH])
+            self.assertEqual(self.read(service.UNIT_PATH), other)
+            self.assertEqual(list(service._units_to_refresh(service.sealed_units())), [])
 
     def test_what_arx_did_not_seal_is_not_touched(self):
         sealed = self.seals()

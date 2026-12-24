@@ -283,7 +283,7 @@ def _read(path: str, limit: int = 8192) -> str:
 
 # El propio Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE, que
 # el gate no importa para no cargar el módulo de respuesta).
-_OWN_CG = re.compile(r"^(?:system\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
+_OWN_CG = re.compile(r"^(?:(?:arx|system)\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
 # Una sesión de alguien (su login o un systemd-run): su cgroup entero se frena con el proceso (un cifrador que lanza un
 # proceso por fichero); un servicio no (pararía a todos sus clientes)
 _SESSION_CG = re.compile(r"/(?:session-\d+|run-[A-Za-z0-9_.-]+)\.scope$")
@@ -2059,7 +2059,7 @@ class Gate:
             except OSError as err:
                 data = b""
                 if err.errno not in (errno.EAGAIN, errno.EINTR):   # se cuenta, y no se le pregunta otra vez enseguida
-                    vitals.swallowed("gate.Gate.loop_once", err, always=True)
+                    vitals.counted("gate.Gate.loop_once", err)
                     self.bait_error, self.bait_again = err, time.monotonic() + BAIT_AGAIN_S
             for mask, efd, pid in parse(data):
                 if efd < 0:
@@ -2495,7 +2495,8 @@ def _save_status(g: Gate) -> None:
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
-           vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
+           vitals.silenced_status(0)["total"].bit_length(),   # 05-B R7: al doblarse lo apartado, no en cada uno
+           _limit_files.get("why"))
     if getattr(g, "_saved_sig", None) == sig:
         return
     def fill(st: dict) -> None:
@@ -2512,8 +2513,11 @@ def _save_status(g: Gate) -> None:
                         # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
                         "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None),
                         "beat_why": getattr(g, "bpf_beat_why", None)},
+            # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups, los topes no se reponen
+            "limits": {"why": _limit_files.get("why")},
             "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
+                      "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
                       "denied": getattr(g, "brake_denied", 0)},
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
@@ -2628,31 +2632,82 @@ GATE_OOM_SCORE = -1000
 GATE_LIMITS = {"memory.max": GATE_MEMORY_MAX, "memory.high": None, "memory.swap.max": None, "pids.max": GATE_TASKS_MAX}
 
 
-def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgroup_root: str = "/sys/fs/cgroup",
-                    proc: str = "/proc/self") -> list[str]:
-    """Los topes del cgroup de este proceso y su puntuación para el OOM, como los declara su unidad (los del gate, si no
-    se dicen otros; None: sin tope): lo que esté por debajo (un set-property, un drop-in) se vuelve a escribir. Lo que
-    repuso: ["memory.high=8388608", "oom_score_adj=500"…]."""
-    limits = GATE_LIMITS if limits is None else limits
-    out = []
+# H1 de rev-clase7: la copia de escritura del árbol de cgroups (cgroupfs.LimitFiles), abierta una vez al arrancar: solo
+# la usan HeldSliceLimits y keep_own_limits, y solo para los topes del gate y del slice de Arx. La unidad del gate no
+# lleva ReadWritePaths= de cgroups: en su espacio de montajes no hay nada montado debajo de /sys/fs/cgroup
+_limit_files: dict = {"files": None, "why": None}
+
+
+def _own_cgroup_rel(proc: str = "/proc/self") -> str | None:
     try:
         with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
             rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
     except OSError:
-        rel = None
+        return None
+    return rel.strip("/") or None if rel else None
+
+
+def open_limit_files() -> None:
+    """Al arrancar el gate, una vez: la copia de escritura de los topes de su cgroup y del slice de Arx. Sin ella (sin
+    open_tree o mount_setattr en el núcleo, o fuera de su unidad) esos topes no se reponen, y lo dice su estado
+    (`limits`, que muestra arx doctor)."""
+    from arx import cgroupfs
+    from arx.modules import selfprotect
+    if _limit_files["files"] is not None:
+        return
+    rel = _own_cgroup_rel()
+    if not rel or not selfprotect.in_unit_cgroup("/" + rel, "arx-gate.service"):
+        _limit_files["why"] = "not in its own unit's cgroup (cgroup v2)"
+        return
+    dirs = [rel]
+    slice_rel = os.path.relpath(selfprotect.CGROUP, selfprotect.CGROUP_ROOT)
+    if rel.rpartition("/")[0] == slice_rel:
+        dirs.append(slice_rel)
+    why = None
+    for path in (selfprotect.CGROUP_ROOT, os.path.join(selfprotect.CGROUP_ROOT, "unified")):
+        try:
+            _limit_files.update(files=cgroupfs.LimitFiles(path, dirs), why=None)
+            return
+        except OSError as e:
+            why = why or f"{type(e).__name__}: {e.strerror or e}"[:160]
+    _limit_files.update(files=None, why=why)
+
+
+def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgroup_root: str = "/sys/fs/cgroup",
+                    proc: str = "/proc/self", files=None) -> list[str]:
+    """Los topes del cgroup de este proceso y su puntuación para el OOM, como los declara su unidad (los del gate, si no
+    se dicen otros; None: sin tope): lo que esté por debajo (un set-property, un drop-in) se vuelve a escribir. Lo que
+    repuso: ["memory.high=8388608", "oom_score_adj=500"…]. Con `files` (el gate: su LimitFiles), de ahí y no de la
+    ruta."""
+    limits = GATE_LIMITS if limits is None else limits
+    out = []
+    rel = _own_cgroup_rel(proc)
     if rel:
+        def opened(name: str, flags: int) -> int:
+            if files is not None:
+                return files.open(rel, name, flags)
+            return os.open(os.path.join(cgroup_root, rel, name), flags | os.O_CLOEXEC)
+
         for name, want in limits.items():
-            path = os.path.join(cgroup_root, rel.lstrip("/"), name)
             try:
-                with open(path, encoding="ascii", errors="replace", newline="\n") as f:
-                    cur = f.read().strip()
+                fd = opened(name, os.O_RDWR)
             except OSError:
                 continue
+            try:
+                cur = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
             have = float("inf") if cur == "max" else (int(cur) if cur.isdigit() else None)
             if have is None or have >= (float("inf") if want is None else want):
                 continue
             try:
-                kernel_set(path, "max" if want is None else want)
+                fd = opened(name, os.O_WRONLY | os.O_TRUNC)
+                try:
+                    os.write(fd, b"max" if want is None else str(want).encode())
+                finally:
+                    os.close(fd)
                 out.append(f"{name}={cur}")
             except OSError:
                 continue
@@ -2668,61 +2723,58 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
 
 
 class HeldSliceLimits:
-    """Los topes de los cgroups de encima (memory.high, memory.max, pids.max), con sus ficheros abiertos de antemano:
-    mirarlos y reponerlos no abre nada ni apenas pide memoria (con un memory.high rebajado encima, cada página nueva
-    le cuesta al gate un frenazo del núcleo)."""
+    """Los topes del slice de Arx (memory.high, memory.max, memory.swap.max, pids.max), con sus ficheros abiertos de
+    antemano: mirarlos y reponerlos no abre nada ni apenas pide memoria (con un memory.high rebajado encima, cada
+    página nueva le cuesta al gate un frenazo del núcleo). S1: el slice de Arx no tiene topes (los de cada unidad
+    bastan): uno puesto desde fuera vuelve a «max»."""
 
-    NAMES = ("memory.high", "memory.max", "pids.max")
-    REFRESH_S = 60.0
+    NAMES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
 
-    def __init__(self, root: str | None = None):
+    def __init__(self, root: str | None = None, files=None):
+        """`files`: la copia de escritura del gate (LimitFiles); `root`, un árbol de prueba (por la ruta)."""
         from arx.modules import selfprotect
         self.fds: dict = {}
-        # lo que pide abrir ficheros o recorrer /proc (lo que necesita Arx, si kubelet escribe los topes, si este
-        # proceso está en su unidad) se calcula aparte, después de reponer: nunca antes de escribir
-        self.floor: dict = {}
-        self.skip: set = set()
+        # si este proceso está en su unidad (recorre /proc) se calcula aparte, después de reponer: nunca antes de
+        # escribir
         self.in_unit: bool | None = None
-        self.at = float("-inf")
-        for d in selfprotect._slices_above(root or selfprotect.CGROUP):
+        if files is not None:
+            rel = os.path.relpath(selfprotect.CGROUP, selfprotect.CGROUP_ROOT)
+            for name in self.NAMES:
+                try:
+                    self.fds[(os.path.basename(rel), name)] = files.open(rel, name)
+                except OSError:
+                    continue
+            return
+        if root is None:
+            return
+        for d in selfprotect._slices_above(root)[:1]:   # el de Arx; encima, la raíz
             for name in self.NAMES:
                 try:
                     self.fds[(os.path.basename(d), name)] = os.open(os.path.join(d, name), os.O_RDWR | os.O_CLOEXEC)
                 except OSError:
                     continue
 
-    def keep(self, floor: dict, skip=()) -> list[str]:
+    def keep(self) -> list[str]:
         out = []
         for (slice_, name), fd in self.fds.items():
-            want = floor.get(name)
-            if not want or name in skip:
-                continue
             try:
                 cur = os.pread(fd, 32, 0).strip()
             except OSError:
                 continue
-            if cur == b"max" or not cur.isdigit() or int(cur) >= want:
+            if cur in (b"", b"max"):
                 continue
             try:
-                os.pwrite(fd, str(want).encode(), 0)
+                os.pwrite(fd, b"max", 0)
             except OSError:
                 continue
-            out.append(f"{slice_}/{name}={cur.decode()}")
+            out.append(f"{slice_}/{name}={cur.decode(errors='replace')}")
         return out
 
-    def refresh(self, accepted: dict, now: float | None = None) -> None:
-        """Lo caro, como mucho cada REFRESH_S (o cuando cambian los topes aceptados)."""
+    def refresh(self) -> None:
+        """Lo que pide recorrer /proc (si este proceso está en su unidad), una vez."""
         from arx.modules import selfprotect
-        now = time.monotonic() if now is None else now
-        key = json.dumps(accepted, sort_keys=True, default=str)
         if self.in_unit is None:
-            self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
-        if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
-            return
-        floor = selfprotect.arx_floor(accepted)
-        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
-        # la marca, después de calcular: un fallo no deja el suelo vacío hasta la vuelta de dentro de un minuto
-        self.floor, self.skip, self._key, self.at = floor, skip, key, now
+            self.in_unit = selfprotect.in_unit_cgroup(selfprotect._proc_cgroup(os.getpid()), "arx-gate.service")
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -2732,24 +2784,27 @@ class HeldSliceLimits:
 
 
 def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
-    """Con la autoprotección puesta y sin ventana abierta: los topes del slice de encima (lo primero: con los ficheros
-    ya abiertos, `held`) y los topes y el OOM que declara su unidad (keep_own_limits), y lo repuesto, a sus avisos."""
+    """Con la autoprotección puesta y sin ventana abierta: los topes del slice de Arx (lo primero: con los ficheros ya
+    abiertos, `held`) y los topes y el OOM que declara su unidad (keep_own_limits), y lo repuesto, a sus avisos."""
     from arx.modules import selfprotect
     if not selfprotect.settings(getattr(keeper, "cfg", None))["enabled"] or \
             getattr(keeper, "unlocked_until", 0.0) > time.time():
         return []
     accepted = (getattr(keeper, "auth", None) or {}).get("unit_limits") or {}
     if held is not None:
-        # lo primero, sin abrir nada: con lo calculado en la vuelta anterior
-        above = held.keep(held.floor, held.skip) if held.in_unit else []
-        held.refresh(accepted)
+        # lo primero, sin abrir nada
+        above = held.keep() if held.in_unit else []
+        held.refresh()
         if not held.in_unit:
             return []
     else:
-        if selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+        if not selfprotect.in_unit_cgroup(selfprotect._proc_cgroup(os.getpid()), "arx-gate.service"):
             return []
-        above = selfprotect.keep_slices(_floor(accepted), control_roots=())[1]
-    restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")))
+        above = selfprotect.keep_slices()
+    files = _limit_files["files"]
+    # sin su copia de escritura no repone sus topes (lo dice su estado: `limits`); su OOM, sí
+    restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")),
+                               files=files) if files is not None else keep_own_limits({})
     if restored or above:
         with keeper.lock:
             if restored:
@@ -2759,21 +2814,6 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
     return restored + above
 
 
-_floors: dict = {"at": float("-inf"), "key": None, "floor": {}}
-FLOOR_EVERY_S = 60.0
-
-
-def _floor(accepted: dict) -> dict:
-    """Lo que necesitan las unidades de Arx en los cgroups de encima (selfprotect.arx_floor), calculado como mucho cada
-    FLOOR_EVERY_S o cuando cambian los topes aceptados."""
-    from arx.modules import selfprotect
-    key = json.dumps(accepted, sort_keys=True, default=str)
-    now = time.monotonic()
-    if _floors["key"] != key or not 0 <= now - _floors["at"] < FLOOR_EVERY_S:
-        _floors.update(at=now, key=key, floor=selfprotect.arx_floor(accepted))
-    return _floors["floor"]
-
-
 LIMITS_EVERY_S = 0.5   # cada cuánto mira el gate sus topes y su OOM (un hilo propio: su bucle puede ir frenado)
 
 
@@ -2781,9 +2821,9 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     """El hilo que mantiene los topes y el OOM de su unidad (arx-gate-limits), aparte del bucle: con un memory.high
     rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
     def loop():
-        held = HeldSliceLimits()
+        held = HeldSliceLimits(files=_limit_files["files"])
         with contextlib.suppress(Exception):
-            held.refresh((getattr(keeper, "auth", None) or {}).get("unit_limits") or {})
+            held.refresh()
         try:
             while not stop.wait(LIMITS_EVERY_S):
                 try:
@@ -2802,8 +2842,8 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
 
 def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self") -> int | None:
     """Cuántas veces ha frenado el núcleo a este proceso por topes de memoria: memory.events (high y max) de su cgroup
-    y de cada uno de encima (el frenado lo paga el proceso, pero lo cuenta el cgroup que tiene el tope: un
-    set-property sobre system.slice frena al gate desde arriba). None si no se sabe."""
+    y de cada uno de encima (el frenado lo paga el proceso, pero lo cuenta el cgroup que tiene el tope: uno en el
+    slice de encima frena al gate desde arriba). None si no se sabe."""
     try:
         with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
             rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
@@ -2996,11 +3036,15 @@ def _verifier_only(cfg: dict | None) -> int:
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
+    from arx.modules import gatesign
+    keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
+        keeper.signer.close()
         keeper.abandon()
         return _gate_taken(keeper.taken_by)
     keeper.start_follow()
     keeper.sync()
+    keeper.signer.note_held()
     limits_stop = threading.Event()
     _limits_watch(keeper, limits_stop)
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
@@ -3057,7 +3101,7 @@ def _look_threads() -> None:
             return
         _append_events([{"at": row["at"], "action": "gate_gave_up", "thread": name, "error": turns.status().get(name, {}).get("error")}])
     except (OSError, TypeError, ValueError) as err:
-        vitals.swallowed("gate._look_threads", err, always=True)
+        vitals.counted("gate._look_threads", err)
         return
     _giving_up["done"] = True
     print(tr("⚠ gate: the thread \"{name}\" does nothing useful and did not come back: starting the gate again", name=name),
@@ -3101,7 +3145,7 @@ def _watchdog(g, writer) -> None:
             try:
                 job()
             except Exception as err:  # noqa: BLE001
-                vitals.swallowed("gate._watchdog", err, always=True)
+                vitals.counted("gate._watchdog", err)
                 turns.failed("watchdog", err)
                 good = False
         if good:
@@ -3347,6 +3391,7 @@ def run_service(cfg: dict | None = None) -> int:
     other = selfprotect.other_gate()
     if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo
         return _gate_taken(other)
+    open_limit_files()          # H1 de rev-clase7: la copia de escritura de sus topes, una vez y antes de nada más
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,
     # nada se escribe en ellos por ningún camino): config.enforce_rest
@@ -3361,11 +3406,10 @@ def run_service(cfg: dict | None = None) -> int:
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
             and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
-        if keeps_verifier():
-            return _verifier_only(cfg)
+        # 0.1.2 (gatesign): aunque lo demás esté apagado, el gate sigue: tiene las llaves que firman lo que Arx dice
+        # de sí mismo (los latidos al testigo, el registro sellado, la red de Arx)
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     _barriers()
     g = Gate(cfg, mode)
@@ -3383,10 +3427,7 @@ def run_service(cfg: dict | None = None) -> int:
                 print(tr("⚠ gate: its state could not be written (another Arx process holds it)"), flush=True)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
-        if keeps_verifier():
-            return _verifier_only(cfg)
-        _sd_notify("READY=1")
-        return 0
+        return _verifier_only(cfg)      # 0.1.2 (gatesign): las llaves que firman siguen con el gate
     keeper = None
     writer = _Writer(g)
     reload_trouble = _Trouble()
@@ -3399,6 +3440,8 @@ def run_service(cfg: dict | None = None) -> int:
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
+        from arx.modules import gatesign
+        keeper.signer = gatesign.Signer(keeper, starting=True)   # 0.1.2: las llaves que firman (tras el primer repaso)
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
@@ -3418,11 +3461,13 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.authored = g.authorship.lookup
         if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
             other, g.keeper = keeper.taken_by, None
+            keeper.signer.close()
             keeper.abandon()
             keeper = None          # lo suyo no se cierra al salir: el estado y el conjunto son del otro gate
             return _gate_taken(other)
         keeper.start_follow()
         keeper.sync()
+        keeper.signer.note_held()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
         _begin_week(g)
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
@@ -3981,6 +4026,8 @@ After=var.mount var-lib.mount var-lib-arx.mount var-log.mount var-log-arx.mount
 [Service]
 Type=notify
 NotifyAccess=main
+# In Arx's own slice: what is done to system.slice does not reach it.
+Slice=arx.slice
 ExecStart={exec_start} gate run
 # Nothing from the manager's environment loads code into the gate (systemctl set-environment LD_PRELOAD=…).
 UnsetEnvironment={_unset_env()}
@@ -4008,11 +4055,9 @@ OOMScoreAdjust={GATE_OOM_SCORE}
 MemoryMin=32M
 MemoryMax={GATE_MEMORY_MAX_TEXT}
 TasksMax={GATE_TASKS_MAX}
-# The limits of its own cgroup, and those of the slice above that limit Arx too, kept: lowered from outside
-# (set-property, a drop-in), it puts back what Arx needs each round and says so.
-ReadWritePaths=-/sys/fs/cgroup/system.slice/arx-gate.service
-ReadWritePaths=-/sys/fs/cgroup/system.slice/memory.high -/sys/fs/cgroup/system.slice/memory.max
-ReadWritePaths=-/sys/fs/cgroup/system.slice/pids.max
+# The limits of its own cgroup, and those of Arx's slice, kept: lowered from outside (set-property, a drop-in), it puts
+# back what Arx needs each round and says so. It writes them through its own copy of the cgroup tree, taken once at
+# start (open_tree, mount_setattr): nothing is mounted under /sys/fs/cgroup in its mount namespace.
 # It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
 # that a restart or an update of the gate leaves no gap, and the guard of the accounts' code secrets, which stays in the
 # kernel when the gate stops. What ProtectKernelTunables=true does, written out: with it, /sys stays read-only even under
@@ -4050,6 +4095,11 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
+# The newer mount calls it never makes are refused: fsopen, fsconfig, fsmount, fspick, move_mount and pivot_root. It
+# keeps mount and umount2 (it uses them in its own mount namespace) and open_tree and mount_setattr (its copy of the
+# cgroup tree).
+SystemCallFilter=~fsopen fsconfig fsmount fspick move_mount pivot_root
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE CAP_SYS_RESOURCE
 # Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
 LimitCORE=0
@@ -4083,12 +4133,8 @@ def install_unit(exec_start: str | None = None) -> bool:
 def _main_exec() -> str | None:
     """El mismo ejecutable que el servicio principal (paquete: /usr/bin/env python3 /usr/lib/arx/arx.pyz)."""
     from arx.modules import service
-    try:
-        with open(service.UNIT_PATH, newline="\n") as f:
-            m = service._EXEC_RE.search(f.read())
-    except OSError:
-        return None
-    return service.isolated(m.group(1)) if m else None
+    command = service._own_command(service.sealed_units())
+    return command[0] if command else None
 
 
 def systemctl(*args: str) -> bool:
@@ -4295,6 +4341,62 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             from arx.modules import kcover, kshield
             f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
             groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_budget_sealed":   # lo aprendido de los árboles valiosos, al registro encadenado
+            from arx.modules import response, vbudget
+            state = e.get("state") if isinstance(e.get("state"), dict) else {}
+            if state and e.get("root") == vbudget.root(vbudget._clean(state)):
+                response.record({"kind": vbudget.KIND, "sev": "info", "state": vbudget._clean(state),
+                                 "root": e.get("root"), "fp_key": vbudget.KIND,
+                                 "detail": tr("valuable trees' budgets sealed: {n} tree(s)",
+                                              n=len(state.get("trees") or {}))})
+            continue
+        if action == "valuable_resumed":   # el gate reanudó lo que el freno había detenido: su aviso ya salió
+            continue
+        if action == "valuable_tree_released":   # la carpeta de antes de un árbol, soltada por la orden de una cuenta
+            from arx.modules import kshield
+            f = kshield.valuable_released_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_learning_peak":
+            from arx.modules import kshield
+            f = kshield.valuable_learning_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_budget_fixed":
+            from arx.modules import kshield
+            f = kshield.valuable_fixed_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_window_used":
+            from arx.modules import kshield
+            f = kshield.valuable_window_used_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_stopped":   # detenido por escribir por memoria pasado el presupuesto
+            from arx.modules import kcover, kshield
+            f = kshield.valuable_stopped_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_tree_moved":   # la ruta de un árbol valioso ya no lleva a su carpeta
+            from arx.modules import kshield
+            f = kshield.valuable_tree_moved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_tree_unresolved":   # una carpeta de antes, en btrfs y sin su subvolumen: no se carga
+            from arx.modules import kshield
+            f = kshield.valuable_unresolved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_btrfs_blind":   # sin el BTF de btrfs: el freno no distingue los subvolúmenes
+            from arx.modules import kshield
+            f = kshield.valuable_btrfs_blind_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_dir":     # un directorio que no salió de un árbol valioso, o salió con una ventana
+            from arx.modules import kshield
+            for f in kshield.valuable_dir_findings(e):
+                groups[(f["fp_key"],)] = f
             continue
         if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
             from arx.modules import baseline, kshield

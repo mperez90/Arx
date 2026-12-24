@@ -32,8 +32,10 @@ APPROVED = {
     "console/auth:Auth._locked": LOCK, "modules/doctor:_dpkg_busy": LOCK, "modules/response/decide:_reserve_fp": LOCK,
     "modules/witness_server:_flock": LOCK,
     # el registro y sus llaves
-    "modules/logchain:_write_key": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
-    "modules/logchain:_write_sign": "como la llave del registro",
+    "modules/logchain:_key_file_open": "la llave del registro, en su sitio: avanza y la anterior no debe quedar en ningún bloque",
+    "modules/logchain:_key_file_new": "abre la llave que sustituye para borrarla después; la nueva la pone keyfiles.Apart",
+    "modules/keyfiles:Apart.__enter__": "una llave que el núcleo guarda desde que está vacía: O_EXCL, y quien la usa la sincroniza",
+    "modules/gatesign:_drop_orphans": "una llave a medias de antes: se pone a ceros y se borra",
     "modules/logchain:append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
     "modules/logchain:_rotate": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/logchain:_compact_one": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",

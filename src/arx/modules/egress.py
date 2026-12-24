@@ -29,7 +29,7 @@ _USER_MANAGER = re.compile(r"^user@(\d+)\.service$")
 _SERVICE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # las unidades de un solo uso de systemd-run llevan un número en el nombre: para lo aprendido son la misma
 _ONE_OFF = re.compile(r"^run-(?:[ur][0-9a-f]+|p\d+-i\d+)\.service$")
-OWN_UNITS = frozenset({"system.slice/arx.service", "system.slice/arx-gate.service", "system.slice/arx-dnsearly.service"})
+OWN_UNITS = frozenset({"arx.service", "arx-gate.service", "arx-dnsearly.service"})
 
 
 class Place(NamedTuple):
@@ -72,8 +72,13 @@ def stable(unit: str) -> str:
 
 
 def own(path: str | None) -> bool:
-    """¿Es de Arx? Sus conexiones (sus canales, el relevo) las conoce él."""
-    return place(path).path in OWN_UNITS
+    """¿Es de Arx? Sus conexiones (sus canales, el relevo) las conoce él. En su slice, o en system.slice mientras systemd tenga
+    ahí la unidad (instalada antes de tener el suyo)."""
+    p = place(path)
+    if p.unit not in OWN_UNITS:
+        return False
+    from arx.modules import selfprotect
+    return selfprotect.in_unit_cgroup("/" + p.path, p.unit)
 
 
 # ── ¿se puede decir que nadie resolvió esa dirección? ────────────────────────

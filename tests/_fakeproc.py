@@ -6,16 +6,25 @@ PATH de hostedtoolcache, un servicio del runner) y la prueba fallaba de vez en c
 no sea este proceso, uno de sus hilos, uno de sus descendientes o el 1 no existe (ENOENT), como en macOS o con el pid
 libre. Lo que una prueba quiera ver de un pid fingido lo sigue poniendo con sus dobles (que van por encima de esto).
 Lo encontró un barrido de la suite que apunta cada acceso a /proc/<n> (DevelopDocs, revisión de tmpleak, tmpleak3).
+
+Lo que esto no puede ocultar es el propio proceso: en un contenedor (test-el) los pids empiezan en 1 y, a mitad de la
+suite, la prueba misma puede ser el 7000 que otra inventa. Entonces el producto la trata como lo que es, Arx (no se para
+a sí mismo), y la prueba ve otra cosa de la que espera (release 4faf0432, rocky9: `KeyError: 'stopped'`). Si uno de los
+pids que escribe la prueba es este proceso o uno de sus hilos, la prueba se salta y dice por qué: en otra ejecución corre.
 """
+import ast
 import builtins
 import errno
+import inspect
 import io
 import os
 import re
+import textwrap
 from unittest import mock
 
 _PROC = re.compile(r"^/proc/(\d+)(?:/|$)")
 _REAL = {name: getattr(os, name) for name in ("open", "stat", "lstat", "readlink", "listdir", "scandir", "access")}
+_REAL_PID = os.getpid
 
 
 def _pid_of(path) -> int | None:
@@ -49,7 +58,7 @@ def _ppid(pid: int) -> int | None:
 def _ours(pid: int) -> bool:
     """¿Es de verdad de esta prueba? Este proceso, uno de sus hilos, un descendiente suyo (lo que la prueba lanzó), o
     el 1 (siempre init: lo que de él se lea es de la máquina, no de otro proceso que reutilice un pid)."""
-    me = os.getpid()
+    me = _REAL_PID()   # el de verdad: una prueba que finge ser otro pid (os.getpid) no hace visible a nadie de fuera
     if pid in (me, 1):
         return True
     try:
@@ -88,10 +97,40 @@ def _wrap(name, real):
     return w
 
 
+def _own_ids() -> set[int]:
+    """Este proceso y sus hilos (en Linux, cada hilo tiene su número en el mismo espacio que los pids)."""
+    ids = {os.getpid()}
+    try:
+        ids |= {int(t) for t in _REAL["listdir"]("/proc/self/task") if t.isdigit()}
+    except OSError:
+        pass
+    return ids
+
+
+def _written_ints(test) -> set[int]:
+    """Los enteros que escriben la prueba y el setUp de su clase: entre ellos, sus pids inventados."""
+    out: set[int] = set()
+    for fn in (getattr(test, getattr(test, "_testMethodName", ""), None), getattr(type(test), "setUp", None)):
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        except (OSError, TypeError, SyntaxError):
+            continue
+        out |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and type(n.value) is int and n.value > 1}
+    return out
+
+
+def collision(test) -> set[int]:
+    """Los pids inventados de la prueba que son, en esta ejecución, el propio proceso o uno de sus hilos."""
+    return _own_ids() & _written_ints(test)
+
+
 def isolate(test) -> None:
     """Para esta prueba (se quita sola al acabar). Envuelve lo que haya en ese momento: otros dobles se apilan."""
     if getattr(test, "_fakeproc_on", False):
         return
+    if (same := collision(test)):
+        test.skipTest(f"el pid {min(same)} que inventa esta prueba es, en esta ejecución, el propio proceso o uno de "
+                      "sus hilos: Arx no se trata a sí mismo como a otro, así que aquí no se puede probar")
     test._fakeproc_on = True
     opener = _wrap("open", builtins.open)
     patches = [mock.patch.object(builtins, "open", opener), mock.patch.object(io, "open", opener)]

@@ -15,7 +15,7 @@ from arx.modules import cgnames, execfanwatch, ransomware, vitals  # noqa: E402
 
 # lo que no puede fallar de una manera que acabe con un hilo (o no lo hace con lo que se le da)
 CALM = frozenset("sleep monotonic time wait is_set clear set len min max round int float bool str type isinstance getpid get append "
-                 "pop popleft discard add update random any sum list dict sorted items values tuple zip swallowed mark failed fileno "
+                 "pop popleft discard add update random any sum list dict sorted items values tuple zip swallowed counted mark failed fileno "
                  "getattr suppress release".split())
 SENSORS = {"modules/execwatch.py": "execwatch", "modules/dnswatch.py": "dnswatch", "modules/portwatch.py": "portwatch",
            "modules/netnew.py": "netnew", "modules/tablewatch.py": "tablewatch"}   # `vitals.check_sensors` los relanza
