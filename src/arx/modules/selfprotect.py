@@ -9645,11 +9645,30 @@ def arx_bpf_ids() -> set[int]:
         return set()
 
 
-def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool | str:
+def _activated_by_gate(snap: dict, body: str | None, most: int = 8) -> frozenset | None:
+    """¿Qué cuentas pendientes en accounts.json tiene el gate ya activas (y nada más distinto)? Las que, pasadas a
+    activas, dan la huella del gate; de una en una hasta todas (pocas: como mucho `most` pendientes). None si ninguna
+    combinación casa."""
+    from itertools import combinations
+
+    from arx import accounts
+    accts = snap.get("accounts") or {}
+    pending = sorted(n for n, a in accts.items() if isinstance(a, dict) and a.get("status") == "pending")
+    if not body or not pending or len(pending) > most:
+        return None
+    for r in range(1, len(pending) + 1):
+        for names in combinations(pending, r):
+            flipped = {n: ({**a, "status": "active"} if n in names else a) for n, a in accts.items()}
+            if accounts.body_print({**snap, "accounts": flipped}) == body:
+                return frozenset(names)
+    return None
+
+
+def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool | tuple:
     """Antes de reiniciar el gate: ¿tiene ya (sellado) lo que hay en accounts.json? Con tope. True sin cuentas, sin gate
-    que conteste (nada que perder en él) o cuando coincide. «ahead»: el gate va por delante (tiene activa una cuenta
-    cuyo código ya comprobó y que accounts.json aún dice pendiente: la orden que la activaba no llegó a escribirlo):
-    reiniciarlo no pierde nada."""
+    que conteste (nada que perder en él) o cuando coincide. («ahead», cuentas): el gate va por delante (tiene activas esas
+    cuentas, cuyo código ya comprobó, y accounts.json aún las dice pendientes: la orden que las activaba no llegó a
+    escribirlo): reiniciarlo no pierde nada."""
     from arx import accounts
     if not accounts.exist():
         return True
@@ -9664,11 +9683,9 @@ def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool | str:
             snap = accounts.snapshot()
             if st.get("accounts_body") == accounts.body_print(snap):
                 return True
-            flipped = {n: {**a, "status": "active"} if isinstance(a, dict) and a.get("status") == "pending" else a
-                       for n, a in (snap.get("accounts") or {}).items()}
-            if flipped != snap.get("accounts") and \
-                    st.get("accounts_body") == accounts.body_print({**snap, "accounts": flipped}):
-                return "ahead"
+            ahead = _activated_by_gate(snap, st.get("accounts_body"))
+            if ahead:
+                return "ahead", ahead
         except Exception as _err:  # noqa: BLE001 - sin poder leer las cuentas: no se reinicia a ciegas
             vitals.swallowed("selfprotect.gate_holds_accounts", _err)
         if time.monotonic() >= deadline:
