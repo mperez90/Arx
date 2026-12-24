@@ -2622,7 +2622,7 @@ Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la
 | BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
 | `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado |
 | Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Con la autoprotección puesta, el BPF **negado** sin una ventana abierta; si no, y el swap, apuntado |
-| Cargar un núcleo para kexec, o uno de volcado (kdump) después del arranque, con la autoprotección puesta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta (`arx protect modules unlock`) |
+| Cargar un núcleo para kexec, o uno de volcado que no sea el del kdump de tu distribución, con la autoprotección puesta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta (`arx protect modules unlock`) |
 | Hibernar | Con la autoprotección puesta, **negado** sin una ventana abierta; si no, apuntado | Igual | Igual |
 | MSR, puertos de E/S, PCI (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
 
@@ -3414,7 +3414,7 @@ fanotify) y que contesta permitir o denegar.
 
 Qué deniega (solo en modo prevenir): que un **servicio, un contenedor o una cuenta sin administración ejecute un
 fichero desde un sitio escribible** (los tmpfs de escritura para todos: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp`
-cuando es tmpfs; y `/tmp` y `/var/tmp` en la raíz, marcados directorio a directorio), salvo que lo permitieras; en un
+cuando es tmpfs; y `/tmp` y `/var/tmp` en la raíz, a cualquier profundidad), salvo que lo permitieras; en un
 contenedor cuya imagen marcaste como inmutable, **lo que no traía la imagen**; y un **hash malicioso conocido** en
 cualquier sitio vigilado. Una cuenta sin administración es la que no es root, no está en `sudo`, `wheel` ni `admin` y
 no recibe nada de sudoers: la de un empleado, la cuenta con shell de una aplicación, la cuenta cuya contraseña adivinó
@@ -3447,8 +3447,9 @@ previo de exec sigue apagado hasta `arx gate on`.
 **En el núcleo (experimental): `arx gate backend bpf-lsm`.** En modo prevenir, la regla principal (un servicio, o una
 cuenta sin administración, que ejecuta un fichero de un tmpfs) la decide el propio núcleo, en su gancho LSM, con un programa eBPF pequeño que Arx
 ensambla para ese núcleo (a partir de su BTF): nada espera al proceso del gate. Necesita el LSM `bpf` activo: Debian 13 y RHEL 9 (Rocky, Alma) lo traen; en
-Ubuntu hay que añadirlo al arranque (`lsm=…,bpf`; `arx gate backend bpf-lsm` imprime la lista exacta). Cubre solo los
-tmpfs (`/tmp` y `/var/tmp` en el disco, los contenedores y los hashes siguen con fanotify), y un servicio con permisos
+Ubuntu hay que añadirlo al arranque (`lsm=…,bpf`; `arx gate backend bpf-lsm` imprime la lista exacta). Cubre los tmpfs
+y también `/tmp` y `/var/tmp` en el disco (y las carpetas que añadiste), por su carpeta: un directorio recién creado
+dentro está cubierto desde su primer instante (los contenedores y los hashes siguen con fanotify), y un servicio con permisos
 propios (`--unit`) se deja a fanotify (una cuenta con los suyos, `--user`, también); con permisos sin servicio ni
 cuenta, no arranca. `arx gate` dice si se cargó, cuántos cgroups protege y qué denegó; una denegación es el mismo
 hallazgo alto, marcado «denegado en el núcleo».
@@ -3801,13 +3802,16 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
    `sudo systemctl kexec`. Un reinicio normal y `systemctl soft-reboot` no piden nada. Si al cerrarse la ventana queda
    cargado un núcleo para kexec que no estaba antes, Arx lo descarga y te lo dice; con `--keep-kexec` lo deja.
 
-   **El kdump de tu distribución sigue funcionando.** Arx reconoce al arrancar el núcleo de volcado que carga su servicio:
-   por el programa, la unidad y el núcleo de sus paquetes, y por el initramfs que generó su propia herramienta. Lo deja
-   cargar una vez por arranque, y otra cada vez que se actualizan sus paquetes, y lo anota con la unidad, el programa y los
-   ficheros. Para reiniciarlo tú, abre la ventana y después `sudo systemctl restart kdump` (familia RHEL) o `kdump-tools`
-   (Debian, Ubuntu). Si cambiaste su configuración o generaste tú el initramfs fuera de una ventana, dalos por buenos al
-   abrirla: `sudo arx protect modules unlock --kdump`. Si no lo deja cargar, el aviso dice por qué, y
-   `sudo arx protect modules` dice en qué estado está.
+   **El kdump de tu distribución sigue funcionando.** Arx reconoce al arrancar el núcleo de volcado que carga su
+   servicio: por el programa, la unidad y el núcleo de sus paquetes, y por el initramfs que generó su propia
+   herramienta. Lo deja cargar y lo anota con la unidad, el programa y los ficheros. En el mismo arranque puede cargar
+   otra vez ese mismo, si reinicias su servicio, y el que traiga una actualización de sus paquetes: Arx comprueba la
+   firma de la distribución y, si hace falta, reinicia él el servicio. También lo reinicia si kdump arrancó antes de que
+   Arx pudiera comprobar lo que carga. Para cargar uno distinto, abre la ventana y después `sudo systemctl restart
+   kdump` (familia RHEL) o `kdump-tools` (Debian, Ubuntu). Si cambiaste su configuración, generaste tú el initramfs
+   fuera de una ventana, o usas un kexec o un núcleo que no firma tu distribución, dalos por buenos al abrirla: `sudo
+   arx protect modules unlock --kdump`. Si no lo deja cargar, el aviso dice por qué, y `sudo arx protect modules` dice
+   en qué estado está.
 
    **Leer la memoria del núcleo desde una sesión también pide la ventana (0.1.2).** Esa memoria guarda los secretos de
    todo lo que corre. Con la autoprotección puesta, `/proc/kcore`, `/dev/mem` y los programas BPF que la leen (bpftrace,
@@ -4118,13 +4122,30 @@ sudo arx proposals           # deshaz los cambios aplicados: arx proposals rever
 Después:
 
 ```bash
-sudo apt remove arx          # quita el programa, conserva /etc/arx y /var/lib/arx
-sudo apt purge arx           # borra también la configuración y el estado (evidencia y bóveda)
+sudo apt remove arx          # quita el programa, conserva /etc/arx, /var/lib/arx y el contador del TPM
+sudo apt purge arx           # borra también la configuración, las cuentas, el estado (evidencia y bóveda) y el contador
 ```
 
-Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus unidades, drop-ins y la tabla de
-nftables. Sus reglas de auditd desaparecen al reiniciar. auditd sigue instalado; quítalo con
-`sudo apt autoremove` si nada más lo necesita. Tu bot de Telegram sigue existiendo; bórralo en
+En RHEL, Rocky, Alma, Fedora y Amazon Linux, `dnf remove arx` también los conserva. Para borrarlos allí, o
+antes de quitar el paquete en cualquier sistema:
+
+```bash
+sudo arx authorize-upgrade --remove   # con cuentas: el permiso
+sudo arx uninstall                    # y después el paquete:  sudo dnf remove arx  (o apt purge arx)
+```
+
+`arx uninstall` (y `apt purge arx`, que lo hace antes) va en este orden: comprueba el permiso, escribe
+«Arx desinstalado por <cuenta>» al final del registro sellado y avisa al testigo y a tus canales, para los
+servicios, borra `/etc/arx` y `/var/lib/arx`, quita de bpffs los conjuntos fijados de Arx y, lo último, borra
+su contador en el TPM. Sin el contador y sin nada de Arx, instalarlo otra vez es una instalación nueva.
+Mientras el contador siga, una instalación nueva pide las 12 palabras de una cuenta (o `--start-over`, dicho
+por todos los canales).
+
+Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus unidades, sus drop-ins (y sus
+directorios) y la tabla de nftables. Sus reglas de auditd se van también del núcleo, por sus claves de Arx
+(las de otros programas se quedan), y de `/etc/audit/rules.d`. Ninguna de sus unidades queda fallida, y sus
+slices se paran en cuanto se vacían. auditd sigue instalado; quítalo con `sudo apt autoremove` si nada más
+lo necesita. Tu bot de Telegram sigue existiendo; bórralo en
 BotFather con `/deletebot` si ya no lo necesitas.
 
 ---

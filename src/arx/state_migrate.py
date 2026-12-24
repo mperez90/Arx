@@ -249,7 +249,15 @@ def command() -> int:
     if not in_package_transaction():
         print("arx migrate-state: only while the Arx package is being installed", file=sys.stderr)
         return 1
-    return run()
+    rc = run()
+    try:   # alta12 (5): el resumen tras actualizar propone accounts.require_key a quien no lo tiene, con la orden
+        from arx import accounts
+        if (adv := accounts.require_key_advice()):
+            print("arx: " + adv)
+    except Exception as e:  # noqa: BLE001 - decirlo nunca impide actualizar
+        from arx.modules import vitals
+        vitals.swallowed("state_migrate.command", e)
+    return rc
 
 
 def ensure() -> None:

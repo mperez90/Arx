@@ -2595,7 +2595,7 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | With self-protection on, **refused** without an open window; otherwise recorded |
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | With self-protection on, the BPF is **refused** without an open window; otherwise, and the swap, recorded |
-| Loading a kernel for kexec, or a crash kernel (kdump) after boot, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
+| Loading a kernel for kexec, or a crash kernel other than your distribution's kdump, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
 | Hibernation | With self-protection on, **refused** without an open window; otherwise recorded | The same | The same |
 | MSR, I/O ports, PCI (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
@@ -3367,7 +3367,7 @@ events), and that answers allow or deny.
 
 What it denies (prevent mode only): a **service, a container or an account without administration running a file
 from a writable place** (the world-writable tmpfs: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` when it is a tmpfs;
-and `/tmp` and `/var/tmp` on the root filesystem, marked directory by directory), unless you allowed it; in a
+and `/tmp` and `/var/tmp` on the root filesystem, at any depth), unless you allowed it; in a
 container whose image you marked as immutable, **anything the image did not bring**; and a **known malicious hash**
 anywhere it watches. An account without administration is one that is not root, not in `sudo`, `wheel` or `admin`
 and gets nothing from sudoers: an employee's account, an application's shell account, the account a bot guessed the
@@ -3399,8 +3399,9 @@ started with the service (`arx service install`, and on upgrade); exec preventio
 **In the kernel (experimental): `arx gate backend bpf-lsm`.** In prevent mode, the main rule (a service, or an account
 without administration, running a file from a tmpfs) is decided by the kernel itself, in its LSM hook, with a small eBPF program Arx assembles for that
 kernel (from its BTF): nothing waits for the gate process. It needs the `bpf` LSM active: Debian 13 and RHEL 9 (Rocky, Alma) have it; on Ubuntu add
-it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers tmpfs only (`/tmp` and
-`/var/tmp` on disk, containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
+it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers the tmpfs and also `/tmp` and
+`/var/tmp` on disk (and the folders you added), by their folder: a directory just created inside them is covered from
+its first instant (containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
 to fanotify (an account with its own allows, `--user`, too); with allows that have neither a service nor an account,
 it does not start. `arx gate` says whether it loaded, how many cgroups it protects and what it denied; a denial is
 the same high finding, marked "denied in the kernel".
@@ -3743,13 +3744,15 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    normal reboot and `systemctl soft-reboot` need nothing. If a kexec kernel that was not there before is still loaded
    when the window closes, Arx unloads it and says so; with `--keep-kexec` it stays.
 
-   **Your distribution's kdump keeps working.** At boot Arx recognizes the crash kernel its service loads: by the program,
-   the unit and the kernel of their packages, and by the initramfs its own tool generated. It lets it load once per boot,
-   and again each time its packages are updated, and records it with the unit, the program and the files. To restart it
-   yourself, open the window and then `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian, Ubuntu).
-   If you changed its configuration or generated the initramfs yourself outside a window, accept them when you open it:
-   `sudo arx protect modules unlock --kdump`. If it does not let it load, the alert says why, and
-   `sudo arx protect modules` says how it stands.
+   **Your distribution's kdump keeps working.** At boot Arx recognizes the crash kernel its service loads: by the
+   program, the unit and the kernel of their packages, and by the initramfs its own tool generated. It lets it load and
+   records it with the unit, the program and the files. In the same boot it can load that same one again, if you restart
+   its service, and the one an update of its packages brings: Arx verifies the distribution's signature and, if needed,
+   restarts the service itself. It also restarts it if kdump started before Arx could check what it loads. To load a
+   different one, open the window and then `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian,
+   Ubuntu). If you changed its configuration, generated the initramfs yourself outside a window, or use a kexec or a
+   kernel your distribution does not sign, accept them when you open it: `sudo arx protect modules unlock --kdump`. If
+   it does not let it load, the alert says why, and `sudo arx protect modules` says how it stands.
 
    **Reading the kernel's memory from a session needs the window too (0.1.2).** That memory holds the secrets of
    everything that runs. With self-protection on, `/proc/kcore`, `/dev/mem` and the BPF programs that read it (bpftrace,
@@ -4052,13 +4055,30 @@ sudo arx proposals           # undo any applied change: arx proposals revert <id
 Then:
 
 ```bash
-sudo apt remove arx          # removes the program, keeps /etc/arx and /var/lib/arx
-sudo apt purge arx           # also deletes the configuration and state (evidence and vault)
+sudo apt remove arx          # removes the program, keeps /etc/arx, /var/lib/arx and the TPM counter
+sudo apt purge arx           # also deletes the configuration, accounts, state (evidence and vault) and counter
 ```
 
-Removing gives the network back to everything Arx confined and takes its units, drop-ins and
-nftables table with it. Its auditd rules disappear on reboot. auditd itself stays installed; remove
-it with `sudo apt autoremove` if nothing else needs it. Your Telegram bot keeps existing; delete it in
+On RHEL, Rocky, Alma, Fedora and Amazon Linux, `dnf remove arx` keeps them too. To delete them there, or
+before removing the package anywhere:
+
+```bash
+sudo arx authorize-upgrade --remove   # with accounts: the permit
+sudo arx uninstall                    # then the package:  sudo dnf remove arx  (or apt purge arx)
+```
+
+`arx uninstall` (and `apt purge arx`, which runs it first) goes in this order: it checks the permit, writes
+«Arx uninstalled by <account>» at the end of the sealed log and tells the witness and your channels, stops
+the services, deletes `/etc/arx` and `/var/lib/arx`, removes Arx's pinned sets from bpffs and, last, deletes
+its counter in the TPM. With the counter gone and nothing of Arx left, installing it again is a new
+installation. While the counter is there, a new installation asks for the 12 words of an account (or
+`--start-over`, said on every channel).
+
+Removing gives the network back to everything Arx confined and takes its units, drop-ins (and their
+directories) and nftables table with it. Its auditd rules go from the kernel too, by their Arx keys (the
+rules of other programs stay), and from `/etc/audit/rules.d`. None of its units is left failed, and its
+slices stop once they are empty. auditd itself stays installed; remove it with `sudo apt autoremove` if
+nothing else needs it. Your Telegram bot keeps existing; delete it in
 BotFather with `/deletebot` if you no longer need it.
 
 ---

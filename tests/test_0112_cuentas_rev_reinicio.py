@@ -92,7 +92,8 @@ class S3_StopPolicyFollowsTheGateTheGuardianSaw(_Restart):
         sec["accounts_totp"] = {}
         config.save_secrets(sec)
         accounts._forget_gate()
-        ok, why, self.secrets["root-boss"], _ = accounts.init_superadmin("root-boss", "x", "otra frase larga de verdad")
+        with mock.patch.object(accounts, "governed_traces", lambda *a, **k: []):   # root sin la orden oficial (alta12: ella ya no crea otra primera cuenta)
+            ok, why, self.secrets["root-boss"], _ = accounts.init_superadmin("root-boss", "x", "otra frase larga de verdad")
         self.assertTrue(ok, why)
         self.restart_gate(without_its_state=True)
         creds = self.login("root-boss", "otra frase larga de verdad", "maintain", "protect unlock", creds=True)
@@ -219,7 +220,7 @@ class _RootsGate(_Tainted):
         sec["accounts_totp"] = {}
         config.save_secrets(sec)
         with mock.patch.dict(accounts._GATE, {"seen": False, "grant": None}), \
-                mock.patch.object(accounts, "gate_rules", lambda: False):
+                mock.patch.object(accounts, "gate_rules", lambda: False), mock.patch.object(accounts, "governed_traces", lambda *a, **k: []):
             ok, why, secret, _seed = accounts.init_superadmin("intruso", "x", ROOTPW)
         self.assertTrue(ok, why)
         self.secrets["intruso"] = secret
@@ -396,7 +397,7 @@ class N5_TheWitnessKeepsWhatItSaw(_Restart):
         self.start()
         self.sweep()
         g1 = selfprotect.gate_beat(ask=True)
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.setdefault("channels", {})["loosen"] = "code"
         with mock.patch.dict(accounts._GATE, {"seen": False}):
             config.save_config(cfg)
@@ -504,7 +505,7 @@ class S4_RemovingArxWithTheGateStopped(_Restart):
         self.assertTrue(accounts.gate_rules())
         self.k = None                                         # systemctl stop arx-gate
         os.unlink(config.config_dir() / "accounts.json")
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.pop("accounts_since", None)
         config.save_config(cfg)
         with self.quiet():

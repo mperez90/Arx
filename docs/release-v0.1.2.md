@@ -562,7 +562,7 @@ every Arx.
   of an Arx account: sessions, services, systemd-run units and containers. `sudo arx protect modules unlock --minutes
   10`, then `sudo systemctl kexec`. Normal reboots and soft-reboots need nothing. The window is good for the session that
   opens it, and a kexec kernel still loaded when it closes is unloaded (`--keep-kexec` keeps it).
-- **Your distribution's kdump keeps working.** Arx recognizes the crash kernel its service loads at boot by its packages
+- **Your distribution's kdump keeps working.** Arx recognizes the crash kernel its service loads by its packages
   and by the initramfs its own tool generated, and every load or unload of a crash kernel is recorded with its unit,
   program and files. After changing kdump's configuration, `sudo arx protect modules unlock --kdump` accepts it.
 - **Modules the kernel loads on demand.** When the running kernel lacks your distribution's fix for a known flaw that is
@@ -722,7 +722,7 @@ every Arx.
 - With the bpf LSM, `kernel.guard` is `enforce` by default: the kernel refuses what "The kernel cover" lists to
   services and sessions that do not administer (step 10 above).
 - With self-protection on and the bpf LSM, restarting through kexec needs a window (`sudo arx protect modules unlock`),
-  also for a service that loads the kernel on its own; so does restarting kdump after boot.
+  also for a service that loads the kernel on its own; so does loading a different crash kernel after boot.
 - `sudo arx protect modules unlock` opens the window for the session that runs it: load from that same session.
 - With self-protection on and the bpf LSM, bpftrace, bcc, trace-cmd, `perf probe`, drgn and crash run from a session, and
   hibernation, need that window too. Services are not affected.

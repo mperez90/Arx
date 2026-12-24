@@ -369,12 +369,13 @@ def struct_pack(fmt, *a):
 
 
 class FakeSet:
-    """Un conjunto fijado de mentira (lo que haría el núcleo, sin el núcleo)."""
+    """Un conjunto fijado de mentira (lo que haría el núcleo, sin el núcleo). Las anclas, con lo de verdad: sin su mapa."""
     made: list = []
+    anchor_put, anchors = bpflsm.SecretGuard.anchor_put, bpflsm.SecretGuard.anchors
 
     def __init__(self, path="/sys/fs/bpf/arx-sec-1", pinned=True):
         self.path = path if pinned else None
-        self.files, self.who, self.ids = set(), set(), {"who": 11}
+        self.files, self.who, self.ids, self.fds = set(), set(), {"who": 11}, {}
         self.unpinned = self.closed = False
         self.vacated = None
 
@@ -516,9 +517,11 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.held_and_scrubbed()
         self.sets = ["/sys/fs/bpf/arx-sec-1"]
         self.start()
-        self.k._sync_secrets()
+        with mock.patch.object(bpflsm, "obj_get", side_effect=PermissionError(1, "x")):      # sin poder leer sus anclas
+            self.k._sync_secrets()
         self.assertEqual(self.discarded, ["/sys/fs/bpf/arx-sec-1"])
         self.assertEqual(self.created[0].files, {selfprotect._totp_ident()})
+        self.assertFalse(self.k.kdump_turn())
 
     def test_how_the_gate_leaves(self):
         self.start()
@@ -764,8 +767,10 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
             self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
             self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
             self.assertFalse(selfprotect.totp_back_for("nope"))
-        with mock.patch("arx.__version__", "0.1.2rc4"):
-            self.assertFalse(selfprotect.totp_back_for("0.1.2rc4"))      # la que ya corre: los guarda el gate
+        for running in ("0.1.1.1", "0.1.2rc4", "0.1.2", "0.1.3"):   # solo cuenta la de destino, se llame como se llame
+            with mock.patch("arx.__version__", running):
+                self.assertTrue(selfprotect.totp_back_for("0.1.1.1"), running)
+                self.assertFalse(selfprotect.totp_back_for("0.1.2"), running)
 
     def test_without_the_permit_nobody_gets_them(self):
         self.held_and_scrubbed()
@@ -773,14 +778,15 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertFalse(r.get("ok"))
         self.assertNotIn("totp", r)
 
-    def test_the_gate_leaving_for_that_version_takes_its_file_and_its_guard(self):
+    def test_the_gate_leaving_for_that_version_takes_its_guard_and_only_what_went_back(self):
+        """Lo devuelto (el de quien firmó, ya en secrets.json) sale del fichero; el de las demás cuentas se queda."""
         self.held_and_scrubbed()
         self.assertTrue(self.downgrade_to("0.1.1")[0])
         g = FakeSet()
         self.k.sec = g
         self.k.leave_secrets()
         self.assertTrue(g.unpinned)
-        self.assertFalse((config.state_dir() / selfprotect.TOTP_FILE).exists())
+        self.assertEqual(selfprotect.load_totp(), {n: self.secrets[n] for n in ("ana", "luis")})
 
     def test_only_well_formed_secrets_are_written(self):
         self.held_and_scrubbed()

@@ -456,7 +456,7 @@ class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
         from arx.modules import witness
         self.config, self.witness = config, witness
         self.url = "https://testigo.test:8445"
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         cfg["witness"] = {"targets": [{"url": self.url, "pin": "ab" * 32, "agent": "cd" * 16}]}
         config.save_config(cfg)
         p = mock.patch.object(witness, "kd2_ready", wraps=witness.kd2_ready)
@@ -491,7 +491,7 @@ class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
         self.assertTrue(rep["ok"], rep["problems"][:2])
 
     def test_without_witnesses_v2_from_the_start(self):
-        cfg = self.config.load_config() or {}
+        cfg = self.config.load_config_disk() or {}
         cfg["witness"] = {"targets": []}
         self.config.save_config(cfg)
         self.assertTrue(self.witness.kd2_ready())
@@ -524,7 +524,7 @@ class T3_Kd2IsNegotiatedWithTheWitnesses(unittest.TestCase):
         from test_0112_lim_confianza_retencion import T0
         from arx.modules import logchain
         w = self.witness
-        cfg = self.config.load_config() or {}
+        cfg = self.config.load_config_disk() or {}
         cfg["witness"] = {"targets": []}
         self.config.save_config(cfg)
         for i in range(5):
