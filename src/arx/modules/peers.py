@@ -412,10 +412,13 @@ def local_knowledge(ip: str, now: float | None = None) -> dict:
         blocks = list(response._load_blocks()) + list(config.read_json(response._permanent_path(), []) or [])
     except Exception:  # noqa: BLE001
         blocks = []
+    # lo que alguien decidió bloquear (una persona, o la IA que opera) no es algo que este host viera: su huella lo dice,
+    # también en los permanentes. Lo que esa dirección hiciera aquí ya cuenta por sus incidentes
+    decided = {response.fingerprint({"fp_key": f"{who}|{ip}"}) for who in ("operator_block", "ai_block")}
     for b in blocks:
         rv = b.get("revert") if isinstance(b, dict) and isinstance(b.get("revert"), dict) else {}
-        if b.get("kind") not in BLOCK_KINDS:   # nunca los de las vacunas (circular)
-            continue
+        if not isinstance(b, dict) or b.get("kind") not in BLOCK_KINDS or b.get("fp") in decided:
+            continue   # nunca los de las vacunas (circular)
         # solo esa IP exacta: un bloqueo de red (/24) confirmaría a los vecinos inocentes de esa red, y los que
         # atacaron ya tienen su bloqueo exacto y sus incidentes (revisión de la pista Q, HZ#5)
         if str(rv.get("ip") or "") == ip:
