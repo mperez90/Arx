@@ -145,8 +145,8 @@ class InScan(unittest.TestCase):
         self.assertEqual(yara.files(), [])
 
     def test_the_yara_program_is_preferred_when_installed(self):
-        """rev-caza-012c (Y1): el del sistema, con el entorno mínimo, sobre los bytes que leyó Arx (por descriptor, no
-        la ruta), sin privilegios."""
+        """rev-caza-012c (Y1): el del sistema, con el entorno mínimo, sobre los bytes que leyó Arx (copiados a la raíz
+        propia del hijo, no la ruta), sin privilegios."""
         yara.import_path(str(Path(self.tmp) / "r" / "web.yar"))
         self.yara_bin.stop()
         calls = []
@@ -156,7 +156,7 @@ class InScan(unittest.TestCase):
                 calls.append((argv, k))
                 self.pid = 999999
                 r, w = os.pipe()
-                os.write(w, b"n0:Webshell_Eval /proc/self/fd/9\n")
+                os.write(w, b"n0:Webshell_Eval /target\n")
                 os.close(w)
                 r2, w2 = os.pipe()
                 os.close(w2)
@@ -166,21 +166,20 @@ class InScan(unittest.TestCase):
                 return 0
 
         given = []
+        real_plan = yara.root_plan
 
-        def memfd(name, data):
+        def plan(exe, rules, data):
             given.append(data)
-            fd, _p = tempfile.mkstemp(dir=self.tmp)
-            os.write(fd, data)
-            return fd
+            return real_plan(exe, rules, data)
         with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
-                mock.patch.object(yara.os, "memfd_create", create=True), \
                 mock.patch.object(yara.os, "setresuid", create=True), \
                 mock.patch.object(yara.os, "geteuid", lambda: 0), \
                 mock.patch.object(yara.os, "uname", lambda: mock.Mock(machine="x86_64")), \
                 mock.patch.object(yara.os, "waitid", lambda *a: object()), \
                 mock.patch.object(yara.os, "killpg", lambda pg, s: None), \
                 mock.patch.object(yara, "free_uid", lambda: 1900000000), \
-                mock.patch.object(yara, "_memfd", memfd), \
+                mock.patch.object(yara, "_mountpoint", lambda: "/run/arx/yara-root"), \
+                mock.patch.object(yara, "root_plan", plan), \
                 mock.patch.object(yara.subprocess, "Popen", Proc):
             got = yara.hits(b"<?php eval($_POST[x]);", 22, str(self.shell))
         self.yara_bin.start()
@@ -193,6 +192,7 @@ class InScan(unittest.TestCase):
         self.assertIs(k["stdin"], yara.subprocess.DEVNULL)            # B1: sin la terminal
         self.assertTrue(k["start_new_session"])
         self.assertEqual(given[-1], b"<?php eval($_POST[x]);")         # lo que juzga es lo que leyó Arx
+        self.assertEqual(argv[-1], "/target")                          # en la raíz propia del hijo
 
 
 if __name__ == "__main__":

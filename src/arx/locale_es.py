@@ -5872,15 +5872,15 @@ ES = {
     "it is read from a copy of the tree checked to be cgroup2 and PID 1's, never by its path. Look at:  findmnt -R /sys/fs/cgroup":
         "se lee de una copia del árbol comprobada (cgroup2 y la de PID 1), nunca por su ruta. Mira:  findmnt -R /sys/fs/cgroup",
     'the cgroup tree could not be opened ({why}): processes are not compared with their cgroups':
-        'no se pudo abrir el árbol de cgroups ({why}): los procesos no se comparan con sus cgroups',
+        'el árbol de cgroups no se pudo abrir ({why}): los procesos no se comparan con sus cgroups',
     'hidden processes are found by comparing /proc with the cgroups, read from a checked copy of the tree, never by its path':
         'los procesos escondidos se encuentran comparando /proc con los cgroups, leídos de una copia comprobada del árbol, nunca por su ruta',
     'the maintenance scope {scope} could not be looked at ({why}): it is stopped whole':
-        'no se pudo mirar el scope de mantenimiento {scope} ({why}): se para entero',
+        'el scope de mantenimiento {scope} no se pudo mirar ({why}): se para entero',
     'what is left in it is read from a checked copy of the cgroup tree, never by its path':
         'lo que queda en él se lee de una copia comprobada del árbol de cgroups, nunca por su ruta',
     'the cgroup tree could not be opened ({why}): {unit} is not slowed down':
-        'no se pudo abrir el árbol de cgroups ({why}): {unit} no se frena',
+        'el árbol de cgroups no se pudo abrir ({why}): {unit} no se frena',
     'without a checked copy of the cgroup tree, hidden processes are not looked for':
         'sin una copia comprobada del árbol de cgroups, no se buscan procesos escondidos',
     "{n} file(s) of the cgroup of Arx's relay could not be put in its set: they are not guarded":
@@ -13124,4 +13124,111 @@ ES = {
         "▸ {what}: otro Arx {what} (pid {pid}) sigue en marcha y haciendo su trabajo: este espera a que se vaya y entonces sigue él",
     "▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over":
         "▸ {what}: el otro Arx {what} (pid {pid}) se fue: sigue este",
+    # rev auditreglas: cada regla de auditd que Arx escribe, comprobada contra esta máquina
+    "the system call {sc} does not exist for {abi} here":
+        "la llamada al sistema {sc} no existe para {abi} aquí",
+    "this machine has no {arch} system calls":
+        "esta máquina no tiene llamadas al sistema {arch}",
+    "the folder of {path} does not exist":
+        "la carpeta de {path} no existe",
+    "it is not one clean line of text":
+        "no es una línea de texto limpia",
+    "{n} of Arx's audit rules for the next boot no longer load on this machine ({why}: {rule}): rewritten without them":
+        "{n} de las reglas de auditoría de Arx para el próximo arranque ya no cargan en esta máquina ({why}: {rule}): reescritas sin ellas",
+    "{n} of Arx's audit rules for the next boot no longer load on this machine ({why}: {rule}) and the file could not be rewritten":
+        "{n} de las reglas de auditoría de Arx para el próximo arranque ya no cargan en esta máquina ({why}: {rule}) y el fichero no se pudo reescribir",
+    "a rule that does not load makes augenrules fail at boot, and with audit 4 auditd then does not start":
+        "una regla que no carga hace fallar a augenrules al arrancar, y con audit 4 auditd ya no arranca",
+    "{unit}: {state}":
+        "{unit}: {state}",
+    "auditd did not start at boot ({cause}); Arx's own audit rules were the cause ({why}): rewritten for this machine, and auditd is running again":
+        "auditd no arrancó al iniciar ({cause}); la causa eran las propias reglas de auditoría de Arx ({why}): reescritas para esta máquina, y auditd vuelve a estar en marcha",
+    "auditd did not start at boot ({cause}); Arx's own audit rules were the cause and were rewritten, but auditd still does not start:  sudo systemctl status audit-rules auditd":
+        "auditd no arrancó al iniciar ({cause}); la causa eran las propias reglas de auditoría de Arx y se reescribieron, pero auditd sigue sin arrancar:  sudo systemctl status audit-rules auditd",
+    "auditd did not start at boot: {cause}":
+        "auditd no arrancó al iniciar: {cause}",
+    "without auditd nothing reaches the audit log: authorship, canaries, SUID bits and denied reads go blind while everything else looks normal":
+        "sin auditd no llega nada al registro de auditoría: la autoría, los señuelos, los bits SUID y las lecturas denegadas quedan ciegos mientras todo lo demás parece normal",
+    "Arx's audit rules could not be checked against this machine ({e})":
+        "las reglas de auditoría de Arx no se pudieron comprobar contra esta máquina ({e})",
+    "{path} has {k} rule(s) that do not load on this machine (line {n}: {why}): {effect}":
+        "{path} tiene {k} regla(s) que no cargan en esta máquina (línea {n}: {why}): {effect}",
+    "the guard rewrites it within a minute; now:  sudo arx service install":
+        "el guardián lo reescribe en menos de un minuto; ya:  sudo arx service install",
+    "{k} of Arx's audit rules do not load on this machine and are left out ({why}: {rule})":
+        "{k} de las reglas de auditoría de Arx no cargan en esta máquina y se quedan fuera ({why}: {rule})",
+    "nothing to do: the rest are loaded and written for the next boot":
+        "nada que hacer: las demás están cargadas y escritas para el próximo arranque",
+    " · left out here, by architecture: {calls}":
+        " · fuera aquí, por la arquitectura: {calls}",
+    "audit=0 on the kernel command line":
+        "audit=0 en la línea del núcleo",
+    "-e 0 in {path}, line {n}":
+        "-e 0 en {path}, línea {n}",
+    "auditing is off in the kernel since boot ({cause}): that is how this machine is configured, and Arx leaves it so. If it was not you, remove it and reboot":
+        "la auditoría del núcleo está apagada desde el arranque ({cause}): así está configurada esta máquina, y Arx lo deja así. Si no fuiste tú, quítalo y reinicia",
+    "{path}: {k} rule(s) that do not load on this machine ({listed}{more}); {effect}. Arx does not touch other rules: fix or remove them":
+        "{path}: {k} regla(s) que no cargan en esta máquina ({listed}{more}); {effect}. Arx no toca las reglas ajenas: corrígelas o quítalas",
+    "line {n}: {why} ({rule})":
+        "línea {n}: {why} ({rule})",
+    " and {k} more":
+        " y {k} más",
+    "{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); {effect}":
+        "{path}, línea {n}: una regla que no carga en esta máquina ({why}: {rule}); {effect}",
+    " ({k} more, in {f} file(s))":
+        " ({k} más, en {f} fichero(s))",
+    "with audit 4 or later, auditd will not start at the next boot; with older ones, that rule does not load":
+        "con audit 4 o posterior, auditd no arrancará en el próximo inicio; con los de antes, esa regla no carga",
+    "auditd will not start at the next boot (audit {v})":
+        "auditd no arrancará en el próximo inicio (audit {v})",
+    "that rule will not load at the next boot, nor, without -c, the ones after it; auditd does start (audit {v})":
+        "esa regla no cargará en el próximo inicio, ni, sin -c, las que la siguen; auditd sí arranca (audit {v})",
+    " · {k} rule(s) do not load but -i lets auditd start (first: {path}, line {n}: {why})":
+        " · {k} regla(s) no cargan, pero -i deja arrancar a auditd (la primera: {path}, línea {n}: {why})",
+    "fix or remove that line (Arx does not touch other rules), then:  sudo augenrules --load":
+        "corrige o quita esa línea (Arx no toca las reglas ajenas) y después:  sudo augenrules --load",
+    "  ⚠ the kernel's audit is off now (auditd did not start?): Arx says why and, if it was its own rules, starts it again":
+        "  ⚠ la auditoría del núcleo está apagada ahora (¿no arrancó auditd?): Arx dice por qué y, si fueron sus propias reglas, lo vuelve a arrancar",
+    "too many nested includes":
+        "demasiados include anidados",
+    "include \"{f}\" includes itself again":
+        "include \"{f}\" vuelve a incluirse a sí mismo",
+    "include \"{f}\" cannot be read ({e})":
+        "include \"{f}\" no se puede leer ({e})",
+    "the yara program named a rule Arx does not find in its file":
+        "el programa yara nombró una regla que Arx no encuentra en su fichero",
+    "a rules file still uses include: import it again with  arx yara import":
+        "un fichero de reglas aún usa include: impórtalo otra vez con  arx yara import",
+    "a YARA rules file still uses include and its rules could not be checked: import it again with  arx yara import":
+        "un fichero de reglas YARA aún usa include y sus reglas no se pudieron comprobar: impórtalo otra vez con  arx yara import",
+    "    its include files were copied inside it (arx scan does not read them from disk): {list}":
+        "    lo que incluye (include) se copió dentro (arx scan no lo lee del disco): {list}",
+    "(uses include: import it again)":
+        "(usa include: impórtalo otra vez)",
+    "it needs root":
+        "necesita root",
+    "this architecture has no call filter for it ({arch})":
+        "esta arquitectura no tiene filtro de llamadas para él ({arch})",
+    "no free uid for the analysis":
+        "no hay un uid libre para el análisis",
+    "its mount point is not a folder of root only":
+        "su punto de montaje no es una carpeta solo de root",
+    "its namespaces could not be tried ({e})":
+        "sus espacios de nombres no se pudieron probar ({e})",
+    "this context does not let it create its namespaces or mount ({err})":
+        "aquí no se le deja crear sus espacios de nombres ni montar ({err})",
+    "no YARA rules imported (arx yara import <file|folder>)":
+        "no hay reglas YARA importadas (arx yara import <fichero|carpeta>)",
+    "{f} still uses include: with it, arx scan does not declare a file clean":
+        "{f} aún usa include: con él, arx scan no declara limpio ningún fichero",
+    "import the original file again:  sudo arx yara import <file>":
+        "importa otra vez el fichero original:  sudo arx yara import <fichero>",
+    "{n} YARA rules file(s), judged by Arx's own engine (the yara program is not installed)":
+        "{n} fichero(s) de reglas YARA, juzgados por el motor propio de Arx (el programa yara no está instalado)",
+    "{n} YARA rules file(s), judged by Arx's own engine: the yara program cannot run confined here ({why})":
+        "{n} fichero(s) de reglas YARA, juzgados por el motor propio de Arx: el programa yara no puede correr encerrado aquí ({why})",
+    "arx scan as root, outside a container that forbids namespaces:  sudo arx scan <file>":
+        "arx scan como root, fuera de un contenedor que prohíba los espacios de nombres:  sudo arx scan <fichero>",
+    "{n} YARA rules file(s), judged by the yara program, without privileges, network or other files":
+        "{n} fichero(s) de reglas YARA, juzgados por el programa yara, sin privilegios, red ni más ficheros",
 }

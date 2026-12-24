@@ -404,11 +404,11 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 
 # tipos de hallazgo sin plan propio (reciben el de por defecto)
 _NO_PLAN = (
-    "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
-    "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "dns_window_flushed",
-    "export_test",
-    "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_rounds_stuck", "gate_thread_late",
-    "gate_writer_stuck", "gate_zone_deep", "hot_stop", "incident",
+    "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing",
+    "audit_rules_unfit", "auditd", "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec",
+    "container_image", "dns_window_flushed", "export_test",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_rounds_stuck",
+    "gate_thread_late", "gate_writer_stuck", "gate_zone_deep", "hot_stop", "incident",
     "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",

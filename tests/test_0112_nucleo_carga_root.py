@@ -355,7 +355,7 @@ class EveryProgram(unittest.TestCase):
 
     def test_self_guard(self):
         want = ["arx_self_kill", "arx_self_trace", "arx_self_cgf", "arx_self_own", "arx_self_tpm", "arx_self_tpmw",
-                "arx_self_mkdir", "arx_self_attr", *(f"arx_self_{k[:6]}" for k in bpflsm.MOUNT_HOOKS),
+                "arx_self_mkdir", "arx_self_attr", "arx_self_remnt", *(f"arx_self_{k[:6]}" for k in bpflsm.MOUNT_HOOKS),
                 *(n.decode() for _h, _p, n in bpflsm.TRUNCATE_PROGRAMS),
                 *(n.decode() for _h, _b, n in bpflsm.STRICT_WRITE_PROGRAMS)]
         with self.every(*want):

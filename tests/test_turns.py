@@ -173,7 +173,8 @@ class GivingUp(Clean):
 
     def test_once_an_hour_and_written_down_each_time(self):
         turns.failed("kcover", KeyError("x"))
-        self.assertTrue(gate._beats(self.keeper))
+        with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
+            self.assertTrue(gate._beats(self.keeper))
         self.look()
         self.assertFalse(gate._beats(self.keeper))
         self.look()
@@ -187,6 +188,7 @@ class GivingUp(Clean):
         with mock.patch.object(obstime, "elapsed", lambda m: 3599.0):
             gate._giving_up["next"] = 0.0
             self.look()
+            with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
             self.assertTrue(gate._beats(self.keeper))
         with mock.patch.object(obstime, "elapsed", lambda m: 3600.0):
             self.look()
@@ -209,6 +211,7 @@ class GivingUp(Clean):
             self.again()
             with mock.patch.object(gate, "_update_state", change):
                 self.look()
+            with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
             self.assertTrue(gate._beats(self.keeper))
         self.assertEqual(self.events(), [])
         self.assertEqual(self.counted(), {"gate._look_threads": 1})
@@ -229,7 +232,8 @@ class GivingUp(Clean):
     def test_nothing_happens_without_a_reason_and_deaf_it_does_not_beat(self):
         self.name = None
         self.look()
-        self.assertTrue(gate._beats(self.keeper))
+        with mock.patch.dict(gate._vigil, {"thread": mock.Mock(is_alive=lambda: True)}):   # el de verdad acaba el proceso
+            self.assertTrue(gate._beats(self.keeper))
         self.assertEqual(self.events(), [])
         self.assertFalse(gate._beats(mock.Mock(accept_ok=lambda: False)))
 
