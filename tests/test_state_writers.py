@@ -37,7 +37,8 @@ APPROVED = {
     "modules/logchain:append": LOG, "modules/logchain:append_unsealed": LOG, "modules/logchain:_skeleton_add": LOG,
     "modules/logchain:_rotate": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
     "modules/logchain:_compact_one": "temporal, fsync, rename y fsync del directorio, con la huella por el camino",
-    "modules/gate:_write_events": "la cola del gate: añade sin esperar nunca y recorta la línea que no cupo",
+    "modules/gate:_event_fd": "la cola del gate: abierto una vez, añade sin esperar nunca y recorta la línea que no "
+                              "cupo (_write_events)",
     "export/transports:JsonFile._open": "el fichero de exportación: añade líneas y lo gira quien lo configura",
     # la respuesta
     "modules/response/intents:ensure_reserves": "sitio apartado: su contenido no importa",

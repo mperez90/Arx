@@ -2531,6 +2531,48 @@ def _append_events(items: list[dict], path=None) -> None:
             _rest_over["n"] += len(items)
 
 
+# gate-vuelve (6): los ficheros donde anota, abiertos una vez (al arrancar, y otra vez si se rotan o los cambian): una
+# marca de permiso de fanotify ajena sobre el directorio no deja colgada cada escritura (escribir no pasa por ella;
+# abrir sí)
+_event_fds: dict = {}
+_event_fds_lock = threading.Lock()
+
+
+def _event_fd(path) -> int:
+    """El descriptor de ese fichero, abierto ya si sigue siendo el mismo (mismo inodo en su ruta)."""
+    key = str(path)
+    with _event_fds_lock:
+        got = _event_fds.get(key)
+        if got is not None:
+            try:
+                st = os.stat(key, follow_symlinks=False)
+                if (st.st_dev, st.st_ino) == got[1]:
+                    return got[0]
+            except OSError:
+                pass
+            with contextlib.suppress(OSError):
+                os.close(got[0])
+            _event_fds.pop(key, None)
+        # revisión gatepin N3: sin esperar a nadie (un FIFO puesto en su sitio dejaba colgado a quien anota) y solo en
+        # un fichero normal
+        fd = os.open(key, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) |
+                     getattr(os, "O_CLOEXEC", 0), 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise OSError(errno.EINVAL, "not a regular file", key)
+        os.set_blocking(fd, True)
+        _event_fds[key] = (fd, (st.st_dev, st.st_ino))
+        return fd
+
+
+def open_event_files() -> None:
+    """Al arrancar, ya juzgados sus directorios: los de lo que anota, abiertos de una vez."""
+    for p in (events_path, files_path):
+        with contextlib.suppress(OSError):
+            _event_fd(p())
+
+
 def _write_events(items: list[dict], path=None) -> bool:
     """True si quedó escrito. El lote va en una sola escritura: si no cabe entero (el disco se llena a mitad), el
     fichero se deja como estaba, sin una línea cortada ni nada repetido, y quien llama guarda el lote entero en /run
@@ -2541,15 +2583,9 @@ def _write_events(items: list[dict], path=None) -> bool:
             os.replace(path, str(path) + ".1")
         data = "".join(json.dumps(e, ensure_ascii=False, default=str) + "\n" for e in items).encode(
             "utf-8", "backslashreplace")
-        # revisión gatepin N3: sin esperar a nadie (un FIFO puesto en su sitio dejaba colgado a quien anota) y solo en
-        # un fichero normal
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
-                     0o600)
+        fd = _event_fd(path)
         start = None
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False
-            os.set_blocking(fd, True)
             start = os.fstat(fd).st_size
             if os.write(fd, data) == len(data):
                 return True
@@ -2562,7 +2598,6 @@ def _write_events(items: list[dict], path=None) -> bool:
                         os.ftruncate(fd, start)      # lo que entró a medias, fuera: el lote espera entero
                 except OSError:
                     pass
-            os.close(fd)
         return False
     except OSError:
         return False
@@ -3526,6 +3561,7 @@ def _run_service(cfg: dict | None = None) -> int:
     config.enforce_rest()
     if not selfprotect.wait_places():
         return 1                # sus directorios siguen sin montarse: systemd lo vuelve a arrancar y espera otra vez
+    open_event_files()          # gate-vuelve (6): lo que anota, abierto ya (escribir no espera a ninguna marca ajena)
     # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su espacio
     # de montajes): la configuración, de su directorio y no de lo que hubiera encima. La que hace cumplir el gate es la
     # avalada (Y3/U4/W4/W5: gate_config); con su directorio retenido, como si no se leyera

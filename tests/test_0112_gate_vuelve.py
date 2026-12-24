@@ -278,6 +278,48 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         self.assertEqual(calls, [1])
 
 
+class WhatItWritesIsOpenedOnce(unittest.TestCase):
+    def setUp(self):
+        import tempfile, shutil
+        from arx.modules import gate
+        self.gate = gate
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.path = os.path.join(self.d, "gate_events.jsonl")
+        self.addCleanup(self._close)
+
+    def _close(self):
+        for fd, _id in list(self.gate._event_fds.values()):
+            with __import__("contextlib").suppress(OSError):
+                os.close(fd)
+        self.gate._event_fds.clear()
+
+    def test_one_open_for_many_writes(self):
+        real, opens = os.open, []
+
+        def counting(path, *a, **k):
+            if str(path) == self.path:
+                opens.append(path)
+            return real(path, *a, **k)
+        with mock.patch.object(self.gate.os, "open", counting):
+            for i in range(5):
+                self.assertTrue(self.gate._write_events([{"n": i}], self.path))
+        self.assertEqual(len(opens), 1)
+        with open(self.path) as f:
+            self.assertEqual(len(f.read().splitlines()), 5)
+
+    def test_a_rotated_or_replaced_file_is_opened_again(self):
+        self.assertTrue(self.gate._write_events([{"n": 1}], self.path))
+        os.replace(self.path, self.path + ".1")
+        self.assertTrue(self.gate._write_events([{"n": 2}], self.path))
+        with open(self.path) as f:
+            self.assertEqual(f.read().count("\n"), 1)                 # el nuevo, solo con lo de después
+
+    def test_not_a_regular_file_is_not_written(self):
+        os.mkfifo(self.path)
+        self.assertFalse(self.gate._write_events([{"n": 1}], self.path))
+
+
 class EveryAnchorHasItsOwnNumber(unittest.TestCase):
     """Guardiana: dos tipos de ancla del núcleo con el mismo número se confundirían (el de uno lo leería el otro)."""
 

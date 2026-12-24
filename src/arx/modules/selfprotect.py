@@ -3273,6 +3273,8 @@ class Keeper:
         aux = bpflsm.seal_aux()
         try:
             have = sec.anchors()
+            if not isinstance(have, dict):
+                return
             for (kind, a, aid), (_at, digest) in have.items():
                 if kind in (bpflsm.ANCHOR_PROG_LOADING, bpflsm.ANCHOR_PROG_SEALED) and a != aux:
                     sec.anchor_drop(kind, a, aid)            # de otra versión de Arx o del núcleo: ya no vale
