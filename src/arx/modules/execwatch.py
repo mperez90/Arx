@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, kexec, privwatch, procring, procsig, statsig, vitals, weblog
+from arx.modules import born, kexec, piprun, privwatch, procring, procsig, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -1395,6 +1395,7 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
                 vitals.swallowed("execwatch._listen", _err)
                 continue
             _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
+            piprun.on_exec(pid)
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
             retry_pending(pending, root, enforce)
             retried = time.monotonic()

@@ -1674,6 +1674,7 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
     fichero, smaps no da páginas anónimas, salvo la que copia la propia sonda en la biblioteca sondeada. Un fichero
     sustituido en disco que ya dio «ok» por su inodo sigue valiendo («updated», no impide contar). `main`: el
     principal (o un hijo vivo, con las mismas comprobaciones)."""
+    from arx.modules import exeid
     why: list[tuple[str, dict]] = []
     try:
         with open(f"{PROC}/{pid}/environ", "rb") as f:
@@ -1694,6 +1695,7 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
     except OSError as e:
         return why + [("unreadable", {"what": "smaps", "error": e.strerror or type(e).__name__})]
     files: list[str] = []
+    other: set[str] = set()
     vma = None
     for line in lines + [""]:
         part = line.split(None, 5)
@@ -1736,6 +1738,8 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
         else:
             if vma is not None:
                 vma["file"] = True
+            if exeid.swapped(f"{PROC}/{pid}/map_files/{part[0]}", path):
+                other.add(path)            # lo que se sepa de esa ruta no es de lo que tiene cargado
             if path not in files:
                 files.append(path)
     if exe.endswith(" (deleted)"):
@@ -1745,6 +1749,8 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
     own = None
     if exe and not exe.endswith(" (deleted)"):
         from arx.modules import pkgdb
+        if exeid.another(pid, exe, PROC):
+            other.add(exe)
         try:
             if not pkgdb.owner(exe) and _root_file(exe):
                 own = os.path.dirname(os.path.dirname(exe))   # /usr/local/samba/sbin/smbd → /usr/local/samba
@@ -1752,7 +1758,8 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
             own = None
     if own in ("/", "/usr", "/usr/local", "/opt"):
         own = None   # una Samba propia vive en su prefijo, no en todo /usr
-    for path, v in file_verdicts(files, own).items():
+    for path, v in {**dict.fromkeys(sorted(other), "other"),
+                    **file_verdicts([p for p in files if p not in other], own)}.items():
         if v != "ok":
             why.append(("exe" if path == exe else "lib", {"path": path, "state": v}))
     return why
@@ -1962,7 +1969,8 @@ def findings(now: float | None = None) -> list[dict]:
 def trust_text(code: str, a: dict) -> str:
     st = {"unowned": tr("it is not from any package"), "changed": tr("changed since its package installed it"),
           "unsigned": tr("its package does not match what its distribution signed"),
-          "pending": tr("its package is not verified yet"), "unproven": tr("it cannot be proven intact")}
+          "pending": tr("its package is not verified yet"), "unproven": tr("it cannot be proven intact"),
+          "other": tr("what is loaded is not the file at that path")}
     if code == "env":
         return tr("started with {var} in its environment", var=_v(a, "var"))
     if code == "traced":

@@ -370,7 +370,7 @@ _NO_PLAN = (
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_gate_late", "log_queue_overflow", "log_rekey", "log_rotated", "log_unsealed_bound", "maintainers_tampered", "manifest_mismatch", "manifest_tamper",
     "modules_signed", "own_memory", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
-    "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
+    "privileged_files", "python_module_new", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
     "smbd_untrusted", "suid_scope_added", "unverified_change", "valuable_brake", "valuable_dir_moved",

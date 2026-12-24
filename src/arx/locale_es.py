@@ -395,6 +395,8 @@ ES = {
         "no hay base de paquetes contra la que comprobarlo",
     "it does not belong to any package":
         "no pertenece a ningún paquete",
+    "what is loaded is not the file at that path":
+        "lo que tiene cargado no es el fichero de esa ruta",
     "changed since its package installed it":
         "cambió desde que lo instaló su paquete",
     "dpkg has no checksum for it: it cannot be proven intact":
@@ -9921,10 +9923,18 @@ ES = {
         "lo que no cargó o ya no responde deja ese límite abierto otra vez en este servidor",
     "a shell or an interpreter running on the host from inside a container is how an escape is used. Its image was already running while the baseline matured (or its escape was accepted) and nothing was dropped in the container, so it is not frozen. If this image does it by design: arx accept":
         "una shell o un intérprete que corre en el host desde dentro de un contenedor es como se aprovecha un escape. Su imagen ya corría mientras la base maduraba (o se aceptó su escape) y no se soltó nada en el contenedor, así que no se congela. Si esta imagen lo hace a propósito: arx accept",
+    "Arx runs inside a container with its own pid namespace":
+        "Arx corre dentro de un contenedor con su propio espacio de pids",
+    "the kernel's bpf LSM is off":
+        "el LSM bpf del núcleo está apagado",
+    "this kernel's BTF lacks what telling which script runs needs":
+        "al BTF de este núcleo le falta lo que hace falta para decir qué guion corre",
     "Arx runs inside a container with its own pid namespace: the kernel's pids are not the ones it sees, so escapes and holds are left to the sweep":
         "Arx corre dentro de un contenedor con su propio espacio de pids: los pids del núcleo no son los que ve, así que los escapes y la retención quedan para el barrido",
     "the host's root could not be read: escapes are left to the sweep":
         "la raíz del host no se pudo leer: los escapes quedan para el barrido",
+    "processes whose script the kernel could not note (map full): {n}":
+        "procesos de los que el núcleo no pudo apuntar su guion (mapa lleno): {n}",
     "kernel marks that did not fit (map full): holds {h}, containers {c}":
         "marcas del núcleo que no cupieron (mapa lleno): retención {h}, contenedores {c}",
     "could not pin the lineage in bpffs ({p}): a restart of the gate starts it afresh":
@@ -10242,12 +10252,90 @@ ES = {
     "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}":
         "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}",
     "It runs with code of others: {what}": "Corre con código de otros: {what}",
-    "The Python modules next to it ({n}) count as part of it: a change in any of them is told again. If it does not use them, put it in a directory of its own": "Los módulos de Python que tiene al lado ({n}) cuentan como parte de él: si cambia alguno, se vuelve a decir. Si no los usa, ponlo en un directorio para él solo",
+    "The modules it can load from around it ({n}) count as part of it: a change in any of them is told again. If it does "
+    "not use them, put it in a directory of its own":
+        "Los módulos que puede cargar de su alrededor ({n}) cuentan como parte de él: si cambia alguno, se vuelve a decir. "
+        "Si no los usa, ponlo en un directorio para él solo",
+    "this kernel does not tell which script each process runs (arx doctor says why), and a command line says whatever its "
+    "process wants: it cannot be accepted. If it is yours, exclude from it:  {line}":
+        "este núcleo no dice qué guion corre cada proceso (arx doctor dice por qué), y una línea de órdenes dice lo que "
+        "quiera su proceso: no se puede aceptar. Si es tuyo, excluye de él:  {line}",
+    "only its command line says that it is {path}, and a process writes there whatever it wants. If it is yours, exclude "
+    "from it:  {line}":
+        "que es {path} solo lo dice su línea de órdenes, y ahí cada proceso escribe lo que quiere. Si es tuyo, excluye de "
+        "él:  {line}",
+    "  · It was already running when Arx began to note which script each process runs. If it is run by its path, restart it "
+    "and accept the next warning":
+        "  · Ya estaba en marcha cuando Arx empezó a apuntar qué guion corre cada proceso. Si se lanza por su ruta, reinícialo "
+        "y acepta el aviso siguiente",
+    "  · To be able to accept it, run it by its path (its first line `#!` and the interpreter, and chmod +x), or from a "
+    "script that is run that way: the kernel then says which one it is":
+        "  · Para poder aceptarlo, lánzalo por su ruta (su primera línea con `#!` y el intérprete, y chmod +x), o desde un "
+        "guion que se lance así: entonces el núcleo dice cuál es",
+    "what it runs is not the file this server has at {path}":
+        "lo que corre no es el fichero que este servidor tiene en {path}",
     "{n} of the files next to it are bytecode of a Python version Arx does not know: it cannot tell whether Python made them "
     "from their source, so they count as they are, and it is told again when Python writes them again":
         "{n} de los ficheros que tiene al lado son bytecode de una versión de Python que Arx no conoce: no puede decir si los "
         "hizo Python de su fuente, así que cuentan como están, y se vuelve a decir cuando Python los escriba otra vez",
-    "It says it was {path}, and next to it there are more Python modules than Arx compares: put it in a directory of its own and you will be able to accept it": "Dice que fue {path}, y a su lado hay más módulos de Python de los que Arx compara: ponlo en un directorio para él solo y podrás aceptarlo",
+    "Python packages installed with pip in {dir}, after the baseline: {names}":
+        "paquetes de Python instalados con pip en {dir} después de sellar la línea base: {names}",
+    "Python programs of this server load from there, also the ones of root. What is installed matches what pip wrote down; "
+    "whether it is what you asked for, only you know. If it was you, accept it (arx accept)":
+        "de ahí cargan los programas de Python de este servidor, también los de root. Lo instalado casa con lo que pip apuntó; "
+        "si es lo que pediste, solo lo sabes tú. Si fuiste tú, acéptalo (arx accept)",
+    "no package installed it, nor pip as it is now, and every Python program that imports it runs it, also the ones of root. "
+    "If it is yours, accept it (arx accept): it is told again only if it changes":
+        "no lo instaló un paquete, ni pip tal como está ahora, y lo ejecuta cada programa de Python que lo importe, también los "
+        "de root. Si es tuyo, acéptalo (arx accept): solo se vuelve a decir si cambia",
+    "Of a package, and not as it installed it: {names}": "De un paquete, y no como lo instaló: {names}",
+    "It has the same name as {path}, which is of a package": "Se llama igual que {path}, que es de un paquete",
+    "new or changed Python code in {dir}: {names}": "código de Python nuevo o cambiado en {dir}: {names}",
+    "saved Python bytecode that is not what its source compiles to: {names}":
+        "bytecode de Python guardado que no es lo que sale de compilar su fuente: {names}",
+    "Python loads it instead of the source if its date matches. Delete it and Python writes it again; if it comes back, look "
+    "for who writes it":
+        "Python lo carga en lugar de la fuente si su fecha casa. Bórralo y Python lo escribe otra vez; si vuelve a salir, busca "
+        "quién lo escribe",
+    "new saved Python bytecode that Arx cannot compare with its source: {names}":
+        "nuevo bytecode de Python guardado que Arx no puede comparar con su fuente: {names}",
+    "its source did not change, and it is of another version of Python than the one Arx runs on, or too big. Python loads it "
+    "instead of the source if its date matches. Delete it and Python writes it again; if it was you, accept it (arx accept)":
+        "su fuente no cambió, y es de otra versión de Python que la que usa Arx, o demasiado grande. Python lo carga en lugar "
+        "de la fuente si su fecha casa. Bórralo y Python lo escribe otra vez; si fuiste tú, acéptalo (arx accept)",
+    "{n} of its compiled files (.pyc) are of another version of Python, and Arx cannot compare them with their source":
+        "{n} de sus ficheros compilados (.pyc) son de otra versión de Python, y Arx no puede compararlos con su fuente",
+    "Python packages in {dir} that say pip installed them, and Arx did not see it run: {names}":
+        "paquetes de Python en {dir} que dicen que los instaló pip, y Arx no lo vio correr: {names}",
+    "Arx does not see here with which arguments each Python starts ({why}): only an installer run by its own name (pip, uv) counts as seen":
+        "Arx no ve aquí con qué argumentos arranca cada Python ({why}): solo cuenta como visto un instalador ejecutado por su nombre (pip, uv)",
+    "not loaded yet":
+        "aún sin cargar",
+    "they match the list next to them (RECORD), but whoever puts files there can write that list too. Python programs of this "
+    "server load from there, also the ones of root. If it was you, accept it (arx accept)":
+        "casan con la lista que tienen al lado (RECORD), pero quien ponga ficheros ahí también puede escribir esa lista. De "
+        "ahí cargan los programas de Python de este servidor, también los de root. Si fuiste tú, acéptalo (arx accept)",
+    "the Pythons that are running load from more directories than Arx compares ({n})":
+        "los Python que están corriendo cargan de más directorios de los que Arx compara ({n})",
+    "what changes in the rest is not told": "lo que cambie en los demás no se dice",
+    "{dir} has more Python files than Arx compares ({n})": "{dir} tiene más ficheros de Python de los que Arx compara ({n})",
+    "what changes in it is not told": "lo que cambie en él no se dice",
+    "Python code that no package installed was already there, and Arx takes it as normal: {names}":
+        "ya había código de Python que no instaló ningún paquete, y Arx lo da por normal: {names}",
+    "from now on, Arx tells what changes in the directories Python loads from. Look at them once: if one is not yours, find "
+    "out who put it there":
+        "desde ahora, Arx dice lo que cambie en los directorios de donde carga Python. Míralos una vez: si alguno no es tuyo, "
+        "averigua quién lo puso",
+    " and {n} more": " y {n} más",
+    "What Arx knew about them was gone, and it starts again": "Lo que Arx sabía de ellos ya no estaba, y empieza otra vez",
+    "It says it was {path}, and what it can load from around it is not as it was at that moment, or there was no time to "
+    "look: Arx cannot say it is the same program":
+        "Dice que fue {path}, y lo que puede cargar de su alrededor no está como en ese momento, o no dio tiempo a mirarlo: "
+        "Arx no puede decir que sea el mismo programa",
+    "It says it was {path}, and around it there are more modules than Arx compares: put it in a directory of its own and "
+    "you will be able to accept it":
+        "Dice que fue {path}, y a su alrededor hay más módulos de los que Arx compara: ponlo en un directorio para él solo y "
+        "podrás aceptarlo",
     "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
     "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":
         "{tool} lee lo que se le diga, y nada dice de quién es esta copia. Si es tuya, excluye los ficheros:  {line}  · "
