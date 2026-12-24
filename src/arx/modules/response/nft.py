@@ -18,6 +18,7 @@ from arx.modules import selfnet, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem, policy
 from arx.textio import textlines
 from arx.statelock import serialized
+from arx.modules import treeops
 
 
 # ── ejecución Tier 1 ─────────────────────────────────────────────────────────
@@ -1018,7 +1019,7 @@ def migrate_block_sets(listing: str | None = None) -> bool | None:
     if not todo:
         if terse and _migration_state().exists():   # S3: ya tienen su techo (por la vía que sea): nada que avisar
             try:
-                _migration_state().unlink()
+                treeops.remove(_migration_state(), missing_ok=False)
             except OSError:
                 pass
         return None
@@ -1075,7 +1076,7 @@ def _migrate(todo: list[str]) -> bool:
     _reconcile_after(todo, merged_all)
     _migration["done_at"] = time.monotonic()
     try:
-        _migration_state().unlink()
+        treeops.remove(_migration_state(), missing_ok=False)
     except OSError:
         pass
     return True

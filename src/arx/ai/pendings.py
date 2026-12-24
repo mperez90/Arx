@@ -774,6 +774,7 @@ def _integrity_snapshot(path: str) -> dict:
 
 @serialized("state")
 def _integrity_restore(path: str, snap: dict) -> None:
+    from arx.modules import treeops
     from arx.modules import baseline, response
     with config.locked("baseline"):
         b = baseline.load()
@@ -790,7 +791,7 @@ def _integrity_restore(path: str, snap: dict) -> None:
     if snap.get("vault_entry") is None:
         manifest.pop(path, None)
         try:
-            q.unlink()
+            treeops.remove(q, missing_ok=False)
         except OSError:
             pass
     else:

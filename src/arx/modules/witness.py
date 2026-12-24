@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 from arx import __version__, config, consensus, ed25519
 from arx.i18n import tr
 from arx.modules import logchain, logcursor
+from arx.modules import treeops
 
 DEFAULT_INTERVAL_S = 60
 MIN_INTERVAL_S, MAX_INTERVAL_S = 15, 600
@@ -87,9 +88,9 @@ def secret() -> bytes:
     try:
         os.link(tmp, path)      # si otro proceso la creó a la vez, vale la suya
     except FileExistsError:
-        os.unlink(tmp)
+        treeops.remove(tmp, missing_ok=False)
         return secret()
-    os.unlink(tmp)
+    treeops.remove(tmp, missing_ok=False)
     return raw
 
 
@@ -283,7 +284,7 @@ def set_pause(seconds: float, reason: str, now: float | None = None) -> dict:
 
 def end_pause() -> None:
     try:
-        os.unlink(_pause_path())
+        treeops.remove(_pause_path(), missing_ok=False)
     except FileNotFoundError:
         pass
 

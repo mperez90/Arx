@@ -170,10 +170,12 @@ class TheCommandSide(unittest.TestCase):
         self.assertEqual(len(n), 2)
         self.assertFalse(self.f.exists())
 
-    def test_the_gate_saying_no_leaves_it_in_place(self):
+    def test_the_gate_saying_no_leaves_it_in_place_with_the_error_of_always(self):
         unlink, n = self.denied_once()
         with mock.patch.object(treeops.os, "unlink", unlink), mock.patch.object(treeops, "_ask_gate", lambda *a: False):
-            self.assertFalse(treeops.remove(self.f))
+            with self.assertRaises(PermissionError) as e:
+                treeops.remove(self.f)
+        self.assertEqual(e.exception.errno, errno.EPERM)
         self.assertEqual(len(n), 1)
         self.assertTrue(self.f.exists())
 

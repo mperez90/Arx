@@ -24,6 +24,7 @@ import re
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from arx.modules import treeops
 
 SNAP_DEBIAN = "https://snapshot.debian.org"
 SNAP_UBUNTU = "https://snapshot.ubuntu.com"
@@ -385,7 +386,7 @@ def _cache_get(ckey: tuple, certs: list, comp: str, arch: str) -> tuple[str, tup
             return str(p), tuple(want)
         for gone in (p, d / f"{name}_InRelease"):
             try:
-                os.unlink(gone)
+                treeops.remove(gone, missing_ok=False)
             except OSError:
                 pass
     return None
@@ -413,7 +414,7 @@ def _cache_put(ckey: tuple, ext: str, data: bytes, inrelease: bytes) -> str | No
         for _m, size, path in files:
             if total <= CACHE_MAX_BYTES or path in (str(p), str(d / f"{_cache_name(ckey)}_InRelease")):
                 continue
-            os.unlink(path)
+            treeops.remove(path, missing_ok=False)
             total -= size
         return str(p)
     except OSError:

@@ -46,6 +46,7 @@ from arx import config, i18n, runcmd
 from arx.i18n import tr
 from arx.modules import statsig, vitals
 from arx.textio import textlines, textread
+from arx.modules import treeops
 
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
 DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refused. To lift it:  arx protect off\n"
@@ -2687,7 +2688,7 @@ def _drop_unlocked() -> None:
                 if stem == tpmseal.AUTH_FILE and not _reseal_with_old_auth(base.with_name(n)):
                     continue      # sin poder volver a sellarlo ahora (el TPM no contesta): otra vez, en otro arranque
                 with contextlib.suppress(OSError):
-                    os.unlink(base.with_name(n))
+                    treeops.remove(base.with_name(n), missing_ok=False)
 
 
 def _listing_set(path, sets) -> str | None:
@@ -3025,7 +3026,7 @@ class Keeper:
             doc = self._totp_doc(held)
             path.parent.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 st = os.fstat(fd)
@@ -3039,7 +3040,7 @@ class Keeper:
             finally:
                 os.close(fd)
             with contextlib.suppress(OSError):
-                os.unlink(old)
+                treeops.remove(old, missing_ok=False)
             kept = False
             try:
                 os.link(path, old)                   # el inodo de antes sigue ocupado mientras el núcleo lo liste
@@ -3049,7 +3050,7 @@ class Keeper:
             os.replace(tmp, path)
         except Exception:  # noqa: BLE001 - sin escribir, se intenta en el siguiente repaso
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             return False
         self.totp_inode = ino
         self.totp_gen = (ino, gen)
@@ -3062,7 +3063,7 @@ class Keeper:
                 pass
         if kept and dropped:
             with contextlib.suppress(OSError):
-                os.unlink(old)
+                treeops.remove(old, missing_ok=False)
         if isinstance(getattr(self, "auth", None), dict):
             self.auth["totp_prints"] = [new_prints]
             with contextlib.suppress(Exception):
@@ -4086,7 +4087,7 @@ class Keeper:
         if not rest:
             for path in (_totp_path(), _totp_key_path()):
                 with contextlib.suppress(OSError):
-                    os.unlink(path)
+                    treeops.remove(path, missing_ok=False)
             return gone
         path = _totp_path()
         tmp = path.with_name(f".{TOTP_FILE}.{os.getpid()}.left")
@@ -4100,7 +4101,7 @@ class Keeper:
             os.replace(tmp, path)
         except OSError as e:
             with contextlib.suppress(OSError):
-                os.unlink(tmp)
+                treeops.remove(tmp, missing_ok=False)
             vitals.swallowed("selfprotect.Keeper._drop_handed_back", e)
             return []
         self.totp_saved = rest
@@ -10833,7 +10834,7 @@ def remove_dropin() -> bool:
     removed, ok = False, True
     for path in dropins():
         try:
-            os.unlink(path)
+            treeops.remove(path, missing_ok=False)
             removed = True
         except FileNotFoundError:
             continue   # no estaba
@@ -11909,7 +11910,7 @@ def limits_cmd(args) -> int:
                     raise OSError(path)
             else:
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(path)
+                    treeops.remove(path, missing_ok=False)
         except OSError as e:
             print(tr("⚠ The gate took the limits, but their drop-in could not be written ({e}).", e=e))
             return 1
@@ -12084,7 +12085,7 @@ def revert_cmd(ask=None) -> int:
                 value, path = now["files"][key], _watched_path(key)
                 if value is None:
                     try:
-                        os.unlink(path)
+                        treeops.remove(path, missing_ok=False)
                     except FileNotFoundError:
                         pass
                 else:
@@ -13565,7 +13566,7 @@ def _start_relay(relay: dict) -> str | None:
     digest = accepted_pyz_digest()
     spec = f"{digest[0]}:{digest[1]}" if isinstance(digest, tuple) else "none:" + digest.replace(" ", "_")[:120]
     with contextlib.suppress(OSError):
-        os.unlink(gaterelay.STATE)
+        treeops.remove(gaterelay.STATE, missing_ok=False)
     sets = [a for p in sorted(relay) for a in ("--set", p)]
     try:
         r = runcmd.run(["systemd-run", f"--unit={gaterelay.UNIT}", "--service-type=notify", "--collect", "--quiet",
@@ -14066,7 +14067,7 @@ def _unsaved_mark(info: dict) -> bool:
         except OSError:
             for p in (tmp, run):
                 with contextlib.suppress(OSError):
-                    os.unlink(p)
+                    treeops.remove(p, missing_ok=False)
     if state is not None:
         try:
             fd = os.open(state, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
@@ -14180,7 +14181,7 @@ def _unsaved_clear() -> None:
     for path in _unsaved_paths():
         if path is not None:
             with contextlib.suppress(OSError):
-                os.unlink(path)
+                treeops.remove(path, missing_ok=False)
 
 
 def _at(t) -> str:
@@ -14412,7 +14413,7 @@ def keep_slices(floor: dict, root: str = CGROUP, control_roots=SLICE_CONTROL_ROO
                 if not f.endswith(".conf") or not _lowers(path, floor):
                     continue
                 try:
-                    os.unlink(path)
+                    treeops.remove(path, missing_ok=False)
                     removed.append(path)
                 except OSError:
                     continue
@@ -14485,7 +14486,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     for unit in _identity_units():
         for path in foreign_dropins(unit, accepted):
             try:
-                os.unlink(path)
+                treeops.remove(path, missing_ok=False)
                 removed.append(path)
             except FileNotFoundError:
                 continue
@@ -14495,7 +14496,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if removed or slice_dropins:
         for d in sorted({os.path.dirname(p) for p in removed + slice_dropins}):
             with contextlib.suppress(OSError):
-                os.rmdir(d)          # solo si quedó vacío
+                treeops.rmdir(d)          # solo si quedó vacío
         _daemon_reload()
     fixed, failed = _keep_unit_files()
     from arx.modules import gate, service

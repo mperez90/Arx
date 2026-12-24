@@ -43,6 +43,7 @@ from arx.i18n import tr
 from arx.modules import nftnl, pkgdb, statsig, sweepcache
 from arx.modules.maintenance import NoAnswer
 from arx.textio import textlines
+from arx.modules import treeops
 
 OBSERVE_DAYS = 40
 JITTER_DAYS = 15
@@ -1413,7 +1414,7 @@ def _unpin(unit: str) -> None:
     integrity.retire_own(os.path.join(SYSTEMD_DIR, f"{unit}.d", DROPIN))   # antes de borrar: no es un aviso
     for p in (os.path.join(SYSTEMD_DIR, f"{unit}.d", DROPIN), str(_files_dir() / f"{unit}.nft")):
         try:
-            os.unlink(p)
+            treeops.remove(p, missing_ok=False)
         except OSError:
             pass
 

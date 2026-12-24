@@ -32,7 +32,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import time
@@ -41,6 +40,7 @@ from pathlib import Path
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
+from arx.modules import treeops
 
 EVERY_S = 3600
 MAX_IDLE_SKIPS = 2
@@ -251,7 +251,7 @@ def drop(b: dict, name: str) -> bool:
         return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
     if kind == "copies":
         d = _copies_root() / _rootkey(b["root"]) / name
-        shutil.rmtree(d, ignore_errors=True)
+        treeops.rmtree(d, ignore_errors=True)
         return not d.exists()
     return False
 
@@ -353,7 +353,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     budget = _disk_budget(base, s["copies_max_gb"])
     used = _store_bytes(base)
     tmp = base / (name + ".part")
-    shutil.rmtree(tmp, ignore_errors=True)
+    treeops.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp / "data", mode=0o700)
     index: dict[str, dict] = {}
     new_bytes, seen, skipped = 0, 0, 0
@@ -521,7 +521,7 @@ class _View:
             _run(["umount", self.mnt])
             _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
             try:
-                os.rmdir(self.mnt)
+                treeops.rmdir(self.mnt)
             except OSError:
                 pass
         return False

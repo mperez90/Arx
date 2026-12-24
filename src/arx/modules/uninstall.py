@@ -13,12 +13,12 @@ primera vez. `apt remove` y `dnf remove` (con permiso) conservan el estado, las 
 from __future__ import annotations
 
 import os
-import shutil
 import time
 
 from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
+from arx.modules import treeops
 
 GATE_GONE_WAIT_S = 30.0
 DENIED = 3            # como `authorize-upgrade --check`: lo único que hace abortar al paquete
@@ -97,7 +97,7 @@ def _dirs() -> list:
 def _state(ctx: dict) -> str | None:
     for d in ctx.get("dirs") or []:
         try:
-            shutil.rmtree(d)
+            treeops.rmtree(d)
         except FileNotFoundError:
             pass
         except OSError as e:

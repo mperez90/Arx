@@ -106,15 +106,12 @@ def _ask_gate(op: str, path: str) -> bool:
     return bool(r.get("ok"))
 
 
-def _again(fn, p: str, op: str) -> bool:
-    """Lo que el núcleo negó: con la autorización del gate, una vez más."""
+def _again(fn, p: str, op: str, denied: OSError) -> bool:
+    """Lo que el núcleo negó: con la autorización del gate, una vez más. Sin ella, el error de siempre (EPERM)."""
     if not _ask_gate(op, _real(p)):
-        return False
-    try:
-        fn(p)
-        return True
-    except FileNotFoundError:
-        return False
+        raise denied
+    fn(p)
+    return True
 
 
 def remove(path, missing_ok: bool = True) -> bool:
@@ -131,25 +128,36 @@ def remove(path, missing_ok: bool = True) -> bool:
     except PermissionError as e:
         if e.errno != errno.EPERM or not protected(p):
             raise
-    return _again(os.unlink, p, "unlink")
+        denied = e
+    return _again(os.unlink, p, "unlink", denied)
 
 
-def rmdir(path) -> bool:
-    """Quita un directorio vacío de un sitio de Arx (como `remove`)."""
+def rmdir(path, missing_ok: bool = False) -> bool:
+    """Quita un directorio vacío de un sitio de Arx (como `remove`; como os.rmdir, falla si no está, salvo con
+    `missing_ok`)."""
     p = str(path)
     try:
         os.rmdir(p)
         return True
     except FileNotFoundError:
-        return False
+        if missing_ok:
+            return False
+        raise
     except PermissionError as e:
         if e.errno != errno.EPERM or not protected(p):
             raise
-    return _again(os.rmdir, p, "rmdir")
+        denied = e
+    return _again(os.rmdir, p, "rmdir", denied)
 
 
-def rmtree(path) -> bool:
-    """Quita un directorio entero de un sitio de Arx, de abajo arriba, sin seguir enlaces. True si no queda."""
+def rmtree(path, ignore_errors: bool = False) -> bool:
+    """Quita un directorio entero de un sitio de Arx, de abajo arriba, sin seguir enlaces. True si no queda. Con
+    `ignore_errors`, lo que no se pudo quitar se queda y no es un error (como shutil.rmtree)."""
+    if ignore_errors:
+        try:
+            return rmtree(path)
+        except OSError:
+            return not os.path.lexists(str(path))
     p = str(path)
     if not os.path.lexists(p):
         return True
@@ -163,6 +171,6 @@ def rmtree(path) -> bool:
             if os.path.islink(full):
                 remove(full)
             else:
-                rmdir(full)
-    rmdir(p)
+                rmdir(full, missing_ok=True)
+    rmdir(p, missing_ok=True)
     return not os.path.lexists(p)

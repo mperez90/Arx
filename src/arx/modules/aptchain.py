@@ -41,6 +41,7 @@ import zlib
 from arx import config, openpgp
 from arx.modules import statsig
 from arx.textio import textlines
+from arx.modules import treeops
 
 LISTS = "/var/lib/apt/lists"
 CACHE = "/var/cache/apt/archives"
@@ -723,7 +724,7 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
         except (OSError, ValueError, TimeoutError):
             pass
         try:
-            os.unlink(tmp)
+            treeops.remove(tmp, missing_ok=False)
         except OSError:
             pass
     return None
