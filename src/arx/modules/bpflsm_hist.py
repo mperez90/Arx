@@ -555,7 +555,7 @@ OLD_BUILDS = {
     "l_ptrace": (_v_ptrace_a2d824ca, _v_ptrace_7340bf5a,),
     "l_kill": (_v_kill_21fb7237, _v_kill_b5114a90,),
     "l_ioctl": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
-    "l_ioctl32": (_v_open_0f8ed0e5,),
+    "l_ioctl32": (_v_open_24807a19, _v_open_0f8ed0e5,),
     "l_lock": (_v_open_ce9c4381, _v_open_24807a19, _v_open_0f8ed0e5,),
     "l_map": (_v_map_047bf4da, _v_map_25536b52, _v_map_3ff39c5a, _v_map_7a8e1e6b, _v_map_97b756e2, _v_map_f811ca94,),
     "l_open": (_v_open_ce9c4381, _v_open_c5c46f5e, _v_open_24807a19, _v_open_0f8ed0e5,),
