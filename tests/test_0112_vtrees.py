@@ -2568,6 +2568,30 @@ class LiveMappings(unittest.TestCase):
         fs.vm.put(fs.vm.get(files[2] + OFF["d_inode"], 8) + OFF["i_generation"], 4, 99)   # otra generación
         self.assertEqual(self.mm(fs, fs.dentry(fs.tree)), 0)
 
+    def test_an_address_space_of_another_inode_with_the_same_generation_is_dead(self):
+        fs = Fs(budget=2)
+        a, b_, c = (fs.dentry(fs.tree) for _ in range(3))
+        [self.mm(fs, f) for f in (a, b_)]
+        fs.vm.now += 61 * SEC
+        stranger = fs.vm.alloc(256)                                    # otro inodo, la misma generación (1)
+        fs.vm.put(stranger + OFF["i_ino"], 8, 4242)
+        fs.vm.put(stranger + OFF["i_generation"], 4, 1)
+        fs.vm.put(fs.mapping(fs.vm.get(a + OFF["d_inode"], 8)) + OFF["mapping_host"], 8, stranger)
+        self.assertEqual(self.mm(fs, c), 0)
+
+    def test_the_reserve_counts_only_accounts_without_a_learned_budget(self):
+        fs = Fs(budget=10)
+        fs.vm.update(32, struct.pack("<I", 1), struct.pack("<Q", 4))
+        fs.as_user(1003)
+        fs.vm.update(19, struct.pack("<Q", (1003 << 32) | 1), struct.pack("<Q", 6))
+        [self.mm(fs, fs.dentry(fs.tree)) for _ in range(5)]                # aprendida: fuera de la reserva
+        fs.as_user(1001)
+        mine = [fs.dentry(fs.tree) for _ in range(5)]
+        self.assertEqual([self.mm(fs, f) for f in mine[:4]], [0] * 4)
+        inode = fs.vm.get(mine[0] + OFF["d_inode"], 8)
+        fs.vm.put(fs.mapping(inode) + OFF["mmap_writable"], 4, 0)          # una de la reserva se deshizo
+        self.assertEqual(self.mm(fs, mine[4]), 0)                          # 3 vivas en la reserva: cabe
+
     def test_a_file_counted_in_this_window_is_still_a_live_mapping(self):
         fs = Fs(budget=3)
         f = fs.dentry(fs.tree)
@@ -2703,6 +2727,12 @@ class LiveSeeding(unittest.TestCase):
         self.addCleanup(os.unlink, f.name)
         self.assertTrue(kshield.live_supported(f.name))
         self.assertFalse(kshield.live_supported("/nonexistent"))
+        old = BTFBuilder()
+        old.add("bpf_func_id", 6, 1, 4, struct.pack("<Ii", old.s("BPF_FUNC_loop"), 181))
+        with tempfile.NamedTemporaryFile(delete=False) as g:
+            g.write(old.blob())
+        self.addCleanup(os.unlink, g.name)
+        self.assertFalse(kshield.live_supported(g.name))                     # un núcleo sin él
         vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
         loads = []
 

@@ -359,6 +359,7 @@ class Keeper(unittest.TestCase):
                 mock.patch.object(vbudget, "save", return_value={"state": {}, "root": "r"}):
             k._valuable_sync(kc)
             self.assertEqual(calls[-1]["budgets"], {T: vbudget.CEILING})
+            self.assertEqual(calls[-1]["pool_caps"], {T: vbudget.CEILING})   # ktrees-map: la reserva del árbol
             self.assertEqual([e["action"] for e in k.events], ["valuable_budget_sealed"])
             k._vlearn.state["trees"][T]["watched_s"] = vbudget.LEARN_S - 1
             k._vlearn.state["trees"][T]["tops"] = {"1000": [[150, 1, "b1"]]}
