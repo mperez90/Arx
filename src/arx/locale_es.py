@@ -11346,6 +11346,19 @@ ES = {
     "addresses with no name ({ip})": "direcciones sin nombre ({ip})",
     "{who} sent {gb} GB to {dst} in the last 24 h; its highest day was {top} GB":
         "{who} mandó {gb} GB a {dst} en las últimas 24 h; su día más alto era de {top} GB",
+    "a new tunnel: {what}": "un túnel nuevo: {what}",
+    "the tunnel {what} talks to a new machine: {to}": "el túnel {what} habla con una máquina nueva: {to}",
+    "it has not connected yet": "aún no se ha conectado",
+    ", in the container {name}": ", en el contenedor {name}",
+    ", held by {program}": ", abierto por {program}",
+    ", made by {unit}": ", creado por {unit}",
+    "the tunnel {name}": "el túnel {name}",
+    "what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a cluster network or a "
+    "site-to-site link looks like this: if it is yours, arx accept":
+        "lo que pasa por él no tiene ninguna cuenta detrás, y adónde va lo decide la máquina del otro extremo. Una VPN, la red de un clúster "
+        "o un enlace entre sedes son así: si es tuyo, arx accept",
+    "a VPN or a link between sites is normal when somebody set it up: check who did and where it goes":
+        "una VPN o un enlace entre sedes es normal si alguien lo montó: mira quién lo hizo y adónde va",
     "{who} sent {gb} GB to {dst} in the last 24 h, where it had never sent that much":
         "{who} mandó {gb} GB a {dst} en las últimas 24 h; nunca le había mandado tanto",
     "a copy of the data leaving slowly looks like this, and so does the first run of a new backup. If it is yours: arx "

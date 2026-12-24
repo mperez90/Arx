@@ -39,7 +39,7 @@ UNNAMED, ALL = "ip", "*"
 TAG = "arx-volume-1"
 _lock = threading.Lock()
 _state: dict = {"last": {}, "acc": {}, "judged": 0.0, "reads": 0,
-                "waiting": {}}
+                "waiting": {}, "labels": {}}
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
@@ -101,6 +101,13 @@ def ingest(elements: list[tuple[tuple, int]]) -> None:
                 _state["acc"][key] = _state["acc"].get(key, 0) + delta
         _state["last"] = now
         _state["reads"] += 1
+
+
+def note(who: str, label: str, ip: str, nbytes: int) -> None:
+    """Bytes que mandó a esa dirección algo que no es una cuenta de este host (un túnel del núcleo): los cuenta quien lo sabe."""
+    with _lock:
+        _state["labels"][who] = label
+        _state["acc"][(who, None, ip)] = _state["acc"].get((who, None, ip), 0) + nbytes
 
 
 def read_kernel() -> bool:
@@ -201,6 +208,7 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
     from arx.modules import beacon, egress, egressbook
     with _lock:
         acc, _state["acc"] = _state["acc"], {}
+        labels, _state["labels"] = _state["labels"], {}
     who_of: dict[tuple, tuple] = {}
     hour, who_is, top = str(int(now // 3600)), {}, {}
     with egressbook._lock:
@@ -208,7 +216,8 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
         for (uid, cg, dst), n in acc.items():
             if (uid, cg) not in who_of:
                 path = cgroup_path(cg) if cg is not None and cgroup_path else None
-                who_of[(uid, cg)] = (*beacon.principal(("out", egress.owner_uid(uid), cg), cgroup_path), path)
+                who_of[(uid, cg)] = (uid, labels.get(uid, uid), None, None) if isinstance(uid, str) else \
+                    (*beacon.principal(("out", egress.owner_uid(uid), cg), cgroup_path), path)
             who, label, user, path = who_of[(uid, cg)]
             if egress.own(path):
                 continue
@@ -218,7 +227,7 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
                 e = table.setdefault(pair, {"first": round(now), "h": {}})
                 e["h"][hour] = int(e["h"].get(hour, 0)) + n
                 e["last"] = round(now)
-                who_is[pair] = {"who": who, "label": label, "user": user, "uid": uid, "path": path, "dest": pair.rpartition("|")[2]}
+                who_is[pair] = {"who": who, "label": label, "user": user, "uid": None if isinstance(uid, str) else uid, "path": path, "dest": pair.rpartition("|")[2]}
                 if n > top.get(pair, (0, ""))[0]:
                     top[pair] = (n, dst)
         for pair, (_n, dst) in top.items():

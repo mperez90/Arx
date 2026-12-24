@@ -312,6 +312,11 @@ def _listen(sock: socket.socket) -> None:
                 volume.read_kernel()
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.volume", _err)
+            try:   # 0.1.3: los túneles del núcleo, y lo que manda cada uno
+                from arx.modules import tunnels
+                tunnels.scan()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.tunnels", _err)
             # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC). Aunque las reglas de
             # latidos no carguen: su muestreo (por sock_diag) dice también cuándo apareció cada conexión
             try:
@@ -858,6 +863,9 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     # 0.1.2 · egreso: el día entero de cada actor con cada destino
     from arx.modules import volume
     out += _quiet(lambda: volume.judge(sets.get(volume.SET_KEY) or (), cgroup_path, eyes, now, admins=admins_once()), [])
+    # 0.1.3: una interfaz que lleva el tráfico a otra máquina, o un extremo suyo que no estaba
+    from arx.modules import tunnels
+    out += _quiet(lambda: tunnels.findings(sets.get(tunnels.SET), learning), [])
     # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta
     from arx.modules import sensorcap
     out += _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now), [])

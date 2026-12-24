@@ -287,6 +287,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                        N_("a channel open day and night can be a new integration: look at the destination")),
     "egress_volume": (0, N_("log and alert"), True,
                       N_("a day with far more data than ever can be a new backup: look at where it goes")),
+    # 0.1.3: una interfaz que lleva el tráfico a otra máquina, o un extremo suyo que no estaba
+    "net_tunnel": (0, N_("log and alert"), True,
+                   N_("a VPN or a link between sites is normal when somebody set it up: check who did and where it goes")),
     # lo aprendido, vuelto a mirar: contra las vacunas y la reputación cada día, y un resumen al terminar de aprender
     "learned_bad": (0, N_("log and alert"), True,
                     N_("a shared address can carry other people's reputation: look at what opens the connection")),

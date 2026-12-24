@@ -100,6 +100,14 @@ def recent_exec(pid: int, start: int) -> dict | None:
         return dict(hit[1])
 
 
+def latest_of(names) -> dict | None:
+    """El último exec de un servicio de los últimos RECENT_TTL_S cuyo programa se llama así. Copia."""
+    since = time.monotonic() - RECENT_TTL_S
+    with _recent_lock:
+        hit = next((ev for t, ev in reversed(_recent.values()) if t >= since and os.path.basename(str(ev.get("exe") or "")) in names), None)
+        return dict(hit) if hit else None
+
+
 def status() -> dict:
     from arx.modules import execfanwatch
     return {"mode": _state.get("mode"), "lost": _state.get("lost", 0), "rcvbuf": _state.get("rcvbuf"),
