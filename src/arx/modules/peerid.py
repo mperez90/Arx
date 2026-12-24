@@ -1,7 +1,7 @@
 """Arx · peerid: quién está de verdad al otro lado de un socket unix (0.1.2 · V1).
 
 El número de pid de SO_PEERCRED dice quién conectó, no quién tiene ahora el otro extremo: una conexión abierta y pasada a
-otro proceso habla por quien herede después ese número, y root puede forzarlo. Para lo que solo puede pedir un proceso
+otro proceso no es la de ese proceso, y el número puede ser ya de otro. Para lo que solo puede pedir un proceso
 concreto de Arx (el guardián, el ExecStopPost de su unidad, el relevo, otro gate), el gate comprueba en cada petición
 que ese proceso tiene AHORA el otro extremo de esta conexión:
 
@@ -10,8 +10,7 @@ que ese proceso tiene AHORA el otro extremo de esta conexión:
   2. de la tabla de descriptores de ese proceso (pidfd_getfd, ≥ 5.6), el que es el otro extremo: su SO_COOKIE (64 bits, no
      se reutiliza) y sock_diag exacto en los dos sentidos, (mi inodo, mi cookie) → su inodo, y (su inodo, su cookie) → el
      mío. El número de inodo que da /proc solo sirve para elegir candidatos (32 bits, común a todas las familias);
-  3. si se pide, que ese descriptor tenga close-on-exec (uno que pasó por un exec no lo lleva: «conectar, dejar una copia
-     y hacer exec del programa bueno»);
+  3. si se pide, que ese descriptor tenga close-on-exec (uno heredado a través de un exec no lo lleva);
   4. el mismo pidfd, vivo, de principio a fin.
 Si falta algo (sin unix_diag, sin permiso de ptrace, un núcleo sin estas llamadas), no: se niega el papel y se dice el
 motivo; nunca se vuelve al número.

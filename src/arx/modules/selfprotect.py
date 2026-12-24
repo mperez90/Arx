@@ -6270,7 +6270,7 @@ class Keeper:
         except (OSError, AttributeError):
             return False
         # V1 (peerid): y que ese proceso tenga AHORA el otro extremo de esta conexión, con close-on-exec (un papel que se
-        # gana por lo que se es: conectar, dejar una copia a otro y hacer exec del programa bueno no lo da)
+        # gana por lo que se es: un descriptor heredado a través de un exec no lo da)
         return len(peer) > 2 and _conn_verified(peer[2], peer[1], pid, cloexec=True)
 
     def _handle_request(self, c: socket.socket, pid) -> None:

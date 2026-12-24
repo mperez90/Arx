@@ -202,12 +202,12 @@ class TheProcessHoldsTheOtherEndNow(unittest.TestCase):
         self.assertTrue(all(fd in p.closed for fd in p.got), "lo cogido se suelta")
 
     def test_the_same_number_but_another_socket_is_not_it(self):
-        """Hueco A: el número de inodo de /proc no identifica (32 bits, todas las familias): decide la cookie."""
+        """El número de inodo de /proc no identifica un socket (32 bits, todas las familias): decide la cookie."""
         p = _Proc({5: (self.THEIRS, 99, True)}, self.peers())
         self.assertEqual(p.holds(), "does not hold it")
 
     def test_it_must_be_close_on_exec_when_asked(self):
-        """Hueco B: conectar, dejar una copia a otro y hacer exec del programa bueno: esa copia no lleva close-on-exec."""
+        """Un descriptor heredado a través de un exec no lleva close-on-exec: para estos papeles, no vale."""
         p = _Proc({5: (self.THEIRS, self.THEIR_CK, False)}, self.peers())
         self.assertEqual(p.holds(cloexec=True), "not close-on-exec")
         self.assertIsNone(p.holds(cloexec=False))
