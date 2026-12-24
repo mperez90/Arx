@@ -1317,7 +1317,8 @@ def _not_its_window(e: dict) -> str:
 def kdump_why(code: str | None, what: str = "") -> str | None:
     """Por qué no se dio por bueno el kdump de la distribución (los códigos de kdumpid)."""
     texts = {
-        "turn": tr("the crash kernel of this boot had already been loaded once; changing it takes a window"),
+        "turn": tr("the crash kernel of this boot had already been loaded once and its packages were not updated since; "
+                   "changing it takes a window"),
         "late": tr("Arx could not finish checking it in time"),
         "gone": tr("it ended before Arx finished checking it"),
         "traced": tr("another process was attached to it"),
@@ -1358,6 +1359,10 @@ def _kdump_finding(e: dict, who: str) -> dict | None:
                 "fp_key": f"kernel_code_denied|kexec_mem|{e.get('exe') or e.get('comm')}"}
     if e.get("shutdown"):
         return None
+    if e.get("window") == "update":
+        return {"sev": "info", "kind": "kernel_code_load", "target": target,
+                "detail": tr("the crash kernel (kdump) was unloaded while its package is updated; its service loads it again"),
+                "fp_key": f"kernel_code_unload|update|{int(float(e.get('at') or 0)) // 3600}"}
     return {"sev": "info" if e.get("window") == "open" else "high", "kind": "kernel_code_load", "target": target,
             "detail": tr("{who} unloaded the crash kernel (kdump) from {place}: if the server panics it will not save a "
                          "dump", who=who, place=_place(e)) if e.get("pid") else

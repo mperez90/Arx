@@ -3658,8 +3658,12 @@ ES = {
         ". Había una ventana abierta, pero es de otra sesión: solo puede cargar la que la abrió",
     "outside any service": "fuera de cualquier servicio",
     "this kernel's BTF lacks what it needs": "al BTF de este núcleo le falta lo que necesita",
-    "the crash kernel of this boot had already been loaded once; changing it takes a window":
-        "el núcleo de volcado de este arranque ya se había cargado una vez; cambiarlo pide una ventana",
+    "the crash kernel of this boot had already been loaded once and its packages were not updated since; changing it "
+    "takes a window":
+        "el núcleo de volcado de este arranque ya se había cargado una vez y sus paquetes no se han actualizado desde "
+        "entonces; cambiarlo pide una ventana",
+    "the crash kernel (kdump) was unloaded while its package is updated; its service loads it again":
+        "el núcleo de volcado (kdump) se descargó mientras se actualiza su paquete; su servicio lo carga de nuevo",
     "Arx could not finish checking it in time": "a Arx no le dio tiempo a comprobarlo",
     "it ended before Arx finished checking it": "terminó antes de que Arx acabara de comprobarlo",
     "another process was attached to it": "otro proceso estaba enganchado a él",
