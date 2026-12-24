@@ -1221,9 +1221,11 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
 
 def _file_digest(path: str, algo: str) -> str | None:
     import hashlib
+
+    from arx.modules import fusefence
     try:
         h = hashlib.new(algo)
-        with open(path, "rb") as f:
+        with fusefence.proc_open(path) as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
@@ -1259,11 +1261,12 @@ _kubelet_stale: dict = {}   # pid → (versión anterior, ruta): un kubelet que 
 
 def _kubelet_ident(pid: str, proc: str) -> tuple:
     """(pid, comienzo, inodo del ejecutable): el mismo proceso con el mismo binario (un pid reutilizado es otro)."""
+    from arx.modules import fusefence
     stat_line = _read(f"{proc}/{pid}/stat") or ""
     fields = stat_line.rpartition(")")[2].split()
     start = fields[19] if len(fields) > 19 else None
     try:
-        ino = os.stat(f"{proc}/{pid}/exe").st_ino
+        ino = fusefence.proc_stat(f"{proc}/{pid}/exe").st_ino
     except OSError:
         ino = None
     return str(pid), start, ino

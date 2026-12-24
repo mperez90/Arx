@@ -103,6 +103,15 @@ def _root_overlay(pid: int) -> dict:
     return {}
 
 
+def _entering(pid: int) -> bool:
+    """¿Tiene ese proceso todavía la raíz del servidor? (quien arranca el contenedor entra en su cgroup antes que en su raíz)"""
+    from arx.modules import fusefence
+    st, host = fusefence.safe_stat(f"{PROC_ROOT}/{int(pid)}/root"), os.stat("/")
+    if st is None:                             # ya no está: no dice cómo es el contenedor; en un FUSE, es la suya
+        return fusefence.last_why() != "risky"
+    return (st.st_dev, st.st_ino) == (host.st_dev, host.st_ino)
+
+
 def layers(pid: int, box: dict) -> tuple[str | None, str]:
     """(capa escribible del contenedor en el host, clave de su imagen). La capa escribible es donde aparece todo lo que
     el contenedor crea o modifica: un ejecutable ahí NO venía en la imagen (drift). La clave de imagen es el id de
@@ -122,6 +131,8 @@ def layers(pid: int, box: dict) -> tuple[str | None, str]:
         import hashlib
         image = "lower:" + hashlib.sha256(os.fsencode(ov["lowerdir"])).hexdigest()[:12]
     out = (upper if upper.startswith("/") else None, image or f"{box.get('runtime')}:{box['id'][:12]}")
+    if out[0] is None and _entering(pid):
+        return out                             # aún sin su raíz: lo que se vea después es lo que se recuerda
     if len(_upper_cache) >= CONTAINERS_MAX:
         _upper_cache.pop(next(iter(_upper_cache)))
     _upper_cache[box["id"]] = out

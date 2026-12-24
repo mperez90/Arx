@@ -323,6 +323,8 @@ class AsItResolvesIt(_Files):
                 self.assertIsNone(self.ino("/usr/bin/runc"))
                 self.assertIs(safepath.gone_as(self.c, "/usr/bin/runc"), False)       # de eso no se sabe
                 self.assertIs(safepath.gone_as(self.c, "/usr/no"), False)
+        with mock.patch.object(fusefence, "fd_risky", lambda fd, pid=None: os.fstat(fd).st_ino == os.stat(self.c + "/usr").st_ino):
+            self.assertIsNone(self.ino("bin/runc", self.c + "/usr"))                       # ni donde empieza
         self.assertIs(safepath.gone_as(self.c, "/usr/no"), True)
         self.assertIs(safepath.gone_as(self.c, "/usr/bin/runc"), False)
         self.assertIs(safepath.gone_as(self.c + "/no", "/usr"), True)

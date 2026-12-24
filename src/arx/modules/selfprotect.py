@@ -1124,7 +1124,8 @@ def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
         schema = config_cli._schema()
     except Exception:  # noqa: BLE001 - sin el esquema, nada se da por inofensivo
         schema = {}
-    a, b = _flat(old), _flat(new)
+    # una sección vacía es como no tenerla: quitar lo último que había en ella (o escribirla vacía) no es otro cambio
+    a, b = ({k: v for k, v in _flat(d).items() if v != {}} for d in (old, new))
     return [k for k in sorted(set(a) | set(b))
             if a.get(k) != b.get(k) and not _free_change(k, a.get(k), b.get(k), k in b, schema)]
 
@@ -2814,7 +2815,7 @@ def window_stop() -> dict | None:
         st = os.lstat(p)
         if st.st_mode & 0o170000 != 0o100000 or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
             return None
-        got = json.loads(p.read_text(encoding="utf-8"))
+        got = json.loads(p.read_bytes())
     except (OSError, ValueError):
         return None
     if not isinstance(got, dict) or got.get("boot") != _boot_id() or \
@@ -14037,8 +14038,8 @@ def _same_exe(path: str, ident) -> bool:
 
 
 def _unit_limit(target, root: str | None = None) -> str | None:
-    """¿Ese inodo es uno de los topes del cgroup de una unidad de Arx (memory.high, memory.max, memory.swap.max,
-    pids.max)? «unidad/fichero», o None."""
+    """¿Ese inodo es uno de los topes del cgroup de una unidad de Arx o de su slice (memory.high, memory.max,
+    memory.swap.max, pids.max; los dos con ROLE_LIMITS)? «unidad/fichero», o None."""
     from arx.modules import bpflsm
     root = root or CGROUP
     if not isinstance(target, int):
@@ -14050,6 +14051,12 @@ def _unit_limit(target, root: str | None = None) -> str | None:
                     return f"{unit}/{name}"
             except OSError:
                 continue
+    for name in bpflsm.CG_ATTR_FILES:      # los del slice: systemd los vuelve a poner en cada daemon-reload
+        try:
+            if _cg_stat(os.path.join(root, name)).st_ino == target:
+                return f"{os.path.basename(root.rstrip('/'))}/{name}"
+        except OSError:
+            continue
     return None
 
 
@@ -17657,7 +17664,8 @@ def _late_findings(threads) -> list[dict]:
     """Los hilos esenciales del gate que pasaron de su tope sin una vuelta útil (turns), uno por episodio. Del escritor ya habla su
     propia salud."""
     does = {"fanotify": tr("answering what may open or run"), "kcover": tr("reading what the kernel saw and stopped"),
-            "accept": tr("attending the orders and the guardian"), "watchdog": tr("letting go of an answer that got stuck")}
+            "accept": tr("attending the orders and the guardian"), "watchdog": tr("letting go of an answer that got stuck"),
+            "rounds": tr("looking after its marks")}
     out = []
     for name, row in sorted(threads.items() if isinstance(threads, dict) else ()):
         e = row.get("late") if isinstance(row, dict) else None
@@ -17670,8 +17678,11 @@ def _late_findings(threads) -> list[dict]:
                     if until is not None else
                     tr("Arx's gate has not been {what} since {at}", what=does[name], at=_at(since)),
                     "why": (tr("it keeps trying and fails each time ({err}). ", err=err) if err else "") +
-                    tr("If it does not come back, the gate starts again by itself. A server short of memory, of open files or of "
-                       "processor does this; if it was not, look at who touched the gate at that time"),
+                    (tr("The gate goes on deciding with the marks it had, and starts that thread again on its own. A server "
+                        "short of memory, of open files or of processor does this; if it was not, look at who touched the gate "
+                        "at that time") if name == "rounds" else
+                     tr("If it does not come back, the gate starts again by itself. A server short of memory, of open files or "
+                        "of processor does this; if it was not, look at who touched the gate at that time")),
                     "fp_key": f"gate_thread_late|{name}|{int(float(since or 0))}"})
     return out
 

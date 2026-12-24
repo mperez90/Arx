@@ -4457,6 +4457,8 @@ ES = {
         '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
     'the file system does not answer':
         'el sistema de ficheros no contesta',
+    "it has no layers of its own: its files are on the server's disk":
+        'no tiene capas propias: sus ficheros están en el disco del servidor',
     'served by a program (FUSE) or over the network: the gate does not go in':
         'la sirve un programa (FUSE) o la red: el gate no entra',
     '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
@@ -12555,6 +12557,12 @@ ES = {
         "atender las órdenes y al guardián",
     "letting go of an answer that got stuck":
         "soltar una respuesta que se quedó atascada",
+    "looking after its marks":
+        "repasar sus marcas",
+    "The gate goes on deciding with the marks it had, and starts that thread again on its own. A server short of memory, of "
+    "open files or of processor does this; if it was not, look at who touched the gate at that time":
+        "El gate sigue decidiendo con las marcas que tenía, y arranca otra vez ese hilo él solo. Le pasa a un servidor sin "
+        "memoria, sin ficheros abiertos libres o sin procesador; si no era eso, mira quién tocó el gate a esa hora",
     "Arx's gate stopped {what} from {at} to {until}":
         "el gate de Arx dejó de {what} desde las {at} hasta las {until}",
     "Arx's gate has not been {what} since {at}":
@@ -13081,4 +13089,8 @@ ES = {
         'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
     "a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace func+N, or a library without symbols): Arx treats it as rewritten code. If it is your tracing, stop it or place it at the start of the function, then restart smbd; if nobody here traces smbd, investigate":
         "un uprobe registrado en {at} de {path} ({n} en total) no está al inicio de una función (bpftrace func+N, o una biblioteca sin símbolos): Arx lo trata como código reescrito. Si es tu trazado, páralo o ponlo al inicio de la función y reinicia smbd; si aquí nadie traza smbd, investiga",
+    "▸ {what}: another Arx {what} (pid {pid}) is still running and doing its work: this one waits for it to leave and then takes over":
+        "▸ {what}: otro Arx {what} (pid {pid}) sigue en marcha y haciendo su trabajo: este espera a que se vaya y entonces sigue él",
+    "▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over":
+        "▸ {what}: el otro Arx {what} (pid {pid}) se fue: sigue este",
 }
