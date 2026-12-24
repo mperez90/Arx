@@ -64,6 +64,11 @@ def rpm_trigger() -> str:
 class _Down(_Scripts):
     DPKG = DPKG
     ARX = ARX
+    # quien se para por un conflicto ve la parada planeada de la transacción (su StopPolicy la pide)
+    SYSTEMD_RUN = _Scripts.SYSTEMD_RUN.replace(
+        '    echo "conflict-stop $u" >> "$FAKE/calls" ;;',
+        '    echo "conflict-stop $u" >> "$FAKE/calls"\n'
+        '    [ -f "$FAKE/../run/arx/planned-stop" ] && echo "planned $u" >> "$FAKE/calls" ;;')
     SYSTEMCTL = _Scripts.SYSTEMCTL.replace(
         "  disable)\n",
         '  is-enabled) cat "$FAKE/$(unit "$last").enabled" 2>/dev/null || echo disabled ;;\n'
@@ -99,9 +104,14 @@ class TheDebDowngrade(_Down):
         self.assertFalse(self.exists("run/arx/planned-stop"))
         self.assertNotIn(self.REFUSED, calls)
         guard_at = calls.index("conflict-stop arx.service")
+        dns_at = calls.index("conflict-stop arx-dnsearly.service")
         gate_at = calls.index("conflict-stop arx-gate.service")
         self.assertLess(calls.index("arx authorize-upgrade --check stop"), guard_at)
-        self.assertLess(guard_at, gate_at)                     # el gate avala la parada del guardián: después
+        self.assertLess(guard_at, dns_at)
+        self.assertLess(dns_at, gate_at)          # el gate avala la parada del guardián y la del vigía: después
+        self.assertIn("planned arx.service", calls)
+        self.assertIn("planned arx-dnsearly.service", calls)   # se va por la transacción, sin negarse antes
+        self.assertNotIn("planned arx-gate.service", calls)
         self.assertIn("daemon-reload", calls[gate_at:])        # el drop-in sale con el gate ya fuera
 
     def enabled(self, unit):
@@ -155,7 +165,7 @@ class TheDebDowngrade(_Down):
         self.assertEqual(r.returncode, 1)
         self.assertIn("gate did not leave", r.stderr)
         self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
-        self.assertEqual(self.state("arx-dnsearly.service"), "active")
+        self.assertEqual(self.state("arx-dnsearly.service"), "active")      # se paró antes del gate, y vuelve
         self.assertTrue(self.exists(self.MARK))              # el postrm abort-upgrade devuelve el guardián
         self.assertIn(self.REFUSED, calls)                   # y el preinst de la anterior se niega (upgrade_permit)
 

@@ -67,10 +67,10 @@ arx_stop_verdict() {
 
 # B1 (0.1.2): a downgrade to an older Arx, with the permit of an account for THAT version already checked (and used) by
 # the script that calls. The older version's own preinst cannot stop a unit that refuses a manual stop, so the
-# installed one does it, in order and as an upgrade does: first the guardian (while the gate is there to vouch for this
-# transaction; with the mark that has the older version start its own guardian), then the gate (it decides: the permit
-# used by this very transaction, and it seals that it left for it), and only with it gone are the self-protection
-# drop-ins of the gate and of the DNS watch removed, systemd reloaded and the DNS watch stopped. If something does not
+# installed one does it, in order and as an upgrade does: first the guardian and the DNS watch (while the gate is there
+# to vouch for this transaction; with the mark that has the older version start its own guardian), then the gate (it
+# decides: the permit used by this very transaction, and it seals that it left for it), and only with it gone are the
+# self-protection drop-ins of the gate and of the DNS watch removed and systemd reloaded. If something does not
 # leave, nothing else is touched and the transaction is refused: dpkg goes on after a failed prerm when the new
 # package's prerm accepts «failed-upgrade», so this transaction is also marked, and the installed Arx refuses the older
 # version's preinst (or pre) when it asks.
@@ -98,9 +98,22 @@ arx_leave_for_downgrade() {
       arx_refuse_downgrade "arx: Arx's guardian did not stop for the downgrade to $arx_to_v and keeps running: nothing was replaced"
       return 1
     fi
-    rm -f /run/arx/planned-stop
   fi
+  # the DNS watch decides like the guardian (the planned stop of this transaction, with the permit the gate holds): it
+  # leaves while the gate is still there to answer for the permit, not after it
+  if ! arx_unit_gone arx-dnsearly.service; then
+    mkdir -p /run/arx
+    : > /run/arx/planned-stop
+    if ! arx_stop_unit arx-dnsearly.service; then
+      rm -f /run/arx/planned-stop
+      arx_refuse_downgrade "arx: Arx's DNS watch did not stop for the downgrade to $arx_to_v: nothing was replaced"
+      return 1
+    fi
+  fi
+  rm -f /run/arx/planned-stop
   if ! arx_unit_gone arx-gate.service && ! arx_stop_unit arx-gate.service; then
+    # nothing is replaced: the DNS watch comes back now (the guardian, with the abort-upgrade, by its mark)
+    systemctl start arx-dnsearly.service 2>/dev/null || true
     arx_refuse_downgrade "arx: Arx's gate did not leave for the downgrade to $arx_to_v: nothing was replaced. The permit for that version may have expired or was not used by this package manager:  sudo arx authorize-upgrade --to $arx_to_v"
     return 1
   fi
