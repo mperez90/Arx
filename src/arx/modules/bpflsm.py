@@ -350,7 +350,8 @@ def _zone_level(off: dict, zroots_fd: int, zsub_fd: int | None, up: str) -> list
            ld_map_fd(1, zroots_fd), mov_reg(2, 10), add_imm(2, -56), call(HELPER_MAP_LOOKUP),
            ("jeq_imm", 0, 0, up), ldx_w(2, 0, 4), ("jeq_imm", 2, 0, "zone")]   # sin subvolumen: es ella
     if bt is not None:   # en btrfs: el inodo, de ese subvolumen
-        out += [stx_dw(10, 0, -80), ldx_dw(3, 7, w["d_inode"]), add_imm(3, bt["btrfs_root"] - bt["btrfs_vfs_inode"]),
+        out += [stx_dw(10, 0, -80), ldx_dw(3, 7, w["d_inode"]), ("jeq_imm", 3, 0, up),
+                add_imm(3, bt["btrfs_root"] - bt["btrfs_vfs_inode"]),
                 st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL),
                 ldx_dw(3, 10, -88), ("jeq_imm", 3, 0, up), add_imm(3, bt["btrfs_anon_dev"]),
                 st_dw(10, -88, 0), mov_reg(1, 10), add_imm(1, -88), mov_imm(2, 4), call(HELPER_PROBE_READ_KERNEL),
@@ -368,8 +369,8 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | N
     (Linux 5.3+) de ZONE_LOOP_DEPTH niveles, más de los que caben en una ruta normal; sin él, desenrollado, ZONE_DEPTH.
     Más hondo que el límite: dentro («zone»), y su inodo y su disco quedan en zdeep para el aviso."""
     w = off["walk"]
-    out = [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ldx_dw(7, 2, w["f_path"] + w["path_dentry"]),
-           ("jeq_imm", 7, 0, "allow")]
+    out = [ldx_dw(2, 6, 0), ldx_dw(2, 2, off["file"]), ("jeq_imm", 2, 0, "allow"),
+           ldx_dw(7, 2, w["f_path"] + w["path_dentry"]), ("jeq_imm", 7, 0, "allow")]
     if loop:
         out += [mov_imm(9, 0),
                 "zw_loop", *_zone_level(off, zroots_fd, zsub_fd, "zw_up"),
@@ -412,7 +413,9 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
         mov_reg(6, 1),
         ldx_dw(2, 6, 0),                       # bprm (primer argumento del gancho)
         ldx_dw(2, 2, off["file"]),             # bprm->file
+        ("jeq_imm", 2, 0, "allow"),            # (lo que el verificador puede dar por nulo, mirado: test_0112_bpf_nulos)
         ldx_dw(2, 2, off["f_inode"]),          # file->f_inode
+        ("jeq_imm", 2, 0, "allow"),
         ldx_dw(7, 2, off["i_ino"]),            # inode->i_ino (para decir qué fichero)
         stx_dw(10, 7, -72),
         ldx_dw(2, 2, off["i_sb"]),             # inode->i_sb
@@ -1300,6 +1303,7 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
         and_imm(2, FMODE_WRITE),
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(2, 1, off["f_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
         ldx_dw(3, 2, off["i_sb"]),
         ldx_dw(3, 3, off["s_magic"]),
         ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
@@ -1440,6 +1444,7 @@ def sec_open_program(off: dict, m: dict) -> bytes:
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
         ldx_dw(2, 1, off["f_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
         ldx_dw(8, 2, off["i_ino"]),
         stx_dw(10, 8, -40),
         ldx_dw(3, 2, off["i_sb"]),
@@ -1473,6 +1478,7 @@ def arxfile_program(off: dict, protect_fd: int, tries_fd: int, secrets_fd: int) 
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
         ldx_dw(2, 1, off["f_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
         ldx_dw(8, 2, off["i_ino"]),
         stx_dw(10, 8, -40),
         ldx_dw(3, 2, off["i_sb"]),
@@ -1682,6 +1688,7 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
         ldx_dw(2, 1, off["f_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
         ldx_w(3, 2, off["i_rdev"]),
         ("jeq_imm", 3, 0, "allow"),
         stx_w(10, 3, -36),
@@ -2009,6 +2016,7 @@ def _sec_target_relay(off: dict, who_fd: int, task_reg: int, no: str) -> list:
         stx_w(10, 8, -16),
         st_w(10, -12, ROLE_RELAY),
         ldx_dw(2, task_reg, off["group_leader"]),
+        ("jeq_imm", 2, 0, no),
         ldx_dw(3, 2, off["start"]),
         div_imm(3, NSEC_PER_TICK),
         stx_dw(10, 3, -8),
@@ -2713,6 +2721,7 @@ def current_ident(off: dict, at: int, task_btf: bool = False) -> list:
     if task_btf:
         out += [call(HELPER_CURRENT_TASK_BTF),
                 ldx_dw(1, 0, off["group_leader"]),
+                insn(0x15, 1, 0, 1, 0),                # sin líder (el verificador puede darlo por nulo): 0
                 ldx_dw(1, 1, off["start"])]            # su comienzo, en ns
     else:
         out += [call(HELPER_CURRENT_TASK),
