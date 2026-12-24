@@ -10548,7 +10548,9 @@ def unit_gone(unit: str) -> bool:
         return False
     if str(got.get("MainPID") or "0").strip() not in ("", "0"):
         return False
-    return not _cgroup_members(unit) and not _unit_procs(unit)
+    # en su slice y en system.slice, con los cgroups de dentro: parada, systemd ya no dice dónde estuvo, y una unidad
+    # instalada antes de arx.slice que no volvió a arrancar sigue en system.slice
+    return not any(_cgroup_members(unit, root) for root in (CGROUP, LEGACY_CGROUP)) and not _unit_procs(unit)
 
 
 def units_down(units: list[str]) -> list[str]:

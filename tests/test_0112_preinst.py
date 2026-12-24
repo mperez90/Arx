@@ -16,7 +16,6 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
-import time  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import redirect_stderr, redirect_stdout  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -125,7 +124,7 @@ class TheCheckForThePackage(unittest.TestCase):
 class AUnitThatReallyStopped(unittest.TestCase):
     def gone(self, show, members=(), procs=False):
         with mock.patch.object(sdbus, "show", lambda unit, props: show), \
-                mock.patch.object(selfprotect, "_cgroup_members", lambda unit: list(members)), \
+                mock.patch.object(selfprotect, "_cgroup_members", lambda unit, root=None: list(members)), \
                 mock.patch.object(selfprotect, "_unit_procs", lambda unit: procs):
             return selfprotect.unit_gone("arx.service")
 
@@ -137,6 +136,36 @@ class AUnitThatReallyStopped(unittest.TestCase):
         self.assertFalse(self.gone({"ActiveState": "inactive", "MainPID": "4242"}))
         for st in ("active", "activating", "reloading", "deactivating"):
             self.assertFalse(self.gone({"ActiveState": st, "MainPID": "0"}), st)
+
+    def test_both_slices_and_the_cgroups_below_count(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        root = os.path.join(d, "cg")
+        unit_dirs = {"arx.slice": os.path.join(root, "arx.slice", "arx.service"),
+                     "system.slice": os.path.join(root, "system.slice", "arx.service")}
+        for u in unit_dirs.values():
+            os.makedirs(os.path.join(u, "inner"))
+            for x in (root, os.path.dirname(u), u, os.path.join(u, "inner")):
+                open(os.path.join(x, "cgroup.controllers"), "w").close()
+            for x, n in ((u, 1), (os.path.join(u, "inner"), 0)):
+                with open(os.path.join(x, "cgroup.stat"), "w") as f:
+                    f.write(f"nr_descendants {n}\nnr_dying_descendants 0\n")
+                open(os.path.join(x, "cgroup.procs"), "w").close()
+
+        def gone():
+            with mock.patch.object(sdbus, "show", lambda unit, props: {"ActiveState": "inactive", "MainPID": "0"}), \
+                    mock.patch.object(selfprotect, "CGROUP", os.path.join(root, "arx.slice")), \
+                    mock.patch.object(selfprotect, "LEGACY_CGROUP", os.path.join(root, "system.slice")), \
+                    mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: None), \
+                    mock.patch.object(selfprotect, "_unit_procs", lambda unit: False):
+                return selfprotect.unit_gone("arx.service")
+        self.assertTrue(gone())
+        for where, u in unit_dirs.items():
+            with open(os.path.join(u, "inner", "cgroup.procs"), "w") as f:
+                f.write("4242\n")
+            self.assertFalse(gone(), where)        # parada, systemd ya no dice en cuál estuvo: se miran los dos
+            open(os.path.join(u, "inner", "cgroup.procs"), "w").close()
+        self.assertTrue(gone())
 
     def test_what_cannot_be_read_is_not_stopped(self):
         self.assertFalse(self.gone(None))
