@@ -1,7 +1,7 @@
 """Arx · witness_cli: `arx witness …` y `arx log …` (W8, 0.1.0)
 
 En el servidor protegido:
-  arx witness add URL --pin SHA256 --code CÓDIGO   un testigo nuevo (el código lo da `arx witness pair` allí)
+  arx witness add URL --pin SHA256 [--code-stdin]   un testigo nuevo (pide el código que da `arx witness pair` allí)
   arx witness remove URL|NOMBRE                    quitarlo (pide tu palabra: es aflojar)
   arx witness status                               testigos, último latido, cursor del registro, dead-man
   arx witness test                                 un latido ahora
@@ -39,7 +39,8 @@ def register(sub) -> None:
     pa = s.add_parser("add", help=tr("pair this server with a witness (code from `arx witness pair` there)"))
     pa.add_argument("url")
     pa.add_argument("--pin", required=True, help=tr("sha256 of the witness certificate"))
-    pa.add_argument("--code", required=True, help=tr("one-time pairing code"))
+    pa.add_argument("--code-stdin", dest="code_stdin", action="store_true",
+                    help=tr("read the one-time pairing code from standard input (without it, it is asked, not shown)"))
     pa.add_argument("--name", default=None)
     pa.add_argument("--key", default=None, help=tr("the witness's own public key (printed by arx witness pair)"))
     pr = s.add_parser("remove", help=tr("stop sending to a witness (asks for your word)"))
@@ -199,7 +200,11 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "add":
         if not _word(config.load_config() or {}, "configure", "witness add"):
             return 1
-        r = witness.pair(args.url, args.pin, args.code, args.name, wkey=getattr(args, "key", None))
+        code = config.read_secret(tr("One-time pairing code (shown as ***): "), getattr(args, "code_stdin", False))
+        if not code:
+            print(tr("No pairing code: run  arx witness pair  on the witness and type the code it prints."))
+            return 1
+        r = witness.pair(args.url, args.pin, code, args.name, wkey=getattr(args, "key", None))
         if r.get("ok"):
             print(tr("✓ Paired. The witness now receives this server's beat every minute and its incident log as "
                      "it is written."))

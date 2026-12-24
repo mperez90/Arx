@@ -963,7 +963,7 @@ class TheCliAsksForThePermission(unittest.TestCase):
 
     def test_each_signing_command_asks_for_its_permission(self):
         self.assertEqual(self.run_cli("witness", "add", "https://w.example:8445", "--pin", "ab" * 32,
-                                      "--code", "AAAA"), 1)
+                                      "--code-stdin"), 1)
         self.assertEqual(self.run_cli("witness", "test"), 1)
         self.assertEqual(self.run_cli("log", "anchor"), 1)
         self.assertEqual(self.asked, [("configure", "witness add"), ("maintain", "witness test"),
@@ -986,7 +986,9 @@ class TheStopOfTheUnit(unittest.TestCase):
     def check(self, props=None, exe="/usr/bin/python3", argv=None, alive=True, cgroup=True, runs=None, unit=()):
         shown = {"ControlPID": "4321", "SubState": "stop-post", "DropInPaths": "", "ExecStopPost": self.OWN,
                  **(props or {})}
-        with mock.patch("arx.sdbus.show_many", lambda units, ps, path=None: {"arx.service": shown}), \
+        def show_many(units, props, path=None):          # como systemd: solo lo que se le pide
+            return {"arx.service": {k: v for k, v in shown.items() if k in props}}
+        with mock.patch("arx.sdbus.show_many", show_many), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service" if cgroup
                                   else "/user.slice"), \
                 mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, root=None: "/system.slice/arx.service"), \
@@ -1937,7 +1939,9 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
                 self.k.signer.tick()
             return out
         done = []
-        before = os.stat(self.state / "node.key").st_ino
+        kept = open(self.state / "node.key", "rb")       # abierto: su inodo no se reutiliza para la que entra
+        self.addCleanup(kept.close)
+        before = os.fstat(kept.fileno()).st_ino
         self.assertTrue(self.k._set_files(lambda: {self.totp} | slow()))
         new = os.stat(self.state / "node.key").st_ino
         self.assertNotEqual(new, before)

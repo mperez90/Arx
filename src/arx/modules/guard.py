@@ -1832,6 +1832,28 @@ def _how(access: dict, note: dict) -> str:
     return tr("with {method}", method=access.get("method") or "?")
 
 
+def _remote_device(user: str, access: dict | None) -> tuple[str, str] | None:
+    """(id, nombre) del equipo de `arx remote` con cuya llave se entró en la cuenta de `arx remote`; None si no es uno."""
+    import pwd
+
+    from arx.modules import remote
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return None
+    if home != remote.HOME or not (access or {}).get("fingerprint") or access.get("cert"):
+        return None
+    return remote.vouched_devices().get(access["fingerprint"])
+
+
+def _arrived(user: str, access: dict, origin: str) -> None:
+    """Un equipo de `arx remote` entró desde un origen que la base no conoce: `remote.tell_new_networks` dirá si la red es
+    nueva para él."""
+    from arx.modules import remote
+    if who := _remote_device(user, access):
+        remote.arrived(*who, origin)
+
+
 def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identities: dict) -> dict:
     """La severidad de un acceso nuevo (M4). Una clave —o un certificado de una CA— que el `authorized_keys` sellado
     de la cuenta ya autoriza, desde otro origen, es lo normal de un administrador: hallazgo `low` de otro tipo
@@ -1840,7 +1862,8 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
 
     Nunca se rebaja sin prueba: basta UN acceso peor del mismo origen en el barrido para que sea high. Y como un
     acceso con clave conocida es otro hallazgo que el mismo origen sin ella, uno peor que llegue después no se
-    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`)."""
+    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`) y, si no hay
+    nada, se mira qué acaba de apuntar sshd de ella (entró entre la lectura del registro y la de las sesiones)."""
     item = first["item"]
     user, _, origin = item.partition("@")
     accessed = [g["access"] for g in same if "access" in g]
@@ -1850,6 +1873,7 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
             return sensors.known_login_finding(item, None)
         if low_id in stored or high_id in stored:
             return first
+        accessed = sensors.accesses_now(item)
     if user not in identities:
         identities[user] = integrity.ssh_identities(user, base.get("integrity_files") or {})
     keys, cas = identities[user]
@@ -1859,7 +1883,10 @@ def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identit
     note = _access_note(shown, keys, cas) if shown else None
     session = sensors.login_session(user, origin)
     if accessed and all(v == "low" for v in sevs):
-        out = sensors.known_login_finding(item, shown, note)
+        who = _remote_device(user, shown)
+        out = sensors.known_login_finding(item, shown, note, device=who[1] if who else None)
+        for a in {a["fingerprint"]: a for a in accessed}.values():   # cada equipo, desde cada red: se dice una vez
+            _arrived(user, a, origin)
     else:
         out = dict(first)
         out["target"] = dict(first.get("target") or {})
@@ -3499,6 +3526,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: repokeys.upkeep_due(record=response.record), [])
             _quietly(lambda: _ai_notices(cfg), None)
             _quietly(lambda: _ai_health_notices(cfg_now), None)   # B106: proveedor caído o de vuelta
+            if not once:   # un equipo de arx remote que entra por primera vez desde una red
+                from arx.modules import remote
+                _quietly(lambda: remote.tell_new_networks(cfg_now), None)
             from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
             _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
             full = _needs_full(woken, last_full)

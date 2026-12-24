@@ -2524,6 +2524,7 @@ def _save_status(g: Gate) -> None:
             "limits": {"why": _limit_files.get("why")},
             "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
+                      "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
                       "denied": getattr(g, "brake_denied", 0)},
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
@@ -3062,7 +3063,6 @@ def _verifier_only(cfg: dict | None) -> int:
     from arx.modules import selfprotect
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
-    selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
     from arx.modules import gatesign
@@ -3381,7 +3381,6 @@ def run_service(cfg: dict | None = None) -> int:
         if ransomware_on(cfg):
             g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
-        selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
         from arx.modules import gatesign
@@ -3738,9 +3737,10 @@ _refused_where: set = set()
 def _barriers() -> None:
     """Sin volcados de memoria y sin procesos nuevos (gatefix3/4: la red de Python y seccomp), en run_service y en
     _verifier_only. Antes, lo único que el gate lanza y solo al arrancar: abrir (o crear) con el TPM la llave de datos
-    de los secretos de las cuentas (systemd-creds). Se puede llamar dos veces (_verifier_only tras un fallo de abrir)."""
+    de los secretos de las cuentas (systemd-creds), con la memoria ya fuera del swap (secure_memory). Se puede llamar
+    dos veces (_verifier_only tras un fallo de abrir)."""
     from arx.modules import selfprotect
-    _no_core_dumps()
+    secure_memory("arx-gate")
     selfprotect.prepare_gate()
     _forbid_processes()
     if not _seccomp_state.get("on") and not _seccomp_no_processes(netlink=NETLINK_SOCK_DIAG):
@@ -3947,6 +3947,26 @@ def _seccomp_no_processes(netlink: int | None = None) -> bool:
         return False
     _seccomp_state.update(on=True, why=None, abi=abi, log=log)
     return True
+
+
+_memory_said: list = []
+
+
+def secure_memory(who: str) -> bool:
+    """0.1.2: antes de abrir ningún secreto (la llave de datos, los de las cuentas, las llaves): sin volcado de memoria
+    y toda la memoria, ahora y la que venga, fuera del swap (selfprotect.lock_memory). En el gate y en el relevo de una
+    actualización. Si no se puede, se dice (una vez por proceso) y se cuenta; `arx protect` lo dice también."""
+    from arx.modules import selfprotect, vitals
+    _no_core_dumps()
+    if selfprotect.lock_memory():
+        return True
+    why = str(selfprotect._memory.get("why") or "?")[:80]
+    if not _memory_said:
+        _memory_said.append(why)
+        print(tr("⚠ {who}: its memory could not be kept out of swap ({why}); the secrets it holds could reach the disk",
+                 who=who, why=why), flush=True)
+        vitals.swallowed(f"{who}.lock_memory", RuntimeError(f"mlockall: {why}"))
+    return False
 
 
 def _no_core_dumps() -> None:
@@ -4308,6 +4328,62 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             from arx.modules import kcover, kshield
             f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
             groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_budget_sealed":   # lo aprendido de los árboles valiosos, al registro encadenado
+            from arx.modules import response, vbudget
+            state = e.get("state") if isinstance(e.get("state"), dict) else {}
+            if state and e.get("root") == vbudget.root(vbudget._clean(state)):
+                response.record({"kind": vbudget.KIND, "sev": "info", "state": vbudget._clean(state),
+                                 "root": e.get("root"), "fp_key": vbudget.KIND,
+                                 "detail": tr("valuable trees' budgets sealed: {n} tree(s)",
+                                              n=len(state.get("trees") or {}))})
+            continue
+        if action == "valuable_resumed":   # el gate reanudó lo que el freno había detenido: su aviso ya salió
+            continue
+        if action == "valuable_tree_released":   # la carpeta de antes de un árbol, soltada por la orden de una cuenta
+            from arx.modules import kshield
+            f = kshield.valuable_released_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_learning_peak":
+            from arx.modules import kshield
+            f = kshield.valuable_learning_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_budget_fixed":
+            from arx.modules import kshield
+            f = kshield.valuable_fixed_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_window_used":
+            from arx.modules import kshield
+            f = kshield.valuable_window_used_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_stopped":   # detenido por escribir por memoria pasado el presupuesto
+            from arx.modules import kcover, kshield
+            f = kshield.valuable_stopped_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_tree_moved":   # la ruta de un árbol valioso ya no lleva a su carpeta
+            from arx.modules import kshield
+            f = kshield.valuable_tree_moved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_tree_unresolved":   # una carpeta de antes, en btrfs y sin su subvolumen: no se carga
+            from arx.modules import kshield
+            f = kshield.valuable_unresolved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_btrfs_blind":   # sin el BTF de btrfs: el freno no distingue los subvolúmenes
+            from arx.modules import kshield
+            f = kshield.valuable_btrfs_blind_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_dir":     # un directorio que no salió de un árbol valioso, o salió con una ventana
+            from arx.modules import kshield
+            for f in kshield.valuable_dir_findings(e):
+                groups[(f["fp_key"],)] = f
             continue
         if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
             from arx.modules import baseline, kshield

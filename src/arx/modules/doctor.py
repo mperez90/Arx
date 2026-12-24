@@ -1135,9 +1135,12 @@ def check_gate_secrets(c: dict) -> dict:
                                                "the kernel refused it", n=left),
                       tr("if it repeats, look at  journalctl -u arx-gate  around the last restart"))
     if state == "kernel":
-        return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
-                                             "stopped (pinned set)") if st.get("secrets_pinned") else
-                      tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+        from arx.modules import secretreads
+        told = secretreads.summary_line()
+        return _check("gate_secrets", OK, (tr("the accounts' code secrets are guarded in the kernel, also with the gate "
+                                              "stopped (pinned set)") if st.get("secrets_pinned") else
+                                           tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+                      + (f"  ·  {told}" if told else ""))
     m = SECRETS_OLD.match(state)
     if m:
         return _check("gate_secrets", WARN, tr("the set that guards the accounts' code secrets keeps programs of a "
@@ -1159,16 +1162,19 @@ def check_kshield(c: dict) -> dict:
     """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
     (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
     from arx.modules import kcover, selfprotect
+    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    note = (" · " + tr("kernel brake: this kernel's BTF does not name {args}; it uses their usual place",
+                       args=", ".join(str(a) for a in brake["assumed"][:4]))) if brake.get("assumed") else ""
     st = selfprotect.ask_gate({"op": "status"}) or {}
     if not st:
-        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)"))
+        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)") + note)
     if st.get("kcover") is None and not st.get("kcover_failed"):
         # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
         why = st.get("kcover_why") or tr("the gate did not load it")
-        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]))
+        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]) + note)
     rep = kcover.shield_report(st)
     parts = kcover.shield_parts(rep)
-    count = tr("{n} programs loaded", n=rep["loaded"])
+    count = tr("{n} programs loaded", n=rep["loaded"]) + note
     if rep.get("total"):
         count += " · " + tr("shield {ok}/{total} verified", ok=rep.get("verified"), total=rep.get("total"))
     if parts:
@@ -1194,6 +1200,37 @@ def check_own_sockets(c: dict) -> dict:
                                           why=str(st.get("why") or "?")[:200]),
                   tr("Arx tries again on its own, and meanwhile it does not block the addresses it uses; if it lasts, send "
                      "this report (arx doctor --json)"))
+
+
+def check_valuable(c: dict) -> dict:
+    """Los árboles valiosos (kernel.valuable): en qué punto está el presupuesto de cada uno (aprendiendo, día n de 7;
+    fijado; o el suyo propio)."""
+    from arx.modules import vbudget
+    rows = vbudget.status_from_disk(c.get("cfg"))
+    if not rows:
+        return _check("valuable", OK, tr("no valuable trees configured (kernel.valuable)"))
+    parts = []
+    for r in rows:
+        if r["mode"] == "explicit":
+            parts.append(tr("{tree}: its own budget, {n}", tree=r["tree"], n=r["budget"]))
+        elif r["mode"] == "learning":
+            parts.append(tr("{tree}: learning, day {d} of {of} (ceiling {c})", tree=r["tree"], d=r["day"],
+                            of=r["of"], c=r["ceiling"]))
+        elif r["mode"] == "fixed":
+            parts.append(tr("{tree}: fixed at up to {n} ({a} account(s); any other, {floor})", tree=r["tree"],
+                            n=r["budget"], a=r["actors"], floor=r["floor"]))
+        elif r["mode"] == "general":
+            parts.append(tr("{tree}: the general budget, {n}", tree=r["tree"], n=r["budget"]))
+        else:
+            parts.append(tr("{tree}: starts learning when the service takes it", tree=r["tree"]))
+    blind = vbudget.btrfs_blind([r["tree"] for r in rows])
+    if blind:
+        return _check("valuable", WARN, "; ".join(parts) + ". " +
+                      tr("this kernel does not describe btrfs to Arx (no BTF for it): for {trees}, files of the other "
+                         "subvolumes of the same disk count as files of the tree", trees=", ".join(blind)),
+                      tr("load the btrfs module with its BTF (a kernel of your distribution has it) or give each of "
+                         "those trees its own disk"))
+    return _check("valuable", OK, "; ".join(parts))
 
 
 def check_log_anchor(c: dict) -> dict:
@@ -1342,7 +1379,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("own_sockets", check_own_sockets),
+          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable),
+          ("own_sockets", check_own_sockets),
           ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 
