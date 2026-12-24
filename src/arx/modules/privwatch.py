@@ -47,7 +47,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import fusefence, statsig
 from arx.textio import textlines
 
 CN_IDX_PROC = 1
@@ -668,14 +668,35 @@ def _remember(cache: collections.OrderedDict, key, value, limit: int = CACHE_MAX
 
 
 # ── por qué es root este programa ────────────────────────────────────────────
+def _exe_stat(pid: int, proc: str) -> os.stat_result | None:
+    """El fichero que corre ese proceso; None si no se puede saber, o si está en un FUSE de una cuenta: el hilo del
+    conector no espera nunca a su demonio, y lo de ahí no da poderes a nadie."""
+    if proc == "/proc":
+        return fusefence.stat_proc_exe(pid)
+    try:
+        return os.stat(f"{proc}/{pid}/exe")
+    except OSError:
+        return None
+
+
+def _path_stat(path: str, proc: str, seen_by: int | None = None) -> os.stat_result | None:
+    """Lo que hay en esa ruta del host, o como la ve ese proceso; con el mismo cuidado."""
+    if proc == "/proc":
+        return fusefence.safe_stat(path, seen_by=seen_by)
+    root = f"{proc}/{seen_by}/root" if seen_by is not None and os.path.isdir(f"{proc}/{seen_by}/root") else ""
+    try:
+        return os.stat(root + path)
+    except OSError:
+        return None
+
+
 def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
     """El fichero que corre (por /proc/<pid>/exe) SI es el de esa ruta vista desde la raíz del propio proceso (mismo
     dispositivo e inodo): en un contenedor de sistema (LXC, nspawn) o un chroot, su /usr/bin/sudo es el suyo, no el del
     host. Un set-uid escondido en otro sitio y mostrado con otra ruta no lo es."""
-    try:
-        running = os.stat(f"{proc}/{pid}/exe")
-        there = os.stat(f"{proc}/{pid}/root{path}") if os.path.isdir(f"{proc}/{pid}/root") else os.stat(path)
-    except OSError:
+    running = _exe_stat(pid, proc)
+    there = _path_stat(path, proc, seen_by=pid) if running is not None else None
+    if running is None or there is None:
         return None
     return running if (running.st_dev, running.st_ino) == (there.st_dev, there.st_ino) else None
 
@@ -683,9 +704,12 @@ def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
 def _host_root(pid: int, proc: str) -> bool:
     """¿Ve el proceso la misma raíz que el host? (sus rutas se pueden probar contra los paquetes de aquí)"""
     try:
-        a, b = os.stat(f"{proc}/{pid}/root"), os.stat("/")
+        a = fusefence.safe_stat(f"/proc/{pid}/root") if proc == "/proc" else os.stat(f"{proc}/{pid}/root")
+        b = os.stat("/")
     except OSError:
         return True
+    if a is None:
+        return fusefence.last_why() != "risky"    # su raíz la atiende una cuenta: no es la del host
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
@@ -724,6 +748,14 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
 
 def _suid_applies(pid: int, proc: str) -> bool:
     """¿El set-uid del programa que corre vale en su montaje? (no si es nosuid)"""
+    if proc == "/proc":
+        fd = fusefence.safe_open(f"/proc/{pid}/exe", getattr(os, "O_PATH", os.O_RDONLY))
+        if fd is None:
+            return False
+        try:
+            return suid_applies_fd(fd)
+        finally:
+            os.close(fd)
     try:
         return not os.statvfs(f"{proc}/{pid}/exe").f_flag & getattr(os, "ST_NOSUID", 2)
     except (OSError, AttributeError):
@@ -833,15 +865,8 @@ def _ran_reason(tgid: int, birth: int, exe: str, want_gid: int | None, proc: str
     actualización sustituye mientras corre, ya no se puede comparar con el de su ruta: vale el fichero que trajo el
     aviso de su exec (privcontent.ran), con lo mismo que se le pide al de `file_reason`. Solo entonces: mientras viva y
     sea el de su ruta, lo dice `program_reason`."""
-    try:
-        run = os.stat(f"{proc}/{tgid}/exe")
-    except OSError:
-        run = None
-    try:
-        here = os.stat(exe)
-    except OSError:
-        return None
-    if here.st_uid != 0 or not here.st_mode & (stat.S_ISUID | stat.S_ISGID) or \
+    run, here = _exe_stat(tgid, proc), _path_stat(exe, proc)
+    if here is None or here.st_uid != 0 or not here.st_mode & (stat.S_ISUID | stat.S_ISGID) or \
             (run is not None and (run.st_dev, run.st_ino) == (here.st_dev, here.st_ino)):
         return None   # en esa ruta no hay un programa que dé poderes, o es el que corre y ya se ha comparado
     from arx.modules import privcontent
@@ -1245,13 +1270,8 @@ def _plain_still(tgid: int, proc: str) -> bool:
     """¿Es lo que corre el programa que su exec cargó sin darle nada (no_new_privs, trazado, nosuid)? Entonces lo que
     tiene ahora no se lo dio ese programa."""
     was = _plain.get(tgid)
-    if was is None:
-        return False
-    try:
-        st = os.stat(f"{proc}/{tgid}/exe")
-    except OSError:
-        return False
-    return (st.st_dev, st.st_ino) == was
+    st = _exe_stat(tgid, proc) if was is not None else None
+    return st is not None and (st.st_dev, st.st_ino) == was
 
 
 def _note_exec(tgid: int, proc: str) -> None:
@@ -1259,9 +1279,8 @@ def _note_exec(tgid: int, proc: str) -> None:
     capacidades, cuáles le dejó."""
     _plain.pop(tgid, None)
     _fcaps.pop(tgid, None)
-    try:
-        st = os.stat(f"{proc}/{tgid}/exe")
-    except OSError:
+    st = _exe_stat(tgid, proc)
+    if st is None:
         return
     if st.st_mode & stat.S_ISUID or (st.st_mode & stat.S_ISGID and st.st_mode & stat.S_IXGRP):
         _plain[tgid] = (st.st_dev, st.st_ino)

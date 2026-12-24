@@ -13,7 +13,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import privcontent, privwatch  # noqa: E402
+from arx.modules import fusefence, privcontent, privwatch  # noqa: E402
 from test_0112_cob_kernel import FakeProc, cn_msg  # noqa: E402
 
 MS = 1_000_000
@@ -379,6 +379,61 @@ class Killed(Base):
                 self.assertEqual(self.why(), want)
                 self.assertEqual(len(privwatch.take()), want == "none")
                 self.assertNotIn(300, privwatch._creds)
+
+
+class ElsewhereMounted(Base):
+    """Lo que corre un proceso puede estar en un sistema de ficheros que atiende una cuenta: el hilo del conector no le
+    pregunta nunca nada."""
+    def test_who_answers(self):
+        st = os.stat(self.su)
+        with mock.patch.object(fusefence, "stat_proc_exe", return_value=st) as exe, \
+                mock.patch.object(fusefence, "safe_stat", return_value=st) as path, \
+                mock.patch.object(os, "stat", side_effect=AssertionError):
+            self.assertIs(privwatch._same_file("/usr/bin/su", 300, "/proc"), st)
+            exe.assert_called_once_with(300)
+            path.assert_called_once_with("/usr/bin/su", seen_by=300)
+            path.return_value = None
+            self.assertIsNone(privwatch._same_file("/usr/bin/su", 300, "/proc"))
+            exe.return_value = None
+            path.reset_mock()
+            self.assertIsNone(privwatch._same_file("/usr/bin/su", 300, "/proc"))
+            path.assert_not_called()
+
+    def test_what_cannot_be_asked_gives_no_reason(self):
+        self.runs(300, self.su)
+        privwatch.on_exec(300)
+        self.assertIn(300, privwatch._plain)
+        with mock.patch.object(privwatch, "_exe_stat", return_value=None):
+            self.assertFalse(privwatch._plain_still(300, self.p.root))
+            privwatch.on_exec(300)
+            self.assertNotIn(300, privwatch._plain)
+            with mock.patch.object(privwatch, "_path_stat", return_value=None):
+                self.assertIsNone(privwatch._ran_reason(300, 500, self.su, None, self.p.root))
+
+
+    def test_its_root_and_its_mount(self):
+        st = os.stat("/")
+        with mock.patch.object(fusefence, "safe_stat", return_value=st) as looked, \
+                mock.patch.object(fusefence, "last_why", return_value="missing") as why:
+            self.assertTrue(privwatch._host_root(300, "/proc"))
+            looked.assert_called_once_with("/proc/300/root")
+            looked.return_value = os.stat(self.su)
+            self.assertFalse(privwatch._host_root(300, "/proc"))
+            looked.return_value = None
+            self.assertTrue(privwatch._host_root(300, "/proc"))       # ya no está: como hasta ahora
+            why.return_value = "risky"
+            self.assertFalse(privwatch._host_root(300, "/proc"))
+        for flags, applies in ((0, True), (getattr(os, "ST_NOSUID", 2), False)):
+            fd = os.open(self.su, os.O_RDONLY)
+            with mock.patch.object(fusefence, "safe_open", return_value=fd) as opened, \
+                    mock.patch.object(os, "statvfs", side_effect=AssertionError), \
+                    mock.patch.object(os, "fstatvfs", return_value=mock.Mock(f_flag=flags)):
+                self.assertIs(privwatch._suid_applies(300, "/proc"), applies)
+                self.assertEqual(opened.call_args[0][0], "/proc/300/exe")
+            with self.assertRaises(OSError):
+                os.fstat(fd)                                          # no se queda abierto
+        with mock.patch.object(fusefence, "safe_open", return_value=None):
+            self.assertFalse(privwatch._suid_applies(300, "/proc"))
 
 
 class LostNotices(Base):

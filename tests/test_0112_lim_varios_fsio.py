@@ -222,6 +222,18 @@ class SafeOpenTests(unittest.TestCase):
         finally:
             os.close(pfd)
 
+    def test_as_another_process_sees_it(self):
+        """Desde la raíz de ese proceso, y con sus montajes: cada descriptor se mira con los suyos."""
+        me, asked, real = os.getpid(), [], fusefence.fd_risky.side_effect
+        fusefence.fd_risky.side_effect = lambda fd, pid=None: asked.append(pid) or real(fd, pid)
+        ok = os.path.join(self.tmp, "ok")
+        os.symlink(ok, os.path.join(self.tmp, "abs"))
+        for path in (ok, os.path.join(self.tmp, "abs")):
+            self.assertEqual(fusefence.safe_stat(path, seen_by=me).st_ino, os.stat(ok).st_ino)
+        self.assertEqual(set(asked), {me})
+        self.assertIsNone(fusefence.safe_stat(os.path.join(self.fuse, "d", "payload"), seen_by=me))
+        self.assertIsNone(fusefence.safe_stat(ok, seen_by=1 << 22))            # no existe ese proceso
+
     def test_symlink_loop_and_no_follow(self):
         a, b = os.path.join(self.tmp, "la"), os.path.join(self.tmp, "lb")
         os.symlink(b, a)

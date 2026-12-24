@@ -391,10 +391,11 @@ def last_why() -> str | None:
     return getattr(_why, "v", None)
 
 
-def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int | None:
+def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True, seen_by: int | None = None) -> int | None:
     """Un descriptor de `path` abierto con `flags` (O_NONBLOCK y O_NOCTTY siempre), o None si no existe, si el camino
     o el destino es un FUSE que no es de fiar, o si no se puede abrir así. Nunca hace a nadie de Arx esperar a un
-    demonio FUSE de un usuario. `follow=False`: un enlace en el último tramo no se sigue (None)."""
+    demonio FUSE de un usuario. `follow=False`: un enlace en el último tramo no se sigue (None). `seen_by`: la ruta como
+    la ve ese proceso, desde su raíz y con sus montajes."""
     o_path = getattr(os, "O_PATH", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
     flags |= os.O_NONBLOCK | os.O_NOCTTY | cloexec
@@ -404,13 +405,15 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
     if not o_path:   # fuera de Linux no hay FUSE de usuarios que mirar
         try:
             import stat as _stat
+            path = path if seen_by is None else f"{PROC}/{int(seen_by)}/root{path}"
             st = os.stat(path, follow_symlinks=follow)
             if _stat.S_ISREG(st.st_mode) and _kernel_guarded(st):
                 return _no("guarded")
             return os.open(path, flags | (0 if follow else getattr(os, "O_NOFOLLOW", 0)))
         except OSError as e:
             return _no(_errwhy(e))
-    m = _magic(path)
+    top = "/" if seen_by is None else f"{PROC}/{int(seen_by)}/root"      # el enlace mágico, sin preguntar a nadie
+    m = _magic(path) if seen_by is None else None
     if m:
         pid = None if m.group(1) in ("self", "thread-self") else int(m.group(1))
         try:
@@ -420,28 +423,28 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
         return _reopen(pfd, flags, pid)
     parts = [x for x in path.split("/") if x]
     try:
-        dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
+        dfd = os.open(top, o_path | os.O_DIRECTORY | cloexec)
     except OSError:
         return _no("error")
     links = 0
     try:
         while True:
             if not parts:
-                return _reopen(os.dup(dfd), flags, None)
+                return _reopen(os.dup(dfd), flags, seen_by)
             name = parts.pop(0)
             if name in ("", "."):
                 continue
-            if fd_risky(dfd):
+            if fd_risky(dfd, seen_by):
                 return _no("risky")   # buscar un nombre dentro de este directorio ya es preguntar a su demonio
-            _step(dfd)
+            _step(dfd, seen_by)
             try:
                 pfd = os.open(name, o_path | getattr(os, "O_NOFOLLOW", 0) | cloexec, dir_fd=dfd)
             except OSError as e:
                 return _no(_errwhy(e))
-            if fd_risky(pfd):   # cruzó a un montaje que no es de fiar: ni su fstat
+            if fd_risky(pfd, seen_by):   # cruzó a un montaje que no es de fiar: ni su fstat
                 os.close(pfd)
                 return _no("risky")
-            _step(pfd)
+            _step(pfd, seen_by)
             try:
                 st = os.fstat(pfd)
             except OSError as e:
@@ -460,7 +463,7 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
                 parts = [x for x in target.split("/") if x] + parts
                 if target.startswith("/"):
                     os.close(dfd)
-                    dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
+                    dfd = os.open(top, o_path | os.O_DIRECTORY | cloexec)
                 continue
             if parts and not _stat.S_ISDIR(st.st_mode):
                 os.close(pfd)
@@ -508,15 +511,15 @@ def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
         os.close(pfd)
 
 
-def safe_stat(path: str, follow: bool = True) -> os.stat_result | None:
+def safe_stat(path: str, follow: bool = True, seen_by: int | None = None) -> os.stat_result | None:
     """El `stat` de `path` por `safe_open` (O_PATH: sin abrir de verdad ni preguntar a un FUSE que no es de fiar)."""
     o_path = getattr(os, "O_PATH", 0)
     if not o_path:
         try:
-            return os.stat(path, follow_symlinks=follow)
+            return os.stat(path if seen_by is None else f"{PROC}/{int(seen_by)}/root{path}", follow_symlinks=follow)
         except OSError as e:
             return _no(_errwhy(e))
-    fd = safe_open(path, o_path, follow=follow)
+    fd = safe_open(path, o_path, follow=follow, seen_by=seen_by)
     if fd is None:
         return None
     try:

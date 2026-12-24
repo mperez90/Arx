@@ -263,13 +263,22 @@ def _path(fd: int) -> str:
         return "?"
 
 
+def _stat_at(path: str) -> os.stat_result | None:
+    """Lo que hay en esa ruta del host. Fuera de los directorios del sistema, sin entrar en un FUSE de una cuenta: el hilo
+    que comprueba no espera a su demonio."""
+    from arx.modules import fusefence, privwatch
+    if not path.startswith(privwatch.SYSTEM_DIRS):
+        return fusefence.safe_stat(path)
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
 def _here(path: str, st: os.stat_result) -> bool:
     """¿Es ese fichero el que hay en esa ruta del host? (el de un contenedor, o uno ya sustituido, no)"""
-    try:
-        cur = os.stat(path)
-    except OSError:
-        return False
-    return (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino)
+    cur = _stat_at(path)
+    return cur is not None and (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino)
 
 
 # ── el juicio ────────────────────────────────────────────────────────────────
@@ -372,18 +381,15 @@ def judge(fd: int) -> dict:
 
 def holders_of(path: str, limit: int = 5) -> list[int]:
     """Los procesos que lo están ejecutando: mientras sigan, no sale de la caché."""
-    out = []
+    from arx.modules import fusefence
+    out, st = [], _stat_at(path)
     try:
-        st = os.stat(path)
-        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
+        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()] if st is not None else []
     except OSError:
         return []
     for pid in sorted(pids):
-        try:
-            cur = os.stat(f"/proc/{pid}/exe")
-        except OSError:
-            continue
-        if (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino):
+        cur = fusefence.stat_proc_exe(pid)
+        if cur is not None and (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino):
             out.append(pid)
             if len(out) >= limit:
                 break
@@ -528,20 +534,33 @@ def note(pid: int, birth: int, uid: int | None, ts: int, proc: str = "/proc") ->
 def prime(paths) -> int:
     """Desde el barrido: lo privilegiado que se conoce aquí, comprobado antes de que alguien lo ejecute. Solo se resume
     la versión de un fichero que aún no se ha comprobado, y lo que se quedó cambiado en memoria."""
+    from arx.modules import fusefence, privwatch
     n = 0
     for path in list(dict.fromkeys(paths))[:KNOWN_MAX]:
+        ours, fd = path.startswith(privwatch.SYSTEM_DIRS), None
         try:
-            st = os.lstat(path)
-            if not privileged(st, path):
+            if ours:
+                st = os.lstat(path)
+            else:                              # la ruta la puede cambiar una cuenta: abierta sin entrar en un FUSE suyo
+                fd = fusefence.safe_open(path, follow=False)
+                if fd is None:
+                    continue
+                st = os.fstat(fd)
+            if not privileged(st, path if fd is None else fd):
                 continue
             known = _checked(st)
             if known is not None and known["stamp"] == statsig.stamp(st) and (st.st_dev, st.st_ino) not in _stuck:
                 continue
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_NONBLOCK", 0))
+            if fd is None:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+            now, mine, fd = os.fstat(fd), fd, None
+            n += _submit(mine, now, None)
         except OSError:
             continue
-        n += _submit(fd, os.fstat(fd), None)
+        finally:
+            if fd is not None:
+                os.close(fd)
     return n
 
 
@@ -552,11 +571,8 @@ def refs() -> list[list]:
         rows = [(k, dict(v)) for k, v in _known.items()]
     out = []
     for (dev, ino), v in rows:
-        try:
-            st = os.stat(v["path"])
-        except OSError:
-            continue
-        if (st.st_dev, st.st_ino) == (dev, ino) and statsig.stamp(st) == v["stamp"]:
+        st = _stat_at(v["path"])
+        if st is not None and (st.st_dev, st.st_ino) == (dev, ino) and statsig.stamp(st) == v["stamp"]:
             out.append([v["path"], v["stamp"], v["sha256"]])
     return sorted(out)[:REFS_MAX]
 

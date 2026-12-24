@@ -21,7 +21,8 @@ import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import execfanwatch, gate, kcover, privcontent as pc, privwatch, provenance, rpmtrust, statsig  # noqa: E402
+from arx.modules import (execfanwatch, fusefence, gate, kcover, privcontent as pc, privwatch, provenance,  # noqa: E402
+                         rpmtrust, statsig)
 
 
 def setUpModule():
@@ -430,6 +431,24 @@ class Sweep(Base):
         plain = self.program("plain", mode=0o755)
         self.assertEqual(pc.prime([plain]), 0)
 
+    def test_outside_the_system_directories_nothing_waits_for_an_account(self):
+        """La ruta que puede cambiar una cuenta se abre y se mira por fusefence; la del sistema, directa."""
+        path = self.program()
+        with mock.patch.object(fusefence, "safe_open", return_value=None) as opened, \
+                mock.patch.object(fusefence, "safe_stat", return_value=None) as looked:
+            self.assertEqual(pc.prime([path]), 0)
+            opened.assert_called_once_with(path, follow=False)
+            self.assertIsNone(pc._stat_at(path))
+            self.assertFalse(pc._here(path, os.stat(path)))
+            self.assertEqual(pc.holders_of(path), [])
+            looked.assert_called_with(path)
+        with mock.patch.object(privwatch, "SYSTEM_DIRS", (os.path.dirname(path),)), \
+                mock.patch.object(fusefence, "safe_open", side_effect=AssertionError), \
+                mock.patch.object(fusefence, "safe_stat", side_effect=AssertionError):
+            self.assertEqual(pc.prime([path]), 1)
+            self.assertTrue(pc._here(path, os.stat(path)))
+            self.assertIsNone(pc._stat_at(path + "-no"))
+
     def test_the_known_privileged_programs(self):
         with mock.patch.object(kcover, "packaged_fcaps", return_value=["/usr/bin/ping"]):
             got = kcover.privileged_paths({"suid_binaries": {"/opt/a": 1}, "sgid_binaries": {"/opt/b": 1},
@@ -531,7 +550,11 @@ class GateSide(Base):
         return g
 
     def refs(self, *paths):
-        return {p: (statsig.stamp(os.stat(p)), sha(open(p, "rb").read())) for p in paths}
+        out = {}
+        for p in paths:
+            with open(p, "rb") as f:
+                out[p] = (statsig.stamp(os.stat(p)), sha(f.read()))
+        return out
 
     def test_only_checked_versions_wait_and_only_in_prevent_mode(self):
         path, other = self.program(), self.program("ping", data=b"p" * 100)
