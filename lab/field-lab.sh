@@ -35,6 +35,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+# el comienzo de esta corrida (la primera fase lo apunta; las siguientes lo leen): el journal, desde ahí
+[ -s "$OUT/t0" ] || date +%s > "$OUT/t0"
+FIELD_T0=$(cat "$OUT/t0")
 LOG="$OUT/actions.log"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 mark() { printf '%s=%s\n' "$1" "$2" >> "$OUT/marks.env"; }
@@ -56,8 +59,8 @@ next_step() { local s; s=$(cat "$OUT/step" 2>/dev/null || echo 0); echo $((s + 1
 # What a phase leaves behind: enough to read the run if the next phase never ends.
 save() {
     cp /var/lib/arx/incidents.jsonl "$OUT/" 2>/dev/null || : > "$OUT/incidents.jsonl"
-    journalctl -u arx --no-pager > "$OUT/journal.txt" 2>&1
-    journalctl -k --no-pager -o short-monotonic > "$OUT/kernel.txt" 2>&1
+    journalctl -u arx --no-pager --since "@$FIELD_T0" > "$OUT/journal.txt" 2>&1
+    journalctl -k --no-pager -o short-monotonic --since "@$FIELD_T0" > "$OUT/kernel.txt" 2>&1
     systemctl show arx > "$OUT/arx-unit.txt" 2>&1
     arx status > "$OUT/status.txt" 2>&1
     mark "saved_$1" "$(date -u +%FT%TZ)"
@@ -106,7 +109,7 @@ guard() {
         arx service install >"$OUT/service.txt" 2>&1; log "service install (observe) rc=$?"
     fi
     sleep 20
-    systemctl is-active -q arx || { log "FAIL: arx.service is not active after install"; journalctl -u arx --no-pager | tail -40; }
+    systemctl is-active -q arx || { log "FAIL: arx.service is not active after install"; journalctl -u arx --no-pager --since "@$FIELD_T0" | tail -40; }
     mark soak_start "$(date -u +%FT%TZ)"
     log "== 3. guard in observe mode for $SOAK_MIN min"
 }

@@ -89,7 +89,8 @@ if [ "$LEARNING" = 1 ]; then
     check "el asistente hizo el triaje antes de proteger" "grep -q 'Arx triage' /root/arx-setup.log"
     check "la línea base NO está sellada (aprende mientras vigila)" \
           "python3 -c \"import json,sys; sys.exit(1 if json.load(open('/var/lib/arx/baseline.json'))['meta'].get('sealed') else 0)\""
-    check "el servicio corre sin --enforce" "! grep -q -- '--enforce' /etc/systemd/system/arx.service"
+    # testigo: la unidad está y se lee
+    check "el servicio corre sin --enforce" "test -r /etc/systemd/system/arx.service && ! grep -q -- '--enforce' /etc/systemd/system/arx.service"
 fi
 
 echo "▸ 3. el ataque desde $ATTACKER_IP: contraseña, programa oculto en /var/tmp y crontab que baja y ejecuta"
@@ -147,14 +148,18 @@ if [ -n "$STEP2_S" ] && [ "$PREEXISTING" != 1 ]; then   # con la infección prev
 fi
 sleep 5
 check "la cuenta test, bloqueada (contraseña)" "passwd -S test | awk '{print \$2}' | grep -qx L"
-check "ningún proceso de test sigue vivo" "! pgrep -u test >/dev/null"
-check "el crontab que llamaba a su C2 ya no está" "! crontab -u test -l 2>/dev/null | grep -q update-logs"
+# testigo: la cuenta test existe (pgrep de una cuenta que no hay sale con 2, y «!» lo daría por bueno)
+check "ningún proceso de test sigue vivo" "id test >/dev/null && ! pgrep -u test >/dev/null"
+# testigo: crontab está y la cuenta existe
+check "el crontab que llamaba a su C2 ya no está" "command -v crontab >/dev/null && id test >/dev/null && ! crontab -u test -l 2>/dev/null | grep -q update-logs"
 check "el programa del bot, guardado como evidencia" "ls /var/lib/arx/vault/quarantine/ 2>/dev/null | grep -q Update || \
        ls -R /var/lib/arx/ 2>/dev/null | grep -q 'Update'"
 check "la IP de origen ($ATTACKER_IP), bloqueada en el cortafuegos" "nft list ruleset | grep -q '$ATTACKER_IP'"
 check "su C2 ($ATTACKER_IP:22), cortado en salida" "nft list set inet arx c2_out4 | grep -q '$ATTACKER_IP . 22'"
-check "lo que dejó sin ejecutar (/dev/shm/gogu), a la cuarentena" "[ ! -e /dev/shm/gogu ]"
-check "su script del C2 (.c), a la cuarentena" "[ ! -e /var/tmp/.update-logs/.c ]"
+# testigo: Arx lo apuntó en su registro de incidentes (no basta con que no esté)
+check "lo que dejó sin ejecutar (/dev/shm/gogu), a la cuarentena" "grep -qF /dev/shm/gogu /var/lib/arx/incidents.jsonl && [ ! -e /dev/shm/gogu ]"
+# testigo: Arx lo apuntó en su registro de incidentes
+check "su script del C2 (.c), a la cuarentena" "grep -qF /var/tmp/.update-logs/.c /var/lib/arx/incidents.jsonl && [ ! -e /var/tmp/.update-logs/.c ]"
 check "un incidente crítico de intrusión con cómo deshacerlo" \
       "grep -F '\"finding_kind\": \"intrusion\"' /var/lib/arx/incidents.jsonl | grep -q 'arx unlock test'"
 if a "timeout 20 sshpass -p test123 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -166,10 +171,12 @@ fi
 check "Arx sigue activo" "systemctl is-active arx | grep -qx active"
 if [ "$LEARNING" = 1 ]; then
     v "arx learn >/dev/null 2>&1"   # una muestra más, ahora: lo del ataque no puede entrar en lo normal
+    # testigo: la base se leyó (python sale bien y da su conjunto)
     check "nada del bot se aprendió como normal (su programa)" \
-          "! python3 -c \"import json; b=json.load(open('/var/lib/arx/baseline.json')); print(b['sets'].get('executables', {}))\" | grep -q update-logs"
+          "o=\$(python3 -c \"import json; b=json.load(open('/var/lib/arx/baseline.json')); print(b['sets'].get('executables', {}))\") && ! grep -q update-logs <<<\"\$o\""
+    # testigo: la base se leyó (python sale bien y da su conjunto)
     check "nada del bot se aprendió como normal (su acceso)" \
-          "! python3 -c \"import json; b=json.load(open('/var/lib/arx/baseline.json')); print(b['sets'].get('login_users', {}))\" | grep -q 'test@'"
+          "o=\$(python3 -c \"import json; b=json.load(open('/var/lib/arx/baseline.json')); print(b['sets'].get('login_users', {}))\") && ! grep -q 'test@' <<<\"\$o\""
 fi
 
 echo "▸ 5. herramientas de intruso desde otra cuenta normal (bob): un túnel renombrado y un kit de escalada"
@@ -191,7 +198,8 @@ check "el túnel con argumentos de chisel, visto como herramienta de intruso" \
 check "el kit de escalada, visto" \
       "grep -F '\"finding_kind\": \"attack_tool\"' /var/lib/arx/incidents.jsonl | grep -q linpeas"
 if [ -n "$BOB" ]; then ok "bob, contenido solo en ${BOB} s"; else ko "bob no se contuvo en ${PLAZO} s"; fi
-check "ningún proceso de bob sigue vivo" "! pgrep -u bob >/dev/null"
+# testigo: la cuenta bob existe
+check "ningún proceso de bob sigue vivo" "id bob >/dev/null && ! pgrep -u bob >/dev/null"
 
 echo "▸ 6. un bot más discreto (carol): sin descargar nada desde cron, solo su binario oculto y un @reboot"
 # sin la línea crítica del crontab, la intrusión la confirman el acceso nuevo y un programa oculto en /var/tmp lanzado
@@ -207,8 +215,10 @@ while [ $(( $(date +%s) - T2 )) -lt "$PLAZO" ]; do
     sleep 3
 done
 if [ -n "$CAROL" ]; then ok "carol, contenida sola en ${CAROL} s"; else ko "carol no se contuvo en ${PLAZO} s"; fi
-check "ningún proceso de carol sigue vivo" "! pgrep -u carol >/dev/null"
-check "su @reboot ya no está" "! crontab -u carol -l 2>/dev/null | grep -q kthreadd"
+# testigo: la cuenta carol existe
+check "ningún proceso de carol sigue vivo" "id carol >/dev/null && ! pgrep -u carol >/dev/null"
+# testigo: crontab está y la cuenta existe
+check "su @reboot ya no está" "command -v crontab >/dev/null && id carol >/dev/null && ! crontab -u carol -l 2>/dev/null | grep -q kthreadd"
 
 echo "▸ 7. lo que quedó escrito"
 v "grep -h '\"finding_kind\": \"intrusion\"' /var/lib/arx/incidents.jsonl | python3 -c '

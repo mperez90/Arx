@@ -140,6 +140,7 @@ on "systemctl restart arx-witness"
 check "consola como servicio (usuario arx-witness, sin root)" waitfor 20 on "systemctl is-active -q arx-witness && \
     systemctl show -p User --value arx-witness | grep -q arx-witness"
 check "el pin y el código de acceso" test -n "$PIN" -a -n "$SECRET"
+# testigo: ss la ve escuchando en 127.0.0.1
 check "la pantalla solo en 127.0.0.1" waitfor 20 on "ss -ltnH | grep -q '127.0.0.1:$UPORT' && ! ss -ltnH | grep -q '0.0.0.0:$UPORT'"
 check "clave de la consola puesta" on "printf '%s\n%s\n' '$CPW' '$CPW' | arx console password | grep -q 'Console key set'"
 # nginx: 8443 bien puesto; 8444 pasa X-Forwarded-For pero no Host (llega «127.0.0.1»: las passkeys no valdrían)
@@ -246,7 +247,8 @@ find_req() { CID=$(on "arx confirm" | grep -oE '^\s+[0-9a-f]{6}\s' | head -1 | t
 check "en el servidor queda una petición (arx confirm)" waitfor 150 find_req
 check "y el bloqueo sigue (no se hizo nada)" on "nft list set inet arx block_ipv4 | grep -q $BLOCK_IP"
 R=$(acct confirm "$CID")
-check "confirmada en el servidor con la cuenta del lab" waitfor 30 on "! nft list set inet arx block_ipv4 | grep -q $BLOCK_IP"
+# testigo: nft lista el conjunto (si no, «no está la IP» no dice nada)
+check "confirmada en el servidor con la cuenta del lab" waitfor 30 on "s=\$(nft list set inet arx block_ipv4) && ! grep -q $BLOCK_IP <<<\"\$s\""
 
 step "8. lo que pide Telegram se confirma en la consola, con el código de la cuenta de la consola"
 on "nohup python3 /tmp/arxsrc/lab/systemd/fake-telegram.py >/dev/null 2>&1 &"
@@ -301,8 +303,9 @@ check "la petición de la consola llega al chat" waitfor 90 tg_req
 check "y el bloqueo sigue (no se hizo nada)" on "nft list set inet arx block_ipv4 | grep -q $BLOCK_IP2"
 TC2=$(fresh "$TG")
 on "curl -s -X POST -d '{\"chat\": 4242, \"text\": \"/confirm $CID2 $TC2\"}' http://127.0.0.1:8081/inject >/dev/null"
+# testigo: nft lista el conjunto
 check "/confirm en Telegram con el código de $TG: la IP queda libre" waitfor 60 \
-    on "! nft list set inet arx block_ipv4 | grep -q $BLOCK_IP2"
+    on "s=\$(nft list set inet arx block_ipv4) && ! grep -q $BLOCK_IP2 <<<\"\$s\""
 
 echo
 echo "console-lab: $PASS ok, $FAIL fallos"
