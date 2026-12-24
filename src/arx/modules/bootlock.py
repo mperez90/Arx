@@ -28,7 +28,7 @@ import subprocess
 import sys
 import time
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
@@ -514,7 +514,7 @@ def unsigned_installed() -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for ver in _bootable_kernels():
         for sub in EXTRA_DIRS:
-            for root, _dirs, files in os.walk(os.path.join(MODULES_DIR, ver, sub)):
+            for root, _dirs, files in fswalk.tree(os.path.join(MODULES_DIR, ver, sub)):
                 for name in sorted(files):
                     if re.search(r"\.ko(?:\.(?:xz|gz|zst))?$", name):
                         path = os.path.join(root, name)

@@ -186,7 +186,7 @@ MAX_SAMPLE = 1024 * 1024
 
 
 def _canon(obj: dict) -> bytes:
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
 
 
 def sample_aad(net: str, case_id: str, sample_sha256: str) -> bytes:

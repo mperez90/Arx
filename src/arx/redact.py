@@ -1443,7 +1443,10 @@ def cut(text, n: int, free: bool = False, show: bool | str = False) -> str:
         s = printable_lines(s)
     elif show:
         s = printable(s)
-    return s[:max(0, int(n))]
+    from arx import fsname
+    # un nombre que no es UTF-8 no deja el aviso sin salir: primero se escapa (cada byte, «\xNN») y después se corta, y
+    # el tope sigue siendo el tope (Telegram no acepta más de 4096)
+    return fsname.text_out(s)[:max(0, int(n))]
 
 
 def scrub_free(text):
@@ -1469,9 +1472,8 @@ def printable(text) -> str:
     text = str(text)
     if text.isprintable():
         return text
-    return "".join(c if c.isprintable()
-                   else c.encode("unicode_escape", "backslashreplace").decode("ascii")
-                   for c in text)
+    from arx import fsname
+    return "".join(c if c.isprintable() else fsname._escape(c) for c in text)   # un byte suelto, «\xNN» (fsname)
 
 
 

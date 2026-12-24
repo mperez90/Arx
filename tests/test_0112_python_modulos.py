@@ -169,6 +169,37 @@ class WhatCounts(_Tree):
             self.assertIsNone(self.near())
 
 
+class AtThatMoment(_Tree):
+    """Un resumen de cómo está lo que un guion puede cargar, para saber después si sigue igual."""
+
+    def photo(self, limit=100, script="c/copia.py"):
+        return fsworker.photo(os.path.join(self.root, script), "python", [], limit)
+
+    def test_it_changes_with_what_can_be_imported(self):
+        self.put("c/a.py", "c/paq/b.py")
+        seen = [self.photo()]
+        self.assertEqual((self.photo(), len(seen[0])), (seen[0], 32))
+        self.put("c/log.txt", "c/paq/datos.csv", "c/__pycache__/a.cpython-313.pyc", "c/paq/__pycache__/b.cpython-313.pyc")
+        self.assertEqual(self.photo(), seen[0])                    # lo que no se importa, y el bytecode guardado
+        self.put("c/paq/nuevo.py")
+        seen.append(self.photo())
+        os.unlink(os.path.join(self.d, "paq", "nuevo.py"))
+        self.assertEqual(self.photo(), seen[0])
+        self.put("c/a.py", code="otro = 1\n")
+        seen.append(self.photo())
+        self.put("c/copia.py", code="import a\n")
+        seen.append(self.photo())
+        os.rename(os.path.join(self.d, "a.py"), os.path.join(self.d, "c.py"))
+        seen.append(self.photo())
+        self.assertEqual(len(set(seen)), 5)
+
+    def test_what_cannot_be_said(self):
+        self.put(*(f"c/m{i}.py" for i in range(5)))
+        self.assertIs(self.photo(limit=5), False)
+        self.assertIsInstance(self.photo(limit=6), str)
+        self.assertIsNone(self.photo(script="no/esta.py"))
+
+
 class TheBytecodePythonKept(_Tree):
     """Python carga __pycache__/a.….pyc en lugar de a.py si la cabecera casa; cuenta el que no sale de a.py."""
 
@@ -179,6 +210,13 @@ class TheBytecodePythonKept(_Tree):
 
     def compile(self, path=None, optimize=0):
         return py_compile.compile(path or self.a, doraise=True, optimize=optimize)
+
+    def test_the_one_it_wrote_after_that_moment_counts(self):
+        path = self.compile()
+        at = os.stat(path).st_ctime
+        for since, want in ((0.0, ["a.py"]), (at + 5, ["a.py"]), (at - 5, ["__pycache__/" + os.path.basename(path), "a.py"])):
+            got = fsworker.modules(os.path.join(self.d, "copia.py"), 100, 9.0, since)
+            self.assertEqual([os.path.relpath(m[0], self.d) for m in got], want, since)
 
     def test_the_one_python_writes_does_not_count(self):
         for level in (0, 1, 2):

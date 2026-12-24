@@ -58,7 +58,7 @@ _handle: list = [None]
 class _Watcher:
     def __init__(self, on_event: Callable[[str], None], path: str):
         self.on_event, self.path = on_event, path
-        self.name = os.path.basename(path).encode()
+        self.name = os.fsencode(os.path.basename(path))
         self.fd = -1
         self.stop_ev = threading.Event()
         self.ident: tuple[int, int] | None = None
@@ -74,7 +74,7 @@ class _Watcher:
         fd = libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
         if fd < 0:
             return False
-        if libc.inotify_add_watch(fd, directory.encode(), IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_ONLYDIR
+        if libc.inotify_add_watch(fd, os.fsencode(directory), IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_ONLYDIR
                                   | IN_DONT_FOLLOW) < 0:
             os.close(fd)
             return False
