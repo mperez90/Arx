@@ -62,7 +62,7 @@ OBSERVE_DAYS = 14
 OBSERVE_DAYS_ALL_USERNS = 30
 _PROC_MOUNT_RE = re.compile(r"^/proc/\d+(?:/|$)")
 _CRON_RE = re.compile(r"(?:^|/)(?:cron|crond|anacron|atd)\.service(?:/|$)")
-_SERVICE_RE = re.compile(r"(?:^|/)system\.slice/(?:[^/]+\.slice/)?[^/]+\.service(?:/|$)")
+_SERVICE_RE = re.compile(r"(?:^|/)(?:system|arx)\.slice/(?:[^/]+\.slice/)?[^/]+\.service(?:/|$)")
 _CRON_EXES = ("cron", "crond", "anacron", "atd")
 _INTERP_RE = re.compile(r"^(?:sh|dash|bash|zsh|ksh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node)$")
 

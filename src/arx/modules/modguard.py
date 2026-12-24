@@ -751,16 +751,20 @@ def user_slice_id() -> int | None:
 
 
 def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
-    """La unidad (system.slice/<unidad>) de un cgroup de segundo nivel; «» si ya no existe (una unidad efímera)."""
+    """La unidad (system.slice/<unidad>, o arx.slice/<unidad> las de Arx) de un cgroup de segundo nivel; «» si ya no
+    existe (una unidad efímera)."""
     if not cg_id:
         return None
-    try:
-        for e in os.scandir(os.path.join(root, "system.slice")):
-            if e.inode() == cg_id:
-                return e.name
-    except OSError:
-        return None
-    return ""
+    seen = False
+    for slice_ in ("system.slice", "arx.slice"):
+        try:
+            for e in os.scandir(os.path.join(root, slice_)):
+                if e.inode() == cg_id:
+                    return e.name
+            seen = True
+        except OSError:
+            continue
+    return "" if seen else None
 
 
 def session_uid(slice_id: int, root: str = b.CGROUP_ROOT) -> int | None:

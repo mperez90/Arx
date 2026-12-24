@@ -1409,7 +1409,7 @@ The keys:
 | `pkgseal.snapshot` | true / false | false | check package versions no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), which then see which versions this server runs |
 | `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
 | `protect.tpm_strict` | true / false | false | the kernel denies the TPM to whatever is neither Arx nor a known TPM user; off, it is alerted (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver): those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged and verified against its signed repository (on apt systems, once someone with an account accepts the pkgs.k8s.io key; on dnf systems, once someone with an account accepts the key dnf imported from pkgs.k8s.io), that says it uses cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver), for a unit of Arx installed before `arx.slice` that still runs in `system.slice` until it starts again: those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged and verified against its signed repository (on apt systems, once someone with an account accepts the pkgs.k8s.io key; on dnf systems, once someone with an account accepts the key dnf imported from pkgs.k8s.io), that says it uses cgroupfs |
 | `public_ports` | port, port… | — | public ports: a scan never cuts new connections to them (the ones many networks reach are found by themselves) |
 | `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
@@ -2625,15 +2625,51 @@ to classify. Docker inside a container: its own runc is exempt by its inode only
 in the writable layer of its overlay); a changed one is not exempt and `arx status` says so.
 
 **Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
-brake whoever empties them: each account may delete, rename or truncate at most `budget` files per `window_s` seconds
-inside each tree; beyond that it gets EPERM until the window passes, and a high alert says who and where. Only what
-destroys counts: files with data not written in the last 10 minutes (temporary and new files do not), and a verified
-package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
+brake whoever empties them: each account may delete, rename, truncate or write at most its budget of files per
+`window_s` seconds inside each tree (each file once per window, when it is written); beyond that it gets EPERM until
+the window passes, and a high alert says who and where, how far it got and the exact command to set that tree's
+budget. A session with an Arx account window open (`sudo arx protect unlock`) is not braked: what it changes is still
+counted, and when the window closes a low alert says how many files it touched in each tree. A folder (or a hard link of a file) from inside a tree leaves
+it only from the session
+that opened a window with an Arx account (`sudo arx protect unlock`): it counts as one and is reported; otherwise the
+move gets EPERM and an alert says how to do it. Moving a folder elsewhere inside the same tree counts as one, and a
+folder created in the last 10 minutes (an unpacked archive, for example) moves freely. Only what destroys counts: files with data not created in the last 10
+minutes, also the one a rename replaces (temporary and new files do not, also those made with `O_TMPFILE`), and a
+verified package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree.
+
+Writing through a shared memory mapping counts too, also one made earlier. Past the budget, the process that writes
+is stopped (SIGSTOP), and Arx resumes it when the window ends; until then only a session with an Arx account window
+open can resume it (from then on it is no longer held), and if it keeps writing once stopped, or is being debugged, it
+is ended. A high alert says which process (its pid and since when it runs), the command to raise that tree's budget
+and how to resume it. Requests
+that swap or move blocks between two files (`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`,
+`F2FS_IOC_MOVE_RANGE`…) count in an account of their own on a disk with a tree. Deleting a btrfs subvolume inside a
+tree, from a folder above one, or by its id on a disk with a tree needs a window, and so does a bcachefs one on a disk
+with a tree. Through the kernel's NFS server, the account each client presents counts on its own, apart from the local
+account with the same number. A tree that is a btrfs subvolume is that subvolume, not the rest of the disk. The tree's
+folder and the folders above it are not renamed without a window either. A tree is the folder its path led to (by the
+name you gave it, also through a link): if the path stops leading to it (renamed, replaced, a link changed, something
+mounted on top, a disk that is not seen mounted), Arx keeps protecting both, across restarts, and a medium alert says
+so. Only `sudo arx protect tree-accept <tree>` (an account with configure) makes it take what is at the path now, and
+letting the old folder go is always reported.
+
+**The budget learns.** A tree you add without a `budget` of its own spends its first 7 days of watching (the time Arx
+is running; a restart carries on, and changing the clock does not shorten or lengthen it) learning, while Arx keeps
+each account's peak per window. Then each account it saw stays at twice its peak, never below `budget` (the one for
+every account it did not see), and it never rises by itself again. A window that jumps far above what that account did
+before is not learned from and is a medium alert, and one far above `budget` is a high alert with the command to
+accept it: it may be an encryptor. The trees you already had when you updated keep `budget`. A tree added inside or above one that already learned (or the same folder by another path)
+starts from what that one learned. What was learned is kept sealed and in the chained log: a changed or deleted file
+does not raise a budget or restart the learning. `arx doctor` says where each tree is (learning, day n of 7; fixed;
+the general budget). A tree's own budget always rules: `sudo arx config tree-budget /var/lib/kafka 2000` (or `auto` to
+go back to the
+learned one; raising it asks for your Arx account). With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
 dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
 
 ```json
-"kernel": {"valuable": {"trees": ["/srv/share", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+"kernel": {"valuable": {"trees": ["/srv/share", "/var/lib/kafka", {"path": "/var/backups", "budget": 800}],
+            "budget": 200, "window_s": 60, "snapshots": true}}
 ```
 
 An SSH agent is recognised by who listens on its socket (a verified ssh-agent, gpg-agent or sshd), whatever its path.
@@ -3592,8 +3628,9 @@ sudo arx protect off             # turn it off (account)
 
 With self-protection on, the limits of Arx's units (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) are the ones
 they declare, or the ones an account accepted with `arx protect limits`: systemd only applies other values with the
-window of an account, a drop-in Arx did not put is removed, and a limit on the slice above (system.slice) lower than
-what Arx needs is put back. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
+window of an account, and a drop-in Arx did not put is removed. Arx's units run in their own top-level slice,
+`arx.slice`: what is done to `system.slice` (a `set-property`, kubelet's reserve, a freeze) does not reach them, and a
+limit put on `arx.slice` itself is taken off. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
 has a floor below which they are not accepted (what it needs to do its work, and never below what it uses now).
 
 An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
@@ -4092,7 +4129,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
 | `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
-| `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `--json` | every setting from the console (section 7.11) |
+| `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
 | `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | decoys (with external echo); ransomware baits |
@@ -4111,7 +4148,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx witness` | `add <URL> --pin <sha256> --code <code> [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
-| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | self-protection: nobody stops Arx without an account (section 11.16) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <tree>` | self-protection: nobody stops Arx without an account (section 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
