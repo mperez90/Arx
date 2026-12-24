@@ -38,7 +38,7 @@ import sys
 import time
 
 from arx import runcmd
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 from arx.statelock import serialized
 
 DROPIN = "90-arx-landlock.conf"
@@ -1010,14 +1010,7 @@ def applied() -> list[str]:
 def _write(path: str, text: str, mode: int) -> None:
     from arx.modules import integrity
     os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-    tmp = f"{path}.arx-tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    integrity.register_own(path, text)   # un drop-in nuevo es persistencia vigilada: este lo aprobaste tú
+    integrity.place_own(path, text, mode)   # un drop-in nuevo es persistencia vigilada: este lo aprobaste tú
 
 
 def _int(v) -> int:
@@ -1101,8 +1094,7 @@ def _memfd(on: bool) -> str:
         text = "# Arx: proposal approved by the operator. Undo it with: arx proposals revert landlock-memfd\n" \
                "vm.memfd_noexec = 2\n"
         try:
-            with open(MEMFD, "w", encoding="ascii") as f:
-                f.write("2")
+            kernel_set(MEMFD, 2)
             _write(MEMFD_DROPIN, text, 0o644)
         except OSError:
             return tr("not applied: the kernel did not take {key} = {v}. It was left as it was", key="vm.memfd_noexec",
@@ -1115,8 +1107,7 @@ def _memfd(on: bool) -> str:
     integrity.retire_own(MEMFD_DROPIN)
     try:
         os.unlink(MEMFD_DROPIN)
-        with open(MEMFD, "w", encoding="ascii") as f:
-            f.write("0")
+        kernel_set(MEMFD, 0)
     except OSError:
         pass
     response.record({"kind": "proposal_reverted", "detail": "vm.memfd_noexec = 0"})

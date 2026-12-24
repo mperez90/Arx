@@ -26,6 +26,7 @@ ROOT = "/sys/fs/cgroup"
 RESCAN_S = 30.0
 KEEP = 8192                 # cgroups recordados; al pasar, la mitad más vieja fuera (menos los que siguen en marcha)
 WAIT_MS = 5000
+AGAIN_S = 1.0               # tras un fallo del aviso, antes de seguir
 _EVENT = struct.Struct("iIII")
 _names: dict[int, str] = {}
 _first: dict[str, int] = {}
@@ -188,11 +189,18 @@ def _loop(watch: _Watch) -> None:
     try:
         poll = select.poll()
         poll.register(watch.fd, select.POLLIN)
+        lost = False
         while not _stop.is_set():
-            if poll.poll(WAIT_MS):
-                watch.handle(os.read(watch.fd, 64 * 1024))
-    except Exception as err:  # noqa: BLE001 - sin el aviso, los nombres se leen al preguntar
-        vitals.swallowed("cgnames._loop", err)
+            try:
+                if lost:   # lo que trajera el aviso que falló: se mira otra vez todo lo que hay
+                    watch.arm()
+                    lost = False
+                if poll.poll(WAIT_MS):
+                    watch.handle(os.read(watch.fd, 64 * 1024))
+            except Exception as err:  # noqa: BLE001 - se cuenta y se sigue; mientras, los nombres se leen al preguntar
+                vitals.counted("cgnames._loop", err)
+                lost = True
+                _stop.wait(AGAIN_S)
     finally:
         os.close(watch.fd)
         _state["thread"] = None

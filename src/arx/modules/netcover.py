@@ -503,7 +503,7 @@ def start(wake=None) -> str:
     from arx.modules import cgnames   # 0.1.2 · egreso: de qué servicio es cada cgroup, aunque ya haya terminado
     if got["cgroup"]:
         _quiet(lambda: cgnames.start(_nested), False)
-    threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(_listen, sock), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
     from arx.modules import weblog   # 0.1.2 · lim-red (L2-3): quién escribe de verdad el registro de acceso

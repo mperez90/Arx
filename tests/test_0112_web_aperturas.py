@@ -36,7 +36,7 @@ class OpenVM:
 
     def __init__(self, tgid=4242, ruid=0, euid=0, mode=0x2, watched=True, comm=b"nginx"):
         self.mem: dict[int, int] = {}
-        self.tables = {"dirs": {}, "openers": {}}
+        self.tables = {"dirs": {}, "openers": {}, "roots": {}}
         self.tgid, self.comm = tgid, comm
         p = self.put
         p(0x30000, 8, FILE)                                           # ctx[0]
@@ -113,7 +113,7 @@ class OpenVM:
         raise AssertionError("no termina")
 
     def helper(self, n, r):
-        names = {5: "dirs", 6: "openers"}
+        names = {5: "dirs", 6: "openers", 7: "roots"}
         if n == bpflsm.HELPER_PID_TGID:
             return (self.tgid << 32) | (self.tgid + 1)
         if n == bpflsm.HELPER_CURRENT_TASK_BTF:
@@ -125,7 +125,7 @@ class OpenVM:
                 self.mem[r[1] + i] = ch
             return 0
         name = names[r[1][1]]
-        size = {"dirs": 16, "openers": webopen.KEY}[name]
+        size = {"dirs": 16, "openers": webopen.KEY, "roots": webopen.KEY}[name]
         key = bytes(self.mem.get(r[2] + i, 0) for i in range(size))
         if n == bpflsm.HELPER_MAP_LOOKUP:
             return 0x900000 if key in self.tables[name] else 0
@@ -137,12 +137,13 @@ class OpenVM:
 
 class TheProgram(unittest.TestCase):
     def prog(self):
-        return webopen.program(OFF, 5, 6)
+        return webopen.program(OFF, 5, 6, 7)
 
     def test_an_open_for_writing_in_a_watched_dir_records_who_with_its_names(self):
         vm = OpenVM(tgid=4242, ruid=0, euid=0)
         self.assertEqual(vm.run(self.prog()), 0)                           # nunca cambia la apertura
-        (key, val), = vm.tables["openers"].items()
+        self.assertEqual(vm.tables["openers"], {})                         # root, en su propio mapa
+        (key, val), = vm.tables["roots"].items()
         self.assertEqual(struct.unpack("<IIQ", key), (4242, 0, 123))
         t, ruid, euid, exe_ino, exe_dev, _p = struct.unpack_from("<QIIQII", val)
         self.assertEqual((t, ruid, euid, exe_ino, exe_dev), (9_000_000_000, 0, 0, 5555, 0x800002))
@@ -151,13 +152,58 @@ class TheProgram(unittest.TestCase):
     def test_reading_or_another_directory_records_nothing(self):
         for vm in (OpenVM(mode=0x1), OpenVM(watched=False)):               # solo lectura; directorio no vigilado
             vm.run(self.prog())
-            self.assertEqual(vm.tables["openers"], {})
+            self.assertEqual((vm.tables["openers"], vm.tables["roots"]), ({}, {}))
+
+    def test_another_account_goes_to_the_common_map_and_cannot_push_root_out(self):
+        vm = OpenVM(tgid=33, ruid=33, euid=33)
+        vm.run(self.prog())
+        self.assertEqual((len(vm.tables["openers"]), vm.tables["roots"]), (1, {}))
 
     def test_real_and_effective_uid_are_both_recorded(self):
         vm = OpenVM(ruid=33, euid=0)                                       # un setuid lanzado por www-data
         vm.run(self.prog())
         _t, ruid, euid = struct.unpack_from("<QII", next(iter(vm.tables["openers"].values())))
         self.assertEqual((ruid, euid), (33, 0))
+
+
+class BothMaps(unittest.TestCase):
+    def test_who_opened_is_looked_up_in_the_common_map_and_in_the_one_of_root(self):
+        saved = dict(webopen._state)
+        self.addCleanup(lambda: (webopen._state.clear(), webopen._state.update(saved)))
+        webopen._state.update(mode="on", openers=6, roots=7)
+        val = struct.pack("<QIIQII", 9_000_000_000, 0, 0, 1, 2, 0) + b"nginx".ljust(16, b"\0")
+        tables = {6: {struct.pack("<IIQ", 600, 0, 5): val.replace(b"nginx", b"sh\0\0\0")},
+                  7: {struct.pack("<IIQ", 601, 0, 6): val}}
+        with mock.patch.object(bpflsm, "map_items", lambda fd, k, v, limit=0: dict(tables[fd])):
+            self.assertEqual([r["comm"] for r in webopen.openers_of(601)], ["nginx"])
+            self.assertEqual([r["comm"] for r in webopen.openers_of(600)], ["sh"])
+        both = struct.pack("<IIQ", 602, 0, 7)       # el mismo proceso, como root y luego como otra cuenta: la última
+        later = struct.pack("<QIIQII", 9_500_000_000, 33, 33, 1, 2, 0) + b"php".ljust(16, b"\0")
+        tables = {6: {both: later}, 7: {both: val}}
+        with mock.patch.object(bpflsm, "map_items", lambda fd, k, v, limit=0: dict(tables[fd])):
+            self.assertEqual([(r["comm"], r["ruid"]) for r in webopen.openers_of(602)], [("php", 33)])
+        tables = {6: {both: val.replace(b"nginx", b"sh\0\0\0")}, 7: {both: later.replace(b"php", b"nginx")}}
+        with mock.patch.object(bpflsm, "map_items", lambda fd, k, v, limit=0: dict(tables[fd])):
+            self.assertEqual([r["comm"] for r in webopen.openers_of(602)], ["nginx"])
+
+    def test_the_program_that_is_loaded_writes_root_to_its_own_map(self):
+        saved = dict(webopen._state)
+        self.addCleanup(lambda: (webopen._state.clear(), webopen._state.update(saved)))
+        webopen._state.update(mode=None)
+        made, loaded = [], []
+
+        def create(k, v, n, name, kind=1):
+            made.append((name, n, kind))
+            return 10 + len(made)
+        with mock.patch.object(webopen.sys, "platform", "linux"), \
+                mock.patch.object(webopen, "offsets", lambda: OFF), \
+                mock.patch.object(bpflsm, "map_create", create), \
+                mock.patch.object(bpflsm, "prog_load", lambda insns, *a, **k: (loaded.append(insns), (20, ""))[1]), \
+                mock.patch.object(bpflsm, "attach", lambda fd: 21):
+            self.assertTrue(webopen.start())
+        self.assertIn((b"arx_web_root", webopen.ROOTS_MAX, 9), made)
+        self.assertEqual(loaded, [webopen.program(OFF, 11, 12, 13)])
+        self.assertEqual((webopen._state["openers"], webopen._state["roots"]), (12, 13))
 
 
 class Attribution(unittest.TestCase):

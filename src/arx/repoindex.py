@@ -233,10 +233,8 @@ def release_sums(version: str, fetch: bool = True, get=None) -> dict[str, str] |
     try:
         import os
         os.makedirs(d, mode=0o700, exist_ok=True)
-        with open(p, "wb") as f:
-            f.write(data)
-        with open(ps, "wb") as f:
-            f.write(sig)
+        config.write_file(p, data)
+        config.write_file(ps, sig)
     except OSError:
         pass
     return parse_sums(data.decode("utf-8", "replace"))

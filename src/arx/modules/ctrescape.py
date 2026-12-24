@@ -33,7 +33,7 @@ import struct
 import threading
 import time
 
-from arx.modules import containers
+from arx.modules import containers, fusefence
 from arx.textio import textlines
 
 PROC = "/proc"
@@ -325,7 +325,7 @@ def escaped(pid: int, proc: str = PROC, host: dict | None = None) -> str | None:
     if mnt and host.get("mnt") and mnt == host["mnt"]:
         return "mnt"
     try:
-        st = os.stat(f"{proc}/{pid}/root/")
+        st = fusefence.proc_stat(f"{proc}/{pid}/root")
         if host.get("root") and (st.st_dev, st.st_ino) == host["root"]:
             return "root"
     except OSError:
@@ -585,7 +585,7 @@ def host_chroot_state(pid: int, mark: dict, cg_text: str, proc: str = PROC, host
     if not host.get("pid") or _ns(pid, "pid", proc) != host["pid"]:
         return None
     try:
-        st = os.stat(f"{proc}/{pid}/root/")
+        st = fusefence.proc_stat(f"{proc}/{pid}/root")
     except OSError:
         return None
     if not host.get("root") or (st.st_dev, st.st_ino) == host["root"]:
@@ -1104,7 +1104,11 @@ def release_agents(pid: int, proc: str = PROC) -> list[tuple[str, str]]:
         if len(f) < 5 or not t or t[0] != "cgroup":
             continue
         path = f"{proc}/{pid}/root{_unescape(f[4])}/release_agent"
-        value = _read(path, 4096).strip()
+        try:
+            with fusefence.proc_open(path) as fh:
+                value = fh.read(4096).decode("utf-8", "replace").strip()
+        except OSError:
+            continue
         if value and tamper._program_risk(value if value.startswith("|") else "|" + value) == "crit":
             out.append((_unescape(f[4]) + "/release_agent", value))
     return out[:4]

@@ -393,8 +393,12 @@ class FakeSet:
     def set_who(self, e):
         self.who = set(e)
 
-    def set_files(self, f):
+    def generation(self):
+        return 0                                      # (como SecretGuard: lo calculado por ruta lleva la suya)
+
+    def set_files(self, f, gen=None):
         self.files = {(x[0], x[1]) for x in f}     # (lab de gatepin: con su generación; aquí, solo inodo y dispositivo)
+        return True
 
     def add_file(self, d, i, gen=0):
         self.files.add((d, i))
@@ -861,7 +865,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
-                                                        "knobs", "core", "coreok", "swaps"})
+                                                        "knobs", "core", "coreok", "swaps", "progs"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para
@@ -1042,10 +1046,11 @@ class E8_AGuardedInodeIsNeverFreedWhileListed(_Held):
         seen = []
         g = FakeSet()
 
-        def set_files(files):
+        def set_files(files, gen=None):
             olds = [n for n in os.listdir(path.parent) if n.endswith(".old")]
             seen.append((set(files), olds, [os.stat(path.parent / n).st_ino for n in olds]))
             g.files = set(files)
+            return True
         g.set_files = set_files
         self.k.sec = g
         self.k.accts["secrets"]["mperez"] = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"

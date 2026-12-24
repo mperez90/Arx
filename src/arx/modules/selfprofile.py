@@ -257,8 +257,7 @@ def _run(seconds: int, gate: bool = False, memory: bool = False) -> None:
         report = measure_memory(seconds) if memory else measure(seconds)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         path = _path(f"{prefix}{'mem-' if memory else ''}{stamp}.txt")
-        path.write_text(report, encoding="utf-8")
-        os.chmod(path, 0o600)
+        config.write_file(path, report)
         config.write_json(_path(last), {"file": str(path), "at": time.time()}, soft=True)
     except Exception as e:  # noqa: BLE001 - un perfilado fallido nunca tumba al guardián
         config.write_json(_path(last), {"error": f"{type(e).__name__}: {e}"[:300], "at": time.time()}, soft=True)

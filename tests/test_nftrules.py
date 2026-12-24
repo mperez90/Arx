@@ -63,6 +63,14 @@ class Reading(unittest.TestCase):
         self.assertEqual(len(b.does.split()), 2)
         self.assertEqual(nftrules._mark(b"\0"), "")
 
+    def test_what_it_decides(self):
+        def verdict(code, chain=b""):
+            return attr(1, b"\0" * 4) + attr(2 | 0x8000, attr(2 | 0x8000, attr(1, struct.pack("!i", code)) + (attr(2, chain) if chain else b"")))
+        for code, chain, want in ((1, b"", ("accept", "")), (0, b"", None), (3, b"", ("queue", "")), (5 << 16 | 3, b"", ("queue", "")),      # la cola 5
+                                  (-3, b"x\0", ("jump", "x")), (-4, b"x\0", ("goto", "x")), (-5, b"", ("return", "")), (-1, b"", None)):
+            self.assertEqual(nftrules._act(b"immediate", verdict(code, chain)), want, code)
+        self.assertIsNone(nftrules._act(b"immediate", attr(1, b"\0\0\0\1") + verdict(1)[8:]))      # un valor, no una decisión
+
     def test_what_it_has_counted_is_not_part_of_the_rule(self):
         for name, moves, stays in (("counter", (1, 2), ()), ("quota", (4,), (1, 2)), ("last", (1, 2), ())):
             rest = [attr(k, b"\0\0\0\1") for k in stays]

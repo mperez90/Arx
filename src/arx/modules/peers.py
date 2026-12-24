@@ -83,21 +83,11 @@ def _x_path():
 
 
 def x25519_secret() -> bytes:
-    """La llave X25519 del nodo (para que le envuelvan muestras): se crea una vez (0600) y no sale del host."""
-    path = _x_path()
-    try:
-        with open(path, encoding="ascii", newline="\n") as f:
-            return bytes.fromhex(f.read().strip())
-    except FileNotFoundError:
-        pass
-    secret = os.urandom(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return x25519_secret()
-    with os.fdopen(fd, "w") as f:
-        f.write(secret.hex() + "\n")
-    return secret
+    """La llave X25519 del nodo (para que le envuelvan muestras): se crea una vez (0600) y no sale del host. Si la tiene el
+    gate, solo la lee él."""
+    from arx.modules import gatesign
+    gatesign.only_here()
+    return config.secret_once(_x_path())
 
 
 def identity() -> dict:

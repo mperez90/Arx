@@ -16,7 +16,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 SLICE = "arx-maintenance.slice"
 CGROUP = "/proc/self/cgroup"
@@ -123,8 +123,7 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
 def _kill_cgroup(scope: str) -> bool:
     """Sin D-Bus todavía podemos matar el cgroup completo; matar solo systemd-run no basta."""
     try:
-        with open(os.path.join(CGROUP_ROOT, SLICE, scope, "cgroup.kill"), "w", encoding="ascii") as fh:
-            fh.write("1")
+        kernel_set(os.path.join(CGROUP_ROOT, SLICE, scope, "cgroup.kill"), 1)
         return True
     except OSError:
         return False

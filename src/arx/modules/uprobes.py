@@ -284,8 +284,9 @@ def entry_points(path: str, key: tuple[int, int]) -> frozenset:
     hit = _entries.get(key)
     if hit is not None:
         return hit
+    from arx.modules import fusefence
     try:
-        with open(path, "rb") as f:
+        with fusefence.proc_open(path) as f:
             data = f.read(1 << 28)
     except OSError:
         return frozenset()

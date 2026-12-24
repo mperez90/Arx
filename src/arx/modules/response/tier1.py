@@ -85,6 +85,8 @@ def _respond_confine_unit(finding: dict, target: dict, cfg, ttl_min) -> tuple[st
 
 def _respond_sensor_loss(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | None]:
     """El origen de una inundación de eventos: estrangulado."""
+    if "cgroup" not in target:   # avisos que faltan sin que nadie inunde (cnsilence)
+        return tr("no flood to slow down: alert only"), None
     return actuators._throttle(str(target.get("cgroup") or ""), finding)
 
 

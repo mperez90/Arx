@@ -19,7 +19,7 @@ from arx import config
 from arx.export import schema, sinks
 from arx.export.transports import Permanent, Transient
 from arx.i18n import tr
-from arx.modules import logchain, logcursor
+from arx.modules import logchain, logcursor, vitals
 
 POLL_S = 2.0                  # sin aviso de este proceso (arx-gate escribe desde otro), se mira el tamaño cada 2 s
 BACKOFF = (2, 5, 15, 30, 60, 120, 300)
@@ -299,7 +299,7 @@ def start(cfg: dict | None = None) -> Manager:
                     m.sync()
                 except Exception:
                     pass
-        _watch[0] = threading.Thread(target=watch, name="arx-export-config", daemon=True)
+        _watch[0] = threading.Thread(target=vitals.keep, args=(watch,), name="arx-export-config", daemon=True)
         _watch[0].start()
     return m
 

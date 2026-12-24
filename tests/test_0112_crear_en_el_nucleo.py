@@ -20,13 +20,16 @@ sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 from arx.modules import bpflsm, kshield, piprun, selfprotect, webopen  # noqa: E402
 
 CALLS = {("modules/bpflsm.py", "map_create"), ("modules/bpflsm.py", "prog_load"), ("modules/bpflsm.py", "attach"),
-         ("modules/kshield.py", "_raw_load"), ("modules/kshield.py", "_raw_attach"), ("modules/ownmark.py", "_link")}
+         ("modules/kshield.py", "_raw_load"), ("modules/kshield.py", "_raw_attach"), ("modules/ownmark.py", "_link"),
+         ("modules/sysctlguard.py", "load"), ("modules/sysctlguard.py", "attach")}
+ONLY_OF_ITS_MODULE = {"attach", "_link", "load"}     # nombres de muchos: cuentan solo si se sabe de qué módulo son
 OF_THE_GATE = {
     ("modules/bpflsm.py", "Enforcer"), ("modules/bpflsm.py", "SelfGuard"), ("modules/bpflsm.py", "SecretGuard"),
     ("modules/bindtrace.py", "BindTrace"), ("modules/execscript.py", "Scripts"), ("modules/kbrake.py", "Brake"),
     ("modules/kguard.py", "SessionMaps"), ("modules/kguard.py", "KernelCover"), ("modules/kshield.py", "ValuableBrake"),
     ("modules/kshield.py", "Lineage"), ("modules/kshield.py", "ShieldMaps"), ("modules/modguard.py", "ModGuard"),
     ("modules/readerlog.py", "ReaderLog"), ("modules/selfprotect.py", "Keeper"), ("modules/gate.py", "Gate"),
+    ("modules/sysctlguard.py", "SysctlGuard"),
 }
 NOT_BUILDING = {"selfprotect.Keeper._mine"}          # se le pregunta a la clase, sin construirla
 WHERE_THE_GATE_STARTS = {"modules/gate.py", "modules/gaterelay.py"}
@@ -36,7 +39,7 @@ BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants
 LOOKING = {"BPF_MAP_LOOKUP_ELEM", "BPF_MAP_UPDATE_ELEM", "BPF_MAP_DELETE_ELEM", "BPF_MAP_GET_NEXT_KEY", "BPF_MAP_FREEZE",
            "BPF_OBJ_PIN", "BPF_OBJ_GET", "BPF_OBJ_GET_INFO_BY_FD", "BPF_PROG_GET_NEXT_ID", "BPF_PROG_GET_FD_BY_ID",
            "BPF_MAP_GET_FD_BY_ID", "BPF_LINK_GET_FD_BY_ID", "BPF_PROG_QUERY", "BPF_TASK_FD_QUERY",
-           "BPF_MAP_LOOKUP_AND_DELETE_ELEM"}
+           "BPF_LINK_GET_NEXT_ID", "BPF_MAP_LOOKUP_AND_DELETE_ELEM", "BPF_PROG_DETACH", "BPF_LINK_DETACH"}
 SYSCALLS = {"_sys", "_bpf", "_elem"}
 # quien conoce el número de bpf(2): por aquí pasa toda petición al núcleo
 NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bpflsm.py", "next_id"),
@@ -110,8 +113,8 @@ def creates(what, first):
     """¿Esa llamada crea algo en el núcleo?"""
     if what[1] in SYSCALLS:
         return bool(first) and first not in LOOKING
-    # por el nombre, venga de donde venga; «attach» es de muchos: solo el de bpflsm
-    return what in CALLS or what[1] in {n for _m, n in CALLS} - {"attach", "_link"}
+    # por el nombre, venga de donde venga, salvo los que son de muchos
+    return what in CALLS or what[1] in {n for _m, n in CALLS} - ONLY_OF_ITS_MODULE
 
 
 def outside(modules):
@@ -217,7 +220,7 @@ class WhatTheGuardianLoads(unittest.TestCase):
 
     def test_who_opens_a_web_log(self):
         with mock.patch.dict(webopen._state, {"mode": None}):
-            self.assertEqual(self.order(webopen), ["[", "map", "map", "prog", "link", "]"])
+            self.assertEqual(self.order(webopen), ["[", "map", "map", "map", "prog", "link", "]"])
 
 
 if __name__ == "__main__":

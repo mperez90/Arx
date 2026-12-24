@@ -22,7 +22,7 @@ import os
 import re
 
 from arx import redact
-from arx.modules import statsig
+from arx.modules import fusefence, statsig
 from arx.textio import textlines
 
 PROC_ROOT = "/proc"
@@ -271,7 +271,7 @@ def verify(pid: int, box: dict | None, proc_root: str | None = None) -> dict | N
         if not mine or not theirs or mine == theirs:
             return None
     try:
-        a, b = os.stat(f"{root}/{pid}/root/"), os.stat(f"{root}/self/root/")
+        a, b = fusefence.proc_stat(f"{root}/{pid}/root"), os.stat(f"{root}/self/root/")
     except OSError:
         return None
     if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):

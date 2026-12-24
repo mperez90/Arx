@@ -447,9 +447,7 @@ def import_path(path: str) -> list[tuple[str, str | None]]:
             out.append((f, str(e)))
             continue
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", rule.id)[:64] + ".yml"
-        with open(d / name, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(d / name, 0o600)
+        config.write_file(d / name, text)
         out.append((f, None))
     return out
 

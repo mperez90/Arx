@@ -2192,8 +2192,10 @@ class N4OneReadOfThePackage(unittest.TestCase):
         from arx.modules import upgrade_permit as up
         proc = os.path.join(self.tmp, "proc")
         os.makedirs(os.path.join(proc, "42", "fd"))
+        from test_0112_lim_confianza_manifiestos import make_deb
         deb = os.path.join(self.tmp, "arx_9.9.9_all.deb")
-        open(deb, "wb").close()
+        with open(deb, "wb") as f:                           # un paquete que por dentro es arx
+            f.write(make_deb("arx", "9.9.9", "all", {}))
         with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
             f.write(b"\0".join([b"/tmp/dpkg", b"--unpack", deb.encode()]) + b"\0")
         fake_dpkg = os.path.join(self.tmp, "dpkg")
@@ -2615,7 +2617,7 @@ class RevGatepin8(unittest.TestCase):
         made = []
         self.listed = []
         guard = mock.Mock(path=SET2)
-        guard.generation = lambda: 3
+        guard.generation, guard.anchors = lambda: 3, dict
 
         def set_files(files, gen=None):         # como SecretGuard: con la generación de antes de calcular la lista
             self.assertEqual(gen, 3)
@@ -2623,6 +2625,7 @@ class RevGatepin8(unittest.TestCase):
             return True
         guard.set_files = set_files
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: None), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \

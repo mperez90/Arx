@@ -19,6 +19,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import baseline, containers, execwatch, guard, response, sensors  # noqa: E402
+from arx.modules.response import freezer  # noqa: E402
+import _fakecgroup  # noqa: E402
 import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 H = "d" * 64
@@ -302,9 +304,10 @@ class Freeze(unittest.TestCase):
     def setUp(self):
         self.fs = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.fs, True)
-        p = mock.patch.object(response, "CGROUP_FS", self.fs)
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(response, "CGROUP_FS", self.fs),
+                  mock.patch.object(freezer, "kernel_set", _fakecgroup.kernel_set)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def _cg(self, path):
         os.makedirs(os.path.join(self.fs, path), exist_ok=True)

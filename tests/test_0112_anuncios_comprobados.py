@@ -151,7 +151,7 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
         def elem(cmd, fd, key, val):
             if isinstance(raw, Exception):
                 raise raw
-            self.assertEqual(len(val), modguard.STATE_VALUE)       # el núcleo escribe el valor entero del mapa
+            self.assertEqual(len(val), modguard.STATE_VALUE, "el núcleo escribe el valor entero en ese búfer")
             return raw
         with mock.patch.object(modguard.b, "_elem", elem):
             return modguard.ModGuard.enforced_in_kernel(_MG(raw))
@@ -178,7 +178,8 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
     def test_the_gate_says_it_once_the_kernel_has_it(self):
         """El anuncio sale tras ponerlo (set/protect), no al cargarlo; y si ponerlo falla, no sale."""
         out = []
-        k = SimpleNamespace(sg=None, _mg_told=False, mod_unlocked_until=0.0, mg_why=None, cfg={}, mg_mode=None,
+        k = SimpleNamespace(_mg_told=False, mod_unlocked_until=0.0, mg_why=None, cfg={}, mg_mode=None, sg=None,
+                            _sync_kdump=lambda mode, kexec: None, _kdump_free=lambda: False,
                             retry={"modguard": mock.Mock(ready=lambda: True)})
         mg = mock.Mock(bpf_hook=True, prog_ids=[], enforced_in_kernel=lambda: True)
         mg.set.side_effect = OSError("bpf")

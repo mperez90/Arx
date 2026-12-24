@@ -362,11 +362,12 @@ class Elevation(unittest.TestCase):
         self.assertTrue(privwatch._removable("/dev/sdb", sys_root=sysr))
 
     def test_nosuid_mounts(self):
-        nosuid = mock.Mock(f_flag=getattr(os, "ST_NOSUID", 2))
-        with mock.patch.object(os, "statvfs", return_value=nosuid):
-            self.assertFalse(privwatch._suid_applies(1, self.p.root))
-        with mock.patch.object(os, "statvfs", return_value=mock.Mock(f_flag=0)):
-            self.assertTrue(privwatch._suid_applies(1, self.p.root))
+        opened = mock.patch.object(privwatch.fusefence, "safe_open", lambda path, flags: os.open("/", os.O_RDONLY))
+        for flag, want in ((getattr(os, "ST_NOSUID", 2), False), (0, True)):
+            with opened, mock.patch.object(os, "fstatvfs", return_value=mock.Mock(f_flag=flag)):
+                self.assertIs(privwatch._suid_applies(1, self.p.root), want)
+        with mock.patch.object(privwatch.fusefence, "safe_open", lambda path, flags: None):
+            self.assertFalse(privwatch._suid_applies(1, self.p.root))   # de lo que sirve el FUSE de una cuenta, no
 
     def test_sudo_chroot_from_an_account_that_does_not_administer(self):
         """CVE-2025-32463: el sudo del paquete, con -R, desde quien no está en sudoers."""
@@ -995,6 +996,12 @@ class KernelPrograms(unittest.TestCase):
         self.assertTrue(kguard.package_transaction(12, proc=p.root, paths=paths))
         self.assertTrue(kguard.package_transaction(14, proc=p.root, paths=paths))
         self.assertFalse(kguard.package_transaction(21, proc=p.root, paths=paths))
+        # lo que corre cada uno, y su script, se miran por el camino que no espera a nadie
+        from arx.modules import fusefence
+        with mock.patch.object(fusefence, "is_one_of", return_value=False) as asked:
+            self.assertFalse(kguard.package_transaction(14, proc=p.root, paths=paths))
+        self.assertEqual([c.args[0] for c in asked.call_args_list],
+                         [f"{p.root}/14/exe", f"{p.root}/13/exe", mgr["unattended-upgrade"]])
         # S-N3: un padre llamado dpkg que no es el dpkg del sistema (cp /bin/sh /tmp/x/dpkg), o el script detrás de -c
         fake = os.path.join(tempfile.mkdtemp(dir=p.root), "dpkg")
         open(fake, "w").close()

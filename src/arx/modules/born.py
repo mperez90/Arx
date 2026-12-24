@@ -243,6 +243,33 @@ def candidates(now: float | None = None, exists=None) -> dict[int, dict]:
     return out
 
 
+def missed(proc: str = "/proc") -> dict[int, int]:
+    """{pid: inicio en ticks} de los procesos vivos que nacieron con el libro abierto y no están en él: de su nacimiento no
+    llegó aviso, o espera en la cola (cnsilence.Unseen lo distingue). Un zombi ya avisó de que terminó."""
+    with _lock:
+        since, known = _state["since"], set(_alive)
+    if since is None or len(known) >= MAX - 1:   # lleno: lo más viejo salió del libro
+        return {}
+    first = (since + 1.0 + _boot_offset_ns() / 1e9) * CLK_TCK
+    out = {}
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return {}
+    for pid in (int(n) for n in names if n.isdigit()):
+        if pid in known:
+            continue
+        try:
+            with open(f"{proc}/{pid}/stat", "rb") as f:
+                fields = f.read(4096).rsplit(b")", 1)[1].split()
+            if fields[0] not in (b"Z", b"X") and int(fields[19]) >= first:
+                out[pid] = int(fields[19])
+        except (OSError, IndexError, ValueError):   # terminó entre medias
+            continue
+    with _lock:
+        return {pid: start for pid, start in out.items() if pid not in _alive}
+
+
 def still_alive(pid: int) -> bool:
     with _lock:
         return pid in _alive

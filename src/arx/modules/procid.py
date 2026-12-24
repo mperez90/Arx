@@ -164,17 +164,10 @@ def _same_inode(pid: int, st: os.stat_result) -> bool:
     """¿Lo que corre ese proceso es ESE fichero? `stat` de /proc/<pid>/exe sigue el enlace mágico al inodo real, que
     no depende del espacio de montajes del proceso (un contenedor) ni de lo que diga la ruta."""
     from arx.modules import fusefence
-    run = fusefence.stat_proc_exe(pid) if PROC == "/proc" else _stat_or_none(f"{PROC}/{pid}/exe")
+    run = fusefence.safe_stat(f"{PROC}/{pid}/exe")
     if run is None:
         return False   # L4-7: lo que corre desde un FUSE de usuario no se mira (ni se da por ese fichero)
     return (run.st_dev, run.st_ino) == (st.st_dev, st.st_ino)
-
-
-def _stat_or_none(path: str) -> os.stat_result | None:
-    try:
-        return os.stat(path)
-    except OSError:
-        return None
 
 
 def package_state(path: str) -> str | None:
@@ -252,9 +245,9 @@ def _replaced_ok(link: str, path: str, started: float | None, in_sysdir: bool = 
     lo que corre (el inodo borrado, por `link`: /proc/<pid>/exe o /proc/<pid>/map_files/…) es de root y nadie más lo
     escribe, está en el mismo sistema de ficheros que el directorio de hoy de esa ruta (no un contenedor), la ruta existe
     hoy como fichero de fiar con el mismo nombre y el proceso arrancó antes que ese fichero nuevo."""
-    try:
-        old = os.stat(link)
-    except OSError:
+    from arx.modules import fusefence
+    old = fusefence.safe_stat(link)
+    if old is None:
         return False
     if not stat.S_ISREG(old.st_mode) or old.st_uid not in TRUSTED_UIDS or old.st_mode & 0o022:
         return False

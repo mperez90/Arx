@@ -28,11 +28,14 @@ cuando aparece un montaje así (`findings`).
 """
 from __future__ import annotations
 
+import errno
 import os
+import stat as _stat
+import struct
 import sys
 import threading
 import time
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 PROC = "/proc"
 FUSECTL = "/sys/fs/fuse/connections"
@@ -188,7 +191,7 @@ def devs() -> frozenset:
     return _table()["devs"]
 
 
-def _under(path: str, point: str) -> bool:
+def under(path: str, point: str) -> bool:
     return path == point or point == "/" or path.startswith(point.rstrip("/") + "/")
 
 
@@ -197,18 +200,17 @@ def risky(path: str) -> dict | None:
     ruta normalizada: no toca nada. Quien sigue enlaces por el camino tiene que comprobar también lo que resuelve."""
     if not isinstance(path, str) or not path.startswith("/"):
         return None
-    bad = _table()["untrusted"]
+    bad = _kept_out()
     if not bad:
         return None
     norm = os.path.normpath(path)
-    return next((m for m in bad if _under(norm, m["point"])), None)
+    return next((m for m in bad if under(norm, m["point"])), None)
 
 
 def resolve_mount(path: str) -> dict | None:
     """El montaje en el que acaba de verdad `path`, siguiendo a mano sus enlaces (también un enlace mágico de /proc,
     cuyo texto da el núcleo sin tocar el destino) y sin mirar nunca dentro de un FUSE: en cuanto un prefijo es un
     montaje FUSE, ese es."""
-    import stat as _stat
     if not isinstance(path, str) or not path.startswith("/"):
         return None
     if _magic(path):
@@ -250,7 +252,7 @@ def mount_for(path: str) -> dict | None:
     if not isinstance(path, str) or not path.startswith("/"):
         return None
     norm = os.path.normpath(path)
-    deeper = [m for m in _table()["mounts"] if _under(norm, m["point"])]
+    deeper = [m for m in _table()["mounts"] if under(norm, m["point"])]
     return max(deeper, key=lambda m: len(m["point"])) if deeper else None
 
 
@@ -262,29 +264,122 @@ def mount_by_id(mnt_id) -> dict | None:
         return None
 
 
-def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
-    """El montaje de un descriptor por su `mnt_id` (/proc/self/fdinfo): sin llamar al sistema de ficheros. Si el montaje
-    es de otro espacio de montajes (un enlace mágico de un proceso en un contenedor), se busca en el de ese proceso."""
+def mnt_id(fd: int, proc: str | None = None) -> int | None:
+    """El número del montaje de un descriptor (/proc/self/fdinfo); None fuera de Linux."""
     try:
-        with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-            mnt = next((int(line.split()[1]) for line in f if line.startswith("mnt_id:")), None)
+        with open(f"{proc or PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
+            return next((int(line.split()[1]) for line in f if line.startswith("mnt_id:")), None)
     except (OSError, ValueError, IndexError):
         return None
+
+
+def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
+    """El montaje de un descriptor por su `mnt_id`: sin llamar al sistema de ficheros. Si el montaje es de otro espacio de
+    montajes (un enlace mágico de un proceso en un contenedor), se busca en el de ese proceso. None: no sale en ninguna
+    tabla (`_unlisted`)."""
+    mnt = mnt_id(fd)
     if mnt is None:
         return None
     hit = _table().get("by_id", {}).get(mnt)
-    if hit is None:   # un montaje recién hecho (la tabla tiene hasta TTL_S): se relee una vez antes de concluir nada
-        invalidate()
-        hit = _table().get("by_id", {}).get(mnt)
-    if hit is None and pid:
-        try:
-            with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
-                hit = next((m for m in parse(f.read(4 << 20)) if m["id"] == mnt), None)
-        except (OSError, ValueError):
-            hit = None
-        if hit is not None:
-            hit = {**hit, "foreign_ns": True}
-    return hit
+    if hit is not None or mnt in _kernel_mounts():
+        return hit
+    if pid and _other_mounts(pid):   # el de un contenedor: su línea, sin releer la tabla de Arx (sus números son otros)
+        return _mount_there(mnt, pid)
+    invalidate()                     # un montaje recién hecho (la tabla tiene hasta TTL_S): se relee una vez
+    hit = _table().get("by_id", {}).get(mnt)
+    return hit if hit is not None or not pid else _mount_there(mnt, pid)
+
+
+# Hay montajes que no salen en la tabla de quien pregunta, y no por eso son de una cuenta:
+#   · los que hace el propio núcleo para lo que no tiene ruta (un memfd, una tubería, un socket): por su número, comparado
+#     con el de uno de Arx;
+#   · los que quedan fuera de la raíz de un proceso enjaulado (chroot) en otro espacio de montajes: su mountinfo no los
+#     enseña, pero el disco es el mismo que Arx ve montado en el suyo, y su dispositivo lo da el núcleo sin preguntar a
+#     quien lo sirve (statx sin pedir ningún dato). En btrfs ese dispositivo es el del subvolumen: ahí lo dice el tipo
+#     de su handle, que también pone el núcleo.
+_kernel_ids: list = []
+AT_EMPTY_PATH, AT_STATX_DONT_SYNC = 0x1000, 0x4000
+STATX_DEV = 136                      # struct statx: stx_dev_major, stx_dev_minor
+BTRFS_HANDLES = (0x4D, 0x4E, 0x4F)   # include/linux/exportfs.h: FILEID_BTRFS_*
+
+
+def _kernel_mounts() -> frozenset:
+    """Los números de los montajes que hace el núcleo para lo que no tiene ruta. No cambian mientras está en marcha."""
+    if not _kernel_ids:
+        import select
+        import socket
+        ids = set()
+        for make in (lambda: os.memfd_create("arx"), lambda: os.memfd_create("arx", 0x5),      # MFD_CLOEXEC|MFD_HUGETLB
+                     os.pipe, lambda: socket.socketpair(), lambda: select.epoll()):
+            try:
+                got = make()
+            except (OSError, AttributeError):      # sin memfd_create, sin páginas grandes o fuera de Linux
+                continue
+            each = got if isinstance(got, tuple) else (got,)
+            ids.add(mnt_id(each[0] if isinstance(each[0], int) else each[0].fileno(), "/proc"))
+            for one in each:
+                os.close(one) if isinstance(one, int) else one.close()
+        _kernel_ids.append(frozenset(ids - {None}))
+    return _kernel_ids[0]
+
+
+def _libc():
+    import ctypes
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def disk_of(fd: int) -> int | None:
+    """El dispositivo del sistema de ficheros de un descriptor (también O_PATH), sin preguntar a quien lo sirve; None si el
+    núcleo o la libc no traen statx."""
+    import ctypes
+    buf = ctypes.create_string_buffer(256)
+    try:
+        if _libc().statx(fd, b"", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, 0, buf) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return os.makedev(*struct.unpack_from("=II", buf, STATX_DEV))
+
+
+def _handle_type(fd: int) -> int | None:
+    import ctypes
+    buf, mnt = ctypes.create_string_buffer(8 + 128), ctypes.c_int(0)
+    struct.pack_into("=I", buf, 0, 128)
+    try:
+        if _libc().name_to_handle_at(fd, b"", buf, ctypes.byref(mnt), AT_EMPTY_PATH) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return struct.unpack_from("=i", buf, 4)[0]
+
+
+def _unlisted(fd: int) -> dict | None:
+    """Qué es el montaje de un descriptor que no sale en ninguna tabla; None si no se puede probar."""
+    if mnt_id(fd) in _kernel_mounts():
+        return {"fstype": "", "opts": (), "point": None}
+    dev = disk_of(fd)
+    same = [m for m in _table()["mounts"] if m["dev"] == dev]
+    if same:
+        return next((m for m in same if untrusted(m)), same[0])
+    return {"fstype": "btrfs", "opts": (), "point": None} if _handle_type(fd) in BTRFS_HANDLES else None
+
+
+def _other_mounts(pid: int) -> bool:
+    """¿Vive ese proceso en otro espacio de montajes? Sin poder saberlo, no."""
+    try:
+        return os.readlink(f"{PROC}/{int(pid)}/ns/mnt") != os.readlink(f"{PROC}/self/ns/mnt")
+    except (OSError, ValueError):
+        return False
+
+
+def _mount_there(mnt: int, pid: int) -> dict | None:
+    """El montaje con ese mnt_id en la tabla de ese proceso (su línea, sin partir las demás)."""
+    try:
+        with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            line = next((x for x in f if x.startswith(f"{mnt} ")), "")
+    except (OSError, ValueError):
+        return None
+    return next(({**m, "foreign_ns": True} for m in parse(line)), None)
 
 
 # Revisión 0.1.2 (gatefix5): un hilo trabajador del gate (fsworker sin procesos) no entra en ningún FUSE, tampoco en el
@@ -292,28 +387,49 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
 _thread = threading.local()
 
 
+def keep_out(which=None) -> None:
+    """Desde ahora, este hilo tampoco entra en los montajes para los que `which(montaje)` es cierto (None: solo quedan
+    fuera los que no son de fiar)."""
+    _thread.avoid = which
+
+
+def _avoided(m: dict) -> bool:
+    which = getattr(_thread, "avoid", None)
+    return which is not None and bool(which(m))
+
+
+def _kept_out() -> tuple:
+    """Los montajes en los que este hilo no entra. Se guardan mientras no cambien la tabla ni lo que evita: un repaso
+    pregunta por cada carpeta."""
+    t, which = _table(), getattr(_thread, "avoid", None)
+    if which is None:
+        return t["untrusted"]
+    had = getattr(_thread, "bad", None)
+    if had is None or had[0] is not t["mounts"] or had[1] is not which:
+        had = _thread.bad = (t["mounts"], which, tuple(m for m in t["mounts"] if untrusted(m) or which(m)))
+    return had[2]
+
+
 def worker_thread(on_step=None) -> None:
     """Este hilo es un trabajador de fsworker en el gate: no entra en ningún FUSE y avisa a `on_step` del montaje en el
     que va a entrar (como `_on_step`, pero solo para este hilo)."""
-    _thread.no_fuse = True
+    keep_out(is_fuse)
     _thread.on_step = on_step
 
 
 def fd_risky(fd: int, pid: int | None = None) -> bool:
     """¿Está este descriptor en un FUSE que no es de fiar? Un FUSE de otro espacio de montajes (montado dentro de un
-    espacio de usuario, donde su `user_id=0` es el root de ESE espacio) no lo es nunca. Un mnt_id que no se encuentra en
-    ninguna tabla: por si acaso, sí (no se puede probar que no lo sea). En un hilo trabajador del gate
-    (`worker_thread`), cualquier FUSE."""
+    espacio de usuario, donde su `user_id=0` es el root de ESE espacio) no lo es nunca. Uno que no sale en ninguna tabla y
+    del que no se puede probar qué es (`_unlisted`): por si acaso, sí. Y los que evita este hilo (`keep_out`)."""
     m = mount_of_fd(fd, pid)
-    if m is not None and getattr(_thread, "no_fuse", False) and is_fuse(m):
-        return True
     if m is None:
-        try:
-            with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
-                has = any(line.startswith("mnt_id:") for line in f)
-        except OSError:
+        if mnt_id(fd) is None:
             return False   # sin /proc (fuera de Linux): no hay FUSE que mirar
-        return has
+        m = _unlisted(fd)
+        if m is None:
+            return True
+    if _avoided(m):
+        return True
     if m.get("foreign_ns"):
         return is_fuse(m)
     return untrusted(m)
@@ -375,13 +491,19 @@ def _magic(path: str):
 _why = threading.local()   # por qué safe_open dijo None la última vez en este hilo (last_why)
 
 
+def _inside(path: str):
+    """(la raíz de otro proceso, su pid, lo de dentro) de /proc/<pid>/root/…, o None."""
+    head, sep, rest = path.partition("/root/")
+    pid = head.removeprefix("/proc/")
+    return (head + "/root", int(pid), rest) if sep and pid.isdigit() else None
+
+
 def _no(why: str):
     _why.v = why
     return None
 
 
 def _errwhy(e: OSError) -> str:
-    import errno
     return "missing" if e.errno in (errno.ENOENT, errno.ENOTDIR) else "error"
 
 
@@ -394,7 +516,8 @@ def last_why() -> str | None:
 def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int | None:
     """Un descriptor de `path` abierto con `flags` (O_NONBLOCK y O_NOCTTY siempre), o None si no existe, si el camino
     o el destino es un FUSE que no es de fiar, o si no se puede abrir así. Nunca hace a nadie de Arx esperar a un
-    demonio FUSE de un usuario. `follow=False`: un enlace en el último tramo no se sigue (None)."""
+    demonio FUSE de un usuario. `follow=False`: un enlace en el último tramo no se sigue (None). Con /proc/<pid>/root/…,
+    lo de dentro como lo ve ese proceso: sus enlaces absolutos y sus `..` no salen de su raíz."""
     o_path = getattr(os, "O_PATH", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
     flags |= os.O_NONBLOCK | os.O_NOCTTY | cloexec
@@ -403,7 +526,6 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
         return _no("bad")
     if not o_path:   # fuera de Linux no hay FUSE de usuarios que mirar
         try:
-            import stat as _stat
             st = os.stat(path, follow_symlinks=follow)
             if _stat.S_ISREG(st.st_mode) and _kernel_guarded(st):
                 return _no("guarded")
@@ -418,62 +540,100 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
         except OSError as e:
             return _no(_errwhy(e))
         return _reopen(pfd, flags, pid)
-    parts = [x for x in path.split("/") if x]
+    top, pid, rest = _inside(path) or ("/", None, path)
+    got = resolve(top, rest.rstrip("/"), pid=pid, follow=follow)
+    return None if got is None else _reopen(got[0], flags, pid)
+
+
+def resolve(top: str, name: str, start: str | None = None, pid: int | None = None, follow: bool = True):
+    """`name` como lo resuelve un proceso cuya raíz es la carpeta `top` (la suya, `pid`), desde `start` si es relativa:
+    (descriptor O_PATH, que cierra quien llama; stat; sus tramos de verdad dentro de `top`, None si se partió de
+    `start`). None si no está, no se puede mirar o lo sirve un FUSE que no es de fiar (last_why).
+
+    Tramo a tramo, por descriptores, como el núcleo: un enlace absoluto empieza en `top` y un «..» no sale de ella; y
+    el montaje de cada tramo se mira antes de preguntar nada en él."""
+    flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    _why.v, root, here = None, None, None
     try:
-        dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
-    except OSError:
-        return _no("error")
-    links = 0
-    try:
+        root = os.open(top, flags)
+        relative = start is not None and not name.startswith("/")
+        here = os.open(start, flags) if relative else os.dup(root)
+        real: list[str] | None = None if relative else []
+        if fd_risky(root, pid) or (relative and fd_risky(here, pid)):
+            return _no("risky")       # buscar un nombre dentro de una carpeta ya es preguntar a su demonio
+        parts, links = name.split("/"), 0
         while True:
             if not parts:
-                return _reopen(os.dup(dfd), flags, None)
-            name = parts.pop(0)
-            if name in ("", "."):
+                st, fd, here = os.fstat(here), here, None
+                return fd, st, real
+            part = parts.pop(0)
+            if part in ("", ".") or (part == ".." and _same_dir(here, root)):
                 continue
-            if fd_risky(dfd):
-                return _no("risky")   # buscar un nombre dentro de este directorio ya es preguntar a su demonio
-            _step(dfd)
-            try:
-                pfd = os.open(name, o_path | getattr(os, "O_NOFOLLOW", 0) | cloexec, dir_fd=dfd)
-            except OSError as e:
-                return _no(_errwhy(e))
-            if fd_risky(pfd):   # cruzó a un montaje que no es de fiar: ni su fstat
-                os.close(pfd)
-                return _no("risky")
-            _step(pfd)
-            try:
-                st = os.fstat(pfd)
-            except OSError as e:
-                os.close(pfd)
-                return _no(_errwhy(e))
-            import stat as _stat
-            if _stat.S_ISLNK(st.st_mode):
-                try:
-                    target = os.readlink("", dir_fd=pfd)
-                except OSError:
-                    target = None
-                os.close(pfd)
+            _step(here, pid)
+            fd, st, to = _look(part, here, pid)
+            if to is not None:
                 links += 1
-                if target is None or links > MAX_LINKS or (not parts and not follow):
+                if not to or links > MAX_LINKS or (not parts and not follow):
                     return _no("link")
-                parts = [x for x in target.split("/") if x] + parts
-                if target.startswith("/"):
-                    os.close(dfd)
-                    dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
+                parts = to.split("/") + parts
+                if to.startswith("/"):
+                    os.close(here)
+                    here, real = None, []
+                    here = os.dup(root)
                 continue
-            if parts and not _stat.S_ISDIR(st.st_mode):
-                os.close(pfd)
-                return _no("missing")
-            os.close(dfd)
-            dfd = pfd
+            if real is not None:
+                real = real[:-1] if part == ".." else [*real, part]
+            if not _stat.S_ISDIR(st.st_mode):
+                if not parts:
+                    return fd, st, real
+                if fd is not None:
+                    os.close(fd)
+                return _no("missing")   # «fichero/…»
+            os.close(here)
+            here = fd
+    except _Served:
+        return _no("risky")
     except OSError as e:
         return _no(_errwhy(e))
+    except ValueError:
+        return _no("bad")
     finally:
-        try:
-            os.close(dfd)
-        except OSError:
-            pass
+        for fd in (root, here):
+            if fd is not None:
+                os.close(fd)
+
+
+class _Served(Exception):
+    """Lo sirve un FUSE que no es de fiar: no se le pregunta."""
+
+
+def _same_dir(a: int, b: int) -> bool:
+    x, y = os.fstat(a), os.fstat(b)
+    return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
+
+
+def _look(name: str, dfd: int, pid: int | None):
+    """(descriptor O_PATH o None, stat, a dónde apunta si es un enlace) de lo que hay en esa carpeta, sin seguirlo."""
+    extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not getattr(os, "O_PATH", 0):
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if _stat.S_ISLNK(st.st_mode):
+            return None, st, os.readlink(name, dir_fd=dfd)
+        return os.open(name, os.O_RDONLY | extra, dir_fd=dfd) if _stat.S_ISDIR(st.st_mode) else None, st, None
+    fd = os.open(name, os.O_PATH | extra, dir_fd=dfd)
+    keep = False
+    try:
+        if fd_risky(fd, pid):   # cruzó a un montaje que no es de fiar: ni su fstat
+            raise _Served
+        _step(fd, pid)
+        st = os.fstat(fd)
+        if _stat.S_ISLNK(st.st_mode):
+            return None, st, os.readlink("", dir_fd=fd)
+        keep = True
+        return fd, st, None
+    finally:
+        if not keep:
+            os.close(fd)
 
 
 def _kernel_guarded(st) -> bool:
@@ -489,7 +649,6 @@ def _kernel_guarded(st) -> bool:
 def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
     """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`. Para leer, solo un fichero
     regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
-    import stat as _stat
     try:
         if fd_risky(pfd, pid):
             return _no("risky")
@@ -527,6 +686,49 @@ def safe_stat(path: str, follow: bool = True) -> os.stat_result | None:
         os.close(fd)
 
 
+def proc_stat(path: str) -> os.stat_result:
+    """Como `os.stat`, de algo de otro proceso (/proc/<pid>/exe, root, map_files/…, o un fichero de su raíz): lo que
+    sirve el FUSE de una cuenta no se pregunta, y es un OSError como cualquier otro que no se puede leer."""
+    st = safe_stat(path.rstrip("/"))
+    if st is None:
+        code = errno.ENOENT if last_why() == "missing" else errno.EACCES
+        raise OSError(code, os.strerror(code), path)
+    return st
+
+
+def proc_open(path: str):
+    """Como `open(path, "rb")`, igual que `proc_stat`."""
+    fd = safe_open(path)
+    if fd is None:
+        code = errno.ENOENT if last_why() == "missing" else errno.EACCES
+        raise OSError(code, os.strerror(code), path)
+    return os.fdopen(fd, "rb")
+
+
+def is_one_of(path: str, ids) -> bool:
+    """¿Es `path` (también un enlace mágico de /proc) uno de esos ficheros, {(dispositivo, inodo)}? Sin esperar a quien sirve
+    un sistema de ficheros: el que no es de fiar no se pregunta, y uno en red (o cualquier FUSE), solo si alguno de esos
+    ficheros está en él."""
+    o_path = getattr(os, "O_PATH", 0)
+    if not o_path:
+        st = safe_stat(path)
+        return st is not None and (st.st_dev, st.st_ino) in ids
+    fd = safe_open(path, o_path)
+    if fd is None:
+        return False
+    try:
+        magic = _magic(path)
+        m = mount_of_fd(fd, int(magic.group(1)) if magic and magic.group(1).isdigit() else None)
+        if markable(m) and m["dev"] not in {d for d, _ in ids}:
+            return False
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino) in ids
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def conf_allows_other(paths=FUSE_CONF) -> str | None:
     """La ruta de la configuración de FUSE que activa `user_allow_other`, o None."""
     for p in paths:
@@ -559,6 +761,14 @@ def hung_list() -> list:
     now = time.monotonic()
     with _lock:
         return [[p, d, round(u - now, 1)] for p, (u, d) in _hung.items() if u > now]
+
+
+def forget_hung(point: str, dev: int | None = None) -> None:
+    """Ese montaje volvió a contestar: se puede entrar otra vez."""
+    with _lock:
+        if point in _hung and _hung[point][1] == dev:
+            del _hung[point]
+            _cache["at"] = None
 
 
 def adopt_hung(items) -> None:
@@ -617,8 +827,7 @@ def abort(m: dict) -> bool:
     if d is None:
         return False
     try:
-        with open(f"{d}/abort", "w", encoding="ascii") as f:
-            f.write("1")
+        kernel_set(f"{d}/abort", 1)
         return True
     except OSError:
         return False

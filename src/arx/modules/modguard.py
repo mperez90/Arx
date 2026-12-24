@@ -39,6 +39,7 @@ import time
 
 from arx import config, fswalk, runcmd
 from arx.i18n import tr
+from arx.textio import kernel_set
 from arx.modules import bpflsm as b
 from arx.modules import vitals
 
@@ -190,8 +191,7 @@ def apply_signed(cfg: dict | None, path: str = SIG_PARAM, check=blockers) -> dic
             return {"state": "off", "why": "; ".join(found[:3]) + ("…" if len(found) > 3 else ""), "changed": False,
                     "blockers": found}
     try:
-        with open(path, "w") as f:
-            f.write("1")
+        kernel_set(path, 1)
     except OSError as e:
         return {"state": "off", "why": f"{type(e).__name__}: {e}", "changed": False}
     return {"state": "on" if sig_enforced(path) else "off", "why": None, "changed": True}
@@ -1173,7 +1173,7 @@ class ModGuard:
             return None
         if not raw or len(raw) < STATE_VALUE:
             return None
-        _until, enforce, _cg, flags = struct.unpack_from("<QQQQ", raw)
+        _until, enforce, _cg, flags, _kdump = struct.unpack("<QQQQQ", raw[:STATE_VALUE])
         return bool(enforce) and bool(flags & BPF_F_ENFORCE)
 
     def seq(self) -> int:

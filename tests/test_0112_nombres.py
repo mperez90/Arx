@@ -31,13 +31,21 @@ NAMES = (b"x\xff\xfe", b"dos\nlineas", b"n" * 255)
 KERNEL = ("fanotify_mark", "inotify_add_watch")
 
 
+def _path_of(fd):
+    if os.path.isdir("/proc/self/fd"):
+        return os.readlink(b"/proc/self/fd/%d" % fd)
+    import fcntl
+    return fcntl.fcntl(fd, 50, bytes(1024)).rstrip(b"\0")   # F_GETPATH
+
+
 class Libc:
     """Apunta cada ruta que recibe. `breaks`: con esa, un error que no es del sistema."""
 
     def __init__(self, breaks=None):
         self.paths, self.breaks = [], breaks
 
-    def fanotify_mark(self, _fd, _flags, _mask, _dirfd, path):
+    def fanotify_mark(self, _fd, _flags, _mask, dirfd, path):
+        path = _path_of(dirfd) if path is None else path
         assert isinstance(path, bytes)
         if self.breaks is not None and self.breaks in path:
             raise RuntimeError("x")
@@ -65,7 +73,7 @@ class _Gate(unittest.TestCase):
 
     @staticmethod
     def found(dirs):
-        return lambda tops, limit, scan=None, unread=None: (list(dirs) if tops else [], collections.Counter(), len(dirs))
+        return lambda tops, limit, scan=None, unread=None, step=None: (list(dirs) if tops else [], collections.Counter(), len(dirs))
 
     def made(self):
         """Las carpetas con esos nombres que este sistema de ficheros admite (APFS no admite la que no es UTF-8)."""
@@ -87,9 +95,6 @@ class EveryPathIsMarkedAsItIs(_Gate):
         self.assertEqual(self.g.failed, [])
 
     def test_wherever_the_gate_marks_one(self):
-        t = opwrites.Tracker(-1, self.g.libc, own_pid=1)
-        t.keeper = types.SimpleNamespace(windows=[{"account": "ana", "loginuid": 1, "ses": 1, "since": 0,
-                                                   "until": 1 << 60}])
         for raw in (b"/srv/" + n for n in NAMES):
             path, g = os.fsdecode(raw), self.g
             g.libc.paths, g.data_marks, st = [], [], mock.Mock(st_dev=1, st_ino=2)
@@ -98,18 +103,24 @@ class EveryPathIsMarkedAsItIs(_Gate):
                     mock.patch.object(ransomcanary, "load", lambda: [{"path": path, "dev": 1, "ino": 2}]), \
                     mock.patch.object(gate, "_subdirs_wide", self.found([path])), \
                     mock.patch("arx.modules.ransomware.data_roots", lambda cfg: []), \
-                    mock.patch("arx.modules.ransomware.watch_mounts", lambda roots: [path]), \
-                    mock.patch.object(opwrites, "script_dirs", lambda: [path]):
+                    mock.patch("arx.modules.ransomware.watch_mounts", lambda roots: [path]):
                 g.tops, g.dirwatch_fd = ["/srv"], -1
                 self.assertEqual((g.mark_files(), g.mark_canaries(), g._walk_dirs(), g.mark_data()), (1, 1, 1, 1))
                 g.watch_reader(7, 1, path + "/x", now=0.0)
                 g.readers.clear()
                 g.expire_readers(now=1.0)
-                for windows in (t.keeper.windows, []):
-                    t.keeper.windows, was = windows, t.keeper.windows
-                    t.sync(1.0)
-                    t.keeper.windows = was
-            self.assertEqual(g.libc.paths, [raw] * 8, raw)
+            self.assertEqual(g.libc.paths, [raw] * 6, raw)
+
+    def test_the_folders_of_the_scripts_too(self):
+        made = [os.path.realpath(d) for d in self.made()]
+        t = opwrites.Tracker(-1, self.g.libc, own_pid=1)
+        t.keeper = types.SimpleNamespace(windows=[{"account": "ana", "loginuid": 1, "ses": 1, "since": 0,
+                                                   "until": 1 << 60}])
+        with mock.patch.object(opwrites, "script_dirs", lambda: [os.fsdecode(d) for d in made]):
+            t.sync(1.0)
+            t.keeper.windows = []
+            t.sync(1.0)
+        self.assertEqual((sorted(self.g.libc.paths), t.failed), (sorted(made * 2), []))      # puestas y quitadas
 
     def test_no_mark_takes_a_text(self):
         for name in ("gate.py", "opwrites.py"):
@@ -159,12 +170,15 @@ class OneThatFailsDoesNotStopTheOthers(_Gate):
             self.assertEqual((len(g.failed), g.counts["path_errors"]), (1, 2))      # dicha una vez, contadas todas
 
     def test_the_folders_of_the_scripts(self):
+        a, mala, z = (os.path.join(os.path.realpath(self.top), n) for n in ("a", "mala", "z"))
+        for d in (a, mala, z):
+            os.mkdir(d)
         t = opwrites.Tracker(-1, Libc(breaks=b"mala"), own_pid=1)
         t.keeper = types.SimpleNamespace(windows=[{"account": "ana", "loginuid": 1, "ses": 1, "since": 0,
                                                    "until": 1 << 60}])
-        with mock.patch.object(opwrites, "script_dirs", lambda: ["/srv/a", "/srv/mala", "/srv/z"]):
+        with mock.patch.object(opwrites, "script_dirs", lambda: [a, mala, z + "/ya-no-esta", z]):
             t.sync(1.0)
-        self.assertEqual((t.marked, t.failed), (["/srv/a", "/srv/z"], ["/srv/mala: RuntimeError"]))
+        self.assertEqual((t.marked, t.failed), ([a, z], [mala + ": RuntimeError"]))
         self.g.authorship = t
         gate._save_status(self.g)
         self.assertEqual(config.read_json(gate._state_path(), {})["failed"], t.failed)

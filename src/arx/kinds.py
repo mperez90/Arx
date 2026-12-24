@@ -69,6 +69,18 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
     "processes": (1, N_("suspend the process (SIGSTOP) for analysis"), True,
                   N_("suspending is reversible (SIGCONT); it does not destroy evidence")),
+    # M1: la siembra de un gate que arrancó sin su estado sellado: sin confirmar, no intocable, alto
+    "egress_unconfirmed": (0, N_("log it; look at them, and if they are all yours:  arx accept --egress-seen"), True,
+                           N_("without its sealed state Arx cannot know they were there before: anyone with root may "
+                              "have put them")),
+    # M1: la siembra única de los servidores de salida del sistema, al actualizar: se dice, nadie la aceptó
+    "egress_seeded": (0, N_("log it; look at them, and if they are all yours:  arx accept --egress-seen"), True,
+                      N_("they were in the system's files when Arx was updated: Arx took them once, without an account "
+                         "accepting them")),
+    # un espejo de paquetes o un proxy nuevo que declara el sistema: Arx no lo toma por uno de sus destinos hasta aceptarlo
+    "egress_hosts": (0, N_("log it; if it is yours, accept it and Arx never cuts it:  arx accept"),
+                     True, N_("the system declares it in a file root writes without an account: Arx does not take it "
+                              "as one of its own destinations until you accept it")),
     "login_users": (2, N_("lock all access for the account and close its sessions (it does not "
                           "unlock on its own)"), False,
                     N_("a new connected account may be a legitimate admin → needs your word or the "
@@ -276,6 +288,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.2 · egreso: el corte de los servicios vigilados faltó un momento (alguien vació el firewall, o un arranque)
     "table_emptied": (0, N_("log and alert: the cut of the watched services was already put back"), True,
                       N_("reloading the host firewall does it too: if it was not you, look at who did it")),
+    "nft_table_changed": (0, N_("log and alert: the table was already written again"), True,
+                          N_("it takes root to change that table: if it was not you, look at who did it")),
     "cut_late": (0, N_("log and alert: the cut was already put in place"), True,
                  N_("the service is running as usual, now with its cut: look at why its list did not load before it started")),
     # 0.1.2 · egreso: una cuenta que abre más destinos de los que se anotan por cuenta
@@ -388,7 +402,8 @@ _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "dns_window_flushed",
     "export_test",
-    "falco", "flow_overflow", "gate_dirs_capped", "gate_zone_deep", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_rounds_stuck", "gate_thread_late",
+    "gate_writer_stuck", "gate_zone_deep", "hot_stop", "incident",
     "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",

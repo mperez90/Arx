@@ -796,9 +796,7 @@ def _integrity_restore(path: str, snap: dict) -> None:
     else:
         manifest[path] = snap["vault_entry"]
         if snap.get("vault_b64"):
-            fd = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(base64.b64decode(snap["vault_b64"]))
+            config.write_file(q, base64.b64decode(snap["vault_b64"]))
     config.write_json(response._vault_manifest_path(), manifest)
 
 

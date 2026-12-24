@@ -231,10 +231,14 @@ class _OldSet:
         self.order.append("upgrade")
         self.schema = bpflsm.SET_SCHEMA
 
-    def set_files(self, want):
-        gen = self.schema >= bpflsm.GEN_SCHEMA
-        self.files = {(d, i, g if gen else 0) for d, i, g in want}
+    def generation(self):
+        return 0
+
+    def set_files(self, want, gen=None):
+        with_gen = self.schema >= bpflsm.GEN_SCHEMA
+        self.files = {(d, i, g if with_gen else 0) for d, i, g in want}
         self.order.append(("files", frozenset(self.files)))
+        return True
 
 
 class Rev9TheGenerationAfterTheSchema(unittest.TestCase):

@@ -1,0 +1,32 @@
+#!/bin/sh
+set -e
+# Una actualización no se gestiona aquí sino en el preinst del paquete nuevo (lo ejecuta siempre).
+# Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus units, drop-ins y tabla nft se van.
+# rc14: bajar de versión o quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade). Solo «negado»
+# (3) aborta: un Arx roto se puede quitar.
+if [ "$1" = "upgrade" ] && [ -n "$2" ]; then
+  rc=0; arx authorize-upgrade --check upgrade --to "$2" || rc=$?
+  [ "$rc" = 3 ] && exit 1
+fi
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  rc=0; arx authorize-upgrade --check remove || rc=$?
+  [ "$rc" = 3 ] && exit 1
+  if [ -d /run/systemd/system ]; then
+    rc=0; arx service uninstall >/dev/null 2>&1 || rc=$?
+    if [ "$rc" = 3 ]; then
+      echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
+      exit 1
+    fi
+    if [ "$rc" != 0 ]; then
+      systemctl disable --now arx arx-gate arx-firewall 2>/dev/null || true
+      systemctl list-units --type=scope --all --plain --no-legend 2>/dev/null \
+        | awk '$1 ~ /^arx-maint-.*\.scope$/ {print $1}' | xargs -r systemctl stop 2>/dev/null || true
+      rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \
+        /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \
+        /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \
+        /etc/systemd/system/arx-gate.service /etc/audit/rules.d/50-arx.rules
+      systemctl daemon-reload 2>/dev/null || true
+    fi
+  fi
+fi
+exit 0

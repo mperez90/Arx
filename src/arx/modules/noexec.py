@@ -165,10 +165,7 @@ def apply(pid: str) -> str:
     path = dropin_path(unit)
     text = dropin_text(unit)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    integrity.register_own(path, text)  # un drop-in nuevo de un servicio es persistencia vigilada: este es tuyo
+    integrity.place_own(path, text)  # un drop-in nuevo de un servicio es persistencia vigilada: este es tuyo
     r = _systemctl("daemon-reload")
     shown = _systemctl("show", "-p", "NoExecPaths", "--value", unit)
     if not (r and r.returncode == 0 and shown and all(z in shown.stdout.split() for z in ZONES)):

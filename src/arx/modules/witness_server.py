@@ -40,7 +40,7 @@ from pathlib import Path
 
 from arx import config, consensus, runcmd
 from arx.i18n import tr
-from arx.modules import isolate, logchain, outscan
+from arx.modules import isolate, logchain, outscan, vitals
 from arx.redact import printable
 from arx.textio import textread
 
@@ -238,9 +238,7 @@ class Witness:
         line = tr("🔭 Witness · {host}: {msg}", host=host, msg=text)
         rec = {"at": _iso(now), "agent": a.get("id"), "host": a.get("host"), "sev": sev, "key": key, "text": text}
         try:
-            fd = os.open(self.base / "events.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            config.append_line(self.base / "events.jsonl", json.dumps(rec, ensure_ascii=False))
         except OSError:
             pass
         if not self.quiet:
@@ -877,13 +875,7 @@ class Witness:
         if gap is not None and not accepted:
             return 409, {"ok": False, "want_from": gap, "ack": {"id": chain["id"], "seq": chain.get("seq")}}
         if accepted:
-            path = self._copy_path(a["id"])
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                os.write(fd, ("\n".join(accepted) + "\n").encode("utf-8", "surrogatepass"))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            config.append_line(self._copy_path(a["id"]), "\n".join(accepted).encode("utf-8", "surrogatepass"), sync=True)
             a["copy_lines"] = a.get("copy_lines", 0) + len(accepted)
             chain["seq"], chain["head"], chain["ep"] = v.seq, v.head, v.ep
             if v.pk is not None:
@@ -1397,12 +1389,8 @@ def publish_tier() -> bool:
         os.chown(TIER_DIR, 0, gid)
         os.chmod(TIER_DIR, 0o750)
         now = time.time()
-        tmp = f"{TIER_FILE}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
-        with os.fdopen(fd, "w") as f:
-            json.dump({"tier": tier, "at": now, "until": now + TIER_TTL_S}, f)
-        os.chown(tmp, 0, gid)
-        os.replace(tmp, TIER_FILE)
+        from arx.modules import safepath
+        safepath.put(TIER_FILE, json.dumps({"tier": tier, "at": now, "until": now + TIER_TTL_S}), 0o640, (0, gid))
         return True
     except (OSError, KeyError, ValueError):
         return False
@@ -1466,23 +1454,8 @@ def sign_key(base: Path | None = None) -> bytes:
     """0.1.2 (gatesign): the witness's own Ed25519 key (0600, made once): with it the witness signs what it saw of a
     host's earlier Arx when that host pairs again. Its public half goes with the pin in `arx witness pair`."""
     path = sign_key_path(base)
-    try:
-        with open(path, "rb") as f:
-            raw = bytes.fromhex(f.read().decode("ascii").strip())
-        if len(raw) == 32:
-            return raw
-    except (FileNotFoundError, ValueError, UnicodeDecodeError):
-        pass
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = secrets.token_bytes(32)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write((raw.hex() + "\n").encode("ascii"))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    return raw
+    return config.secret_once(path)
 
 
 def sign_public(base: Path | None = None) -> str:
@@ -1638,8 +1611,8 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
             except Exception as e:
                 print(f"witness monitor: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
 
-    threading.Thread(target=monitor, name="arx-witness-monitor", daemon=True).start()
-    threading.Thread(target=scanner_loop, args=(w, stop), name="arx-witness-scanner", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(monitor,), name="arx-witness-monitor", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(scanner_loop, w, stop), name="arx-witness-scanner", daemon=True).start()
     if ready is not None:
         ready(srv)
     try:
@@ -1723,10 +1696,7 @@ def _write_creds() -> bool:
     os.makedirs(CREDS_DIR, mode=0o700, exist_ok=True)
     for name, data in (("config.json", {k: cfg[k] for k in ("notify", "language") if k in cfg}),
                        ("secrets.json", {k: sec[k] for k in ("telegram_bot_token",) if k in sec})):
-        path = os.path.join(CREDS_DIR, name)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
+        config.write_file(os.path.join(CREDS_DIR, name), json.dumps(data))
     return True
 
 
@@ -1754,9 +1724,12 @@ def install(listen: str | None = None, exec_start: str | None = None, console_ui
     except OSError as e:
         print(tr("could not create the {u} user: {e}", u=USER, e=e))
         return 1
-    with_creds = _write_creds()
-    Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds, console_ui))
-    os.chmod(UNIT, 0o644)
+    try:
+        with_creds = _write_creds()
+        service.write_unit(UNIT, unit_text(exec_start or service._default_exec(), listen, with_creds, console_ui))
+    except OSError as e:
+        service.say_not_written([(e.filename or UNIT, e)])
+        return 1
     for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "arx-witness.service"],
                 ["systemctl", "restart", "arx-witness.service"]):   # restart: de testigo a consola, sin parar a mano
         runcmd.run(cmd, capture_output=True, timeout=60)

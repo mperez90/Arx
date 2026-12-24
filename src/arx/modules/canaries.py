@@ -196,9 +196,8 @@ def _write_local(home: str, name: str, content: str) -> dict | None:
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | safepath.NOFOLLOW, 0o600,
                      dir_fd=hfd)
         try:
-            view = memoryview(content.encode())
-            while view:
-                view = view[os.write(fd, view):]
+            with safepath.or_gone(hfd, name):
+                config.write_all(fd, content.encode())
             st = os.fstat(fd)
         finally:
             os.close(fd)

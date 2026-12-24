@@ -457,20 +457,7 @@ def _write_keyring(ring: dict) -> str:
         old_mode = None
     if old_mode == "tpm2" and _keys_mode(blob) != "tpm2":
         raise OSError("the TPM did not seal the canary key: the sealed one stays")
-    path = str(_keys_path())
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(blob)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    config.write_file(_keys_path(), blob)
     return _keys_mode(blob) or "plain"
 
 
@@ -760,12 +747,11 @@ def write_decoy(home: str, kind: str, data: str) -> dict | None:
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | safepath.NOFOLLOW, 0o600,
                      dir_fd=dfd)
         try:
-            view = memoryview(data.encode())
-            while view:
-                view = view[os.write(fd, view):]
-            os.fchown(fd, *owner)
-            os.fchmod(fd, 0o600)
-            os.fsync(fd)
+            with safepath.or_gone(dfd, name):
+                config.write_all(fd, data.encode())
+                os.fchown(fd, *owner)
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
             return _stat_record(os.fstat(fd))
         finally:
             os.close(fd)

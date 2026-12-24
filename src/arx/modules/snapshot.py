@@ -392,11 +392,8 @@ def _cache_get(ckey: tuple, certs: list, comp: str, arch: str) -> tuple[str, tup
 
 
 def _write_private(p, data: bytes) -> None:
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(tmp, p)
+    from arx import config
+    config.write_file(p, data)
 
 
 def _cache_put(ckey: tuple, ext: str, data: bytes, inrelease: bytes) -> str | None:

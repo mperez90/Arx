@@ -40,7 +40,7 @@ def of(pid: int, path: str | None = None, proc: str = "/proc") -> str | None:
     there = seen.removesuffix(" (deleted)")
     if path is not None and there != path.removesuffix(" (deleted)"):
         return None
-    runs = fusefence.stat_proc_exe(pid) if proc == fusefence.PROC else _stat(link)
+    runs = fusefence.stat_proc_exe(pid) if proc == fusefence.PROC else fusefence.safe_stat(link)
     found = fusefence.safe_stat(there) if there.startswith("/") else None
     if runs is None:                       # en un FUSE que no es de fiar, o el proceso acaba de terminar
         got = OTHER
@@ -65,7 +65,7 @@ def swapped(link: str, path: str) -> bool:
     """¿Lleva ese enlace de /proc (el de una biblioteca cargada, en map_files) a otra cosa que el fichero de esa ruta? Si no se
     puede leer no dice nada."""
     from arx.modules import fusefence
-    runs, found = _stat(link), fusefence.safe_stat(path)
+    runs, found = fusefence.safe_stat(link), fusefence.safe_stat(path)
     return bool(runs) and not (found and ((runs.st_dev, runs.st_ino) == (found.st_dev, found.st_ino) or
                                           _alike(link, runs, path, found)))
 

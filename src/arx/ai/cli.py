@@ -150,7 +150,7 @@ def level(cfg: dict, pairs: list[str]) -> int:
             return 1
         new[sev] = int(val)
     asked = any(new[s] > cur[s] for s in SEVS)
-    if asked and not _word(cfg):
+    if asked and not _word(cfg, action="ai level"):
         return 1
     cfg.setdefault("ai", {})["level"] = {s: new[s] for s in SEVS}
     if not _saved(cfg, "ai level", asked):
@@ -163,7 +163,7 @@ def shadow(cfg: dict, state: str) -> int:
     if state == "off":
         print(tr("Leaving shadow mode: within its levels the operator will act on its own, and every action can be "
                  "undone with  arx undo."))
-        if not _word(cfg):
+        if not _word(cfg, action="ai shadow off"):
             return 1
     cfg.setdefault("ai", {})["shadow"] = state == "on"
     if not _saved(cfg, f"ai shadow {state}", state == "off"):

@@ -18,8 +18,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _nft_kernel import Kernel  # noqa: E402
 
+from arx import config  # noqa: E402
 from arx.ai import decisions  # noqa: E402
-from arx.modules import cutchain, execfanwatch, guard, intrusion, nftnl, nftrules, profile, provenance, tablewatch  # noqa: E402
+from arx.modules import cutchain, execfanwatch, guard, intrusion, nftnl, nftrules, profile, provenance, tablestate, tablewatch  # noqa: E402
 from arx.modules.response import confinement, nft  # noqa: E402
 
 WEB, DB = "system.slice/nginx.service", "system.slice/db.service"
@@ -102,7 +103,7 @@ class Chain(Files):
         self.assertTrue(cutchain.write())
         with open(cutchain.path(), encoding="utf-8") as f:
             self.assertEqual(f.read(), cutchain.text())
-        with mock.patch.object(cutchain, "replace", side_effect=AssertionError("igual: no se escribe")):
+        with mock.patch.object(config, "write_file", side_effect=AssertionError("igual: no se escribe")):
             self.assertTrue(cutchain.write())
         with mock.patch.object(cutchain, "text", lambda: "otro\n"), mock.patch.object(cutchain.os, "replace", side_effect=OSError(28, "")):
             self.assertFalse(cutchain.write())
@@ -353,6 +354,112 @@ class Notices(unittest.TestCase):
                 self.assertEqual([w["pid"] for _at, ws in tablewatch._lately for w in ws], want[1])
 
 
+class Compared(unittest.TestCase):
+    """Si otro cambia cómo es la tabla de Arx, se compara entera."""
+
+    def setUp(self):
+        self.here, self.compared, self.result = True, [], None
+        for d in (tablewatch._changed, tablewatch._lately):
+            d.clear()
+            self.addCleanup(d.clear)
+        tablewatch._about[0] = False
+        self.addCleanup(tablewatch._about.__setitem__, 0, False)
+        self.addCleanup(tablewatch._stop.clear)
+        tablewatch._stop.clear()
+
+        def check(who, pause=None):
+            self.compared.append([w["pid"] for w in who])
+            return self.result
+        for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here), mock.patch.dict(nft._tracking, ok_until=9e9),
+                  mock.patch.object(tablestate, "check", check), mock.patch.object(tablewatch, "repair", lambda *a: None),
+                  mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name,
+                                                                             "cgroup": "arx.slice/arx.service" if pid == 7 else "user.slice"}),
+                  mock.patch("arx.modules.selfprotect.systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def drain(self, *blocks):
+        return tablewatch._drain(mock.Mock(recv=mock.Mock(side_effect=[*blocks, BlockingIOError])))
+
+    def test_which_changes_count(self):
+        for block, want in ((message(NEWRULE, *names("arx", "output")), True), (message(DELRULE, *names("arx", "input")), True),
+                            (message(NEWCHAIN, *chain("arx", "x")), True), (message(NEWSET, *names("arx", "block_ipv4")), True),
+                            (message(NEWTABLE, *names("arx")), True), (message(NEWELEM, *names("arx", "seen4")), False),
+                            (message(DELELEM, *names("arx", "seen4")), False), (message(NEWRULE, *names("otra", "input")), False),
+                            (message(NEWRULE, *names("arx", "input"), family=2), False), (OSError(errno.ENOBUFS, ""), True)):
+            tablewatch._changed.clear()
+            self.drain(block, commit(9, "nft"))
+            self.assertEqual([w["pid"] for _at, who in tablewatch._changed for w in who], [9] * want, block)
+            self.assertFalse(tablewatch._about[0])
+
+    def test_arx_s_own_changes_do_not(self):
+        self.drain(message(NEWRULE, *names("arx", "input")) + commit(7, "nft"), message(NEWRULE, *names("arx", "input")) + commit(os.getpid(), "python3"))
+        self.assertEqual((list(tablewatch._changed), tablewatch._about), ([], [False]))
+        self.drain(message(NEWRULE, *names("arx", "input")))                                    # quién fue, en el aviso siguiente
+        self.drain(commit(9, "nft"))
+        self.assertEqual([w["pid"] for w in tablewatch.lately()], [9])
+
+    def test_the_last_ones_first_and_only_of_a_minute(self):
+        tablewatch._changed.extend([(1000.0, [{"pid": 1}]), (1050.0, [{"pid": 2}, {"pid": 3}])])
+        self.assertEqual([w["pid"] for w in tablewatch.lately(1055.0)], [2, 3, 1])
+        self.assertEqual([w["pid"] for w in tablewatch.lately(1000.0 + tablewatch.CAUSE_S + 1)], [2, 3])
+        self.assertEqual(tablewatch.lately(999.0), [])
+
+    def test_another_table_is_first_set_up_by_the_guard(self):
+        for here, ok, looks, want in ((True, 9e9, 1, False), (True, 0.0, 0, True), (False, 9e9, 0, True), (None, 0.0, 1, False)):
+            self.here, self.compared[:] = here, []
+            nft._tracking["ok_until"] = ok
+            self.assertEqual((tablewatch._compare(), len(self.compared)), (want, looks), (here, ok))
+        nft._tracking["ok_until"], self.here, self.result = 9e9, True, {"found": ()}
+        self.assertTrue(tablewatch._compare())
+        with mock.patch.object(tablestate, "check", side_effect=ValueError), mock.patch.object(tablewatch.vitals, "swallowed") as told:
+            self.assertFalse(tablewatch._compare())
+        told.assert_called_once()
+
+    def loop(self, *steps):
+        """Una vuelta por cada paso (lo que cambió alguien antes de ella)."""
+        steps, woken = list(steps), []
+        tablewatch._stop.clear()
+
+        def check(sock, wait):
+            if not steps:
+                tablewatch._stop.set()
+                return False, [], False
+            if (pid := steps.pop(0)) is not None:
+                tablewatch._changed.append((time.time(), [{"pid": pid}]))
+            return False, [], False
+        with mock.patch.object(tablewatch, "_check", check):
+            tablewatch._loop(woken.append, tablewatch._gen[0], None)
+        return woken
+
+    def test_each_change_is_compared_once(self):
+        self.assertEqual(self.loop(None, 9, None, None, 10), [])
+        self.assertEqual(self.compared, [[9], [10, 9]])
+        self.result = {"found": ()}
+        self.assertEqual(self.loop(11, None), ["table"])
+
+    def test_the_cut_is_looked_after_meanwhile(self):
+        order = []
+
+        def check(who, pause):
+            order.append("mira")
+            pause(0.05)
+            order.append("escribe")
+            return None
+        looks = [(False, [], False), (True, [], False), (False, [], False)]
+
+        def wait(sock, left):
+            time.sleep(0.02)
+            if order[-1:] == ["escribe"]:
+                tablewatch._stop.set()
+            return looks.pop(0) if looks else (False, [], False)
+        tablewatch._changed.append((time.time(), [{"pid": 9}]))
+        with mock.patch.object(tablestate, "check", check), mock.patch.object(tablewatch, "_check", wait), \
+                mock.patch.object(tablewatch, "repair", lambda *a: order.append("repone") or {"ms": 1}):
+            tablewatch._loop(order.append, tablewatch._gen[0], None)
+        self.assertEqual(order, ["mira", "repone", "table", "escribe"])
+
+
 class Repairs(unittest.TestCase):
     def setUp(self):
         self.here, self.chain, self.loose, self.back, self.mark = True, "whole", [], True, "v1"
@@ -367,7 +474,9 @@ class Repairs(unittest.TestCase):
         self.addCleanup(tablewatch._seen.__setitem__, 0, None)
         self.addCleanup(tablewatch._events.clear)
         self.addCleanup(tablewatch._told.__setitem__, slice(None), [None, 0.0])
-        for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here),
+        self.addCleanup(tablewatch._changed.clear)
+        self.addCleanup(tablewatch._about.__setitem__, 0, False)
+        for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here), mock.patch.object(tablewatch, "_compare", lambda *a: False),
                   mock.patch.object(profile, "enforced_now", lambda *a: self.want),
                   mock.patch.object(profile, "_cgroup_exists", lambda path: path != "gone"),
                   mock.patch.object(profile, "opened_outside", lambda paths, *a: []),

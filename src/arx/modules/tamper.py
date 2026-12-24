@@ -243,6 +243,8 @@ def firewall(now: float | None = None, generation=None, lister=None) -> list[dic
     if listing is None:
         _fw["foreign"] = True
         return []
+    from arx.modules import nethooks
+    nethooks.note_rules(listing)
     snap, prev, prev_gen = summarize(listing), _fw["snap"], _fw["gen"]
     _fw.update(snap=snap, gen=gen)
     if prev is None:
@@ -292,6 +294,8 @@ SYSCTLS = {
     # /sys escribible usa para que el núcleo ejecute su programa como root en el host
     "kernel.hotplug": ("same", "high", "the program the kernel runs, as root, on every device event"),
 }
+# desde aquí, más alto no protege más: 2 esconde las direcciones del núcleo también a root (y a Arx)
+ENOUGH = {"kernel.kptr_restrict": 1}
 PROC_SYS = "/proc/sys"
 ADOPT_ON_UPGRADE = frozenset({"kernel.hotplug"})
 
@@ -313,6 +317,10 @@ def _num(v: str) -> int | None:
         return int(v.split()[0])
     except (ValueError, IndexError):
         return None
+
+
+def enough(key: str, n: int) -> int:
+    return min(n, ENOUGH.get(key, n))
 
 
 def _known_values(known) -> dict[str, list[str]]:
@@ -366,10 +374,11 @@ def sysctl_check(known, now_items: list[str] | None = None) -> tuple[list[dict],
             sev = (_program_risk(cur) or "med") if pipe else "low"
             out.append(_sysctl_finding(sev, key, cur, vals, what))
             continue
-        nums = [n for n in map(_num, vals) if n is not None]
+        nums = [enough(key, n) for n in map(_num, vals) if n is not None]
         c = _num(cur)
         if c is None or not nums:
             continue
+        c = enough(key, c)
         weaker = c < min(nums) if way == "ge" else c > max(nums)
         stronger = c > max(nums) if way == "ge" else c < min(nums)
         if weaker:

@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 from arx.modules import (  # noqa: E402
-    containers, exeid, fsworker, fusefence, kshield, opwrites, pkgdb, pkgtx, procid, provenance, rpmtrust, safepath, statsig,
+    containers, exeid, fsworker, fusefence, kshield, pkgdb, pkgtx, procid, provenance, rpmtrust, safepath, statsig,
 )
 
 T0 = 1_700_000_000.0
@@ -292,8 +292,8 @@ class AsItResolvesIt(_Files):
         self.link("b", "a")
         self.assertIsNone(self.ino("/a"))
 
-    def test_what_another_process_opened_by_its_name(self):
-        """opwrites: ¿es ese fichero el que abrió, tal como lo resuelve él?"""
+    def test_from_where_another_process_is(self):
+        """Desde su raíz o desde su carpeta, tal como lo resuelve él."""
         box = os.path.join(self.root, "box")
         mine = self.file("box/srv/dato")
         self.file("srv/dato")
@@ -303,8 +303,8 @@ class AsItResolvesIt(_Files):
         os.symlink("/srv/dato", os.path.join(box, "enlace"))
         st = os.stat(mine)
         for name in ("/enlace", "/srv/dato", "dato", "../enlace"):
-            self.assertTrue(opwrites._resolves_to(7, None, name, (st.st_dev, st.st_ino), os.path.join(self.root, "proc")), name)
-        self.assertFalse(opwrites._resolves_to(7, None, "/no", (st.st_dev, st.st_ino), os.path.join(self.root, "proc")))
+            got = safepath.stat_as(os.path.join(self.root, "proc/7/root"), name, os.path.join(self.root, "proc/7/cwd"))
+            self.assertEqual((got[0].st_dev, got[0].st_ino), (st.st_dev, st.st_ino), name)
 
     def test_from_a_folder_of_its_own(self):
         self.assertEqual(self.ino("bin/runc", os.path.join(self.c, "usr")), (True, None))
@@ -315,8 +315,17 @@ class AsItResolvesIt(_Files):
         self.assertIsNone(self.ino("bin/runc", os.path.join(self.c, "no")))
 
     def test_a_mount_that_is_not_read(self):
-        with mock.patch.object(safepath, "_fd_fuse_risky", return_value=True):
-            self.assertIsNone(self.ino("/usr/bin/runc"))
+        there = [lambda fd, pid=None: True]
+        if hasattr(os, "O_PATH"):                                  # también si se llega a él a mitad de camino
+            there.append(lambda fd, pid=None: os.fstat(fd).st_ino == os.stat(self.c + "/usr").st_ino)
+        for risky in there:
+            with mock.patch.object(fusefence, "fd_risky", risky):
+                self.assertIsNone(self.ino("/usr/bin/runc"))
+                self.assertIs(safepath.gone_as(self.c, "/usr/bin/runc"), False)       # de eso no se sabe
+                self.assertIs(safepath.gone_as(self.c, "/usr/no"), False)
+        self.assertIs(safepath.gone_as(self.c, "/usr/no"), True)
+        self.assertIs(safepath.gone_as(self.c, "/usr/bin/runc"), False)
+        self.assertIs(safepath.gone_as(self.c + "/no", "/usr"), True)
 
     def test_no_descriptor_is_left_open(self):
         self.link("abs", "/usr/bin/runc")

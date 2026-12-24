@@ -303,7 +303,7 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
             data = content(os.path.splitext(name)[1], seed)
             response.note_own_write("ransomcanary", self_write=True)
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | safepath.NOFOLLOW, BAIT_MODE, dir_fd=dfd)
-            with os.fdopen(fd, "wb") as f:
+            with safepath.or_gone(dfd, name), os.fdopen(fd, "wb") as f:
                 # del dueño del directorio (quien cifra sus ficheros lo abre), por el DESCRIPTOR: por la ruta, el dueño
                 # de la carpeta podría cambiar el cebo por un enlace a /etc/shadow entre crearlo y el chown
                 os.fchown(f.fileno(), dst.st_uid, dst.st_gid)

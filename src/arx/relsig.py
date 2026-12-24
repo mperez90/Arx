@@ -160,6 +160,12 @@ def retry_pending() -> bool | None:
     return _unsaid_copy["text"] is None
 
 
+def _copy_waits(p, text: str) -> None:
+    if _unsaid_copy["text"] is None:   # la del disco, la de cuando quedó pendiente (no la de cada reintento)
+        _unsaid_copy["prev"] = _read_text(p)
+    _unsaid_copy["text"] = text
+
+
 def _write_copy(text: str) -> None:
     """La copia fijada (maintainers.pinned) la escribe el guardián, y se lo dice al gate: un cambio en un fichero vigilado
     que no hace el guardián es un aviso crítico. Otra orden de arx se queda con el registro y su memoria."""
@@ -173,16 +179,15 @@ def _write_copy(text: str) -> None:
         # antes, la huella: el gate lo reconoce aunque el anuncio de después llegue tarde. Si un gate que manda no la
         # toma, no se escribe: queda pendiente y lo vuelve a intentar la consulta siguiente (pinned)
         if accounts.announce_intent("maintainers", digest) == "wait":
-            if _unsaid_copy["text"] is None:   # la del disco, la de cuando quedó pendiente (no la de cada reintento)
-                _unsaid_copy["prev"] = _read_text(p)
-            _unsaid_copy["text"] = text
+            _copy_waits(p, text)
+            return
+        try:
+            config.write_file(p, text)
+        except OSError as e:   # la de antes sigue entera; la nueva queda pendiente, como la que el gate no tomó
+            _copy_waits(p, text)
+            config.say_unwritten(p, e)
             return
         _unsaid_copy.update(text=None, prev=None)
-        tmp = p.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="ascii") as f:
-            f.write(text)
-        os.replace(tmp, p)
         accounts.announce("maintainers", sha256=digest)
     except Exception:  # noqa: BLE001 - el registro manda; el fichero es una copia
         pass
@@ -485,16 +490,17 @@ def statement_status(version: str, fetch: bool = True) -> tuple[str, tuple[bytes
     declaración) o no se preguntó (`fetch=False` sin nada en la caché). A3 (revisión): solo «absent» permite decir que
     una versión no está firmada; lo demás no prueba nada.
     B3 (revisión): a la caché va solo lo que verifica con las llaves del mantenedor fijadas; lo que no, se devuelve (quien
-    llama lo verifica y lo rechaza) pero no se guarda, y una copia de la caché que ya no verifica se vuelve a bajar."""
+    llama lo verifica y lo rechaza) pero no se guarda. Una copia de la caché que no verifica (o a la que le falta su firma) es como
+    no tenerla: se vuelve a bajar y, sin preguntar, no se sabe."""
     if not re.fullmatch(r"[0-9][0-9A-Za-z.~+:-]{0,40}", str(version or "")):
         return "unknown", None
     d = _cache_dir()
     p, ps = d / f"{version}.json", d / f"{version}.json.sig"
     try:
-        cached = p.read_bytes()[:MAX_STATEMENT], textread(ps, encoding="ascii")[:16384]
+        cached = p.read_bytes()[:MAX_STATEMENT], textread(ps, encoding="ascii", errors="replace")[:16384]
     except OSError:
         cached = None
-    if cached is not None and (_verifies(*cached) or not fetch):
+    if cached is not None and _verifies(*cached):
         return "found", cached
     if not fetch:
         return "unknown", None
@@ -520,9 +526,10 @@ def statement_status(version: str, fetch: bool = True) -> tuple[str, tuple[bytes
     pair = got[0], got[1][:16384].decode("ascii", "replace")
     if _verifies(*pair):
         try:
+            from arx import config
             os.makedirs(d, mode=0o700, exist_ok=True)
-            p.write_bytes(pair[0])
-            ps.write_bytes(got[1][:16384])
+            config.write_file(p, pair[0])
+            config.write_file(ps, got[1][:16384])
         except OSError:
             pass
     return "found", pair

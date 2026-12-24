@@ -113,6 +113,11 @@ def _schema() -> dict[str, dict]:
                           "doc": tr("with kernel.guard enforce, also refuse reading the memory of sshd or sudo, writing "
                                     "a mounted disk and using another person's SSH agent to sessions that do not "
                                     "administer")},
+        # 0.1.2: el proxy de las conexiones de Arx, en un drop-in suyo (service.PROXY_DROPIN); vacío, sin proxy. Cambiarlo
+        # pide la cuenta, como cualquier clave que no solo endurece
+        "network.proxy": {"type": "proxy", "default": "",
+                          "doc": tr("the proxy of Arx's own connections (http://host:port or https://host:port, without "
+                                    "user and password); empty: none")},
         "crowdsec.lapi": {"type": "str", "default": _d("crowdsec", "DEFAULT_LAPI", "http://127.0.0.1:8080"),
                           "doc": tr("address of the CrowdSec API whose decisions Arx applies")},
         "crowdsec.poll_s": {"type": "float", "min": 5, "max": 3600, "default": _d("crowdsec", "POLL_S", 10.0),
@@ -328,6 +333,14 @@ def parse(spec: dict, raw: str):
                 raise ValueError(tr("{p} is not a port (1-65535)", p=part))
             out.append(int(part))
         return sorted(set(out))
+    if t == "proxy":
+        if v in ("", "none", "off"):
+            return ""
+        from arx.modules import service
+        why = service.proxy_url_problem(v)
+        if why is not None:
+            raise ValueError(why)
+        return v.rstrip("/")
     if t == "paths":
         out = [p.strip() for p in v.split(",") if p.strip()]
         bad = [p for p in out if not p.startswith("/")]
@@ -406,6 +419,9 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                      "detail": tr("setting {key}: {old} → {new} (by {by})", key=key,
                                   old=_show(old if present else spec["default"]), new=_show(new), by=str(by)[:40])})
     from arx.modules import service
+    if key == "network.proxy" and not service.write_proxy_dropin(new or None):
+        return False, tr("{key} saved, but the drop-in of the proxy in Arx's unit could not be written: run  sudo arx "
+                         "service refresh-maintenance", key=key)
     return True, tr("✓ {key} = {v}. It applies when the service restarts:  {cmd}", key=key, v=_show(new),
                     cmd=service.restart_order())
 
@@ -426,11 +442,20 @@ def official_save(new: dict, action: str, asked: bool = False, perm: str = "conf
     except config.LockTimeout as e:
         return False, str(e)
     r = accounts.last_announced("config")
-    if r is not None and not r.get("ok"):
+    if r is not None and not r.get("ok") and not _only_others_held(r, cur, new):
         with accounts.unannounced():   # el fichero de antes, sin anunciarlo: no es un cambio de quien lo pide
             config.save_config(cur)
         return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=r.get("why") or "?")
     return True, ""
+
+
+def _only_others_held(reply: dict, cur: dict, new: dict) -> bool:
+    """¿Tomó el gate lo de esta orden y dejó fuera solo otras claves (lo del disco que nadie avaló, que el aviso de
+    accounts._tell_held ya dijo)? Entonces lo de la orden vale y el fichero se queda como está: nada se lleva por
+    delante lo que había."""
+    from arx.modules import selfprotect
+    held = set(map(str, reply.get("held") or []))
+    return reply.get("why") == "grant" and bool(held) and not held & set(selfprotect.config_suspicious(cur, new))
 
 
 def tree_budget(path: str, raw: str, by: str = "cli", word_ok=None) -> tuple[bool, str]:

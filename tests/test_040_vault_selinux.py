@@ -257,12 +257,12 @@ class VaultRestore(unittest.TestCase):
         self.assertEqual(meta["selinux"], "system_u:object_r:httpd_sys_rw_content_t:s0")
         self.assertEqual((meta["uid"], meta["gid"]), owner)
         got = {}
-        real = safepath.write_file
+        real = safepath.create
 
-        def write(dest, src, mode, exclusive=False, owner=None, label=None, caps=None):
+        def write(dest, src, mode, owner=None, label=None, caps=None):
             got.update(owner=owner, label=label)
-            return real(dest, src, mode, exclusive=exclusive)
-        with mock.patch.object(selinux, "enabled", lambda: True), mock.patch.object(safepath, "write_file", write):
+            return real(dest, src, mode)
+        with mock.patch.object(selinux, "enabled", lambda: True), mock.patch.object(safepath, "create", write):
             self.assertIn("restaurado", self.r.restore_quarantined(os.path.basename(q)))
         self.assertEqual(got, {"owner": owner, "label": "system_u:object_r:httpd_sys_rw_content_t:s0"})
 

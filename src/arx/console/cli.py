@@ -282,7 +282,7 @@ def _actions(args) -> int:
     c = cfg.setdefault("console", {})
     allowed = [u for u in c.get("actions_from") or [] if u != url]
     if args.state == "on":
-        if not _word(cfg):
+        if not _word(cfg, action="console actions"):
             return 1
         from arx import accounts
         sec = config.load_secrets()
@@ -322,7 +322,7 @@ def _status(_args=None) -> int:
     return 0
 
 
-def _word(cfg: dict) -> bool:
+def _word(cfg: dict, action: str = "console") -> bool:
     """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre)."""
     from arx import accounts
-    return accounts.authorize("configure", "console") is not None
+    return accounts.authorize("configure", action) is not None

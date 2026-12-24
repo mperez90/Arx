@@ -29,6 +29,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.modules import fusefence
 from arx.textio import textlines
 
 WEB_SERVERS = re.compile(r"^(?:nginx|openresty|angie|freenginx|apache2|httpd|httpd-worker|httpd-event|lighttpd|caddy|"
@@ -213,7 +214,7 @@ def _server_binary(pid: int, proc: str, exe_stat=None) -> bool:
     if exe.endswith(" (deleted)") or not WEB_SERVERS.match(os.path.basename(real)) or not real.startswith(SYSTEM_DIRS):
         return False
     try:   # el fichero que corre de verdad (/proc/<pid>/exe), no lo que diga su ruta
-        st = (exe_stat or os.stat)(f"{proc}/{pid}/exe")
+        st = (exe_stat or fusefence.proc_stat)(f"{proc}/{pid}/exe")
     except OSError:
         return False
     return st.st_uid == 0 and not st.st_mode & 0o022
@@ -270,7 +271,7 @@ def _unit_family(pid: int, ppid: int | None, cgroup: str | None, proc: str, exe_
 def _same_file(a: int, b: int, proc: str, exe_stat=None) -> bool:
     """¿Ejecutan los dos procesos el mismo fichero (dispositivo e inodo, no el nombre)?"""
     try:
-        sa, sb = (exe_stat or os.stat)(f"{proc}/{a}/exe"), (exe_stat or os.stat)(f"{proc}/{b}/exe")
+        sa, sb = ((exe_stat or fusefence.proc_stat)(f"{proc}/{p}/exe") for p in (a, b))
     except OSError:
         return False
     return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)

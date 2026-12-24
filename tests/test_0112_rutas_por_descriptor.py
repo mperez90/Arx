@@ -29,9 +29,7 @@ CHANGES = {"os.unlink", "os.remove", "os.rename", "os.replace", "os.rmdir", "os.
 IN_HOMES = ("modules/ransomcanary.py", "modules/canaryecho.py", "modules/ransomware.py", "modules/webroots.py",
             "modules/webrce.py", "modules/response/quarantine.py", "modules/response/actuators.py")
 
-INSIDE = {
-    ("modules/privwatch.py", "_same_file"): "compara el inodo que corre con el de su ruta, que da el núcleo sin enlaces",
-}
+INSIDE: dict = {}
 OF_A_PROCESS = {
     ("modules/guard.py", "_closed_listeners"): "el proceso ya cerró: no queda qué mirar",
     ("modules/kshield.py", "engine_runtimes"): "mira ficheros de este servidor y guarda la clave de cada uno, no de un proceso",
