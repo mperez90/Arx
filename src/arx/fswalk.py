@@ -117,3 +117,64 @@ def rmtree(top) -> bool:
         except OSError:
             pass
     return not os.path.lexists(top)
+
+
+class _Spool:
+    """Una cola de rutas en un fichero (registros de longitud y bytes): lo pendiente de un recorrido no está en memoria."""
+
+    def __init__(self, path):
+        self.path = os.fspath(path)
+        self.w = open(self.path, "wb")
+        self.r = open(self.path, "rb")
+        self.n = 0
+
+    def put(self, p: str) -> None:
+        b = os.fsencode(p)
+        self.w.write(len(b).to_bytes(4, "little") + b)
+        self.n += 1
+
+    def get(self) -> str | None:
+        if not self.n:
+            return None
+        self.w.flush()
+        n = int.from_bytes(self.r.read(4), "little")
+        self.n -= 1
+        return os.fsdecode(self.r.read(n))
+
+    def close(self) -> None:
+        for f in (self.w, self.r):
+            f.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def spooled(top, spool, skip=(), unreadable: list | None = None):
+    """(carpeta, entrada de os.scandir) por cada cosa de `top` hacia abajo que no es una carpeta, por niveles, sin seguir
+    enlaces y con lo pendiente en el fichero `spool` (se borra al terminar): la memoria no crece con el árbol, ni con lo
+    hondo ni con lo ancho. `skip`: nombres de carpeta por los que no se baja. `unreadable`: (carpeta, error) de las que
+    no se pudieron listar; las que ya no están, no. Sin tope: lo hondo y lo ancho del árbol lo pone quien lo hace."""
+    q = _Spool(spool)
+    try:
+        q.put(os.fspath(top))
+        while (d := q.get()) is not None:
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            inside = e.is_dir(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if inside:
+                            if e.name not in skip:
+                                q.put(e.path)
+                        else:
+                            yield d, e
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as err:
+                if unreadable is not None:
+                    unreadable.append((d, err))
+    finally:
+        q.close()
