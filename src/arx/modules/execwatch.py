@@ -50,7 +50,10 @@ SSHD_PIECES = {"sshd", "sshd-session", "sshd-auth"}
 # sshd como servicio, o una instancia por conexión (socket con Accept=yes: Debian 13, por ejemplo)
 SSH_UNIT_RE = re.compile(r"^(?:.+/)?system\.slice/(?:system-sshd?\.slice/sshd?@[^/]+|sshd?)\.service$")
 # también instancias de plantilla dentro de su slice (system-sshd.slice/sshd@….service)
-_SERVICE_RE = re.compile(r"^((?:.+/)?(?:system|arx)\.slice/(?:[A-Za-z0-9_.:\\-]{1,200}\.slice/)?"
+# y los de un slice propio (web.slice/app.service): nunca lo que cuelga de user.slice, machine.slice o un contenedor
+_SERVICE_RE = re.compile(r"^((?:(?:.+/)?(?:system|arx)\.slice/(?:[A-Za-z0-9_.:\\-]{1,200}\.slice/){0,3}"
+                         r"|(?!(?:user|machine|system|arx|arxconfine|kubepods[\w-]*)\.slice/)"
+                         r"(?:[A-Za-z0-9_.:\\-]{1,200}\.slice/){1,4})"
                          r"[A-Za-z0-9@_.:\\-]{1,200}\.service)(?:/.*)?$")
 # títulos de sshd antes de autenticar; uno con «@» ya es una sesión autenticada. «[priv]» no vale: el
 # monitor lo lleva antes y después, y tras autenticar ejecuta pam_motd

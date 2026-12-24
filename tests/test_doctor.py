@@ -32,6 +32,7 @@ IDS = ["version", "service", "gate_pin", "gate_secrets", "exec_watch", "file_wat
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
        "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
+       "switches",                 # 0.1.2: los interruptores del núcleo que usan los programas de Arx
        "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
        "valuable",                 # 0.1.2: el presupuesto de cada árbol valioso (aprendiendo, fijado o el suyo)
        "own_sockets",              # 0.1.2: las conexiones de Arx pasan por delante de sus propios bloqueos
@@ -86,7 +87,7 @@ class Host(unittest.TestCase):
             "timedatectl show -p NTPSynchronized --value": (0, "yes\n"),
             "nft list tables": (0, "table inet arx\ntable inet filter\n"),
             "systemctl show arx-dnsearly.service -p ActiveState": (0, "ActiveState=active\n"),
-            "nft list sets": (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n\tset ok4 {\n\t}\n\tset watched2 {\n\t}\n}\n"
+            "nft -t list sets": (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n\tset ok4 {\n\t}\n\tset watched2 {\n\t}\n}\n"
                                  "table inet filter {\n\tset blackhole {\n\t}\n}\n"),
         }
 
@@ -994,30 +995,30 @@ class EmptiedTableTests(Host):
     """HZ#M6-3: la tabla `inet arx` presente pero vaciada no es un host sano: faltan sus sets clave."""
 
     def test_the_table_without_its_key_sets_is_a_failure_with_enforce(self):
-        self.answers["nft list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset blackhole {\n\t}\n}\n")
+        self.answers["nft -t list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset blackhole {\n\t}\n}\n")
         c = self.check("host")
         self.assertEqual(c["status"], "fail")
         self.assertIn("emptied", c["detail"])
         self.assertTrue(c["fix"])
 
     def test_the_sets_of_another_table_do_not_count(self):
-        self.answers["nft list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset ok4 {\n\t}\n"
+        self.answers["nft -t list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset ok4 {\n\t}\n"
                                             "\tset watched2 {\n\t}\n}\n")
         self.assertEqual(self.check("host")["status"], "fail")
 
     def test_without_enforce_it_is_a_warning(self):
-        self.answers["nft list sets"] = (0, "table inet arx {\n}\n")
+        self.answers["nft -t list sets"] = (0, "table inet arx {\n}\n")
         self.guard.mode_seen = lambda: False
         self.assertEqual(self.check("host")["status"], "warn")
 
     def test_one_missing_key_set_is_enough(self):
-        self.answers["nft list sets"] = (0, "table inet arx {\n\tset ok4 {\n\t}\n}\n")
+        self.answers["nft -t list sets"] = (0, "table inet arx {\n\tset ok4 {\n\t}\n}\n")
         c = self.check("host")
         self.assertEqual(c["status"], "fail")
         self.assertIn("watched2", c["detail"])
 
     def test_not_being_able_to_list_the_sets_is_a_warning_never_ok(self):
-        self.answers.pop("nft list sets")
+        self.answers.pop("nft -t list sets")
         self.assertEqual(self.check("host")["status"], "warn")
 
     def test_a_healthy_table_is_still_ok(self):

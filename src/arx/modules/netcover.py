@@ -25,7 +25,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import dnswatch
+from arx.modules import dnswatch, vitals
 from arx.textio import textlines
 
 GROUP = 9
@@ -35,7 +35,6 @@ READ_EVERY_S = 60.0
 _stop = threading.Event()
 _state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": float("-inf"),
           "wake": None, "imds": False, "dns": False, "beacon": False}
-_cg_cache: dict = {"at": 0.0, "map": {}}
 
 
 # ── NFLOG ────────────────────────────────────────────────────────────────────
@@ -308,6 +307,11 @@ def _listen(sock: socket.socket) -> None:
                     beacon.read_kernel()
                 except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
                     pass
+            try:
+                from arx.modules import volume
+                volume.read_kernel()
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.volume", _err)
             # 0.1.2 · lim-red (L2-1): el latido dentro de las conexiones largas (tcp_info y QUIC). Aunque las reglas de
             # latidos no carguen: su muestreo (por sock_diag) dice también cuándo apareció cada conexión
             try:
@@ -399,6 +403,8 @@ def _dns_quiet_sync(force: bool = False) -> None:
 
 
 def _present() -> str | None:
+    """La estructura de la tabla con sus handles, sin elementos: con ellos, `nft` busca el nombre del cgroup de cada uno (20 s
+    de CPU con 4000). None si `nft` no contesta o falla."""
     try:
         r = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                            timeout=15)   # con handles: hay reglas de antes que quitar (imds)
@@ -407,44 +413,70 @@ def _present() -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
+def _known() -> str:
+    """Lo que ya hay en la tabla, para añadir solo lo que falta. Sin esa lista no se añade nada (cada regla quedaría dos veces
+    y contaría doble): OSError, y quien llama lo repite más tarde."""
+    for wait in (0, 0.5, 1.0):
+        time.sleep(wait)
+        got = _present()
+        if got is not None:
+            return got
+    raise OSError("nft list table")
+
+
+def _nested(slices: list[str]) -> None:
+    """Los slices con los servicios un nivel más abajo (las instancias de una plantilla): lo suyo se cuenta por el nivel 3."""
+    from arx.modules import beacon
+    lines = [f'add element inet arx {beacon.NESTED} {{ "{p}" }}\n' for p in slices]
+    if lines and not _nft_text("".join(lines)) and len(lines) > 1:   # uno que acaba de terminar no deja sin poner los demás
+        for line in lines:
+            _nft_text(line)
+
+
 def install() -> dict:
     """Las reglas de las tres partes, cada una por su cuenta (una que el kernel no admita no tumba a las otras). Con
     `socket cgroupv2` si se puede; si no, sin él."""
-    from arx.modules import beacon, dnstunnel, imds, response
+    from arx.modules import beacon, cgnames, dnstunnel, imds, response
     if not response._nft_setup():
         return {"imds": False, "dns": False, "beacon": False, "cgroup": False}
     got = {}
     cg = _state["cgroup"] if _state["cgroup"] is not None else unified_cgroups()
-    present = _present() or ""
+    present = _known()
     ok = _nft_text(imds.rules_text(present, GROUP, cgroup_key=cg))
     if not ok and cg:   # un kernel sin `socket cgroupv2` (antes de 5.13): sin el cgroup
         cg = False
-        ok = _nft_text(imds.rules_text(_present() or "", GROUP, cgroup_key=False))
+        ok = _nft_text(imds.rules_text(_known(), GROUP, cgroup_key=False))
     got["imds"] = ok
     quiet = dnstunnel.quiet_uids()
-    ok = _nft_text(dnstunnel.rules_text(_present() or "", GROUP, cgroup_key=cg, quiet=quiet))
+    ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=cg, quiet=quiet))
     if not ok and cg:
-        ok = _nft_text(dnstunnel.rules_text(_present() or "", GROUP, cgroup_key=False, quiet=quiet))
+        ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=False, quiet=quiet))
     got["dns"] = ok
     if ok:
         _quiet(lambda: _dns_quiet_sync(force=True), None)
     kube = beacon.kube_root() if cg else None
-    ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg, kube=kube))
+    ok = _nft_text(beacon.rules_text(_known(), cgroup_key=cg, kube=kube))
     if not ok and kube:   # la regla del nivel 3 de los pods, si no carga, no tumba lo demás
         kube = None
-        ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg))
+        ok = _nft_text(beacon.rules_text(_known(), cgroup_key=cg))
     if not ok and cg:
-        ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=False))
+        ok = _nft_text(beacon.rules_text(_known(), cgroup_key=False))
     beacon._state["kube"] = bool(ok and kube)
+    if ok and cg:
+        _quiet(lambda: _nested(cgnames.nested()), None)
     got["beacon"] = ok
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): QUIC, aparte (si no carga, lo demás sigue)
-    got["quic"] = _nft_text(flowwatch.rules_text(_present() or ""))
+    got["quic"] = _nft_text(flowwatch.rules_text(_known(), cgroup_key=cg)) or \
+        (cg and _nft_text(flowwatch.rules_text(_known(), cgroup_key=False)))
+    from arx.modules import volume   # 0.1.2 · egreso: cuánto manda cada actor a cada destino (usa los sets de beacon)
+    got["volume"] = _nft_text(volume.rules_text(_known(), cgroup_key=cg)) or \
+        (cg and _nft_text(volume.rules_text(_known(), cgroup_key=False)))
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
-    got["sshwire"] = _nft_text(sshwire_rules_text(_present() or "")) or \
-        _nft_text(sshwire_rules_text(_present() or "", ih=False))
+    got["sshwire"] = _nft_text(sshwire_rules_text(_known())) or \
+        _nft_text(sshwire_rules_text(_known(), ih=False))
     from arx.modules import dnsearly   # 0.1.2: la regla del vigía del DNS desde el arranque (si la tabla se rehízo)
-    got["dnsearly"] = _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=cg)) or \
-        (cg and _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=False)))
+    got["dnsearly"] = _nft_text(dnsearly.rules_text(_known(), cgroup_key=cg)) or \
+        (cg and _nft_text(dnsearly.rules_text(_known(), cgroup_key=False)))
     got["cgroup"] = cg
     _state["cgroup"] = cg
     beacon._state["cgroup"] = cg
@@ -468,6 +500,9 @@ def start(wake=None) -> str:
     dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
+    from arx.modules import cgnames   # 0.1.2 · egreso: de qué servicio es cada cgroup, aunque ya haya terminado
+    if got["cgroup"]:
+        _quiet(lambda: cgnames.start(_nested), False)
     threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
@@ -490,39 +525,15 @@ def _recheck_rules() -> None:
         data = dnsearly.store()
         if data and data["same_boot"] and data["bound"] and not data["rule"]:
             cg = bool(_state["cgroup"])
-            _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=cg)) or \
-                (cg and _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=False)))
+            _nft_text(dnsearly.rules_text(_known(), cgroup_key=cg)) or \
+                (cg and _nft_text(dnsearly.rules_text(_known(), cgroup_key=False)))
 
 
 # ── de un cgroup y una IP a quién ────────────────────────────────────────────
-CG_ROOT = "/sys/fs/cgroup"
-
-
 def cgroup_path(cg_id: int | None, now: float | None = None) -> str | None:
-    """La ruta (nivel 2) de un id de cgroup v2 (el inodo de su directorio). Se rehace al fallar, cada 30 s como mucho."""
-    if cg_id is None:
-        return None
-    now = time.monotonic() if now is None else now
-    hit = _cg_cache["map"].get(cg_id)
-    if hit or now - _cg_cache["at"] < 30:
-        return hit
-    out: dict[int, str] = {}
-    try:
-        with os.scandir(CG_ROOT) as top:
-            for a in top:
-                if not a.is_dir(follow_symlinks=False):
-                    continue
-                try:
-                    with os.scandir(a.path) as sub:
-                        for b in sub:
-                            if b.is_dir(follow_symlinks=False):
-                                out[b.inode()] = f"{a.name}/{b.name}"
-                except OSError:
-                    continue
-    except OSError:
-        pass
-    _cg_cache.update(at=now, map=out)
-    return out.get(cg_id)
+    """La ruta (nivel 2) de un id de cgroup v2, exista aún o no (`cgnames`)."""
+    from arx.modules import cgnames
+    return cgnames.path(cg_id, now)
 
 
 def _imds_cgroups(elems=None, elems3=None) -> dict:
@@ -692,6 +703,8 @@ def _learn(key: str, items) -> None:
         return
     if _state.get("window"):
         _quiet(lambda: _note_adopted(key, items), None)
+    elif _state.get("egress_window"):
+        _quiet(lambda: _note_adopted(key, items, "egress"), None)
     b = baseline.load() or {}
     if key in (b.get("sets") or {}):
         baseline.update_items(key, add=items)
@@ -702,14 +715,14 @@ def _learn(key: str, items) -> None:
 ADOPTED_MAX = 200
 
 
-def _note_adopted(key: str, items) -> None:
+def _note_adopted(key: str, items, which: str = "cobred") -> None:
     from arx import config
     from arx.modules import baseline
     with config.locked("baseline"):
         b = baseline.load()
         if not b:
             return
-        adopted = b["meta"].setdefault("cobred_adopted", {})
+        adopted = b["meta"].setdefault(f"{which}_adopted", {})
         cur = adopted.setdefault(key, [])
         for i in items:
             if i not in cur and len(cur) < ADOPTED_MAX:
@@ -717,19 +730,27 @@ def _note_adopted(key: str, items) -> None:
         baseline.save(b)
 
 
-def _window_closed(base: dict, window: bool) -> list[dict]:
-    """Al cerrar la ventana de 7 días tras actualizar, una vez: lo que se aprendió en ella, por conjunto (ronda 3)."""
+def _stamp(text, now: float | None) -> float:
+    """Una fecha de la base en segundos; si aún no la hay, ahora."""
+    from arx.modules import baseline
+    at = baseline._parse(text)
+    return at.timestamp() if at else (time.time() if now is None else now)
+
+
+def _window_closed(base: dict, window: bool, which: str = "cobred") -> list[dict]:
+    """Al cerrar la ventana de 7 días tras actualizar, una vez: lo que se aprendió en ella, por conjunto (ronda 3).
+    `which`: la de la cobertura de 0.1.2 («cobred») o la de los servicios y unidades de usuario («egress»)."""
     from arx import config
     from arx.i18n import tr
     from arx.modules import baseline
     meta = base.get("meta") or {}
-    if window or not meta.get("cobred_since") or meta.get("cobred_listed") or not meta.get("sealed"):
+    if window or not meta.get(f"{which}_since") or meta.get(f"{which}_listed") or not meta.get("sealed"):
         return []
-    adopted = meta.get("cobred_adopted") or {}
+    adopted = meta.get(f"{which}_adopted") or {}
     with config.locked("baseline"):
         b = baseline.load()
         if b:
-            b["meta"]["cobred_listed"] = baseline._now()
+            b["meta"][f"{which}_listed"] = baseline._now()
             baseline.save(b)
     if not adopted:
         return []
@@ -740,7 +761,7 @@ def _window_closed(base: dict, window: bool) -> list[dict]:
                           items="; ".join(parts)),
              "why": tr("what this host already did when it was upgraded is taken as normal; review it once with  arx "
                        "status (each one can be removed from the baseline). From now on, what is new alerts"),
-             "target": {"adopted": {k: v[:50] for k, v in adopted.items()}}, "fp_key": "cobred_adopted"}]
+             "target": {"adopted": {k: v[:50] for k, v in adopted.items()}}, "fp_key": f"{which}_adopted"}]
 
 
 def _admins() -> set:
@@ -769,8 +790,15 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     window = bool(meta.get("sealed")) and not baseline.in_maturation(base) and baseline.cobred_learning(base)
     learning = not meta.get("sealed") or baseline.in_maturation(base) or window
     _state["window"] = window
+    # los servicios y las unidades de usuario se miran desde esta versión: su propia ventana (`egress_since`)
+    if not meta.get("egress_since"):
+        _quiet(lambda: baseline.mark_cobred_since("egress_since"), None)
+    fresh_eyes = bool(meta.get("sealed")) and not learning and baseline.egress_learning(base)
+    _state["egress_window"] = fresh_eyes
+    eyes = beacon._Eyes(learning or fresh_eyes, _stamp(meta.get("egress_since"), now), time.time() if now is None else now)
     out: list[dict] = []
     out += _quiet(lambda: _window_closed(base, window), [])
+    out += _quiet(lambda: _window_closed(base, fresh_eyes or learning, "egress"), [])
     _quiet(_recheck_rules, None)
     admins = None
 
@@ -794,7 +822,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
             if f.get("item") not in set(sets.get("imds_posture") or ())]
     # H4 · latidos
     found, learn, watch = _quiet(lambda: beacon.analyze(learning, sets.get(beacon.SET_KEY) or (),
-                                                        cgroup_path=cgroup_path, image_of=image_of, now=now),
+                                                        cgroup_path=cgroup_path, image_of=image_of, now=now, eyes=eyes),
                                  ([], [], []))
     out += found
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
@@ -802,10 +830,17 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
         _quiet(lambda: beacon.watch_keys(watch), 0)
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): un C2 por una sola conexión persistente
     more, learn = _quiet(lambda: flowwatch.analyze(learning, sets.get(beacon.SET_KEY) or (), cgroup_path=cgroup_path,
-                                                   image_of=image_of, now=now), ([], []))
+                                                   image_of=image_of, now=now, eyes=eyes), ([], []))
     out += more
     found = found + more
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
+    # 0.1.2 · egreso: un destino con el que se habla a todas horas, sin ritmo (lo que acaban de ofrecer los dos de antes)
+    from arx.modules import lasting
+    if lasting._state["cands"]:
+        more, learn = _quiet(lambda: lasting.judge(sets.get(lasting.SET_KEY) or (), sets.get(beacon.SET_KEY) or (),
+                                                   eyes.since, now), ([], []))
+        out += more
+        _quiet(lambda: _learn(lasting.SET_KEY, learn), None)
     # revisión, punto 8: una orden que llega y una shell al momento, aunque el ritmo sea normal
     more, learn = _quiet(lambda: flowwatch.command_findings(learning, sets.get(flowwatch.CMD_SET) or (), now),
                          ([], []))
@@ -820,6 +855,15 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     found, learn = _quiet(lambda: dnstunnel.doh(learning, sets.get("doh_clients") or (), now=now), ([], []))
     out += found
     _quiet(lambda: _learn("doh_clients", learn), None)
+    # 0.1.2 · egreso: el día entero de cada actor con cada destino
+    from arx.modules import volume
+    out += _quiet(lambda: volume.judge(sets.get(volume.SET_KEY) or (), cgroup_path, eyes, now, admins=admins_once()), [])
+    # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta
+    from arx.modules import sensorcap
+    out += _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now), [])
+    # 0.1.2 · egreso: lo aprendido, contrastado cada día con las vacunas y la reputación
+    from arx.modules import secondlook
+    out += _quiet(lambda: secondlook.sweep(base, sets, now), [])
     # H12 · SSH saliente
     found, learn_out, learn_lat = _quiet(lambda: netnew.ssh_lateral(learning, sets.get("ssh_out") or (),
                                                                     sets.get("ssh_lateral") or (), now,

@@ -1,0 +1,118 @@
+"""Un nf_tables de mentira para las pruebas: carga los guiones de `nft` que escribe Arx y contesta por netlink como el núcleo
+(tablas, cadenas, reglas, generación). Cada regla es una expresión con su texto dentro: dos reglas son iguales si lo es su texto.
+Un guion entra entero o no entra."""
+import copy
+import errno
+import re
+import struct
+from unittest import mock
+
+from arx.modules import dnsearly, nftrules, profile, response
+
+HOOKS = {"prerouting": 0, "input": 1, "forward": 2, "output": 3, "postrouting": 4}
+
+
+def attr(kind: int, body: bytes) -> bytes:
+    return struct.pack("=HH", 4 + len(body), kind) + body + b"\0" * (-len(body) % 4)
+
+
+class Kernel:
+    def __init__(self, test):
+        self.tables, self.gen, self.handle, self.loads, self.answers = {}, 1, 0, [], True
+        for target, name, value in ((dnsearly, "_nft_request", self.request), (nftrules, "_load", self.load),
+                                    (profile, "_nft_script", self.load), (nftrules, "signature", lambda: self.nft),
+                                    (response, "_ruleset_generation", lambda: self.gen if self.answers else None)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            test.addCleanup(p.stop)
+        self.nft = "nft-1"
+        p = mock.patch.dict(nftrules._known, clear=True)
+        p.start()
+        test.addCleanup(p.stop)
+
+    # ── cargar
+    def load(self, script: str) -> bool:
+        self.loads.append(script)
+        was = copy.deepcopy((self.tables, self.handle))
+        for line in script.splitlines():
+            if line.strip() and not self.order(line.strip()):
+                self.tables, self.handle = was
+                return False
+        self.gen += 1
+        return True
+
+    def order(self, line: str) -> bool:
+        verb, what, _inet, table, *rest = re.split(r"\s+", line, maxsplit=5)
+        name, more = rest[0] if rest else "", rest[1] if len(rest) > 1 else ""
+        if what == "table":
+            if verb == "delete":
+                return self.tables.pop(table, None) is not None
+            t = self.tables.setdefault(table, {"flags": 0, "chains": {}, "sets": {}})
+            t["flags"] = 1 if "dormant" in line else 0
+            return True
+        t = self.tables.get(table)
+        if t is None:
+            return False
+        if what == "chain":
+            return self.chain(t["chains"], verb, name, more)
+        if what == "rule":
+            return self.rule(t["chains"].get(name), verb, more)
+        return True   # sets, contadores y elementos: aquí no hacen falta
+
+    @staticmethod
+    def chain(chains: dict, verb: str, name: str, more: str) -> bool:
+        m = re.search(r"type (\w+) hook (\w+) priority (-?\d+); policy (\w+)", more)
+        base = (m.group(1), HOOKS[m.group(2)], int(m.group(3)), int(m.group(4) == "accept")) if m else None
+        if verb == "add":
+            old = chains.setdefault(name, {"base": base, "rules": []})
+            return base is None or old["base"] == base
+        if name not in chains or (verb == "delete" and chains[name]["rules"]):
+            return False
+        if verb == "delete":
+            del chains[name]
+        else:
+            chains[name]["rules"].clear()
+        return True
+
+    def rule(self, chain: dict | None, verb: str, more: str) -> bool:
+        if chain is None:
+            return False
+        m = re.match(r'(.*?)(?: comment "([^"]*)")?$', more)
+        self.handle += 1
+        chain["rules"].insert(len(chain["rules"]) if verb == "add" else 0, (self.handle, m.group(1), m.group(2) or ""))
+        return True
+
+    # ── contestar
+    def request(self, msg: int, attrs: bytes, dump: bool = False, timeout: float = 2.0):
+        if not self.answers:
+            raise OSError(errno.EPERM, "")
+        asked = [v.rstrip(b"\0").decode() for _k, v in nftrules._tlv(attrs)]
+        t = self.tables.get(asked[0])
+        if t is None:
+            return errno.ENOENT
+        if msg == dnsearly.NFT_MSG_GETTABLE:
+            return [(dnsearly.NFT_MSG_NEWTABLE, attr(1, asked[0].encode() + b"\0") + attr(2, struct.pack("!I", t["flags"])))]
+        chain = t["chains"].get(asked[1])
+        if chain is None:
+            return errno.ENOENT
+        if msg == nftrules.GETCHAIN:
+            body = attr(1, asked[0].encode() + b"\0") + attr(3, asked[1].encode() + b"\0")
+            if chain["base"]:
+                kind, hook, prio, policy = chain["base"]
+                body += attr(4 | 0x8000, attr(1, struct.pack("!I", hook)) + attr(2, struct.pack("!i", prio))) + \
+                    attr(5, struct.pack("!I", policy)) + attr(7, kind.encode() + b"\0")
+            return [(nftrules.NEWCHAIN, body)]
+        return [(dnsearly.NFT_MSG_NEWRULE, self.packed(*r)) for r in chain["rules"]]
+
+    @staticmethod
+    def packed(handle: int, does: str, mark: str) -> bytes:
+        expr = attr(1, attr(1, b"text\0") + attr(2 | 0x8000, attr(1, does.encode())))
+        user = bytes((0, len(mark) + 1)) + mark.encode() + b"\0" if mark else b""
+        return attr(3, struct.pack("!Q", handle)) + attr(4 | 0x8000, expr) + (attr(7, user) if user else b"")
+
+    # ── tocar
+    def rules(self, chain: str, table: str = "arx") -> list:
+        return self.tables[table]["chains"][chain]["rules"]
+
+    def touched(self) -> None:
+        self.gen += 1

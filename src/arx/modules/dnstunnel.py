@@ -851,6 +851,33 @@ def note_response(packet: bytes, now: float | None = None) -> tuple | None:
     return r
 
 
+def keep(ips, now: float | None = None) -> None:
+    """Esas direcciones se siguen usando: su nombre no caduca mientras tanto. nginx o HAProxy resuelven su destino una vez,
+    al arrancar, y hablan con él días: sin esto, al día siguiente la misma API era otra (su dirección en vez de su nombre)."""
+    now = time.time() if now is None else now
+    with _lock:
+        for ip in ips:
+            hit = _resolved.get(ip)
+            if hit is not None and 0 <= now - hit[1] <= RESOLVED_TTL_S:
+                _resolved.move_to_end(ip)
+                _resolved[ip] = (hit[0], now)
+
+
+def adopt(ip: str, now: float | None = None) -> None:
+    """El nombre de una dirección que solo vio el vigía del DNS desde el arranque (dnsearly), a la memoria de este proceso:
+    así dura mientras se use."""
+    now = time.time() if now is None else now
+    with _lock:
+        if ip in _resolved:
+            return
+    dom = _early(lambda e: e.domain_of(ip, now), None)
+    if dom:
+        with _lock:
+            _resolved.setdefault(ip, (dom, now))
+            while len(_resolved) > RESOLVED_MAX:
+                _resolved.popitem(last=False)
+
+
 def domain_of(ip: str, now: float | None = None) -> str | None:
     """El dominio registrable del que salió esa IP en una respuesta DNS de las últimas 24 h (beacon aprende por él: una
     API cuyas IP rotan es el mismo destino)."""

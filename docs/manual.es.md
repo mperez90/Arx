@@ -1836,6 +1836,14 @@ resumen:
 | «… pidió al servicio de metadatos de la nube (169.254.169.254) las credenciales de nube de la máquina» (alto; solo datos de la instancia, o un administrador: medio) | Lo apuntó como un paso de robo de credenciales en la historia de esa cuenta; con un webshell o una reverse shell en la misma historia, la cuenta se contiene. Desde una unidad de servicio o cualquier otro principal de una cuenta de sistema (un SDK, un cron de WP-CLI) es un paso débil que necesita otro grave; desde una sesión nunca se aprende en silencio. Lo que lo usó mientras la base maduraba (agentes del proveedor, servicios, imágenes) es lo normal, aprendido por quién y qué: leer el id de la instancia no autoriza a pedir credenciales | Si no es tuyo: rota las credenciales de ese rol y busca cómo entró. Si es tuyo: `sudo arx accept <id>` |
 | «Esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1)» (medio) | Nada: es un ajuste de la instancia en la nube. Solo se dice si contesta AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack o Linode contestan sin token por diseño | Exige IMDSv2 con la orden `aws ec2 modify-instance-metadata-options` del aviso |
 | «… conecta con IP:puerto cada N s más o menos» (medio; alto si nadie resolvió esa IP por DNS, tiene mala reputación o las llamadas rotan entre varias IP a pelo) | Nada por sí solo: llamar a casa con regularidad es un paso de mando y control en la historia de esa cuenta. Un latido a una IP a pelo nunca se aprende en silencio, ni aprendiendo. Si el servidor participa en la red de Arx, un latido a una IP a pelo puede volverse un informe que corroboren otros hosts (nunca de un contenedor ni hacia una CDN). | Un agente tuyo: `sudo arx accept <id>` (acepta esa cuenta, ese destino, por su dominio si lo tiene, y ese puerto; no cualquier destino por ese puerto). Si no, busca el proceso (`arx explain <id>`) |
+| «service X … conecta con … cada N s» o «service X se conecta con regularidad a N destinos» (medio; alto si nadie resolvió esa IP por DNS desde que arrancó el servicio, o si tiene mala reputación) (desde 0.1.2) | Nada por sí solo. Un servicio se mira así mientras su perfil de comportamiento aún no lo vigila (está en observación, vale por puertos o solo se observa); cuando el perfil lo vigila, un destino nuevo es cosa suya. Un aviso por servicio, con sus destinos; un proxy o un monitor que habla con muchos se dice una vez | Tuyo: `sudo arx accept <id>` (todos los destinos del aviso) |
+| «… habla con … a todas horas en las últimas 24 h» (medio) (desde 0.1.2) | Solo avisa: no actúa ni cuenta en la historia de la cuenta. No hace falta un ritmo: se dice cuando además el destino es raro para quien habla con él (una dirección que nadie resolvió, un nombre que parece generado, mala reputación, o uno que estrenó cuando Arx ya había aprendido) | Una integración nueva, una cola o una réplica: `sudo arx accept <id>`. Si no, busca el proceso |
+| «Arx terminó de aprender y dio por normales N cosas que merecen un vistazo: …» (medio) (desde 0.1.2) | Solo la lista, una vez: siguen valiendo como normales | Las que sean tuyas (un equipo o un servidor configurado por su dirección): `sudo arx accept <id>`. Si no conoces alguna, mira qué la abre |
+| «… ya hablaba con IP:puerto cuando Arx lo aprendió, y esa dirección está en la vacuna …» (alto) o «… tiene mala reputación» (medio) (desde 0.1.2) | Con una vacuna, la quita de lo que ese servicio puede hacer. Con mala reputación, solo avisa: una dirección compartida puede cargar con la de otros | Mira qué abre esa conexión en el servicio. Si es tuya: `sudo arx accept <id>` |
+| «… quitó o cambió las reglas de nftables de Arx; el corte de los servicios vigilados (…) volvió en N ms» (alto; informativo si fue el servicio del firewall del host, tal como lo instaló su paquete) (desde 0.1.2) | Repone sus reglas en el momento, y dice lo que esos servicios tengan abierto fuera de lo suyo | Recargaste el firewall: nada que hacer. Si no fuiste tú, mira la sesión que nombra el aviso |
+| «… arrancó sin el corte de sus conexiones de salida» (alto) (desde 0.1.2) | Pone el corte y dice lo que el servicio tenga abierto fuera de lo suyo | Mira en `systemctl status` por qué no se cargó su lista antes de arrancar |
+| «… mandó N GB a … en las últimas 24 h; su día más alto era de …» (medio) (desde 0.1.2) | Solo avisa, cuando el envío deja de crecer (6 h como mucho), con su tamaño entero. Se compara por quién manda y adónde, en las últimas 24 horas, con su día más alto mientras Arx aprendía o con el tamaño que aceptaste; en la sesión de quien administra se dice a partir de 10 GB | La primera vez de una copia de seguridad nueva: `sudo arx accept <id>` da por normal un día de ese tamaño. Si no, mira qué está mandando esa cuenta o servicio |
+| «… abre más destinos de los que Arx anota por cuenta» (medio), o «se llegó al límite de lo que Arx anota de todo el servidor» (alto) (desde 0.1.2) | Avisa. Cada cuenta tiene su sitio en lo que anota el núcleo, y hay una reserva para quien abre poco, así que las demás conservan el suyo. De cada cuenta se aprende hasta cuánto abre, y se avisa cuando pasa del doble | Un proxy, un rastreador o un servidor de correo: `sudo arx accept <id>`. Si no, mira qué abre tantas conexiones |
 | «La cuenta … preguntó por N nombres distintos bajo dominio en 5 min» (alto: nombres codificados o TXT/NULL; medio: casi todo NXDOMAIN) | Lo apuntó en la historia de esa cuenta. También se vigilan el resolutor local y el correo, solo por nombres codificados (un correo a x@<datos>.evil.com hace que el servidor de correo resuelva ese dominio); un túnel codificado o por TXT nunca se aprende en silencio | Busca qué corre con esa cuenta; una herramienta legítima: `sudo arx accept <id>` |
 | «… habla con el resolutor DNS público … por el puerto 443/853» (medio, una vez al día) | Avisó: algo que no es un navegador ni un resolutor de un paquete esconde su DNS (curl o python3 también cuentan; un intérprete se acepta junto con su script) | Si es tuyo: `sudo arx accept <id>` |
 | «La cuenta de servicio … abrió conexiones SSH a …» (alto), o «la cuenta … abrió SSH a N máquinas internas en 10 min» (medio) | Lo apuntó en la historia de esa cuenta | Un despliegue o una copia tuya: `sudo arx accept <id>`. Si no, trata esa cuenta como comprometida |
@@ -2365,6 +2373,17 @@ si no, y `arx accept` para un Ansible o una cuenta de CI que lo hace a propósit
 
 Para root o la última cuenta de administración la única respuesta es tu decisión: `sudo arx authorize <id>`
 bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
+
+**Quién cuenta como otra forma de entrar.** Antes de quitarle el acceso a una cuenta, Arx comprueba si alguien más que
+administra puede entrar hoy, tal como sshd, PAM, shadow y sudo funcionan de verdad con cada cuenta (su shell, la
+caducidad de la cuenta y de su contraseña, `AllowUsers` y `DenyUsers`, `PermitRootLogin`, `AuthenticationMethods`, el
+StrictModes de su fichero de llaves, las opciones de cada llave, `PubkeyAcceptedAlgorithms`, las llaves revocadas, la
+pila de PAM, `sudo` y `requiretty`). Solo cuenta lo seguro, y solo lo que ya estaba en la línea base aceptada antes de
+que empezara el incidente: una llave, un grupo o una regla de sudo añadidos después no convierten a nadie en «otra
+forma de entrar». Cuando Arx no bloquea una cuenta por esto, el aviso dice por qué, qué cuentas siguen pudiendo entrar
+y por qué no cuenta cada una de las demás, y da la orden exacta para bloquearla igualmente:
+`sudo arx authorize <id> --accept-lockout` (una cuenta con `decide`, clave y código; si nadie más puede entrar, solo se
+entrará por la consola de tu proveedor).
 
 ### 10.3 Salvaguardas
 
@@ -3084,6 +3103,26 @@ que escribe alguien que no es el servidor web no bloquea a nadie; un implante co
 corriente se delata cuando le llega una orden y arranca una shell al momento; y con Linux anterior a 6.15, un servicio
 que su confinamiento Landlock rompe tras una actualización vuelve con un arranque de prueba bajo la auditoría del
 núcleo, ampliado solo con lo que declaran su paquete o la configuración de root (nunca se quita por intuición).
+
+**Quién mira cada conexión de salida (0.1.2).** O el perfil de comportamiento de su servicio, o los vigías de
+conexiones periódicas, largas y persistentes; los vigías solo dejan fuera lo que un perfil compara de verdad en el
+núcleo en ese momento. Una unidad de `systemctl --user` cuenta como su cuenta, y un servicio es el mismo en cada
+arranque: las conexiones de un trabajo de temporizador se siguen de una vuelta a otra. Los servicios tienen perfil por la ruta
+real de su cgroup, así que las instancias de una plantilla (`postgresql@15-main`) y lo que corre en un slice propio
+(`web.slice/app.service`) se aprenden y se vigilan como los demás. Las instancias iguales de una plantilla (corren lo mismo,
+con la misma cuenta y del mismo paquete) comparten lo que hacen al menos dos de ellas y lo que aceptas para una; lo que solo
+hace una es suyo hasta que lo hace otra. En `/var/lib/arx/egress.json` (nunca sale del servidor) Arx
+guarda quién habla con quién, desde cuándo, a qué horas y cuánto, y, en `measure`, cuándo habría hablado cada una de
+las dos comprobaciones medias de arriba con otros umbrales.
+
+**El corte de los servicios vigilados (0.1.2).** Con `--enforce`, lo que corta la salida de un servicio está en una cadena
+propia de la tabla `inet arx`. Cada servicio vigilado la carga con su lista antes de arrancar, también al encender el
+servidor, y si algo la quita (recargar el firewall del host vacía las tablas de todos) Arx la repone en cuanto el núcleo
+avisa del cambio, con lo que esos servicios tengan abierto fuera de lo suyo.
+
+**Lo aprendido se vuelve a mirar (0.1.2).** Cada día, y en cuanto llega una vacuna, Arx compara las direcciones aprendidas
+con las vacunas y con la reputación. Al terminar de aprender da además una lista, una sola vez, con lo que merece un vistazo:
+direcciones que nadie buscó por su nombre y nombres que parecen generados.
 
 ### 11.6 `arx metrics`: cuánto ruido hace
 
@@ -4036,7 +4075,10 @@ nuevo. Lo de señal alta nunca se aprende en silencio, ni dentro de la ventana: 
 una sesión, latidos a una IP a pelo, túneles DNS codificados o por TXT y `ssh -R` desde una cuenta de persona. Lo
 aprendido o aceptado de un contenedor va por el repositorio de su imagen, así que una versión nueva de la imagen no lo
 vuelve a hacer nuevo; la gracia de 15 minutos de una imagen nueva vale solo para una versión nueva de un repositorio
-ya conocido, nunca para uno que no se había visto.
+ya conocido, nunca para uno que no se había visto. Los servicios y las unidades de `systemctl --user` tienen su propia
+ventana, también de 7 días, desde el primer barrido que mira sus conexiones: aquello con lo que un servicio ya hablaba
+se aprende, con nombre o sin él, y se lista una vez al cerrarse. Los perfiles que tenías se quedan como estaban; las
+instancias de una plantilla y los servicios de otros slices empiezan a observarse.
 
 **Primero los testigos, después los servidores.** Desde 0.1.2 la llave del registro sellado avanza sin la cabeza de
 la cadena (ya no necesita un «paso» por cada época que quita la compactación). Un testigo anterior a 0.1.2 no conoce

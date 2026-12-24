@@ -339,6 +339,38 @@ class Wiring(unittest.TestCase):
         self.assertLess(len(got), 2100)
         self.assertEqual(bpflsm.verifier_error(OSError(1, "Operation not permitted"), b"").strerror, "Operation not permitted")
 
+    def loading(self, answers, load=None):
+        """prog_load con un núcleo que contesta eso, una respuesta por petición: [(nivel del registro, su tamaño)]."""
+        import ctypes
+        asked = []
+
+        def _sys(cmd, attr):
+            self.assertEqual((cmd, attr[48:64].rstrip(b"\0")), (bpflsm.BPF_PROG_LOAD, b"arx_x"))
+            level, size, buf = struct.unpack_from("<IIQ", attr, 24)
+            asked.append((level, size))
+            got = answers.pop(0)
+            if isinstance(got, int):
+                return got
+            if buf:
+                ctypes.memmove(buf, got[1] + b"\0", len(got[1]) + 1)
+            raise bpflsm.BpfError(got[0], os.strerror(got[0]))
+        with mock.patch.object(bpflsm, "_sys", _sys):
+            try:
+                return (load or (lambda: bpflsm.prog_load(b"\0" * 16, 7, b"arx_x")))(), asked
+            except bpflsm.BpfError as e:
+                return e, asked
+
+    def test_a_program_is_asked_without_the_log_and_with_it_only_to_say_why(self):
+        self.assertEqual(self.loading([5]), ((5, ""), [(0, 0)]))
+        e, asked = self.loading([(13, b""), (28, b"0: (bf) r6 = r1\nR7 invalid mem access 'scalar'\n")])
+        self.assertEqual(asked, [(0, 0), (1, bpflsm.LOG_SIZE)])
+        self.assertEqual(e.errno, 13)                       # lo que dijo la primera vez, no que el registro no cupo
+        self.assertTrue(e.strerror.startswith("Permission denied: R7 invalid mem access 'scalar'"), e.strerror)
+        self.assertEqual(self.loading([(11, b""), 6]), ((6, ""), [(0, 0), (1, bpflsm.LOG_SIZE)]))    # y si entonces entra, vale
+        from arx.modules import kshield
+        got, asked = self.loading([8], lambda: kshield._raw_load(b"\0" * 16, b"arx_x"))
+        self.assertEqual((got, asked), (8, [(0, 0)]))
+
     def test_protect_keeps_the_kernel_map_in_step(self):
         calls = []
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)

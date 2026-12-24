@@ -39,7 +39,7 @@ import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
-SRC = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 sys.path.insert(0, SRC)
 
 USER = "arxlimk"
@@ -927,7 +927,7 @@ except b.BpfError as e:
         rc, out = sh(f"unshare --pid --fork --mount-proc {sys.executable} -I -c {shlex_quote(code)}")
         self.assertEqual(rc, 0, out)
         got = json.loads(out.strip().splitlines()[-1])
-        self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0, "why": ["containers"]})
+        self.assertEqual(got, {"nested": True, "esc": [], "marks": 0, "hold": 0, "why": ["containers", "scripts"]})
 
 
 PIN_BASE = "/sys/fs/bpf/arx-limk-test"

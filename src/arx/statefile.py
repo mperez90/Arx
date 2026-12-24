@@ -169,6 +169,7 @@ _ENTRIES = (
     StateFile("dns_early.json", "dnsearly"),
     StateFile("dns_seen.json", "dnstunnel"),
     StateFile("dnslong.json", "dnstunnel"),
+    StateFile("egress.json", "egressbook"),
     StateFile("exfil.json", "exfil", run_overlay=True, lock="exfil"),
     StateFile("export.json", "export.runner", run_overlay=True),
     StateFile("export_prom.json", "export.prom", run_overlay=True, lock="export_prom"),

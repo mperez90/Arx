@@ -394,7 +394,7 @@ class EighthReview(MainAdmission):
         self.write(maps=CLEAN_MAPS, anon={"7f00-7f10": 4})                    # una página de libc, copiada
         self.assertEqual(smbprobe.main_trust(100), [("rewritten", {"path": LIBC, "kb": "4"})])
         seen = []
-        with mock.patch.object(smbprobe, "only_breakpoints", lambda pid, rng, lo, size, off: seen.append(rng) or True):
+        with mock.patch.object(smbprobe, "only_breakpoints", lambda pid, rng, lo, size, off, odd=None: seen.append(rng) or True):
             self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": smbprobe._page_kb()})   # la de la sonda, en libauth
             self.assertEqual(smbprobe.main_trust(100), [])                     # solo su int3, en su sitio
         self.assertEqual(seen, ["7f20000-7f30000"])                            # rev-deteccion10 (5): se mira también
@@ -402,6 +402,23 @@ class EighthReview(MainAdmission):
         self.assertEqual(self.codes(), ["rewritten"])                          # sin ver su contenido, no entra
         self.write(maps=CLEAN_MAPS, anon={"7f30-7f40": 64})                    # memoria de datos: no es código
         self.assertEqual(self.codes(), [])
+
+    def test_b2_a_uprobe_in_the_middle_of_a_function_says_where_and_what_to_do(self):
+        """rev-deteccion2 (bajo 2): un uprobe registrado que no está al inicio de una función (bpftrace func+8, una
+        biblioteca sin símbolos): el aviso da su desplazamiento y qué hacer, no «código reescrito»."""
+        self.write(maps=CLEAN_MAPS, anon={"7f00-7f10": 4})
+
+        def mid(pid, rng, lo, size, off, odd=None):
+            odd.extend([0x1a2b8, 0x1a2c0])
+            return False
+        with mock.patch.object(smbprobe, "only_breakpoints", mid):
+            got = smbprobe.main_trust(100)
+        self.assertEqual(got, [("uprobe_mid", {"path": LIBC, "at": "0x1a2b8", "n": "2"})])
+        text = smbprobe.trust_text(*got[0])
+        self.assertIn("0x1a2b8", text)
+        self.assertIn("bpftrace", text)
+        self.assertIn("reinicia smbd", text)
+        self.assertTrue(smbprobe.blocking(got))                                # mientras, no cuenta
 
     def test_2_a_library_updated_on_disk_that_was_ok_keeps_counting(self):
         d = os.path.join(self.proc, "100", "map_files")

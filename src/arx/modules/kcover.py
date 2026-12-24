@@ -278,6 +278,7 @@ def shield_report(st: dict) -> dict:
                                                           "from memory", why=r.get("why") or "?")
     ver = st.get("shield_verified") or {}
     return {"missing": missing, "bad": list(ver.get("bad") or []), "canary": ver.get("canary"), "full": full,
+            "quiet": bool(ver.get("quiet")),
             "loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
             "degraded": {str(h): str(w) for h, w in (st.get("kcover_degraded") or {}).items()}}
 
@@ -288,6 +289,8 @@ def shield_parts(rep: dict) -> list[str]:
     parts += [tr("{h} loaded in a lesser variant (the kernel refused the full one) → {why}", h=h, why=str(w)[:120])
               for h, w in sorted((rep.get("degraded") or {}).items())]
     parts += [tr("link no longer its own: {h}", h=h) for h in rep["bad"]]
+    if rep.get("quiet"):
+        parts.append(tr("its programs do not answer when the gate checks them"))
     if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
     if set(rep["full"]) - {"scripts_full"}:
