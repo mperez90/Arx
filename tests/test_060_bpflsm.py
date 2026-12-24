@@ -325,6 +325,20 @@ class Wiring(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("lsm=lockdown,capability,yama,apparmor,landlock,bpf", why)   # 0.1.2 (O5): conserva landlock
 
+    def test_what_the_kernel_did_not_take_starts_with_its_reason(self):
+        log = b"0: (bf) r6 = r1\n1: (79) r7 = *(u64 *)(r6 +0)\nR7 invalid mem access 'scalar'\n" \
+              b"processed 2 insns (limit 1000000) max_states_per_insn 0 total_states 0\n\n"
+        e = bpflsm.verifier_error(PermissionError(13, "Permission denied"), log)
+        self.assertIsInstance(e, bpflsm.BpfError)
+        self.assertEqual((e.errno, e.strerror.split(" \u00b7 ")[0]), (13, "Permission denied: R7 invalid mem access 'scalar'"))
+        self.assertIn("r6 = r1", str(e))
+        self.assertEqual(e.log, log.decode().strip())
+        long = b"".join(b"%d: (b7) r0 = 0\n" % i for i in range(5000)) + b"BPF program is too large\n"
+        got = bpflsm.verifier_error(OSError(7, "Argument list too long"), long).strerror
+        self.assertTrue(got.startswith("Argument list too long: BPF program is too large \u00b7 "))
+        self.assertLess(len(got), 2100)
+        self.assertEqual(bpflsm.verifier_error(OSError(1, "Operation not permitted"), b"").strerror, "Operation not permitted")
+
     def test_protect_keeps_the_kernel_map_in_step(self):
         calls = []
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)

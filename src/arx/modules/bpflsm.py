@@ -27,6 +27,7 @@ import ctypes
 import errno
 import os
 import platform
+import re
 import struct
 import threading
 import time
@@ -470,7 +471,7 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: in
 
 # ── bpf(2) ───────────────────────────────────────────────────────────────────
 class BpfError(OSError):
-    pass
+    log = ""     # lo que dijo el verificador, entero
 
 
 _libc = None
@@ -595,6 +596,21 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
     return out
 
 
+_LOG_TAIL = re.compile(r"processed \d+ insns|verification time|stack depth|insns processed|max_states")
+
+
+def verifier_error(e: OSError, log: bytes, tail: int = 2000) -> BpfError:
+    """Por qué no aceptó el núcleo un programa: primero lo que dijo al final de su registro (el motivo) y después lo de
+    antes. Quien lo guarda recorta por el final, y el motivo queda siempre. El registro entero, en `log`."""
+    text = log.decode("ascii", "replace").strip()
+    lines = [ln for ln in text.split("\n") if ln.strip() and not _LOG_TAIL.match(ln.strip())]
+    said = f"{e.strerror}: {lines[-1].strip()}" if lines else f"{e.strerror}"
+    rest = "\n".join(lines[:-1])[-tail:]
+    out = BpfError(e.errno, f"{said} · {rest}" if rest else said)
+    out.log = text
+    return out
+
+
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
               prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
     """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
@@ -610,7 +626,7 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
     try:
         fd = _sys(BPF_PROG_LOAD, bytes(a))
     except BpfError as e:
-        raise BpfError(e.errno, f"{e.strerror}: {log.value.decode('ascii', 'replace')[-2000:]}") from None
+        raise verifier_error(e, log.value) from None
     return fd, log.value.decode("ascii", "replace")
 
 

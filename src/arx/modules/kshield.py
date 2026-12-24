@@ -2675,7 +2675,7 @@ def _raw_load(insns: bytes, name: bytes) -> int:
     try:
         return b._sys(b.BPF_PROG_LOAD, bytes(a))
     except b.BpfError as e:
-        raise b.BpfError(e.errno, f"{e.strerror}: {log.value.decode('ascii', 'replace')[-1500:]}") from None
+        raise b.verifier_error(e, log.value) from None
 
 
 def _raw_attach(prog_fd: int, tp: str) -> int:

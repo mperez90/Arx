@@ -53,6 +53,7 @@ test_0112_lim_kernel_root.Shield.test_a_setuid_run_from_a_thread_keeps_its_ident
 test_0112_lim_kernel_root.Shield.test_a_setuid_that_applies_moves_the_identity_at_commit  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_a_setuid_that_fails_after_the_hook_keeps_its_identity  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_a_valuable_tree_brakes_a_wiper  # corre en el trabajo root, en su VM con bpf en lsm=
+test_0112_lim_kernel_root.Shield.test_the_kernel_takes_every_program_of_the_tree_brake  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_agent_with_any_path_is_recognised  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_all_load  # corre en el trabajo root, en su VM con bpf en lsm=
 test_0112_lim_kernel_root.Shield.test_an_accepted_setuid_library_pair  # corre en el trabajo root, en su VM con bpf en lsm=
