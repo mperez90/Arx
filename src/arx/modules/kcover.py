@@ -504,19 +504,31 @@ UNSET_AUID = 4294967295
 LOGIN_WAIT_S = 600.0         # sin respuesta de systemd, cuánto espera el registro antes de avisar
 START_SLACK_S = (1.0, 95.0)  # el SERVICE_START de una unidad, respecto a su LOGIN: justo antes, o lo que tarda en estar
 _UNIT_PIDS = ("MainPID", "ExecMainPID", "ControlPID")
+USER_MANAGER = "(systemd)"   # el nombre del systemd-executor mientras abre la sesión de `user@UID.service`
 _OLD_AUID = re.compile(r" old-auid=(\d+) ")
-_USER_START = re.compile(r"^type=SERVICE_START msg=audit\((\d+\.\d+):\d+\): pid=1 uid=0 [^']*msg='unit=user@(\d+) ")
+_UNIT_START = re.compile(r"^type=SERVICE_START msg=audit\((\d+\.\d+):\d+\): pid=1 uid=0 [^']*msg='unit=(?:user@(\d+)|"
+                         r"(run-p\d+-i\d+)) ")
+RUN0_PAM = "systemd-run0"
 
 
-def user_starts(events) -> list[tuple[float, int]]:
-    """(hora, uid) de cada `user@UID.service` que arrancó, según el registro de auditd que escribe systemd. El pid de
-    quien lo escribe lo pone el núcleo: solo cuentan los de PID 1."""
-    out = []
+def unit_starts(events) -> list[tuple[float, int | str]]:
+    """(hora, uid) de cada `user@UID.service` que arrancó, y (hora, nombre) de cada unidad que pidió run0, según el registro
+    de auditd que escribe systemd. El pid de quien lo escribe lo pone el núcleo: solo cuentan los de PID 1."""
+    out: list[tuple[float, int | str]] = []
     for ev in events:
-        m = _USER_START.match(ev[0]) if ev else None
+        m = _UNIT_START.match(ev[0]) if ev else None
         if m:
-            out.append((float(m.group(1)), int(m.group(2))))
+            out.append((float(m.group(1)), int(m.group(2)) if m.group(2) else m.group(3)))
     return out
+
+
+def _take_start(starts: list, at: float | None, key=None, fits=None) -> tuple | None:
+    """El arranque de esa unidad a esa hora, que deja de valer para otro proceso: se quita de `starts`."""
+    for s in starts if at is not None else ():
+        if (s[1] == key if fits is None else fits(s[1])) and at - START_SLACK_S[0] <= s[0] <= at + START_SLACK_S[1]:
+            starts.remove(s)
+            return s
+    return None
 
 
 def _uid_of(user: str) -> int | None:
@@ -537,13 +549,16 @@ def _executor_file(exe: str) -> bool:
 
 
 def _opened_by_pid1(pid: int, ppid: int | None, old: int | None, new: int | None, at: float | None,
-                    starts: list) -> bool | None:
+                    starts: list, owed: list, comm: str = "") -> bool | dict | None:
     """¿Puso ese loginuid PID 1 al abrir la sesión de una unidad de ESA cuenta? Lo dice systemd: el proceso es el
     principal (o el de control) de `user@UID.service`, o de una unidad instalada con PAMName= cuyo User= es la cuenta. Si
-    ya terminó y systemd no lo recuerda, su registro del arranque de `user@UID.service` a esa hora (cada arranque vale
-    por un proceso: se quita de `starts`). No basta con ser hijo de PID 1 (lo es cualquier huérfano), ni cambiar uno que
-    ya estaba puesto. None: systemd no contestó."""
-    from arx.modules import procid, selfprotect
+    ya terminó y systemd no lo recuerda, su registro del arranque de `user@UID.service` a esa hora. Cada arranque vale por
+    un proceso, también por el que systemd reconoce: se quita de `starts`, y si aún no se ha leído queda en `owed`. No
+    basta con ser hijo de PID 1 (lo es cualquier huérfano), ni cambiar uno que ya estaba puesto. None: systemd no contestó.
+
+    La sesión que abre run0 no es una respuesta sino quién la pidió ({} si no se sabe): su unidad es transitoria, y lo que
+    pone en ella (`PAMName=`, `User=`) lo puede poner cualquiera que ya sea root."""
+    from arx.modules import kexec, procid, selfprotect
     if ppid != 1 or new in (None, UNSET_AUID) or old != UNSET_AUID:
         return False
     own = f"user@{new}.service"
@@ -559,15 +574,48 @@ def _opened_by_pid1(pid: int, ppid: int | None, old: int | None, new: int | None
             continue
         if pid not in {_int(d.get(k)) for k in _UNIT_PIDS}:
             continue
-        if unit == own or (d.get("PAMName") and d.get("Transient") != "yes" and _uid_of(d.get("User") or "") == new):
+        name = unit.removesuffix(".service")
+        if unit == own:
+            if _take_start(starts, at, new) is None:
+                owed.append((at, new))
+            return True
+        if d.get("Transient") == "yes":
+            if d.get("PAMName") == RUN0_PAM and _int(d.get("MainPID")) == pid and _uid_of(d.get("User") or "root") == new:
+                if _take_start(starts, at, name) is None:
+                    owed.append((at, name))
+                return kexec.requester_of(unit, None) or {}
+        elif d.get("PAMName") and _uid_of(d.get("User") or "") == new:
             return True
     if not alive:
-        hit = next((s for s in starts if s[1] == new and at is not None and
-                    at - START_SLACK_S[0] <= s[0] <= at + START_SLACK_S[1]), None)
-        if hit is not None:
-            starts.remove(hit)
+        def asked(name) -> bool:
+            who = kexec.requester_of(name, None) if isinstance(name, str) else None
+            return bool(who) and _uid_of(who.get("run0") or "") == new
+        if comm == USER_MANAGER and _take_start(starts, at, new):
             return True
+        hit = _take_start(starts, at, fits=asked)
+        if hit is not None:
+            return kexec.requester_of(hit[1], None) or {}
     return None if silent else False
+
+
+def _run0_finding(who: dict, pid: int, exe: str, old, new: int) -> dict:
+    """Una sesión abierta con run0: informativa si la pidió una cuenta que administra (o que aún no se sabe si administra); si
+    no, o sin saber quién fue, media como cualquier otro cambio de la sesión de inicio."""
+    from arx.modules import privwatch
+    lu = who.get("loginuid")
+    account, asker = privwatch._name(new) or str(new), privwatch._name(lu) or str(lu)
+    target = {"pid": pid, "exe": exe, "old_loginuid": old, "loginuid": new, "requested_by": lu}
+    if lu is not None and privwatch._is_admin(lu) is not False:
+        return {"kind": "run0_session", "sev": "info", "target": target, "fp_key": f"run0_session|{lu}|{new}",
+                "detail": tr("{who} opened a session of {account} with run0 (pid {pid})", who=asker, account=account, pid=pid),
+                "why": tr("run0 asks systemd for a session of another account; this records who asked for it")}
+    return {"kind": "self_tamper", "sev": "med", "target": target, "fp_key": f"self_tamper|loginuid|run0|{lu}|{new}",
+            "detail": tr("{who}, who does not administer, opened a session of {account} with run0 (pid {pid})", who=asker,
+                         account=account, pid=pid) if lu is not None else
+            tr("a session of {account} was opened as run0 does (pid {pid}), and it is not known who asked for it",
+               account=account, pid=pid),
+            "why": tr("the login session is how Arx tells an administrator from someone who is not; a service that sets its own "
+                      "is trying to pass for someone else")}
 
 
 def login_records(events=None, starts=None) -> list[dict]:
@@ -588,8 +636,11 @@ def login_records(events=None, starts=None) -> list[dict]:
     if events is None:
         waiting, _state["login_wait"] = _state.get("login_wait") or [], []
         events = sensors._audit_new("arx_login")
-        starts = (_state.get("login_starts") or []) + user_starts(sensors._audit_new("arx_units"))
+        starts = (_state.get("login_starts") or []) + unit_starts(sensors._audit_new("arx_units"))
     starts = list(starts or ())
+    # el arranque de lo que systemd reconoció antes de que se leyera su registro: ya valió por él
+    owed = [o for o in _state.get("login_owed") or [] if 0 <= now - o[2] < LOGIN_WAIT_S and not _take_start(starts, *o[:2])]
+    used: list = []
     answers = True               # si systemd no contesta a uno, los demás esperan sin preguntarle otra vez
     for ev, since in [*waiting, *((ev, now) for ev in events)]:
         line = ev[0] if ev else ""
@@ -614,9 +665,12 @@ def login_records(events=None, starts=None) -> list[dict]:
             continue   # un programa de inicio de sesión del sistema, como root (no uno con su nombre en /tmp)
         by_systemd = str(f.get("uid")) == "0" and _executor_file(exe)
         if by_systemd:
-            opened = _opened_by_pid1(pid, _int(sc.get("ppid")), old, new, _audit_time(ev), starts) if answers else None
+            opened = _opened_by_pid1(pid, _int(sc.get("ppid")), old, new, _audit_time(ev), starts, used, comm) \
+                if answers else None
             answers = opened is not None
-            if opened:
+            if isinstance(opened, dict):
+                out.append(_run0_finding(opened, pid, exe, old, new))
+            if opened or isinstance(opened, dict):
                 continue
             if opened is None and 0 <= now - since < LOGIN_WAIT_S:
                 _state.setdefault("login_wait", []).append((ev, since))
@@ -645,6 +699,7 @@ def login_records(events=None, starts=None) -> list[dict]:
                     "fp_key": f"self_tamper|loginuid|{exe or comm}|{new}"})
     # mientras alguno espere respuesta, los arranques que aún no valieron por nadie se guardan con él
     _state["login_starts"] = starts[-sensors.AUDIT_QUEUE_MAX:] if _state.get("login_wait") else []
+    _state["login_owed"] = (owed + [(at, key, now) for at, key in used])[-sensors.AUDIT_QUEUE_MAX:]
     return out
 
 

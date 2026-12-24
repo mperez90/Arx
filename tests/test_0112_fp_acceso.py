@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bpfgrant, bpflsm, kbrake, kcover, kguard, modguard, procid, selfprotect, sensors  # noqa: E402
+from arx.modules import bpfgrant, bpflsm, kbrake, kcover, kexec, kguard, modguard, privwatch, procid, selfprotect, sensors  # noqa: E402
 from test_0112_gaterelay import ByteVM  # noqa: E402
 
 NAMES = ("ids", "procs", "denied", "state", "loads", "seq", "asked", "marked", "nonadmins", "admins", "sessions", "slices")
@@ -328,6 +328,7 @@ class Attaching(unittest.TestCase):
 EXE = "/usr/lib/systemd/systemd-executor"
 PID = 999999941
 AT = 1797607201.580
+RUN0 = "run-p800-i41"
 
 
 def login(auid=BOB, old=4294967295, uid=0, pid=PID, serial=11):
@@ -335,9 +336,9 @@ def login(auid=BOB, old=4294967295, uid=0, pid=PID, serial=11):
             f"tty=(none) old-ses=4294967295 ses=3 res=1")
 
 
-def syscall(ppid=1, exe=EXE, pid=PID, serial=11):
+def syscall(ppid=1, exe=EXE, pid=PID, serial=11, comm="(systemd)"):
     return (f"type=SYSCALL msg=audit({AT:.3f}:{serial}): arch=c000003e syscall=1 success=yes exit=4 ppid={ppid} "
-            f"pid={pid} auid={BOB} uid=0 comm=\"(systemd)\" exe=\"{exe}\" key=(null)")
+            f"pid={pid} auid={BOB} uid=0 comm=\"{comm}\" exe=\"{exe}\" key=(null)")
 
 
 def started(uid=BOB, after=0.4, pid=1, serial=12):
@@ -348,10 +349,9 @@ def started(uid=BOB, after=0.4, pid=1, serial=12):
 
 class WhoSetsALoginuid(unittest.TestCase):
     def setUp(self):
-        kcover._state.pop("login_wait", None)
-        kcover._state.pop("login_starts", None)
-        self.addCleanup(kcover._state.pop, "login_wait", None)
-        self.addCleanup(kcover._state.pop, "login_starts", None)
+        for k in ("login_wait", "login_starts", "login_owed"):
+            kcover._state.pop(k, None)
+            self.addCleanup(kcover._state.pop, k, None)
         self.units = {}                      # unidad → lo que dice systemd
         self.asked = []
         self.cgroup, self.born, self.file, self.package = "", None, True, "intact"
@@ -374,7 +374,7 @@ class WhoSetsALoginuid(unittest.TestCase):
 
     def records(self, *records, starts=()):
         return [(f["sev"], f["target"]["loginuid"]) for f in
-                kcover.login_records([list(records)], kcover.user_starts([[s] for s in starts]))]
+                kcover.login_records([list(records)], kcover.unit_starts([[s] for s in starts]))]
 
     def test_the_main_process_of_the_accounts_systemd(self):
         self.alive()
@@ -450,6 +450,34 @@ class WhoSetsALoginuid(unittest.TestCase):
         self.assertEqual([f["target"]["pid"] for f in kcover.login_records(two, [(AT + 0.4, BOB)])], [PID + 1])
         self.assertEqual(kcover.login_records(two, [(AT + 0.4, BOB), (AT + 0.6, BOB)]), [])
 
+    def test_the_start_of_the_one_systemd_recognises_is_its_own(self):
+        """También si su registro se lee después que el proceso: no queda para otro de la misma cuenta que ya terminó."""
+        self.units[f"user@{BOB}.service"] = {"MainPID": str(PID)}
+        self.cgroup = f"0::/user.slice/user-{BOB}.slice/user@{BOB}.service/init.scope\n"
+        first, other = [login(), syscall()], [login(pid=PID + 1, serial=13), syscall(pid=PID + 1, serial=13)]
+        clock, queue = [5000.0], {}
+        with mock.patch.object(procid, "started_at", lambda pid: AT - 0.1 if pid == PID else None), \
+                mock.patch.object(sensors, "_audit_new", lambda key: queue.pop(key, [])), \
+                mock.patch.object(kcover.time, "monotonic", lambda: clock[0]):
+            for name, rounds, told in (
+                    ("a la vez", [([first, other], [[started()]])], [PID + 1]),
+                    ("después", [([first], []), ([other], [[started()]])], [PID + 1]),
+                    ("cada uno el suyo", [([first], []), ([other], [[started()], [started(after=0.6)]])], []),
+                    ("el de otra cuenta", [([first], []), ([other], [[started(uid=ADMIN)], [started()]])], [PID + 1])):
+                with self.subTest(name):
+                    kcover._state["login_owed"] = []
+                    got = []
+                    for logins, units in rounds:
+                        queue.update(arx_login=logins, arx_units=units)
+                        got += kcover.login_records()
+                    self.assertEqual([f["target"]["pid"] for f in got], told)
+            queue.update(arx_login=[first], arx_units=[])
+            kcover.login_records()
+            self.assertEqual(kcover._state["login_owed"], [(AT, BOB, clock[0])])
+            clock[0] += kcover.LOGIN_WAIT_S                       # no llegó nunca: deja de esperarse
+            kcover.login_records()
+            self.assertEqual(kcover._state["login_owed"], [])
+
     def test_a_number_that_went_to_another_process_counts_as_ended(self):
         self.alive("nginx.service", "system.slice")
         self.born = AT + 40
@@ -504,12 +532,158 @@ class WhoSetsALoginuid(unittest.TestCase):
             sensors._audit_poll()
             with open(log, "a", encoding="utf-8", newline="\n") as f:
                 f.write("\n".join([login(), syscall(), started(), started(pid=812, serial=15),
-                                   started().replace("user@1001", "cron"),
+                                   started().replace("user@1001", "cron"), started().replace("user@1001", RUN0),
                                    "type=SYSCALL msg=audit(1797607299.000:16): pid=1 exe=\"/bin/true\""]) + "\n")
             sensors._audit_poll()
-            self.assertEqual(sensors._audit_pending["arx_units"], [[started()]])     # solo eso ocupa sitio en la cola
+            self.assertEqual(sensors._audit_pending["arx_units"], [[started()], [started().replace("user@1001", RUN0)]])
             self.assertEqual(kcover.login_records(), [])
             self.assertNotIn("arx_units", sensors._audit_pending)
+
+
+class WhoAsksWithRun0(WhoSetsALoginuid):
+    """run0 le pide a systemd una sesión de otra cuenta: se dice quién la pidió."""
+    UNIT = f"{RUN0}.service"
+
+    def setUp(self):
+        super().setUp()
+        kexec._runs.clear()
+        self.addCleanup(kexec._runs.clear)
+        self.admins = {ADMIN: True, BOB: False}
+        for name, value in (("_is_admin", lambda uid: self.admins.get(uid)), ("_name", lambda uid: {ADMIN: "ana", BOB: "bob"}.get(uid))):
+            p = mock.patch.object(privwatch, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.ran()
+
+    def ran(self, loginuid=ADMIN, account="1001", pid=800, ino=41, **k):
+        kexec._runs.append({"at": AT - 30, "pid": pid, "unit": None, "uid": ADMIN, "ino": ino, "loginuid": loginuid, "cgroup": "",
+                            "run0": account, **k})
+
+    def session(self, **change):
+        self.alive(self.UNIT, "system.slice")
+        self.units[self.UNIT] = {"MainPID": str(PID), "PAMName": "systemd-run0", "User": "1001", "Transient": "yes", **change}
+
+    def said(self, *starts, comm="(sh)"):
+        kcover._state["login_owed"] = []
+        return [(f["kind"], f["sev"], f["target"].get("requested_by"), f["detail"]) for f in
+                kcover.login_records([[login(), syscall(comm=comm)]], kcover.unit_starts([[s] for s in starts]))]
+
+    def test_it_is_recorded_with_who_asked(self):
+        self.session()
+        want = [("run0_session", "info", ADMIN, f"ana abrió una sesión de bob con run0 (pid {PID})")]
+        self.assertEqual(self.said(), want)
+        self.admins.clear()                                                   # aún no se sabe quién administra
+        self.assertEqual(self.said(), want)
+
+    def test_without_an_administrator_behind_it_is_told(self):
+        self.session()
+        self.admins[ADMIN] = False
+        self.assertEqual(self.said(), [("self_tamper", "med", ADMIN, f"ana, que no administra, abrió una sesión de bob con run0 (pid {PID})")])
+        kexec._runs.clear()
+        self.ran(loginuid=None)                                               # lo lanzó un servicio
+        unknown = [("self_tamper", "med", None, f"se abrió una sesión de bob como lo hace run0 (pid {PID}), y no se sabe quién la pidió")]
+        self.assertEqual(self.said(), unknown)
+        kexec._runs.clear()
+        self.assertEqual(self.said(), unknown)
+        self.ran(ino=42)                                                      # otro proceso que tuvo ese número
+        self.assertEqual(self.said(), unknown)
+
+    def test_what_systemd_says_of_that_unit_has_to_fit(self):
+        for change in ({"PAMName": "login"}, {"PAMName": ""}, {"User": str(ADMIN)}, {"User": ""}, {"MainPID": "7"},
+                       {"MainPID": "7", "ControlPID": str(PID)}, {"MainPID": "0", "ExecMainPID": str(PID)}):
+            with self.subTest(change=change):
+                self.session(**change)
+                (kind, sev, who, detail), = self.said()
+                self.assertEqual((kind, sev, who), ("self_tamper", "med", None))
+                self.assertIn("systemd no lo lanzó", detail)
+
+    def test_a_session_of_root(self):
+        self.session(User="")
+        got = kcover.login_records([[login(auid=0), syscall(comm="(sh)")]], [])
+        self.assertEqual([(f["kind"], f["target"]["requested_by"]) for f in got], [("run0_session", ADMIN)])
+
+    def test_one_that_already_ended(self):
+        start = started().replace("user@1001", RUN0)
+        self.assertEqual([x[:3] for x in self.said(start)], [("run0_session", "info", ADMIN)])
+        told = [("self_tamper", "med", None)]
+        for other in (started().replace("user@1001", "run-p800-i42"), started(after=300).replace("user@1001", RUN0),
+                      started(pid=812).replace("user@1001", RUN0), started()):
+            with self.subTest(other=other):
+                self.assertEqual([x[:3] for x in self.said(other)], told)
+        kexec._runs.clear()
+        self.assertEqual([x[:3] for x in self.said(start)], told)
+        for account in ("1000", "root", None):                               # pidió la sesión de otra cuenta
+            self.ran(account=account)
+            self.assertEqual([x[:3] for x in self.said(start)], told, account)
+        kexec._runs[-1].pop("run0")                                          # systemd-run, sin ser run0
+        self.assertEqual([x[:3] for x in self.said(start)], told)
+
+    def test_each_start_stands_for_one_of_them(self):
+        start = (AT + 0.4, RUN0)
+        two = [[login(), syscall(comm="(sh)")], [login(pid=PID + 1, serial=13), syscall(pid=PID + 1, serial=13, comm="(sh)")]]
+        self.assertEqual([f["kind"] for f in kcover.login_records(two, [start])], ["run0_session", "self_tamper"])
+        self.session()
+        with mock.patch.object(procid, "started_at", lambda pid: AT - 0.1 if pid == PID else None):
+            self.assertEqual([f["kind"] for f in kcover.login_records(two, [start])], ["run0_session", "self_tamper"])
+            self.assertEqual(kcover._state["login_owed"], [])
+            kcover.login_records(two[:1], [])
+            self.assertEqual([o[:2] for o in kcover._state["login_owed"]], [(AT, RUN0)])
+
+    def test_the_first_session_of_the_account_starts_its_systemd_too(self):
+        """La sesión de run0 y el `user@UID.service` que trae consigo, ya terminados los dos: cada uno con su arranque."""
+        both = [[login(), syscall(comm="(sh)")], [login(pid=PID + 1, serial=13), syscall(pid=PID + 1, serial=13)]]
+        starts = [(AT + 0.3, BOB), (AT + 0.4, RUN0)]
+        for events in (both, both[::-1]):
+            self.assertEqual([(f["kind"], f["target"]["pid"]) for f in kcover.login_records(events, list(starts))],
+                             [("run0_session", PID)])
+
+
+class WhoAskedForAUnit(unittest.TestCase):
+    def setUp(self):
+        self.proc = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.proc, True)
+        kexec._runs.clear()
+        self.addCleanup(kexec._runs.clear)
+
+    def note(self, *argv, pid=800, ino=41, loginuid="1000"):
+        os.makedirs(f"{self.proc}/{pid}", exist_ok=True)
+        for name, text in (("cmdline", "\0".join(argv) + "\0"), ("loginuid", loginuid), ("cgroup", "0::/a.scope\n")):
+            with open(f"{self.proc}/{pid}/{name}", "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        with mock.patch.object(kexec, "_pidfd_inode", lambda pid: ino):
+            kexec._note_run(pid, self.proc, 100.0)
+        return kexec._runs[-1]
+
+    def test_the_account_run0_asks_for(self):
+        for argv, unit, account in (
+                (("run0",), None, "root"), (("/usr/bin/run0", "-u", "bob", "id"), None, "bob"), (("run0", "-ubob", "id"), None, "bob"),
+                (("run0", "--user=bob"), None, "bob"), (("run0", "--user", "bob", "--unit=x"), "x", "bob"),
+                (("run0", "--unit", "x", "-D", "-u", "id"), "x", "root"),        # `-u` es el directorio de -D
+                (("run0", "ps", "-u", "bob"), None, "root"),                     # y aquí, de la orden
+                (("run0", "-u", "ana", "-u", "bob"), None, "bob"), (("run0", "--nose", "-u", "bob"), None, None)):
+            with self.subTest(argv=argv):
+                r = self.note(*argv)
+                self.assertEqual((r["unit"], r["run0"], r["ino"], r["loginuid"]), (unit, account, 41, 1000))
+        r = self.note("systemd-run", "-u", "x", "id")
+        self.assertEqual((r["unit"], "run0" in r), ("x", False))
+
+    def test_the_name_of_the_unit_says_which_process_asked(self):
+        self.note("run0", "id", pid=800)
+        self.note("run0", "id", pid=801, ino=None)
+        for unit, pid in (("run-p800-i41.service", 800), ("run-p800-i41", 800), ("run-p801-i7.service", 801),
+                          ("run-p800-i42.service", None), ("run-p802-i41.service", None)):
+            with self.subTest(unit=unit):
+                self.assertEqual((kexec.requester_of(unit, 100.5) or {}).get("pid"), pid)
+        self.note("systemd-run", "--unit=run-p800-i41", "id", pid=803)       # quien la nombró a mano es quien la pidió
+        self.assertEqual(kexec.requester_of("run-p800-i41.service", None)["pid"], 803)
+
+    def test_the_number_of_a_process(self):
+        if not hasattr(os, "pidfd_open"):
+            self.assertIsNone(kexec._pidfd_inode(os.getpid()))
+            return
+        self.assertEqual(kexec._pidfd_inode(os.getpid()), kexec._pidfd_inode(os.getpid()))
+        self.assertIsNotNone(kexec._pidfd_inode(os.getpid()))
+        self.assertIsNone(kexec._pidfd_inode(2 ** 22 + 5))
 
 
 class WhatTheMapHolds(unittest.TestCase):

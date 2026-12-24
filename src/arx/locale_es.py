@@ -8207,6 +8207,18 @@ ES = {
         "{exe} (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new}, y no es un programa de inicio de sesión",
     "{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and systemd did not start it for a session of that account":
         "{exe} (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new}, y systemd no lo lanzó para una sesión de esa cuenta",
+    "{who} opened a session of {account} with run0 (pid {pid})":
+        "{who} abrió una sesión de {account} con run0 (pid {pid})",
+    "{who}, who does not administer, opened a session of {account} with run0 (pid {pid})":
+        "{who}, que no administra, abrió una sesión de {account} con run0 (pid {pid})",
+    "a session of {account} was opened as run0 does (pid {pid}), and it is not known who asked for it":
+        "se abrió una sesión de {account} como lo hace run0 (pid {pid}), y no se sabe quién la pidió",
+    "run0 asks systemd for a session of another account; this records who asked for it":
+        "run0 pide a systemd una sesión de otra cuenta; esto deja apuntado quién la pidió",
+    "log who asked for it":
+        "apuntar quién la pidió",
+    "run0 is systemd's own way to open a session of another account, like sudo":
+        "run0 es la forma de systemd de abrir una sesión de otra cuenta, como sudo",
     "the login session is how Arx tells an administrator from someone who is not; a service that sets its own is trying to pass for someone else":
         "la sesión de inicio es como Arx distingue a quien administra de quien no; un servicio que se pone la suya intenta hacerse pasar por otro",
     "loaded without the login session (only records): {e}":
