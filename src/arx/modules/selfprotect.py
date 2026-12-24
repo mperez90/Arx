@@ -1007,7 +1007,19 @@ def cg_kind() -> str | None:
             return "ns" if os.stat("/proc/1/ns/cgroup").st_ino == mine else "private"
         except OSError:
             return "private"
-    return "v1" if sys.platform.startswith("linux") and cgroupfs.cgroup2_options() is None else None
+    # rev-cgvista3 (revisión, C2): «v1» solo si cgroup2 no se ha montado nunca en este arranque (el núcleo enseña la
+    # línea «0::» de /proc/<pid>/cgroup desde que alguien lo monta, y ya no la quita): desmontado después, no aplica
+    return "v1" if sys.platform.startswith("linux") and cgroupfs.cgroup2_options() is None and not _cg2_ever() \
+        else None
+
+
+def _cg2_ever(path: str = "/proc/self/cgroup") -> bool:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 16)
+    except OSError:
+        return False
+    return any(line.startswith(b"0::") for line in raw.split(b"\n"))
 
 
 def _open_cg_root():
@@ -1033,7 +1045,9 @@ def _cg_root():
         better, _why = _open_cg_root()
         _cgroot["at"] = now
         if better is not None and better.how in OWN_MOUNT:
-            r.close()
+            # rev-cgvista3 (revisión, menor): la de antes no se cierra aquí (otro hilo puede estar resolviendo desde ella
+            # y su número se reutilizaría): se retira y queda abierta
+            _cgroot.setdefault("retired", []).append(r)
             _cgroot.update(root=better, why=None)
             return better
         if better is not None:
@@ -2191,13 +2205,24 @@ def cg_mounts_watch(who: str, pid: int | None = None, now: float | None = None) 
     st["at"] = now
     info = f"/proc/{int(pid) if pid else 'self'}/mountinfo"
     cur = cgroupfs.cgroup2_mounts(info)
-    if not cur:
-        return []
+    if cur is None:
+        return []   # no se pudo leer (no es «no hay ninguno»)
     if st["base"] is None:
-        st["base"] = dict(cur)
+        # rev-cgvista3 (revisión, C3): en el espacio de pid 1, fuera de un contenedor, de escritura siempre: uno de
+        # solo lectura ya en la primera mirada no es «así estaba»
+        st["rw"] = who == "pid1" and _host_pid1()
+        st["base"] = {m: (False if st["rw"] else ro) for m, ro in cur.items()}
     out = []
+    for mount in sorted(m for m, was_ro in st["base"].items() if not was_ro and m not in cur):
+        # rev-cgvista3 (revisión, C2): uno de escritura que ya no está (desmontado), una vez por episodio
+        if not st["told"].get(("gone", mount)):
+            st["told"][("gone", mount)] = True
+            out.append({"at": time.time(), "action": "self_cgroup_mount", "who": who, "mount": mount, "gone": True,
+                        "restored": False})
+    for mount in cur:
+        st["told"].pop(("gone", mount), None)
     for mount, ro in sorted(cur.items()):
-        st["base"].setdefault(mount, ro)   # uno nuevo: como llega
+        st["base"].setdefault(mount, False if st.get("rw") else ro)   # uno nuevo: como llega (en pid 1, de escritura)
         if not ro:
             st["base"][mount] = False
             st["told"].pop(mount, None)
@@ -2206,7 +2231,7 @@ def cg_mounts_watch(who: str, pid: int | None = None, now: float | None = None) 
             continue   # de solo lectura desde el principio (un contenedor), o ya dicho
         try:
             cgroupfs.make_writable(mount, pid)
-            ok = cgroupfs.cgroup2_mounts(info).get(mount) is False
+            ok = (cgroupfs.cgroup2_mounts(info) or {}).get(mount) is False
             why = None if ok else "still read-only"
         except OSError as e:
             ok, why = False, e.strerror or str(e)
@@ -2214,6 +2239,15 @@ def cg_mounts_watch(who: str, pid: int | None = None, now: float | None = None) 
         out.append({"at": time.time(), "action": "self_cgroup_mount", "who": who, "mount": mount, "restored": ok,
                     **({"why": why} if why else {})})
     return out
+
+
+CONTAINER_MARKS = ("/.dockerenv", "/run/.containerenv", "/run/systemd/container")
+
+
+def _host_pid1() -> bool:
+    """¿pid 1 es el systemd de la máquina (no el de un contenedor)? Espacio de cgroups inicial y sin las marcas de un
+    contenedor."""
+    return cg_kind() is None and not any(os.path.exists(p) for p in CONTAINER_MARKS)
 
 
 def cg_mount_findings() -> list[dict]:
@@ -4243,14 +4277,16 @@ class Keeper:
         if st.get("opts") is None:
             st["opts"] = list(cgroupfs._restored[0]["was"]) if cgroupfs._restored else cur
         elif cur is not None and set(cur) != set(st["opts"]):
+            # rev-cgvista3 (revisión, C1): repuestas, la próxima vez que cambien es otro cambio y se repone otra vez;
+            # lo que no se pudo reponer se dice una vez por lo que se encontró
             if st.get("optstold") != tuple(sorted(cur)):
-                st["optstold"] = tuple(sorted(cur))
                 try:   # se reponen y se vuelve a mirar: «repuestas» solo si quedaron
                     again = cgroupfs.restore_options(st["opts"])
                     ok = again is not None and set(again) == set(st["opts"])
                     why = None if ok else "still " + (",".join(sorted(again or [])) or "—")
                 except OSError as e:
                     ok, why = False, e.strerror or str(e)
+                st["optstold"] = None if ok else tuple(sorted(cur))
                 events.append({"at": time.time(), "action": "self_cgroup_options", "later": True,
                                "was": sorted(st["opts"]), "found": sorted(cur), "restored": ok,
                                **({"why": why} if why else {})})
@@ -11509,6 +11545,16 @@ def findings(events: list[dict]) -> list[dict]:
             whom = {"pid1": tr("of systemd (PID 1)"), "gate": tr("of Arx's gate"),
                     "guardian": tr("of Arx's guardian")}.get(e.get("who"), e.get("who") or "?")
             mount = e.get("mount") or "?"
+            if e.get("gone"):   # rev-cgvista3 (revisión, C2)
+                out.append({"sev": "crit", "kind": "self_tamper",
+                            "detail": tr("the cgroup tree at {mount}, in the mount namespace {whom}, was unmounted: "
+                                         "systemd and Arx lose the services' cgroups there until it is back",
+                                         mount=mount, whom=whom),
+                            "why": tr("nothing legitimate unmounts it while the system runs; restarting the server "
+                                      "mounts it again. Look at:  findmnt -t cgroup2 -o TARGET,OPTIONS -N {pid}",
+                                      pid=CG_WHO.get(e.get("who"), "<pid>")),
+                            "fp_key": f"self_tamper|cggone|{e.get('who')}|{mount}"})
+                continue
             out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
                         "detail": (tr("the cgroup tree at {mount}, in the mount namespace {whom}, became read-only: "
                                       "Arx made it writable again", mount=mount, whom=whom) if e.get("restored") else

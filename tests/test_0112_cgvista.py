@@ -493,7 +493,8 @@ class TheRootIsOpenedAgain(unittest.TestCase):
             t[0] += 2
             second = selfprotect._cg_root()
         self.assertEqual(second.how, "open_tree")
-        first.close.assert_called()
+        first.close.assert_not_called()            # retirada, no cerrada: otro hilo puede estar usándola
+        self.assertIn(first, selfprotect._cgroot.get("retired") or [])
 
     def test_not_with_its_own_mount(self):
         t = [100.0]
@@ -522,8 +523,13 @@ class TheRootIsOpenedAgain(unittest.TestCase):
         with ns(4026532111):
             self.assertEqual(selfprotect.cg_kind(), "ns")
         with ns(selfprotect.INIT_CGROUP_NS), mock.patch.object(selfprotect.sys, "platform", "linux"), \
-                mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: None):
+                mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: None), \
+                mock.patch.object(selfprotect, "_cg2_ever", lambda path="/proc/self/cgroup": False):
             self.assertEqual(selfprotect.cg_kind(), "v1")
+        with ns(selfprotect.INIT_CGROUP_NS), mock.patch.object(selfprotect.sys, "platform", "linux"), \
+                mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: None), \
+                mock.patch.object(selfprotect, "_cg2_ever", lambda path="/proc/self/cgroup": True):
+            self.assertIsNone(selfprotect.cg_kind(), "cgroup2 montado antes en este arranque y quitado: no es v1")
         with ns(selfprotect.INIT_CGROUP_NS), mock.patch.object(selfprotect.sys, "platform", "linux"), \
                 mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: ["nsdelegate"]):
             self.assertIsNone(selfprotect.cg_kind())

@@ -10,6 +10,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import errno  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -98,7 +99,8 @@ class TheMountsOfCgroup2(unittest.TestCase):
         self.assertEqual(cgroupfs.cgroup2_mounts(info), {"/sys/fs/cgroup": True,
                                                          "/sys/fs/cgroup/system.slice": True,
                                                          "/srv/con espacio": True})
-        self.assertEqual(cgroupfs.cgroup2_mounts(os.path.join(self.d, "no")), {})
+        self.assertIsNone(cgroupfs.cgroup2_mounts(os.path.join(self.d, "no")), "no se pudo leer no es «ninguno»")
+        self.assertEqual(cgroupfs.cgroup2_mounts(_info(self.d, "vacio", ["25 1 0:23 / /sys rw - sysfs sysfs rw\n"])), {})
 
     def test_the_device_of_the_superblock(self):
         info = _info(self.d, "mi", ["30 25 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"])
@@ -216,6 +218,22 @@ class AWritableMountOfItsOwn(unittest.TestCase):
         self.assertEqual(struct.unpack("<QQQQ", ms[3].raw)[1], cgroupfs.MOUNT_ATTR_RDONLY)
         self.assertEqual(os.fstat(cgroupfs._own_rw["fd"]).st_ino, os.stat(self.d).st_ino)
 
+    def test_a_kernel_without_mount_setattr(self):
+        """Núcleo 5.2 a 5.11: sin mount_setattr, el clon vale si ya es de escritura; de solo lectura, no."""
+        def sc(nr, *args):
+            self.calls.append((nr, args))
+            if nr == cgroupfs.SYS_OPEN_TREE:
+                return os.open(self.d, os.O_RDONLY)
+            raise OSError(errno.ENOSYS, "Function not implemented")
+        with mock.patch.object(cgroupfs, "_syscall", sc), \
+                mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC):
+            self.assertIsNotNone(cgroupfs.writable_root())
+        self.reset()
+        ro = mock.Mock(f_flag=os.ST_RDONLY)
+        with mock.patch.object(cgroupfs, "_syscall", sc), mock.patch.object(cgroupfs.os, "fstatvfs", lambda fd: ro), \
+                mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC):
+            self.assertIsNone(cgroupfs.writable_root())
+
     def test_never_by_mounting_cgroup2(self):
         with self.sc(open_tree=False), mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC):
             self.assertIsNone(cgroupfs.writable_root())
@@ -265,6 +283,9 @@ class TheMountsAreWatched(unittest.TestCase):
         selfprotect._cgmounts.clear()
         self.addCleanup(selfprotect._cgmounts.clear)
         self.made = []
+        p = mock.patch.object(selfprotect, "_host_pid1", lambda: False)   # como en un contenedor; el host, aparte
+        p.start()
+        self.addCleanup(p.stop)
 
     def watch(self, views, fail=False, rounds=None, who="pid1", pid=1):
         it = iter(views)
@@ -318,6 +339,37 @@ class TheMountsAreWatched(unittest.TestCase):
         selfprotect._cgmounts.clear()
         ev = self.watch([rw, ro, ro, rw, ro, ro], fail=True)   # no se pudo; alguien lo deja bien; y otra vez
         self.assertEqual(len(ev), 2)
+
+    def test_pid_1_of_the_host_is_always_writable(self):
+        """rev-cgvista3 (revisión, C3): fuera de un contenedor, el de pid 1 de solo lectura ya en la primera mirada no
+        es «así estaba»; tampoco uno nuevo. En otro espacio, sí."""
+        ro, rw = {"/sys/fs/cgroup": True}, {"/sys/fs/cgroup": False}
+        with mock.patch.object(selfprotect, "_host_pid1", lambda: True):
+            ev = self.watch([ro, rw])
+            self.assertEqual([(e["mount"], e["restored"]) for e in ev], [("/sys/fs/cgroup", True)])
+            selfprotect._cgmounts.clear()
+            ev = self.watch([rw, {**rw, "/x": True}, {**rw, "/x": False}])
+            self.assertEqual([e["mount"] for e in ev], ["/x"])
+            selfprotect._cgmounts.clear()
+            self.made.clear()
+            self.assertEqual(self.watch([ro, ro], who="guardian", pid=None), [])
+
+    def test_one_that_is_gone_is_said(self):
+        """rev-cgvista3 (revisión, C2): uno de escritura que ya no está (desmontado), en crítico, una vez por episodio;
+        también si queda otro cgroup2 en otro sitio."""
+        rw = {"/sys/fs/cgroup": False}
+        for gone in ({}, {"/run/otro": False}):
+            selfprotect._cgmounts.clear()
+            ev = [e for e in self.watch([rw, gone, gone, rw, gone]) if e["mount"] == "/sys/fs/cgroup"]
+            self.assertEqual([(e["mount"], e.get("gone")) for e in ev], [("/sys/fs/cgroup", True)] * 2, gone)
+        f = selfprotect.findings(ev[:1])[0]
+        self.assertEqual((f["sev"], f["fp_key"]), ("crit", "self_tamper|cggone|pid1|/sys/fs/cgroup"))
+        self.assertIn("se desmontó", f["detail"])
+
+    def test_unreadable_is_not_none(self):
+        with mock.patch.object(cgroupfs, "cgroup2_mounts", lambda path: None):
+            self.assertEqual(selfprotect.cg_mounts_watch("pid1", 1, now=0.0), [])
+        self.assertIsNone(selfprotect._cgmounts["pid1"]["base"])
 
     def test_read_only_from_the_start_is_left_alone(self):
         """Un contenedor sin privilegios tiene /sys/fs/cgroup de solo lectura: así se queda."""
@@ -418,9 +470,11 @@ class TheGateWatches(unittest.TestCase):
 
     def test_the_options_are_put_back(self):
         start = ["nsdelegate", "memory_recursiveprot"]
-        ev, put = self.run_gate([start, start, [], []])
+        ev, put = self.run_gate([start, start, [], start])
         self.assertEqual(put, [start])
         self.assertEqual(len(ev), 1, "una vez por cambio")
+        ev, put = self.run_gate([start, [], [], []])
+        self.assertEqual(len(put), 3, "repuestas y otra vez cambiadas: otro cambio, se reponen otra vez (C1)")
         self.assertEqual((ev[0]["was"], ev[0]["found"], ev[0]["restored"]), (sorted(start), [], True))
         f = selfprotect.findings(ev)[0]
         self.assertEqual(f["sev"], "high")
@@ -433,7 +487,8 @@ class TheGateWatches(unittest.TestCase):
         ev, _put = self.run_gate([start, []], again=[])
         self.assertEqual((ev[0]["restored"], ev[0]["why"]), (False, "still —"))
         self.assertEqual(selfprotect.findings(ev)[0]["sev"], "crit")
-        ev, _put = self.run_gate([start, []], fail=True)
+        ev, _put = self.run_gate([start, [], [], []], fail=True)
+        self.assertEqual(len(ev), 1, "lo que no se pudo reponer, una vez por lo que se encontró")
         self.assertEqual(ev[0]["why"], "Operation not permitted")
         self.assertIn("no pudo reponerlas: Operation not permitted", selfprotect.findings(ev)[0]["detail"])
 

@@ -11324,6 +11324,14 @@ ES = {
     "TARGET,OPTIONS -N {pid}":
         "por ahí lleva systemd los cgroups de los servicios, y por ahí contiene Arx. Mira:  findmnt -t cgroup2 -o "
         "TARGET,OPTIONS -N {pid}",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, was unmounted: systemd and Arx lose the services' "
+    "cgroups there until it is back":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, se desmontó: systemd y Arx pierden ahí los "
+        "cgroups de los servicios hasta que vuelva",
+    "nothing legitimate unmounts it while the system runs; restarting the server mounts it again. Look at:  findmnt -t "
+    "cgroup2 -o TARGET,OPTIONS -N {pid}":
+        "nada legítimo lo desmonta con el sistema en marcha; reiniciar el servidor lo vuelve a montar. Mira:  findmnt -t "
+        "cgroup2 -o TARGET,OPTIONS -N {pid}",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
     "it stays out of it until the next reboot":
         "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "

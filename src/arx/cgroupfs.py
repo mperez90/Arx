@@ -149,16 +149,16 @@ def cgroup2_dev(paths=None) -> int | None:
     return None if major is None else (major << 20) | minor
 
 
-def cgroup2_mounts(path: str) -> dict[str, bool]:
+def cgroup2_mounts(path: str) -> dict[str, bool] | None:
     """rev-cgvista3 (3b): los montajes de cgroup2 de un mountinfo (el de un proceso: su espacio de montajes), punto de
     montaje → ¿de solo lectura? (las banderas de ESE montaje, no las del superbloque). Con varios en el mismo punto,
-    el de encima (el último). {} si no se puede leer."""
+    el de encima (el último). {} si no hay ninguno; None si no se puede leer."""
     out: dict[str, bool] = {}
     try:
         with open(path, "rb") as f:
             raw = f.read(1 << 22)
     except OSError:
-        return out
+        return None
     for line in raw.decode("utf-8", "replace").split("\n"):
         left, sep, right = line.partition(" - ")
         parts, lparts = right.split(" "), left.split(" ")
@@ -257,7 +257,12 @@ def writable_root(path: str = "/sys/fs/cgroup") -> str | None:
         mfd = _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(path.encode()),
                        ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC))
         try:
-            _attr_clr(mfd, "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY)
+            try:
+                _attr_clr(mfd, "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY)
+            except OSError as e:
+                # núcleo 5.2 a 5.11: sin mount_setattr; el clon vale si ya es de escritura
+                if e.errno != errno.ENOSYS or os.fstatvfs(mfd).f_flag & os.ST_RDONLY:
+                    raise
             fd = os.open(".", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir_fd=mfd)
         finally:
             os.close(mfd)
