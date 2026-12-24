@@ -687,6 +687,33 @@ class TheName(unittest.TestCase):
         peerid._open.add(twin)
         self.assertFalse(self.named(g, c))
 
+    def test_its_true_connection_closed_while_counting_leaves_no_twin_alone(self):
+        """El gate cierra la conexión de verdad de ese socket mientras se espera a la cola: ya no cuenta, y un doble con
+        el mismo nombre quedaría como único; su extremo, mirado otra vez después de contar, ya está cerrado: no."""
+        c, g = self.pair()
+        self.assertTrue(self.named(g, c))
+        twin_c, twin_g = self.pair()
+
+        class Twin:
+            def fileno(self):
+                return 98
+
+            def getpeername(self):
+                return c.getsockname()
+        real = peerid._queue_empty
+
+        def closing(srv):
+            g.close()                               # la de verdad se cierra justo antes de contar
+            return real(srv)
+        twin = Twin()                               # la conexión que se comprueba: su par se llama como `c`
+        name_of = peerid._peer_name
+        with mock.patch.object(peerid, "_queue_empty", closing), \
+                mock.patch.object(peerid, "_peer_name", lambda x: peerid._raw(c.getsockname()) if x is twin else
+                                  name_of(x)):
+            self.assertFalse(peerid._named_peer(twin, c.fileno(), self.srv.getsockname(), socket.SOCK_STREAM,
+                                                self.srv))
+        _ = twin_c, twin_g
+
     def test_with_something_waiting_to_be_accepted_it_waits_and_then_no(self):
         c, g = self.pair()
         self.pair(accept=False)                     # en la cola: no está entre las apuntadas

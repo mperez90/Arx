@@ -575,7 +575,8 @@ def _named_peer(conn: socket.socket, d: int, me, kind: int, srv) -> bool:
             return False
         with _open_lock:
             others = [c for c in list(_open) if c is not conn]
-        return not any(_peer_name(c) == name for c in others)
+        # su extremo, abierto también DESPUÉS de contar: lo estuvo durante el recuento, y entonces estaba en la cuenta
+        return not any(_peer_name(c) == name for c in others) and _end_open(s)
     finally:
         s.close()
 
