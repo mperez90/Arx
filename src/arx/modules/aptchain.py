@@ -42,7 +42,6 @@ import zlib
 from arx import config, openpgp
 from arx.modules import statsig
 from arx.textio import textlines
-from arx.modules import treeops
 
 LISTS = "/var/lib/apt/lists"
 CACHE = "/var/cache/apt/archives"

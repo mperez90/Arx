@@ -20,7 +20,6 @@ from datetime import datetime, timedelta, timezone
 
 from arx import __version__, config
 from arx.i18n import tr
-from arx.modules import treeops
 
 SCHEMA_ID = "arx.public/1"
 SEVS = ("low", "med", "high", "crit")

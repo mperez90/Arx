@@ -217,7 +217,6 @@ def in_package_transaction() -> bool:
 
 
 def _write_mark() -> None:
-    from arx.modules import treeops
     try:
         sdir = config.state_dir()
         if sdir.is_dir():

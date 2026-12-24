@@ -492,7 +492,6 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
 
 def _leave_marker(ev: dict) -> None:
     """La CLI no vive para avisar: deja el evento en el directorio de estado; el guardián lo recoge."""
-    from arx.modules import treeops
     try:
         sdir = state_dir()
         write_file(sdir / f"{CORRUPT_MARKER_PREFIX}{int(ev['at'] * 1000)}-{secrets.token_hex(3)}.json", json.dumps(ev))
@@ -1332,7 +1331,6 @@ def _root_id() -> dict | None:
 def publish_places(soft: int | None = None) -> bool:
     """En el gate: deja en /run la identidad de los directorios de este arranque, con la de / y la cuenta de soft-reboots
     del gestor (de root, sin acceso para nadie más)."""
-    from arx.modules import treeops
     d = run_dir()
     ref = _places["ref"]
     if d is None or not ref:
@@ -2301,6 +2299,7 @@ def serialized(data) -> bytes:
 
 def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
+    from arx.modules import treeops
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
     raw = serialized(data)

@@ -29,7 +29,6 @@ import json
 import os
 import re
 from arx.textio import textlines, textread
-from arx.modules import treeops
 
 NAMESPACE = "arx-release"
 CTX = "arx-release-v1"

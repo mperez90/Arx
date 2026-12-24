@@ -613,7 +613,6 @@ def auth_path():
 
 
 def _auth_value(create: bool) -> bytes | None:
-    from arx.modules import treeops
     p = auth_path()
     try:
         with open(p, "rb") as f:
