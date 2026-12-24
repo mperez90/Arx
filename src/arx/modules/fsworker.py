@@ -16,7 +16,8 @@ Operaciones (todas devuelven un dict o None): `stat`, `chain` (stat de la ruta y
 puede reescribir otro?»), `hash` (sha256 o md5 del contenido, con tope), `sample` (cabeza, cola y sha256 entero, para el
 análisis estático), `read` (hasta N bytes), `modules` (lo que Python puede cargar del directorio de un guion: compila
 fuentes que puede haber escrito cualquiera, así que va con tope de memoria, en un proceso que no hace nada más, y nunca en
-un hilo del gate).
+un hilo del gate), `tree` (lo que Python puede cargar de un directorio suyo, con la firma de cada fichero) y `kept` (si cada
+bytecode guardado es el de su fuente; como `modules`, con tope y aparte).
 """
 from __future__ import annotations
 
@@ -107,12 +108,18 @@ def _glob(pattern: str, limit: int) -> list[str]:
 
 _IMPORTS = (".py", ".pyc", ".so")
 _METADATA = (".dist-info", ".egg-info")
+_SITES = ("site-packages", "dist-packages")
+MARK = 20                # lo que ocupa la marca de un fichero (_tree)
 SOURCE_CAP = 256 << 10   # un fichero de Python más grande no se compila (cuesta memoria): cuenta el bytecode que haya de él
 CACHE_CAP = 2 << 20      # y el bytecode más grande no se lee: cuenta el resumen del fichero
 UNKNOWN = "?"            # delante del resumen de un bytecode que no se sabe leer: ni es el de su fuente ni deja de serlo
 WALK_S = 10.0            # lo más que se tarda en mirar lo que hay junto a un guion
 NAMES_CAP = 50_000       # los nombres que se miran, entre todos los directorios, para saber qué puede cargar un guion
 MEMORY_CAP = 96 << 20    # lo que ese trabajador puede pedir de más (un módulo de verdad de 256 KB pide menos de 40)
+KEPT_SOURCE = 768 << 10  # lo mismo, de lo que hay instalado (_kept): ahí hay fuentes de verdad más grandes
+KEPT_CACHE = 4 << 20
+KEPT_MEMORY = 160 << 20
+_CAPS = {"modules": MEMORY_CAP, "kept": KEPT_MEMORY}     # cada petición de estas, en un proceso nuevo y con su tope
 
 
 def _bounded(extra: int) -> None:
@@ -242,6 +249,126 @@ def _modules(script: str, limit: int, seconds: float = WALK_S) -> list | bool | 
     return sorted(out, key=lambda m: m[0])
 
 
+def _tree(top: str, only: str | None, limit: int) -> dict | bool | None:
+    """Lo que Python puede cargar de un directorio de los suyos (o de un zip que esté en su sitio), por entradas: lo que
+    cuelga de cada nombre de arriba. {nombre: marcas}, una por fichero (MARK letras: la ruta y su firma), en orden y seguidas.
+    Con `only`, los ficheros de esa entrada: [[ruta, a dónde lleva, [dev, ino, tamaño, mtime, ctime], marca]…] (sin firma, el
+    directorio que no se deja listar). {} si no está; False si hay más de `limit`; None si no se dejó mirar."""
+    import hashlib
+    import stat as _stat
+    from arx.modules import fusefence
+
+    def sign(st):
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+    def add(entry, path, sig, real=None):
+        rel = repr((path[len(top):], sig)).encode("utf-8", "surrogateescape")
+        mark = hashlib.blake2b(rel, digest_size=MARK // 2).hexdigest()
+        out.setdefault(entry, []).append([path, real or path, sig, mark] if only else mark)
+        total[0] += 1
+
+    out, total, first = {}, [0], fusefence.safe_stat(top, follow=True)
+    if first is None:
+        return {} if fusefence.last_why() == "missing" else None
+    if _stat.S_ISREG(first.st_mode):
+        add(os.path.basename(top), top, sign(first), _real(top, True))
+    todo, seen, names = [(top, "")] if _stat.S_ISDIR(first.st_mode) else [], set(), 0
+    while todo:
+        at, entry = todo.pop()
+        fd = fusefence.safe_open(at, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if fd is None:
+                raise OSError("no se abre")
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            with os.scandir(fd) as every:
+                for e in every:
+                    name, path, mine = e.name, os.path.join(at, e.name), entry or e.name
+                    names += 1
+                    if names > limit * 4 or total[0] > limit:
+                        return False
+                    if only and mine != only or not entry and name in _SITES:
+                        continue
+                    link, plain = e.is_symlink(), name.split(".")[0].isidentifier()
+                    if name.endswith(_IMPORTS) and (plain or at.endswith(".libs")):
+                        st = fusefence.safe_stat(path, follow=True) if link else e.stat(follow_symlinks=False)
+                        if st is not None and _stat.S_ISREG(st.st_mode):
+                            own = sign(e.stat(follow_symlinks=False)) if link else []
+                            add(mine, path, sign(st) + own, _real(path, True) if link and only else None)
+                    elif name == "__pycache__" or "." not in name and plain or not entry and name.endswith(".libs"):
+                        if e.is_dir(follow_symlinks=False) or link and _what(path) == "dir":
+                            todo.append((path, mine))
+        except OSError:
+            if not entry:
+                return None
+            add(entry, at, None)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        _beat()
+    if total[0] > limit:
+        return False
+    return out if only else {name: "".join(sorted(marks)) for name, marks in out.items()}
+
+
+class _Compiler:
+    """Otro Python de este servidor, que compila lo que se le da y devuelve su marshal. No lo ejecuta."""
+    CODE = ("import marshal, sys\nr, w = sys.stdin.buffer, sys.stdout.buffer\nwhile len(h := r.read(5)) == 5:\n"
+            "    s = r.read(int.from_bytes(h[:4], 'big'))\n    try:\n        b = marshal.dumps(compile(s, 'x', 'exec', "
+            "dont_inherit=True, optimize=h[4]))\n    except Exception:\n        b = b''\n"
+            "    w.write(len(b).to_bytes(4, 'big') + b)\n    w.flush()\n")
+
+    def __init__(self, exe: str, magic: bytes):
+        self.magic = magic
+        self.p = subprocess.Popen([exe, "-I", "-S", "-W", "ignore", "-c", self.CODE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}, cwd="/")
+
+    def compile(self, source: bytes, optimize: int) -> bytes | None:
+        """None si no compila (o si ese Python ya no contesta)."""
+        try:
+            self.p.stdin.write(len(source).to_bytes(4, "big") + bytes([optimize]) + source)
+            self.p.stdin.flush()
+            n = int.from_bytes(self.p.stdout.read(4), "big")
+            got = self.p.stdout.read(n)
+        except (OSError, ValueError):
+            return None
+        return got if n and len(got) == n else None
+
+    def close(self) -> None:
+        for act in (self.p.stdin.close, self.p.kill, self.p.wait, self.p.stdout.close):
+            try:
+                act()
+            except (OSError, ValueError):
+                pass
+
+
+def _kept(pairs: list, exe: str | None, magic: str, seconds: float) -> list:
+    """De cada [bytecode, su fuente]: [si es lo que sale de compilarla (None, no se sabe), la firma de lo que se leyó]. `exe`:
+    el Python que los hizo, si no es este, y con qué empiezan los suyos. Los que no dio tiempo, no están."""
+    from arx.modules import pycache
+    out, until, by = [], time.monotonic() + seconds, None
+    try:
+        for cache, source in pairs:
+            if out and time.monotonic() > until:
+                break
+            got, data = _do({"op": "read", "path": cache, "limit": KEPT_CACHE + 1})
+            src, code = _do({"op": "read", "path": source, "limit": KEPT_SOURCE + 1})
+            _beat()
+            if exe and by is None:
+                by = _Compiler(exe, bytes.fromhex(magic))
+            is_it = pycache.compiled_from(code, data, os.path.basename(cache), by=by) if got and src and \
+                len(data) <= KEPT_CACHE and len(code) <= KEPT_SOURCE else None
+            st = got["st"] if got else None
+            out.append([is_it, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None])
+            _beat()
+    finally:
+        if by is not None:
+            by.close()
+    return out
+
+
 def _what(path: str) -> str | None:
     """"dir", "file", None si no hay nada (tampoco al final de un enlace) o "?" si no se deja mirar."""
     import stat as _stat
@@ -307,6 +434,11 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
     if op == "modules":
         return {"modules": _modules(path, int(req.get("limit") or 256), float(req.get("seconds") or 0.0))}, b""
+    if op == "tree":
+        return {"tree": _tree(path, req.get("only"), int(req.get("limit") or 0))}, b""
+    if op == "kept":
+        return {"kept": _kept(req.get("pairs") or [], req.get("exe"), str(req.get("magic") or ""),
+                              float(req.get("seconds") or 0.0))}, b""
     if op == "fqdn":
         import socket
         return {"fqdn": socket.getfqdn(path or "")}, b""
@@ -391,8 +523,8 @@ def _serve() -> None:
             last["id"] = None
             out.write(b"A " + os.fsencode(str(req.get("path")))[:4096].replace(b"\n", b" ") + b"\n")
             out.flush()
-            if req.get("op") == "modules":
-                _bounded(MEMORY_CAP)
+            if req.get("op") in _CAPS:
+                _bounded(_CAPS[req["op"]])
             meta, data = _do(req)
         except Exception as e:  # noqa: BLE001 - una petición mala no tumba al trabajador
             meta, data = {"error": type(e).__name__}, b""
@@ -596,7 +728,7 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
     if INPROC or (not anyos and not sys.platform.startswith("linux") and os.environ.get("ARX_FSWORKER") != "1"):
         meta, data = _do(req)   # fuera de Linux no hay FUSE de usuarios que esperar: en el propio proceso
         return meta, data
-    alone = req.get("op") == "modules"     # con su tope de memoria: un proceso para él solo, nunca un hilo del gate
+    alone = req.get("op") in _CAPS         # con su tope de memoria: un proceso para él solo, nunca un hilo del gate
     if alone and NO_PROCESSES:
         return None
     deadline = time.monotonic() + deadline_s
@@ -683,3 +815,16 @@ def modules(script: str, limit: int = 256, seconds: float = WALK_S) -> list | bo
     """Lo que Python puede cargar del directorio de ese guion (ver _modules): False si es demasiado, None si no se sabe."""
     got = call({"op": "modules", "path": script, "limit": limit, "seconds": seconds})
     return (got[0] or {}).get("modules") if got and got[0] else None
+
+
+def tree(path: str, only: str | None = None, limit: int = 100_000) -> dict | bool | None:
+    """Lo que Python puede cargar de uno de sus directorios (ver _tree): False si es demasiado, None si no se sabe."""
+    got = call({"op": "tree", "path": path, "only": only, "limit": limit}, deadline_s=DEADLINE_S * 2)
+    return (got[0] or {}).get("tree") if got and got[0] else None
+
+
+def kept(pairs: list, exe: str | None = None, magic: str = "", seconds: float = WALK_S) -> list | None:
+    """Si cada bytecode guardado es el de su fuente (ver _kept): los que dio tiempo, en orden. None si no se sabe de ninguno."""
+    got = call({"op": "kept", "path": pairs[0][0], "pairs": pairs, "exe": exe, "magic": magic, "seconds": seconds},
+               deadline_s=DEADLINE_S * 2) if pairs else None
+    return (got[0] or {}).get("kept") if got and got[0] else None
