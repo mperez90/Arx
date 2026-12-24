@@ -11,12 +11,14 @@ only with the package manager, after simulating it: what else it would take is s
 """
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import os
 import pwd
 import re
 import time
+from datetime import datetime
 
 from arx import config, runcmd
 from arx.i18n import N_, tr
@@ -371,6 +373,13 @@ def plan(name: str, since: float | None = None, cfg: dict | None = None, now: fl
         it["seen"] = _state_token(it)
         out["items"].append(it)
     out["items"].sort(key=lambda i: (not i["top"],))
+    # K2: what the marked items would leave TOGETHER, not each one with the doors of now
+    marked = [i for i in out["items"] if i["default"] and isinstance(i.get("_eff"), dict)]
+    if marked and _leaves_nobody(name, _merge_after(i["_eff"] for i in marked), since):
+        for i in marked:
+            i.update(default=False, danger="last_admin")
+            i["warnings"].append(tr("together with the rest of the plan it could leave nobody who administers and can "
+                                    "get in: only with --accept-lockout"))
     try:
         from arx.modules import contain
         if name not in contain.load():
@@ -431,29 +440,130 @@ def _more_cares(it: dict, name: str) -> None:
         if deps:
             it["warnings"].append(tr("these need it: {units}", units=", ".join(deps[:8])))
             it["default"] = False
-    if op in ADMIN_OPS and _would_leave_no_admin(u, name, path):
+    eff = _access_effect(u, path)
+    it["_eff"] = eff
+    it["access"] = sorted(eff) if isinstance(eff, dict) else eff
+    if eff == "unknown":   # K2: what decides who gets in cannot be computed ahead
+        it["default"] = False
+        it["danger"] = "last_admin"
+        it["warnings"].append(tr("it changes what decides who can get in, and that cannot be computed ahead: only with "
+                                 "--accept-lockout"))
+    elif eff and _would_leave_no_admin(u, name, path):
         it["default"] = False
         it["danger"] = "last_admin"
         it["warnings"].append(tr("it could leave nobody who administers and can get in: only with --accept-lockout"))
 
 
-def _would_leave_no_admin(u: dict, name: str, path: str = "") -> bool:
-    """Could this step close the last way in that administers? The same function as contain (I1-I2)."""
+# what decides who gets in: a step on it cannot be computed ahead, so it asks --accept-lockout (K2)
+LOCKOUT_PATHS = re.compile(r"^/(?:etc/ssh/(?:sshd_config(?:\.d/.*)?|[^/]*ca[^/]*|[^/]*principals[^/]*)|etc/pam\.d/.*|"
+                           r"etc/pam\.conf|(?:usr/)?lib(?:64)?/(?:[^/]+/)?security/[^/]+|etc/security/.*|"
+                           r"etc/nsswitch\.conf|etc/sudoers(?:\.d/.*)?|usr/local/etc/sudoers.*|etc/doas\.conf|"
+                           r"etc/login\.defs|etc/shells|etc/passwd|etc/group|etc/shadow)$")
+
+
+def _key_hex(path: str, fingerprint: str) -> str | None:
+    """The SHA-256 (hex, as doors keeps it) of the key with that fingerprint in that file, if it is there."""
+    import base64
+    import hashlib
+    from arx.modules import doors
     try:
-        from arx.modules import contain
-        op = u.get("op")
-        if op == "restore" and not path.startswith(("/etc/sudoers", "/etc/ssh/", "/etc/pam.d/")):
-            return False
-        if op in ("disable", "disable_quarantine") and not ACCESS_UNITS.match(str(u.get("unit") or "")):
-            return False
-        if op == "group_remove" and str(u.get("group")) not in ("sudo", "wheel", "admin"):
-            return False
-        acct = str(u.get("account") or "") or (_path_owner(path) or "")
-        if op in ("restore", "disable", "disable_quarantine"):
-            return len(contain.admin_doors()) <= 1
-        return contain._last_admin(acct)
+        with open(path, "rb") as f:
+            data = f.read(doors.KEYS_MAX_BYTES)
+    except OSError:
+        return None
+    for raw in data.split(b"\n"):
+        k = doors.parse_key_line(raw[:doors.KEY_LINE_PARSE].decode("utf-8", "replace"))
+        if not k or k.get("bad"):
+            continue
+        digest = hashlib.sha256(k["blob"]).digest()
+        if fingerprint in (digest.hex(), "SHA256:" + base64.b64encode(digest).decode().rstrip("=")):
+            return digest.hex()
+    return None
+
+
+def _access_effect(u: dict, path: str):
+    """What this step would do to the ways in, as doors' `after` (a dict), «unknown» if it cannot be computed ahead,
+    or None if it does not touch them."""
+    from arx.modules import doors
+    op = u.get("op")
+    acct = str(u.get("account") or "") or (_path_owner(path) or "")
+    unit = str(u.get("unit") or "")
+    names = _admin_names() if op in ("lock_account", "remove_key", "group_remove") else set()
+    if op in ("lock_account", "remove_key", "group_remove") and "*" not in names and acct not in names:
+        return None   # taking access from an account that does not administer leaves the doors as they are
+    if op == "lock_account":
+        return {"locked": {acct}}
+    if op == "remove_key":
+        fp = _key_hex(path, str(u.get("fingerprint") or ""))
+        return {"keys_removed": {(path, fp)}} if fp else "unknown"
+    if op == "group_remove":
+        return {"groups_removed": {(acct, str(u.get("group") or ""))}}
+    if op in ("disable", "disable_quarantine") and (unit in doors.SSH_UNITS
+                                                    or unit.startswith(("getty@", "serial-getty@"))):
+        return {"units_off": {unit}}
+    if op in ("disable", "disable_quarantine") and ACCESS_UNITS.match(unit):
+        return "unknown"
+    if op in ("restore", "quarantine", "disable_quarantine") and LOCKOUT_PATHS.match(path):
+        return "unknown"
+    if op == "set_account":
+        return "unknown"   # its shell, its home or its expiry: what doors reads of an account changes
+    if op == "stop_and_block":
+        try:
+            port = int(u.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if port == 22 or port in _ssh_ports() or ACCESS_UNITS.match(unit):
+            return "unknown"
+    return None
+
+
+def _admin_names() -> set[str]:
+    try:
+        from arx.modules.response import accounts_lock
+        return set(accounts_lock._admin_accounts())
+    except Exception:  # noqa: BLE001 - without knowing who administers, every account might
+        return {"*"}
+
+
+def _ssh_ports() -> set[int]:
+    try:
+        from arx.modules.response import policy
+        return set(policy.ssh_ports() or [22])
+    except Exception:  # noqa: BLE001
+        return {22}
+
+
+def _merge_after(effects) -> dict:
+    out: dict = {}
+    for e in effects:
+        if isinstance(e, dict):
+            for k, v in e.items():
+                out.setdefault(k, set()).update(v)
+    return out
+
+
+def _leaves_nobody(name: str, after: dict, since: float | None = None) -> bool:
+    """Would the doors that stay after these effects (the whole plan, K2) leave nobody who administers and can still
+    get in? Unknown counts as yes."""
+    if not after:
+        return False
+    try:
+        from arx.modules import contain, doors
+        from arx.modules.response import accounts_lock
+        names = set(accounts_lock._admin_accounts())
+        since = since if since is not None else contain._incident_start(name)
+        res = doors.admins_with_door(since=since, fresh=True, after=after, names=names, **doors.context(since))
+        return not any(r["state"] == doors.YES for r in res)
     except Exception:  # noqa: BLE001
         return True
+
+
+def _would_leave_no_admin(u: dict, name: str, path: str = "") -> bool:
+    """Could this step, by itself, close the last way in that administers? (doors, with what it would leave)"""
+    eff = _access_effect(u, path)
+    if eff is None:
+        return False
+    return eff == "unknown" or _leaves_nobody(name, _merge_after([eff]))
 
 
 def _reverse_deps(unit: str) -> list[str]:
@@ -501,12 +611,18 @@ def _from_security_deb(pkg: str) -> bool:
     lines = out.split("\n")
     for i, ln in enumerate(lines):
         if ln.strip().startswith("***"):
+            sources = []
             for nxt in lines[i + 1:i + 8]:
                 if nxt.strip()[:1].isdigit() and len(nxt) - len(nxt.lstrip()) > 6:
+                    sources.append(nxt)
                     if "-security" in nxt or "/security" in nxt:
                         return True
-                elif nxt.strip() and not nxt.strip()[:1].isdigit():
-                    break
+                else:
+                    break   # the next version (or the end): its sources are not those of the installed one
+            # no longer in any index (a security update already replaced by another): where it came from cannot be
+            # said, and going back could be going back from a fix
+            if sources and all("/var/lib/dpkg/status" in x for x in sources):
+                return True
     return False
 
 
@@ -524,6 +640,18 @@ def _dnf_protected() -> set:
                 out |= {ln.strip() for ln in f.read(65536).split("\n") if ln.strip() and not ln.startswith("#")}
         except OSError:
             continue
+    try:   # and protected_packages in [main] of dnf.conf
+        with open("/etc/dnf/dnf.conf", encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(65536)
+    except OSError:
+        text = ""
+    section = None
+    for ln in text.split("\n"):
+        t = ln.strip()
+        if t.startswith("[") and t.endswith("]"):
+            section = t[1:-1].strip()
+        elif section == "main" and t.split("=", 1)[0].strip() == "protected_packages" and "=" in t:
+            out |= {x for x in re.split(r"[\s,]+", t.split("=", 1)[1]) if x}
     return out | {"dnf", "rpm", "systemd", "sudo", "openssh-server", "kernel-core"}
 
 
@@ -623,6 +751,11 @@ def chosen(pl: dict, wanted: list[str] | None, accept_others: bool = False, acce
                                    "--accept-lockout", id=h["id"]))
             elif h not in out:
                 out.append({**h, "accepted": True} if h.get("danger") else h)
+    # K2: what the chosen items would leave together
+    together = [i for i in out if isinstance(i.get("_eff"), dict) and not i.get("accepted")]
+    if together and not accept_lockout and _leaves_nobody(pl["user"], _merge_after(i["_eff"] for i in together)):
+        problems.append(tr("together, {ids} could leave nobody who administers and can get in: to do it, add  "
+                           "--accept-lockout", ids=", ".join(i["id"] for i in together)))
     return out, problems
 
 
@@ -667,7 +800,10 @@ def _register(name: str, item: dict, stamp: str, by: str, revert: dict, intent: 
 def _ahead(name: str, item: dict, stamp: str, by: str, revert: dict, do) -> tuple[bool, list[str]]:
     """Writing ahead: the intention with what undoes it on the disk (fsync) BEFORE the step; if that cannot be
     written, the step is not done. Then the step, then its block in the registry in place of the intention."""
-    from arx.modules.response import intents, policy
+    from arx.modules.response import actuators, intents, policy
+    act = actuators.REGISTRY.get(str(revert.get("tool") or ""))
+    if act is not None and not act.prepare(revert):   # K1: what undoes it is known before the intention is written
+        return False, []
     intent = policy._intend_block(_finding(name, item, stamp, by), revert)
     if intent is None:
         return False, []
@@ -718,10 +854,12 @@ def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
     elif op == "restore":
         expect = item.get("seen", "")[4:] if str(item.get("seen") or "").startswith("sha:") else None
         rv = {"tool": "file_restore", "path": path, "blob": u.get("blob"), "sha256": u.get("sha256"),
-              "expect_now": expect}
+              "expect_now": expect, "mode": u.get("mode"), "uid": u.get("uid"), "gid": u.get("gid")}
         ok, undo = _ahead(name, item, stamp, by, rv, lambda: actuators.REGISTRY["file_restore"].apply(rv))
         res.update(ok=ok, undo=undo, done=tr("{path} is as it was before", path=path) if ok else
                    tr("could not put {path} back", path=path))
+        if ok and rv.get("stripped"):   # K4: never left set-uid, set-gid or writable by others, and it is said
+            res["done"] += " · " + tr("its set-uid, set-gid or write for group and others were taken away")
         if ok and path.startswith(("/etc/sudoers", "/usr/local/etc/sudoers")) and runcmd.tool("visudo") \
                 and not _run(["visudo", "-c"])[0]:
             actuators.REGISTRY["file_restore"].revert(rv)
@@ -848,8 +986,18 @@ def apply(pl: dict, items: list[dict], by: str, now: float | None = None) -> dic
     rec.update(last=now, last_by=by)
     d[name] = rec
     done = []
+    # K2: once more just before, and without the cache: what the chosen items leave together
+    together = [i for i in items if isinstance(i.get("_eff"), dict) and not i.get("accepted")]
+    if together and _leaves_nobody(name, _merge_after(i["_eff"] for i in together)):
+        stop = {i["id"] for i in together}
+        items = [i for i in items if i["id"] not in stop]
+        done += [{"id": i["id"], "text": i["text"], "ok": False, "undo": [],
+                  "done": tr("together with the rest it could leave nobody who administers and can get in: not done "
+                             "(name it with --accept-lockout)")} for i in together]
     for item in items:
-        entry = {"id": item["id"], "text": item["text"], "ok": None, "undo": [], "done": "…", "stamp": stamp}
+        entry = {"id": item["id"], "text": item["text"], "ok": None, "undo": [], "done": "…", "stamp": stamp,
+                 "op": (item.get("undo") or {}).get("op"),
+                 "path": str((item.get("object") or {}).get("path") or (item.get("undo") or {}).get("path") or "")}
         rec["items"].append(entry)
         _save(d)
         try:
@@ -869,6 +1017,25 @@ def apply(pl: dict, items: list[dict], by: str, now: float | None = None) -> dic
     return {"user": name, "done": done, "stamp": stamp}
 
 
+def _vaulted_since(path: str, stamp: str) -> str | None:
+    """The vault entry of `path` moved there since `stamp` (YYYYmmddTHHMMSSZ), or None."""
+    from arx.modules.response import quarantine
+    try:
+        t0 = calendar.timegm(time.strptime(stamp, "%Y%m%dT%H%M%SZ"))
+    except ValueError:
+        return None
+    for q in quarantine.list_quarantine():
+        if q.get("origin") != path:
+            continue
+        try:
+            at = datetime.fromisoformat(str(q.get("at") or "").replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        if at >= t0 - 1:
+            return str(q.get("id"))
+    return None
+
+
 def _settle_cut(name: str, it: dict, by: str) -> tuple[bool | None, str]:
     """A step whose result was never written: its intention became its block (reconcile_intents, which looks at the
     real state) or went; if a block is there, it is undone; if not, it had not been done. What cannot be told stays."""
@@ -881,6 +1048,13 @@ def _settle_cut(name: str, it: dict, by: str) -> tuple[bool | None, str]:
     fp = policy.fingerprint({"fp_key": f"revert|{name}|{it.get('stamp')}|{it['id']}"})
     if any(b.get("fp") == fp for b in blocking._load_blocks()):
         return blocking.unblock(fp, by=by, exact=True)
+    if it.get("op") in ("quarantine", "disable_quarantine") and it.get("path"):
+        # K1: a move to the vault has no intention of its own: the vault says whether it was done
+        kept = _vaulted_since(str(it["path"]), str(it.get("stamp") or ""))
+        if kept:
+            from arx.modules.response import quarantine
+            msg = quarantine.restore_quarantined(kept) or ""
+            return not blocking.revert_failed(msg), msg or tr("it had been moved to the vault: it is back")
     if any((x.get("finding") or {}).get("fp_key") == f"revert|{name}|{it.get('stamp')}|{it['id']}"
            for x in intents._load_intents()):
         return None, tr("its intention is still pending: look at arx undo")

@@ -13539,4 +13539,33 @@ ES = {
         "{path} cambió después de revertirlo: Arx no lo pisa (su versión de después está en la bóveda: {sha})",
     "package {pkg} and what it took, as they were":
         "el paquete {pkg} y lo que arrastró, como estaban",
+    "one of the last programs that account ran before it went to root: never left out":
+        "uno de los últimos programas que ejecutó esa cuenta antes de pasar a root: nunca se deja fuera",
+    # gatestop (2): las unidades de Arx, como Arx las declara
+    # gatestop (3): los topes de las unidades de Arx y de los slices de encima, arx protect limits
+    "the limits of the slice above Arx's units were below what Arx needs ({what}): put back":
+        "los topes del slice de encima de las unidades de Arx estaban por debajo de lo que necesita Arx ({what}): "
+        "repuestos",
+    "a lower limit on the slice above (systemctl set-property system.slice) slows Arx down as much as one on its own "
+    "unit: look at who changed it":
+        "un tope más bajo en el slice de encima (systemctl set-property system.slice) frena a Arx tanto como uno en su "
+        "propia unidad: mira quién lo cambió",
+    # rev-integra (S1)
+    # rev-integra (N4)
+    # rc4 · puertas (doors): quién puede entrar y administrar
+    # rev-013 cierre · F4 (K1-K4)
+    "it changes what decides who can get in, and that cannot be computed ahead: only with --accept-lockout":
+        "cambia lo que decide quién puede entrar, y eso no se puede calcular de antemano: solo con --accept-lockout",
+    "together, {ids} could leave nobody who administers and can get in: to do it, add  --accept-lockout":
+        "juntos, {ids} podrían dejar sin nadie que administre y pueda entrar: para hacerlo, añade  --accept-lockout",
+    "together with the rest of the plan it could leave nobody who administers and can get in: only with "
+    "--accept-lockout":
+        "junto con el resto del plan podría dejar sin nadie que administre y pueda entrar: solo con --accept-lockout",
+    "together with the rest it could leave nobody who administers and can get in: not done (name it with "
+    "--accept-lockout)":
+        "junto con el resto podría dejar sin nadie que administre y pueda entrar: no se hace (nómbralo con "
+        "--accept-lockout)",
+    "its set-uid, set-gid or write for group and others were taken away":
+        "se le quitaron el set-uid, el set-gid o la escritura de grupo y de otros",
+    "it had been moved to the vault: it is back": "se había llevado a la bóveda: ha vuelto",
 }

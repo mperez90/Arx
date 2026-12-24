@@ -56,6 +56,8 @@ class Isolated(unittest.TestCase):
         self.never = {}
         self.tokens = {}
         self.doors = ["admin"]
+        self.lockout = False
+        self.admins = {"admin"}
         homes = {"mallory": "/home/mallory", "alice": "/home/alice"}
         for p in (mock.patch.object(actionlog, "read", side_effect=lambda acct=None, since=None, what=(): [
                       a for a in self.log if acct is None or a["who"]["user"] == acct]),
@@ -73,7 +75,10 @@ class Isolated(unittest.TestCase):
                   mock.patch("arx.modules.contain.admin_doors", side_effect=lambda exclude=None: list(self.doors)),
                   mock.patch.object(actionlog, "_packaged", side_effect=lambda p: p.startswith("/usr/")),
                   mock.patch.object(actionlog, "blob", side_effect=lambda sha: b"x" if sha else None),
-                  mock.patch.object(revert, "_would_leave_no_admin", side_effect=lambda u, n, p="": False),
+                  # rev-013 cierre: the real guard runs; only what doors would say is set by the test
+                  mock.patch.object(revert, "_leaves_nobody", side_effect=lambda n, after, since=None: self.lockout),
+                  mock.patch("arx.modules.response.accounts_lock._admin_accounts",
+                             side_effect=lambda: set(self.admins)),
                   mock.patch("arx.modules.contain.load", return_value={"mallory": {}}),
                   mock.patch("arx.modules.response._base.record", side_effect=self.recorded.append)):
             p.start()
@@ -189,8 +194,7 @@ class Plan(Isolated):
     def test_what_could_leave_nobody_who_administers_needs_accept_lockout(self):
         self.log = [act(1, "sudo_change", {"path": "/etc/sudoers.d/x"}, {"op": "restore", "path": "/etc/sudoers.d/x",
                                                                            "blob": "b" * 64})]
-        with mock.patch.object(revert, "_would_leave_no_admin", side_effect=lambda u, n, p="": True):
-            pl = self.plan()
+        pl = self.plan()      # sudoers: what decides who gets in, cannot be computed ahead (K2)
         it = pl["items"][0]
         self.assertEqual(it["danger"], "last_admin")
         _todo, problems = revert.chosen(pl, ["a1"], accept_system=True)
@@ -304,7 +308,7 @@ class Applying(Isolated):
         self.log = [act(1, "sudo_change", {"path": "/etc/sudoers.d/x"}, {"op": "restore", "path": "/etc/sudoers.d/x",
                                                                            "blob": "a" * 64})]
         pl = self.plan()
-        todo, _ = revert.chosen(pl, ["a1"], accept_system=True)
+        todo, _ = revert.chosen(pl, ["a1"], accept_system=True, accept_lockout=True)
         with mock.patch.object(revert, "_run", return_value=(False, "parse error")), \
                 mock.patch("arx.runcmd.tool", return_value="/usr/sbin/visudo"), \
                 mock.patch.object(actuators.REGISTRY["file_restore"], "revert", return_value="ok") as back:
@@ -315,7 +319,7 @@ class Applying(Isolated):
     def test_the_last_way_in_only_by_name_and_then_said(self):
         self.log = [act(1, "sudo_change", {"path": "/etc/sudoers.d/x"}, {"op": "restore", "path": "/etc/sudoers.d/x",
                                                                            "blob": "a" * 64})]
-        with mock.patch.object(revert, "_would_leave_no_admin", side_effect=lambda u, n, p="": True):
+        if True:
             pl = self.plan()
             item = dict(pl["items"][0])        # chosen without --accept-lockout (forced past chosen())
             with mock.patch.object(revert, "_run", return_value=(True, "")):
@@ -509,3 +513,230 @@ class Command(Isolated):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── rev-013 cierre: K1-K4, the two lows and the mutants that lived ──────────
+class ClosingK(Isolated):
+    def _file(self, data=b"now\n", mode=0o644):
+        p = os.path.join(self.d, "f.conf")
+        with open(p, "wb") as f:
+            f.write(data)
+        os.chmod(p, mode)
+        return p
+
+    def test_k1_what_undoes_it_is_in_the_intention_before_the_step(self):
+        p = self._file()
+        seen = []
+        from arx.modules.response import policy
+        real = policy._intend_block
+        with mock.patch.object(policy, "_intend_block", side_effect=lambda f, rv: seen.append(dict(rv)) or real(f, rv)), \
+                mock.patch.object(actionlog, "keep_blob", return_value="n" * 64):
+            item = {"id": "a1", "text": "t", "undo": {"op": "restore", "path": p, "blob": "b" * 64}, "object": {}}
+            revert._ahead("mallory", item, "20270101T000000Z", "m",
+                          {"tool": "file_restore", "path": p, "blob": "b" * 64}, lambda: False)
+        self.assertEqual(seen[0].get("now_blob"), "n" * 64)
+        for tool in ("file_restore", "key_line", "unit_state", "port_stop"):
+            self.assertTrue(actuators.REGISTRY[tool].persistent, tool)
+
+    def test_k1_the_key_lines_that_go_are_known_before(self):
+        p = os.path.join(self.d, "ak")
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x"
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(key + "\n")
+        from arx.modules import cfgsem
+        fp = cfgsem.authorized_keys(key).canon[0][2]
+        rv = {"tool": "key_line", "path": p, "fingerprint": fp}
+        self.assertTrue(actuators.REGISTRY["key_line"].prepare(rv))
+        self.assertEqual(rv["removed"], [key])
+
+    def test_k1_a_move_to_the_vault_cut_in_the_middle_is_found_and_put_back(self):
+        d = revert.load()
+        d["mallory"] = {"items": [{"id": "a1", "text": "t", "ok": None, "undo": [], "stamp": "20270101T000000Z",
+                                   "op": "quarantine", "path": "/tmp/m"}]}
+        revert._save(d)
+        q = [{"id": "q1", "origin": "/tmp/m", "at": "2027-01-01T00:00:05+00:00"}]
+        with mock.patch.object(quarantine, "list_quarantine", return_value=q), \
+                mock.patch.object(quarantine, "restore_quarantined", return_value="restaurado") as back, \
+                mock.patch("arx.modules.response.intents.reconcile_intents"):
+            out = revert.undo_all("mallory", "m")
+        back.assert_called_once_with("q1")
+        self.assertTrue(out[0][1])
+
+    def test_k1_a_pending_intention_is_not_taken_as_done(self):
+        from arx.modules.response import intents
+        it = {"id": "a1", "stamp": "20270101T000000Z"}
+        pend = [{"finding": {"fp_key": "revert|mallory|20270101T000000Z|a1"}}]
+        with mock.patch.object(intents, "reconcile_intents"), mock.patch.object(intents, "_load_intents",
+                                                                                return_value=pend):
+            ok, _msg = revert._settle_cut("mallory", it, "m")
+        self.assertIsNone(ok)
+
+    def test_k1_an_undo_that_did_nothing_is_never_a_lift(self):
+        blocking._save_blocks([{"fp": "x" * 40, "detail": "d", "revert": {"tool": "file_restore", "path": "/nope"}}])
+        with mock.patch("arx.modules.response._base._is_linux_root", return_value=True), \
+                mock.patch.object(actuators, "_apply_revert", return_value=None):
+            ok, _msg = blocking.unblock("x" * 40, exact=True)
+        self.assertFalse(ok)
+        self.assertEqual(len(blocking._load_blocks()), 1)
+
+    def test_k4_owner_and_mode_of_before_and_never_set_uid(self):
+        p = self._file(mode=0o4777)
+        rv = {"tool": "file_restore", "path": p, "blob": "b" * 64, "mode": 0o104755, "uid": os.getuid(),
+              "gid": os.getgid()}
+        with mock.patch.object(actionlog, "blob", return_value=b"before\n"), \
+                mock.patch.object(actionlog, "keep_blob", return_value="n" * 64):
+            self.assertTrue(actuators.REGISTRY["file_restore"].apply(rv))
+        self.assertEqual(os.stat(p).st_mode & 0o7777, 0o0755)
+        self.assertTrue(rv["stripped"] & 0o4000)
+        rv2 = {"tool": "file_restore", "path": p, "blob": "b" * 64}
+        os.chmod(p, 0o666)
+        with mock.patch.object(actionlog, "blob", return_value=b"again\n"), \
+                mock.patch.object(actionlog, "keep_blob", return_value="m" * 64):
+            self.assertTrue(actuators.REGISTRY["file_restore"].apply(rv2))
+        self.assertEqual(os.stat(p).st_mode & 0o7777, 0o644)      # without a mode of before: never writable by others
+
+    def test_k3_what_arx_wrote_is_known_from_another_process(self):
+        p = self._file()
+        actionlog.note_arx(p, sha="s1")
+        actionlog._arx_did.clear()        # the guardian is another process: only the state file is shared
+        st = os.lstat(p)
+        self.assertTrue(actionlog._arx_wrote(p, 0, after={"sha": "s1", "mode": st.st_mode}))
+        self.assertFalse(actionlog._arx_wrote(p, 0, after={"sha": "s1", "mode": st.st_mode | 0o002}))
+        self.assertFalse(actionlog._arx_wrote(p, 0, after={"sha": "other"}))
+
+    def test_the_quarantine_notes_that_nothing_was_left(self):
+        p = self._file()
+        with mock.patch.object(actionlog, "note_arx") as note:
+            quarantine.quarantine_file(p, restorable=True, persistence=True)
+        self.assertTrue(note.called)
+        self.assertIsNone(note.call_args.kwargs.get("sha", "?"))
+
+
+class ClosingK2(Isolated):
+    def test_what_the_steps_do_to_the_ways_in(self):
+        self.admins = {"alice"}
+        eff = revert._access_effect
+        self.assertEqual(eff({"op": "restore"}, "/etc/ssh/sshd_config"), "unknown")
+        self.assertEqual(eff({"op": "quarantine"}, "/etc/sudoers.d/x"), "unknown")
+        self.assertEqual(eff({"op": "disable", "unit": "ssh.service"}, ""), {"units_off": {"ssh.service"}})
+        self.assertEqual(eff({"op": "disable", "unit": "wg-quick@wg0.service"}, ""), "unknown")
+        self.assertEqual(eff({"op": "stop_and_block", "port": 22}, ""), "unknown")
+        self.assertIsNone(eff({"op": "remove_key", "path": "/home/mallory/.ssh/authorized_keys"},
+                              "/home/mallory/.ssh/authorized_keys"))     # mallory does not administer
+        self.assertEqual(eff({"op": "remove_key", "path": "/home/alice/.ssh/authorized_keys", "fingerprint": "nope"},
+                             "/home/alice/.ssh/authorized_keys"), "unknown")   # cannot be found: cannot be computed
+        self.assertEqual(eff({"op": "group_remove", "account": "alice", "group": "sudo"}, ""),
+                         {"groups_removed": {("alice", "sudo")}})
+        self.assertIsNone(eff({"op": "quarantine"}, "/tmp/m"))
+
+    def test_the_real_guard_of_one_step(self):
+        self.admins = {"alice"}
+        u = {"op": "group_remove", "account": "alice", "group": "sudo"}
+        self.assertFalse(revert._would_leave_no_admin(u, "mallory"))
+        self.lockout = True
+        self.assertTrue(revert._would_leave_no_admin(u, "mallory"))
+        self.assertTrue(revert._would_leave_no_admin({"op": "restore"}, "mallory", "/etc/pam.d/sshd"))
+        self.assertFalse(revert._would_leave_no_admin({"op": "quarantine"}, "mallory", "/tmp/m"))
+
+    def test_the_whole_plan_together(self):
+        self.admins = {"alice", "bob"}
+        self.log = [act(1, "group_add", {"account": "alice", "group": "sudo"},
+                        {"op": "group_remove", "account": "alice", "group": "sudo"}),
+                    act(2, "group_add", {"account": "bob", "group": "sudo"},
+                        {"op": "group_remove", "account": "bob", "group": "sudo"})]
+        together = lambda n, after, since=None: len(after.get("groups_removed") or ()) >= 2   # noqa: E731
+        with mock.patch.object(revert, "_leaves_nobody", side_effect=together):
+            pl = revert.plan("mallory", now=T0 + 1000)
+            ids = [i["id"] for i in pl["items"]]
+            _todo, problems = revert.chosen(pl, ids, accept_others=True)
+            self.assertTrue(any("juntos" in p for p in problems), problems)
+            rep = revert.apply(pl, [dict(i, accepted=False) for i in pl["items"]], "m", now=T0)
+        self.assertFalse(any(d["ok"] for d in rep["done"]))
+
+
+class ClosingPackages(unittest.TestCase):
+    def test_a_version_no_longer_in_any_index_is_never_taken_back(self):
+        out = ("miner:\n  Installed: 1.2\n  Candidate: 1.2\n  Version table:\n *** 1.2 100\n"
+               "        100 /var/lib/dpkg/status\n     1.1 500\n        500 http://deb.debian.org trixie/main\n")
+        with mock.patch.object(revert, "_run", return_value=(True, out)):
+            self.assertTrue(revert._from_security_deb("miner"))
+
+    def test_dnf_conf_protected_packages_count(self):
+        conf = "[main]\nprotected_packages=glibc, bash\n[other]\nprotected_packages=nope\n"
+        real_open = open
+
+        def fake(path, *a, **k):
+            if path == "/etc/dnf/dnf.conf":
+                return io.StringIO(conf)
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", side_effect=fake), mock.patch("glob.glob", return_value=[]):
+            got = revert._dnf_protected()
+        self.assertTrue({"glibc", "bash"} <= got)
+        self.assertNotIn("nope", got)
+
+    def test_simulate_says_what_needs_the_package(self):
+        sim = "Remv miner [1.2]\nRemv miner-plugin [1.2]\nAfter this operation, 2,048 kB of additional disk space will be used.\n"
+        rd = "miner\nReverse Depends:\n  miner-gui\n  |miner-cli\n"
+
+        def run(argv, timeout=0):
+            return (True, rd) if "rdepends" in argv else (True, sim)
+        with mock.patch.object(revert, "_run", side_effect=run), mock.patch.object(revert, "_pkg_kind",
+                                                                                     return_value="deb"), \
+                mock.patch.object(revert, "_pkg_argv", return_value=["apt-get", "-s", "remove", "miner"]), \
+                mock.patch("arx.modules.pkgdb.installed_versions", return_value=[("miner", "1.2")]):
+            got = revert._simulate({"op": "remove", "package": "miner"})
+        self.assertEqual(got["needed"], ["miner-cli", "miner-gui"])
+        self.assertEqual(got["drags"], ["miner-plugin"])
+        self.assertEqual(got["disk"], 2048 << 10)
+
+    def test_no_room_for_the_package_manager_no_step(self):
+        item = {"id": "a1", "text": "t", "undo": {"op": "remove", "package": "miner"}, "object": {}, "disk": 1 << 20}
+        with mock.patch.object(revert, "_state_token", return_value=None), \
+                mock.patch.object(revert, "_free", side_effect=lambda p: (1 << 40) if p != "/" else (100 << 20)):
+            res = revert._apply_one("mallory", {**item, "seen": None}, "s", "m")
+        self.assertFalse(res["ok"])
+        self.assertIn("sitio", res["done"])
+
+
+class TheRealLeavesNobody(unittest.TestCase):
+    """_leaves_nobody runs doors itself (no double): nothing to leave is nothing; a doors that fails leaves nobody."""
+
+    def test_it(self):
+        from arx.modules import contain, doors
+        from arx.modules.response import accounts_lock
+        self.assertFalse(revert._leaves_nobody("mallory", {}))
+        with mock.patch.object(accounts_lock, "_admin_accounts", return_value={"alice"}), \
+                mock.patch.object(contain, "_incident_start", return_value=1.0), \
+                mock.patch.object(doors, "context", lambda s: {}):
+            with mock.patch.object(doors, "admins_with_door", side_effect=RuntimeError):
+                self.assertTrue(revert._leaves_nobody("mallory", {"locked": {"alice"}}))
+            seen = {}
+            with mock.patch.object(doors, "admins_with_door", side_effect=lambda **kw: seen.update(kw) or
+                                   [{"user": "alice", "state": "yes"}]):
+                self.assertFalse(revert._leaves_nobody("mallory", {"locked": {"bob"}}))
+            self.assertEqual((seen["after"], seen["fresh"], seen["since"]), ({"locked": {"bob"}}, True, 1.0))
+            with mock.patch.object(doors, "admins_with_door", return_value=[{"user": "alice", "state": "unknown"}]):
+                self.assertTrue(revert._leaves_nobody("mallory", {"locked": {"bob"}}))
+
+
+class ClosingMore(unittest.TestCase):
+    def test_a_port_is_its_own_only_by_its_own_euid(self):
+        import types
+        it = {"undo": {"op": "stop_and_block", "port": 4444}, "object": {}, "last": {"who": {"euid": 0}}}
+        with mock.patch("pwd.getpwnam", return_value=types.SimpleNamespace(pw_uid=1002, pw_dir="/home/mallory")):
+            self.assertEqual(revert._scope(it, "mallory")[0], "system")
+            it["last"]["who"]["euid"] = 1002
+            self.assertEqual(revert._scope(it, "mallory")[0], "own")
+
+    def test_k4_the_owner_of_before_is_what_is_left(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "f")
+        with open(p, "wb") as f:
+            f.write(b"x")
+        rv = {"tool": "file_restore", "path": p, "blob": "b" * 64, "uid": 12345, "gid": 23456, "mode": 0o100640}
+        with mock.patch.object(actionlog, "blob", return_value=b"y"), \
+                mock.patch.object(actionlog, "keep_blob", return_value="n" * 64):
+            self.assertTrue(actuators.REGISTRY["file_restore"].prepare(rv))
+        self.assertEqual((rv["left_owner"], rv["left_mode"] & 0o7777), ([12345, 23456], 0o640))
+        self.assertEqual(rv["now_owner"], [os.getuid(), os.getgid()])

@@ -796,8 +796,10 @@ def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> t
         # direcciones de un contenedor aislado): levantarlo es levantarlas todas, no quedarse a medias
         lifted, dones = [], []
         for b in hits:
-            done = actuators._apply_revert(b.get("revert")) if _base._is_linux_root() else None
-            if _base._is_linux_root() and done is None:
+            # fuera de Linux con root solo se decide y se registra («plan»); con root, un None es que NO se deshizo
+            # (rev-013 cierre, K1): nunca un «levantado» que no se hizo
+            done = actuators._apply_revert(b.get("revert")) if _base._is_linux_root() else "plan"
+            if done is None:
                 continue  # su reversión no es válida: sigue en vigor y se dice
             lifted.append(b)
             dones.append(done)

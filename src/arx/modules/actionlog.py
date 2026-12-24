@@ -56,9 +56,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config
+from arx import config, statefile
 from arx.i18n import N_, tr
-from arx.modules import logchain
+from arx.modules import logchain, vitals
 
 FIELD = logchain.FIELD
 LIVE = "actions.jsonl"
@@ -1719,22 +1719,59 @@ def _tool_for(st: dict, t0: float, t1: float, match, privileged: bool = False) -
 
 ARX_WHO = {"service": True, "user": "service:arx", "uid": 0, "runs_as": "root", "exe": "arx", "unit": "arx.service", "arx": True}
 ARX_OWN_S = 3600.0
+ARX_WRITES_FILE = statefile.lookup("actions-arx-writes.json")   # K3: what Arx itself wrote
 _arx_did: dict = {}
+
+
+ARX_WRITES_MAX = 512
 
 
 def note_arx(path: str, now: float | None = None, sha: str | None = "?") -> None:
     """Arx itself moved or changed `path` (its response): the log says so instead of guessing, for that write only:
-    what it left there (its SHA-256, or None if it took the file away). A later change by someone else, whatever its
-    time, is not Arx's."""
+    what it left there (its SHA-256, or None if it took the file away, and the inode, owner and mode it left). A later
+    change by someone else, whatever its time, is not Arx's. In a state file (K3): the command that reverted and the
+    guardian that collects are two processes."""
     now = time.time() if now is None else now
-    _arx_did[str(path)] = {"t": now, "sha": sha}
+    rec = {"t": now, "sha": sha}
+    try:
+        st = os.lstat(path)
+        rec.update(ino=st.st_ino, mode=st.st_mode, uid=st.st_uid, gid=st.st_gid)
+    except OSError:
+        pass
+    _arx_did[str(path)] = rec
     for p in [p for p, v in _arx_did.items() if now - float((v or {}).get("t") or 0) > ARX_OWN_S]:
         _arx_did.pop(p, None)
+    try:
+        with config.locked("actions-arx"):
+            d = ARX_WRITES_FILE.read({})
+            d = {k: v for k, v in (d.items() if isinstance(d, dict) else [])
+                 if isinstance(v, dict) and now - float(v.get("t") or 0) <= ARX_OWN_S}
+            d[str(path)] = rec
+            if len(d) > ARX_WRITES_MAX:
+                d = dict(sorted(d.items(), key=lambda kv: float(kv[1].get("t") or 0))[-ARX_WRITES_MAX:])
+            ARX_WRITES_FILE.write(d, soft=True)
+    except Exception as _err:  # noqa: BLE001 - the note is evidence of authorship, never a reason to fail the step
+        vitals.swallowed("actionlog.note_arx", _err)
+
+
+def _arx_note(path: str) -> dict:
+    rec = _arx_did.get(path)
+    if rec:
+        return rec
+    try:
+        d = ARX_WRITES_FILE.read({})
+    except Exception:  # noqa: BLE001
+        return {}
+    return (d.get(path) if isinstance(d, dict) and isinstance(d.get(path), dict) else None) or {}
 
 
 def _arx_wrote(path: str, since: float, w: dict | None = None, after: dict | None = None) -> bool:
-    rec = _arx_did.get(path) or {}
-    if float(rec.get("t") or 0) >= since and (rec.get("sha") == "?" or rec.get("sha") == (after or {}).get("sha")):
+    rec = _arx_note(path)
+    same = rec.get("sha") == "?" or rec.get("sha") == (after or {}).get("sha")
+    for k in ("ino", "mode", "uid", "gid"):   # what it left, all of it: a chmod or a chown after is someone else's
+        if same and k in rec and isinstance((after or {}).get(k), int) and (after or {})[k] != rec[k]:
+            same = False
+    if float(rec.get("t") or 0) >= since and same:
         return True
     if w is None:
         return False
@@ -1838,7 +1875,9 @@ def _file_actions(path: str, group: str, before: dict | None, after: dict | None
     if after is not None and "link" in after and after.get("link") is not None:
         obj["link"] = after["link"]
     restore = {"op": "restore", "path": path, "sha256": obj["sha256_before"],
-               "blob": (before or {}).get("blob")} if before is not None else \
+               "blob": (before or {}).get("blob"),   # and the owner and mode it had (K4)
+               **{k: before.get(k) for k in ("mode", "uid", "gid") if type(before.get(k)) is int}} \
+        if before is not None else \
         {"op": "quarantine", "path": path, "sha256": obj["sha256_after"]}
     remove_new = {"op": "restore", "path": path, "sha256": obj["sha256_before"], "blob": (before or {}).get("blob")}
     created, deleted = before is None, after is None

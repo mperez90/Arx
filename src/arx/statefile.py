@@ -203,6 +203,7 @@ _ENTRIES = (
     StateFile("actions-chain.json", "actionlog"),
     StateFile("actions.key", "actionlog", shape="bin"),
     StateFile("actions-state.json", "actionlog"),
+    StateFile("actions-arx-writes.json", "actionlog", lock="actions-arx"),
     StateFile("actions-vault", "actionlog", shape="dir"),
     StateFile("incidents-{}.jsonl", "logchain", shape="jsonl"),   # los tramos ya rotados del registro encadenado
     StateFile("incidents.jsonl", "response", shape="jsonl"),

@@ -589,6 +589,10 @@ class Actuator:
     #                         inundación, que gobierna el kernel)
     never_lifts = False     # un corte de C2: nunca se levanta solo (_never_lift)
 
+    def prepare(self, rv) -> bool:
+        """Lo que se calcula ANTES de escribir la intención, para que ella ya sepa deshacerlo (rev-013 cierre, K1)."""
+        return True
+
     @property
     def setup(self):
         """La preparación de nft que necesita antes de reponerse (nft.SETUPS), o None."""
@@ -1150,9 +1154,14 @@ def _read_regular(path: str) -> tuple[bytes, os.stat_result] | None:
         os.close(fd)
 
 
-def _write_over(path: str, data: bytes, like: os.stat_result | None, expect_sha: str | None = None) -> bool:
-    """Write `data` at `path` in one step (a file next to it, fsync, rename over), with the owner and mode of what was
-    there; never through a link (the folder is opened without following one at its end, the file is new)."""
+SAFE_STRIP = 0o6022   # set-uid, set-gid, and write for group and others: never left on a file Arx puts back (K4)
+
+
+def _write_over(path: str, data: bytes, like: os.stat_result | None, expect_sha: str | None = None,
+                mode: int | None = None, owner: tuple | None = None) -> bool:
+    """Write `data` at `path` in one step (a file next to it, fsync, rename over), with `mode` and `owner` if given
+    (else those of what was there); never through a link (the folder is opened without following one at its end, the
+    file is new)."""
     d, base = os.path.dirname(path) or "/", os.path.basename(path)
     if not base or base in (".", ".."):
         return False
@@ -1180,8 +1189,13 @@ def _write_over(path: str, data: bytes, like: os.stat_result | None, expect_sha:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dfd)
         try:
             os.write(fd, data)
-            if like is not None:
+            if owner is not None:
+                os.fchown(fd, int(owner[0]), int(owner[1]))
+            elif like is not None:
                 os.fchown(fd, like.st_uid, like.st_gid)
+            if mode is not None:
+                os.fchmod(fd, int(mode) & 0o7777)
+            elif like is not None:
                 os.fchmod(fd, like.st_mode & 0o7777)
             os.fsync(fd)
         finally:
@@ -1222,8 +1236,11 @@ class _FileRestore(Actuator):
     """A file put back as it was before an account changed it (its copy in the action log's vault, checked by its
     SHA-256); what was there now is kept in that vault too, to put it back on undo."""
     tool = "file_restore"
+    persistent = True       # rev-013 cierre (K1): its intention survives a restart, with what undoes it
 
-    def apply(self, rv) -> bool:
+    def prepare(self, rv) -> bool:
+        """Before the intention is written: what is there now, kept in the vault (so the intention already knows how
+        to undo it), what will be left, and the owner and mode it will have (K4)."""
         from arx.modules import actionlog
         data = actionlog.blob(rv.get("blob"))
         path = str(rv.get("path") or "")
@@ -1238,9 +1255,34 @@ class _FileRestore(Actuator):
             rv["now_sha256"] = hashlib.sha256(cur[0]).hexdigest()
             if rv.get("expect_now") and rv["now_sha256"] != rv["expect_now"]:
                 return False         # it is not what the plan saw
+            rv["now_mode"], rv["now_owner"] = cur[1].st_mode & 0o7777, [cur[1].st_uid, cur[1].st_gid]
         rv["left_sha256"] = hashlib.sha256(data).hexdigest()
+        mode = rv.get("mode") if type(rv.get("mode")) is int else rv.get("now_mode")
+        if type(mode) is int:
+            safe = mode & ~SAFE_STRIP
+            if safe != mode:
+                rv["stripped"] = mode & SAFE_STRIP   # set-uid, set-gid or write for group and others: never left
+            rv["left_mode"] = safe
+        uid, gid = rv.get("uid"), rv.get("gid")
+        rv["left_owner"] = [uid, gid] if type(uid) is int and type(gid) is int else rv.get("now_owner")
+        rv["prepared"] = True
+        return True
+
+    def apply(self, rv) -> bool:
+        from arx.modules import actionlog
+        if not rv.get("prepared") and not self.prepare(rv):
+            return False
+        data = actionlog.blob(rv.get("blob"))
+        path = str(rv.get("path") or "")
+        if data is None:
+            return False
+        cur = _read_regular(path)
+        if (cur is None) != (rv.get("now_sha256") is None):
+            return False             # it appeared or went since it was prepared
+        owner = rv.get("left_owner")
         return _write_over(path, data, cur[1] if cur else None,
-                           expect_sha=rv.get("now_sha256") if cur is not None else None)
+                           expect_sha=rv.get("now_sha256") if cur is not None else None,
+                           mode=rv.get("left_mode"), owner=tuple(owner) if owner else None)
 
     def revert(self, rv):
         from arx.modules import actionlog
@@ -1253,8 +1295,10 @@ class _FileRestore(Actuator):
             # someone changed it after the revert: it is said, and not overwritten
             return tr("{path} changed after the revert: Arx does not overwrite it (its version of after is in the "
                       "vault: {sha})", path=path, sha=str(rv.get("now_blob"))[:12])
+        owner = rv.get("now_owner")
         return tr("{path} is again as it was after", path=path) if _write_over(
-            path, data, cur[1], expect_sha=rv.get("left_sha256")) else None
+            path, data, cur[1], expect_sha=rv.get("left_sha256"), mode=rv.get("now_mode"),
+            owner=tuple(owner) if owner else None) else None
 
     def applied(self, b, rv, view=None):
         cur = _read_regular(str(rv.get("path") or ""))
@@ -1264,6 +1308,20 @@ class _FileRestore(Actuator):
 class _KeyLine(Actuator):
     """One SSH key taken out of (or put back into) an authorized_keys file, by its fingerprint; the line is kept."""
     tool = "key_line"
+    persistent = True       # K1
+
+    def prepare(self, rv) -> bool:
+        """Before the intention: the lines that go (kept in the intention, to put them back if Arx dies half way)."""
+        if rv.get("add"):
+            return bool(rv.get("line"))
+        cur = _read_regular(str(rv.get("path") or ""))
+        if cur is None or not rv.get("fingerprint"):
+            return False
+        _body, gone = self._without(cur[0], str(rv["fingerprint"]))
+        if not gone:
+            return False
+        rv["removed"] = gone
+        return True
 
     @staticmethod
     def _without(data: bytes, fp: str) -> tuple[bytes, list[str]]:
@@ -1311,6 +1369,7 @@ _INVERSE_VERB = {"disable": "enable", "enable": "disable", "unmask": "mask", "ma
 class _UnitState(Actuator):
     """A unit enabled, disabled, masked or unmasked again (systemctl), and back on undo."""
     tool = "unit_state"
+    persistent = True       # K1
 
     def _systemctl(self, verb: str, rv) -> bool:
         unit = rv.get("unit")
@@ -1440,6 +1499,7 @@ class _PortStop(Actuator):
     """What listens on a port an account opened: stopped (SIGSTOP, its program copied to the vault, then SIGTERM), the
     same process by its start time. Not started again on undo (it says so)."""
     tool = "port_stop"
+    persistent = True       # K1
 
     def apply(self, rv) -> bool:
         pid, start = rv.get("pid"), rv.get("start")
