@@ -61,17 +61,19 @@ def _prune() -> None:
     items = list(_names.items())
     old, new = items[:len(items) // 2], items[len(items) // 2:]
     recent = {p for _i, p in new}
-    kept = dict([(i, p) for i, p in old if _first.get(p) == i and (p in recent or os.path.isdir(f"{ROOT}/{p}"))] + new)
+    from arx.modules import selfprotect
+    kept = dict([(i, p) for i, p in old if _first.get(p) == i and (p in recent or selfprotect._cg_isdir(f"{ROOT}/{p}"))]
+                + new)
     # enteros y de una vez: quien pregunta mientras tanto ve los de antes o los de después
     _names, _first = kept, {p: i for p, i in _first.items() if i in kept}
 
 
 def _dirs(rel: str) -> list[tuple[str, int]]:
-    """[(ruta, id)] de lo que cuelga de un cgroup."""
+    """[(ruta, id)] de lo que cuelga de un cgroup, desde la copia del árbol (selfprotect._cg_entries)."""
+    from arx.modules import selfprotect
     try:
-        with os.scandir(f"{ROOT}/{rel}" if rel else ROOT) as it:
-            return [(f"{rel}/{e.name}" if rel else e.name, e.stat(follow_symlinks=False).st_ino)
-                    for e in it if e.is_dir(follow_symlinks=False)]
+        return [(f"{rel}/{name}" if rel else name, ino)
+                for name, isdir, ino in selfprotect._cg_entries(f"{ROOT}/{rel}" if rel else ROOT) if isdir]
     except OSError:   # terminó entre medias
         return []
 
@@ -129,8 +131,15 @@ class _Watch:
         self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
 
     def add(self, rel: str) -> bool:
-        from arx.modules import events
-        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(f"{ROOT}/{rel}" if rel else ROOT),
+        from arx.modules import events, selfprotect
+        # por la copia del árbol (cg_tree_dir: el mismo inodo, sin lo montado encima). Sin copia (un núcleo sin
+        # open_tree), por la ruta: el aviso solo despierta, el id sale de la copia o de la raíz abierta (_cg_stat). Un
+        # árbol de prueba, donde está. Con la barra final también para la raíz: /proc/self/fd/N es un enlace, y con
+        # IN_DONT_FOLLOW el último tramo no se seguiría
+        base = ROOT
+        if ROOT == selfprotect.CGROUP_ROOT and (tree := selfprotect.cg_tree_dir()) != selfprotect._NO_TREE:
+            base = tree
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(f"{base}/{rel}"),
                                          events.IN_CREATE | events.IN_ONLYDIR | events.IN_DONT_FOLLOW)
         if wd >= 0:
             self.dirs[wd] = rel
@@ -165,8 +174,9 @@ class _Watch:
     def born(self, parent: str, name: str) -> None:
         rel = f"{parent}/{name}" if parent else name
         if parent:
-            try:
-                note(rel, os.stat(f"{ROOT}/{rel}").st_ino)
+            from arx.modules import selfprotect
+            try:   # el aviso solo despierta: el id sale de la copia del árbol
+                note(rel, selfprotect._cg_stat(f"{ROOT}/{rel}").st_ino)
             except OSError:
                 return   # terminó antes de poder mirarlo
         if parent and not nests(rel) or not self.add(rel):
