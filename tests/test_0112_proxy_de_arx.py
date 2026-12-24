@@ -138,7 +138,7 @@ class ArxWritesItsOwnDropin(unittest.TestCase):
                 mock.patch.object(service, "UNIT_PATH", units["arx.service"]), \
                 mock.patch.object(service, "SLICE_PATH", os.path.join(self.d, "arx.slice")), \
                 mock.patch.object(service, "MAINTENANCE_SLICE_PATH", os.path.join(self.d, "arx-maintenance.slice")), \
-                mock.patch.object(service, "_refresh_own_units", lambda sealed: []), \
+                mock.patch.object(service, "_units_to_refresh", lambda sealed: {}), \
                 mock.patch.object(service, "_persist_audit_rules", lambda: None), \
                 mock.patch.object(dnsearly, "UNIT_PATH", units["arx-dnsearly.service"]), \
                 mock.patch.object(gate, "UNIT_PATH", units["arx-gate.service"]), \
