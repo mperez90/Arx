@@ -92,8 +92,8 @@ class _Base(unittest.TestCase):
         self.f.main = {"arx.service": 500, "arx-gate.service": 600}
         self.f.started = {"arx.service": 50.0, "arx-gate.service": 40.0}
         self.f.members = {"arx.service": [500, 501], "arx-gate.service": [600]}
-        self.f.cgroup = {500: "/system.slice/arx.service", 501: "/system.slice/arx.service",
-                         600: "/system.slice/arx-gate.service"}
+        self.f.cgroup = {500: "/arx.slice/arx.service", 501: "/arx.slice/arx.service",
+                         600: "/arx.slice/arx-gate.service"}
         for p in self.f.patches():
             p.start()
             self.addCleanup(p.stop)

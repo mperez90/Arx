@@ -112,7 +112,7 @@ def limits_why(props, unit: str | None = None) -> str | None:
 def limits_in_use_why(unit: str, props: dict, root: str | None = None) -> str | None:
     """¿Bajan de lo que la unidad ocupa ahora (memory.current, pids.current, con LIMITS_USE_MARGIN)? Por qué; None si
     no (o si no se puede leer)."""
-    base = os.path.join(root or CGROUP, unit)
+    base = os.path.join(root or _unit_root(unit), unit)
     for prop, current in (("MemoryHigh", "memory.current"), ("MemoryMax", "memory.current"),
                           ("TasksMax", "pids.current")):
         n = limit_value(prop, props.get(prop)) if prop in props else None
@@ -209,7 +209,12 @@ def own_limits_dropin(unit: str, accepted: dict | None, path: str | None = None)
 PROTECTED_UNITS = (("arx.service", 1), ("arx-gate.service", 2), ("arx-dnsearly.service", 3))   # bpflsm.ROLE_*
 SOCK_DIR = "/run/arx"
 SOCK = "/run/arx/gate.sock"
-CGROUP = "/sys/fs/cgroup/system.slice"
+# S1: las unidades de Arx cuelgan de su propio slice de primer nivel: lo que se haga con system.slice (set-property,
+# la reserva de kubelet, congelarlo) no llega a Arx. LEGACY_CGROUP: donde corre una unidad instalada antes, hasta que
+# vuelve a arrancar (systemd la pone entonces en el slice nuevo)
+ARX_SLICE = vitals.ARX_SLICE
+CGROUP = f"/sys/fs/cgroup/{ARX_SLICE}"
+LEGACY_CGROUP = f"/sys/fs/cgroup/{vitals.LEGACY_SLICE}"
 CGROUP_ROOT = "/sys/fs/cgroup"
 UNLOCK_MAX_MIN = 30
 # lo más que se lee de una petición al socket del gate. Antes 4 KiB: el estado del guardián (hasta 4096 pids
@@ -996,7 +1001,9 @@ def _cg_root():
     why = None
     for path in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
         try:
-            r = cgroupfs.Root(path)
+            # H1 de rev-clase7: una copia separada del montaje (lo montado debajo en este espacio de montajes no tapa
+            # nada de lo que se mira); sin poder hacerla, la ruta
+            r = cgroupfs.Root(path, clone=True)
         except OSError as e:
             why = why or f"{path}: {e}"
             continue
@@ -1060,7 +1067,7 @@ def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
     los ~35 ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los
     hay. Estar aquí NO es ser Arx (revisión S2): ver `_procs_of`. cgvista: desde la raíz, sin cruzar montajes."""
     out: list[int] = []
-    with _cg_view(root) as (r, base, _real):
+    with _cg_view(_unit_root(unit, root)) as (r, base, _real):
         if r is None:
             return out
         stack = [_rel(base, unit)]
@@ -1208,7 +1215,7 @@ def _identity_units() -> tuple[str, ...]:
 
 
 def _gate_props() -> tuple[str, ...]:
-    return ("MainPID", "ControlPID", "ActiveState", "Type", "InactiveExitTimestampMonotonic",
+    return ("MainPID", "ControlPID", "ActiveState", "Type", "ControlGroup", "InactiveExitTimestampMonotonic",
             "ActiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic", "DropInPaths", "FragmentPath", "ExecStart",
             "InvocationID",
             "NRestarts", "ExecMainStartTimestampMonotonic") + UNIT_EXEC_PROPS + \
@@ -1584,7 +1591,7 @@ def _cgroup_born(unit: str) -> float | None:
     """La hora (CLOCK_REALTIME, s) más temprana del directorio del cgroup de la unidad, o None. cgvista: desde la raíz
     de cgroup2 (la de /sys/fs/cgroup, o la de unified/ en un árbol híbrido: la misma que recorre _arx_cgfiles, así que
     su directorio está en `files` y su hora la guarda el núcleo); la jerarquía v1 de systemd, no (N2-a)."""
-    with _cg_view(CGROUP) as (r, base, _real):
+    with _cg_view(_unit_root(unit)) as (r, base, _real):
         if r is None:
             return None
         try:
@@ -1714,8 +1721,10 @@ def _candidates(unit: str, times: tuple | None = None) -> list[int]:
 def _untie(unit: str, cands: list[int], claimed: int) -> list[int]:
     """Con varios candidatos: fuera los que no están en el cgroup de la unidad, salvo el que nombra systemd y el que ya
     estaba comprobado. Si así no queda nadie, los de antes."""
-    want = _unit_cgroup(unit)
-    left = [p for p in cands if p == claimed or _proc_cgroup(p) in (None, want) or _registered(p, unit)]
+    def there(p: int) -> bool:
+        cg = _proc_cgroup(p)
+        return cg is None or in_unit_cgroup(cg, unit)
+    left = [p for p in cands if p == claimed or there(p) or _registered(p, unit)]
     return left or cands
 
 
@@ -1882,7 +1891,7 @@ def _lineage(main: int) -> list[int]:
 
 
 def _proc_cgroup(pid: int) -> str | None:
-    """El cgroup (v2) de un proceso, p. ej. «/system.slice/arx.service»; None si no se sabe."""
+    """El cgroup (v2) de un proceso, p. ej. «/arx.slice/arx.service»; None si no se sabe."""
     try:
         with open(f"/proc/{int(pid)}/cgroup", newline="\n") as f:
             for line in f:
@@ -1895,6 +1904,31 @@ def _proc_cgroup(pid: int) -> str | None:
 
 def _unit_cgroup(unit: str, root: str = CGROUP) -> str:
     return "/" + os.path.relpath(os.path.join(root, unit), "/sys/fs/cgroup")
+
+
+def systemd_unit_cgroup(unit: str) -> str | None:
+    """El cgroup en que systemd tiene la unidad (su ControlGroup), o None si no se sabe."""
+    cg = str(_systemd_show(unit, ("ControlGroup",)).get("ControlGroup") or "")
+    return cg or None
+
+
+def in_unit_cgroup(cg: str | None, unit: str) -> bool:
+    """¿Es `cg` el cgroup de esa unidad de Arx? El de su slice; o el de system.slice, solo mientras systemd la tiene
+    ahí (instalada antes de su slice propio y aún sin volver a arrancar)."""
+    if not cg:
+        return False
+    if cg == _unit_cgroup(unit):
+        return True
+    legacy = _unit_cgroup(unit, LEGACY_CGROUP)
+    return cg == legacy and systemd_unit_cgroup(unit) == legacy
+
+
+def _unit_root(unit: str, root: str | None = None) -> str:
+    """El slice en que está ahora esa unidad de Arx: el suyo o, mientras systemd la tiene ahí, system.slice."""
+    root = root or CGROUP
+    if root == CGROUP and systemd_unit_cgroup(unit) == _unit_cgroup(unit, LEGACY_CGROUP):
+        return LEGACY_CGROUP
+    return root
 
 
 def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[int]:
@@ -1956,7 +1990,7 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
             s.connect(path)
             peer = _peer_pid(s)
             if not peer or peer == os.getpid() or not _looks_like_arx(peer, "arx-gate.service") \
-                    or _proc_cgroup(peer) != _unit_cgroup("arx-gate.service") or not registered_gate(peer):
+                    or not in_unit_cgroup(_proc_cgroup(peer), "arx-gate.service") or not registered_gate(peer):
                 return None
             with contextlib.suppress(OSError, ValueError):
                 exchange(s, {"op": "status", "from_gate": True})
@@ -1968,13 +2002,13 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
 def _second_gate(pid) -> bool:
     """¿Quien pregunta es otro gate de Arx en el cgroup de su unidad (uno que systemd lanzó con este vivo)?"""
     return bool(pid) and pid != os.getpid() and _looks_like_arx(pid, "arx-gate.service") \
-        and _proc_cgroup(pid) == _unit_cgroup("arx-gate.service")
+        and in_unit_cgroup(_proc_cgroup(pid), "arx-gate.service")
 
 
 def _stop_post_of_guard(pid) -> bool:
     """¿Ese pid es lo que systemd está ejecutando ahora para arx.service (su ControlPID: el ExecStopPost de una parada),
     dentro del cgroup de la unidad? Preguntado a systemd en el momento, no a la caché."""
-    if pid is None or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+    if pid is None or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
         return False
     try:
         from arx import sdbus
@@ -1999,7 +2033,7 @@ def is_arx(pid) -> bool:
         st = _stat(main) if main is not None else None
         if st:
             mains[main] = st[1]
-        elif _proc_cgroup(os.getpid()) == _unit_cgroup(unit) and (me := _stat(os.getpid())):
+        elif in_unit_cgroup(_proc_cgroup(os.getpid()), unit) and (me := _stat(os.getpid())):
             mains[os.getpid()] = me[1]
     born = None
     for _ in range(LINEAGE_DEPTH):
@@ -2088,7 +2122,7 @@ def maybe_arx(pid) -> bool:
     if not st or st[0] != 1:
         return False
     for unit in _identity_units():
-        if _proc_cgroup(pid) == _unit_cgroup(unit) and _looks_like_arx(pid, unit):
+        if in_unit_cgroup(_proc_cgroup(pid), unit) and _looks_like_arx(pid, unit):
             if _main_pid(unit) is not None:
                 return False
             return _systemd_main(unit) == pid or _boot_clock() - st[1] / _clk_tck() < MAYBE_S
@@ -2105,7 +2139,7 @@ def verified_stop_post(pid, pidfd: int | None = None, accepted: dict | None = No
     corre (unitcheck); y el proceso es el programa de Arx con «service stopped», comprobado como el del guardián
     (arxprog.why_not) y con su pidfd: lo leído es de ese proceso y no de otro que reutilice el pid. Lo usan el firmante del
     gate y el ancla de la parada."""
-    if not isinstance(pid, int) or pid <= 1 or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+    if not isinstance(pid, int) or pid <= 1 or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
         return False
     try:
         from arx import sdbus
@@ -2171,7 +2205,7 @@ def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
     if pid is None:
         return False
     st = _stat(pid)
-    if not st or st[0] != 1 or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+    if not st or st[0] != 1 or not in_unit_cgroup(_proc_cgroup(pid), "arx.service"):
         return False
     with _fresh_lock:
         if _fresh["busy"] or 0 <= time.monotonic() - _fresh["at"] < FRESH_EVERY_S:
@@ -2221,7 +2255,7 @@ def self_identity_findings(env=None) -> list[dict]:
     else:
         _identity_seen.pop("main", None)
     cg, want = _proc_cgroup(me), _unit_cgroup("arx.service")
-    if cg is not None and cg != want:
+    if cg is not None and not in_unit_cgroup(cg, "arx.service"):
         if _identity_seen.get("cgroup") != cg:
             _identity_seen["cgroup"] = cg
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -2243,10 +2277,11 @@ def _cgfiles_key(root: str) -> tuple | None:
     """Qué cgroup es cada unidad (su inodo, que cambia si systemd la recrea); None si alguna tiene cgroups dentro o no
     se sabe: entonces se recorre siempre (uno de dentro recreado tendría ficheros nuevos con la misma cuenta)."""
     key = []
-    with _cg_view(root) as (r, base, _real):
-        if r is None:
-            return None
-        for unit, _role in PROTECTED_UNITS:
+    for unit, _role in PROTECTED_UNITS:
+        where = _unit_root(unit, root)
+        with _cg_view(where) as (r, base, _real):
+            if r is None:
+                return None
             d = _rel(base, unit)
             try:
                 ino = r.stat(d).st_ino
@@ -2254,7 +2289,7 @@ def _cgfiles_key(root: str) -> tuple | None:
                 ino = None
             if ino is not None and _cg_descendants(r, d) != 0:
                 return None
-            key.append((unit, ino))
+            key.append((unit, where, ino))
     return tuple(key)
 
 
@@ -2263,7 +2298,7 @@ _cgfiles_mode: list = [None]   # en el gate: protect.slice_writer de la configur
 
 def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str | None = None) -> dict[int, int]:
     """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
-    dentro) y de kill/freeze de system.slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
+    dentro) y de kill/freeze de su slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
     autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
     now = time.monotonic() if now is None else now
     writer_mode = _cgfiles_mode[0] if writer_mode is None else writer_mode
@@ -2287,45 +2322,64 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     seen: list[str] = []
-    with _cg_view(root) as (r, base, real):
-        if r is None:
-            _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root")
-            return out
-        for unit, role in PROTECTED_UNITS:
-            for dirpath, files in r.walk(_rel(base, unit)):
-                try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
-                    out[r.stat(dirpath).st_ino] = role
+    verified = True
+    why = None
+    by_root: dict[str, list] = {}
+    for unit, role in PROTECTED_UNITS:      # S1: cada unidad, en el slice en que está (el suyo, o aún system.slice)
+        by_root.setdefault(_unit_root(unit, root), []).append((unit, role))
+    for where in sorted(by_root, key=lambda w: w != root):
+        with _cg_view(where) as (r, base, real):
+            if r is None:
+                _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root")
+                return {}
+            for unit, role in by_root[where]:
+                for dirpath, files in r.walk(_rel(base, unit)):
+                    try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
+                        out[r.stat(dirpath).st_ino] = role
+                    except OSError:
+                        continue
+                    if dirpath == _rel(base, unit):
+                        seen.append(unit)
+                    for name in bpflsm.CG_FILES:
+                        if name in files:
+                            try:   # los topes, con su propio papel: pid 1 solo cuando puede con Arx (bpflsm)
+                                out[r.stat(_rel(dirpath, name)).st_ino] = \
+                                    bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
+                            except OSError:
+                                continue
+            for name in ("cgroup.kill", "cgroup.freeze"):
+                try:
+                    out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
                 except OSError:
                     continue
-                if dirpath == _rel(base, unit):
-                    seen.append(unit)
-                for name in bpflsm.CG_FILES:
-                    if name in files:
-                        try:   # los topes, con su propio papel: pid 1 solo cuando puede con Arx (bpflsm)
-                            out[r.stat(_rel(dirpath, name)).st_ino] = \
-                                bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
-                        except OSError:
-                            continue
-        for name in ("cgroup.kill", "cgroup.freeze"):
-            try:
-                out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
-            except OSError:
-                continue
-        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None)
-        _cg_caps_above(r, base, out, writer_mode)
+            verified = verified and r.checkable()
+            why = why or getattr(r, "clone_why", None)
+            _cg_caps_above(r, base, out, writer_mode, own=where == CGROUP)
+    _cgfiles_view.update(units=tuple(seen), verified=verified, real=real, why=why)
     return out
 
 
-def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None) -> None:
+def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None, own: bool = True) -> None:
     from arx.modules import bpflsm
-    # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
-    # cgroups) también limitan al guardián: con su propio rol (ROLE_SLICE_LIMITS), que pid 1 escribe siempre (el
-    # administrador los cambia por systemd); el guardián y el gate también; nadie más
-    # con kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, memory.max y pids.max no: lo que
+    # S1: el slice de Arx es de Arx: sus topes llevan ROLE_LIMITS, como los de sus unidades (pid 1 solo con la ventana,
+    # en un apagado o con el guardián colgado). Encima solo queda la raíz, sin topes.
+    # revisión R6c (una unidad que aún corre en system.slice): los topes de system.slice (y de los cgroups de encima,
+    # mientras sean del sistema de ficheros de cgroups) también la limitan: con su propio rol (ROLE_SLICE_LIMITS), que
+    # pid 1 escribe siempre (el administrador los cambia por systemd); el guardián y el gate también; nadie más. Con
+    # kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, memory.max y pids.max no: lo que
     # kubelet escribe es legítimo y estable, y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo
     # dice arx doctor). memory.high y memory.swap.max, siempre
-    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
     d = base
+    if own and base:
+        for name in bpflsm.CG_ATTR_FILES:
+            try:
+                out.setdefault(r.stat(_rel(d, name)).st_ino, bpflsm.ROLE_LIMITS)
+            except OSError:
+                continue
+        d = d.rpartition("/")[0]
+        if not d:
+            return
+    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
     while r.exists(_rel(d, "cgroup.controllers")):
         for name in (n for n in bpflsm.CG_ATTR_FILES if n not in skip):
             try:
@@ -2338,7 +2392,7 @@ def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None) -> None:
 
 
 def cg_mount_points() -> dict[int, int]:
-    """cgvista (M1, pieza 3): lo de más sobre lo que no se monta: la raíz de cgroup2 y system.slice (con el papel que
+    """cgvista (M1, pieza 3): lo de más sobre lo que no se monta: la raíz de cgroup2 y el slice de Arx (con el papel que
     pid 1 pasa siempre, ROLE_SLICE_LIMITS; no van en `files`, ver bpflsm.mount_program)."""
     from arx.modules import bpflsm
     out: dict[int, int] = {}
@@ -2460,7 +2514,7 @@ def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
     cgroup.threads que no son de ninguno de ellos (verificación final N3: en un subgrupo «threaded» van hilos sueltos).
     cgvista: se lee desde la raíz, sin cruzar montajes; las claves siguen siendo rutas (las de verdad)."""
     out: dict[str, list[int]] = {}
-    with _cg_view(root) as (r, base, _real):
+    with _cg_view(_unit_root(unit, root)) as (r, base, _real):
         if r is None:
             return out
         stack = [_rel(base, unit)]
@@ -4364,9 +4418,9 @@ class Keeper:
                     bpflsm.ROLE_WATCH: "arx-dnsearly.service"}.get(role)
             if unit is None:
                 continue
-            cg, want = _proc_cgroup(pid), _unit_cgroup(unit)
+            cg = _proc_cgroup(pid)
             key = ("moved", pid, cg)
-            if cg is not None and cg != want and key not in told:
+            if cg is not None and not in_unit_cgroup(cg, unit) and key not in told:
                 told.add(key)
                 with self.lock:
                     self.events.append({"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
@@ -7085,9 +7139,18 @@ class Keeper:
             if activated:
                 self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**a, "status": "active"}}}
                 self._accts_vouched = True
+        saved = self._persist_auth(now=resting or activated)
+        if activated and not saved:
+            # sin poder sellarla, la activación no se queda solo en memoria: se deshace (la cuenta sigue «pendiente»
+            # en lo que el gate tiene; la activa el anuncio de quien la escribe en accounts.json, cuando se pueda)
+            with self.state_lock:
+                cur = (self.accts.get("accounts") or {}).get(name)
+                if isinstance(cur, dict) and cur.get("status") == "active":
+                    self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**cur, "status": "pending"}}}
+            activated = False
         if activated:
             self._event("self_account_activated", peer=pid, account=name, channel=channel)
-        if not self._persist_auth(now=resting or activated) and resting:
+        if not saved and resting:
             with self.state_lock:
                 self.grants.pop(token, None)
             return {"ok": False, "why": self._rest_why(), "wait": 0}
@@ -9393,9 +9456,11 @@ def arx_bpf_ids() -> set[int]:
         return set()
 
 
-def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool:
+def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool | str:
     """Antes de reiniciar el gate: ¿tiene ya (sellado) lo que hay en accounts.json? Con tope. True sin cuentas, sin gate
-    que conteste (nada que perder en él) o cuando coincide."""
+    que conteste (nada que perder en él) o cuando coincide. «ahead»: el gate va por delante (tiene activa una cuenta
+    cuyo código ya comprobó y que accounts.json aún dice pendiente: la orden que la activaba no llegó a escribirlo):
+    reiniciarlo no pierde nada."""
     from arx import accounts
     if not accounts.exist():
         return True
@@ -9407,8 +9472,14 @@ def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool:
         if "accounts_body" not in st:
             return True                  # un gate de antes, que no lo dice: como hasta ahora
         try:
-            if st.get("accounts_body") == accounts.body_print(accounts.snapshot()):
+            snap = accounts.snapshot()
+            if st.get("accounts_body") == accounts.body_print(snap):
                 return True
+            flipped = {n: {**a, "status": "active"} if isinstance(a, dict) and a.get("status") == "pending" else a
+                       for n, a in (snap.get("accounts") or {}).items()}
+            if flipped != snap.get("accounts") and \
+                    st.get("accounts_body") == accounts.body_print({**snap, "accounts": flipped}):
+                return "ahead"
         except Exception as _err:  # noqa: BLE001 - sin poder leer las cuentas: no se reinicia a ciegas
             vitals.swallowed("selfprotect.gate_holds_accounts", _err)
         if time.monotonic() >= deadline:
@@ -9912,7 +9983,7 @@ def known_to_gate(wait: float = KNOWN_WAIT_S, creating: bool | None = None) -> b
     Arx (leer /proc/kcore, cargar BPF que lee memoria del núcleo) y de lo que solo es suyo (plantar cebos). True: ya está;
     False: el gate contesta y aún no lo da por comprobado; None: no hay gate que conteste, o no es el servicio (nadie
     niega nada, o no se sabe). `creating`: ver creating_bpf."""
-    if _proc_cgroup(os.getpid()) != _unit_cgroup("arx.service"):
+    if not in_unit_cgroup(_proc_cgroup(os.getpid()), "arx.service"):
         return None
     until = time.monotonic() + wait
     while True:
@@ -10173,7 +10244,7 @@ def _unit_state(unit: str) -> str | None:
 
 def _unit_procs(unit: str) -> bool:
     """¿Queda algún proceso en el cgroup de la unidad? (uno que negó su parada sigue ahí aunque systemd la dé por caída)"""
-    for root in (CGROUP, f"{CGROUP_ROOT}/systemd/system.slice"):
+    for root in (CGROUP, LEGACY_CGROUP, f"{CGROUP_ROOT}/systemd/{ARX_SLICE}", f"{CGROUP_ROOT}/systemd/system.slice"):
         try:
             with open(f"{root}/{unit}/cgroup.procs", encoding="ascii", newline="\n") as f:
                 if f.read(64).split():
@@ -11528,7 +11599,7 @@ def _unit_limit(target, root: str | None = None) -> str | None:
 
 
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
-    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (system.slice…) y systemd no lo está congelando
+    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (arx.slice) y systemd no lo está congelando
     (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
     nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
     if not isinstance(target, int):
@@ -11652,7 +11723,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"self_secrets_read|{e.get('exe')}|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
             # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
-            # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd
+            # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar arx.slice congela a Arx) y systemd
             # lo apunta en su diario («Failed to thaw slice»), pero no es un intento de congelar: dicho una vez al día
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("systemd thaws {slice} every time it starts a service; the kernel holds that write "
@@ -11769,13 +11840,12 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("starving the gate of memory or tasks makes it look hung so that systemd stops it: "
                                   "look at who changed its unit (systemctl set-property, a drop-in)"),
                         "fp_key": f"self_tamper|gate_limits|{int(float(e.get('at') or 0)) // 3600}"})
-        elif a == "self_slice_limits_restored":   # el gate repuso los topes del slice de encima
+        elif a == "self_slice_limits_restored":   # el gate quitó los topes puestos al slice de Arx
             what = ", ".join(str(x) for x in (e.get("what") or []))[:200]
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("the limits of the slice above Arx's units were below what Arx needs ({what}): put "
-                                     "back", what=what),
-                        "why": tr("a lower limit on the slice above (systemctl set-property system.slice) slows Arx "
-                                  "down as much as one on its own unit: look at who changed it"),
+                        "detail": tr("someone put limits on Arx's slice ({what}): taken off", what=what),
+                        "why": tr("a limit on Arx's slice (systemctl set-property arx.slice) slows Arx down as much as one "
+                                  "on its own unit: look at who changed it"),
                         "fp_key": f"self_tamper|slice_limits|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_unit_limits_ignored":   # topes guardados por debajo del mínimo de su unidad: no se toman
             out.append({"sev": "high", "kind": "self_tamper",
@@ -12052,6 +12122,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("only Arx tells systemd its main process. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_cgroup_view" and str(e.get("why") or "").startswith("open_tree"):   # H1: sin su copia
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's gate cannot take its own copy of the cgroup tree ({why}): it keeps "
+                                     "protecting what it protected before and takes nothing away",
+                                     why=e.get("why")),
+                        "why": tr("without that copy, what is mounted under /sys/fs/cgroup in its mount namespace "
+                                  "would hide what is under it. Look at:  sudo arx doctor"),
+                        "fp_key": f"self_tamper|cgview|open_tree|{e.get('why')}"})
         elif a == "self_cgroup_view":   # cgvista (M1)
             what = ", ".join(e.get("missing") or []) or (tr("the view cannot be checked without crossing mounts")
                                                          if not e.get("verified") else "—")
@@ -12343,7 +12421,7 @@ def _cgroup_limits(unit: str) -> dict:
     out = {}
     for prop, name in LIMIT_PROPS.items():
         try:
-            with open(os.path.join(CGROUP, unit, name), encoding="ascii", newline="\n") as f:
+            with open(os.path.join(_unit_root(unit), unit, name), encoding="ascii", newline="\n") as f:
                 out[prop] = f.read().strip()
         except OSError:
             continue
@@ -12371,7 +12449,7 @@ def _wait_limits(unit: str, props: dict, timeout: float = LIMITS_APPLY_S) -> boo
         now = {}
         for name in want:
             try:
-                with open(os.path.join(CGROUP, unit, name), encoding="ascii", newline="\n") as f:
+                with open(os.path.join(_unit_root(unit), unit, name), encoding="ascii", newline="\n") as f:
                     now[name] = f.read().strip()
             except OSError:
                 now[name] = None
@@ -14131,7 +14209,7 @@ def _start_relay(relay: dict) -> str | None:
                         "-p", "RefuseManualStop=yes", "-p", "SendSIGKILL=no", "-p", "TimeoutStopSec=15",
                         # como el gate: fuera de la transacción del apagado (revisión M4)
                         "-p", "DefaultDependencies=no", "-p", "After=local-fs.target sysinit.target",
-                        "-p", "CPUWeight=10000", "-p", "Nice=-10",
+                        "-p", "CPUWeight=10000", "-p", "Nice=-10", f"--slice={ARX_SLICE}",
                         "--description=Arx gate relay (package update)", "--",
                         *shlex.split(cmd), "gate", "relay", *sets, "--pyz-digest", spec,
                         *(["--probe-pids", ",".join(str(x) for x in _probe_pids)] if _probe_pids else [])],
@@ -14894,25 +14972,6 @@ def _keep_unit_files() -> tuple[list[str], list[str]]:
     return fixed, failed
 
 
-SLICE_CONTROL_ROOTS = ("/etc/systemd/system.control", "/run/systemd/system.control")   # los de set-property
-
-
-def arx_floor(accepted: dict | None = None) -> dict:
-    """Lo que necesitan juntas las unidades de Arx en los cgroups de encima: la suma de sus MemoryMax (para memory.high
-    y memory.max) y de sus TasksMax (pids.max), con lo que aceptó una cuenta."""
-    from arx.modules import dnsearly, gate, service
-    accepted = accepted or {}
-    units = [(service.GUARD_LIMITS, "arx.service"), (gate.GATE_LIMITS, "arx-gate.service")]
-    if os.path.exists(dnsearly.UNIT_PATH):
-        units.append((unit_caps(dnsearly.unit_text("/usr/bin/arx")), dnsearly.UNIT))
-    mem = tasks = 0
-    for base, unit in units:
-        d = declared_limits(base, accepted.get(unit))
-        mem += d.get("memory.max") or base.get("memory.max") or 0
-        tasks += d.get("pids.max") or base.get("pids.max") or 0
-    return {"memory.high": mem, "memory.max": mem, "pids.max": tasks}
-
-
 def unit_caps(text: str) -> dict:
     """Los topes que declara el texto de una unidad, como los ficheros del cgroup (None: sin tope)."""
     out = {name: None for name in LIMIT_PROPS.values()}
@@ -14924,7 +14983,7 @@ def unit_caps(text: str) -> dict:
 
 
 def _slices_above(root: str = CGROUP) -> list[str]:
-    """Los cgroups de encima de las unidades de Arx (system.slice y los suyos, sin la raíz)."""
+    """Los cgroups de encima de las unidades de Arx (arx.slice, sin la raíz)."""
     out, d = [], root.rstrip("/")
     while d and d != CGROUP_ROOT and os.path.exists(os.path.join(d, "cgroup.controllers")):
         out.append(d)
@@ -14935,69 +14994,35 @@ def _slices_above(root: str = CGROUP) -> list[str]:
     return out
 
 
-def keep_slices(floor: dict, root: str = CGROUP, control_roots=SLICE_CONTROL_ROOTS) -> tuple[list[str], list[str]]:
-    """Los cgroups de encima de Arx con un tope de memoria o de tareas por debajo de lo que Arx necesita (`floor`): los
-    drop-ins de set-property que lo bajan se quitan, y el fichero se vuelve a escribir con lo que necesita (salvo lo
-    que escribe kubelet, vitals.slice_writer). (drop-ins quitados, topes repuestos «slice/fichero=antes»)."""
-    removed, restored = [], []
-    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
-    for d in _slices_above(root):
+def keep_slices(root: str = CGROUP) -> list[str]:
+    """S1: el slice de Arx no tiene topes (los de cada unidad bastan): uno puesto desde fuera vuelve a «max». Los
+    drop-ins que lo ponían (set-property) los quita keep_units, como los de las unidades. Lo repuesto,
+    «slice/fichero=antes»."""
+    from arx.modules import bpflsm
+    restored = []
+    for d in _slices_above(root)[:1]:   # el de Arx; encima, la raíz
         name = os.path.basename(d)
-        for croot in control_roots:
-            folder = os.path.join(croot, f"{name}.d")
-            try:
-                files = sorted(os.listdir(folder))
-            except OSError:
-                continue
-            for f in files:
-                path = os.path.join(folder, f)
-                if not f.endswith(".conf") or not _lowers(path, floor):
-                    continue
-                try:
-                    os.unlink(path)
-                    removed.append(path)
-                except OSError:
-                    continue
-        for fname, want in floor.items():
-            if fname in skip or not want:
-                continue
+        for fname in bpflsm.CG_ATTR_FILES:
             path = os.path.join(d, fname)
             try:
                 with open(path, encoding="ascii", newline="\n") as fh:
                     cur = fh.read().strip()
             except OSError:
                 continue
-            if cur == "max" or not cur.isdigit() or int(cur) >= want:
+            if cur in ("", "max"):
                 continue
             try:
                 with open(path, "w", encoding="ascii") as fh:
-                    fh.write(str(want))
+                    fh.write("max")
                 restored.append(f"{name}/{fname}={cur}")
             except OSError:
                 continue
-    return removed, restored
-
-
-def _lowers(path: str, floor: dict) -> bool:
-    """¿Ese drop-in pone algún tope de memoria o de tareas por debajo de `floor`?"""
-    try:
-        text = textread(Path(path))
-    except OSError:
-        return False
-    for line in textlines(text):
-        k, _, v = line.partition("=")
-        k = k.strip()
-        if k in ("MemoryHigh", "MemoryMax", "TasksMax"):
-            n = limit_value(k, v)
-            want = floor.get(LIMIT_PROPS[k])
-            if isinstance(n, int) and not isinstance(n, bool) and want and n < want:
-                return True
-    return False
+    return restored
 
 
 def _in_guard_unit() -> bool:
     """¿Corre esto el guardián, en el cgroup de arx.service? (lo de keep_units es suyo: sus topes son los de su proceso)"""
-    return _proc_cgroup(os.getpid()) == _unit_cgroup("arx.service")
+    return in_unit_cgroup(_proc_cgroup(os.getpid()), "arx.service")
 
 
 def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
@@ -15024,7 +15049,7 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
     if unknown:
         accepted = {u: p for u in LIMITS_UNITS.values() if (p := plausible_limits(u))}
     removed, stuck = [], []
-    for unit in _identity_units():
+    for unit in (*_identity_units(), ARX_SLICE):   # S1: también los del slice de Arx (set-property arx.slice…)
         for path in foreign_dropins(unit, accepted):
             try:
                 os.unlink(path)
@@ -15033,9 +15058,9 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
                 continue
             except OSError:
                 stuck.append(path)
-    slice_dropins, slice_limits = keep_slices(arx_floor(accepted))
-    if removed or slice_dropins:
-        for d in sorted({os.path.dirname(p) for p in removed + slice_dropins}):
+    slice_limits = keep_slices()
+    if removed:
+        for d in sorted({os.path.dirname(p) for p in removed}):
             with contextlib.suppress(OSError):
                 os.rmdir(d)          # solo si quedó vacío
         _daemon_reload()
@@ -15061,12 +15086,11 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
                     "why": tr("lowering the limits of Arx's units (systemctl set-property) or adding orders to them makes "
                               "Arx look hung or stop without an account: look at who wrote them"),
                     "fp_key": f"self_tamper|unit_dropins|{hour}"})
-    if slice_dropins or slice_limits:
+    if slice_limits:
         out.append({"sev": "crit", "kind": "self_tamper",
-                    "detail": tr("the limits of the slice above Arx's units were below what Arx needs ({what}): put "
-                                 "back", what=", ".join(slice_limits + slice_dropins)[:300]),
-                    "why": tr("a lower limit on the slice above (systemctl set-property system.slice) slows Arx down "
-                              "as much as one on its own unit: look at who changed it"),
+                    "detail": tr("someone put limits on Arx's slice ({what}): taken off", what=", ".join(slice_limits)[:300]),
+                    "why": tr("a limit on Arx's slice (systemctl set-property arx.slice) slows Arx down as much as one "
+                              "on its own unit: look at who changed it"),
                     "fp_key": f"self_tamper|slice_limits|{hour}"})
     if fixed or failed:
         out.append({"sev": "crit", "kind": "self_tamper",

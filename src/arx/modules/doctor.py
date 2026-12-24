@@ -1086,9 +1086,14 @@ def check_gate_pin(c: dict) -> dict:
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}
+    lim = st.get("limits") if isinstance(st.get("limits"), dict) else {}
+    limits = tr("the gate cannot put back its limits nor those of Arx's slice: {why}", why=str(lim["why"])[:160]) \
+        if lim.get("why") else None    # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups
     if not b.get("kernel"):
+        if limits:
+            return _check("gate_pin", WARN, limits, tr("look at  arx gate status  and  journalctl -u arx-gate"))
         return _check("gate_pin", OK, tr("the gate does not decide in the kernel here (bpf-lsm backend off)"))
-    problems = []
+    problems = [limits] if limits else []
     if b.get("pin_why"):
         problems.append(tr("not pinned in the self-protection set: {why}", why=str(b["pin_why"])[:160]))
     if b.get("beat_why"):
