@@ -95,16 +95,19 @@ RM_BATCH = 64           # subcarpetas que se apuntan por lectura de una carpeta 
 RM_NAMES_MAX = 1 << 20  # bytes de nombres apuntados (y de lo que no se pudo quitar) en todo el borrado
 
 
-def rmtree(top) -> bool:
+def rmtree(top, unlink=None, rmdir=None) -> bool:
     """Como shutil.rmtree(top, ignore_errors=True), sin recursión (shutil también se llama a sí mismo en un árbol hondo)
     y con la memoria acotada sea cual sea el árbol: baja a una subcarpeta, quita sus ficheros y sube con rmdir. En
     memoria, la ruta de ahora y, por cada carpeta de ella, como mucho RM_BATCH subcarpetas por quitar y lo que no se
     pudo quitar (RM_NAMES_MAX bytes en total: más, y se deja). Sin seguir enlaces: un enlace se quita. Para un árbol de
-    Arx con la forma de otro (las copias de recovery). True si ya no está."""
+    Arx con la forma de otro (las copias de recovery). True si ya no está. `unlink` y `rmdir`: cómo se quita cada cosa
+    (los de treeops, en los árboles de Arx: lo que el núcleo niega se le pide al gate)."""
+    unlink = unlink or os.unlink
+    rmdir = rmdir or os.rmdir
     top = os.fspath(top)
     try:
         if os.path.islink(top) or not os.path.isdir(top):
-            os.unlink(top)
+            unlink(top)
             return True
     except FileNotFoundError:
         return True
@@ -130,7 +133,7 @@ def rmtree(top) -> bool:
                                 break
                             continue
                         try:
-                            os.unlink(e.path)
+                            unlink(e.path)
                         except FileNotFoundError:
                             pass
                         except OSError:
@@ -147,7 +150,7 @@ def rmtree(top) -> bool:
             levels.append(([], set()))
             continue
         try:
-            os.rmdir(d)
+            rmdir(d)
             gone = True
         except FileNotFoundError:
             gone = True

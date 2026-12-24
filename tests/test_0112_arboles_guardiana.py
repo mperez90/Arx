@@ -13,17 +13,23 @@ import os
 import unittest
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
-PRIMITIVES = {"arx/modules/treeops.py", "arx/modules/safepath.py"}   # los que borran por todos
+PRIMITIVES = {"arx/modules/treeops.py", "arx/modules/safepath.py",   # los que borran por todos
+              "arx/fswalk.py"}       # rmtree con la memoria acotada: treeops.rmtree le pasa sus maneras de quitar
 KINDS = {("os", "unlink"), ("os", "remove"), ("os", "rmdir"), ("os", "removedirs"), ("shutil", "rmtree"),
          ("safepath", "unlink")}
 
 # (módulo, función, llamada, argumento) -> por qué no va por treeops
 OUTSIDE = {
+    ("arx/modules/doors.py", "_revoked", "os.unlink", "tmp"): "un temporal de tempfile, fuera de Arx",
+    ("arx/modules/gate.py", "_say_window_lost", "os.unlink", "WINDOW_LOST"): "/run/arx",
+    ("arx/modules/kdoors.py", "_write", "os.unlink", "DROPIN"): "/etc/modprobe.d",
+    ("arx/modules/selfprotect.py", "clear_window_stop", "os.unlink", "p"): "/run/arx",
+    ("arx/modules/service.py", "report_unsaid", "os.unlink", "UNSAID"): "/run/arx",
+    ("arx/modules/bpflsm.py", "replace_pin", "os.unlink", "tmp"): "bpffs",
+    ("arx/modules/aptchain.py", "apt_download", "shutil.rmtree", "tmp"): "/var/tmp: el directorio propio de _apt",
     ("arx/config.py", "_run_reject", "os.unlink", "f"): "/run/arx: las capas del estado durante el reposo del disco",
-    ("arx/config.py", "_run_mirror", "os.unlink", "tmp"): "/run/arx: la copia en memoria",
     ("arx/config.py", "_run_forget", "os.unlink", "f"): "/run/arx: las capas del estado durante el reposo del disco",
     ("arx/config.py", "adopt_run_overlays", "os.unlink", "f"): "/run/arx: las capas que se toman al acabar el reposo",
-    ("arx/sdbus.py", "publish", "os.unlink", "tmp"): "/run: lo que se publica para otros procesos",
     ("arx/modules/ransomcanary.py", "_remove_one", "os.unlink", "name"): "los señuelos, en los datos del servidor",
     ("arx/modules/service.py", "_take_memory_mark", "os.unlink", "MEMORY_RESTART"): "/run/arx",
     ("arx/modules/service.py", "clear_upgrade_mark", "os.unlink", "UPGRADE_MARK"): "/run/arx",
@@ -35,7 +41,6 @@ OUTSIDE = {
     ("arx/modules/selfprotect.py", "valid_mark", "os.unlink", "SHUTDOWN_MARK"): "/run/arx",
     ("arx/modules/selfprotect.py", "gate_places", "os.unlink", "SHUTDOWN_MARK"): "/run/arx",
     ("arx/modules/selfprotect.py", "Keeper._sweep_foreign", "os.rmdir", "d"): "cgroups de dentro de las unidades de Arx",
-    ("arx/modules/sensors.py", "persist_audit_rules", "os.unlink", "tmp"): "/etc/audit/rules.d",
     ("arx/modules/sensors.py", "remove_audit_rules_file", "os.unlink", "ARX_AUDIT_RULES"): "/etc/audit/rules.d",
     ("arx/modules/sensors.py", "_cursor_dir", ".unlink", "run / 'journal-sshd.cursor'"): "/run/arx",
     ("arx/modules/sensors.py", "_cursor_dir", ".unlink", "run / 'journal-sshd.fresh'"): "/run/arx",
@@ -68,7 +73,6 @@ OUTSIDE = {
     ("arx/modules/bpflsm.py", "drop_gate_pins", "os.unlink", "os.path.join(path, n)"): "bpffs",
     ("arx/modules/bpflsm.py", "discard_set", "os.unlink", "os.path.join(path, n)"): "bpffs",
     ("arx/modules/bpflsm.py", "discard_set", "os.rmdir", "path"): "bpffs",
-    ("arx/modules/bpflsm.py", "SecretGuard.mend", "os.unlink", "tmp"): "bpffs",
     ("arx/modules/keyfiles.py", "Apart._leave", "os.unlink", "self.tmp"): "las llaves de ssh de los usuarios",
     ("arx/modules/response/freezer.py", "_drop_cell", "os.rmdir", "f'{CGROUP_FS}/{cell}'"): "cgroups",
     ("arx/modules/response/confinement.py", "_remove_own_dropin", "os.unlink", "target"): "drop-ins de otras unidades",

@@ -164,24 +164,10 @@ def rmdir(path, missing_ok: bool = False) -> bool:
 def rmtree(path, ignore_errors: bool = False) -> bool:
     """Quita un directorio entero de un sitio de Arx, de abajo arriba, sin seguir enlaces. True si no queda. Con
     `ignore_errors`, lo que no se pudo quitar se queda y no es un error (como shutil.rmtree)."""
-    if ignore_errors:
-        try:
-            return rmtree(path)
-        except OSError:
-            return not os.path.lexists(str(path))
+    from arx import fswalk
     p = str(path)
-    if not os.path.lexists(p):
-        return True
-    if not os.path.isdir(p) or os.path.islink(p):
-        return remove(p)
-    for dirpath, dirnames, filenames in os.walk(p, topdown=False, followlinks=False):
-        for name in filenames:
-            remove(os.path.join(dirpath, name))
-        for name in dirnames:
-            full = os.path.join(dirpath, name)
-            if os.path.islink(full):
-                remove(full)
-            else:
-                rmdir(full, missing_ok=True)
-    rmdir(p, missing_ok=True)
-    return not os.path.lexists(p)
+    # sin recursión y con la memoria acotada (fswalk): una copia con la forma de un árbol hondo no la agota
+    gone = fswalk.rmtree(p, unlink=lambda f: remove(f, missing_ok=False), rmdir=lambda d: rmdir(d))
+    if not gone and not ignore_errors:
+        raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), p)
+    return gone

@@ -1103,7 +1103,7 @@ def write_proxy_dropin(url: str | None) -> bool:
         if text is None:
             if not os.path.exists(PROXY_DROPIN):
                 return True
-            os.unlink(PROXY_DROPIN)
+            treeops.remove(PROXY_DROPIN, missing_ok=False)
         else:
             os.makedirs(os.path.dirname(PROXY_DROPIN), mode=0o755, exist_ok=True)
             if safepath.replace_file(PROXY_DROPIN, text.encode(), 0o644) != "ok":
@@ -2005,7 +2005,7 @@ def uninstall() -> int:
     for path in (PROXY_DROPIN, *(os.path.join(f"{s}.d", selfprotect.LIMITS_DROPIN_NAME)
                                  for s in (SLICE_PATH, MAINTENANCE_SLICE_PATH))):
         try:
-            os.unlink(path)
+            treeops.remove(path, missing_ok=False)
         except OSError:
             pass
     remove_auto_timer()   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está

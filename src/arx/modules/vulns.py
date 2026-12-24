@@ -256,9 +256,9 @@ def _ingest(db: sqlite3.Connection, entry: dict, eco: str) -> None:
 def _new_index(db_path: str):
     """Un índice vacío en un fichero aparte. Al acabar el bloque queda en el disco (sqlite lo asegura al confirmar) y sustituye al
     anterior; si algo falla, el anterior sigue y del nuevo no queda nada."""
-    tmp = f"{db_path}.new"
+    tmp = str(treeops.temp_for(db_path, f"{os.path.basename(db_path)}.new"))
     with contextlib.suppress(FileNotFoundError):
-        os.unlink(tmp)
+        treeops.remove(tmp, missing_ok=False)
     try:
         with contextlib.closing(sqlite3.connect(tmp)) as db:
             db.executescript(SCHEMA)
@@ -268,7 +268,7 @@ def _new_index(db_path: str):
     except BaseException:
         for left in (tmp, tmp + "-journal"):
             with contextlib.suppress(OSError):
-                os.unlink(left)
+                treeops.remove(left, missing_ok=False)
         raise
     config._fsync_dir(os.path.dirname(db_path) or ".")
 

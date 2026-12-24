@@ -242,7 +242,7 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
         try:
             return copy_version(b, name, cfg)
         except (OSError, sqlite3.Error) as e:   # a medias no vale: fuera, y se dice por qué en el estado y en el aviso
-            fswalk.rmtree(_copies_root() / _rootkey(b["root"]) / (name + ".part"))
+            treeops.rmtree(_copies_root() / _rootkey(b["root"]) / (name + ".part"), ignore_errors=True)
             return None, tr("the copy could not be written to the disk ({err})",
                             err=getattr(e, "strerror", None) or type(e).__name__)
     return None, b.get("why") or tr("no backend")
@@ -344,7 +344,7 @@ def _leftovers(base) -> None:
         return
     for n in names:
         if n.endswith(".part"):
-            fswalk.rmtree(Path(base) / n)
+            treeops.rmtree(Path(base) / n, ignore_errors=True)
 
 
 def _store_bytes(base) -> int | None:

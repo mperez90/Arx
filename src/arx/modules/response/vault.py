@@ -73,7 +73,7 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
                     os.replace(tmp, q)
                 except BaseException:
                     with contextlib.suppress(OSError):
-                        os.unlink(tmp)
+                        treeops.remove(tmp, missing_ok=False)
                     raise
                 finally:
                     os.close(out)

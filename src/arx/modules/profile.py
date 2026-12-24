@@ -2922,7 +2922,8 @@ def accept(item: str) -> bool:
 def release_all() -> int:
     """Quita los drop-ins y ficheros de vigilancia (al desinstalar el servicio)."""
     try:
-        os.unlink(cutchain.path())
+        from arx.modules import treeops
+        treeops.remove(cutchain.path(), missing_ok=False)
     except OSError:   # nunca se cortó a ninguno
         pass
     st = load()
