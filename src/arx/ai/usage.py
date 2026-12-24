@@ -371,6 +371,11 @@ def estimate(payload: dict, model: str, cfg: dict | None, max_tokens: int | None
     return inp + out, cost(model, inp, out, cfg=cfg)
 
 
+def _key(who: str | None) -> str | None:
+    """Con qué nombre se apunta y se busca lo de quien gasta."""
+    return redact.cut(who, 80) if who else None
+
+
 def from_net(who: str | None) -> bool:
     """¿Lo provocó algo de fuera (la red de un origen: response.actor_spender)?"""
     return str(who or "").startswith("ip:")
@@ -396,18 +401,18 @@ def _with_flying(d: dict, mine: list[dict]) -> dict:
 
 def of_actor(data: dict, live: list[dict], who: str | None, now: float | None = None) -> dict | None:
     """{calls, tokens, usd} de lo que provocó hoy ese actor, con lo que tiene en vuelo; None si no se sabe quién es."""
-    if not who or who == "?":
+    if not (who := _key(who)) or who == "?":
         return None
     d = (((data.get("days") or {}).get(_day(now)) or {}).get("by_actor") or {}).get(who) or {}
     return _with_flying(d, [e for e in live if e.get("who") == who])
 
 
 def _count_actor(d: dict, who: str | None, tokens: int, usd: float | None) -> None:
-    if not who or who == "?":
+    if not (who := _key(who)) or who == "?":
         return
     by = d.setdefault("by_actor", {})
     new = {"calls": 0, "tokens": 0, "usd": 0.0}
-    for a in (by.setdefault(str(who)[:80], dict(new)), *((d.setdefault("net", dict(new)),) if from_net(who) else ())):
+    for a in (by.setdefault(who, dict(new)), *((d.setdefault("net", dict(new)),) if from_net(who) else ())):
         a["calls"] += 1
         a["tokens"] += int(tokens)
         a["usd"] = round(a["usd"] + float(usd or 0.0), 6)
@@ -509,14 +514,14 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
                         {"id": rid, "slot": slot, "where": where, "pid": os.getpid(), "at": round(time.time(), 3),
                          "day": _day(now),
                          "role": redact.cut(role or "", 16), "model": redact.cut(model or "", 80), "tokens": max(0, int(est_tokens)),
-                         **({"who": str(who)[:80]} if who else {}),
+                         **({"who": _key(who)} if who else {}),
                          "usd": None if est_usd is None else round(max(0.0, float(est_usd)), 6)})
                     try:
                         _write(data)
                     except OSError:
                         _free(fd)
                         return _refused(caps, spent, role, "unaccounted")
-                    _local.res = {"id": rid, "fd": fd, "state": "reserved", "who": str(who)[:80] if who else None}
+                    _local.res = {"id": rid, "fd": fd, "state": "reserved", "who": _key(who)}
                     return st
             if dead:
                 try:

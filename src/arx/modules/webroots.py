@@ -30,6 +30,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 import threading
 import time
 
@@ -377,6 +378,14 @@ def _roots_now() -> list[str]:
     return list(_roots_seen["roots"])
 
 
+def _file_clock() -> int:
+    """La hora que el núcleo le pondría ahora a un fichero (ns): en Linux va detrás del reloj, hasta un tic."""
+    try:
+        return time.clock_gettime_ns(5) if sys.platform == "linux" else time.time_ns()     # CLOCK_REALTIME_COARSE
+    except OSError:
+        return time.time_ns()
+
+
 def _by_turns(web_roots: list[str]) -> list[str]:
     i = web_roots.index(_turn[0]) if _turn[0] in web_roots else 0
     return web_roots[i:] + web_roots[:i]
@@ -409,10 +418,10 @@ class _Site:
         self._moved: dict[str, bool] = {}
         lost = webworkers.misses()
         if lap.get("top") is None:
-            lap.update(prev=lap.get("start"), start=time.time_ns())
+            lap.update(prev=lap.get("since"), start=time.time_ns(), since=_file_clock())
             _lost[root] = [_lost.get(root, [lost, lost])[1], lost]
         self.lost = _lost.setdefault(root, [lost, lost])[0]
-        self.since = lap.get("prev") or lap["start"]
+        self.since = lap.get("prev") or lap["since"]
         self.walk = webwalk.Walk(root, self.dirs, lap, room, SCRIPT_EXT.search, deep=self.blind())
 
     def blind(self) -> bool:

@@ -20,6 +20,7 @@ from arx.modules import (execwatch, intrusion, privwatch, procid, proctable, rec
                          webroots, webwalk, webworkers)
 
 ME = os.getuid()
+FILE_CLOCK = webroots._file_clock
 SHELL = b"<?php system($_GET['c']); ?>"
 PLAIN = b"<?php get_header(); ?>"
 FPM, NODE = "system.slice/php8.4-fpm.service", "system.slice/tienda.service"
@@ -701,6 +702,25 @@ class ASiteWithItsOwnAccount(Base):
             for i in range(5):
                 self.write(f"b/{i}.php", PLAIN)
             self.assertEqual(len(self.scan()), 2)
+
+    def test_the_hour_of_a_file_goes_behind_the_clock(self):
+        """El núcleo pone a los ficheros la hora de su último tic: lo que cambió justo al empezar la vuelta también cuenta."""
+        path = self.write("a.php", PLAIN)
+        self.event(path, "session")
+        webworkers.reset()
+        self.live(servers={FPM}, uids={ME})
+        self.patch(webroots, "time", mock.Mock(wraps=time, time_ns=lambda: time.time_ns() + 10**9))
+        self.patch(webroots, "_file_clock", time.time_ns)
+        self.scan(), self.scan()
+        webworkers.missed()
+        with open(path, "ab") as f:
+            f.write(SHELL)
+        self.assertEqual([(f["target"]["path"], f["target"]["modified"]) for f in self.told()], [(path, True)])
+        with mock.patch.object(webroots.sys, "platform", "linux"):
+            said = mock.Mock(side_effect=OSError(22, "no hay"))
+            for real, want in ((lambda clock: clock, 5), (said, 7)):
+                self.patch(webroots, "time", mock.Mock(clock_gettime_ns=real, time_ns=lambda: 7))
+                self.assertEqual(FILE_CLOCK(), want)
 
     def test_a_script_that_changed_when_notices_were_lost(self):
         a, b = self.write("a.php", PLAIN), self.write("b.php", PLAIN)

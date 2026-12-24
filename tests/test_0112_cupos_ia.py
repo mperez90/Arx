@@ -75,6 +75,19 @@ class TheModel(Base):
             self.assertTrue(usage.reserve(CFG, "decision", who="user:bob")["allowed"])
             usage.release()
 
+    def test_a_long_name_is_written_and_looked_up_the_same(self):
+        long = "unit:web.slice/" + "a" * 90 + ".service"
+        with mock.patch.object(usage, "ACTOR_SHARE", 1 / 40):
+            self.assertTrue(usage.reserve(CFG, "decision", who=long)["allowed"])
+            held, usage._local.res = usage._local.res, None
+            self.assertFalse(usage.reserve(CFG, "decision", who=long)["allowed"])
+            usage.release()
+            usage._local.res = held
+            usage.release()
+            self.ask(long)
+            self.assertFalse(usage.hard_state(CFG, "decision", who=long)["allowed"])
+            self.assertEqual(len(usage.day()["by_actor"]), 1)
+
     def test_the_steps_of_the_hour_are_shared_too(self):
         for _ in range(10):
             operator._take_step(who="user:bob")

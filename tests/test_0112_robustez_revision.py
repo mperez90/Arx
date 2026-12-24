@@ -741,7 +741,10 @@ SOFT_CALLS = {
     "modules/pkgtx.py:save_deferred", "modules/pkgtx.py:note_rpm_ops", "modules/profile.py:_save",
     "modules/ransomware.py:flush_touched", "modules/rootcheck.py:_kcore_mark", "modules/selfprofile.py:_run",
     "modules/tamper.py:journald_storage", "modules/trust.py:assess", "modules/trust.py:note_concerns",
-    "modules/webroots.py:scan", "modules/witness.py:_update_target", "modules/witness.py:beat_once",
+    "modules/webroots.py:scan",
+    # 0.1.2 · las firmas que ya se conocían en cada script; sin disco, sigue lo de memoria
+    "modules/webroots.py:_signed_save",
+    "modules/witness.py:_update_target", "modules/witness.py:beat_once",
     "notify.py:defer_findings", "notify.py:_record_results", "notify.py:take_deferred",
     "telemetry.py:due", "telemetry.py:send", "export/prom.py:deliver", "export/runner.py:update_state",
     "modules/baseline.py:_maturation_hwm", "modules/baseline.py:auto_start",
