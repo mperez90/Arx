@@ -11764,4 +11764,6 @@ ES = {
         "⚠ {who}: su memoria no se pudo dejar fuera del swap ({why}); los secretos que guarda podrían llegar al disco",
     'an uninstall of Arx that did not finish (sudo arx uninstall)':
         'una desinstalación de Arx que no terminó (sudo arx uninstall)',
+    'an uninstall of Arx that {by} started and did not finish, finished now: its configuration, accounts, state and TPM counter are deleted':
+        'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
 }
