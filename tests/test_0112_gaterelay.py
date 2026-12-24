@@ -601,13 +601,57 @@ class TheContract(unittest.TestCase):
         self.assertEqual(k._probe_set({"path": SET, "contract": 999})["why"], "contract")
 
 
+PLAIN = ("python3", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET)
+
+
+def ran_as(argv, pid) -> str:
+    """Lo que dice systemd de la orden de una unidad y del proceso que lanzó para ella."""
+    return "{ path=/usr/bin/%s ; argv[]=%s ; pid=%s ; }" % (argv[0], " ".join(argv), pid)
+
+
+class WhatSystemdStarted(unittest.TestCase):
+    """El relevo: el proceso y la orden los dice systemd; la de /proc tiene que ser la misma."""
+
+    def ask(self, shown, argv=PLAIN, pid=4242, born=99.97, began=100.0, slept=0.0):
+        times = {"InactiveExitTimestampMonotonic": str(int(began * 1e6))} if began else {}
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ExecStart": shown, **times} if shown
+                               else {}), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, int(born * 100)) if born else None), \
+                mock.patch.object(selfprotect, "_clk_tck", lambda: 100), \
+                mock.patch.object(selfprotect, "_suspended", lambda: slept):
+            return selfprotect._started_as_relay(pid, list(argv))
+
+    def test_the_same_process_and_the_same_order(self):
+        self.assertTrue(self.ask(ran_as(PLAIN, 4242)))
+        self.assertTrue(self.ask(ran_as(("/usr/bin/env", *PLAIN), 4242)))   # `env` lanza lo que sigue
+        self.assertTrue(self.ask(ran_as(PLAIN, 4242).replace(" pid=", " ignore_errors=no ; start_time=[n/a] ; pid=")))
+
+    def test_after_a_daemon_reload_it_was_born_with_its_unit(self):
+        """systemd ya no dice el proceso de la orden (pid=0): cuenta cuándo nació."""
+        for kw, want in (({}, True), ({"born": 99.02}, True), ({"born": 98.9}, False), ({"born": 100.0}, True),
+                         ({"born": 100.3}, False), ({"born": 100.3, "slept": 5.0}, True), ({"born": 0}, False),
+                         ({"began": 0}, False)):
+            self.assertIs(self.ask(ran_as(PLAIN, 0), **kw), want, kw)
+        self.assertTrue(self.ask(ran_as(PLAIN, 4242), born=300.0))          # con su proceso, eso basta
+
+    def test_anything_else_is_not_the_relay(self):
+        self.assertFalse(self.ask(ran_as(PLAIN, 4243)))
+        self.assertFalse(self.ask(ran_as(("python3", "/tmp/x.py"), 4242)))
+        self.assertFalse(self.ask(ran_as((*PLAIN, "--set", SET2), 4242)))
+        self.assertFalse(self.ask(ran_as(PLAIN, 4242) + " " + ran_as(PLAIN, 4242)))
+        self.assertFalse(self.ask(""))                                      # systemd no contesta
+        self.assertFalse(self.ask("{ path=/x ; argv[]=" + " ".join(PLAIN) + " ; }"))
+        gate_run = PLAIN[:2] + ("gate", "run")
+        self.assertFalse(self.ask(ran_as(gate_run, 4242), argv=gate_run))
+
+
 class StartRelay(unittest.TestCase):
     """_start_relay: systemd-run (hasta READY) fuera de la transacción del apagado (M4), con el resumen del .pyz del
     paquete aceptado (M3); el proceso comprobado, su registro en cada conjunto y que diga que los sujeta."""
     WHO = {SET: 31, SET2: 41}
 
     def run_with(self, rc=0, argv=("python3", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET), cgroup=None,
-                 states=None, sets=(SET,), other=None):
+                 states=None, sets=(SET,), other=None, started=None):
         k = _Maps()
         stopped, cmds = [], []
         states = list(states or [{"pid": 4242, "phase": "holding"}])
@@ -620,6 +664,8 @@ class StartRelay(unittest.TestCase):
                 mock.patch.object(selfprotect, "accepted_pyz_digest", lambda: ("sha256", "ab" * 32)), \
                 mock.patch.object(selfprotect.runcmd, "run", run), \
                 mock.patch.object(selfprotect, "_systemd_main", lambda unit: 4242), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props:
+                                  {"ExecStart": started or ran_as(argv, 4242)}), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)), \
                 mock.patch.object(selfprotect, "_arx_argv", lambda pid: list(argv)), \
                 mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: other), \
@@ -647,7 +693,8 @@ class StartRelay(unittest.TestCase):
     def test_not_registered_if_it_is_not_the_relay(self):
         for kw in ({"argv": ("python3", "/tmp/x.py")}, {"argv": ("python3", "/usr/lib/arx/arx.pyz", "gate", "relay")},
                    {"argv": ("python3", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET, "--x", "1")},
-                   {"other": "environment: PYTHONPATH"}):
+                   {"other": "environment: PYTHONPATH"}, {"started": ran_as(("python3", "/tmp/x.py"), 4242)},
+                   {"started": ran_as(PLAIN, 4243)}):
             why, maps, stopped, _ = self.run_with(**kw)
             self.assertEqual((why, maps.get(31, {}), bool(stopped)), ("unverified", {}, True), kw)
 
@@ -1006,7 +1053,9 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
 
     def test_only_the_main_process_of_the_relay_unit_registered_in_that_set(self):
         reg, other, asked = {bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)}, [None], []
+        order = [("/usr/bin/env", "python3", "-I", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET)]
         with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ExecStart": ran_as(order[0], 5150)}), \
                 mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["python3", "-I", "/usr/lib/arx/arx.pyz", "gate", "relay", "--set", SET]), \
                 mock.patch.object(arxprog, "why_not", lambda pid, defer=False, strict=False: other[0]), \
                 mock.patch.object(selfprotect, "refresh_soon", lambda: asked.append(1)), \
@@ -1022,7 +1071,11 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
             other[0] = arxprog.PENDING                                      # su intérprete, aún por comprobar
             self.assertFalse(selfprotect.relay_sender(5150, SET))
             self.assertEqual(asked, [1])
-            other[0] = None
+            other[0], usual = None, order[0]
+            order[0] = ("/usr/bin/python3", "/tmp/x.py")                    # la de su unidad es otra
+            self.assertFalse(selfprotect.relay_sender(5150, SET))
+            order[0] = usual
+            self.assertTrue(selfprotect.relay_sender(5150, SET))
             for argv in (["/tmp/evil"], ["python3", "-I", "/usr/lib/arx/arx.pyz", "gate", "run"], None):
                 with mock.patch.object(selfprotect, "_arx_argv", lambda pid: argv):
                     self.assertFalse(selfprotect.relay_sender(5150, SET), argv)

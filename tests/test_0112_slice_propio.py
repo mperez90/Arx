@@ -99,7 +99,12 @@ class WhereAUnitIs(unittest.TestCase):
             self.assertEqual(selfprotect._unit_root(GATE), selfprotect.CGROUP)
         with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: old):
             self.assertTrue(selfprotect.in_unit_cgroup(old, GATE))
+            self.assertFalse(selfprotect.in_unit_cgroup(new, GATE))      # systemd no la tiene ahí todavía
             self.assertEqual(selfprotect._unit_root(GATE), selfprotect.LEGACY_CGROUP)
+        with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: None):      # systemd no lo dice
+            self.assertEqual([selfprotect.in_unit_cgroup(cg, GATE) for cg in (new, old)], [True, False])
+        with mock.patch.object(selfprotect, "systemd_unit_cgroup", lambda unit: "/x.slice/" + GATE):
+            self.assertFalse(any(selfprotect.in_unit_cgroup(cg, GATE) for cg in (new, old, "/x.slice/" + GATE)))
         self.assertFalse(selfprotect.in_unit_cgroup("/system.slice/otro.service", GATE))
         self.assertFalse(selfprotect.in_unit_cgroup(None, GATE))
 

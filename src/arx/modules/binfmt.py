@@ -15,6 +15,7 @@ import ctypes
 import os
 import re
 import shutil
+import sys
 
 from arx.modules import vitals
 from arx.textio import textlines, textread
@@ -134,10 +135,46 @@ def matches(rule: dict, path: str, head: bytes) -> bool:
         all((a ^ m) & k == 0 for a, m, k in zip(at, rule["magic"], mask))
 
 
+UNIT_PATH_ENV = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"      # el de las unidades de systemd
+
+
+def _launched(words: list[str]) -> list[str | None]:
+    """Los ficheros que ejecuta una orden: el primero y, si es `env`, el que busca."""
+    if words and os.path.basename(words[0]) == "env":
+        return [words[0], *(shutil.which(w, path=UNIT_PATH_ENV) for w in words[1:2])]
+    return [w if os.path.isabs(w) else shutil.which(w, path=UNIT_PATH_ENV) for w in words[:1]]
+
+
+def _by_its_units() -> list[str | None]:
+    """Lo que ejecutan las órdenes de las unidades de Arx instaladas y la primera línea de cada script que lancen."""
+    from arx.modules import dnsearly, gate, service, unitcheck
+    out: list[str | None] = []
+    for unit in (service.UNIT_PATH, gate.UNIT_PATH, dnsearly.UNIT_PATH):
+        for _section, key, value in unitcheck.directives(unitcheck.read(unit) or ""):
+            if key.startswith("Exec") and value.strip("\0"):
+                out += _launched(value.lstrip("@-:+!|").split())
+    return out
+
+
+def _script_of(path: str) -> list[str | None]:
+    """Con lo que se ejecuta un script, por su primera línea (#!)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(HEAD)
+    except OSError as e:
+        vitals.swallowed("binfmt._script_of", e)
+        return []
+    line = head.split(b"\n", 1)[0]
+    return _launched(os.fsdecode(line[2:]).split()) if line.startswith(b"#!") else []
+
+
 def starters() -> list[str]:
-    """Lo que el núcleo ejecuta para arrancar a Arx: por el nombre con que se lanza y por el fichero que es."""
-    path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"      # el de las unidades de systemd
-    names = ["/usr/bin/env", shutil.which("python3", path=path), "/bin/sh", shutil.which("arx", path=path)]
+    """Lo que el núcleo ejecuta para arrancar a Arx: lo que dicen sus unidades y su orden, el intérprete con el que corre
+    este proceso, y los de siempre; por el nombre con que se lanza y por el fichero que es."""
+    arx = shutil.which("arx", path=UNIT_PATH_ENV)
+    names = ["/usr/bin/env", shutil.which("python3", path=UNIT_PATH_ENV), "/bin/sh", arx, sys.executable, *_by_its_units()]
+    for n in [n for n in dict.fromkeys(names) if n and os.path.isfile(n)]:
+        names += _script_of(n)
     out = []
     for n in names:
         for p in (n, os.path.realpath(n)) if n else ():
