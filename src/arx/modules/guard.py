@@ -3374,6 +3374,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(lambda: _own_sockets(first=True), None)
         _quietly(selfnet.mark_own_sockets, False)
         _quietly(_own_cgroup_mount, None)
+        from arx.modules import selfprotect as _sp
+        _quietly(_sp.guardian_cg_watch, None)   # cgvista4: lo primero, las opciones de cgroup2; después, su aviso
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado

@@ -5884,6 +5884,12 @@ ES = {
         "{n} fichero(s) del cgroup del relevo de Arx no se pudieron meter en su conjunto: no están guardados",
     'they are found in a checked copy of the cgroup tree, never by its path. Look at:  journalctl -u arx-gate-relay':
         'se buscan en una copia comprobada del árbol de cgroups, nunca por su ruta. Mira:  journalctl -u arx-gate-relay',
+    "{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole system: Arx's guardian puts them back":
+        "{comm} (pid {pid}) volvió a montar cgroup2, que cambia las opciones de todo el sistema: el guardián de Arx las repone",
+    "{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole system, with Arx's guardian stopped: it puts them back first thing when it returns":
+        "{comm} (pid {pid}) volvió a montar cgroup2, que cambia las opciones de todo el sistema, con el guardián de Arx parado: las repone lo primero al volver",
+    "the gate notes it in its chain; only the guardian reconfigures cgroup2. Look at:  findmnt -no OPTIONS /sys/fs/cgroup":
+        "el gate lo apunta en su cadena; solo el guardián reconfigura cgroup2. Mira:  findmnt -no OPTIONS /sys/fs/cgroup",
     'nothing fits the copies budget ({gb} GB)':
         'nada cabe en el presupuesto de copias ({gb} GB)',
     '{n} file(s) left out (budget, size or count)':
@@ -12972,6 +12978,16 @@ ES = {
     "cgroup2 -o TARGET,OPTIONS -N {pid}":
         "nada legítimo lo desmonta con el sistema en marcha; reiniciar el servidor lo vuelve a montar. Mira:  findmnt -t "
         "cgroup2 -o TARGET,OPTIONS -N {pid}",
+    "mount cgroup2 again, which changes the options of the whole system":
+        "volver a montar cgroup2, que cambia las opciones de todo el sistema",
+    "systemd (PID 1) sets the options of cgroup2 when the system starts; nobody else changes them afterwards, and Arx "
+    "keeps the ones that were set. If it was systemd-remount-fs (/sys/fs/cgroup in /etc/fstab), nothing is lost: those "
+    "options are already set; the line can go from /etc/fstab":
+        "systemd (PID 1) pone las opciones de cgroup2 al arrancar el sistema; nadie más las cambia después, y Arx "
+        "conserva las que había. Si fue systemd-remount-fs (/sys/fs/cgroup en /etc/fstab), no se pierde nada: esas "
+        "opciones ya están puestas; esa línea puede quitarse de /etc/fstab",
+    "(when {comm}, pid {pid}, mounted cgroup2 again)":
+        "(cuando {comm}, pid {pid}, volvió a montar cgroup2)",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
     "it stays out of it until the next reboot":
         "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "

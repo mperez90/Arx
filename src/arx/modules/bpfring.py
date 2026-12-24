@@ -25,6 +25,7 @@ RING_SIZE = 16 * 4096
 BUSY_BIT, DISCARD_BIT = 1 << 31, 1 << 30
 # tipos de registro (el primer u32 de cada uno)
 KIND_CGROUP_ATTACH = 1          # cgmoves: un proceso de Arx movido de cgroup
+KIND_CG2_OPTIONS = 2            # cgvista4: montar o volver a montar el cgroup2 del sistema (sus opciones son de todos)
 
 
 def emit(ring_fd: int, lost_fd: int, at: int, size: int) -> list:

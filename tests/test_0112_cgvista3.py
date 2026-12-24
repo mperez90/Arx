@@ -55,7 +55,7 @@ class TheRemountProgram(unittest.TestCase):
     def test_root_cannot(self):
         got, tables = self.kernel(ROOT)
         self.assertEqual(got, "deny")
-        self.assertIn(bpflsm.try_key(ROOT, bpflsm.MOUNT_MARK), tables.get("tries", {}))
+        self.assertIn(bpflsm.try_key(ROOT, bpflsm.CGOPTS_MARK), tables.get("tries", {}))
         self.assertEqual(self.kernel(ROOT, arg=1)[0], "deny")
 
     def test_pid_1_arx_and_the_window(self):
@@ -74,7 +74,7 @@ class TheRemountProgram(unittest.TestCase):
         code = bpflsm.remount_program(OFF, 3, 4, 5, 0, DEV)
         marks = {imm for op, regs, _o, imm in (struct.unpack_from("<BBhi", code, k) for k in range(0, len(code), 8))
                  if op == 0xB7 and regs & 0xF == 7}
-        self.assertEqual(marks, {bpflsm.MOUNT_MARK})
+        self.assertEqual(marks, {bpflsm.CGOPTS_MARK})
 
 
 def _info(d, name, lines):
