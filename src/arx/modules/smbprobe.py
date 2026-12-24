@@ -961,7 +961,9 @@ def ensure(now: float | None = None) -> bool:
     why = risk(pid)
     if why:
         return _fail(why, {"kernel": platform.release()})
-    return _attach(pid, rc)
+    from arx.modules import selfprotect
+    with selfprotect.creating_bpf():   # cargar lo que lee memoria del núcleo es solo de Arx: el gate, avisado antes
+        return _attach(pid, rc)
 
 
 def _attach(pid: int, rc: int) -> bool:
@@ -1056,7 +1058,7 @@ def _fill_ident() -> set[tuple[int, int]]:
     sus hijos), en el mapa del gancho. Se rehace en cada barrido: un gate reiniciado es otro proceso."""
     from arx.modules import bpflsm, selfprotect, vitals
     try:
-        want = selfprotect.arx_identity()
+        want = selfprotect.known_identity()
     except Exception as e:  # noqa: BLE001 - sin identidad, nadie queda exento
         vitals.swallowed("smbprobe.ident", e)
         want = set()

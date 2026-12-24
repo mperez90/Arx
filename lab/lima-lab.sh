@@ -134,6 +134,7 @@ else
   same_build() { v sh -c 'rm -rf /tmp/built && dpkg-deb -x /tmp/arxsrc/dist/arx_all.deb /tmp/built && cmp -s /tmp/built/usr/lib/arx/arx.pyz /usr/lib/arx/arx.pyz'; }
 fi
 check "lo instalado es lo que se acaba de construir" same_build
+# testigo: lo instalado es lo recién construido (la comprobación de arriba) y la VM contesta (v)
 check "estado limpio: sin incidentes de una corrida anterior" v test ! -e /var/lib/arx/incidents.jsonl
 check "socat instalado (lo usan los escenarios D)" v test -x /usr/bin/socat
 check "el paquete instala arx" v arx --version
@@ -276,10 +277,12 @@ if within 300 up; then pass "la víctima vuelve tras el reinicio"; else fail "la
 if within 300 quiet $P1; then pass "tras el reinicio, al atacante vuelve a no llegarle nada"
 else fail "tras el reinicio, al atacante vuelve a no llegarle nada"; reboot_dump; fi
 # desde antes de apagar: lo que llegó menos las conexiones de control de la propia medida
-leaked=$(( $(hits $P1) - before - CONTROL ))
+HP=$(hits $P1)
+leaked=$(( ${HP:-0} - before - CONTROL ))
 echo "  conexiones del programa que salieron durante el arranque: $leaked"
 # arx-firewall.service repone la tabla antes de que haya red, y NFTSet= persistente mete al servicio
-check "ninguna salió durante el arranque (antes, una: el hueco hasta el primer barrido)" [ "$leaked" = 0 ]
+# testigo: el contador del atacante contestó con un número
+check "ninguna salió durante el arranque (antes, una: el hueco hasta el primer barrido)" bash -c "[[ '$HP' =~ ^[0-9]+\$ ]] && [ '$leaked' = 0 ]"
 
 step "aceptar devuelve la red"
 fp=$(v python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')

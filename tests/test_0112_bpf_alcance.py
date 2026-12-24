@@ -215,8 +215,8 @@ def sweep() -> tuple[list, list]:
             run(f"agent_free [{name}]", lambda f=fds: kshield.agent_free_program(f))
     run("track_commit", lambda: kshield.track_commit_program({"credexp": 9, "pending": 10}))
     for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
-        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21},
-                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}):
+        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "exempt": 8, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21},
+                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}):
             run(f"{vname} exempt={'exempt' in fds}", lambda f=fds, k=kind, a=arg: kshield.valuable_program(FULL_OFF, f, k, a))
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FULL_OFF, AnyFds(_fds(LINEAGE)), d))
@@ -247,7 +247,10 @@ def sweep() -> tuple[list, list]:
     for hook in ("read", "load"):
         run(f"modguard {hook}", lambda h=hook: modguard.load_program(h, koff, 3, 4))
     run("modguard bpf", lambda: modguard.bpf_program(koff, 3, 4, 5))
-    run("modguard bpf con cargas", lambda: modguard.bpf_program(koff, 3, 4, 5, 6, AnyFds(), 7, 8))
+    who = AnyOff({"ctime_nsec_w": 4})
+    for name, fields in (("sin quién", None), ("con quién", who), ("ctime en 8", AnyOff({"ctime_nsec_w": 8}))):
+        run(f"modguard bpf con cargas, {name}",
+            lambda w=fields: modguard.bpf_program(AnyOff({**koff, "who": w}), 3, 4, 5, 6, AnyFds(), 7, 8))
     run("bindtrace", lambda: bindtrace.program(koff, 3))
     return bad, errs
 
@@ -485,7 +488,7 @@ class RenamePrograms(unittest.TestCase):
                        if code[8 * i] == 0x79 and code[8 * i + 1] >> 4 == 6 and code[8 * i + 1] & 0xF != 6})
 
     def test_the_valuable_tree_programs(self):
-        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}
         for name, want in (("vt_rename", [8, 24]), ("vt_unlink", [8])):
             _f, kind, arg = kshield.VALUABLE_HOOKS[name]
             code = kshield.valuable_program(FULL_OFF, fds, kind, arg)
@@ -493,7 +496,7 @@ class RenamePrograms(unittest.TestCase):
             self.assertEqual(self.ctx_reads(code), want, name)
 
     def test_the_valuable_tree_variants_have_clean_jumps(self):
-        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10,
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "vcreated": 9, "vwritten": 10,
                "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}
         off = {**OFF, "i_generation": 72, "mkdir_dentry": 2, "mkdir_nargs": 4}
         for ret_ptr in (False, True):

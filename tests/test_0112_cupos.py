@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.ai import corpus, decisions  # noqa: E402
-from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable  # noqa: E402
+from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable, selfprotect  # noqa: E402
 from arx.modules import response as r  # noqa: E402
 from arx.modules.response import actors  # noqa: E402
 import _fakeproc  # noqa: E402
@@ -732,8 +732,10 @@ class TheWholeActor(Base):
         self.host.add(63, 1002, 1001, cron, "/usr/bin/dash")                              # corre con otra
         self.host.add(64, 1001, 1001, cron, "/usr/sbin/sshd")
         self.host.add(65, 1001, 1001, cron, "/usr/bin/arx")
+        self.host.add(66, 1001, 1001, "system.slice/arx.service", "/usr/bin/arx")        # se está comprobando si es de Arx
         with mock.patch.object(r, "protected_daemon", lambda exe, pid=None: "sshd" if pid == 64 else None), \
-                mock.patch.object(r, "_is_own_process", lambda pid: pid == 65):
+                mock.patch.object(r, "_is_own_process", lambda pid: pid == 65), \
+                mock.patch.object(selfprotect, "maybe_arx", lambda pid: True):
             self.assertEqual(actors._rest_of(1001), [(mine, 1060)])
 
     def test_what_counts_as_clear_signs(self):

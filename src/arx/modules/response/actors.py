@@ -711,7 +711,7 @@ def _rest_of(uid: int) -> list[tuple[int, int]]:
             continue
         cg, birth = confinement._cgroup_of(pid) or "", procsig.birth_of(pid)
         if birth is None or f"{confinement._CONFINE_SLICE}/" in f"/{cg}/" or freezer._cgroup_frozen(cg) \
-                or actuators._is_own_process(pid) or policy.protected_daemon(None, pid):
+                or actuators._spared(pid) or policy.protected_daemon(None, pid):
             continue
         out.append((pid, birth))
         if len(out) >= 512:

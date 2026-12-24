@@ -189,7 +189,7 @@ def _respond_executable(finding: dict, target: dict, cfg, ttl_min) -> tuple[str,
         return tr("{base} is a shared program (a shell, an interpreter, a system service): nothing is contained "
                   "by its name, only a concrete process", base=base), None
     pids = given if given is not None else actuators._pids_for_exe(exe, births)
-    pids = [p for p in pids if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
+    pids = [p for p in pids if p > 1 and p != os.getpid() and not actuators._spared(p)]
     if not pids:
         return tr("the process is no longer alive: nothing to suspend"), None
     from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
