@@ -468,9 +468,9 @@ class TheGate(_Dirs):
         self.assertEqual((self.marked(self.ZONE), self.g.zones[st.st_dev]["dev"]), ({st.st_ino}, st.st_dev))
         self.assertEqual(len(os.listdir(FDS)), before)
 
-    def container(self, root, cgroup, upper="/capas/1", server=1):
+    def container(self, root, cgroup, upper="/capas/1", server=(1, 1)):
         """Una zona de contenedor cuyo proceso tiene hoy esa raíz (None: ya no hay proceso) y ese cgroup, en un /proc de
-        mentira; el disco del servidor es `server`."""
+        mentira; la raíz del servidor es `server`."""
         proc = tempfile.mkdtemp(dir=self.tmp)
         os.mkdir(os.path.join(proc, "4321"))
         if root:
@@ -478,7 +478,7 @@ class TheGate(_Dirs):
         real = os.stat
         for patch in (mock.patch.object(fusefence, "PROC", proc),
                       mock.patch.object(gate, "_read", lambda path: cgroup if path == "/proc/4321/cgroup" else None),
-                      mock.patch.object(gate.os, "stat", lambda path, *a, **k: types.SimpleNamespace(st_dev=server)
+                      mock.patch.object(gate.os, "stat", lambda path, *a, **k: types.SimpleNamespace(st_dev=server[0], st_ino=server[1])
                                         if path == "/" else real(path, *a, **k))):
             patch.start()
             self.addCleanup(patch.stop)
@@ -498,10 +498,11 @@ class TheGate(_Dirs):
         self.g.zones, self.g.marked = {}, set()
         other = f"0::/system.slice/docker-{'b' * 64}.scope\n"
         for name, root, cgroup, server in (
-                ("su número es ya de otro contenedor", self.top, other, 1),
-                ("o de un proceso del servidor", self.top, "0::/system.slice/cron.service\n", 1),
-                ("o ya no hay proceso", self.top, None, 1), ("ni su raíz", None, mine, 1),
-                ("está entrando: aún con la raíz del servidor", self.top, mine, dev)):
+                ("su número es ya de otro contenedor", self.top, other, (1, 1)),
+                ("o de un proceso del servidor", self.top, "0::/system.slice/cron.service\n", (1, 1)),
+                ("o ya no hay proceso", self.top, None, (1, 1)), ("ni su raíz", None, mine, (1, 1)),
+                ("está entrando: aún con la raíz del servidor", self.top, mine, (dev, self.ino())),
+                ("o en otra carpeta de su disco", self.top, mine, (dev, 1))):
             with self.subTest(name):
                 self.assertFalse(self.g._mark_fs(self.container(root, cgroup, server=server), key))
                 self.assertEqual((self.g.libc.marks, self.g.zones, self.g.marked, self.g.failed), ([], {}, set(), []))
@@ -509,7 +510,9 @@ class TheGate(_Dirs):
 
     def test_a_container_without_layers_is_said(self):
         mine, dev = f"0::/system.slice/docker-{BOX}.scope\n", os.stat(self.top).st_dev
-        for server in (1, dev):
+        self.assertFalse(self.g._mark_fs(self.container(self.top, mine, None, (dev, self.ino())), ("fs", "c")))
+        self.assertEqual(self.g.failed, [])                        # aún con la raíz del servidor: no se sabe
+        for server in ((1, 1), (dev, 1)):
             self.g.failed = []
             self.assertFalse(self.g._mark_fs(self.container(self.top, mine, upper=None, server=server), ("fs", "c")))
             self.assertEqual((self.g.libc.marks, self.g.zones, self.g.marked), ([], {}, set()))

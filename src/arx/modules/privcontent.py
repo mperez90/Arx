@@ -596,7 +596,7 @@ def _start() -> None:
         t = _thread[0]
         if t is not None and t.is_alive():
             return
-        t = _thread[0] = threading.Thread(target=_loop, name="arx-privcontent", daemon=True)
+        t = _thread[0] = threading.Thread(target=vitals.keep, args=(_loop,), name="arx-privcontent", daemon=True)
         try:
             t.start()
         except RuntimeError as _err:   # sin hilos libres: lo encolado espera, y se reintenta con el siguiente
