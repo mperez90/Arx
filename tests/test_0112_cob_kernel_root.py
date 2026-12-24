@@ -522,6 +522,7 @@ class BpfLoads(unittest.TestCase):
         lu = loginuid()
         mg.maps.set_accounts({0: 1}, {lu})
         mg.set(True, modguard.user_slice_id(), 0)
+        mg.loads()                                       # la del segundo programa del propio ModGuard, ya con el primero puesto
         self.assertFalse(load())
         from arx.modules import kshield
         self.assertTrue(mg.off["who"], "el verificador no aceptó leer quién hace la carga")
@@ -560,6 +561,7 @@ class BpfLoads(unittest.TestCase):
             self.skipTest("sin el gancho de la carga concedida")
         mg.maps.set_accounts({0: 1}, {loginuid()})
         mg.set(True, modguard.user_slice_id(), 0)
+        mg.loads()                                       # la del segundo programa del propio ModGuard, ya con el primero puesto
         code = ("import ctypes, os, sys; sys.path.insert(0, %r)\n"
                 "from arx.modules import bpflsm as b\n"
                 "i = b.mov_imm(0, 1) + b.exit_(); ib = ctypes.create_string_buffer(i, len(i))\n"
