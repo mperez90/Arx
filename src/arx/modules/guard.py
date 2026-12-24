@@ -3237,7 +3237,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # que hablaba con él por otra cosa, el gate daba por cambiado por otro lo de sus primeros barridos)
         from arx import accounts as _accounts
         _quietly(_accounts.gate_rules, False)
-        from arx.modules import service
+        from arx.modules import service, sysctls
+        _quietly(sysctls.keep, [])     # antes de abrir los sensores: por debajo de sus mínimos, el núcleo no se los da
         _quietly(service.clear_upgrade_mark, False)
         # 03-H8: lo que quedó anotado como intención sin confirmar (el servicio murió entre actuar y registrar), y lo
         # que Arx dejó en el sistema sin registro alguno (revisión 7d: drop-ins, NFTSet=, reglas de ufw «arx»)

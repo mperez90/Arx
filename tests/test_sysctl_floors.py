@@ -5,6 +5,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import inspect  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -126,6 +127,10 @@ class Floors(Host):
             with self.subTest(sets), mock.patch.object(sysctls, "findings", lambda known=(): [{"kind": "k", "known": sorted(known)}]), \
                     mock.patch.object(guard.baseline, "adopt_items"):
                 self.assertIn({"kind": "k", "known": sorted(sets.get("sysctl", ()))}, guard._tamper(sets, {"sets": {"sysctl": []}}))
+
+    def test_the_guard_looks_before_it_opens_its_sensors(self):
+        src = inspect.getsource(guard.run)
+        self.assertLess(src.index("_quietly(sysctls.keep, [])"), src.index("sensors.available()"))
 
     def test_what_is_put_back_is_something_procsys_can_write(self):
         for key, (least, to, _w) in sysctls.FLOORS.items():
