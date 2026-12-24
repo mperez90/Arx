@@ -5486,6 +5486,7 @@ def findings(events: list[dict] | None = None) -> list[dict]:
     from arx.redact import printable
     events = read_events() if events is None else events
     groups: dict[tuple, dict] = {}
+    selfs: list[dict] = []
     for e in events:
         action = e.get("action")
         if action == "avalanche":
@@ -5658,9 +5659,7 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                  **({"counter": int(born)} if born else {})})
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
-            from arx.modules import selfprotect
-            for f in selfprotect.findings([e]):
-                groups[(f["fp_key"],)] = f
+            selfs.append(e)   # FP (copias): todos juntos al final, para que un programa sea un aviso con todo lo suyo
             continue
         if action not in ("denied", "would_deny", "pending", "untreated"):
             continue
@@ -5703,6 +5702,10 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                   "container": w.get("container"), "count": 1, "shape": shape(path),
                                   **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
                                      if w.get("uid") is not None else {})}}
+    if selfs:
+        from arx.modules import selfprotect
+        for f in selfprotect.findings(selfs):
+            groups[(f["fp_key"],)] = f
     return list(groups.values())
 
 

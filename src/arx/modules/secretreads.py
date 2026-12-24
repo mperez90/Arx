@@ -895,9 +895,20 @@ def findings(events: list[dict]) -> list[dict]:
     """Los avisos de una tanda de intentos (FP, copias: borg, restic, rsnapshot recorren /var/lib/arx y tropiezan con
     todos): uno por programa, con todos los ficheros que quiso leer y cuántas veces; el elemento que se acepta, el de
     los códigos si lo hay."""
-    out, groups = [], {}
+    out, groups, known = [], {}, {}
+    for e in events:                       # primero, reconocer cada proceso una vez (el primero de sus intentos que se deje)
+        k = _process_key(e)
+        if (k in known and known[k].get("id")) or not e.get("kexe"):
+            continue
+        if not _in_time():
+            break
+        began = time.monotonic()
+        who = identify({**e, "codes": e.get("codes") if "codes" in e else e.get("sig") == MARKS[0]})
+        _asked["spent"] += time.monotonic() - began
+        if who.get("id") or k not in known:
+            known[k] = who
     for e in events:
-        f = _finding(e)
+        f = _finding(e, known)
         if not f:
             continue
         m = f.pop("_merge", None)
@@ -980,15 +991,34 @@ def finding(e: dict) -> dict | None:
     return f
 
 
-def _finding(e: dict) -> dict | None:
-    """finding, con lo que hace falta para juntar los de un mismo programa (`_merge`, lo quita findings)."""
+def _process_key(e: dict) -> tuple:
+    """El proceso de un intento (su número, su ejecutable según el núcleo, cuándo nació y su cuenta)."""
+    return (e.get("sender"), e.get("kexe"), e.get("born"), e.get("uid"))
+
+
+def _as_this(who: dict, e: dict) -> dict:
+    """Lo reconocido de ese proceso en otro intento, con el fichero de este (los códigos o una llave)."""
+    if not who.get("id"):
+        return who
+    return {**who, "id": f"{_program(who['id'])}|{CODES_FILE if e.get('codes') else KEY_FILE}"}
+
+
+def _finding(e: dict, known: dict | None = None) -> dict | None:
+    """finding, con lo que hace falta para juntar los de un mismo programa (`_merge`, lo quita findings). `known`: lo
+    ya reconocido de cada proceso en la tanda (un intento que no llegó a reconocerse por el presupuesto, o en el que el
+    gestor de paquetes no contestó, es del mismo programa que otro del mismo proceso)."""
     key = None if e.get("codes") else _which_key(e)
     if "codes" not in e:                   # de un gate anterior: la marca y el inodo dicen qué fichero es
         e = {**e, "codes": e.get("sig") == MARKS[0] and key is None}
     who, began = _nobody(), time.monotonic()
-    if _in_time():
+    seen = (known or {}).get(_process_key(e))
+    if seen is not None:
+        who = _as_this(seen, e)
+    elif _in_time():
         who = identify(e)
         _asked["spent"] += time.monotonic() - began
+        if known is not None:
+            known[_process_key(e)] = who
     at, n = _num(e.get("at")), int(_num(e.get("n"), 1.0)) or 1
     codes = bool(e["codes"])
     when = _note(who, at, n) if who["id"] else ""
