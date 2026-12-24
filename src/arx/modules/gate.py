@@ -3975,6 +3975,8 @@ After=local-fs.target sysinit.target
 # Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
 # gate does not start, they start anyway).
 Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
+# Before the crash kernel's service: Arx checks what it loads (only ordering too).
+Before=kdump.service kdump-tools.service
 # Before the guard: at boot it is up before the guard starts.
 Before=arx.service
 # After the mounts of its state and log directories, when they have their own (only order: a mount that fails does not

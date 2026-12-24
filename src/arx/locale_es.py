@@ -3604,10 +3604,9 @@ ES = {
         "kexec cambia el núcleo en marcha por otro sin pasar por el firmware. Si quieres reiniciar así:  arx protect "
         "modules unlock --minutes 10  y después systemctl kexec; un reinicio normal no pide nada",
     "{who} loaded {what} from {unit}": "{who} cargó {what} desde {unit}",
-    "the crash kernel is what runs if the server panics; the server was starting, before Arx could check its kdump. From "
-    "then on another service needs a window to load one":
-        "el kernel de volcado es el que corre si el servidor falla; el servidor estaba arrancando, antes de que Arx pudiera "
-        "comprobar su kdump. Desde entonces, otro servicio necesita una ventana para cargar uno",
+    "Arx was still starting; it restarts its service as soon as it can check what it loads":
+        "Arx aún estaba arrancando; reinicia su servicio en cuanto pueda comprobar lo que carga",
+    "Arx could not have its service restarted": "Arx no consiguió que se reiniciara su servicio",
     "kexec swaps the running kernel for another one without going through the firmware; with self-protection on it needs "
     "a window:  arx protect on":
         "kexec cambia el núcleo en marcha por otro sin pasar por el firmware; con la autoprotección puesta pide una "
@@ -3640,10 +3639,9 @@ ES = {
     "needs a window: {why}": "pide una ventana: {why}",
     "Arx is not looking at it yet": "Arx aún no lo está mirando",
     "loaded in this boot; changing it takes a window": "cargado en este arranque; cambiarlo pide una ventana",
-    "loads at boot, once, when it is the distribution's":
-        "se carga al arrancar, una vez, si es el de la distribución",
-    "with unlock: accept the crash initramfs and the kdump configuration there are now":
-        "con unlock: aceptar el initramfs de volcado y la configuración de kdump que hay ahora",
+    "loads by itself when it is the distribution's": "se carga solo si es el de la distribución",
+    "with unlock: accept the crash initramfs, the kdump configuration and its packages as they are now":
+        "con unlock: aceptar el initramfs de volcado, la configuración de kdump y sus paquetes como están ahora",
     "with unlock: a kernel loaded for kexec stays loaded when the window closes":
         "con unlock: un núcleo cargado para kexec sigue cargado al cerrarse la ventana",
     " (it was not opened from a session of this server: no session can load anything with it)":
@@ -3656,12 +3654,16 @@ ES = {
         ". Había una ventana abierta, pero es de otra sesión: solo puede cargar la que la abrió",
     "outside any service": "fuera de cualquier servicio",
     "this kernel's BTF lacks what it needs": "al BTF de este núcleo le falta lo que necesita",
-    "the crash kernel of this boot had already been loaded once and its packages were not updated since; changing it "
-    "takes a window":
-        "el núcleo de volcado de este arranque ya se había cargado una vez y sus paquetes no se han actualizado desde "
-        "entonces; cambiarlo pide una ventana",
-    "the crash kernel (kdump) was unloaded while its package is updated; its service loads it again":
-        "el núcleo de volcado (kdump) se descargó mientras se actualiza su paquete; su servicio lo carga de nuevo",
+    "the crash kernel of this boot had already been loaded; changing it takes a window":
+        "el núcleo de volcado de este arranque ya se había cargado; cambiarlo pide una ventana",
+    "it runs packages that have just changed; Arx checks them against the distribution's signature and then restarts its "
+    "service":
+        "corre con paquetes que acaban de cambiar; Arx los comprueba con la firma de la distribución y después reinicia su "
+        "servicio",
+    "these packages are neither the ones the distribution signed nor accepted: {what}":
+        "estos paquetes no son los que firmó la distribución ni están aceptados: {what}",
+    "the crash kernel (kdump) was unloaded and its service loaded it again":
+        "el núcleo de volcado (kdump) se descargó y su servicio lo cargó de nuevo",
     "Arx could not finish checking it in time": "a Arx no le dio tiempo a comprobarlo",
     "it ended before Arx finished checking it": "terminó antes de que Arx acabara de comprobarlo",
     "another process was attached to it": "otro proceso estaba enganchado a él",
