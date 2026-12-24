@@ -264,7 +264,7 @@ class WhichHook(unittest.TestCase):
 class Attaching(unittest.TestCase):
     """ModGuard: el gancho de la carga concedida, enganchado antes que el de la petición; si no se puede, decide ese."""
 
-    def build(self, asks=True, refuse=(), maps=True, refusals=99):
+    def build(self, asks=True, refuse=(), maps=True, refusals=99, who=None):
         self.log, self.fds, self.closed, self.maps = [], iter(range(100, 200)), [], {}
         left = [refusals]
 
@@ -281,11 +281,12 @@ class Attaching(unittest.TestCase):
             return next(self.fds)
         g = {"hook": "bpf_prog_alloc_security" if asks else "bpf_prog_load", "btf_id": 9, "arg": 1, "asks": asks,
              "asked_fd": None}
-        self.programs = []
+        self.programs, self.offs = [], []
         real = modguard.bpf_program
 
         def program(*a, **kw):
             self.programs.append(kw.get("grant"))
+            self.offs.append(a[0])
             return real(*a, **kw)
         m = mock.Mock()
         m.fds_dict = lambda: MAPS
@@ -297,7 +298,7 @@ class Attaching(unittest.TestCase):
                 mock.patch.object(modguard.b, "prog_load", load), mock.patch.object(modguard.b, "attach", attach), \
                 mock.patch.object(modguard, "load_program", lambda *a, **kw: b""), \
                 mock.patch.object(modguard, "bpf_program", program), \
-                mock.patch.object(modguard, "offsets", lambda btf: {"hooks": {"read": 1, "load": 2, "bpf": 3}, **OFF}), \
+                mock.patch.object(modguard, "offsets", lambda btf: {"hooks": {"read": 1, "load": 2, "bpf": 3}, **OFF, "who": who}), \
                 mock.patch.object(modguard.b, "BTF", lambda data: None), \
                 mock.patch.object(bpfgrant, "offsets", lambda btf: dict(g)), \
                 mock.patch.object(modguard.os, "close", self.closed.append), \
@@ -328,10 +329,32 @@ class Attaching(unittest.TestCase):
         self.assertEqual(len(self.closed), 1)                    # el mapa que ya no usa nadie
 
     def test_the_loads_are_still_read_if_only_the_request_program_is_refused(self):
-        mg = self.build(refuse=(b"arx_mod_bpf",), refusals=1)
+        mg = self.build(refuse=(b"arx_mod_bpf",), refusals=2)
         self.assertEqual(self.names()[-1], b"arx_mod_bpf")       # el de reserva, sin lo de las cargas
         self.assertIsNotNone(mg.grant)
         self.assertTrue(mg.bpf_loads)
+
+    def test_what_was_asked_is_still_recorded_without_telling_the_questions_apart(self):
+        """Si el núcleo no deja ver si una petición era una pregunta, el tipo y el tamaño siguen, y se dice por qué."""
+        who = modguard._who_fields(mock.Mock(member=lambda *a: 8, size=lambda name: 152))
+
+        def build(refusals, **kw):
+            mg = self.build(refuse=(b"arx_mod_bpf",), refusals=refusals, who=who, **kw)
+            self.assertTrue(mg.off["who"])                       # quién la hace lo apunta el otro gancho
+            return mg, len(self.programs), [bool(o["who"]) for o in self.offs]
+        mg, tries, asked = build(0)
+        self.assertEqual((mg.who_why, tries, asked), (None, 1, [True]))
+        mg, tries, asked = build(1)
+        self.assertEqual((tries, asked), (2, [True, False]))
+        self.assertEqual([p["asked_fd"] for p in self.programs], [mg.grant["asked_fd"]] * 2)
+        self.assertIn("no", mg.who_why)
+        mg, tries, _asked = build(2)                             # ni así: el de siempre, y se dice
+        self.assertEqual((self.programs[-1], tries), (None, 3))
+        self.assertIn("no", mg.who_why)
+        mg, tries, _asked = build(1, asks=False)                 # el otro recibe la petición: no se pierde nada
+        self.assertEqual((mg.who_why, tries), (None, 2))
+        self.build(refuse=(b"arx_mod_bpf",), refusals=1)         # sin esos campos no hay nada que quitarle: no se repite igual
+        self.assertEqual([p is None for p in self.programs], [False, True])
 
     def test_without_the_session_maps_there_is_nobody_to_classify(self):
         mg = self.build(maps=False)
@@ -364,7 +387,7 @@ def started(uid=BOB, after=0.4, pid=1, serial=12):
 
 class WhoSetsALoginuid(unittest.TestCase):
     def setUp(self):
-        for k in ("login_wait", "login_starts", "login_owed"):
+        for k in ("login_wait", "login_starts", "login_owed", "login_main"):
             kcover._state.pop(k, None)
             self.addCleanup(kcover._state.pop, k, None)
         self.units = {}                      # unidad → lo que dice systemd
@@ -480,7 +503,7 @@ class WhoSetsALoginuid(unittest.TestCase):
                     ("cada uno el suyo", [([first], []), ([other], [[started()], [started(after=0.6)]])], []),
                     ("el de otra cuenta", [([first], []), ([other], [[started(uid=ADMIN)], [started()]])], [PID + 1])):
                 with self.subTest(name):
-                    kcover._state["login_owed"] = []
+                    kcover._state.update(login_owed=[], login_main={})
                     got = []
                     for logins, units in rounds:
                         queue.update(arx_login=logins, arx_units=units)
@@ -492,6 +515,38 @@ class WhoSetsALoginuid(unittest.TestCase):
             clock[0] += kcover.LOGIN_WAIT_S                       # no llegó nunca: deja de esperarse
             kcover.login_records()
             self.assertEqual(kcover._state["login_owed"], [])
+
+    def test_the_start_of_the_one_that_runs_now_is_kept_for_it(self):
+        """Uno que ya terminó no lo gasta aunque se lea antes, ni si el registro del que corre llega en otra lectura."""
+        unit = {"MainPID": str(PID), "PAMName": "systemd-user", "User": str(BOB)}
+        self.cgroup = f"0::/user.slice/user-{BOB}.slice/user@{BOB}.service/init.scope\n"
+        now, ended = [login(), syscall()], [login(pid=PID + 1, serial=13), syscall(pid=PID + 1, serial=13)]
+        s, before = started(), started(after=-0.5)
+        for name, main, born, rounds, told in (
+                ("antes", PID, AT - 0.1, [([ended, now], [s])], [PID + 1]),
+                ("en otra lectura", PID, AT - 0.1, [([ended], [s]), ([now], [])], [PID + 1]),
+                ("con el suyo", PID, AT - 0.1, [([ended, now], [before, s])], []),
+                ("el suyo ya contó", PID, AT - 0.1, [([now], [s]), ([ended], [started(after=0.6)])], []),
+                ("nació después", PID, AT + 0.5, [([ended], [s])], []),
+                ("el de otra cuenta", PID, AT - 0.1, [([ended], [s, started(uid=ADMIN, after=0.6)])], [PID + 1]),
+                ("ninguno corre", 0, None, [([ended], [s])], [])):
+            with self.subTest(name), mock.patch.object(procid, "started_at", lambda pid: born if pid == PID else None):
+                for k in ("login_owed", "login_main", "login_starts"):
+                    kcover._state.pop(k, None)
+                self.units[f"user@{BOB}.service"] = {**unit, "MainPID": str(main)}
+                got = [f for logins, units in rounds for f in kcover.login_records(logins, kcover.unit_starts([[u] for u in units]))]
+                self.assertEqual([f["target"]["pid"] for f in got], told)
+
+    def test_the_start_waits_for_what_systemd_says_too(self):
+        """Sin su respuesta no se sabe de quién es el arranque: no vale por uno que ya terminó."""
+        self.units = None
+        queue = {"arx_login": [[login(), syscall()]], "arx_units": [[started()]]}
+        with mock.patch.object(sensors, "_audit_new", lambda key: queue.pop(key, [])):
+            self.assertEqual(kcover.login_records(), [])
+            self.assertEqual(len(kcover._state["login_wait"]), 1)
+            self.units = {f"user@{BOB}.service": {"MainPID": str(PID + 1)}}
+            with mock.patch.object(procid, "started_at", lambda pid: AT - 0.1 if pid == PID + 1 else None):
+                self.assertEqual([f["target"]["pid"] for f in kcover.login_records()], [PID])
 
     def test_a_number_that_went_to_another_process_counts_as_ended(self):
         self.alive("nginx.service", "system.slice")

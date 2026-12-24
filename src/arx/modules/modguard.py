@@ -637,11 +637,13 @@ class ModGuard:
                     args = (self.ids_fd, self.procs_fd, self.denied_fd, self.state_fd, self.maps.fds_dict(),
                             self.loads_fd, self.seq_fd, self.hold_fd)
                     if self.grant is not None:         # quién hace la carga lo apunta el otro gancho
-                        fd = b.prog_load(bpf_program(self.off, *args, grant=self.grant), self.off["hooks"]["bpf"], b"arx_mod_bpf")[0]
+                        fd = self._load_asks(args)
                     else:
                         fd = self._load_who(lambda: bpf_program(self.off, *args), self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     self.bpf_loads = True
-                except b.BpfError:   # sin lo de las cargas: lo de siempre
+                except b.BpfError as e:   # sin lo de las cargas: lo de siempre
+                    if self.grant is not None and self.grant["asks"]:   # el otro gancho no sabrá qué se pidió
+                        self.who_why = str(e)[:200]
                     try:
                         fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
                                                            hold_fd=self.hold_fd),
@@ -676,6 +678,19 @@ class ModGuard:
             self.off = {**self.off, "who": None}
             self.who_why = str(e)[:200]
             return b.prog_load(build(), btf_id, name)[0]
+
+    def _load_asks(self, args: tuple) -> int:
+        """El programa de `bpf` cuando decide el otro gancho: apunta qué pide cada hilo. Si este núcleo no deja ver si era una
+        pregunta, el tipo y el tamaño siguen, y queda dicho por qué lo otro no."""
+        hook, name = self.off["hooks"]["bpf"], b"arx_mod_bpf"
+        try:
+            return b.prog_load(bpf_program(self.off, *args, grant=self.grant), hook, name)[0]
+        except b.BpfError as e:
+            if not self.grant["asks"] or not self.off.get("who"):
+                raise
+            fd = b.prog_load(bpf_program({**self.off, "who": None}, *args, grant=self.grant), hook, name)[0]
+            self.who_why = str(e)[:200]
+            return fd
 
     def _grant(self, btf: b.BTF) -> dict | None:
         """0.1.2: el gancho al que el núcleo llega con una carga ya concedida (bpfgrant), cargado y enganchado ANTES que
