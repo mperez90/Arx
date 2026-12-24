@@ -67,12 +67,12 @@ def lsh_imm(dst, imm):
     return b.insn(0x67, dst, 0, 0, imm)
 
 
-NULLABLE = "__nullable"   # cómo anota el núcleo, en el nombre, el parámetro que puede llegar nulo (Linux 7.x: mmap_file)
-
-
 def func_params(btf: b.BTF, func: str) -> list[str] | None:
-    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None. Sin la
-    anotación de los que pueden llegar nulos: el parámetro es el mismo (los programas de Arx miran el nulo siempre)."""
+    """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None.
+
+    El núcleo marca algunos para el verificador con un sufijo (`file__nullable`, `x__ign`): va sin él, salvo que otro se
+    llame ya así o que dos se quedasen con el mismo nombre. Con `__nullable` el verificador no deja leer de un puntero sin
+    mirar antes si es nulo: los programas de Arx lo miran siempre."""
     tid = btf.find(btf.KIND_FUNC, func)
     if tid is None:
         return None
@@ -82,7 +82,9 @@ def func_params(btf: b.BTF, func: str) -> list[str] | None:
     _n, kind, vlen, _s, at, _f = btf.types[proto]
     if kind != 13:
         return None
-    return [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]).removesuffix(NULLABLE) for i in range(vlen)]
+    names = [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    plain = [n.split("__")[0] or n for n in names]
+    return [p if plain.count(p) == 1 else n for n, p in zip(names, plain)]
 
 
 def offsets(btf: b.BTF) -> dict | None:
