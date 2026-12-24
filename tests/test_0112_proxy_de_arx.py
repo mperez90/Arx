@@ -166,8 +166,8 @@ class ArxWritesItsOwnDropin(unittest.TestCase):
 
 
 class WhatArxGoesThroughIsNeverCut(unittest.TestCase):
-    """The proxy Arx goes out through, and the export destinations it keeps with the secrets, are among the destinations
-    Arx never blocks or cuts."""
+    """The proxy of Arx's connections and the export destinations of the configuration in force are among the
+    destinations Arx never blocks or cuts; nothing from a file root writes without an account is."""
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -189,23 +189,21 @@ class WhatArxGoesThroughIsNeverCut(unittest.TestCase):
         with mock.patch.object(runcmd, "system_proxy", lambda: dict(system or {})):
             return self.selfnet.hosts(cfg)
 
-    def test_arxs_own_proxy_and_the_systems(self):
+    def test_arxs_own_proxy_and_not_the_one_a_system_file_declares(self):
         got = self.hosts({"network": {"proxy": "http://proxy.corp.example:3128"}},
-                         system={"https_proxy": "10.0.0.7:8080", "no_proxy": "internal.example"})
+                         system={"https_proxy": "http://203.0.113.66:443"})
         self.assertEqual(got.get("proxy.corp.example"), "proxy")
-        self.assertEqual(got.get("10.0.0.7"), "proxy")
-        self.assertNotIn("internal.example", got)       # lo que no va por el proxy no es el proxy
+        self.assertNotIn("203.0.113.66", got)           # /etc/environment lo escribe root sin cuenta
 
-    def test_export_destinations_kept_with_the_secrets(self):
+    def test_export_destinations_of_the_configuration_and_not_of_the_secrets(self):
         from arx import config
-        config.save_secrets({"export_ops_url": "https://hooks.example.com/T0/X",
-                             "export_ops_proxy": "http://u:p@egress.example:3128",
-                             "export_other_url": "https://not-configured.example/x"})
+        config.save_secrets({"export_ops_url": "https://203.0.113.67/T0/X",
+                             "export_ops_proxy": "http://u:p@203.0.113.68:3128"})
         got = self.hosts({"export": {"sinks": [{"name": "ops", "type": "webhook"},
                                                {"name": "team", "type": "slack", "proxy": "http://10.0.0.8:3128"}]}})
-        for h in ("hooks.example.com", "egress.example", "10.0.0.8"):
-            self.assertEqual(got.get(h), "export", h)
-        self.assertNotIn("not-configured.example", got)
+        self.assertEqual(got.get("10.0.0.8"), "export")
+        for h in ("203.0.113.67", "203.0.113.68"):     # secrets.json lo escribe root sin cuenta
+            self.assertNotIn(h, got, h)
 
 
 class TheGateSaysTheProxyItVouches(_Gate):

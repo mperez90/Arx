@@ -265,35 +265,16 @@ def hosts(cfg: dict | None = None) -> dict[str, str]:
     except Exception:  # noqa: BLE001
         pass
     exp = cfg.get("export") if isinstance(cfg.get("export"), dict) else {}
-    sinks = [s for s in exp.get("sinks") or [] if isinstance(s, dict)]
-    try:
-        # las URL de los webhooks y chats, y un proxy con usuario y clave, viven con los secretos, no en la configuración
-        from arx.export.sinks import secret_key
-        sec = (config.load_secrets() or {}) if sinks else {}
-    except Exception as _err:  # noqa: BLE001 - sin secretos legibles, lo de la configuración (y se cuenta)
-        from arx.modules import vitals
-        vitals.swallowed("selfnet.hosts.secrets", _err)
-        secret_key, sec = None, {}
-    for sink in sinks:
+    # solo lo de la configuración en vigor (con cuentas, la que avala el gate): lo intocable nunca sale de un fichero que
+    # root escribe sin cuenta (secrets.json, /etc/environment, DefaultEnvironment), que lo volvería una lista de permitidos
+    for sink in (s for s in exp.get("sinks") or [] if isinstance(s, dict)):
         for key in ("url", "endpoint", "proxy", "lapi"):
             add(sink.get(key), "export")
         if isinstance(sink.get("host"), str):
             add(f"tcp://{sink['host']}", "export")
-        if secret_key is not None and isinstance(sink.get("name"), str):
-            for field in ("url", "proxy"):
-                add(sec.get(secret_key(sink["name"], field)), "export")
-    # el proxy por el que salen las conexiones de Arx (el suyo, network.proxy, o el que declara el sistema): cortarlo
-    # deja a Arx sin alertas, sin IA y sin red
+    # el proxy de las conexiones de Arx (network.proxy, con cuenta): cortarlo deja a Arx sin alertas, sin IA y sin red
     net = cfg.get("network") if isinstance(cfg.get("network"), dict) else {}
     add(net.get("proxy"), "proxy")
-    try:
-        from arx import runcmd
-        for name, value in runcmd.system_proxy().items():
-            if not name.lower().startswith("no_"):
-                add(value if "://" in value else f"http://{value}", "proxy")
-    except Exception as _err:  # noqa: BLE001 - sin poder leer lo del sistema, lo de la configuración (y se cuenta)
-        from arx.modules import vitals
-        vitals.swallowed("selfnet.hosts.system_proxy", _err)
     cs = cfg.get("crowdsec") if isinstance(cfg.get("crowdsec"), dict) else {}
     add(cs.get("lapi"), "export")
     for url in _mirror_urls():
