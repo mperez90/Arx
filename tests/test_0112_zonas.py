@@ -115,6 +115,7 @@ class Walk(unittest.TestCase):
                     last = struct.unpack("<QQ", disk.vm.value(DENIED, struct.pack("<Q", UNIT)))[1]
                     n, ino, owner = struct.unpack("<QQQ", disk.vm.value(BY, struct.pack("<QII", UNIT, uid, 0)))
                     self.assertEqual((n, ino, owner), (2 if depth == 20 else 1, last, 0))
+                    self.assertEqual(ino, disk.ino - 1)                    # el del fichero, no el de donde acabó la subida
                 self.assertEqual(len(disk.vm.maps[BY]), 2)
                 self.assertEqual(disk.run(disk.dir(disk.root)), 0)
 
@@ -272,9 +273,10 @@ class Roots(unittest.TestCase):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
         e.off, e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = OFF, PROTECT, DENIED, ZONES, -1
         e.zroots_fd, e.zsub_fd, e.zdeep_fd, e.by_fd = ZROOTS, ZSUB, ZDEEP, BY
-        sizes = []
+        sizes, by = [], []
 
         def load(code, hook):
+            by.append(bpflsm.ld_map_fd(1, BY) in code)      # lo negado, también por cuenta
             sizes.append(len(code))
             if len(sizes) == 1:
                 raise bpflsm.BpfError(7, "back-edge")
@@ -286,6 +288,10 @@ class Roots(unittest.TestCase):
         with mock.patch.object(bpflsm, "prog_load", return_value=(6, "")):
             e._load()
         self.assertEqual(e.walk_mode, "loop")
+        e.zroots_fd = -1
+        with mock.patch.object(bpflsm, "prog_load", side_effect=load):
+            e._load()
+        self.assertEqual(by, [True] * 3)
 
     def test_without_the_walk_nothing_goes_to_the_kernel(self):
         e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)

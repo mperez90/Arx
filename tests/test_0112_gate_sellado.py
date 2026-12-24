@@ -576,6 +576,7 @@ class TheStateFile(Base):
         self.assertEqual((st["watching"]["units"], st["prevent_asked"]), (UNITS[:4], 3))
         self.assertAlmostEqual(st["watching"]["until"], time.time() + HOUR, delta=30)
         self.assertFalse({"apart", "breaks", "avalanche"} & set(st))
+        self.assertEqual((st["cover"]["kernel"], st["cover"]["tops"]), (False, g.tops))       # y cómo cubre las carpetas de la raíz
         self.ahead = HOUR + 1
         self.assertEqual(g.breaks.shown(), {})
 
