@@ -36,7 +36,7 @@ DISK_READERS = {
     "modules.peers:cli": "edita config.json", "modules.ransomcanary:set_enabled": "edita config.json",
     "modules.selfprotect:run": "arx protect: edita config.json (y su estado enseña lo que no está avalado)",
     "modules.setup:_run": "setup enseña lo que hay en el fichero y lo escribe entero con su pase",
-    "modules.vulns:run_cli": "edita config.json", "modules.witness:pair": "edita config.json",
+    "modules.vulns:run_cli": "edita config.json", "ai.cli:run": "les pasa el fichero a los editores (level, shadow, key)", "modules.witness:pair": "edita config.json",
     "modules.witness:remove": "edita config.json", "modules.witness_cli:run": "edita config.json",
     "telemetry:set_consent": "edita config.json",
 }
@@ -134,6 +134,47 @@ class OnlyTheGateAnswersAndOnlyToRoot(_Gate):
             self.assertEqual(self.ask({"op": "config"}), {"ok": False, "why": "root"})
 
 
+class WhatIsInForceIsNeverWritten(_Installed):
+    def test_no_copy_of_what_is_in_force_can_be_saved(self):
+        import copy
+        got = config.load_config()
+        for made in (got, dict(got), {**got, "ip_response": "off"}, copy.copy(got), copy.deepcopy(got),
+                     got | {"ip_response": "off"}):
+            with self.assertRaises(config.InForceNotSavable):
+                config.save_config(made)
+            with self.assertRaises(config.InForceNotSavable):
+                config.write_json(config.config_path(), made)
+        self.assertNotIn(config.IN_FORCE_MARK, config.load_config_disk())
+
+    def test_an_official_change_not_taken_yet_survives_editing_another_key(self):
+        self.k = None                                                # el gate parado: lo oficial no llega a tomarse
+        config.save_config({**config.load_config_disk(), "min_sev": "crit"})   # la primera orden
+        config.save_config({**config.load_config_disk(), "tier": "core"})      # la segunda, otra clave
+        disk = config.load_config_disk()
+        self.assertEqual((disk.get("min_sev"), disk.get("tier")), ("crit", "core"))
+
+    def test_the_ai_commands_edit_the_disk(self):
+        from types import SimpleNamespace
+        from arx.ai import cli as ai_cli
+        self.by_hand(ip_response="off")                              # a mano, sin avalar
+        self.k = None                                                # y el gate callado
+        with mock.patch("builtins.print"):
+            ai_cli.run(SimpleNamespace(ai_cmd="shadow", state="on"))
+        disk = config.load_config_disk()
+        self.assertEqual(disk.get("ip_response"), "off")             # lo del disco, tal cual
+        self.assertEqual(disk.get("notify", {}).get("webhook_url"), "https://avisos.example/de-siempre")
+        self.assertNotIn("require_key", disk.get("accounts") or {})
+
+
+# quien guarda una configuración que le llega por parámetro, y por qué es la del disco
+PARAM_SAVERS = {
+    "ai.cli:level": "ai.cli.run le pasa load_config_disk()",
+    "ai.cli:shadow": "ai.cli.run le pasa load_config_disk()",
+    "ai.cli:key_remove": "ai.cli.run le pasa load_config_disk()",
+    "modules.selfprotect:modules_cmd": "selfprotect.run le pasa load_config_disk()",
+}
+
+
 class OneReadingGuard(unittest.TestCase):
     def test_who_reads_the_file_as_it_is(self):
         seen = set()
@@ -147,10 +188,36 @@ class OneReadingGuard(unittest.TestCase):
                 calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
                 if any(c.endswith("load_config_disk") for c in calls):
                     seen.add(f"{mod}:{fn.name}")
-                if any(c.endswith(".load_config") for c in calls) and any(c.endswith("save_config") for c in calls):
-                    seen.add(f"EDITA CON LO EN VIGOR {mod}:{fn.name}")
+                # lo que se guarda no puede venir de lo en vigor: ni la llamada misma ni un nombre que la recibió
+                in_force = {t.id for n in ast.walk(fn) if isinstance(n, ast.Assign)
+                            and isinstance(n.value, ast.Call) and ast.unparse(n.value.func).endswith(".load_config")
+                            for t in n.targets if isinstance(t, ast.Name)}
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Call) and ast.unparse(n.func).endswith("save_config") and n.args:
+                        used = [x for x in ast.walk(n.args[0])
+                                if (isinstance(x, ast.Name) and x.id in in_force)
+                                or (isinstance(x, ast.Call) and ast.unparse(x.func).endswith(".load_config"))]
+                        if used:
+                            seen.add(f"EDITA CON LO EN VIGOR {mod}:{fn.name}")
         self.assertEqual(sorted(seen - set(DISK_READERS)), [], "lo que decide, con load_config (lo en vigor)")
         self.assertEqual(sorted(set(DISK_READERS) - seen), [])
+
+    def test_who_saves_a_configuration_received_as_a_parameter(self):
+        seen = set()
+        for path in sorted(glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True)):
+            mod = os.path.relpath(path, SRC)[:-3].replace(os.sep, ".")
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for fn in ast.walk(tree):
+                if not isinstance(fn, ast.FunctionDef):
+                    continue
+                params = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Call) and ast.unparse(n.func).endswith("save_config") and n.args and \
+                            {x.id for x in ast.walk(n.args[0]) if isinstance(x, ast.Name)} & params:
+                        seen.add(f"{mod}:{fn.name}")
+        self.assertEqual(sorted(seen - set(PARAM_SAVERS)), [], "que le pasen load_config_disk(), y anótalo aquí")
+        self.assertEqual(sorted(set(PARAM_SAVERS) - seen), [])
 
 
 if __name__ == "__main__":

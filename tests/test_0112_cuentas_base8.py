@@ -69,7 +69,7 @@ class V1OnlyExactlyWhatWasSealedComesBack(_Restart):
         self.start()
         cfg = config.load_config()
         config.save_config({**cfg, "modules": {"guard": "observe"}})
-        config.save_config({**config.load_config(), "modules": {"guard": "enforce"}})   # el último cambio: endurece
+        config.save_config({**config.load_config_disk(), "modules": {"guard": "enforce"}})   # el último cambio: endurece
         self.restart()
         self.k._persist_auth()
         p = config.config_path()
@@ -119,7 +119,7 @@ class V3WhatIsVouchedForIsSealedAtOnce(_Restart):
         self.sealed_once()
         self.assertEqual(self.login("mperez", KEY, "configure", "config set lang"), "mperez")
         before = gate_state()["photos"]["config"].get("lang")
-        config.save_config({**config.load_config(), "lang": "en" if before != "en" else "es"})
+        config.save_config({**config.load_config_disk(), "lang": "en" if before != "en" else "es"})
         self.assertEqual(gate_state()["photos"]["config"].get("lang"), self.k.files["config"].get("lang"))
 
     def test_what_the_watcher_takes_is_sealed_too(self):

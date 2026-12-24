@@ -787,6 +787,8 @@ def _flat(d, prefix: str = "", depth: int = 0, paths: dict | None = None, at: tu
     out = {}
     for k, v in (d or {}).items():
         k = str(k)
+        if k == config.IN_FORCE_MARK:
+            continue                     # la marca de «en vigor» no es una clave de la configuración
         key = prefix + _flat_key(k)
         if isinstance(v, dict) and depth < 3 and v and key == prefix + k:
             out.update(_flat(v, key + ".", depth + 1, paths, (*at, k)))

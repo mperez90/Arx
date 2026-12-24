@@ -1989,6 +1989,9 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir. `despite_rest`: también con el disco
     en reposo (lo poco que no puede esperar: el contador de un código de un solo uso)."""
     path = Path(path)
+    if isinstance(data, dict) and IN_FORCE_MARK in data:
+        raise InForceNotSavable(f"config.write_json: {path.name}: this is the configuration in force (load_config); "
+                                "edit what is on disk instead (load_config_disk)")
     with _write_lock(str(path)):
         with (rest_exempt() if despite_rest else contextlib.nullcontext()):
             ok, wrote = _write_json_locked(path, data, soft, despite_rest)
@@ -2399,7 +2402,13 @@ def released(name: str = "state"):
 _config_kept: dict = {"v": None}
 
 
+IN_FORCE_MARK = "__arx_en_vigor__"   # en lo que devuelve load_config(): config.json nunca lo lleva (save_config lo niega)
 _in_force: dict = {"hook": None}
+
+
+class InForceNotSavable(ValueError):
+    """Se intentó guardar la configuración EN VIGOR (lo de load_config): se edita lo que hay en el disco
+    (load_config_disk), o lo aflojado a mano y lo que el gate aún no tomó acabarían escritos como si fueran nuevos."""
 _in_force_busy = threading.local()
 
 
@@ -2431,7 +2440,10 @@ def load_config() -> dict:
             got = _default_in_force(raw)
     finally:
         _in_force_busy.v = False
-    return got if isinstance(got, dict) else raw
+    got = dict(got if isinstance(got, dict) else raw)
+    if got:
+        got[IN_FORCE_MARK] = True    # sobrevive a dict(), copy, deepcopy y {**x}: save_config lo reconoce
+    return got
 
 
 def load_config_disk() -> dict:
@@ -2491,6 +2503,9 @@ CREDENTIAL_KEYS = ("auth_word", "accounts_since")
 def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
+    if isinstance(d, dict) and IN_FORCE_MARK in d:
+        raise InForceNotSavable("config.save_config: this is the configuration in force (load_config); edit what is "
+                                "on disk instead (load_config_disk)")
     path = config_path()
 
     def hardens() -> bool:

@@ -436,7 +436,7 @@ class FilesWrittenByHand(_Gate):
     def test_a_change_made_with_an_account_is_not_an_alarm(self):
         self.watch()
         self.assertEqual(self.login("mperez", KEY, "configure", "config set flood.allow"), "mperez")
-        config.save_config({**config.load_config(), "flood": {"allow": ["192.0.2.0/24"]}})
+        config.save_config({**config.load_config_disk(), "flood": {"allow": ["192.0.2.0/24"]}})
         self.watch()
         self.watch(after=selfprotect.WATCH_GRACE_S + 1)
         self.assertEqual(self.tampered(), [])
@@ -446,7 +446,7 @@ class FilesWrittenByHand(_Gate):
         with self.as_guardian():
             self.assertTrue(accounts.gate_rules())            # el guardián ya habló con el gate (cada barrido)
             accounts._GATE["grant"] = None
-            config.save_config({**config.load_config(), "telemetry": {"consent": "no"}})
+            config.save_config({**config.load_config_disk(), "telemetry": {"consent": "no"}})
         self.watch()
         self.watch(after=selfprotect.WATCH_GRACE_S + 1)
         self.assertEqual(self.tampered(), [])
@@ -458,7 +458,7 @@ class FilesWrittenByHand(_Gate):
         with self.as_guardian():
             self.assertTrue(accounts.gate_rules())
             accounts._GATE["grant"] = None
-            config.save_config({**config.load_config(), "network": {"node": "abc"}})
+            config.save_config({**config.load_config_disk(), "network": {"node": "abc"}})
         self.watch()
         self.watch(after=selfprotect.WATCH_GRACE_S + 1)
         self.assertEqual([t["what"] for t in self.tampered()], [["network.node"]])
@@ -466,7 +466,7 @@ class FilesWrittenByHand(_Gate):
     def test_a_decide_pass_does_not_launder_the_configuration(self):
         self.watch()
         self.assertEqual(self.login("luis", LKEY, "decide"), "luis")
-        config.save_config({**config.load_config(), "flood": {"enabled": False}})
+        config.save_config({**config.load_config_disk(), "flood": {"enabled": False}})
         self.watch()
         self.watch(after=selfprotect.WATCH_GRACE_S + 1)
         self.assertEqual([t["what"] for t in self.tampered()], [["flood.enabled"]])
@@ -474,7 +474,7 @@ class FilesWrittenByHand(_Gate):
     def test_adopting_by_hand_changes_with_an_account(self):
         self.watch()
         with mock.patch.dict(accounts._GATE, {"seen": False}):
-            config.save_config({**config.load_config(), "flood": {"allow": ["192.0.2.0/24"]}})
+            config.save_config({**config.load_config_disk(), "flood": {"allow": ["192.0.2.0/24"]}})
 
         def ask(prompt):
             low = prompt.lower()

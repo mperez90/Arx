@@ -398,7 +398,7 @@ class ConsoleWitness(Base):
         self.assertFalse(st["actions"])                    # apagadas hasta que las activas en el host
         self.assertEqual(self.w.queue_action(aid, "undo", "abc123", "123456"),
                          (False, "actions are off on that server"))
-        config.save_config({**config.load_config(), "console": {"actions_from": [URL]}})
+        config.save_config({**config.load_config_disk(), "console": {"actions_from": [URL]}})
         witness.beat_once()
         ok, qid = self.w.queue_action(aid, "undo", "abc123", "123456")
         self.assertTrue(ok)
@@ -427,7 +427,7 @@ class ConsoleWitness(Base):
     def test_actions_in_any_batch_are_run(self):
         """Revisión: las acciones que llegaban en el 2º lote (o sin resumen) se perdían."""
         aid = self.pair()
-        config.save_config({**config.load_config(), "console": {"actions_from": [URL]}})
+        config.save_config({**config.load_config_disk(), "console": {"actions_from": [URL]}})
         witness.beat_once()
         self.w.queue_action(aid, "block", "203.0.113.5", "")
         blocked = []

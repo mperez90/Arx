@@ -101,8 +101,8 @@ class Y1WithTheLockOfAnother(_Gate):
         before = config.config_path().read_bytes()
         with mock.patch.object(config, "WRITE_LOCK_WAIT_S", 0.2), _Held("config"):
             with self.assertRaises(config.LockTimeout) as ctx:
-                config.save_config({**config.load_config(), "protect": {"enabled": False}})
-            config.save_config({**config.load_config(), "lang": "es"})   # lo que no pide cuenta, sí
+                config.save_config({**config.load_config_disk(), "protect": {"enabled": False}})
+            config.save_config({**config.load_config_disk(), "lang": "es"})   # lo que no pide cuenta, sí
         self.assertIn("config.json", str(ctx.exception))
         self.assertNotEqual(config.config_path().read_bytes(), before)
         self.assertIsNot((config.load_config().get("protect") or {}).get("enabled"), False)
