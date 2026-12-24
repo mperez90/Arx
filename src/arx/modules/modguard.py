@@ -515,6 +515,18 @@ class ModGuard:
         b.map_update(self.state_fd, struct.pack("<I", 0), value)
         self._state_value, self._state_at = value, now
 
+    def enforced_in_kernel(self) -> bool | None:
+        """Lo que el núcleo tiene en el mapa de estado, leído de él: ¿niega lo que llega de una sesión sin tu palabra?
+        None si no se pudo leer."""
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.state_fd, struct.pack("<I", 0), b"\0" * 32)
+        except (b.BpfError, OSError):
+            return None
+        if not raw or len(raw) < 32:
+            return None
+        _until, enforce, _cg, flags = struct.unpack("<QQQQ", raw[:32])
+        return bool(enforce) and bool(flags & BPF_F_ENFORCE)
+
     def seq(self) -> int:
         try:
             raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.seq_fd, struct.pack("<I", 0), b"\0" * 8)
@@ -843,6 +855,7 @@ def status(cfg: dict | None) -> dict:
     st = selfprotect.ask_gate({"op": "status"}) or {}
     return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
             "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
+            "enforce": st.get("modguard_enforce"), "ids_guarded": st.get("modguard_bpf_hook"),
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),
             "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why"),
             "kcover_modes": st.get("kcover_modes") or {}, "kcover_enforcing": st.get("kcover_enforcing") or []}

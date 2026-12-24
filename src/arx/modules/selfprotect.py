@@ -5568,8 +5568,7 @@ class Keeper:
                 self._new_modguard(procs)
                 self.retry["modguard"].ok()
                 self.mg_why = None
-                print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
-                         "word, nobody takes Arx's programs"), flush=True)
+                self._mg_told = False      # se dice cuando el núcleo ya lo tiene puesto (abajo)
             except (OSError, ValueError) as e:
                 self.retry["modguard"].failed()
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
@@ -5589,6 +5588,9 @@ class Keeper:
                 self.mg.protect_ids(fds)
             with section("modules.publish"):
                 _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
+            if not getattr(self, "_mg_told", True):
+                self._mg_told = True
+                print(_modguard_loaded_text(self.mg), flush=True)
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
 
@@ -6308,6 +6310,7 @@ class Keeper:
                      "slice_seal": getattr(self, "slice_seal", None),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "modguard_enforce": self.mg.enforced_in_kernel() if self.mg is not None else None,
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
                      "kcover_failed": bool(self.kc_failed and self.kc is None),
@@ -10596,14 +10599,69 @@ def _daemon_reload() -> bool:
         return False
 
 
+_DROPIN_UNITS = {DROPIN: "arx.service", DROPIN_DNS: "arx-dnsearly.service", DROPIN_GATE: "arx-gate.service"}
+
+
+def stop_refused(units=None) -> tuple[bool | None, list[str]]:
+    """¿Tiene systemd en vigor `RefuseManualStop=yes` en esas unidades (por omisión, las de los drop-ins que tocan)? Lo
+    que dice systemd de cada una, no que exista el fichero. (True, []) si en todas; (False, las que no) si alguna dice
+    que no; (None, las que no contestaron) si no se supo de alguna."""
+    if units is None:
+        units = [_DROPIN_UNITS[p] for p in _dropins_wanted()]
+    no, unknown = [], []
+    for unit in units:
+        try:
+            v = _systemd_show(unit, ("RefuseManualStop",)).get("RefuseManualStop")
+        except Exception as _err:  # noqa: BLE001 - sin respuesta: no se sabe (nunca «se niega» sin saberlo)
+            vitals.swallowed("selfprotect.stop_refused", _err)
+            v = None
+        if v == "no":
+            no.append(unit)
+        elif v != "yes":
+            unknown.append(unit)
+    if no:
+        return False, no
+    return (None, unknown) if unknown else (True, [])
+
+
 def status(cfg: dict | None) -> dict:
-    """Para `arx protect` y `arx doctor`."""
+    """Para `arx protect` y `arx doctor`. `stop_refused`: lo que systemd tiene en vigor para arx.service (True, False o
+    None si no contestó); `dropin`, que su fichero esté."""
     from arx.modules import bpflsm
     st = ask_gate({"op": "status"}) or {}
     ok, why = bpflsm.available()
-    return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN), "kernel": bool(st.get("loaded")),
+    return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN),
+            "stop_refused": stop_refused(["arx.service"])[0], "kernel": bool(st.get("loaded")),
             "kernel_why": st.get("why") or (None if ok else why), "gate": bool(st),
             "unlocked_until": st.get("unlocked_until") or 0}
+
+
+def _stop_text(st: dict) -> str:
+    """La línea de `systemctl stop` del estado: lo que systemd tiene en vigor, no que exista el drop-in."""
+    refused = st.get("stop_refused")
+    if refused is True:
+        return tr("refused (drop-in)")
+    if refused is None and st.get("dropin"):
+        return tr("unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop")
+    if refused is False and st.get("dropin"):
+        return tr("allowed: systemd does not have the drop-in in force:  systemctl cat arx")
+    return tr("allowed")
+
+
+def _modguard_loaded_text(mg) -> str:
+    """Lo que el gate dice del guardián de módulos ya puesto: lo que el núcleo tiene en su mapa de estado (enforce u
+    observe) y, solo con el gancho `bpf` enganchado, que los programas de Arx no se dan por su id."""
+    enforce = mg.enforced_in_kernel()
+    ids = bool(getattr(mg, "bpf_hook", False))
+    if enforce and ids:
+        return tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word, "
+                  "nobody takes Arx's programs")
+    if enforce:
+        return tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word")
+    if enforce is False:
+        return tr("▸ gate: module guard in the kernel (bpf-lsm), in observe: kernel code from a session is recorded"
+                  "{ids}", ids=tr(", nobody takes Arx's programs") if ids else "")
+    return tr("▸ gate: module guard loaded (bpf-lsm); its state in the kernel could not be read")
 
 
 def bpflsm_dev_mark() -> int:
@@ -11656,6 +11714,34 @@ def limits_cmd(args) -> int:
     return 0 if ok else 1
 
 
+MODGUARD_APPLY_S = 30.0
+
+
+def modguard_enforced(timeout: float = MODGUARD_APPLY_S, sleep=time.sleep) -> bool:
+    """¿Tiene el gate el guardián de módulos en enforce en el núcleo (lo que lee de su mapa de estado)? Se le da tiempo
+    a aplicar lo guardado."""
+    t0 = time.monotonic()
+    while True:
+        if (ask_gate({"op": "status"}) or {}).get("modguard_enforce") is True:
+            return True
+        if time.monotonic() - t0 >= timeout:
+            return False
+        sleep(1.0)
+
+
+def _modguard_status_text(st: dict, s: dict) -> str:
+    """La línea del guardián de módulos en `arx protect modules status`: lo que el núcleo tiene, no lo configurado."""
+    if not st["guard"]:
+        return tr("not active: {why}", why=st["guard_why"] or tr("the gate is not running"))
+    ids = tr("; Arx's programs cannot be taken") if st.get("ids_guarded") else ""
+    if st.get("enforce") is True:
+        return tr("enforce: no kernel code from a session without your word{ids}", ids=ids)
+    if st.get("enforce") is False:
+        return tr("observe: kernel code from a session is recorded{ids}", ids=ids) + \
+            (tr(" (enforce configured: the gate has not applied it yet)") if s["guard"] == "enforce" else "")
+    return tr("{m} configured: the gate did not say what the kernel has", m=s["guard"])
+
+
 def modules_cmd(cfg: dict, args) -> int:
     from arx.modules import modguard
     act, val = args.action, (args.value or "").lower()
@@ -11668,9 +11754,7 @@ def modules_cmd(cfg: dict, args) -> int:
         if signed is False and s["signed_only"] != "off":
             for x in modguard.blockers()[:6]:
                 print(tr("    would stop loading: {x}", x=x))
-        print(tr("  guard          {v}", v=(tr("{m}: no kernel code from a session without your word; Arx's programs "
-                                              "cannot be taken", m=s["guard"]) if st["guard"] else
-                                         tr("not active: {why}", why=st["guard_why"] or tr("the gate is not running")))))
+        print(tr("  guard          {v}", v=_modguard_status_text(st, s)))
         if st["window"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
@@ -11699,8 +11783,13 @@ def modules_cmd(cfg: dict, args) -> int:
             print(tr("✓ Only signed kernel modules from now on (until the next boot it cannot be undone; Arx applies it "
                      "again at every boot).") if st["state"] == "on" else tr("Could not: {e}", e=st.get("why")))
             return 0 if st["state"] == "on" else 1
-        print(tr("✓ Module guard: enforce."))
-        return 0
+        # nunca un ✓ por haberlo guardado: cuando el gate lo tiene puesto en el núcleo (leído de su mapa)
+        if modguard_enforced():
+            print(tr("✓ Module guard: enforce."))
+            return 0
+        print(tr("⚠ Module guard: enforce is in the configuration, but Arx's gate has not put it in the kernel yet: "
+                 "sudo arx protect modules status"))
+        return 1
     if act in ("signed", "guard") and val not in (("auto", "off") if act == "signed" else ("observe", "off")):
         print(tr("Use: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off"))
         return 2
@@ -12030,7 +12119,7 @@ def run(args) -> int:
         st = status(cfg)
         print(tr("▸ Arx: self-protection"))
         print(tr("  state          {v}", v=tr("on") if st["enabled"] else tr("off (arx protect on)")))
-        print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))
+        print(tr("  systemctl stop {v}", v=_stop_text(st)))
         print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
         if st["unlocked_until"]:
@@ -12101,6 +12190,14 @@ def run(args) -> int:
         ok = write_dropin()
         if not ok:
             print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+            return 1
+        refused, which = stop_refused()
+        if refused is not True:
+            # nunca «se niega» porque esté el fichero: lo dice systemd, unidad por unidad
+            print(tr("⚠ Self-protection on, but systemd does not have `systemctl stop` refused in force for {units}: "
+                     "look at  systemctl cat {unit}", units=", ".join(which), unit=which[0]) if refused is False else
+                  tr("⚠ Self-protection on, but systemd did not say whether it refuses `systemctl stop` for {units}: "
+                     "look at  systemctl show {unit} -p RefuseManualStop", units=", ".join(which), unit=which[0]))
             return 1
         # nunca un ✓ sin que el gate diga que la tiene puesta (en el núcleo, si el núcleo la admite) y, con cuentas,
         # con sus cuentas y los secretos de sus códigos ya tomados

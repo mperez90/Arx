@@ -1351,7 +1351,12 @@ class Gate:
                     return
                 try:
                     with self._creating():
-                        self.brake = kbrake.Brake()
+                        brake = kbrake.Brake()
+                        why = brake.check()     # nunca «listo» sin que el núcleo deje enganchar cada gancho
+                    if why is not None:
+                        brake.close()
+                        raise ValueError(why)
+                    self.brake = brake
                     self.brake_why = None
                     print(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte "
                              "more"), flush=True)
@@ -2503,7 +2508,8 @@ def _save_status(g: Gate) -> None:
                         # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
                         "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None),
                         "beat_why": getattr(g, "bpf_beat_why", None)},
-            "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
+            "brake": {"on": getattr(g, "brake", None) is not None,
+                      "why": getattr(g, "brake_why", None) or getattr(getattr(g, "brake", None), "attach_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
                       "denied": getattr(g, "brake_denied", 0)},
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
