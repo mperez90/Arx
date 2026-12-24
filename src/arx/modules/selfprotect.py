@@ -2232,7 +2232,9 @@ def guard_cgmoves(sync: bool = True, repass: bool = False) -> list[dict]:
             g["procs"] = cgroupfs.ProcsFiles(cgroupfs.Root(CGROUP_ROOT, clone=True),
                                              [f"{rel}/arx-gate.service", f"{rel}/arx-dnsearly.service"])
             g["insist"] = cgmoves.Insist()
-            g["moves"] = cgmoves.Moves(_guard_cg_moved, lambda: guard_cgmoves(repass=True))
+            # el ringbuf urgente y su programa, presentados al gate: sus ids, de Arx (nadie más los pide por su id)
+            with creating_bpf():
+                g["moves"] = cgmoves.Moves(_guard_cg_moved, lambda: guard_cgmoves(repass=True))
         except Exception as e:  # noqa: BLE001 - sin el suceso, queda el repaso de cada barrido
             g["why"] = f"{type(e).__name__}: {str(e)[:160]}"
     if repass:                         # el ringbuf urgente se llenó: el repaso, ya (lo de vuelta, en el barrido)
@@ -5097,8 +5099,9 @@ class Keeper:
             try:
                 with self.creating():
                     self.sg = bpflsm.SelfGuard()
+                    # el ringbuf urgente y su programa, dentro: sus ids entran en lo que nadie más pide por su id
+                    self._start_cgmoves()
                 self.sg.gate_alive()       # desde ya: un gate que se cuelga antes de su primera vuelta, también
-                self._start_cgmoves()
                 self.why, self.why_code = None, None
                 print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
                       flush=True)
