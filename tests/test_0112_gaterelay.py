@@ -1022,9 +1022,10 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
             other[0] = arxprog.PENDING                                      # su intérprete, aún por comprobar
             self.assertFalse(selfprotect.relay_sender(5150, SET))
             self.assertEqual(asked, [1])
-        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
-                mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["/tmp/evil"]):
-            self.assertFalse(selfprotect.relay_sender(5150, SET))
+            other[0] = None
+            for argv in (["/tmp/evil"], ["python3", "-I", "/usr/lib/arx/arx.pyz", "gate", "run"], None):
+                with mock.patch.object(selfprotect, "_arx_argv", lambda pid: argv):
+                    self.assertFalse(selfprotect.relay_sender(5150, SET), argv)
 
     def test_a_gate_with_a_set_never_takes_another(self):
         """H1: ni por el socket ni por un paso pendiente."""

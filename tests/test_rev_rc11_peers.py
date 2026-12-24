@@ -170,6 +170,17 @@ class BlockedHereIsThatAddress(_Isolated):
         self._blocks({"tool": "nft_ip", "ip": self.NEIGHBOUR})
         self.assertEqual(peers.local_knowledge(self.NEIGHBOUR, NOW)["blocked_here"], 1)
 
+    def test_what_someone_decided_to_block_is_not_what_this_host_saw(self):
+        """Lo que bloqueó una persona, o la IA que opera, no confirma nada ante el jurado: ni siendo permanente."""
+        from arx.modules import response
+        for who in ("operator_block", "ai_block"):
+            f = {"kind": "auth_bruteforce", "fp_key": f"{who}|{self.NEIGHBOUR}", "detail": "x"}
+            rec = response._block_record(f, {"tool": "nft_ip", "ip": self.NEIGHBOUR}, None, response._now(), None, None)
+            response._save_blocks([rec])
+            response._add_permanent([rec])
+            know = peers.local_knowledge(self.NEIGHBOUR, NOW)
+            self.assertEqual((know["blocked_here"], know["flagged"]), (0, False), who)
+
     def test_a_neighbour_inside_a_blocked_network_does_not(self):
         self._blocks({"tool": "nft_net", "net": "185.220.101.0/24"})
         know = peers.local_knowledge(self.NEIGHBOUR, NOW)

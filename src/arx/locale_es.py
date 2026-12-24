@@ -367,6 +367,8 @@ ES = {
         "requiere Linux + root con nftables",
     "containment back in the kernel: {blocks} · confinements: {confined}":
         "contención repuesta en el kernel: {blocks} · confinamientos: {confined}",
+    "the block was lifted while new processes of {exe} were being contained: undone ({done})":
+        "el bloqueo se levantó mientras se contenían procesos nuevos de {exe}: deshecho ({done})",
     "nothing was missing":
         "no faltaba nada",
     "put Arx's containment back in the kernel (runs at boot)":
@@ -1705,8 +1707,10 @@ ES = {
         "   Clave API de {prov} (vacío = omitir)",
     "   Model for {prov}":
         "   Modelo de {prov}",
-    "   ⚠ No providers: Arx cannot reason until you configure at least one.":
-        "   ⚠ Sin proveedores: Arx no podrá razonar hasta que configures al menos uno.",
+    "   No providers: Arx defends exactly the same. What would need the model to judge waits for you, and findings come "
+    "without its explanation (add one later:  sudo arx setup).":
+        "   Sin proveedores: Arx defiende exactamente igual. Lo que tendría que juzgar el modelo te espera a ti, y los "
+        "hallazgos llegan sin su explicación (puedes añadir uno después:  sudo arx setup).",
     "\n2) Authorization word  (for irreversible actions · Tier 2)":
         "\n2) Palabra de autorización  (para acciones irreversibles · Tier 2)",
     "   Word":
@@ -1781,6 +1785,29 @@ ES = {
         "\n✓ Configuración guardada:",
     "\nNext step:  arx recon\n":
         "\nSiguiente paso:  arx recon\n",
+    "\nArx already guards this server. What you changed applies when the service restarts:  {cmd}  ·  see it "
+    "with:  sudo arx status  ·  sudo arx doctor\n":
+        "\nArx ya está de guardia en este servidor. Lo que cambiaste vale al reiniciar el servicio:  {cmd}  ·  "
+        "míralo con:  sudo arx status  ·  sudo arx doctor\n",
+    "\nNext step, to protect this server from now on:  sudo arx service install\n":
+        "\nSiguiente paso, para proteger este servidor desde ya:  sudo arx service install\n",
+    "One thing left: {name}'s first key. The configuration, the accounts and opening self-protection ask for its "
+    "signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key add\n":
+        "Falta una cosa: la primera llave de {name}. La configuración, las cuentas y abrir la autoprotección piden su "
+        "firma, así que dala de alta ya (una llave FIDO2, o un fichero de llave con contraseña):  sudo arx account key "
+        "add\n",
+    "   ⚠ nftables is not installed and ufw is not active: Arx sees and warns, but cannot block an address or a port here. "
+    "Install it:  sudo apt install nftables  (or dnf)":
+        "   ⚠ nftables no está instalado y ufw no está activo: Arx ve y avisa, pero aquí no puede bloquear una dirección ni "
+        "un puerto. Instálalo:  sudo apt install nftables  (o dnf)",
+    "This needs root:  sudo arx block {ip}":
+        "Esto necesita root:  sudo arx block {ip}",
+    "  To lift it:  arx unblock {ip}":
+        "  Para levantarlo:  arx unblock {ip}",
+    "block an IP address now, with an expiry (no account needed: it hardens)":
+        "bloquear una dirección IP ya, con caducidad (sin pedir cuenta: endurece)",
+    "the IP address (never yours, this server's or one marked out-of-bounds)":
+        "la dirección IP (nunca la tuya, la de este servidor ni una marcada fuera de alcance)",
     "Arx is not configured yet. Run:  arx setup":
         "Arx no está configurado todavía. Ejecuta:  arx setup",
     "Arx · chat  (type 'exit' to finish)":
@@ -2529,8 +2556,8 @@ ES = {
         'el guardián aún no ha informado de ningún barrido',
     'last sweep {age} ago':
         'último barrido hace {age}',
-    'the guard is stuck:  sudo systemctl restart arx  ·  journalctl -u arx -n 50':
-        'el guardián está colgado:  sudo systemctl restart arx  ·  journalctl -u arx -n 50',
+    'the guard is stuck:  {cmd}  ·  journalctl -u arx -n 50':
+        'el guardián está colgado:  {cmd}  ·  journalctl -u arx -n 50',
     '{n} automatic restart(s)':
         '{n} reinicio(s) automático(s)',
     "find out why it restarted:  journalctl -u arx | grep -i -E 'error|killed|oom'":
@@ -2574,16 +2601,16 @@ ES = {
         "auditd corre · reglas cargadas · {n} señuelo(s) ya no están: {paths}",
     "Arx already raised a high alert; if it was not you, investigate. New ones:  sudo arx canaries plant":
         "Arx ya dio una alerta alta; si no fuiste tú, investígalo. Otros nuevos:  sudo arx canaries plant",
-    'the guard installs them when it starts:  sudo systemctl restart arx':
-        'el guardián las instala al arrancar:  sudo systemctl restart arx',
+    'the guard installs them when it starts:  {cmd}':
+        'el guardián las instala al arrancar:  {cmd}',
     'the audit log {log} cannot be read':
         'no se puede leer el registro de auditoría {log}',
     'check its permissions and that auditd writes there:  sudo ls -l {log}':
         'revisa sus permisos y que auditd escriba ahí:  sudo ls -l {log}',
     'auditd rules loaded; the reader is {mb} MiB behind the log':
         'reglas de auditd cargadas; el lector va {mb} MiB por detrás del registro',
-    'the guard may be stalled:  sudo systemctl restart arx':
-        'el guardián puede estar atascado:  sudo systemctl restart arx',
+    'the guard may be stalled:  {cmd}':
+        'el guardián puede estar atascado:  {cmd}',
     'auditd running · rules loaded ({keys}) · log readable':
         'auditd corre · reglas cargadas ({keys}) · registro legible',
     "without systemd, Arx's helpers cannot be isolated from the memory limit":
@@ -2728,8 +2755,8 @@ ES = {
         'nftables: la tabla inet arx existe',
     "nftables: Arx's table is missing":
         'nftables: falta la tabla de Arx',
-    'the guard recreates it within one sweep:  sudo systemctl restart arx':
-        'el guardián la recrea en un barrido:  sudo systemctl restart arx',
+    'the guard recreates it within one sweep:  {cmd}':
+        'el guardián la recrea en un barrido:  {cmd}',
     'cgroup v2':
         'cgroup v2',
     'cgroup v1 (per-service rules need v2)':
@@ -2776,8 +2803,8 @@ ES = {
         'no se pudo listar los sets de la tabla de Arx',
     'sudo nft list sets':
         'sudo nft list sets',
-    'the guard rebuilds it within one sweep:  sudo systemctl restart arx':
-        'el guardián la reconstruye en un barrido:  sudo systemctl restart arx',
+    'the guard rebuilds it within one sweep:  {cmd}':
+        'el guardián la reconstruye en un barrido:  {cmd}',
     'no answer within the time limit':
         'sin respuesta dentro del plazo',
     'run it again; if it persists, look at what that check asks the system':
@@ -6549,8 +6576,8 @@ ES = {
     'nothing changes on the server; if it shows up again, Arx handles it again':
         'no cambia nada en el servidor; si vuelve a aparecer, Arx lo atiende otra vez',
     # rc13 · arx config y arx remote
-    '✓ {key} = {v}. It applies when the service restarts:  sudo systemctl restart arx':
-        '✓ {key} = {v}. Se aplica al reiniciar el servicio:  sudo systemctl restart arx',
+    '✓ {key} = {v}. It applies when the service restarts:  {cmd}':
+        '✓ {key} = {v}. Se aplica al reiniciar el servicio:  {cmd}',
     'test mode: nothing automatic at all, not even what is unequivocal':
         'modo de prueba: nada automático, ni siquiera lo inequívoco',
     'a confirmed intrusion: contained at once (autonomous) or after asking you (assisted)':
@@ -7051,8 +7078,8 @@ ES = {
         '  O este enlace: {u}',
     '\nYour 12 recovery words. Write them on paper NOW and keep them off this server (a safe). They are shown only once; with them and root on this server you can get back in if you lose your phone or your computer:':
         '\nTus 12 palabras de recuperación. Escríbelas en papel AHORA y guárdalas fuera de este servidor (una caja fuerte). Se muestran una sola vez; con ellas y root en este servidor puedes volver a entrar si pierdes el teléfono o el ordenador:',
-    'the Arx accounts: superadmin, admins and subadmins (rc14)':
-        'las cuentas de Arx: superadmin, admins y subadmins (rc14)',
+    'the Arx accounts: superadmin, admins and subadmins':
+        'las cuentas de Arx: superadmin, admins y subadmins',
     'the accounts, their roles and permissions':
         'las cuentas, sus roles y sus permisos',
     'create the superadmin (a new install, or moving on from the authorization word)':
@@ -8986,8 +9013,8 @@ ES = {
         'el guardián aún no ha informado de su salud',
     'free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and writes it when there is room':
         'libera espacio donde Arx guarda su estado (/var/lib/arx): lo que no pudo escribir lo guarda en memoria y lo escribe cuando haya sitio',
-    'see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx':
-        'mira qué falló:  journalctl -u arx -n 100  ·  si sigue:  sudo systemctl restart arx',
+    'see what failed:  journalctl -u arx -n 100  ·  if it persists:  {cmd}':
+        'mira qué falló:  journalctl -u arx -n 100  ·  si sigue:  {cmd}',
     'usually passing; if it repeats:  journalctl -u arx -n 100':
         'suele ser pasajero; si se repite:  journalctl -u arx -n 100',
     '{n} live sensor(s) watched':
@@ -9090,8 +9117,8 @@ ES = {
         'el vigía de DNS no escucha (grupo NFLOG {g}: {error})',
     'new connections watch is not listening (NFLOG group {g}: {error})':
         'el vigía de conexiones nuevas no escucha (grupo NFLOG {g}: {error})',
-    'another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on its own; if it persists:  sudo systemctl restart arx':
-        'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  sudo systemctl restart arx',
+    'another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on its own; if it persists:  {cmd}':
+        'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  {cmd}',
     '{name} works again after failing {n} time(s)':
         '{name} vuelve a funcionar tras fallar {n} vez/veces',
     '{name} failed {n} of its last {m} runs ({error}): Arx keeps retrying it, and what it watches is back in view as '
@@ -9180,8 +9207,8 @@ ES = {
         "{path} no es la llave que trae este Arx",
     "the rpm database has an outdated Arx key ({n}): the service renews it":
         "la base de rpm tiene una llave de Arx desfasada ({n}): la renueva el servicio",
-    "sudo systemctl restart arx  (or wait: it checks every 6 h)":
-        "sudo systemctl restart arx  (o espera: lo mira cada 6 h)",
+    "{cmd}  (or wait: it checks every 6 h)":
+        "{cmd}  (o espera: lo mira cada 6 h)",
     "no Arx repository configured here":
         "aquí no hay un repositorio de Arx configurado",
     "Arx's repository keys match this version ({where})":

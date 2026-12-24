@@ -424,11 +424,16 @@ arx --version
 
 ## 5. First run: setup, recon, learn, guard
 
-Arx's life cycle is four steps:
+`arx setup` is the only step you have to run. If you answer yes to its last question, «Start protecting now?», it checks
+the server, installs the service, and from then on the service guards and learns by itself and seals the baseline when it
+is mature. The rest of this section explains each part, for when you want to look at it or do it by hand:
 
 ```
 setup  →  recon  →  learn  →  guard
 ```
+
+With the service on guard, do not also run `arx learn` or `arx guard` in a terminal: `sudo arx status` shows what it sees
+and how the learning goes, and `sudo arx doctor` whether everything works.
 
 ### 5.1 `arx setup`: configuration, question by question
 
@@ -464,9 +469,9 @@ Language / Idioma (en/es) [en]:
 ```
 
 For each provider you want, paste its API key; Enter skips it. After a key, Arx asks which model to
-use, with a default (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3`). The order is the fallback order:
+use, with a default (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3.1-pro`). The order is the fallback order:
 if the first does not answer, Arx asks the next. Keys are saved in `/etc/arx/secrets.json` (0600,
-root only). If you skip them all, Arx says `⚠ No providers` and defends exactly the same: findings
+root only). If you skip them all, Arx defends exactly the same, and says so: findings
 are not explained in plain language, and decisions that would use the model wait for you.
 
 Keys can also come from the environment instead of the file: `ARX_OPENAI_API_KEY`,
@@ -495,6 +500,11 @@ This step creates the first one, the **superadmin**: the person responsible for 
 4. **The 12 recovery words.** Arx shows them once, numbered, and then asks for two of them at random to
    check you wrote them down. Keep them on paper, off the server. With them (and root on this server)
    you can get back in if you lose your phone or your computer.
+5. **The first key.** On a new install, what is critical (changing the configuration, managing accounts, opening
+   self-protection, removing or downgrading Arx) asks for the signature of a **key** as well: a FIDO2 hardware key or an
+   SSH key file with a passphrase. Setup reminds you at the end; enroll it right then with
+   `sudo arx account key add` (section 7.12). Until the superadmin has one, those changes wait. To go without keys,
+   answer an unattended install with `"require_key": false`.
 
 Setup cannot finish without the superadmin. On a server that already has accounts, this step only says
 who the superadmin is. On a server installed before 0.1.0 that still uses the authorization word, the
@@ -568,9 +578,10 @@ by step for someone who has never used Telegram.
 ```
 7) Automatic response  (the unequivocal is always contained; this is about what is only new)
    On a scan: block (cut the IP) or tarpit (throttle it: useful if the IP may be shared) [block]:
-   If the model confirms unknown access as a threat, Arx can lock that account and
-   close its sessions without waiting for you, and alerts you with the full context. It never touches root,
-   system accounts or the last admin account.
+   An account is judged by what it does after logging in. An intrusion the rules confirm is contained
+   at once, with or without a model. The AI operator may also lock an account whose session
+   behaves like an intruder, within its autonomy levels. Never root, system accounts or the
+   last admin account; always with an Unlock button.
    Allow it? (y/n) [y]:
 ```
 
@@ -596,6 +607,26 @@ by step for someone who has never used Telegram.
    Join? (y/n) [n]:
 ```
 
+With a model configured, it also asks whether to join the Arx network (section 11.4.1), default no.
+
+**Step 9: known vulnerabilities** (default yes). Every day Arx compares what is installed with public lists; nothing
+about this server is sent to them. With a model configured it offers a first security review now: it reads, proposes
+fixes and changes nothing.
+
+```
+9) Known vulnerabilities  (public lists: OSV for your distribution, CISA KEV, EPSS; nothing about this server is sent to them)
+   Check every day what is installed here? (y/n) [y]:
+   Security review of this server with your model now? It reads the vulnerabilities, what is exposed and what leaks, and proposes fixes; it changes nothing (y/n) [y]:
+```
+
+**Step 10: protection from now on** (as root, on a server with systemd). With yes, Arx first checks that the server is not
+already compromised (section 5.1.1) and then installs the service, which guards and learns at the same time.
+
+```
+10) Protection from now on  (first a check that this server is not already compromised; then Arx guards it and learns it at the same time, and seals the baseline by itself)
+   Start protecting now? (y/n) [y]:
+```
+
 At the end:
 
 ```
@@ -603,8 +634,14 @@ At the end:
     /etc/arx/config.json  (0600)
     /etc/arx/secrets.json  (0600)
 
-Next step:  arx recon
+Arx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse shell, brute force) is contained already, while it learns what is normal here. See it:  arx status
+
+One thing left: ana's first key. The configuration, the accounts and opening self-protection ask for its signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key add
 ```
+
+If you answered no to step 10, it says how to install the service instead (`sudo arx service install`). If the service was
+already on guard, it says that what you changed applies when it restarts, with the order to do it (with self-protection
+on, `sudo arx protect unlock` goes first).
 
 Show the current configuration, with secrets redacted:
 
@@ -1004,13 +1041,17 @@ or your code. While anything waits, `arx status` says so and Arx reminds you onc
 firewall does not give the channel back: Arx puts it back. Brute-force sources are different: their blocks still expire
 (an address changes hands), and grow if they come back.
 
-### 7.5 `arx unblock`: lift a block early
+### 7.5 `arx block` and `arx unblock`: block an address now, or lift a block early
 
 ```bash
+sudo arx block <ip>            # block one address now (60 minutes; no account needed: it hardens)
 sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
 sudo arx unblock <network>     # lift the brake on a whole network (such as 2001:db8:1:2::/64)
 ```
+
+`arx block` is the same action as the **Block the source** button of an alert, with the same safeguards: it never blocks
+this server's own addresses, the one you are connected from, or one you marked out-of-bounds.
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
 source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours, then 7 days (the
@@ -3018,7 +3059,7 @@ sudo arx doctor --network      # also checks that the improvement collector is r
 
 It checks the version, the 24/7 service and the age of its last sweep, the process and
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
-was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
+was not changed, whether Arx's own connections go ahead of its blocks (`own_sockets`), the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
 the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
 such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
@@ -3567,11 +3608,18 @@ Measured on a cloud server (Debian 13, as root): `kill -9`, `kill -STOP` and `pk
 `/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
 
 **Who is Arx.** For the gate, Arx is the process systemd started with the unit (a child of PID 1, born when the unit
-started, running Arx's program); if systemd names another main process, that is a critical alert and the real guard
-keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights and raises a
-critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate within two
-seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource settings)
-is an alert.
+started) that runs Arx's program and nothing else: the system's Python, the file Arx's package installed, the unit's
+exact command, and code from the system's folders. If systemd names another main process, that is a critical alert and
+the real guard keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights
+and raises a critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate
+within two seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource
+settings) is an alert.
+
+A setting that does not change what the unit runs (limits, priorities, order, restarts, more isolation, or a proxy:
+`Environment=HTTPS_PROXY=…`, and the same for `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`) is that alert and nothing more:
+the process is still Arx. With any other setting or variable, the gate does not take that process as Arx, and the
+alert names the setting and its file. An interpreter registered with the kernel (binfmt_misc) for a program that starts
+Arx is a high alert, with the command that removes it.
 
 Without the `bpf` LSM, `arx protect` says so and how to turn it on; the first two walls and the alerts remain.
 

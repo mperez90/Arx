@@ -161,8 +161,10 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   restart vouches for it (`sudo arx protect trust`), proving a credential the guard saw then; the witness compares the
   accounts, the configuration and the record of used codes across restarts.
 - **Who is Arx, for its own protection.** Being in Arx's cgroup no longer makes a process Arx. Arx is the process
-  systemd started with the unit (a child of PID 1, born when the unit started, running Arx's program); if systemd
-  names another main process (a forged `MAINPID=`), that is a critical alert and the real guard keeps its protection.
+  systemd started with the unit (a child of PID 1, born when the unit started) that runs Arx's program and nothing
+  else, checked against the packages of Arx and of Python; if systemd names another main process (a forged
+  `MAINPID=`), that is a critical alert and the real guard keeps its protection. A setting that changes what the unit
+  runs takes that away, and the alert names it; limits, priorities, restarts or a proxy do not.
   What Arx launches is protected but cannot signal or trace the guard or the gate. Processes that are not Arx inside
   Arx's cgroups (a fork bomb that would use up its tasks) are killed by the gate, and a command or drop-in added to
   Arx's units is an alert. The same identity decides what only Arx may do: read the kernel's memory to check its text,
@@ -414,7 +416,7 @@ every Arx.
 - **Severity**: from a secret scanner or from anywhere else, critical, unless you mark that source as yours with
   `arx canaries trust <AS|CIDR>` (no wider than a /16, or a /32 in IPv6); from this server itself, low right after a
   local read of that bait, high otherwise; a DNS lookup only, high. One alert per episode. If the address has a
-  connection open to your server, the alert says so and suggests `arx block`; Arx never blocks it on its own.
+  connection open to your server, the alert says so and suggests `arx block <ip>` (new: the alert's **Block the source** button, from the terminal); Arx never blocks it on its own.
 - **Arx tells you when the echo cannot work**: a stale channel, a missing or replaced key, a key kept on disk on a
   machine with a TPM, a flooded relay after a bait's first three uses (those always arrive), or a read of the key by
   anything but Arx: high the first time a program does it, then medium once per episode (a nightly backup is not a

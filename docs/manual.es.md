@@ -431,11 +431,16 @@ arx --version
 
 ## 5. Primera vez: setup, recon, learn, guard
 
-El ciclo de vida de Arx son cuatro pasos:
+`arx setup` es el único paso que tienes que ejecutar. Si contestas que sí a su última pregunta, «¿Empezar a proteger
+ya?», comprueba el servidor, instala el servicio, y desde entonces el servicio vigila y aprende solo y sella la línea
+base cuando está madura. El resto de esta sección explica cada parte, para cuando quieras mirarla o hacerla a mano:
 
 ```
 setup  →  recon  →  learn  →  guard
 ```
+
+Con el servicio de guardia, no ejecutes además `arx learn` ni `arx guard` en una terminal: `sudo arx status` enseña lo
+que ve y cómo va el aprendizaje, y `sudo arx doctor`, si todo funciona.
 
 ### 5.1 `arx setup`: la configuración, pregunta a pregunta
 
@@ -471,10 +476,10 @@ Language / Idioma (en/es) [es]:
 ```
 
 Para cada proveedor que quieras, pega su clave de API; Enter lo omite. Tras una clave, Arx pregunta qué
-modelo usar, con uno por defecto (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3`). El orden es el orden
+modelo usar, con uno por defecto (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3.1-pro`). El orden es el orden
 de respaldo: si el primero no contesta, Arx pregunta al siguiente. Las claves se guardan en
-`/etc/arx/secrets.json` (0600, solo root). Si los omites todos, Arx dice `⚠ Sin proveedores` y defiende
-exactamente igual: los hallazgos no se explican en lenguaje claro, y las decisiones que usarían el
+`/etc/arx/secrets.json` (0600, solo root). Si los omites todos, Arx defiende exactamente igual, y
+lo dice: los hallazgos no se explican en lenguaje claro, y las decisiones que usarían el
 modelo te esperan a ti.
 
 Las claves también pueden venir del entorno en vez del fichero: `ARX_OPENAI_API_KEY`,
@@ -503,6 +508,11 @@ todas). Este paso crea la primera, la del **superadmin**: la persona responsable
 4. **Las 12 palabras de recuperación.** Arx las muestra una sola vez, numeradas, y después pide dos de ellas al azar
    para comprobar que las apuntaste. Guárdalas en papel, fuera del servidor. Con ellas (y root en este servidor)
    puedes volver a entrar si pierdes el teléfono o el ordenador.
+5. **La primera llave.** En una instalación nueva, lo crítico (cambiar la configuración, gestionar cuentas, abrir la
+   autoprotección, quitar Arx o volver a una versión anterior) pide además la firma de una **llave**: una llave física
+   FIDO2 o un fichero de llave SSH con contraseña. El asistente te lo recuerda al final; dala de alta en ese momento con
+   `sudo arx account key add` (sección 7.12). Mientras el superadmin no tenga una, esos cambios esperan. Para no usar
+   llaves, contesta una instalación desatendida con `"require_key": false`.
 
 El asistente no termina sin el superadmin. En un servidor que ya tiene cuentas, este paso solo dice quién es el
 superadmin. En un servidor instalado antes de 0.1.0 que todavía usa la palabra de autorización, la palabra se pide una
@@ -576,9 +586,10 @@ quien nunca ha usado Telegram.
 ```
 7) Respuesta automática  (lo inequívoco siempre se contiene; esto es para lo que solo es nuevo)
    Ante un escaneo: block (cortar la IP) o tarpit (estrangularla: útil si la IP puede ser compartida) [block]:
-   Si el modelo confirma como amenaza un acceso desconocido, Arx puede bloquear esa cuenta y
-   cerrar sus sesiones sin esperarte, y te avisa con todo el contexto. Nunca toca root,
-   cuentas de sistema ni la última cuenta de administración.
+   Una cuenta se juzga por lo que hace después de entrar. Una intrusión que confirman las reglas se contiene
+   en el acto, con o sin modelo. El operador IA también puede bloquear una cuenta cuya sesión
+   se comporta como un intruso, dentro de sus niveles de autonomía. Nunca root, las cuentas de sistema ni la
+   última cuenta de administración; siempre con un botón para desbloquear.
    ¿Permitirlo? (s/n) [s]:
 ```
 
@@ -605,6 +616,26 @@ quien nunca ha usado Telegram.
    ¿Te unes? (s/n) [n]:
 ```
 
+Con un modelo configurado, pregunta también si te unes a la red de Arx (sección 11.4.1), por defecto no.
+
+**Paso 9: vulnerabilidades conocidas** (por defecto sí). Cada día Arx compara lo que hay instalado con listas públicas; no
+se les envía nada de este servidor. Con un modelo configurado, ofrece una primera revisión de seguridad ahora: lee,
+propone arreglos y no cambia nada.
+
+```
+9) Vulnerabilidades conocidas  (listas públicas: OSV de tu distribución, CISA KEV, EPSS; no se les envía nada de este servidor)
+   ¿Comprobar cada día lo que hay instalado aquí? (s/n) [s]:
+   ¿Revisión de seguridad de este servidor con tu modelo ahora? Lee las vulnerabilidades, lo expuesto y lo que se filtra, y propone arreglos; no cambia nada (s/n) [s]:
+```
+
+**Paso 10: protección desde ya** (como root, en un servidor con systemd). Si contestas que sí, Arx comprueba primero que
+el servidor no esté ya comprometido (sección 5.1.1) e instala el servicio, que vigila y aprende a la vez.
+
+```
+10) Protección desde ya  (primero se comprueba que este servidor no esté ya comprometido; después Arx lo vigila y lo aprende a la vez, y sella la línea base por sí solo)
+   ¿Empezar a proteger ya? (s/n) [s]:
+```
+
 Al final:
 
 ```
@@ -612,8 +643,14 @@ Al final:
     /etc/arx/config.json  (0600)
     /etc/arx/secrets.json  (0600)
 
-Siguiente paso:  arx recon
+Arx vigila este servidor desde ya: lo inequívoco (una intrusión, un ransomware, una reverse shell, la fuerza bruta) ya se contiene, mientras aprende lo normal de aquí. Míralo:  arx status
+
+Falta una cosa: la primera llave de ana. La configuración, las cuentas y abrir la autoprotección piden su firma, así que dala de alta ya (una llave FIDO2, o un fichero de llave con contraseña):  sudo arx account key add
 ```
+
+Si contestaste que no en el paso 10, te dice cómo instalar el servicio (`sudo arx service install`). Si el servicio ya
+estaba de guardia, te dice que lo que cambiaste vale al reiniciarlo, con la orden para hacerlo (con la autoprotección
+encendida, antes va `sudo arx protect unlock`).
 
 Ver la configuración actual, con los secretos tapados:
 
@@ -1011,13 +1048,17 @@ consola); mantener y hacer permanente endurecen, así que no piden código; leva
 del cortafuegos no le devuelve el canal: Arx lo repone. El origen de una fuerza bruta es distinto: su bloqueo sigue
 caducando (una dirección cambia de manos), y crece si vuelve.
 
-### 7.5 `arx unblock`: levantar un bloqueo antes de tiempo
+### 7.5 `arx block` y `arx unblock`: bloquear una dirección ya, o levantar un bloqueo antes de tiempo
 
 ```bash
+sudo arx block <ip>            # bloquear una dirección ya (60 minutos; sin pedir cuenta: endurece)
 sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
 sudo arx unblock <ip|id>       # levantar uno ya (pide tu cuenta)
 sudo arx unblock <red>         # levantar el freno de una red entera (como 2001:db8:1:2::/64)
 ```
+
+`arx block` es la misma acción que el botón **Bloquear el origen** de un aviso, con las mismas salvaguardas: nunca bloquea
+las direcciones de este servidor, aquella desde la que estás conectado ni una que marcaste fuera de límites.
 
 Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los 60 minutos, o a los
 30 si es una inundación. Un origen que vuelve se bloquea otra vez solo, cada vez más tiempo: 1 hora, 6 horas, 24 horas y
@@ -3056,7 +3097,8 @@ sudo arx doctor --network      # además comprueba que el recolector del program
 
 Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, los vigilantes de
 procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
-que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
+que no se haya alterado Arx, si las conexiones de Arx pasan por delante de sus propios bloqueos (`own_sockets`), el
+modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 (`mac`: el modo, los dominios puestos en permissive, cuántos perfiles están en enforce y si la política le
 negó algo a Arx), el host (reloj, disco, nftables, cgroup v2, y cada programa que Arx usa y que solo está fuera de las carpetas del
 sistema, como un docker de snap o un zfs compilado a mano, con lo que Arx deja de hacer por eso; un fichero del que saldría el
@@ -3621,11 +3663,18 @@ Medido en un servidor en la nube (Debian 13, como root): `kill -9`, `kill -STOP`
 `/proc/<pid>/mem` fallaron, el guardián conservó su pid y cada intento llegó al registro de incidentes.
 
 **Quién es Arx.** Para el gate, Arx es el proceso que systemd lanzó con la unidad (hijo del PID 1, nacido al arrancar la
-unidad, con el programa de Arx); si systemd nombra otro proceso principal, ese es un aviso crítico y el guardián de
-verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los dos, no le da a ninguno los derechos del
-guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de sus cgroups lo para el gate en dos
-segundos, y una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`, `TimeoutSec=infinity`, otros ajustes
-de recursos) es un aviso.
+unidad) y que corre el programa de Arx y nada más: el Python del sistema, el fichero que instaló el paquete de Arx, la
+orden exacta de la unidad y código de las carpetas del sistema. Si systemd nombra otro proceso principal, ese es un
+aviso crítico y el guardián de verdad sigue protegido. Si dos procesos pueden serlo, Arx protege a los dos, no le da a
+ninguno los derechos del guardián y avisa en crítico hasta que quede uno. Lo que no es Arx dentro de sus cgroups lo
+para el gate en dos segundos, y una orden o un drop-in añadidos a las unidades de Arx (`ExecReload=`,
+`TimeoutSec=infinity`, otros ajustes de recursos) es un aviso.
+
+Un ajuste que no cambia lo que corre la unidad (topes, prioridades, orden de arranque, reinicios, más aislamiento o un
+proxy: `Environment=HTTPS_PROXY=…`, y lo mismo con `HTTP_PROXY`, `ALL_PROXY` y `NO_PROXY`) es ese aviso y nada más: el
+proceso sigue siendo Arx. Con cualquier otra directiva o variable, el gate no toma ese proceso por Arx, y el aviso dice
+cuál es y en qué fichero está. Un intérprete registrado en el núcleo (binfmt_misc) para un programa que arranca a Arx es un aviso
+alto, con el comando que lo quita.
 
 Sin el LSM `bpf`, `arx protect` lo dice y cómo activarlo; quedan las dos primeras paredes y los avisos.
 

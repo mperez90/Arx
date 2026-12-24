@@ -90,13 +90,15 @@ class WhoIsArx(Machine):
         self.stat.update({400: (1, 900), 401: (400, 950)})
         self.assertFalse(selfprotect.is_arx(400))
         selfprotect.note_launched([[400, 900, "arx-maint-1.scope"], [300, 1, "x"], [None], "x", [401]])
-        self.assertEqual(selfprotect.launched(), [[400, 900, "arx-maint-1.scope"]])     # el mismo proceso, no su número
+        self.assertEqual(list(selfprotect._launched), [(400, 900)])                     # el mismo proceso, no su número
+        self.assertEqual(selfprotect.launched(), [[400, 900, "arx-maint-1.scope"]])
         self.assertTrue(selfprotect.is_arx(400) and selfprotect.is_arx(401))
         self.stat[400] = (1, 960)
         self.assertFalse(selfprotect.is_arx(400))
         self.assertEqual(selfprotect.launched(), [])
         self.stat.update({p: (1, p) for p in range(2000, 2100)})
-        selfprotect.note_launched([[p, p, "s"] for p in range(2000, 2100)])
+        for some in (range(2000, 2050), range(2050, 2100)):                              # el tope es de todo lo apuntado
+            selfprotect.note_launched([[p, p, "s"] for p in some])
         self.assertEqual(len(selfprotect.launched()), selfprotect.LAUNCHED_MAX)
 
     def test_a_service_not_verified_yet_may_be_arx(self):
