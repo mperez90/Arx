@@ -4025,25 +4025,13 @@ class Keeper:
         if bpflsm.pin_root_ok() is not True:
             return                         # sin bpffs en su sitio: nada que intentar aún
         old = self.sec
+        before, done = self.auth.get("set"), getattr(self, "_recorded", None)
         new, _why = self._new_pinned(self._me())
         if new is None:
             return                         # el sitio sigue guardado por otro, o sin anotarlo: la vez siguiente, más tarde
-        try:
-            # lo que se está escribiendo aparte (hold_file, gatesign) pasa retenido como estaba: ningún repaso lo quita
-            # del conjunto nuevo antes de que su dueño lo suelte o lo asiente
-            held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
-            new.carry_held(old)
-            new.set_files(set(old.files) - set(held), gen=new.generation())   # un conjunto nuevo: nadie más lo toca
-            for (kind, eid), (since, sha) in old.episodes().items():
-                new.episode_put(kind, eid, since, sha)
-            for (kind, aux, aid), (at, digest) in old.anchors().items():
-                new.anchor_put(kind, aux, aid, at, digest)
-        except OSError:
-            with contextlib.suppress(OSError):
-                new.unpin()
+        if not self._carry_into(new, old):
+            self._restore_record(before, done)
             return
-        with contextlib.suppress(OSError):
-            self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
         why = str(getattr(self, "sec_state", "") or "")[len("unpinned"):].strip(" ()")
         self.sec, self.sec_state, self._repin_at = new, "kernel", None
         old.close()
@@ -4051,6 +4039,54 @@ class Keeper:
                  "gate stopped", path=new.path), flush=True)
         self._event("self_set_pinned", path=str(new.path)[:120], why=why[:160])
         self._record_set()
+
+    def _carry_into(self, new, old, undo: bool = True, files: bool = True) -> bool:
+        """Lo de un conjunto de este gate en otro que lo sustituye (_repin, y al tomar el del gate anterior), antes de
+        soltar aquel (sin hueco): lo retenido como estaba (hold_file, gatesign: ningún repaso lo quita del nuevo antes de
+        que su dueño lo suelte o lo asiente), los ficheros (`files`: en uno recién hecho), los episodios y las anclas (la
+        ventana, kdump, los programas sellados…), los ids de lo del gate (su backend: los sigue guardando el nuevo antes
+        de que lo fije en él), el guardián registrado y lo negado aún sin leer. Si algo falla: False, y con `undo` el
+        nuevo se quita."""
+        from arx.modules import bpflsm
+        try:
+            held = dict(old.__dict__.get("held") or {}) if isinstance(getattr(old, "__dict__", None), dict) else {}
+            new.carry_held(old)
+            if files:
+                new.set_files(set(old.files) - set(held), gen=new.generation())   # uno nuevo: nadie más lo toca
+            for (kind, eid), (since, sha) in old.episodes().items():
+                new.episode_put(kind, eid, since, sha)
+            for (kind, aux, aid), (at, digest) in old.anchors().items():
+                new.anchor_put(kind, aux, aid, at, digest)
+            own = set(bpflsm.SEC_MAPS) | set(bpflsm.SEC_OPTIONAL)
+            ids = getattr(old, "ids", None)
+            gate = {n: v for n, v in ids.items() if n not in own} if isinstance(ids, dict) else {}
+            if gate:
+                new.guard_ids(gate)
+            # el guardián ya comprobado del de antes, registrado ya en el nuevo: si este gate muriera antes de su vuelta
+            # siguiente, alguien vivo y registrado lo sujeta y lo pasa
+            who = getattr(old, "who", None)
+            guard = {tuple(e) for e in who if e[1] == bpflsm.ROLE_GUARD} if isinstance(who, (set, frozenset)) else set()
+            if guard:
+                new.set_who(set(new.who) | guard)
+        except OSError:
+            if undo:
+                with contextlib.suppress(OSError):
+                    new.unpin()
+            return False
+        with contextlib.suppress(OSError):
+            self.__dict__.setdefault("_attempts_carry", []).extend(old.attempts())
+        return True
+
+    def _restore_record(self, before, done) -> None:
+        """Un conjunto nuevo que no llegó a sustituir al de ahora: lo anotado vuelve a ser el de ahora, también en el
+        disco (si se puede)."""
+        if isinstance(before, dict):
+            self.auth["set"] = before
+        else:
+            self.auth.pop("set", None)
+        self._recorded = done
+        with contextlib.suppress(Exception):
+            self._persist_auth(now=True)
 
     def _new_pinned(self, me) -> tuple:
         """Lab de pinroot (protect off → protect on): un conjunto fijado nuevo, en tres pasos y sin usarlo antes del
@@ -4080,12 +4116,42 @@ class Keeper:
         self._mark_made(new)
         return new, None
 
-    def _unconfirmed(self, path: str) -> bool:
-        """¿Es el que el gate anterior de este arranque iba a crear y no llegó a anotar del todo? (no guarda nada: ni se
-        espera ni es ajeno)."""
-        rec = self._intent_for_wait()
-        return bool(rec) and os.path.basename(path) == rec.get("name") and \
-            recorded_set_ok(path, self._record_for_wait()) is not None
+    def _unconfirmed(self, path: str):
+        """¿No guarda nada un conjunto del gate anterior de este arranque (el que iba a crear, o el anotado que murió
+        antes de guardar nada en él)? Solo si se comprueba lo que afirma: con ese nombre (set_intent o set), la forma de
+        Arx (set_foreign_why), «files» leído y vacío y nadie vivo en su «who». True: no se espera ni es ajeno; False:
+        no; None: no se pudo mirar ahora (se espera, como lo dudoso)."""
+        from arx.modules import bpflsm
+        name = os.path.basename(path)
+        names = {(r or {}).get("name") for r in (self._intent_for_wait(), self._record_for_wait())} - {None}
+        if name not in names:
+            return False
+        why = set_foreign_why(path)
+        if unsure(why):
+            return None
+        if why is not None:
+            return False
+        try:
+            ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
+            try:
+                empty = not bpflsm.map_items(ffd, 16, 4, 1)
+            finally:
+                os.close(ffd)
+            wfd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+            try:
+                keys = bpflsm.map_items(wfd, 16, 4, bpflsm.MAX_WHO)
+            finally:
+                os.close(wfd)
+        except OSError:
+            return None
+        if not empty:
+            return False
+        for k in keys:
+            tgid, _role, start = struct.unpack("<IIQ", k)
+            st = _stat(tgid)
+            if st and st[1] == start:
+                return False              # alguien vivo lo sujeta: se espera como siempre
+        return True
 
     def _may_take(self, path: str) -> bool:
         """Lab de pinroot: con un conjunto suyo y sin poder leer los códigos porque otro conjunto los guarda (totp_wait
@@ -4103,24 +4169,53 @@ class Keeper:
                 return True
         return False
 
-    def _drop_own_for(self, path: str) -> None:
-        """_may_take: el suyo fuera (registrado aún: lo puede quitar) y el que le pasan, anotado como el del gate
-        anterior, para compararlo al adoptarlo (_check_adopted)."""
-        own, self.sec = self.sec, None
-        with contextlib.suppress(OSError):
-            own.unpin()
-        with contextlib.suppress(OSError):
-            own.close()
+    def _start_take(self, path: str):
+        """_may_take, antes de adoptarlo: el que le pasan queda anotado como el de ahora y el suyo como el de antes, y eso
+        en el disco antes de nada (si el gate muere en medio, el siguiente espera cualquiera de los dos). El suyo, aparte:
+        se quita solo cuando el otro está adoptado (_end_take). Devuelve el suyo."""
+        own = self.sec
+        own_rec = self.auth.get("set")
+        own_rec = own_rec if isinstance(own_rec, dict) and own_rec.get("name") == \
+            os.path.basename(str(getattr(own, "path", "") or "")) else None
         for key in ("set", "set_prev"):
             rec = self.auth.get(key)
             if isinstance(rec, dict) and recorded_set_ok(path, rec) is None:
                 self.auth["set"] = rec
                 break
-        self.auth.pop("set_prev", None)
+        if own_rec is not None:
+            self.auth["set_prev"] = own_rec
         self._recorded = None
-        self.sec_state = "waiting"
-        self._event("self_set_retaken", own=os.path.basename(str(getattr(own, "path", "") or ""))[:60] or None,
-                    path=os.path.basename(path)[:60])
+        with contextlib.suppress(Exception):
+            self._persist_auth(now=True)
+        self.__dict__["_taking"] = (own, own_rec)
+        self.sec, self.sec_state = None, "waiting"
+        return own
+
+    def _end_take(self, path: str) -> None:
+        """Tras adoptar (o no) el del gate anterior: si quedó, lo del suyo pasa a él (lo retenido, episodios, anclas, ids
+        del backend, lo negado) y el suyo se quita; si no, el suyo sigue como estaba, anotado otra vez."""
+        own, own_rec = self.__dict__.pop("_taking", (None, None))
+        if own is None:
+            return
+        if self.sec is not None and self.sec.path == path:
+            self._carry_into(self.sec, own, undo=False, files=False)
+            with contextlib.suppress(OSError):
+                own.unpin()
+            with contextlib.suppress(OSError):
+                own.close()
+            self._event("self_set_retaken", own=os.path.basename(str(getattr(own, "path", "") or ""))[:60] or None,
+                        path=os.path.basename(path)[:60])
+            return
+        if self.sec is not None:              # adoptó otro (no debería): el suyo, fuera igual de seguro no se suelta
+            return
+        self.sec, self.sec_state = own, "kernel"
+        if own_rec is not None:
+            prev = self.auth.get("set")
+            self.auth["set"] = own_rec
+            if isinstance(prev, dict) and prev.get("name") != own_rec.get("name"):
+                self.auth["set_prev"] = prev
+        with contextlib.suppress(Exception):
+            self._persist_auth(now=True)
 
     @staticmethod
     def _live_guard() -> tuple[int, int, int] | None:
@@ -4259,7 +4354,9 @@ class Keeper:
         occupied = [p for p in sets if (self.sec is None or p != self.sec.path) and _set_occupied(p)]
         # lab de pinroot: el que el gate anterior iba a crear y no anotó del todo no guarda nada (los ficheros entran
         # después de anotarlo): ni se espera ni es ajeno; se dice una vez, informativo
-        unconfirmed = [p for p in occupied if self._unconfirmed(p)]
+        verdict_of = {p: self._unconfirmed(p) for p in occupied}
+        unconfirmed = [p for p, v in verdict_of.items() if v is True]
+        doubtful = [p for p, v in verdict_of.items() if v is None]   # no se pudo mirar: se espera
         if unconfirmed:
             occupied = [p for p in occupied if p not in unconfirmed]
             told = self.__dict__.setdefault("_unconfirmed_told", set())
@@ -4272,7 +4369,7 @@ class Keeper:
         # nada a un fichero nuevo que reutilice aquel inodo
         # rev-gatepin8 (G3): huérfano solo si no hay fichero de secretos; con uno que ese conjunto no lista y nadie
         # vivo, se espera como antes (un fichero plantado no se lee) y se dice en crítico
-        verdict = {p: _set_orphan(p) for p in occupied}
+        verdict = {p: _set_orphan(p) for p in occupied if p not in doubtful}
         orphans = [p for p, v in verdict.items() if v == "orphan"]
         unlisted = [p for p, v in verdict.items() if v == "unlisted"]
         names = sorted(os.path.basename(p) for p in orphans + unlisted)
@@ -4287,7 +4384,8 @@ class Keeper:
         # al arrancar): se guarda en un conjunto nuevo, y el crítico de arriba lo dice igual
         occupied = [p for p in occupied if p not in orphans and p not in unlisted]
         if self.sec is None and occupied:
-            occupied = self._waitable(occupied)
+            occupied = self._waitable([p for p in occupied if p not in doubtful]) + \
+                [p for p in doubtful if not self._doubt_lasts(p)]
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
@@ -4434,6 +4532,14 @@ class Keeper:
                 # espera solo al que anotó el gate de este arranque (mismo nombre e ids, únicos en un arranque). Sin
                 # respuesta de systemd («unknown») se espera como antes: no se sabe quién es
                 why = recorded_set_ok(p, self._record_for_wait())
+                if why and not unsure(why) and recorded_set_ok(p, self._prev_for_wait()) is None:
+                    why = None              # el anotado antes por el gate anterior (set_prev): también se espera
+            if unsure(why):
+                if self._doubt_lasts(p):
+                    why = f"could not be checked for {UNSURE_WAIT_MAX_S:.0f} s ({why})"
+                else:
+                    out.append(p)           # no se pudo mirar ahora: se espera y se vuelve a mirar
+                    continue
             if why is None:
                 out.append(p)               # sin nadie vivo, lo de siempre: guarda el fichero de ahora (_set_orphan)
                 continue
@@ -4441,6 +4547,20 @@ class Keeper:
                 told[p] = why
                 self._event("self_set_not_arx", path=p[:120], why=why, waiting=True)
         return out
+
+    def _doubt_lasts(self, path: str) -> bool:
+        """¿Lleva un conjunto dudoso (no se pudo mirar) más de UNSURE_WAIT_MAX_S así? Entonces deja de esperarse y se dice
+        (si es el del gate anterior, la salida es la de siempre: el guardián lo pasa y se toma, _may_take)."""
+        since = self.__dict__.setdefault("_doubt_since", {})
+        now = time.monotonic()
+        return now - since.setdefault(path, now) > UNSURE_WAIT_MAX_S
+
+    def _prev_for_wait(self) -> dict | None:
+        """El anotado antes que el de ahora por un gate de este arranque (set_prev), como _record_for_wait."""
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back"):
+            return None
+        rec = (getattr(self, "auth", None) or {}).get("set_prev")
+        return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
 
     def ready_pending(self) -> bool:
         """rev-gatepin15 (Q1), para gate.run_service antes de READY: ¿espera aún su conjunto de otro de Arx vivo que
@@ -4691,9 +4811,12 @@ class Keeper:
         if self.auth.get("set") != rec:
             prev = self.auth.get("set")
             if isinstance(prev, dict) and prev.get("name") != rec["name"] and prev.get("boot") == rec["boot"] and \
-                    not getattr(self, "_recorded", None):
-                self.auth["set_prev"] = prev   # el del gate anterior de este arranque: _may_take, y el guardián
+                    (_set_pinned(prev) or not _set_pinned(self.auth.get("set_prev"))):
+                # el anterior (_may_take, el guardián y _waitable): nunca uno que ya no está en el sitio de uno que sí
+                self.auth["set_prev"] = prev
             self.auth["set"] = rec
+            if (self.auth.get("set_intent") or {}).get("name") == rec["name"]:
+                self.auth.pop("set_intent", None)    # anotado del todo: ya no es «iba a crearlo»
             self._persist_auth(now=True)
         elif time.monotonic() >= getattr(self, "_record_retry_at", 0.0) and gate_record() != rec:
             self._record_retry_at = time.monotonic() + RECORD_RETRY_S
@@ -4749,6 +4872,13 @@ class Keeper:
             self._record_set()
             return
         why = recorded_set_ok(sec.path, self._trusted_record())
+        prev = self._prev_for_wait()
+        if why and not unsure(why) and prev is not None and recorded_set_ok(sec.path, prev) is None:
+            self.auth["set"] = prev          # el anotado antes (set_prev): pasa a ser el de ahora
+            why = None
+        if unsure(why):
+            self._adopt_unverified = True    # no se pudo leer ahora: la vuelta siguiente
+            return
         if why is None:
             self._record_set()
             self._mark_made(sec)             # P4: lo que hizo un gate de este arranque (uno de antes no lo lleva)
@@ -4759,7 +4889,6 @@ class Keeper:
             sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
         sec.close()
         self.sec, self.sec_state = None, "waiting"
-        self.__dict__.setdefault("_not_recorded", set()).add(str(sec.path))
         self._event("self_set_not_recorded", path=str(sec.path)[:120], why=why)
 
     def _trusted_record(self) -> dict | None:
@@ -8629,9 +8758,10 @@ class Keeper:
             # (gatepin): o el relevo de una actualización, registrado en ese conjunto, que trae lo negado en el hueco
             relay = not is_service(pid)
             with self.state_lock:
-                if self.sec is not None and self._may_take(self._handover_path(req)) and \
-                        self._handover_proof(req) is None:
-                    self._drop_own_for(self._handover_path(req))   # lab de pinroot: el anotado del gate anterior
+                taking = self.sec is not None and self._may_take(self._handover_path(req)) and \
+                    self._handover_proof(req) is None
+                if taking:
+                    self._start_take(self._handover_path(req))   # lab de pinroot: el anotado del gate anterior
                 if self.sec is not None:
                     if self.sec.path == self._handover_path(req) and not self.totp_wait:
                         return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
@@ -8647,6 +8777,8 @@ class Keeper:
                 if not why and relay:
                     why = recorded_set_ok(self._handover_path(req), self._trusted_record())   # N5, otra vez
                 if why:
+                    if taking:
+                        self._end_take(self._handover_path(req))   # el suyo sigue como estaba
                     self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120], why=why)
                     return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
                 self._handover = {"path": str(req.get("path") or ""), "ids": req.get("ids") or {}}
@@ -8655,6 +8787,8 @@ class Keeper:
                 except Exception as _err:  # noqa: BLE001
                     vitals.swallowed("selfprotect.Keeper._dispatch", _err)
                     pass
+                if taking:
+                    self._end_take(self._handover_path(req))   # adoptado: lo del suyo pasa a él y el suyo se quita
                 if self.sec is not None and self.sec.path == self._handover_path(req):
                     # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
                     self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
@@ -9391,6 +9525,9 @@ class Keeper:
             return
         self._auth_recheck = None
         self.auth_seal = verdict
+        if str(getattr(self, "sec_state", "") or "").startswith("unpinned"):
+            # el conjunto nació sin fijar porque el estado aún no se podía escribir (el TPM tarde): ya se puede
+            self._repin_at, self._repin_wait = 0.0, REPIN_FIRST_S
         if isinstance(getattr(self, "sealed", None), dict):
             self.sealed["verdict"] = verdict     # lo que dice el resumen (el testigo, el estado), también si es malo
         if not raw:
@@ -11843,8 +11980,8 @@ def recorded_set_ok(path: str, rec: dict | None) -> str | None:
         return "not the recorded set"
     try:
         ids = set_ids(path)
-    except OSError:
-        return "not the recorded set"
+    except OSError as e:          # sin poder leerlo ahora (EMFILE, ENOMEM): dudoso, no «no es»
+        return f"{UNSURE}: ids {getattr(e, 'errno', '?')}"
     return None if same_set_ids(ids, rec.get("ids")) else "not the recorded set"
 
 
@@ -11853,8 +11990,13 @@ def same_set_ids(got, rec_ids) -> bool:
     gate que lo anotó estaba registrado y leía `gone`; uno que arranca sin estarlo no lo abre (IDS_ANY_FD): comparar
     todo daba por ajeno el conjunto del gate anterior, y sin él nadie leía los códigos. Un mapa que se añadió después
     (ensure_maps) tampoco está en lo anotado. Los ids son únicos en un arranque: el de «who» ya dice cuál es."""
+    from arx.modules import bpflsm
     if not isinstance(got, dict) or not isinstance(rec_ids, dict):
         return False
+    if any(n not in got and n not in bpflsm.SEC_ANY_FD for n in rec_ids):
+        return False              # lo anotado que no se ve: solo uno que no se abre sin estar registrado (`gone`)
+    if any(n not in rec_ids and n not in bpflsm.SEC_OPTIONAL for n in got):
+        return False              # lo que se ve y no estaba anotado: solo uno que se añadió después (opcional)
     common = set(got) & set(rec_ids)
     return "who" in common and all(got[n] == rec_ids[n] for n in common)
 
@@ -16119,6 +16261,14 @@ _shape_cache: dict = {}
 # tarde (UNSURE_FIRST_S, el doble, hasta UNSURE_MAX_S)
 UNSURE = "unsure"
 UNSURE_FIRST_S, UNSURE_MAX_S = 1.0, 16.0
+UNSURE_WAIT_MAX_S = 120.0   # un conjunto que sigue sin poder mirarse tanto tiempo deja de esperarse, y se dice
+
+
+def _set_pinned(rec) -> bool:
+    """¿Sigue en /sys/fs/bpf el conjunto de ese registro ({"name", …})?"""
+    from arx.modules import bpflsm
+    name = (rec or {}).get("name") if isinstance(rec, dict) else None
+    return bool(name) and os.path.isdir(os.path.join(bpflsm.pin_root(), os.path.basename(str(name))))
 
 
 def unsure(why) -> bool:
