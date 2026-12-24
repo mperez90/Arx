@@ -4298,7 +4298,7 @@ class Keeper:
             out["passes"] = len(gone)
         now = time.time()
         if float(getattr(self, "unlocked_until", 0) or 0) > now and \
-                any(w.get("account") in names and w.get("until", 0) > now for w in getattr(self, "windows", None) or []):
+                any(w.get("account") in names and _window_record_live(w, now) for w in getattr(self, "windows", None) or []):
             self._unlock_until(0.0, None, "lock")
             out["window"] = True
         if float(getattr(self, "mod_unlocked_until", 0) or 0) > now and \
@@ -4903,7 +4903,7 @@ class Keeper:
             last = os.stat(stamp).st_mtime
         except OSError:
             last = 0.0
-        if time.time() - last < VIEW_RESTART_S:
+        if 0 <= time.time() - last < VIEW_RESTART_S:
             return
         with contextlib.suppress(OSError):
             os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
@@ -5520,7 +5520,7 @@ class Keeper:
         self.sg.protect_devices(strict=self._tpm_strict())
         now = time.time()
         changed = getattr(self, "_tpm_sig", None) != tpmusers.exe_stats()
-        if not changed and now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
+        if not changed and 0 <= now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
             return
         exes = self._tpm_recompute(now)
         nogen = sorted(tpmusers.no_generation()) if self._tpm_strict() else []
@@ -7479,7 +7479,7 @@ class Keeper:
         S10: el código de alta o la semilla cambian la entrada propia, nada más)."""
         import secrets as _secrets
         now = time.time()
-        for tok in [t for t, g in self.grants.items() if g["exp"] <= now]:
+        for tok in [t for t, g in self.grants.items() if not obstime.alive(g, "exp", GRANT_TTL_S, now)]:
             self.grants.pop(tok, None)
         while len(self.grants) >= GRANTS_MAX:
             self.grants.pop(min(self.grants, key=lambda t: self.grants[t]["exp"]))
@@ -7497,7 +7497,7 @@ class Keeper:
         """El pase vivo de ESE proceso. Con `use`: tiene que ser de esa clase de operación y no estar gastado (se gasta
         aquí)."""
         g = self.grants.get(token) if isinstance(token, str) else None
-        if not g or g["exp"] <= time.time() or g["pid"] != pid or pid is None or not _same_start(g, pid):
+        if not g or not obstime.alive(g, "exp", GRANT_TTL_S) or g["pid"] != pid or pid is None or not _same_start(g, pid):
             return None
         if use is not None:
             if g.get("spent") or not any(g["op"].startswith(p) for p in USES[use]):
@@ -7950,7 +7950,7 @@ class Keeper:
         esperando y del disco sigue sin tomarse lo que afloja."""
         raw = getattr(self, "_auth_recheck", None)
         now = time.time() if now is None else now
-        if raw is None or now - getattr(self, "_auth_recheck_at", 0.0) < AUTH_RECHECK_S:
+        if raw is None or 0 <= now - getattr(self, "_auth_recheck_at", 0.0) < AUTH_RECHECK_S:
             return
         self._auth_recheck_at = now
         from arx import throttle, tpmseal
@@ -8504,7 +8504,7 @@ class Keeper:
         now = time.time()
         return {hashlib.sha256(t.encode()).hexdigest(): {k: g.get(k) for k in ("account", "perm", "op", "full",
                                                                                   "first_key", "exp", "pid", "start")}
-                for t, g in (getattr(self, "grants", None) or {}).items() if g.get("exp", 0) > now}
+                for t, g in (getattr(self, "grants", None) or {}).items() if obstime.alive(g, "exp", GRANT_TTL_S, now)}
 
     def _relay_grant(self, token, pid) -> dict | None:
         """Y5: un pase del gate de antes de reiniciarse, que vuelve a presentar el mismo proceso que lo recibió (el
@@ -15784,7 +15784,7 @@ def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool |
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
         return []   # la ventana de tu palabra: se vuelve a poner al cerrarse
     ok = write_dropin()
-    if st.get("last_window") and time.time() - float(st["last_window"]) < 3600:
+    if st.get("last_window") and 0 <= time.time() - float(st["last_window"]) < 3600:
         return []   # lo quitó tu ventana (arx protect unlock), que ya se cerró: vuelve sin aviso
     return [{"sev": "high", "kind": "self_tamper",
              "detail": tr("the systemd drop-in that stops `systemctl stop arx` was removed without the word: {v}",

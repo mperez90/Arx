@@ -275,7 +275,9 @@ def pause_info(now: float | None = None) -> dict | None:
         until = float(p.get("until") or 0)
     except (TypeError, ValueError):
         return None
-    if until <= now:
+    from arx import obstime
+    # C2-2: con su plazo (obstime), la pared no la alarga ni la acorta; una de antes, con la pared y acotada
+    if not obstime.alive({**p, "at": p.get("since")}, ttl_max=MAX_PAUSE_S, now=now):
         return None
     return {"until": min(until, float(p.get("since") or now) + MAX_PAUSE_S), "since": p.get("since"),
             "reason": str(p.get("reason") or "")[:200]}
@@ -286,7 +288,8 @@ def set_pause(seconds: float, reason: str, now: float | None = None) -> dict:
     y el propio testigo te avisa al recibirla: una pausa que no pusiste tú no pasa callada."""
     now = time.time() if now is None else now
     seconds = max(60.0, min(float(seconds), MAX_PAUSE_S))
-    p = {"since": now, "until": now + seconds, "reason": str(reason or "")[:200]}
+    from arx import obstime
+    p = {"since": now, "until": now + seconds, "reason": str(reason or "")[:200], "plazo": obstime.stamp(seconds)}
     config.write_json(_pause_path(), p)
     return p
 

@@ -63,12 +63,15 @@ def _mute_path():
 
 def mute(hours: int, now: float | None = None) -> None:
     now = time.time() if now is None else now
-    config.write_json(_mute_path(), {"until": now + hours * 3600})
+    from arx import obstime
+    config.write_json(_mute_path(), {"at": now, "until": now + hours * 3600, "plazo": obstime.stamp(hours * 3600)})
 
 
 def muted(now: float | None = None) -> bool:
     now = time.time() if now is None else now
-    return now < config.read_json(_mute_path(), {}).get("until", 0)
+    from arx import obstime
+    # C2-2: un silencio de los avisos dura lo que se pidió, aunque se mueva la pared
+    return obstime.alive(config.read_json(_mute_path(), {}) or {}, now=now)
 
 
 RETRY_WAITS = (2, 5)  # VPS real: un «Connection reset by peer» suelto perdía la alerta (B42)

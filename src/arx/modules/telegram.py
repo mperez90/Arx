@@ -196,7 +196,7 @@ def asked() -> list[dict]:
     now = time.time()
     st = _load()
     return [{"id": k, **v} for k, v in (st.get("asked") or {}).items()
-            if isinstance(v, dict) and now - float(v.get("at") or 0) < ASKED_KEEP_S][-ASKED_MAX:]
+            if isinstance(v, dict) and 0 <= now - float(v.get("at") or 0) < ASKED_KEEP_S][-ASKED_MAX:]
 
 
 def _tell_once(cfg: dict, chat, frm: dict | None, post, now: float | None) -> int:
@@ -686,7 +686,8 @@ def _awaiting(now: float | None = None) -> str | None:
     """El testigo de un botón que espera tu código (si aún está a tiempo)."""
     now = time.time() if now is None else now
     w = _load().get("await") or {}
-    if not isinstance(w, dict) or w.get("until", 0) < now or w.get("who") not in (None, _who_id()):
+    alive = isinstance(w, dict) and obstime.alive(w, ttl_max=AWAIT_CODE_S, now=now)   # C2-2: la pared no lo alarga
+    if not alive or w.get("who") not in (None, _who_id()):
         return None   # T1: el código lo manda quien tocó el botón, no otro del grupo
     return w.get("token")
 
@@ -695,7 +696,9 @@ def _set_awaiting(token: str | None, now: float | None = None) -> None:
     now = time.time() if now is None else now
     st = _load()
     if token:
-        st["await"] = {"token": token, "until": now + AWAIT_CODE_S, **({"who": w} if (w := _who_id()) else {})}
+        st["await"] = {"token": token, "at": now, "until": now + AWAIT_CODE_S,
+                       "plazo": obstime.stamp(AWAIT_CODE_S),
+                       **({"who": w} if (w := _who_id()) else {})}
     else:
         st.pop("await", None)
     _save(st)
