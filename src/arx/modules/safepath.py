@@ -205,9 +205,18 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
         os.close(dfd)
         return "error"
     tmp = f".arx-restore-{secrets.token_hex(8)}"  # corto: el nombre original puede llenar los 255 bytes
+    # en un árbol de Arx, el temporal en su .arx-tmp (de ahí solo sale por el rename de abajo); si no, junto al fichero
+    tdfd = dfd
+    from arx.modules import treeops
+    tdir = treeops.tmp_dir(path)
+    if tdir is not None:
+        try:
+            tdfd = os.open(tdir, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            tdfd = dfd
     try:
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=dfd)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=tdfd)
         except OSError:
             return "error"
         placed = False
@@ -225,7 +234,7 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
                     return "error"  # un directorio en su sitio: no se toca
             except FileNotFoundError:
                 pass
-            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            os.rename(tmp, name, src_dir_fd=tdfd, dst_dir_fd=dfd)
             placed = True
             try:
                 os.fsync(dfd)
@@ -238,10 +247,12 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
             os.close(fd)
             if not placed:
                 try:
-                    os.unlink(tmp, dir_fd=dfd)
+                    os.unlink(tmp, dir_fd=tdfd)
                 except OSError:
                     pass
     finally:
+        if tdfd != dfd:
+            os.close(tdfd)
         os.close(dfd)
 
 

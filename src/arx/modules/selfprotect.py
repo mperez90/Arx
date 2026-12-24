@@ -2275,6 +2275,33 @@ def _pid_still(pid: int, pidfd: int | None) -> bool:
                 os.close(own)
 
 
+MAINT_DEPTH = 8
+
+
+def maintenance_child(pid) -> bool:
+    """¿Es `pid` un trabajo de mantenimiento del guardián: en un scope arx-maint-<guardián>-… (lo que lanza en el slice
+    de mantenimiento, vulns, learn…) y descendiente del proceso principal de arx.service, comprobado subiendo por sus
+    padres? Lo que hace por el guardián cuenta como del guardián."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    cg = _proc_cgroup(pid) or ""
+    leaf = cg.rsplit("/", 1)[-1]
+    if not (leaf.startswith("arx-maint-") and leaf.endswith(".scope")):
+        return False
+    guard = (_procs_of("arx.service") or [None])[0]
+    if guard is None or leaf.split("-")[2:3] != [str(guard)]:
+        return False
+    cur = pid
+    for _ in range(MAINT_DEPTH):
+        st = _stat(cur)
+        if not st or st[0] <= 1:
+            return False
+        if st[0] == guard:
+            return True
+        cur = st[0]
+    return False
+
+
 def is_service(pid) -> bool:
     """¿Ese pid es el guardián? Solo su proceso principal (verificación N4: sus hijos se protegen, pero no hablan por él)."""
     procs = _procs_of("arx.service") if pid is not None else []
@@ -8514,7 +8541,7 @@ class Keeper:
                 or os.path.basename(path) == treeops.TMP_NAME:
             return {"ok": False, "why": "path"}
         g = self._grant(req.get("grant"), pid)
-        ok = (is_service(pid) or float(getattr(self, "unlocked_until", 0) or 0) > time.time()
+        ok = (is_service(pid) or maintenance_child(pid) or float(getattr(self, "unlocked_until", 0) or 0) > time.time()
               or (g is not None and g.get("perm") not in ("self", "activate")) or not self.accts.get("accounts"))
         if not ok:
             self._event("self_tree_refused", path=path[:300], what=what, peer=pid, comm=_comm(pid) if pid else None)

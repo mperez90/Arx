@@ -43,8 +43,6 @@ RENAMES = {
     ("arx/modules/recovery.py", "_to_evidence", "os.rename", "name"): "el fichero cifrado, en los datos",
     ("arx/modules/remote.py", "_write_root_file", "os.replace", "tmp"): "/etc/ssh y /etc/sudoers.d",
     ("arx/modules/rpmtrust.py", "official_copy", "os.rename", "os.path.join(workdir, files[0])"): "el llavero de rpm",
-    ("arx/modules/safepath.py", "replace_file", "os.rename", "tmp"): "el primitivo: lo llaman para ficheros de fuera "
-                                                                    "y para las unidades",
     ("arx/modules/safepath.py", "replace_link", "os.rename", "tmp"): "el primitivo, para enlaces de fuera",
     ("arx/modules/safepath.py", "hide_in_place", "os.rename", "name"): "la cuarentena, en los datos",
     ("arx/modules/safepath.py", "rename_back", "os.rename", "os.path.basename(hidden)"): "la cuarentena, en los datos",

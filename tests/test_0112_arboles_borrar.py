@@ -273,5 +273,48 @@ class ACorruptFileWhenTheKernelWillNotMoveIt(_Dirs):
         self.assertEqual((target.parent / asides[0]).read_text(), "{roto")
         self.assertEqual(config.read_json(target, None), {"ok": 1})
 
+
+class SafepathReplacesFromTheTreesTmp(_Dirs):
+    def test_a_file_of_a_tree_comes_from_its_tmp_and_one_outside_from_its_side(self):
+        from arx.modules import safepath
+        seen = []
+        real = os.rename
+
+        def rename(src, dst, *a, src_dir_fd=None, dst_dir_fd=None, **k):
+            seen.append((os.readlink(f"/dev/fd/{src_dir_fd}") if os.path.exists("/proc") else src_dir_fd, dst_dir_fd))
+            return real(src, dst, *a, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, **k)
+        inside = self.d / "s" / "arx.service"
+        outside = self.d / "fuera.conf"
+        with mock.patch.object(safepath.os, "rename", rename):
+            self.assertEqual(safepath.replace_file(str(inside), b"[Unit]\n", 0o644), "ok")
+            self.assertEqual(safepath.replace_file(str(outside), b"x\n", 0o644), "ok")
+        (src_in, dst_in), (src_out, dst_out) = seen
+        self.assertNotEqual(src_in, dst_in)               # el temporal, en otro directorio: el .arx-tmp del árbol
+        self.assertEqual(src_out, dst_out)                # fuera de los árboles, junto al fichero
+        self.assertEqual(inside.read_text(), "[Unit]\n")
+        self.assertEqual(os.listdir(treeops.tmp_dir(inside)), [])
+
+
+class TheGuardiansMaintenanceWork(unittest.TestCase):
+    """Lo que el guardián lanza en el slice de mantenimiento (vulns, learn…, en un scope arx-maint-<guardián>-…) borra
+    como el guardián: el gate lo comprueba por su scope y subiendo por sus padres hasta el proceso del guardián."""
+
+    def check(self, cg, parents, guard=1111):
+        tree = dict(parents)
+        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: cg), \
+                mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [guard]), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (tree[pid], 5) if pid in tree else None):
+            return selfprotect.maintenance_child(7777)
+
+    def test_its_scope_and_its_lineage(self):
+        cg = "/arx.slice/arx-maintenance.slice/arx-maint-1111-123456-3.scope"
+        self.assertTrue(self.check(cg, {7777: 1111}))
+        self.assertTrue(self.check(cg, {7777: 5555, 5555: 1111}))       # un hijo de lo que lanzó
+
+    def test_not_another_scope_another_guardian_or_not_its_child(self):
+        self.assertFalse(self.check("/user.slice/session-2.scope", {7777: 1111}))
+        self.assertFalse(self.check("/arx.slice/arx-maint-2222-1-1.scope", {7777: 1111}))
+        self.assertFalse(self.check("/arx.slice/arx-maint-1111-1-1.scope", {7777: 1}))
+
 if __name__ == "__main__":
     unittest.main()
