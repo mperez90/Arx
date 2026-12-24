@@ -232,7 +232,7 @@ class AWritableMountOfItsOwn(unittest.TestCase):
         self.assertIsNone(self.run_with(self.patches(magic=0x01021994), lambda: cgroupfs.writable_root(self.d)))
 
     def test_the_guardian_contains_through_it(self):
-        from arx.modules import guard, response
+        from arx.modules import guard
         from arx.modules.response import freezer
         self.addCleanup(freezer._OWN_CG.__setitem__, 0, None)
         with mock.patch.object(cgroupfs, "writable_root", lambda path="/sys/fs/cgroup": "/proc/self/fd/9"):
@@ -241,7 +241,8 @@ class AWritableMountOfItsOwn(unittest.TestCase):
         freezer._OWN_CG[0] = None
         with mock.patch.object(cgroupfs, "writable_root", lambda path="/sys/fs/cgroup": None):
             self.assertIsNone(guard._own_cgroup_mount())
-        self.assertEqual(freezer._cgfs(), response.CGROUP_FS, "sin ella, la ruta")
+        with mock.patch.object(selfprotect, "cg_tree_dir", lambda: "/proc/self/fd/7"):
+            self.assertEqual(freezer._cgfs(), "/proc/self/fd/7", "sin ella, la copia de la raíz abierta; nunca la ruta")
 
     def test_what_the_containment_writes_goes_through_it(self):
         from arx.modules.response import freezer
@@ -330,8 +331,8 @@ class TheMountsAreWatched(unittest.TestCase):
             ev = self.watch([ro, rw])
             self.assertEqual([(e["mount"], e["restored"]) for e in ev], [("/sys/fs/cgroup", True)])
             selfprotect._cgmounts.clear()
-            ev = self.watch([rw, {**rw, "/x": True}, {**rw, "/x": False}])
-            self.assertEqual([e["mount"] for e in ev], ["/x"])
+            ev = self.watch([rw, {**rw, "/sys/fs/cgroup/unified": True}, {**rw, "/sys/fs/cgroup/unified": False}])
+            self.assertEqual([e["mount"] for e in ev], ["/sys/fs/cgroup/unified"])
             selfprotect._cgmounts.clear()
             self.made.clear()
             self.assertEqual(self.watch([ro, ro], who="guardian", pid=None), [])
@@ -360,9 +361,12 @@ class TheMountsAreWatched(unittest.TestCase):
         self.assertEqual(self.made, [])
 
     def test_a_new_mount_as_it_comes(self):
-        base = {"/sys/fs/cgroup": False}
-        ev = self.watch([base, {**base, "/x": True}, {**base, "/y": False}, {**base, "/y": True}])
-        self.assertEqual([e["mount"] for e in ev], ["/y"])
+        """El unified/ de un híbrido que llega después cuenta como llega; uno de otro sitio (el /sys de un chroot), ni
+        se dice ni se toca (rev-cgvista2-l5, D3)."""
+        base, unified = {"/sys/fs/cgroup": False}, "/sys/fs/cgroup/unified"
+        ev = self.watch([base, {**base, "/srv/c/sys/fs/cgroup": True}, {**base, unified: False},
+                         {**base, unified: True}])
+        self.assertEqual([e["mount"] for e in ev], [unified])
 
     def test_every_so_often(self):
         rw, ro = {"/sys/fs/cgroup": False}, {"/sys/fs/cgroup": True}
@@ -430,7 +434,8 @@ class TheGuardianPutsTheOptionsBack(unittest.TestCase):
         for p in (mock.patch.object(selfprotect.config, "run_dir", lambda: __import__("pathlib").Path(self.d)),
                   mock.patch.object(selfprotect, "_boot_id", lambda: "arranque-1"),
                   mock.patch.object(selfprotect.sys, "platform", "linux"),
-                  mock.patch.object(selfprotect.os, "geteuid", lambda: 0, create=True)):
+                  mock.patch.object(selfprotect.os, "geteuid", lambda: 0, create=True),
+                  mock.patch.object(selfprotect, "cg_kind", lambda: None)):    # en el anfitrión
             p.start()
             self.addCleanup(p.stop)
 

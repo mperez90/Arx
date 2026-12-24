@@ -147,7 +147,7 @@ def _slices(*names):
             return [(n, True) for n in names]
 
     @contextlib.contextmanager
-    def view(root, write=False):
+    def view(root, ns=False):
         yield Root(), "user.slice", True
     return view
 
