@@ -9,6 +9,7 @@ reinicios de Arx:
   · `hours`: en qué horas de los dos últimos días habló (lo lee `lasting`);
   · `slots`: en qué medias horas de los diez últimos días, un bit por cada una (lo lee `lasting`);
   · `days`: lo enviado por hora en las últimas 24 y el día más alto (lo lee `volume`);
+  · `since`: cuándo se empezó a contar lo de los túneles y lo de los contenedores (lo lee `volume`);
   · `listed`: lo aprendido que ya se dio a revisar (lo lee `secondlook`);
   · `busy`: las conexiones de más que cada actor abría mientras se aprendía (lo lee `sensorcap`);
   · `measure`: lo que cada prueba nueva habría dicho con otros umbrales, y cuándo. Son las cifras para elegirlos con el
@@ -32,7 +33,7 @@ USE_KEEP_S = 100 * 86400          # más de un trimestre: lo que se hace cada me
 SAID_KEEP_S = 30 * 86400
 _lock = threading.RLock()
 _book: dict = {"loaded": False, "saved": 0.0}
-_PARTS = ("uses", "hours", "slots", "days", "busy", "listed", "measure")
+_PARTS = ("uses", "hours", "slots", "days", "since", "busy", "listed", "measure")
 
 
 def _path():

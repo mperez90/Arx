@@ -312,6 +312,11 @@ def _listen(sock: socket.socket) -> None:
                 volume.read_kernel()
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("netcover._listen.volume", _err)
+            try:   # 0.1.3: y lo de los contenedores con su propia red
+                from arx.modules import volume
+                volume.read_boxes(_nft_text)
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("netcover._listen.boxes", _err)
             try:   # 0.1.3: los túneles del núcleo, y lo que manda cada uno
                 from arx.modules import tunnels
                 tunnels.scan()
@@ -476,6 +481,7 @@ def install() -> dict:
     from arx.modules import volume   # 0.1.2 · egreso: cuánto manda cada actor a cada destino (usa los sets de beacon)
     got["volume"] = _nft_text(volume.rules_text(_known(), cgroup_key=cg)) or \
         (cg and _nft_text(volume.rules_text(_known(), cgroup_key=False)))
+    got["boxes"] = _nft_text(volume.box_rules_text(_known()))   # 0.1.3: y lo que mandan los contenedores con su propia red
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
     got["sshwire"] = _nft_text(sshwire_rules_text(_known())) or \
         _nft_text(sshwire_rules_text(_known(), ih=False))

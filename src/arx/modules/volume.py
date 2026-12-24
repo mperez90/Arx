@@ -5,6 +5,8 @@ servicio) y destino (su dominio; lo que va a direcciones sin nombre, junto):
 
   · el kernel cuenta los bytes de las conexiones que abre este host hacia Internet (sentido original: las respuestas de una
     web a sus visitantes no son esto) en un set por (cuenta . cgroup . dirección), con los límites por cuenta de `sensorcap`;
+  · lo que abre un contenedor con su propia red, que pasa por el host sin un socket detrás, se cuenta aparte por (interfaz .
+    dirección MAC . destino), y de quién es lo dice el cable por el que entra (`boxnet`), no la IP que lleva;
   · cada minuto se lee por netlink y cada 10 se suma en el cuaderno (`egressbook`), por horas;
   · raro es que las últimas 24 horas pasen de FACTOR veces el día más alto de ese actor con ese destino, y de DAY_MIN. Lo
     que hacía mientras se aprendía fija ese día más alto; después sube despacio, o cuando un nivel nuevo dura una semana.
@@ -24,6 +26,7 @@ import threading
 import time
 
 SETS = ("vol4", "vol6")
+SETS_BOX, BOX_IF = ("volf4", "volf6"), "box_if"
 SET_TIMEOUT = "30m"
 SET_KEY = "egress_volume"
 GB = 1 << 30
@@ -36,10 +39,12 @@ JUDGE_EVERY_S = 600
 WAIT_S = 6 * 3600             # lo que se espera a que termine de crecer lo que se va a decir
 ADMIN_MIN = 10 * GB           # el suelo de la sesión de quien administra
 UNNAMED, ALL = "ip", "*"
+NOTED = ("tunnel", "box")     # los actores que no son una cuenta: lo suyo se aprende desde que se empezó a contar
 TAG = "arx-volume-1"
+BOX_TAG = "arx-boxvol-1"
 _lock = threading.Lock()
 _state: dict = {"last": {}, "acc": {}, "judged": 0.0, "reads": 0,
-                "waiting": {}, "labels": {}}
+                "waiting": {}, "labels": {}, "boxes": None}
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
@@ -73,6 +78,34 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
     return "\n".join(lines + jumps) + "\n"
 
 
+def box_rules_text(present: str) -> str:
+    """Lo mismo para lo que mandan los contenedores con su propia red, en lo que se reenvía. Solo lo que entra por sus interfaces
+    (`box_if`, que se llena al leer): en un router o una VPN, lo de las otras máquinas no es de este host."""
+    from arx.modules import sensorcap
+    from arx.modules.netcover import rule_handles
+    if "set beacon_ng4 " not in present or "chain forward " not in present:
+        return ""
+    old = [(h, t) for c, h, t in rule_handles(present, lambda t: "jump volumef" in t) if c == "forward"]
+    if len(old) == 2 and all(f'comment "{BOX_TAG}"' in t for _h, t in old) and sensorcap.present(present, "volumef"):
+        return ""
+    lines, final, known, jumps = [f"delete rule inet arx forward handle {h}" for h, _t in old], [], [], []
+    if f"set {BOX_IF} " not in present:
+        lines.append(f"add set inet arx {BOX_IF} {{ type ifname; }}")
+    for fam, sset, ng in (("ip", SETS_BOX[0], "beacon_ng4"), ("ip6", SETS_BOX[1], "beacon_ng6")):
+        v = "4" if fam == "ip" else "6"
+        nf, key = f"meta nfproto ipv{v}", f"iifname . ether saddr . {fam} daddr"
+        if f"set {sset} " not in present:
+            lines.append(f"add set inet arx {sset} {{ type ifname . ether_addr . ipv{v}_addr; flags dynamic, timeout; "
+                         f"timeout {SET_TIMEOUT}; size {sensorcap.CAPS['volumef'].size}; }}")
+        final.append(f"{nf} update @{sset} {{ {key} counter }}")
+        known.append(f"add rule inet arx volumef {nf} {key} @{sset} update @{sset} {{ {key} counter }} return")
+        jumps.append(f"add rule inet arx forward iifname @{BOX_IF} ct direction original {nf} {fam} daddr != @{ng} "
+                     f'jump volumef comment "{BOX_TAG}"')
+    lines += sensorcap.chain("volumef", final, False, "ether saddr")
+    lines += ["add chain inet arx volumef", "flush chain inet arx volumef", *known, "add rule inet arx volumef jump cap_volumef"]
+    return "\n".join(lines + jumps) + "\n"
+
+
 # ── lo que se lee cada minuto ────────────────────────────────────────────────
 def decode(set_name: str, key: bytes) -> tuple | None:
     """(uid, id del cgroup o None, dirección) de un elemento."""
@@ -85,26 +118,33 @@ def decode(set_name: str, key: bytes) -> tuple | None:
     return (struct.unpack("=I", f[0])[0], None, beacon._addr(f[1])) if f else None
 
 
+def _more(last: dict | None, elements) -> tuple[dict, list[tuple[tuple, int]]]:
+    """(lo leído, [(clave, bytes desde la lectura anterior)]). Sin una lectura anterior no hay con qué restar: lo contado es de
+    antes de este proceso."""
+    now, more = {}, []
+    for key, nbytes in elements:
+        if key is None:
+            continue
+        now[key] = nbytes
+        prev = (last or {}).get(key, 0)
+        delta = nbytes - prev if nbytes >= prev else nbytes   # caducó y volvió a nacer
+        if last is not None and delta:
+            more.append((key, delta))
+    return now, more
+
+
 def ingest(elements: list[tuple[tuple, int]]) -> None:
     """Suma lo que cuenta el kernel desde la lectura anterior: [(clave, bytes)]."""
     with _lock:
-        last, now = _state["last"], {}
-        for key, nbytes in elements:
-            if key is None:
-                continue
-            now[key] = nbytes
-            if not _state["reads"]:
-                continue   # la primera lectura de este proceso fija la referencia: lo contado es de antes
-            prev = last.get(key, 0)
-            delta = nbytes - prev if nbytes >= prev else nbytes   # caducó y volvió a nacer
-            if delta:
-                _state["acc"][key] = _state["acc"].get(key, 0) + delta
-        _state["last"] = now
+        _state["last"], more = _more(_state["last"] if _state["reads"] else None, elements)
+        for key, delta in more:
+            _state["acc"][key] = _state["acc"].get(key, 0) + delta
         _state["reads"] += 1
 
 
 def note(who: str, label: str, ip: str, nbytes: int) -> None:
-    """Bytes que mandó a esa dirección algo que no es una cuenta de este host (un túnel del núcleo): los cuenta quien lo sabe."""
+    """Bytes que mandó a esa dirección algo que no es una cuenta de este host (un túnel del núcleo, un contenedor): los cuenta quien
+    lo sabe."""
     with _lock:
         _state["labels"][who] = label
         _state["acc"][(who, None, ip)] = _state["acc"].get((who, None, ip), 0) + nbytes
@@ -125,6 +165,54 @@ def read_kernel() -> bool:
     if got:
         ingest(found)
     return got
+
+
+def decode_box(set_name: str, key: bytes) -> tuple[str, str, str] | None:
+    """(interfaz, dirección MAC, destino) de un elemento."""
+    from arx.modules import beacon, nftnl
+    f = nftnl._fields(key, (16, 6, 16 if set_name.endswith("6") else 4))
+    return (_ifname(f[0]), f[1].hex(":"), beacon._addr(f[2])) if f else None
+
+
+def _ifname(key: bytes) -> str:
+    return key[:16].split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def read_boxes(nft) -> None:
+    """Lo que mandaron los contenedores desde la lectura anterior, cada uno a su cuenta. `nft`: quien carga un texto."""
+    from arx.modules import boxnet, nftnl, sensorcap
+    inside = nftnl.set_elements(BOX_IF)
+    if not isinstance(inside, list):
+        return                        # las reglas no están
+    names, have = boxnet.look(), {_ifname(e["key"]) for e in inside}
+    for verb, some in (("add", set(names) - have), ("delete", have - set(names))):
+        quoted = [f'"{n}"' for n in sorted(some) if n and '"' not in n]
+        if quoted:
+            nft(f"{verb} element inet arx {BOX_IF} {{ {', '.join(quoted)} }}\n")
+    if not names and not _state["boxes"]:
+        _state["boxes"] = {}          # sin contenedores: lo primero que se vea será todo de ahora
+        return
+    found = []
+    for name in SETS_BOX:
+        elems = nftnl.set_elements(name)
+        if not isinstance(elems, list):
+            return
+        keys = [(decode_box(name, e["key"]), (e.get("counter") or (0, 0))[0]) for e in elems]
+        sensorcap.note_size("volumef", len(elems), sensorcap.CAPS["volumef"].size, lambda keys=keys: _heaviest(keys))
+        found += keys
+    _state["boxes"], more = _more(_state["boxes"], found)
+    for (iif, mac, dst), n in more:
+        if who := boxnet.who(iif, mac):
+            note(*who, dst, n)
+
+
+def _heaviest(keys: list) -> str | None:
+    """El contenedor con más destinos anotados."""
+    from collections import Counter
+
+    from arx.modules import boxnet
+    top = Counter(k[:2] for k, _n in keys if k).most_common(1)
+    return (boxnet.who(*top[0][0]) or (None,))[0] if top else None
 
 
 # ── el día de cada par ───────────────────────────────────────────────────────
@@ -227,7 +315,9 @@ def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
                 e = table.setdefault(pair, {"first": round(now), "h": {}})
                 e["h"][hour] = int(e["h"].get(hour, 0)) + n
                 e["last"] = round(now)
-                who_is[pair] = {"who": who, "label": label, "user": user, "uid": None if isinstance(uid, str) else uid, "path": path, "dest": pair.rpartition("|")[2]}
+                who_is[pair] = {"who": who, "label": label, "user": user, "uid": None if isinstance(uid, str) else uid, "path": path,
+                                "dest": pair.rpartition("|")[2],
+                                "noted": ("tunnel" if who.startswith("tunnel:") else "box") if isinstance(uid, str) else None}
                 if n > top.get(pair, (0, ""))[0]:
                     top[pair] = (n, dst)
         for pair, (_n, dst) in top.items():
@@ -252,6 +342,9 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
     who_is = {**_state["waiting"], **_fold(now, cgroup_path, eyes)}
     _state["waiting"] = {}
     ok, out, said = accepted_max(known), [], set()
+    since = egressbook.part("since")
+    for kind in NOTED:
+        since.setdefault(kind, {"at": round(now)})
     table = egressbook.part("days")
     with egressbook._lock:
         # primero los destinos y luego la suma de cada actor: si ya se dijo un destino suyo, la suma no añade nada
@@ -262,6 +355,8 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
             total = day(e, now)
             learned = max(int(e.get("max") or 0), ok.get(pair, 0))
             learning = eyes.learns(w["path"]) if w["who"].startswith("unit:") else bool(eyes and eyes.learning)
+            if w["noted"]:   # una semana, que es lo que tarda en verse una copia semanal
+                learning = learning or now - float(since[w["noted"]].get("at") or 0) < SETTLED_S
             marks = [f"{f}x{g}G" for f, g in GRID if total >= max(g * GB, f * learned)]
             whole = w["dest"] == ALL
             # la suma de un actor recién visto no tiene con qué compararse: de él hablan sus destinos
