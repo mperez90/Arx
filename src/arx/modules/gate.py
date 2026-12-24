@@ -787,26 +787,82 @@ def _dfid_names(data: bytes):
         pos += ev_len
 
 
-def _deep_path(ino: int, tops: list[str], limit: int = 200000) -> str | None:
-    """La ruta de un inodo muy hondo bajo las raíces de zona, por descriptores (os.fwalk: más allá de PATH_MAX), o None.
-    Se dice hasta donde cabe una ruta."""
+DEEP_SEARCH_S = 2.0            # lo que dura como mucho la búsqueda de la ruta de un ejecutable muy hondo
+DEEP_SEARCH_EVERY_S = 60.0     # y como mucho una cada tanto (el árbol lo pone quien ejecuta)
+_deep_seen: dict = {"at": -DEEP_SEARCH_EVERY_S, "paths": {}}
+
+
+def _deep_path_once(ino: int, tops: list[str]) -> str | None:
+    """La ruta de ese inodo, una vez por inodo y como mucho una búsqueda cada DEEP_SEARCH_EVERY_S; None si no se buscó o
+    no se encontró a tiempo (el aviso sale con el inodo y la cuenta)."""
+    paths = _deep_seen["paths"]
+    if ino in paths:
+        return paths[ino]
+    now = time.monotonic()
+    if now - _deep_seen["at"] < DEEP_SEARCH_EVERY_S:
+        return None
+    _deep_seen["at"] = now
+    paths[ino] = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S)
+    if len(paths) > 256:
+        paths.pop(next(iter(paths)))
+    return paths[ino]
+
+
+def _deep_path(ino: int, tops: list[str], limit: int = 200000, deadline: float | None = None) -> str | None:
+    """La ruta de un inodo muy hondo bajo las raíces de zona, sin recursión y por descriptores: se baja con openat y se
+    vuelve con «..», sin más de un descriptor abierto a la vez ni rutas que pasen de PATH_MAX. Como mucho `limit`
+    entradas y hasta `deadline` (monotónico). Se dice hasta donde cabe una ruta."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     seen = 0
     for top in tops:
         try:
-            for dirpath, dirnames, filenames, dirfd in os.fwalk(top, follow_symlinks=False):
-                for name in filenames:
-                    seen += 1
-                    try:
-                        if os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_ino == int(ino):
-                            path = os.path.join(dirpath, name)
-                            return path if len(path) < 4000 else path[:1000] + " … " + path[-200:]
-                    except OSError:
-                        continue
-                seen += len(dirnames)
-                if seen > limit:
-                    return None
+            fd = os.open(top, flags)
         except OSError:
             continue
+        stack: list[tuple[str, list | None]] = [(top, None)]   # (ruta, subcarpetas que quedan) por nivel
+        try:
+            while stack:
+                if (deadline is not None and time.monotonic() > deadline) or seen > limit:
+                    return None
+                path, todo = stack[-1]
+                if todo is None:
+                    todo = []
+                    try:
+                        with os.scandir(fd) as it:
+                            for e in it:
+                                seen += 1
+                                try:
+                                    if e.is_dir(follow_symlinks=False):
+                                        todo.append(e.name)
+                                    elif e.inode() == int(ino):
+                                        full = os.path.join(path, e.name)
+                                        return full if len(full) < 4000 else full[:1000] + " … " + full[-200:]
+                                except OSError:
+                                    continue
+                    except OSError:
+                        pass
+                    stack[-1] = (path, todo)
+                if todo:
+                    name = todo.pop()
+                    try:
+                        child = os.open(name, flags, dir_fd=fd)
+                    except OSError:
+                        continue
+                    os.close(fd)
+                    fd = child
+                    stack.append((os.path.join(path, name), None))
+                    continue
+                stack.pop()
+                if stack:   # de vuelta al de encima, por «..»
+                    try:
+                        up = os.open("..", flags, dir_fd=fd)
+                    except OSError:
+                        return None
+                    os.close(fd)
+                    fd = up
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
     return None
 
 
@@ -1324,9 +1380,11 @@ class Gate:
             self.written.set()
         from arx.modules import bpflsm as _bl
         for d in (self.bpf.deep() if hasattr(self.bpf, "deep") else []):   # más hondo que el límite: contó como dentro
+            # (la ruta la busca el hilo que escribe, con plazo: este es el que contesta a fanotify)
             self.queue.append({"at": time.time(), "action": "zone_deep", "ino": d["ino"], "n": d["n"],
+                               "uid": d.get("uid"), "dev": d.get("dev"), "tops": list(self.tops),
                                "depth": _bl.ZONE_LOOP_DEPTH if getattr(self.bpf, "walk_mode", None) != "unrolled"
-                               else _bl.ZONE_DEPTH, "path": _deep_path(d["ino"], list(self.tops))})
+                               else _bl.ZONE_DEPTH})
             self.written.set()
         if self.mode != "prevent":       # una avalancha lo devolvió a observar: el núcleo deja de negar ya
             self.bpf_sync()
@@ -2425,6 +2483,10 @@ def kernel_zone_devs(zones: dict) -> list[int]:
 def _kernel_paths(items: list[dict]) -> list[dict]:
     """Lo que negó el núcleo trae el inodo: su ruta se busca aquí (en el hilo que escribe), fuera del que contesta."""
     for e in items:
+        if e.get("action") == "zone_deep" and "path" not in e:
+            e["path"] = _deep_path_once(e.get("ino") or 0, e.pop("tops", []) or [])
+            e["user"] = _uid_name(e.get("uid"))
+            continue
         if e.get("backend") == "bpf-lsm" and e.get("path") is None:
             e["path"] = _path_of_inode(e.get("ino") or 0, e.pop("tops", []) or []) or f"(tmpfs inode {e.get('ino')})"
         e.pop("tops", None)
@@ -4574,7 +4636,8 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 "kind": "gate_zone_deep", "sev": "med", "fp_key": f"gate|zone_deep|{e.get('ino')}",
                 "detail": tr("an executable more than {depth} folders deep was counted as inside a temporary zone "
                              "({path}, {n} times)", depth=e.get("depth"), n=e.get("n"),
-                             path=e.get("path") or tr("inode {ino}", ino=e.get("ino"))),
+                             path=e.get("path") or tr("inode {ino}, run by {who}", ino=e.get("ino"),
+                                                      who=e.get("user") or e.get("uid"))),
                 "why": tr("so deep a folder hides a program from whoever looks at it; if it is yours, put it at a normal "
                           "depth (arx gate log says who ran it)")}
             continue

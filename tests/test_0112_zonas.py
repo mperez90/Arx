@@ -121,7 +121,7 @@ class Walk(unittest.TestCase):
         self.assertEqual(disk.vm.maps[ZDEEP], {})
         self.assertEqual(disk.run(disk.path(disk.root, 1100)), -bpflsm.EPERM)   # 1100: dentro, y se dice
         (k, a), = disk.vm.maps[ZDEEP].items()
-        self.assertEqual(struct.unpack("<QQ", disk.vm.read(a, 16)), (DEV, 1))
+        self.assertEqual(struct.unpack("<IIQ", disk.vm.read(a, 16)), (DEV, vt.UID, 1))   # su disco, quién, veces
         other = Disk(dev=OTHER)                                    # un disco sin zona: nada
         self.assertEqual(other.run(other.path(other.root, 1100)), 0)
 
@@ -304,29 +304,103 @@ class Offsets(unittest.TestCase):
 
 
 class Deep(unittest.TestCase):
-    def test_the_gate_says_what_was_too_deep_with_its_path(self):
+    def tree(self, top, levels):
+        """`levels` carpetas una dentro de otra, por descriptores (la ruta pasa de PATH_MAX), y un fichero al fondo."""
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        fd = os.open(top, flags)
+        for _ in range(levels):
+            os.mkdir("d", dir_fd=fd)
+            nfd = os.open("d", flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        os.close(os.open("x", os.O_WRONLY | os.O_CREAT, 0o755, dir_fd=fd))
+        ino = os.stat("x", dir_fd=fd).st_ino
+        os.close(fd)
+        return ino
+
+    def rmtree(self, top, levels):
+        import shutil
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        fds = [os.open(top, flags)]
+        for _ in range(levels):
+            fds.append(os.open("d", flags, dir_fd=fds[-1]))
+        os.unlink("x", dir_fd=fds[-1])
+        for i in range(levels, 0, -1):
+            os.close(fds[i])
+            os.rmdir("d", dir_fd=fds[i - 1])
+        os.close(fds[0])
+        shutil.rmtree(top, True)
+
+    def test_the_path_is_found_without_recursion_past_path_max(self):
         from arx.modules import gate
-        with tempfile.TemporaryDirectory() as top:
-            d = top
-            for i in range(30):
-                d = os.path.join(d, f"d{i}")
-            os.makedirs(d)
-            open(os.path.join(d, "x"), "w").close()
-            ino = os.stat(os.path.join(d, "x")).st_ino
-            self.assertEqual(gate._deep_path(ino, [top]), os.path.join(d, "x"))
+        top = tempfile.mkdtemp()
+        ino = self.tree(top, 1100)
+        try:
+            path = gate._deep_path(ino, [top])
+            self.assertTrue(path.startswith(top) and path.endswith("/x"))
+            self.assertIn(" … " if len(top) + 2200 >= 4000 else "/d/d/d", path)
             self.assertIsNone(gate._deep_path(1, [top]))
+            self.assertIsNone(gate._deep_path(ino, [top], deadline=0.0))          # sin tiempo: no se busca
+            self.assertIsNone(gate._deep_path(ino, [top], limit=10))
+        finally:
+            self.rmtree(top, 1100)
+
+    def test_after_a_branch_without_it_the_search_goes_back_up(self):
+        from arx.modules import gate
+        real = os.scandir
+
+        class Sorted:   # el orden de una carpeta, fijo: «z» se visita antes que «a»
+            def __init__(self, fd):
+                with real(fd) as it:
+                    self.items = sorted(it, key=lambda e: e.name)
+
+            def __enter__(self):
+                return iter(self.items)
+
+            def __exit__(self, *a):
+                return False
+        with tempfile.TemporaryDirectory() as top:
+            os.makedirs(os.path.join(top, "z", "z1", "z2"))
+            os.makedirs(os.path.join(top, "a", "a1"))
+            open(os.path.join(top, "a", "a1", "x"), "w").close()
+            ino = os.stat(os.path.join(top, "a", "a1", "x")).st_ino
+            with mock.patch.object(os, "scandir", Sorted):
+                self.assertEqual(gate._deep_path(ino, [top]), os.path.join(top, "a", "a1", "x"))
+
+    def test_the_gate_only_notes_it_and_the_writer_searches_once_in_a_while(self):
+        from arx.modules import gate
+        top = tempfile.mkdtemp()
+        ino = self.tree(top, 40)
+        try:
             g = gate.Gate.__new__(gate.Gate)
-            g.bpf = mock.Mock(denials=lambda: [], deep=lambda: [{"ino": ino, "dev": DEV, "n": 2}], walk_mode="loop")
+            g.bpf = mock.Mock(denials=lambda: [], deep=lambda: [{"ino": ino, "dev": DEV, "uid": os.getuid(), "n": 2}],
+                              walk_mode="loop")
             g.queue, g.written, g.tops, g.mode = __import__("collections").deque(), mock.Mock(), [top], "prevent"
             g.bpf_denied, g.counts = 0, __import__("collections").Counter()
             g.bpf_polled, g.bpf_beat_why = 0.0, None
-            g.bpf_poll()
-        (e,) = list(g.queue)
-        self.assertEqual((e["action"], e["depth"], e["n"]), ("zone_deep", bpflsm.ZONE_LOOP_DEPTH, 2))
-        (f,) = gate.findings([e])
-        self.assertEqual((f["kind"], f["sev"]), ("gate_zone_deep", "med"))
-        self.assertIn("1024", f["detail"])
-        self.assertIn("d29", f["detail"])
+            with mock.patch.object(gate, "_deep_path", side_effect=AssertionError("no en el bucle")):
+                g.bpf_poll()
+            (e,) = list(g.queue)
+            self.assertEqual((e["action"], e["depth"], e["n"], e["uid"]), ("zone_deep", bpflsm.ZONE_LOOP_DEPTH, 2,
+                                                                            os.getuid()))
+            self.assertNotIn("path", e)
+            gate._deep_seen.update(at=-1e9, paths={})
+            (e,) = gate._kernel_paths([e])
+            self.assertTrue(e["path"].endswith("/d/x"))
+            (f,) = gate.findings([e])
+            self.assertEqual((f["kind"], f["sev"]), ("gate_zone_deep", "med"))
+            self.assertIn("1024", f["detail"])
+            open(os.path.join(top, "y"), "w").close()
+            ino2 = os.stat(os.path.join(top, "y")).st_ino
+            other = {"action": "zone_deep", "ino": ino2, "uid": os.getuid(), "n": 1, "depth": 1024, "tops": [top]}
+            (o,) = gate._kernel_paths([other])                                   # otra, en menos de un minuto
+            self.assertIsNone(o["path"])                                         # (está, pero no se busca aún)
+            (f,) = gate.findings([o])
+            self.assertIn(f"inodo {ino2}", f["detail"])
+            self.assertIn(o["user"] or str(os.getuid()), f["detail"])
+        finally:
+            import shutil
+            shutil.rmtree(top, True)
 
 
 class FakeLibc:

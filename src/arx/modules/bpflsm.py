@@ -373,10 +373,11 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | N
                     f"zu{i}", ldx_dw(2, 7, w["d_parent"]), ("jeq_reg", 2, 7, "allow"), ("jeq_imm", 2, 0, "allow"),
                     mov_reg(7, 2)]
     out += ["zw_deep"]
-    if zdeep_fd is not None:   # zdeep[inodo del fichero] = {s_dev, veces}
+    if zdeep_fd is not None:   # zdeep[inodo del fichero] = {s_dev | uid << 32, veces}
         out += [ld_map_fd(1, zdeep_fd), mov_reg(2, 10), add_imm(2, -72), call(HELPER_MAP_LOOKUP),
                 ("jeq_imm", 0, 0, "zw_dnew"), mov_imm(1, 1), atomic_add_dw(0, 1, 8), ("ja", "zone"),
-                "zw_dnew", ldx_w(1, 10, -32), stx_dw(10, 1, -104), st_dw(10, -96, 1),
+                "zw_dnew", call(HELPER_UID_GID), stx_w(10, 0, -100), ldx_w(1, 10, -32), stx_w(10, 1, -104),
+                st_dw(10, -96, 1),
                 ld_map_fd(1, zdeep_fd), mov_reg(2, 10), add_imm(2, -72), mov_reg(3, 10), add_imm(3, -104),
                 mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE)]
     return out + [("ja", "zone")]
@@ -831,8 +832,8 @@ class Enforcer:
                 v = map_take(self.zdeep_fd, k, 16)
             except OSError:
                 continue
-            dev, n = struct.unpack("<QQ", v[:16])
-            out.append({"ino": struct.unpack("<Q", k)[0], "dev": dev, "n": n})
+            dev, uid, n = struct.unpack("<IIQ", v[:16])
+            out.append({"ino": struct.unpack("<Q", k)[0], "dev": dev, "uid": uid, "n": n})
         return out
 
     @property

@@ -4053,8 +4053,8 @@ ES = {
     'so deep a folder hides a program from whoever looks at it; if it is yours, put it at a normal depth (arx gate log says who ran it)':
         'una carpeta tan honda esconde un programa a quien mire; si es tuyo, ponlo a una profundidad normal (arx gate log '
         'dice quién lo ejecutó)',
-    'inode {ino}':
-        'inodo {ino}',
+    'inode {ino}, run by {who}':
+        'inodo {ino}, lo ejecutó {who}',
     'in the kernel, by their folder (bpf-lsm)':
         'en el núcleo, por su carpeta (bpf-lsm)',
     'by directory marks (fanotify): {n} of at most {cap}':
