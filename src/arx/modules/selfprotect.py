@@ -2298,6 +2298,8 @@ def guard_cgmoves(sync: bool = True, repass: bool = False) -> list[dict]:
             # el ringbuf urgente y su programa, presentados al gate: sus ids, de Arx (nadie más los pide por su id)
             with creating_bpf():
                 g["moves"] = cgmoves.Moves(_guard_cg_moved, lambda: guard_cgmoves(repass=True))
+            # el hilo del suceso no espera 5 ms por vuelta a que el barrido suelte el turno (como el gate)
+            sys.setswitchinterval(min(sys.getswitchinterval(), 0.001))
         except Exception as e:  # noqa: BLE001 - sin el suceso, queda el repaso de cada barrido
             g["why"] = f"{type(e).__name__}: {str(e)[:160]}"
     if repass:                         # el ringbuf urgente se llenó: el repaso, ya (lo de vuelta, en el barrido)
