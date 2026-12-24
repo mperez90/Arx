@@ -11638,4 +11638,6 @@ ES = {
         "  (te pide el código; usa la dirección con la que ese servidor llega a este)",
     "⚠ {who}: its memory could not be kept out of swap ({why}); the secrets it holds could reach the disk":
         "⚠ {who}: su memoria no se pudo dejar fuera del swap ({why}); los secretos que guarda podrían llegar al disco",
+    "a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace func+N, or a library without symbols): Arx cannot tell it from rewritten code. If it is your tracing, stop it or place it at the start of the function, then restart smbd; if nobody here traces smbd, investigate":
+        "un uprobe registrado en {at} de {path} ({n} en total) no está al inicio de una función (bpftrace func+N, o una biblioteca sin símbolos): Arx no lo distingue de código reescrito. Si es tu trazado, páralo o ponlo al inicio de la función y reinicia smbd; si aquí nadie traza smbd, investiga",
 }
