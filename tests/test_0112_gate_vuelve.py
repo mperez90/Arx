@@ -199,17 +199,30 @@ class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
 
 class FakeSet:
     def __init__(self):
-        self.a = {}
+        self.a, self.p = {}, {}
 
     def anchors(self):
         return dict(self.a)
 
     def anchor_put(self, kind, aux, aid, at, digest, only=False):
+        if only:
+            for k in [k for k in self.a if k[0] == kind]:
+                self.a.pop(k)
         self.a[(kind, aux, aid)] = (at, digest)
         return True
 
     def anchor_drop(self, kind, aux, aid):
         self.a.pop((kind, aux, aid), None)
+
+    def progs(self):
+        return dict(self.p)
+
+    def prog_put(self, kind, aux, aid, at, digest):
+        self.p[(kind, aux, aid)] = (at, digest)
+        return True
+
+    def prog_drop(self, kind, aux, aid):
+        self.p.pop((kind, aux, aid), None)
 
 
 class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
@@ -219,6 +232,7 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         self.addCleanup(bpflsm.seal_with, None)
         self.addCleanup(bpflsm._sealer["sealed"].clear)
         self.sec.a.clear()                      # sin el pid del gate (lo comprueban las de abajo)
+        self.sec.p.clear()
         p = mock.patch.dict(bpflsm._sealer, {"may_seal": None})
         p.start()
         self.addCleanup(p.stop)
@@ -227,7 +241,7 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         calls = []
 
         def fake(*a, **k):
-            calls.append([k for (k, _a, _i) in self.sec.a])        # lo apuntado mientras carga
+            calls.append([k for (k, _a, _i) in self.sec.p])        # lo apuntado mientras carga
             if errno_ is not None:
                 raise bpflsm.BpfError(errno_, "rechazado")
             return 33, ""
@@ -238,12 +252,12 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         (fd, _log), calls = self.load()
         self.assertEqual(fd, 33)
         self.assertEqual(calls, [[bpflsm.ANCHOR_PROG_LOADING]])
-        self.assertEqual(self.sec.a, {})
+        self.assertEqual(self.sec.p, {})
 
     def test_one_the_verifier_rejects_is_sealed_and_not_loaded_again(self):
         with self.assertRaises(bpflsm.BpfError):
             self.load(22)
-        self.assertEqual([k for (k, _a, _i) in self.sec.a], [bpflsm.ANCHOR_PROG_SEALED])
+        self.assertEqual([k for (k, _a, _i) in self.sec.p], [bpflsm.ANCHOR_PROG_SEALED])
         with self.assertRaises(bpflsm.BpfError) as cm:
             self.load()
         self.assertIn("sealed", str(cm.exception))
@@ -252,7 +266,7 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
     def test_a_passing_failure_is_not_sealed(self):
         with self.assertRaises(bpflsm.BpfError):
             self.load(12)                                           # ENOMEM: otra vez puede ir
-        self.assertEqual(self.sec.a, {})
+        self.assertEqual(self.sec.p, {})
 
     def test_another_version_of_arx_or_of_the_kernel_tries_again(self):
         with self.assertRaises(bpflsm.BpfError):
@@ -271,16 +285,16 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
 
     def test_one_death_loading_it_is_not_enough_two_in_a_row_are(self):
         aux = bpflsm.seal_aux()
-        self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (1.0, b"k" * 32)
-        self.sec.a[(bpflsm.ANCHOR_PROG_SEALED, aux + 1, 78)] = (1.0, b"v" * 32)   # de otra versión: fuera
+        self.sec.p[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (1.0, b"k" * 32)
+        self.sec.p[(bpflsm.ANCHOR_PROG_SEALED, aux + 1, 78)] = (1.0, b"v" * 32)   # de otra versión: fuera
         self.assertEqual(self.comes_back(), [])
-        kinds = {k for (k, _a, _i) in self.sec.a}
+        kinds = {k for (k, _a, _i) in self.sec.p}
         self.assertIn(bpflsm.ANCHOR_PROG_DIED, kinds)
         self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, kinds)
-        self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (2.0, b"k" * 32)       # muere otra vez con el mismo
+        self.sec.p[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (2.0, b"k" * 32)       # muere otra vez con el mismo
         ev = self.comes_back()
         self.assertEqual(len(ev), 1)
-        self.assertIn((bpflsm.ANCHOR_PROG_SEALED, aux, 77), self.sec.a)
+        self.assertIn((bpflsm.ANCHOR_PROG_SEALED, aux, 77), self.sec.p)
         self.assertEqual(selfprotect.findings(ev)[0]["sev"], "high")
         self.assertIs(bpflsm._sealer["sec"], self.sec)
 
@@ -288,20 +302,20 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         aux = bpflsm.seal_aux()
         key = bpflsm.prog_key(b"arx_self_cgf", None, None, 7, 0)
         aid = bpflsm._prog_id(key)
-        self.sec.a[(bpflsm.ANCHOR_PROG_DIED, aux, aid)] = (1.0, key)
+        self.sec.p[(bpflsm.ANCHOR_PROG_DIED, aux, aid)] = (1.0, key)
         self.load()                                                   # cargó bien
-        self.assertNotIn((bpflsm.ANCHOR_PROG_DIED, aux, aid), self.sec.a)
+        self.assertNotIn((bpflsm.ANCHOR_PROG_DIED, aux, aid), self.sec.p)
 
     def test_a_death_by_a_known_signal_does_not_count(self):
         aux = bpflsm.seal_aux()
         self.sec.a[(bpflsm.ANCHOR_GATE_PID, 0, 4242)] = (1.0, bytes(32))
         for _ in range(3):
-            self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (2.0, b"k" * 32)
+            self.sec.p[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (2.0, b"k" * 32)
             self.assertEqual(self.comes_back(killed={"sig": 9, "sender": 6660, "uid": 0, "comm": "bash"}), [])
-        self.assertNotIn(bpflsm.ANCHOR_PROG_DIED, {k for (k, _a, _i) in self.sec.a})
+        self.assertNotIn(bpflsm.ANCHOR_PROG_DIED, {k for (k, _a, _i) in self.sec.p})
         # el vigía de systemd (PID 1 con SIGKILL): una carga colgada, cuenta
         for _ in range(2):
-            self.sec.a[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (3.0, b"k" * 32)
+            self.sec.p[(bpflsm.ANCHOR_PROG_LOADING, aux, 77)] = (3.0, b"k" * 32)
             self.sec.a[(bpflsm.ANCHOR_GATE_PID, 0, 4242)] = (1.0, bytes(32))
             ev = self.comes_back(killed={"sig": 9, "sender": 1, "uid": 0, "comm": "systemd"})
         self.assertEqual(len(ev), 1)
@@ -320,7 +334,7 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
                 mock.patch.dict(bpflsm._sealer, {"may_seal": gate.may_seal}):
             with self.assertRaises(bpflsm.BpfError):
                 self.load(22)
-        self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, {k for (k, _a, _i) in self.sec.a})
+        self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, {k for (k, _a, _i) in self.sec.p})
         (ev,) = events
         self.assertEqual(ev["changed"], ["net/core/bpf_jit_harden"])
         self.assertIn("no se sella", selfprotect.findings([ev])[0]["detail"])
@@ -328,7 +342,7 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
                 mock.patch.dict(bpflsm._sealer, {"may_seal": gate.may_seal}):
             with self.assertRaises(bpflsm.BpfError):
                 self.load(22)                                         # sin arranque bueno con que comparar, tampoco
-        self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, {k for (k, _a, _i) in self.sec.a})
+        self.assertNotIn(bpflsm.ANCHOR_PROG_SEALED, {k for (k, _a, _i) in self.sec.p})
 
     def test_the_environment_is_compared_with_the_last_good_start(self):
         from arx.modules import gate

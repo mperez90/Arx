@@ -836,7 +836,8 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
-        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors"})
+        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
+                                                          "progs"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para

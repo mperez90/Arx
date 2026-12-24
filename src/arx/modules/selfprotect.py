@@ -3290,33 +3290,33 @@ class Keeper:
         actualizar Arx o el núcleo, y se dice."""
         from arx.modules import bpflsm
         sec = self.sec
-        if sec is None or getattr(sec, "anchor_put", None) is None:
+        if sec is None or getattr(sec, "prog_put", None) is None:
             return
         aux = bpflsm.seal_aux()
         progs = (bpflsm.ANCHOR_PROG_LOADING, bpflsm.ANCHOR_PROG_SEALED, bpflsm.ANCHOR_PROG_DIED)
         try:
-            have = sec.anchors()
+            have = sec.progs()
             if not isinstance(have, dict):
                 return
-            known = _killed_by_someone(sec, have)
+            known = _killed_by_someone(sec, sec.anchors())
             for (kind, a, aid), (at, digest) in have.items():
                 if kind in progs and a != aux:
-                    sec.anchor_drop(kind, a, aid)            # de otra versión de Arx o del núcleo: ya no vale
+                    sec.prog_drop(kind, a, aid)            # de otra versión de Arx o del núcleo: ya no vale
                     continue
                 if kind != bpflsm.ANCHOR_PROG_LOADING:
                     continue
-                sec.anchor_drop(kind, a, aid)
+                sec.prog_drop(kind, a, aid)
                 if known:
                     continue                                 # lo mató alguien conocido mientras cargaba: no cuenta
                 if (bpflsm.ANCHOR_PROG_DIED, a, aid) in have and (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have:
                     # la segunda muerte seguida cargando el mismo: un oops repite (un kill ajeno coincide una vez)
-                    sec.anchor_put(bpflsm.ANCHOR_PROG_SEALED, a, aid, at, digest)
-                    sec.anchor_drop(bpflsm.ANCHOR_PROG_DIED, a, aid)
+                    sec.prog_put(bpflsm.ANCHOR_PROG_SEALED, a, aid, at, digest)
+                    sec.prog_drop(bpflsm.ANCHOR_PROG_DIED, a, aid)
                     with self.lock:
                         self.events.append({"at": time.time(), "action": "self_program_sealed", "id": aid,
                                             "why": "oops"})
                 elif (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have and bpflsm._prog_room(sec):
-                    sec.anchor_put(bpflsm.ANCHOR_PROG_DIED, a, aid, at, digest)
+                    sec.prog_put(bpflsm.ANCHOR_PROG_DIED, a, aid, at, digest)
         except OSError as _err:
             vitals.swallowed("selfprotect.Keeper._seal_programs", _err)
         bpflsm.seal_with(sec)

@@ -527,7 +527,7 @@ def sealed_now() -> dict:
         return {}
     aux = seal_aux()
     try:
-        have = sec.anchors()
+        have = sec.progs()
     except OSError:
         return {}
     return {aid: _sealer["sealed"].get(aid, "?") for (kind, a, aid) in have if kind == ANCHOR_PROG_SEALED and a == aux}
@@ -544,7 +544,7 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         key = prog_key(name, prog_type, attach_type, attach_btf_id, flags)
         aid, aux = _prog_id(key), seal_aux()
         try:
-            have = sec.anchors()
+            have = sec.progs()
         except OSError:
             have = {}
         if (ANCHOR_PROG_SEALED, aux, aid) in have:
@@ -552,14 +552,15 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         try:
             if not _prog_room(sec):
                 raise OSError("no room for program anchors")
-            sec.anchor_put(ANCHOR_PROG_LOADING, aux, aid, _boot_seconds(), key)
+            if not sec.prog_put(ANCHOR_PROG_LOADING, aux, aid, _boot_seconds(), key):
+                key = None                                   # un conjunto de antes, sin el mapa de programas
         except OSError:
             key = None
     try:
         got = _prog_load(insns, attach_btf_id, name, flags, prog_type, attach_type)
         if key is not None:
             with _quiet():
-                sec.anchor_drop(ANCHOR_PROG_DIED, seal_aux(), _prog_id(key))   # cargó: lo de antes ya no es seguido
+                sec.prog_drop(ANCHOR_PROG_DIED, seal_aux(), _prog_id(key))   # cargó: lo de antes ya no es seguido
         return got
     except BpfError as e:
         may = _sealer.get("may_seal")
@@ -568,19 +569,19 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         if key is not None and e.errno in SEAL_ERRNOS and verifier and _prog_room(sec) and \
                 (may is None or may(bytes(name))):
             with _quiet():
-                sec.anchor_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), _boot_seconds(), key)
+                sec.prog_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), _boot_seconds(), key)
                 _sealer["sealed"][_prog_id(key)] = bytes(name).decode("ascii", "replace")
         raise
     finally:
         if key is not None:
             with _quiet():
-                sec.anchor_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
+                sec.prog_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
 
 
 def _prog_room(sec) -> bool:
-    """¿Cabe otra ancla de programa sin quitar sitio a las de la parada, la purga y el gate? (PROG_ANCHORS_MAX)"""
+    """¿Cabe otra ancla de programa en su mapa? (PROG_ANCHORS_MAX)"""
     try:
-        have = sec.anchors()
+        have = sec.progs()
     except OSError:
         return False
     kinds = (ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED, ANCHOR_PROG_DIED)
@@ -2253,14 +2254,17 @@ PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
-                 "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors")
+                 "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
+                 # gate-vuelve (2): las anclas de los programas (cargando, muerto, sellado), aparte de las de la parada
+                 # y la purga: llenar uno no deja sin sitio al otro
+                 "progs": (16, 40, 32, b"arx_sec_progs")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "progs")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
-SEC_OPTIONAL = ("episode", "anchors")
+SEC_OPTIONAL = ("episode", "anchors", "progs")
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
 # el siguiente de este arranque. Clave {tipo, aux, id}; valor {at, digest}. Escriben solo el gate o el guardián
@@ -2276,7 +2280,7 @@ ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED = 10, 11
 ANCHOR_PROG_DIED = 12     # una muerte del gate cargándolo (la segunda seguida, con el mismo, lo sella)
 ANCHOR_GATE_PID = 13      # el gate que apunta lo que carga (id: su pid): el siguiente pregunta quién lo mató (killed_by)
 SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)…
-PROG_ANCHORS_MAX = 12              # …y como mucho tantas anclas de programa: el resto del mapa, para las demás
+PROG_ANCHORS_MAX = 30              # …y como mucho tantas en su mapa (de 32): sitio siempre para la siguiente
 _sealer: dict = {"sec": None, "sealed": {}, "loaded": set(), "may_seal": None}
 
 
@@ -3014,6 +3018,29 @@ class SecretGuard:
         fd = self.fds.get("anchors")
         if fd is not None:
             map_delete(fd, anchor_key(kind, aux, aid))
+
+    def prog_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes) -> bool:
+        """Un ancla de programa (ANCHOR_PROG_*) en su mapa aparte; False sin él (un conjunto de antes)."""
+        fd = self.fds.get("progs")
+        if fd is None:
+            return False
+        map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
+        return True
+
+    def prog_drop(self, kind: int, aux: int, aid: int) -> None:
+        fd = self.fds.get("progs")
+        if fd is not None:
+            map_delete(fd, anchor_key(kind, aux, aid))
+
+    def progs(self) -> dict:
+        """Las anclas de programa de este conjunto: {(tipo, aux, id): (at, digest)}."""
+        fd = self.fds.get("progs")
+        if fd is None:
+            return {}
+        out = {}
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["progs"][2]).items():
+            out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
+        return out
 
     def anchors(self) -> dict:
         """Las de este conjunto: {(tipo, aux, id): (at, digest)}."""
