@@ -1,0 +1,164 @@
+"""0.1.2 · la activación de una cuenta no se pierde y la primera llave siempre entra con clave y código. Instalación
+desatendida (require_key por defecto) hasta la primera llave; y desde cada estado de la foto del gate, con las
+credenciales buenas hay salida, y con las malas ninguna.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import sys  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import accounts, config  # noqa: E402
+from arx.modules import gate_cli, selfprotect  # noqa: E402
+from _cuentas_fake import KEY, TestKey, _Gate  # noqa: E402
+
+LAB = TestKey("lab")
+
+
+class _NewInstall(_Gate):
+    def setUp(self):
+        super().setUp()
+        for p in (accounts._path(), config.secrets_path()):
+            if os.path.exists(p):
+                os.unlink(p)
+        config.save_config({})
+        accounts._forget_gate()
+        self.start()
+        ok, why, self.secrets["labadmin"], _seed = accounts.init_superadmin("labadmin", "L", KEY,
+                                                                            require_key_if_new=True)
+        self.assertTrue(ok, why)
+        self.assertTrue(accounts.require_key())
+        self.assertIsNone(selfprotect.adopt_accounts(None))          # setup, con el gate en marcha
+
+    def photo(self):
+        return self.k.accts["accounts"]["labadmin"]
+
+    def first_key(self, key=KEY, code=None):
+        """Como `arx account key add`: la cuenta, su clave y su código (accounts_cli._actor), y después la llave."""
+        return first_key(self, key, code)
+
+
+def first_key(t, key=KEY, code=None) -> bool:
+    a = accounts.load()["accounts"].get("labadmin")
+    with mock.patch("sys.stdout"):
+        problem, _typed = accounts.second_factor("labadmin", a, key, "accounts", "account key add",
+                                                 lambda prompt: code if code is not None else t.code("labadmin"))
+    if problem:
+        t.out.write(str(problem))
+        return False
+    try:
+        ok, _res = accounts.key_add("labadmin", LAB.line)
+    except accounts.BaseRefused:
+        return False
+    return ok
+
+
+class TheUnattendedInstallUpToTheFirstKey(_NewInstall):
+    def test_pending_then_active_with_its_first_key_and_it_survives_a_restart(self):
+        self.assertEqual(self.photo()["status"], "pending")
+        self.assertTrue(self.first_key())
+        self.assertEqual((self.photo()["status"], bool(self.photo().get("keys"))), ("active", True))
+        self.assertEqual(accounts.load()["accounts"]["labadmin"]["status"], "active")
+        self.start()                                                 # el gate se reinicia: lo sellado, igual
+        self.assertEqual((self.photo()["status"], bool(self.photo().get("keys"))), ("active", True))
+        self.assertFalse(self.tampered())
+
+
+class FromEveryStateThereIsAWayOut(_NewInstall):
+    def states(self):
+        """(nombre, cómo se llega): la foto del gate y el disco en cada estado posible antes de la primera llave."""
+        def synced():
+            pass
+
+        def disk_ahead():                                            # lo de antes: el disco activo, la foto pendiente
+            d = accounts.load()
+            d["accounts"]["labadmin"]["status"] = "active"
+            with mock.patch.object(accounts, "vouch_base", lambda *a, **k: None):
+                accounts._save(d)
+
+        def restarted():
+            self.start()
+
+        def active_without_key():                                    # activada antes con su código solo
+            self.assertIsNone(accounts.check_code("labadmin", self.code("labadmin"), perm="activate"))
+        return [("pendiente en los dos", synced), ("el disco por delante de la foto", disk_ahead),
+                ("el gate recién reiniciado", restarted), ("activa sin llave", active_without_key)]
+
+    def test_while_the_gate_waits_for_the_secrets_it_says_so_and_then_there_is_a_way(self):
+        held = dict(self.k.accts["secrets"])
+        self.k.accts = {**self.k.accts, "secrets": {}}                 # esperando los secretos de los códigos
+        self.assertFalse(self.first_key())
+        self.assertIn("aún no tiene el código", self.out.getvalue())
+        self.k.accts = {**self.k.accts, "secrets": held}               # ya los tiene
+        self.assertTrue(self.first_key())
+
+    def test_with_the_right_credentials_the_first_key_goes_in(self):
+        for name, reach in self.states():
+            with self.subTest(state=name):
+                self.setUp()
+                reach()
+                self.assertTrue(self.first_key(), name)
+                self.assertTrue(self.photo().get("keys"), name)
+
+    def test_with_wrong_credentials_nothing_goes_in(self):
+        for name, reach in self.states():
+            for key, code in (("otra clave", None), (KEY, "000000")):
+                with self.subTest(state=name, key=key, code=code):
+                    self.setUp()
+                    reach()
+                    self.assertFalse(self.first_key(key=key, code=code))
+                    self.assertFalse((self.k.accts.get("accounts") or {}).get("labadmin", {}).get("keys"))
+                    self.assertFalse(accounts.load()["accounts"]["labadmin"].get("keys"))
+
+
+class SetupCutBeforeTheHandOver(_Gate):
+    """El gate en marcha sin cuentas (setup se cortó antes de entregársela): la primera llave, con clave y código, y el
+    gate la toma con ella al entregársela (o al arrancar)."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (accounts._path(), config.secrets_path()):
+            if os.path.exists(p):
+                os.unlink(p)
+        config.save_config({})
+        accounts._forget_gate()
+        self.start()
+        ok, why, self.secrets["labadmin"], _seed = accounts.init_superadmin("labadmin", "L", KEY,
+                                                                            require_key_if_new=True)
+        self.assertTrue(ok, why)
+
+    def test_the_first_key_goes_in_and_the_gate_takes_it(self):
+        self.assertFalse(self.k.accts.get("accounts"))
+        self.assertTrue(first_key(self))
+        self.start()                                                 # el gate vuelve: la toma, con su llave
+        self.assertTrue(self.k.accts["accounts"]["labadmin"].get("keys"))
+
+    def test_with_a_wrong_code_nothing_goes_in(self):
+        self.assertFalse(first_key(self, code="000000"))
+
+
+class TheGateIsNotRestartedBeforeItHoldsTheAccounts(_NewInstall):
+    def test_a_write_the_gate_has_not_taken_stops_the_restart(self):
+        d = accounts.load()
+        d["accounts"]["labadmin"]["role"] = "admin"                   # escrito sin que el gate lo tenga
+        with mock.patch.object(accounts, "vouch_base", lambda *a, **k: None):
+            accounts._save(d)
+        self.assertFalse(selfprotect.gate_holds_accounts(timeout=0.0))
+        restarted = []
+        with mock.patch.object(selfprotect, "gate_holds_accounts", return_value=False), \
+                mock.patch("arx.modules.gate.install_unit", lambda: restarted.append(1) or True):
+            gate_cli._restart_gate()
+        self.assertEqual(restarted, [])
+
+    def test_when_it_holds_them_it_is_restarted_as_always(self):
+        self.assertTrue(selfprotect.gate_holds_accounts(timeout=0.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
