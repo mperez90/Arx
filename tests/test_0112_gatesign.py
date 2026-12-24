@@ -963,7 +963,7 @@ class TheCliAsksForThePermission(unittest.TestCase):
 
     def test_each_signing_command_asks_for_its_permission(self):
         self.assertEqual(self.run_cli("witness", "add", "https://w.example:8445", "--pin", "ab" * 32,
-                                      "--code", "AAAA"), 1)
+                                      "--code-stdin"), 1)
         self.assertEqual(self.run_cli("witness", "test"), 1)
         self.assertEqual(self.run_cli("log", "anchor"), 1)
         self.assertEqual(self.asked, [("configure", "witness add"), ("maintain", "witness test"),
