@@ -970,26 +970,146 @@ def _free_change(key: str, old, new, present: bool, schema: dict) -> bool:
     return False
 
 
-# Lo que el gate hace cumplir desde la configuración que da por buena: cambiarlo hace falta un pase que lo nombre
-# (`config set <clave> …`), o setup, o protect adopt (verificación S5/C7)
+# Lo que el gate hace cumplir desde la configuración que da por buena (verificación S5/C7)
 GATE_ENFORCED = ("channels.loosen", "accounts.require_key", "protect.", "modules.")
+# Las órdenes que escriben config.json entera con lo que contestó quien la lleva: su pase vale para todo
 WHOLE_CONFIG_OPS = ("setup", "protect-adopt")
-OP_KEYS = {"protect-off": ("protect.",), "protect-modules": ("modules.",)}   # su propia orden, con su ventana
+# Lo que el pase de cada SUBORDEN puede cambiar de config.json (de lo que pide cuenta): las claves exactas. Una entrada
+# acabada en «-» vale para la suborden con su argumento («accept-<huella>», «export-add-<nombre>»); las demás, solo
+# exactas: ninguna entrada «madre» («gate») cubre sus subórdenes, y una suborden sin entrada no avala nada. En una
+# clave que es una lista, además, la orden anuncia qué añade y qué quita (accounts.announce) y el gate solo lo toma si
+# el valor nuevo es lo avalado ± eso. `config set <clave> …` cubre esa clave sola. La guardiana de las pruebas recorre
+# el parser y las acciones de pase y exige que cada suborden esté aquí o en NO_CONFIG_OPS.
+_AI_KEYS = ("providers.{arg}", "fallback_order", "ai.models.*.{arg}")   # {arg}: el proveedor de la suborden
+OP_KEYS = {
+    "protect-off": ("protect.enabled",),
+    "protect-modules-guard": ("modules.guard",), "protect-modules-signed": ("modules.signed_only",),
+    "ai-key-set-": _AI_KEYS, "ai-key-remove-": _AI_KEYS,
+    "ai-level": ("ai.level",), "ai-shadow-off": ("ai.shadow",),
+    "console-actions": ("console.actions_from",),
+    "export-add-": ("export.sinks",), "export-rm-": ("export.sinks",),
+    "canaries-trust": ("canaries.trust",), "canaries-known-reader": ("canaries.known_readers",),
+    "canaries-baits-remove": ("ransomware.canaries",),
+    "gate-prevent": ("gate.mode",), "gate-observe": ("gate.mode",), "gate-off": ("gate.mode",),
+    "gate-allow": ("gate.allow",), "gate-immutable-remove": ("gate.immutable",), "gate-backend-": ("gate.backend",),
+    "intel-abuseipdb": ("intel.abuseipdb.report", "intel.abuseipdb.off"),
+    "abuseipdb-report-on": ("intel.abuseipdb.report",),
+    "crowdsec": ("crowdsec.lapi", "crowdsec.ca"), "crowdsec-off": ("crowdsec",),
+    "network-join": ("network.participate",), "network-leave": ("network.participate",),
+    "witness-add": ("witness.targets",), "witness-remove": ("witness.targets",),
+    "witness-deadman": ("witness.deadman_url", "witness.deadman_fail_url"),
+    "vulns-off": ("vulns.enabled",),
+    "accept-": ("gate.allow",), "confirm-": ("gate.allow",), "proposals-apply": ("gate.allow",),
+}
+# Las subórdenes cuyo pase no avala nada de config.json (lo suyo va por otro sitio: el gate, las cuentas, el estado)
+NO_CONFIG_OPS = frozenset({
+    "account-", "ai-pending", "authorize", "authorize-upgrade-", "blocks", "close-the-7-day-learning-window-of-the-",
+    "config", "fleet-enroll", "learn-as-normal", "learn-on-a-sealed-baseline", "license-", "log-anchor",
+    "network-sync", "pause", "proposals-revert", "protect-adopt-accounts", "protect-limits-", "protect-modules-lock",
+    "protect-modules-unlock", "protect-reseal", "protect-revert", "protect-tree-accept-", "protect-trust",
+    "protect-unlock", "protect-lock", "recover", "remote", "remote-add", "restore", "service-install",
+    "service-uninstall", "telemetry-", "unblock", "undo", "unlock", "vaccines-remove", "vulns-apply", "vulns-undo",
+    "witness-pause", "witness-test", "yara-",
+    # preinst (egress_accept): al estado sellado del gate
+    "accept-egress-seen", "accept-egress-",
+    # lo que solo endurece o no escribe config.json
+    "ai-shadow-on", "gate-on", "gate-deny-hash", "gate-immutable", "gate-status", "gate-log", "gate-run", "gate-relay",
+    "gate-backend", "network-status", "network-reviews", "network-preview", "proposals-list", "protect-on",
+    "protect-status", "protect-tpm-sync", "protect-tree-accept", "protect-limits", "protect-modules",
+    "protect-modules-status", "vulns-list", "vulns-on", "vulns-review", "vulns-update",
+})
 
 
-def config_outside_op(op: str, old: dict | None, new: dict | None) -> list[str]:
-    """Las claves que cambiaron pidiendo cuenta y que el pase (su acción, `op`) no cubre."""
+def _op_match(op: str, o: str) -> bool:
+    return op.startswith(o) if o.endswith("-") else op == o
+
+
+def op_keys(op: str) -> tuple | None:
+    """Lo que cubre el pase de esa suborden (la entrada exacta, o la de su forma con argumento; la más larga que case,
+    de OP_KEYS o de NO_CONFIG_OPS: «accept egress …» no es «accept <huella>»); None si no está o no escribe config. En
+    una entrada con argumento, «{arg}» es el de la suborden: «ai key set kimi» cubre providers.kimi, no otro."""
+    op = str(op or "")
+    for o in sorted({*OP_KEYS, *NO_CONFIG_OPS}, key=len, reverse=True):
+        if _op_match(op, o):
+            if o not in OP_KEYS:
+                return None
+            arg = op[len(o):] if o.endswith("-") else ""
+            keys = OP_KEYS[o]
+            if any("{arg}" in k for k in keys) and not re.fullmatch(r"[a-z0-9_]+", arg):
+                return ()                     # sin un argumento que sea un nombre: nada
+            return tuple(k.replace("{arg}", arg) for k in keys)
+    return None
+
+
+def _covered(key: str, own) -> bool:
+    """¿La clave plana es una de las cubiertas o cuelga de ella? «*» vale por un nivel («ai.models.*.kimi»)."""
+    parts = key.split(".")
+    for p in own:
+        pat = p.rstrip(".").split(".")
+        if p.endswith(".") and len(parts) <= len(pat):
+            continue                          # «x.»: solo lo de debajo
+        if len(parts) >= len(pat) and all(a == "*" or a == b for a, b in zip(pat, parts)):
+            return True
+    return False
+
+
+def _without(items: list, drop) -> list:
+    out = list(items)
+    for x in drop or []:
+        if x in out:
+            out.remove(x)
+    return out
+
+
+def list_change_extra(old_v, new_v, change) -> list:
+    """Lo que sobra en la lista nueva frente a lo avalado ± el cambio que anunció la orden ({"add": […],
+    "remove": […], "order": la lista entera si solo cambió el orden}); vacío si casa."""
+    if not isinstance(change, dict):
+        return list(new_v) if isinstance(new_v, list) else [new_v]
+    base = list(old_v) if isinstance(old_v, list) else []
+    applied = _without(base, change.get("remove")) + [x for x in (change.get("add") or [])]
+    new_l = list(new_v) if isinstance(new_v, list) else []
+    if applied == new_l:
+        return []
+    if not _without(applied, new_l) and not _without(new_l, applied) and change.get("order") == new_l:
+        return []                                    # los mismos, en el orden que dio la orden
+    extra = _without(new_l, applied)
+    return extra or [x for x in new_l if x not in applied] or new_l
+
+
+def config_outside_op(op: str, old: dict | None, new: dict | None, change: dict | None = None) -> list[str]:
+    """Las claves que cambiaron pidiendo cuenta y que el pase (su acción, `op`) no cubre: las que no son de esa
+    suborden, y en las listas, lo que no es lo avalado ± el cambio que anunció."""
+    return sorted(config_outside_extra(op, old, new, change))
+
+
+def config_outside_extra(op: str, old: dict | None, new: dict | None, change: dict | None = None) -> dict:
+    """{clave: lo que sobra (en una lista, sus elementos; si no, [])} de lo que el pase no cubre."""
     from arx import accounts
     sus = config_suspicious(old, new)
     op = str(op or "")
     if op in WHOLE_CONFIG_OPS or op.startswith(tuple(o + "-" for o in WHOLE_CONFIG_OPS)):
-        return []
+        return {}
     if op.startswith("config-set-"):
-        return [k for k in sus if not (op == accounts._slug("config set " + k)
-                                       or op.startswith(accounts._slug("config set " + k) + "-"))]
-    own = next((keys for o, keys in OP_KEYS.items() if op == o or op.startswith(o + "-")), ())
-    return [k for k in sus if (k in GATE_ENFORCED[:2] or k.startswith(GATE_ENFORCED[2:]))
-            and not (own and k.startswith(own))]
+        def mine(k):
+            return op == accounts._slug("config set " + k) or op.startswith(accounts._slug("config set " + k) + "-")
+    else:
+        own = op_keys(op) or ()
+
+        def mine(k):
+            return _covered(k, own)
+    a, b = _flat(old), _flat(new)
+    lists = (change or {}).get("lists") if isinstance(change, dict) else None
+    lists = lists if isinstance(lists, dict) else {}
+    out = {}
+    for k in sus:
+        if not mine(k):
+            out[k] = []
+        elif isinstance(a.get(k), list) or isinstance(b.get(k), list):
+            extra = list_change_extra(a.get(k), b.get(k), lists.get(k))
+            if extra:
+                out[k] = extra
+    return out
 
 
 def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
@@ -8726,10 +8846,13 @@ class Keeper:
             ok = not held
         elif service and key == "remote":
             ok = cur == self.files.get("remote") or _remote_hardens(self.files.get("remote"), cur)
+        extra = {}
         if not service and key == "config":
-            # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua
+            # verificación S5/C7: el pase vale para lo que nombra su acción (la suborden y sus claves exactas; en una
+            # lista, lo avalado ± lo que la orden dijo que cambia). La firma de «config set lang» no atestigua
             # channels.loosen = code
-            held = config_outside_op(g["op"], self.files.get("config"), cur)
+            extra = config_outside_extra(g["op"], self.files.get("config"), cur, req.get("change"))
+            held = sorted(extra)
             ok = not held
         if not ok and held and key == "config" and isinstance(self.files.get(key), dict) and \
                 not _unknown(self.files.get(key)):
@@ -8742,7 +8865,10 @@ class Keeper:
             if key in SERVICE_ONLY and isinstance(cur, dict):   # la huella anunciada antes, ya usada: no vale más
                 ((getattr(self, "expect", None) or {}).get(key) or {}).pop(cur.get("sha256"), None)
                 self._service_file_adopted(key, cur)
-        return {"ok": ok, **({} if ok else {"why": "grant"})}
+        # lo que se quedó fuera (cada clave sola: lo demás se tomó), para que la orden lo diga
+        return {"ok": ok, **({} if ok else {"why": "grant", **({"held": list(held)[:32]} if held else {}),
+                                            **({"extra": {k: v[:8] for k, v in list(extra.items())[:16] if v}}
+                                               if any(extra.values()) else {})})}
 
     def _only_hardens(self, key: str, cur) -> bool:
         """¿Lo anunciado solo endurece respecto de lo que el gate tiene? (el criterio de config.write_lock_or)"""
