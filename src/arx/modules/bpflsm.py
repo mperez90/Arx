@@ -67,6 +67,7 @@ MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
 LOG_SIZE = 4 << 20        # lo que se le deja al verificador para decir por qué no
+BPF_LOG_STATS = 4         # en su registro, solo el motivo y lo que le costó
 # 0.1.2 (gatepin): fijado en el conjunto protegido, el programa del gate mantiene la protección mientras el gate vuelve;
 # niega cuando el último latido del gate es más reciente que esto
 GATE_GRACE_S = 300
@@ -435,7 +436,7 @@ def _zone_walk(off: dict, zroots_fd: int, zsub_fd: int | None, zdeep_fd: int | N
 
 def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None,
             zroots_fd: int | None = None, zsub_fd: int | None = None, zdeep_fd: int | None = None,
-             loop: int = ZONE_LOOP_DEPTH, by_fd: int | None = None) -> bytes:
+            loop: int = ZONE_LOOP_DEPTH, by_fd: int | None = None) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -834,7 +835,8 @@ def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs"
                lic: bytes = b"Dual BSD/GPL") -> tuple[int, str]:
     """(fd, registro del verificador, que solo se le pide si no lo acepta: escribirlo cuesta más que comprobar el programa,
     y uno que no le cabe hace que rechace también lo que está bien). Si tampoco carga la segunda vez, el error de la primera
-    con ese registro (verifier_error)."""
+    con ese registro (verifier_error). Si lo llenó, el motivo puede no haber cabido (antes de Linux 6.4 se queda con el
+    principio): se pide otra vez sin el paso a paso (BPF_LOG_STATS), y va detrás."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lbuf = ctypes.create_string_buffer(lic)
     ptype = BPF_PROG_TYPE_LSM if prog_type is None else prog_type
@@ -845,13 +847,19 @@ def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs"
     try:
         fd, text = _sys(BPF_PROG_LOAD, bytes(a)), ""
     except BpfError as e:
-        first = e
-        log = ctypes.create_string_buffer(LOG_SIZE)
-        struct.pack_into("<IIQ", a, 24, 1, LOG_SIZE, ctypes.addressof(log))
-        try:
-            fd, text = _sys(BPF_PROG_LOAD, bytes(a)), log.value.decode("ascii", "replace")
-        except BpfError:
-            raise verifier_error(first, log.value) from None
+        first, said, log = e, b"", ctypes.create_string_buffer(LOG_SIZE)
+        for level in (1, BPF_LOG_STATS):
+            ctypes.memset(log, 0, 1)
+            struct.pack_into("<IIQ", a, 24, level, LOG_SIZE, ctypes.addressof(log))
+            try:
+                fd, text = _sys(BPF_PROG_LOAD, bytes(a)), log.value.decode("ascii", "replace")
+                break
+            except BpfError:
+                said += log.value + b"\n"
+            if len(log.value) < LOG_SIZE - 1:
+                raise verifier_error(first, said) from None
+        else:
+            raise verifier_error(first, said) from None
     _loaded[fd] = (bytes(name[:15]).decode("ascii", "replace"), ptype)
     return fd, text
 

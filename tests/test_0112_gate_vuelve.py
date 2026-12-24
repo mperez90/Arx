@@ -504,7 +504,7 @@ class OnlyTheVerifierSeals(unittest.TestCase):
             asked.append(level)
             got, log = results.pop(0)
             if level and log:
-                ctypes.memmove(ptr, log.encode() + b"\0", min(size, len(log) + 1))
+                ctypes.memmove(ptr, log.encode()[:size - 1] + b"\0", min(size, len(log) + 1))
             if isinstance(got, int) and got < 0:
                 raise bpflsm.BpfError(-got, os.strerror(-got))
             return got
@@ -521,6 +521,20 @@ class OnlyTheVerifierSeals(unittest.TestCase):
         self.assertEqual(asked, [0, 1])
         self.assertEqual(cm.exception.errno, 13)
         self.assertIn("invalid mem access", cm.exception.verifier_log)
+
+    def test_a_log_that_did_not_fit_still_says_why(self):
+        """Un núcleo que se queda con el principio del registro no dice en él por qué no: se le pide sin el paso a paso."""
+        trace, why = "0: (bf) r6 = r1\n" * 8, "BPF program is too large. Processed 1000001 insn"
+        with mock.patch.object(bpflsm, "LOG_SIZE", 65):
+            fake, asked = self.raw([(-7, ""), (-7, trace), (-7, why)])
+            with mock.patch.object(bpflsm, "_sys", fake), self.assertRaises(bpflsm.BpfError) as cm:
+                bpflsm._prog_load(b"\x95" + b"\0" * 7, 7, b"arx_x")
+            self.assertEqual((asked, cm.exception.errno), ([0, 1, bpflsm.BPF_LOG_STATS], 7))
+            self.assertIn(": BPF program is too large. Processed 1000001 insn · 0: (bf) r6 = r1", str(cm.exception))
+            fake, asked = self.raw([(-11, ""), (-28, trace), (40, "")])      # solo no cabía el registro
+            with mock.patch.object(bpflsm, "_sys", fake):
+                self.assertEqual(bpflsm._prog_load(b"\x95" + b"\0" * 7, 7, b"arx_x"), (40, ""))
+            self.assertEqual(asked, [0, 1, bpflsm.BPF_LOG_STATS])
 
     def test_eacces_with_the_verifiers_log_seals(self):
         fake, _ = self.raw([(-13, ""), (-13, "R1 invalid mem access 'scalar'")])
