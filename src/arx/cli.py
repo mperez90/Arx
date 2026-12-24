@@ -22,6 +22,8 @@ Ciclo de arranque:  install → setup → recon → learn → guard
 from __future__ import annotations
 
 import argparse
+import atexit
+import gc
 import sys
 import time
 
@@ -1437,9 +1439,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _settle_objects() -> None:
+    """Lo último de una salida normal: se recoge lo que quede en ciclos (con sus finalizadores: ficheros sin cerrar) y
+    lo demás se aparta del recolector. Al cerrar, Python 3.12 recorre los objetos vivos cuando ya ha desmontado los
+    tipos del sistema (pwd.struct_passwd, os.stat_result), y si un módulo guarda alguno deja en stderr «Exception
+    ignored in tp_clear» de una orden que ha ido bien."""
+    gc.collect()
+    gc.freeze()
+
+
 def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
+    atexit.register(_settle_objects)   # antes que nada de lo que registre la orden: así corre después de ello
     from arx import state_migrate
     if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
         raise SystemExit(state_migrate.command())

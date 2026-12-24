@@ -41,6 +41,7 @@ def register(sub) -> None:
     pa.add_argument("--pin", required=True, help=tr("sha256 of the witness certificate"))
     pa.add_argument("--code", required=True, help=tr("one-time pairing code"))
     pa.add_argument("--name", default=None)
+    pa.add_argument("--key", default=None, help=tr("the witness's own public key (printed by arx witness pair)"))
     pr = s.add_parser("remove", help=tr("stop sending to a witness (asks for your word)"))
     pr.add_argument("which", help=tr("URL or name"))
     s.add_parser("status", help=tr("witnesses, last beat, log cursor, dead-man"))
@@ -141,9 +142,15 @@ def _isolate(ws, args) -> int:
 
 
 def _word(cfg: dict, perm: str = "configure", action: str = "witness") -> bool:
-    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre). 0.1.2
+    (gatesign): lo que el gate necesita para firmar por esta orden (su pase, o la palabra) queda para este proceso."""
     from arx import accounts
-    return accounts.authorize(perm, action) is not None
+    from arx.modules import gatesign
+    creds = accounts.authorize_creds(perm, action)
+    if creds is None:
+        return False
+    gatesign.set_auth(creds.gate)
+    return True
 
 
 def parse_duration(text: str | None) -> int | None:
@@ -190,21 +197,33 @@ def run(args: argparse.Namespace) -> int:
         rep = ws.Witness(quiet=True).verify_copy(args.server)
         return _print_verify(rep)
     if cmd == "add":
-        if not _word(config.load_config() or {}, action="witness add"):
+        if not _word(config.load_config() or {}, "configure", "witness add"):
             return 1
-        r = witness.pair(args.url, args.pin, args.code, args.name)
+        r = witness.pair(args.url, args.pin, args.code, args.name, wkey=getattr(args, "key", None))
         if r.get("ok"):
             print(tr("✓ Paired. The witness now receives this server's beat every minute and its incident log as "
                      "it is written."))
             print(tr("  agent id: {a}", a=r["agent"]))
             if r.get("warning"):
                 print("  ⚠ " + str(r["warning"]))
+            seen = r.get("seen") or {}
+            if seen.get("verdict") == "reinstalled":
+                print(tr("  ⓘ the witness saw the previous Arx of this server removed with a permit: self-protection "
+                         "now reports a reinstall (high), not an unchecked earlier installation"))
+            elif isinstance(seen.get("seen"), dict) and seen.get("checked"):
+                was = seen["seen"]
+                print(tr("  ⓘ the witness watched an earlier Arx of this server: {status}{permit}",
+                         status=printable(str(was.get("status") or "?"))[:20],
+                         permit=tr(", removed with a permit") if was.get("permit") is True else ""))
+            elif isinstance(seen.get("seen"), dict):
+                print(tr("  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept "
+                         "its signature ({why})", why=printable(str(seen.get("why") or "?"))[:40]))
             return 0
         print(tr("Could not pair: {e}", e=printable(r.get("error"))))
         return 1
     cfg = config.load_config() or {}
     if cmd == "remove":
-        if not _word(cfg):
+        if not _word(cfg, "configure", "witness remove"):
             return 1
         ok = witness.remove(args.which)
         print(tr("✓ Witness removed (it was told).") if ok else tr("No witness with that URL or name."))
@@ -254,6 +273,8 @@ def run(args: argparse.Namespace) -> int:
                  until=until))
         return 0
     if cmd == "test":
+        if witness.settings(cfg)["targets"] and not _word(cfg, "maintain", "witness test"):
+            return 1
         res = witness.beat_once(cfg)
         if not res:
             print(tr("No witness and no dead-man URL configured (arx witness add …)."))
@@ -301,6 +322,9 @@ def _print_verify(rep: dict) -> int:
     files = rep.get("files") or []
     if len(files) > 1:
         print(tr("  files {n}: {first} … {last}", n=len(files), first=files[0], last=files[-1]))
+    if rep.get("waiting"):
+        print(tr("  ⓘ {n} line(s) at the end, written by other Arx commands, wait for the guardian to seal them (within "
+                 "a minute)", n=rep["waiting"]))
     if rep.get("anchor_note"):
         print("  ✗ " + printable(rep["anchor_note"]))
     if rep.get("continued_from"):
@@ -329,6 +353,8 @@ def run_log(args: argparse.Namespace) -> int:
     if cmd == "anchor" and getattr(args, "public", False) is True:
         return _public_anchor()
     if cmd == "anchor":
+        if not _word(config.load_config() or {}, "configure", "log anchor"):
+            return 1
         a = logchain.anchor()
         if not a:
             print(tr("The incident log is not sealed yet (it starts with the next incident)."))

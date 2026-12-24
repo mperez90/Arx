@@ -2659,6 +2659,16 @@ def snapshot_print(snap: dict | None) -> str | None:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def body_print(snap: dict | None) -> str | None:
+    """La huella de las cuentas y de lo que decide la sucesión, sin los secretos (esos los tiene el gate en su fichero):
+    para comparar lo que hay en accounts.json con lo que el gate tiene, desde fuera del gate."""
+    import json
+    if not (snap or {}).get("accounts"):
+        return None
+    raw = json.dumps({"accounts": snap.get("accounts"), "doc": snap.get("doc") or {}}, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 GATE_STATE = "gate-auth.json"
 
 
