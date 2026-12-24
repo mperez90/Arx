@@ -293,6 +293,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3: un servicio o un contenedor con un socket de paquete o crudo que no tenía
     "raw_socket": (0, N_("log and alert"), True,
                    N_("few services need one: check what opened it and whether it came with an update")),
+    # 0.1.3: dos contenedores con la misma dirección de red, o uno con demasiadas
+    "box_address": (0, N_("log and alert"), True,
+                    N_("a container has one address of its own: check which of them was started or changed last")),
     # lo aprendido, vuelto a mirar: contra las vacunas y la reputación cada día, y un resumen al terminar de aprender
     "learned_bad": (0, N_("log and alert"), True,
                     N_("a shared address can carry other people's reputation: look at what opens the connection")),

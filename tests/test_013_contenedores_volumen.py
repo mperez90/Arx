@@ -5,6 +5,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import errno  # noqa: E402
 import shutil  # noqa: E402
 import socket  # noqa: E402
 import struct  # noqa: E402
@@ -15,7 +16,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx.modules import beacon, boxnet, containers, dnstunnel, egressbook, flowwatch, netcover, nethooks, nftnl, sensorcap, volume  # noqa: E402
+from arx.modules import attack, baseline, beacon, boxnet, containers, dnstunnel, egressbook, flowwatch, netcover, nethooks, nftnl, sensorcap, volume  # noqa: E402
 
 OUT, OUT6, GB = "45.10.20.30", "2606:4700::1111", 1 << 30
 MAC_A, MAC_B, MAC_VM = "02:42:ac:11:00:02", "02:42:ac:11:00:03", "52:54:00:aa:bb:cc"
@@ -59,7 +60,8 @@ class Boxes(unittest.TestCase):
         self.nsid = {101: 0, 102: 1}
         self.owner = {101: ("image:web", "imagen web"), 102: ("image:backup", "imagen backup")}
         self.gone, self.scans = set(), []
-        for obj, name, fn in ((nethooks, "_dump", lambda kind, body: self.links if kind == nethooks.RTM_GETLINK else self.fdb),
+        self.moved, self.base = [], None
+        for obj, name, fn in ((boxnet, "moves", lambda: self.moved), (nethooks, "_dump", lambda kind, body: self.links if kind == nethooks.RTM_GETLINK else self.fdb),
                               (flowwatch, "spaces", lambda within=90.0: self.scans.append(within) or dict(self.spaces)),
                               (boxnet, "nsid_of", lambda pid: self.nsid.get(pid)), (boxnet, "_owner", lambda pid: self.owner[pid]),
                               (boxnet, "_there", lambda ns, pid: pid not in self.gone)):
@@ -85,6 +87,106 @@ class Whose(Boxes):
         for t in range(120, 60 + boxnet.KEEP_S + 120, 60):              # y deja de serlo cuando ya no se ve allí
             boxnet.look(t)
         self.assertEqual(boxnet.who("docker0", MAC_B, t)[0], "image:web")
+
+    def test_one_that_moved_and_came_back_between_two_looks(self):
+        boxnet.look(0)
+        self.moved = [(3, MAC_B, 10), (3, MAC_B, 11)]                    # el primero la usó un momento; la tabla ya enseña otra vez el segundo
+        boxnet.look(60)
+        self.assertEqual(boxnet.who("docker0", MAC_B, 60)[0], "network:docker0")
+        with mock.patch.object(boxnet, "moves", side_effect=OSError(1, "x")), mock.patch.object(boxnet.vitals, "swallowed") as told:
+            boxnet.look(120)
+        told.assert_called_once()
+
+    def test_one_that_came_and_left_between_two_looks(self):
+        self.moved = [(3, MAC_B, 99), (3, "02:00:00:00:00:77", 99)]
+        boxnet.look(0)
+        self.assertEqual(boxnet.who("docker0", MAC_B, 0)[0], "image:backup")
+        self.assertEqual(boxnet.who("docker0", "02:00:00:00:00:77", 0)[0], "network:docker0")
+
+    def test_two_cables_of_the_same_one(self):
+        boxnet.look(0)
+        self.moved = [(3, MAC_B, 10)]
+        self.owner[102] = ("image:web", "imagen web")                    # dos copias de una imagen con la misma dirección
+        boxnet.reset()
+        boxnet.look(60)
+        self.assertEqual(boxnet.who("docker0", MAC_B, 60)[0], "image:web")
+        self.assertEqual(boxnet.findings([], now=NOW + 30 * DAY), [])
+        boxnet.reset()
+        self.links.append(link(20, "tap0", "tun", 3))                    # y la que también se vio en el puerto de una máquina virtual
+        self.moved = [(3, MAC_B, 20)]
+        boxnet.look(120)
+        self.assertEqual(boxnet.who("docker0", MAC_B, 120)[0], "image:web")
+
+    def say(self, known=(), learning=False, now=NOW):
+        for name in ("adopt_items", "update_items"):
+            p = mock.patch.object(baseline, name, lambda key, items, name=name: self.learned.append((name, key, sorted(items))))
+            p.start()
+            self.addCleanup(p.stop)
+        self.learned = []
+        with mock.patch.object(egressbook, "settling", lambda kind, at: kind == "box" and at < NOW):
+            return boxnet.findings(known, learning, now)
+
+    def test_two_with_the_same_address_are_said(self):
+        self.moved = [(3, MAC_B, 10)]
+        self.assertEqual(self.say(None), [])
+        self.assertEqual(self.learned, [])                               # aún no se miró
+        boxnet.look(0)
+        (f,) = self.say()
+        self.assertEqual((f["sev"], f["kind"], f["set"], f["item"]), ("med", "box_address", "box_addresses", "image:backup image:web"))
+        self.assertIn(f"usan la misma dirección de red en docker0: {MAC_B}", f["detail"])
+        self.assertEqual((f["target"]["network"], sorted(f["target"]["principals"])), ("docker0", ["image:backup", "image:web"]))
+        self.assertEqual(self.say(["image:backup image:web"]), [])
+        for known, learning, now, how in ((None, False, NOW, "adopt_items"), ([], True, NOW, "update_items"), ([], False, NOW - 1, "update_items")):
+            self.assertEqual(self.say(known, learning, now), [])
+            self.assertEqual(self.learned, [(how, "box_addresses", ["image:backup image:web"])])
+        self.assertEqual(self.say(["image:backup image:web"], True), [])
+        self.assertEqual(self.learned, [])
+        self.spaces.pop("net:[1]")                                       # y con uno que no se sabe de quién es
+        boxnet.reset()
+        boxnet.look(60)
+        self.assertEqual([f["item"] for f in self.say()], ["? image:backup"])
+        self.assertIn("box_addresses", baseline.GROUPED_SETS)
+        self.assertEqual(attack.technique_ids("box_address"), ["T1557"])
+
+    def test_the_ones_made_to_move_are_not(self):
+        for mac in ("00:00:5e:00:01:0a", "00:00:5e:00:02:0a", "00:00:0c:07:ac:01", "00:00:0c:9f:f0:01"):
+            boxnet.reset()
+            self.moved = [(3, mac, 10), (3, mac, 11)]
+            boxnet.look(0)
+            self.assertEqual(self.say(), [], mac)
+        boxnet.reset()
+        self.moved = [(3, "00:00:5e:00:03:0a", 10), (3, "00:00:5e:00:03:0a", 11)]
+        boxnet.look(0)
+        self.assertEqual(len(self.say()), 1)
+
+    def test_one_with_too_many_does_not_take_the_place_of_the_others(self):
+        many = [f"02:00:00:00:{i >> 8:02x}:{i & 255:02x}" for i in range(20)]
+        self.fdb = [neighbour(10, m) for m in many] + self.fdb
+        with mock.patch.object(boxnet, "PORT_MAX", 8):
+            boxnet.look(0)
+            self.assertEqual(boxnet.who("docker0", MAC_B, 0)[0], "image:backup")
+            self.assertEqual(sum(10 in p for p in boxnet._state["places"].values()), 8)
+            (f,) = self.say()
+            self.assertEqual((f["item"], f["target"]["addresses"], f["target"]["interface"]), ("image:web *", 21, "veth1"))
+            self.assertIn("imagen web usa 21 direcciones de red", f["detail"])
+            boxnet.look(60)                                              # las mismas no suman
+            self.assertEqual(boxnet._state["crowd"], {10: 21})
+            self.fdb = [neighbour(10, MAC_A), neighbour(11, MAC_B)]
+            boxnet.look(boxnet.KEEP_S + 61)
+            self.assertEqual(self.say(), [])
+
+    def test_a_port_that_is_not_a_cable_has_room_for_a_network(self):
+        self.links.append(link(20, "eth1", "", 3))
+        self.fdb = [neighbour(20, f"02:00:00:00:00:{i:02x}") for i in range(12)] + self.fdb
+        with mock.patch.object(boxnet, "PORT_MAX", 4), mock.patch.object(boxnet, "PLACES_MAX", 20):
+            boxnet.look(0)
+            self.assertEqual((boxnet._state["crowd"], sum(20 in p for p in boxnet._state["places"].values())), ({20: 12}, 10))
+            self.assertEqual(boxnet.who("docker0", MAC_B, 0)[0], "image:backup")
+            self.assertEqual(self.say(), [])                             # la red local, con muchas máquinas
+            self.fdb += [neighbour(p, f"02:00:00:00:{p:02x}:{i:02x}") for p in (10, 11, 21, 22) for i in range(4)]
+            self.links += [link(21, "veth3", "veth", 3, 5), link(22, "veth4", "veth", 3, 6)]
+            boxnet.look(60)
+            self.assertIn("interface:eth1 *", [f["item"] for f in self.say()])       # no cabe ninguna más: se dice de quién es cada parte
 
     def test_an_address_used_again_is_of_who_has_it_now(self):
         boxnet.look(0)
@@ -162,6 +264,51 @@ class Whose(Boxes):
             self.assertEqual(boxnet.look(60), ["br-0123456789ab", "docker0"])      # las suyas, también vacías
         self.assertEqual((asked, self.scans), ([], []))
         self.assertEqual(boxnet.who("br-0123456789ab", MAC_A, 60)[0], "network:br-*")   # su nombre cambia al crearla otra vez
+
+
+class Moves(unittest.TestCase):
+    def test_what_the_kernel_tells_between_two_looks(self):
+        def msg(n):
+            return struct.pack("=IHHII", 16 + len(n[1]), n[0], 0, 0, 0) + n[1]
+
+        class Sock:
+            made, closed, left = [], [], []
+
+            def setblocking(self, on):
+                self.made.append(("blocking", on))
+
+            def setsockopt(self, *a):
+                pass
+
+            def bind(self, addr):
+                self.made.append(addr)
+
+            def close(self):
+                self.closed.append(1)
+
+            def recv(self, n):
+                got = self.left.pop(0) if self.left else BlockingIOError()
+                if isinstance(got, Exception):
+                    raise got
+                return got
+        boxnet.reset()
+        self.addCleanup(boxnet.reset)
+        with mock.patch.object(boxnet.socket, "socket", lambda *a: Sock()):
+            self.assertEqual(boxnet.moves(), [])
+            self.assertEqual(Sock.made, [("blocking", False), (0, 4)])
+            Sock.left = [msg(neighbour(10, MAC_B)) + msg(neighbour(11, MAC_B, family=2)), OSError(errno.ENOBUFS, "x"), msg(neighbour(11, MAC_B))]
+            self.assertEqual(boxnet.moves(), [(3, MAC_B, 10), (3, MAC_B, 11)])
+            self.assertEqual(len(Sock.made), 2)                          # el mismo, siempre abierto
+            Sock.left = [OSError(errno.EBADF, "x")]
+            with self.assertRaises(OSError):
+                boxnet.moves()
+            self.assertEqual((Sock.closed, boxnet._state["sock"]), ([1], None))
+            boxnet.moves()
+            self.assertEqual(len(Sock.made), 4)
+            with mock.patch.object(Sock, "bind", side_effect=OSError(1, "x")), self.assertRaises(OSError):
+                boxnet.reset()
+                boxnet.moves()
+            self.assertIsNone(boxnet._state["sock"])
 
 
 class Netlink(unittest.TestCase):
@@ -340,6 +487,18 @@ class Judged(unittest.TestCase):
         got = self.day(20, {"image:backup": 60 * GB, "image:web": 5 * GB})
         self.assertEqual([(f["target"]["principal"], f["sev"], f["kind"]) for f in got], [("image:web", "med", "egress_volume")])
         self.assertIn("imagen web mandó", got[0]["detail"])
+
+    def test_the_sum_of_a_whole_network_does_not_wait_for_it_to_settle(self):
+        egressbook.part("since")["box"] = {"at": NOW - 30 * DAY}
+        for who, told in (("image:new", []), ("network:docker0", ["*"])):
+            with mock.patch.object(dnstunnel, "domain_of", lambda ip, now=None: f"h{ip[-1]}.example.com"):
+                for i in range(5):
+                    volume.note(who, who, f"45.10.20.{i}", GB // 2)
+                got = []
+                for h in range(9):
+                    now = NOW + h * 3600
+                    got += volume.judge((), None, beacon._Eyes(False, NOW - 60 * DAY, now, subjects={}, guards=beacon._nobody), now=now, force=True)
+            self.assertEqual([f["target"]["destination"] for f in got], told, who)
 
     def test_the_week_is_counted_since_arx_counts_it_and_not_since_the_container_came(self):
         self.day(0, {})

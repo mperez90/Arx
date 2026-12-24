@@ -888,6 +888,8 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     out += _quiet(lambda: tunnels.findings(sets.get(tunnels.SET), learning), [])
     from arx.modules import rawsock   # 0.1.3: un socket de paquete o crudo donde no lo había
     out += _quiet(lambda: rawsock.findings(sets.get(rawsock.SET), learning, now), [])
+    from arx.modules import boxnet    # 0.1.3: y un contenedor que usa la dirección de otro, o demasiadas
+    out += _quiet(lambda: boxnet.findings(sets.get(boxnet.SET), learning, now), [])
     # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta
     from arx.modules import sensorcap
     out += _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now), [])

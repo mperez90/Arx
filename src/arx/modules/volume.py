@@ -357,7 +357,7 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
             marks = [f"{f}x{g}G" for f, g in GRID if total >= max(g * GB, f * learned)]
             whole = w["dest"] == ALL
             # la suma de un actor recién visto no tiene con qué compararse: de él hablan sus destinos
-            judged = not whole or now - float(e.get("first") or now) >= SETTLED_S
+            judged = not whole or now - float(e.get("first") or now) >= SETTLED_S or w["who"].startswith("network:")
             floor = ADMIN_MIN if w["who"].startswith("session:") and w["user"] in admins else DAY_MIN
             over = judged and total >= max(floor, FACTOR * learned)
             verdict = "learned" if learning else "told" if over else "short"

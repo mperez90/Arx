@@ -11365,6 +11365,18 @@ ES = {
     "network monitor: if it is yours, arx accept":
         "lo que sale por él no es una conexión que se pueda contar. Un programa que captura tráfico o un canal oculto se ven así, y también "
         "un monitor de red: si es tuyo, arx accept",
+    "there is an open socket that writes its own packets ({kinds}) and no process shows it as its own":
+        "hay un socket abierto que escribe sus propios paquetes ({kinds}) y ningún proceso lo enseña como suyo",
+    "an unknown container": "un contenedor desconocido",
+    "{a} and {b} use the same network address on {net}: {mac}": "{a} y {b} usan la misma dirección de red en {net}: {mac}",
+    "the interface {name}": "la interfaz {name}",
+    "{who} uses {n} network addresses": "{who} usa {n} direcciones de red",
+    "each container has its own: with the address of another it gets what was meant for it, and what it sends looks like the other one's. "
+    "Two copies made by hand, or one that runs others inside, do it too: if it is yours, arx accept":
+        "cada contenedor tiene la suya: con la de otro recibe lo que era para él, y lo que manda parece del otro. También lo hacen dos copias "
+        "hechas a mano, o uno que tiene otros dentro: si es tuyo, arx accept",
+    "a container has one address of its own: check which of them was started or changed last":
+        "un contenedor tiene una dirección propia: mira cuál de ellos arrancó o cambió el último",
     "few services need one: check what opened it and whether it came with an update":
         "pocos servicios necesitan uno: mira qué lo abrió y si llegó con una actualización",
     "the containers of the network {name}": "los contenedores de la red {name}",

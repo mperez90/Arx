@@ -169,7 +169,10 @@ def used_before(subject: dict | None, dst: str, port: int, when: float | None) -
 
 # ── un aviso por servicio y pasada ───────────────────────────────────────────
 def young(who: str, now: float) -> bool:
-    """¿Es un actor que Arx vio por primera vez hace menos de SETTLE_DAYS días? (una imagen de contenedor nueva)"""
+    """¿Es un actor que Arx vio por primera vez hace menos de SETTLE_DAYS días? (una imagen de contenedor nueva). Una red entera no:
+    es donde se cuenta lo que no se sabe de quién es, no alguien que acaba de llegar."""
+    if who.startswith("network:"):
+        return False
     from arx.modules import egressbook
     first = [v["first"] for v in egressbook.part("uses").values() if v.get("who") == who]
     return not first or now - min(first) < SETTLE_DAYS * 86400
