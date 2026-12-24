@@ -865,8 +865,8 @@ class RelayAtWork(unittest.TestCase):
     def test_its_cgroup_files_go_into_the_set_and_out_again(self):
         h = self.r.holds[0]
         inodes = {}
-        with mock.patch.object(gaterelay.os, "stat", lambda p: mock.Mock(st_dev=7,
-                                                                        st_ino=inodes.setdefault(p, len(inodes)))):
+        with mock.patch.object(selfprotect, "_cg_stat", lambda p: mock.Mock(st_dev=7,
+                                                                           st_ino=inodes.setdefault(p, len(inodes)))):
             h.guard_cgroup("/system.slice/arx-gate-relay.service")
         self.assertEqual(len(self.k.m[self.FILES]), len(gaterelay.CG_FILES) + len(gaterelay.CG_PARENT_FILES))
         h.unguard_cgroup()

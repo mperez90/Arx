@@ -827,6 +827,13 @@ def check_host(c: dict) -> dict:
                 fixes.append(tr("Arx retries every hour; send this line to support if it keeps failing"))
     cgroup2 = os.path.exists(CGROUP2_MARK)
     parts.append(tr("cgroup v2") if cgroup2 else tr("cgroup v1 (per-service rules need v2)"))
+    try:   # rev-cgvista2 (3): dentro de un contenedor, la vista de los cgroups de Arx no aplica (informativo)
+        from arx.modules import selfprotect as _sp
+        if _sp.cg_kind() == "ns":
+            parts.append(tr("in a cgroup namespace (a container): Arx's own cgroup view does not apply"))
+    except Exception as _err:  # noqa: BLE001
+        from arx.modules import vitals as _vitals
+        _vitals.swallowed("doctor.cg_kind", _err)
     if not cgroup2:
         statuses.append(WARN)
         fixes.append(tr("boot with systemd.unified_cgroup_hierarchy=1"))

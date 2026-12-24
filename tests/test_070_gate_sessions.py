@@ -6,6 +6,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -15,7 +16,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import gate, gate_cli, guard, intrusion  # noqa: E402
+from arx.modules import gate, gate_cli, guard, intrusion, selfprotect  # noqa: E402
 
 SESSION = "0::/user.slice/user-{uid}.slice/session-3.scope\n"
 ZONE = {"kind": "tmpfs", "name": "/tmp", "dev": 77}
@@ -138,6 +139,18 @@ class Cli(Base):
         self.assertFalse(gate_cli._covered(("uid:1002", "/tmp/*/build"), s))
 
 
+def _slices(*names):
+    """Un _cg_view cuyo árbol tiene esas carpetas en user.slice."""
+    class Root:
+        def listdir(self, rel):
+            return [(n, True) for n in names]
+
+    @contextlib.contextmanager
+    def view(root, write=False):
+        yield Root(), "user.slice", True
+    return view
+
+
 class GuardAdmins(Base):
     def setUp(self):
         super().setUp()
@@ -154,8 +167,8 @@ class GuardAdmins(Base):
         users = {"root": 0, "ana": 1000}
         with mock.patch("arx.modules.response._admin_accounts", lambda: {"root", "ana"}), \
                 mock.patch.object(pwd, "getpwnam", lambda n: mock.Mock(pw_uid=users[n])), \
-                mock.patch.object(guard.os, "listdir", lambda p: ["user-1000.slice", "user-5001.slice",
-                                                                  "user-5002.slice"]), \
+                mock.patch.object(selfprotect, "_cg_view", _slices("user-1000.slice", "user-5001.slice",
+                                                                   "user-5002.slice")), \
                 mock.patch.object(guard, "_is_admin_uid", lambda uid: uid == 5001) as _:
             self.assertTrue(guard._gate_admins(cfg, now=0.0))
         self.assertEqual(gate.read_admins(), {0, 1000, 5001})

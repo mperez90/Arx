@@ -1094,6 +1094,12 @@ class TheSlicesAbove(_Env):
         os.makedirs(os.path.join(self.d, "proc"))
         with open(os.path.join(self.d, "proc", "cgroup"), "w") as f:
             f.write("0::/arx.slice/arx-gate.service\n")
+        from arx import cgroupfs
+        r = cgroupfs.Root(root, magic=None)          # la raíz abierta del árbol, cuando la prueba lo hace el de verdad
+        self.addCleanup(r.close)
+        p = mock.patch.object(selfprotect, "_cg_root", lambda: r)
+        p.start()
+        self.addCleanup(p.stop)
         return root, sl, unit
 
     def events(self, d, high, mx=0):

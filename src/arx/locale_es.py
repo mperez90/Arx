@@ -10279,6 +10279,22 @@ ES = {
     "/sys/fs/cgroup":
         "algo montado encima del árbol de cgroups, o falta el directorio de una unidad de Arx en marcha. Mira:  "
         "findmnt -R /sys/fs/cgroup",
+    "Arx's gate does not see the cgroup of {what} in the cgroup tree: it cannot protect it in the kernel":
+        "el gate de Arx no ve el cgroup de {what} en el árbol de cgroups: no puede protegerlo en el núcleo",
+    "the gate reads its own cgroup and the guardian's from the root of cgroup2, and they are running. Something mounted "
+    "over the tree or a changed tree. Look at:  findmnt -R /sys/fs/cgroup":
+        "el gate lee su propio cgroup y el del guardián desde la raíz de cgroup2, y están en marcha. Algo montado encima "
+        "del árbol, o un árbol cambiado. Mira:  findmnt -R /sys/fs/cgroup",
+    "Arx's gate runs in a cgroup namespace of its own: it does not see the cgroup tree of the system nor protect "
+    "Arx's cgroups in it":
+        "el gate de Arx corre en un espacio de cgroups propio: no ve el árbol de cgroups del sistema ni protege en él "
+        "los cgroups de Arx",
+    "its unit does not ask for it; a drop-in can (ProtectControlGroups=private, PrivatePIDs=). Look at:  systemctl cat "
+    "arx-gate":
+        "su unidad no lo pide; un drop-in puede (ProtectControlGroups=private, PrivatePIDs=). Mira:  systemctl cat "
+        "arx-gate",
+    "in a cgroup namespace (a container): Arx's own cgroup view does not apply":
+        "en un espacio de cgroups (un contenedor): la vista de los cgroups de Arx no aplica",
     "nothing guards them in the kernel now":
         "el núcleo no los guarda ahora",
     "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "
@@ -11765,6 +11781,40 @@ ES = {
         'borrar la configuración, las cuentas, el estado y el contador del TPM de Arx (con el permiso de  arx authorize-upgrade --remove ), antes de quitar el paquete',
     'All of them get in again with their codes when you come back to this version.':
         'Todas vuelven a entrar con sus códigos cuando vuelvas a esta versión.',
+    "the system's cgroup2 options changed ({found} instead of {was}): Arx's guardian put them back":
+        "las opciones de cgroup2 de todo el sistema cambiaron ({found} en vez de {was}): el guardián de Arx las repuso",
+    "the system's cgroup2 options changed ({found} instead of {was}) and Arx's guardian could not put them back: {err}":
+        "las opciones de cgroup2 de todo el sistema cambiaron ({found} en vez de {was}) y el guardián de Arx no pudo "
+        "reponerlas: {err}",
+    "those options are the whole system's (nsdelegate, memory_recursiveprot…); mounting cgroup2 again changes them. "
+    "Look at:  findmnt -no OPTIONS /sys/fs/cgroup":
+        "esas opciones son de todo el sistema (nsdelegate, memory_recursiveprot…); montar cgroup2 otra vez las cambia. "
+        "Mira:  findmnt -no OPTIONS /sys/fs/cgroup",
+    "of systemd (PID 1)":
+        "de systemd (PID 1)",
+    "of Arx's gate":
+        "del gate de Arx",
+    "of Arx's guardian":
+        "del guardián de Arx",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, became read-only: Arx made it writable again":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, pasó a solo lectura: Arx lo volvió a dejar "
+        "de escritura",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, became read-only and Arx could not make it writable "
+    "again: {err}":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, pasó a solo lectura y Arx no pudo volver a "
+        "dejarlo de escritura: {err}",
+    "systemd manages the services' cgroups through it, and Arx contains through it. Look at:  findmnt -t cgroup2 -o "
+    "TARGET,OPTIONS -N {pid}":
+        "por ahí lleva systemd los cgroups de los servicios, y por ahí contiene Arx. Mira:  findmnt -t cgroup2 -o "
+        "TARGET,OPTIONS -N {pid}",
+    "the cgroup tree at {mount}, in the mount namespace {whom}, was unmounted: systemd and Arx lose the services' "
+    "cgroups there until it is back":
+        "el árbol de cgroups en {mount}, en el espacio de montajes {whom}, se desmontó: systemd y Arx pierden ahí los "
+        "cgroups de los servicios hasta que vuelva",
+    "nothing legitimate unmounts it while the system runs; restarting the server mounts it again. Look at:  findmnt -t "
+    "cgroup2 -o TARGET,OPTIONS -N {pid}":
+        "nada legítimo lo desmonta con el sistema en marcha; reiniciar el servidor lo vuelve a montar. Mira:  findmnt -t "
+        "cgroup2 -o TARGET,OPTIONS -N {pid}",
     "the set that guards Arx's secrets in the kernel has room for {n} files and one of Arx's signing keys did not fit: "
     "it stays out of it until the next reboot":
         "el conjunto que guarda en el núcleo los secretos de Arx tiene sitio para {n} ficheros y una de las llaves con "

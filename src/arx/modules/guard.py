@@ -1534,12 +1534,14 @@ def _gate_admins_compute(now: float | None = None) -> bool:
             except KeyError:
                 continue
         st.update(base=base, at=now, sig=sig, seen={})
+    from arx.modules import selfprotect
     active = set()
     try:
-        for entry in os.listdir("/sys/fs/cgroup/user.slice"):
-            m = re.fullmatch(r"user-(\d+)\.slice", entry)
-            if m:
-                active.add(int(m.group(1)))
+        with selfprotect._cg_view(f"{selfprotect.CGROUP_ROOT}/user.slice") as (r, base, _real):
+            for entry, _isdir in (r.listdir(base) if r is not None else []):
+                m = re.fullmatch(r"user-(\d+)\.slice", entry)
+                if m:
+                    active.add(int(m.group(1)))
     except OSError:
         pass
     for uid in active - st["base"] - {0}:
@@ -1551,6 +1553,16 @@ def _gate_admins_compute(now: float | None = None) -> bool:
 
 
 _protect_cfg: list = [None]   # la configuración con la que arrancó el guardián (B4: cambiarla en disco no lo desarma)
+
+
+def _own_cgroup_mount() -> str | None:
+    """rev-cgvista3 (3b): la contención escribe en los cgroups por un montaje propio de escritura, sin colgar: lo que le
+    pase al de /sys/fs/cgroup en el espacio de montajes del guardián no la deja sin poder escribir. Sin él, la ruta."""
+    from arx import cgroupfs
+    own = cgroupfs.writable_root()
+    if own:
+        response.use_cgroup_root(own)
+    return own
 
 
 def _selfprotect_keep() -> list[dict]:
@@ -3270,6 +3282,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # exención; y el gate, si está, ya conoce a este guardián antes de lo que solo Arx puede hacer
         _quietly(lambda: _own_sockets(first=True), None)
         _quietly(selfnet.mark_own_sockets, False)
+        _quietly(_own_cgroup_mount, None)
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado

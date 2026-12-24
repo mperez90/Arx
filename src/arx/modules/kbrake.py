@@ -236,12 +236,13 @@ def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_
 
 
 def _cg_has_procs(path: str | None) -> bool:
-    """¿Le quedan procesos a ese cgroup? Sin ruta conocida, se da por vivo (lo suelta su lanzador o una persona)."""
+    """¿Le quedan procesos a ese cgroup? Sin ruta conocida, se da por vivo (lo suelta su lanzador o una persona). Desde
+    la raíz abierta del árbol (selfprotect._cg_text): lo decide el gate."""
+    from arx.modules import selfprotect
     if not path:
         return True
     try:
-        with open(os.path.join(b.CGROUP_ROOT, path.strip("/"), "cgroup.procs"), encoding="ascii", newline="\n") as f:
-            return bool(f.read(16).strip())
+        return bool(selfprotect._cg_text(os.path.join(b.CGROUP_ROOT, path.strip("/"), "cgroup.procs"), 16).strip())
     except OSError:
         return False
 

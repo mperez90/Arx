@@ -651,13 +651,13 @@ def _decide_session(path: str, pid: int, zone: dict, policy: Policy, w: dict, di
 def user_cgroups(uids, root: str | None = None) -> dict[int, str]:
     """{id del cgroup: «user-UID.slice»} de las cuentas dadas que tienen sesión ahora (el programa del núcleo mira ese
     ancestro, nivel 2: todas sus sesiones y lo que lancen van con él)."""
-    from arx.modules import bpflsm
+    from arx.modules import bpflsm, selfprotect
     base = os.path.join(root or bpflsm.CGROUP_ROOT, "user.slice")
     out: dict[int, str] = {}
     for uid in sorted(uids):
         name = f"user-{int(uid)}.slice"
         try:
-            out[os.stat(os.path.join(base, name)).st_ino] = name
+            out[selfprotect._cg_stat(os.path.join(base, name)).st_ino] = name
         except OSError:
             continue
     return out
@@ -1351,14 +1351,18 @@ class Gate:
     def _kernel_users(self) -> set[int]:
         """B2: las cuentas sin administración con sesión, cuyo exec desde un tmpfs decide el núcleo. Sin la lista de
         quien administra, ninguna; las que tienen permisos propios (`arx gate allow --user`), fanotify (sabe de rutas)."""
-        from arx.modules import bpflsm
+        from arx.modules import bpflsm, selfprotect
         admins = self.policy.admins
         if admins is None:
             return set()
         own = {int(a["uid"]) for a in self.policy.allow if a.get("uid") is not None}
         out = set()
         try:
-            for name in os.listdir(os.path.join(bpflsm.CGROUP_ROOT, "user.slice")):
+            with selfprotect._cg_view(os.path.join(bpflsm.CGROUP_ROOT, "user.slice")) as (r, base, _real):
+                if r is None:
+                    return set()
+                names = [n for n, _isdir in r.listdir(base)]
+            for name in names:
                 m = re.fullmatch(r"user-(\d+)\.slice", name)
                 if m and int(m.group(1)) not in admins | own | {0}:
                     out.add(int(m.group(1)))
@@ -2445,14 +2449,14 @@ def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[in
     el programa (UNIT_LEVELS: x.slice/x.service y x.slice/y.slice/x.service): mira ese ancestro, así que lo de dentro de
     cada unidad (sus subgrupos, delegados o no) va con ella. Uno más hondo lo decide fanotify. Nunca los de Arx ni los que
     tienen permisos propios (`skip`, por nombre o por ruta: esos los decide fanotify, que sabe de rutas)."""
-    from arx.modules import bpflsm
+    from arx.modules import bpflsm, selfprotect
     base = root or bpflsm.CGROUP_ROOT
     out: dict[int, str] = {}
     for path, unit in unitpath.running(base, bpflsm.UNIT_LEVELS):
         if _OWN_UNIT_RE.match(unit) or skip and (unit in skip or path in skip):
             continue
         try:
-            out[os.stat(os.path.join(base, path)).st_ino] = unit
+            out[selfprotect._cg_stat(os.path.join(base, path)).st_ino] = unit
         except OSError:   # terminó entre medias
             continue
         if len(out) >= bpflsm.MAX_PROTECT:
@@ -3065,8 +3069,10 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
                     proc: str = "/proc/self", files=None) -> list[str]:
     """Los topes del cgroup de este proceso y su puntuación para el OOM, como los declara su unidad (los del gate, si no
     se dicen otros; None: sin tope): lo que esté por debajo (un set-property, un drop-in) se vuelve a escribir. Lo que
-    repuso: ["memory.high=8388608", "oom_score_adj=500"…]. Con `files` (el gate: su LimitFiles), de ahí y no de la
+    repuso: ["memory.high=8388608", "oom_score_adj=500"…]. Con `files` (el gate: su LimitFiles), de ahí; si no (el
+    guardián), por la raíz abierta del árbol (selfprotect._cg_at, su copia de escritura si la tiene), nunca por la
     ruta."""
+    from arx.modules import selfprotect
     limits = GATE_LIMITS if limits is None else limits
     out = []
     rel = _own_cgroup_rel(proc)
@@ -3074,7 +3080,8 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
         def opened(name: str, flags: int) -> int:
             if files is not None:
                 return files.open(rel, name, flags)
-            return os.open(os.path.join(cgroup_root, rel, name), flags | os.O_CLOEXEC)
+            with selfprotect._cg_at(os.path.join(cgroup_root, rel, name), write=True) as (r, at):
+                return r.open(at, flags)
 
         for name, want in limits.items():
             try:
@@ -3139,7 +3146,8 @@ class HeldSliceLimits:
         for d in selfprotect._slices_above(root)[:1]:   # el de Arx; encima, la raíz
             for name in self.NAMES:
                 try:
-                    self.fds[(os.path.basename(d), name)] = os.open(os.path.join(d, name), os.O_RDWR | os.O_CLOEXEC)
+                    with selfprotect._cg_at(os.path.join(d, name), write=True) as (r, rel):
+                        self.fds[(os.path.basename(d), name)] = r.open(rel, os.O_RDWR)
                 except OSError:
                     continue
 
@@ -3241,11 +3249,11 @@ def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self")
     if not rel:
         return None
     total, seen, parts = 0, False, [p for p in rel.strip("/").split("/") if p]
+    from arx.modules import selfprotect
     for i in range(len(parts), 0, -1):
         try:
-            with open(os.path.join(cgroup_root, *parts[:i], "memory.events"), encoding="ascii", errors="replace",
-                      newline="\n") as f:
-                ev = dict(line.split(None, 1) for line in f if " " in line)
+            text = selfprotect._cg_text(os.path.join(cgroup_root, *parts[:i], "memory.events"))
+            ev = dict(line.split(None, 1) for line in textlines(text) if " " in line)
             total += int(ev.get("high", 0)) + int(ev.get("max", 0))
             seen = True
         except (OSError, ValueError):
@@ -3358,16 +3366,17 @@ def keeps_verifier() -> bool:
 
 def _cgroup_names(root: str | None = None) -> dict[int, str]:
     """{id del cgroup: unidad o «user-N.slice»} de lo que corre ahora (servicios y sesiones de usuario)."""
-    from arx.modules import bpflsm
+    from arx.modules import bpflsm, selfprotect
     out = dict(service_cgroups(root=root))
-    base = os.path.join(root or bpflsm.CGROUP_ROOT, "user.slice")
-    try:
-        for name in os.listdir(base):
+    with selfprotect._cg_view(os.path.join(root or bpflsm.CGROUP_ROOT, "user.slice")) as (r, base, _real):
+        try:
+            names = [n for n, _isdir in r.listdir(base)] if r is not None else []
+        except OSError:
+            names = []
+        for name in names:
             if re.fullmatch(r"user-\d+\.slice", name):
                 with contextlib.suppress(OSError):
-                    out[os.stat(os.path.join(base, name)).st_ino] = name
-    except OSError:
-        pass
+                    out[r.stat(selfprotect._rel(base, name)).st_ino] = name
     return out
 
 

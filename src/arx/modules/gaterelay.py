@@ -328,13 +328,13 @@ class Hold:
     def guard_cgroup(self, cgroup: str) -> None:
         """Los ficheros de su cgroup (y cgroup.kill/freeze del de encima) entre los del conjunto: solo el gate
         registrado los abre. `systemctl kill -s KILL`, congelarlo o ponerle límites van por ahí y no por task_kill."""
-        from arx.modules import bpflsm
-        base = os.path.join("/sys/fs/cgroup", cgroup.lstrip("/"))
+        from arx.modules import bpflsm, selfprotect
+        base = os.path.join(selfprotect.CGROUP_ROOT, cgroup.lstrip("/"))
         names = [os.path.join(base, n) for n in CG_FILES] + \
             [os.path.join(os.path.dirname(base), n) for n in CG_PARENT_FILES]
         for p in names:
             with contextlib.suppress(OSError):
-                st = os.stat(p)
+                st = selfprotect._cg_stat(p)      # desde la raíz abierta: un montaje encima no cambia cuáles son
                 key = bpflsm.file_key(bpflsm.kernel_dev(st.st_dev), st.st_ino)
                 bpflsm.map_update(self.files, key, struct.pack("<I", 1))
                 self.cg_keys.append(key)
