@@ -51,7 +51,7 @@ MAKERS = frozenset(("ip", "wg", "wg-quick", "wireguard-go", "boringtun", "boring
 _NUMBERED = re.compile(r"^(vnet|tap|veth|ppp|macvtap|fwln|fwpr)")     # las de las máquinas virtuales y los accesos: cuentan por su familia
 
 _lock = threading.Lock()
-_state: dict = {"now": None, "last": {}, "family": None}
+_state: dict = {"now": None, "last": {}, "family": None, "carriers": {}}
 
 
 # ── netlink ──────────────────────────────────────────────────────────────────
@@ -156,7 +156,8 @@ def peers(index: int) -> list[dict]:
 
 # ── lo que hay ───────────────────────────────────────────────────────────────
 def holders(names, proc: str = "/proc") -> dict[str, str]:
-    """{interfaz: programa} de quien tiene abierto cada `tun`: lo dice el fdinfo de su descriptor."""
+    """{interfaz: programa} de quien tiene abierto cada `tun`: lo dice el fdinfo de su descriptor. Y apunta en qué servicio o
+    contenedor corre (`carriers`)."""
     out: dict[str, str] = {}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
@@ -171,11 +172,25 @@ def holders(names, proc: str = "/proc") -> dict[str, str]:
                 if name in names and name not in out:
                     with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
                         out[name] = f.read(64).strip()
+                    _state["carriers"][name] = _service(proc, pid)
         except OSError:                              # se fue entre medias
             continue
         if len(out) == len(names):
             break
     return out
+
+
+def _service(proc: str, pid: str) -> str:
+    from arx.modules import imds, netcover
+    with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
+        path = f.read(4096).strip().rpartition("::")[2].strip("/")
+    return imds.principal({"uid": os.stat(f"{proc}/{pid}").st_uid, "via": "host"}, path, netcover.image_of)[0]
+
+
+def carriers() -> set[str]:
+    """Los servicios y contenedores que llevan ahora un túnel: con quién habla uno de ellos es con quién habla su túnel."""
+    here = {t["name"] for t in _state["now"] or ()}
+    return {who for name, who in _state["carriers"].items() if name in here and who.startswith(("unit:", "user-unit:", "image:", "pod:"))}
 
 
 def _look() -> list[dict]:

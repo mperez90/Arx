@@ -299,7 +299,8 @@ class Counted(Boxes):
             self.assertEqual(sensorcap._over_of("volumef"), {"image:web": 900})
         sensorcap._state.update(at=None, told={}, counters={}, who={})
         self.addCleanup(sensorcap._state.update, {"at": None, "told": {}, "counters": {}, "who": {}})
-        with mock.patch.object(sensorcap, "usual", lambda *a: False), mock.patch.object(egressbook, "save", lambda *a, **k: True):
+        with mock.patch.object(sensorcap, "usual", lambda *a: False), mock.patch.object(egressbook, "save", lambda *a, **k: True), \
+                mock.patch.object(egressbook, "settling", lambda *a: False):
             got = sensorcap.findings(False, now=NOW, counters={"cap_volumef": (0, 900)}, over=lambda name: {"image:web": 900}, force=True)
         self.assertEqual(got[0]["item"], "image:web")
 

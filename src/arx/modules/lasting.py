@@ -41,8 +41,8 @@ _state: dict = {"cands": []}
 
 
 def offer(cands: list[dict]) -> None:
-    """Lo que vieron `beacon` y `flowwatch` en su análisis: {who, label, user, uid, dest, ip, port, hours, slots, open_h, literal,
-    learns, knew, beats}. Lo recoge `judge` en el mismo barrido."""
+    """Lo que vieron `beacon`, `flowwatch` y `udpwatch` en su análisis: {who, label, user, uid, dest, ip, port, hours, slots, open_h,
+    literal, learns, knew, beats}; y `since`, si se empezó a mirar después que el resto. Lo recoge `judge` en el mismo barrido."""
     _state["cands"] += cands
 
 
@@ -106,6 +106,7 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
     known, accepted = beacon.Known(known or ()), beacon.Known(accepted or ())
     out, learn, inodes = [], [], {}
     for k, c in _merge(cands).items():
+        start = max(since or 0, c.get("since") or 0)
         first = egressbook.use(c["who"], c["dest"], c["port"], now)
         hours = egressbook.hours(k, c["hours"], now)
         passed = {w: persistence(hours, now, w) or ({"cov": 1.0, "beats": sum(hours.values()), "quarter": 1.0}
@@ -121,20 +122,20 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
             reasons.append("reputation")
         if c["dest"] != c["ip"] and dnswatch.dga_like(c["dest"]):
             reasons.append("generated")
-        fresh = first >= (since or 0) + NEW_SPAN_S and now - first < 4 * NEW_SPAN_S
-        if fresh and not c["learns"] and not c["who"].startswith("container:") and \
+        fresh = first >= start + NEW_SPAN_S and now - first < 4 * NEW_SPAN_S
+        if fresh and not c["learns"] and not c.get("mesh") and not c["who"].startswith(("container:", "network:")) and \
                 egressbook.newcomers(c["who"], now - NEW_SPAN_S) < MANY_NEW and egressbook.newcomers(c["who"], 0) < MANY_USED:
             reasons.append("new")
         got = passed[WINDOWS[-1]]
         clock = bool(beat) and beat["cv"] <= CLOCK_CV and reasons == ["new"]
         slowly = beat if beat and not got and not clock else None
         # lo que ya estaba cuando se empezó a apuntar no es de ahora
-        c["knew"] = bool(c.get("knew")) or first <= (since or 0) + 3600
+        c["knew"] = bool(c.get("knew")) or first <= start + 3600
         quiet = known.like(k) or accepted.like(k) or accepted.like(f"{c['who']}|{beacon.ANY}|{c['port']}") or c.get("beaconing")
         learning = c["learns"]
         if slowly:       # verlo lleva más que aprender: lo que empezó entonces es de entonces, y lo de su primera vuelta ya estaba
-            c["knew"] = c["knew"] or first <= (since or 0) + 1.5 * slowly["every"] * 3600
-            learning = learning or first < (since or 0) + NEW_SPAN_S
+            c["knew"] = c["knew"] or first <= start + 1.5 * slowly["every"] * 3600
+            learning = learning or first < start + NEW_SPAN_S
         named = not c.get("literal") or c["knew"]
         learns = learning and named and not {"reputation", "generated"} & set(reasons)
         verdict = "known" if quiet else "clock" if clock and not got else "short" if not (got or slowly) else \
@@ -152,18 +153,19 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
         why = {"bare": tr("an address nobody looked up by DNS"), "reputation": tr("an address with a bad reputation"),
                "generated": tr("a name that looks machine-generated"), "new": tr("a destination new for it")}
         shown = c["dest"] if c["dest"] == c["ip"] else f"{c['dest']} ({c['ip']})"
+        port = f"{c['port']}/udp" if c.get("udp") else c["port"]
         out.append({
             "sev": "med", "kind": "egress_lasting", "set": SET_KEY, "item": k,
             "detail": tr("{who} goes back to {dst}:{port} about every {h} h, {n} times in {d} days: {why}", who=c["label"], dst=shown,
-                         port=c["port"], h=f"{slowly['every']:g}", n=slowly["beats"], d=slowly["days"],
+                         port=port, h=f"{slowly['every']:g}", n=slowly["beats"], d=slowly["days"],
                          why="; ".join(why[r] for r in reasons)) if slowly else
             tr("{who} has been talking to {dst}:{port} at every hour of the last {h}: {why}", who=c["label"],
-               dst=shown, port=c["port"], h=f"{WINDOWS[-1]} h", why="; ".join(why[r] for r in reasons)),
+               dst=shown, port=port, h=f"{WINDOWS[-1]} h", why="; ".join(why[r] for r in reasons)),
             "why": tr("something that asks for orders a few times a day looks like this, and so does the check for updates of a "
                       "program. If it is yours: arx accept") if slowly else
             tr("something that keeps a channel open day and night, without a rhythm, is how a patient implant works; "
                "a new integration, a queue or a replica does it too. If it is yours: arx accept"),
-            "target": {"principal": c["who"], "label": c["label"], "shown": f"{c['dest']}:{c['port']}", "destination": c["dest"],
+            "target": {"principal": c["who"], "label": c["label"], "shown": f"{c['dest']}:{port}", "destination": c["dest"],
                        "port": c["port"], "reasons": reasons, "beats": (got or slowly)["beats"],
                        **({"every_h": slowly["every"], "days": slowly["days"]} if slowly else
                           {"coverage": got["cov"], "open_hours": round(c["open_h"], 1)}),

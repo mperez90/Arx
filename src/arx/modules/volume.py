@@ -342,9 +342,7 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
     who_is = {**_state["waiting"], **_fold(now, cgroup_path, eyes)}
     _state["waiting"] = {}
     ok, out, said = accepted_max(known), [], set()
-    since = egressbook.part("since")
-    for kind in NOTED:
-        since.setdefault(kind, {"at": round(now)})
+    young = {kind for kind in NOTED if egressbook.settling(kind, now)}
     table = egressbook.part("days")
     with egressbook._lock:
         # primero los destinos y luego la suma de cada actor: si ya se dijo un destino suyo, la suma no añade nada
@@ -355,8 +353,7 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
             total = day(e, now)
             learned = max(int(e.get("max") or 0), ok.get(pair, 0))
             learning = eyes.learns(w["path"]) if w["who"].startswith("unit:") else bool(eyes and eyes.learning)
-            if w["noted"]:   # una semana, que es lo que tarda en verse una copia semanal
-                learning = learning or now - float(since[w["noted"]].get("at") or 0) < SETTLED_S
+            learning = learning or w["noted"] in young
             marks = [f"{f}x{g}G" for f, g in GRID if total >= max(g * GB, f * learned)]
             whole = w["dest"] == ALL
             # la suma de un actor recién visto no tiene con qué compararse: de él hablan sus destinos

@@ -148,7 +148,12 @@ class Holders(unittest.TestCase):
                         f.write("pos:\t0\nflags:\t0104002\niff:\ttun0\n")
                 with open(f"{root}/{pid}/comm", "w", encoding="utf-8") as f:
                     f.write(comm + "\n")
+                with open(f"{root}/{pid}/cgroup", "w", encoding="utf-8") as f:
+                    f.write(f"0::/system.slice/{comm}.service\n")
+            self.addCleanup(tunnels._state.update, {"carriers": {}})
+            tunnels._state["carriers"] = {}
             self.assertEqual(tunnels.holders({"tun0", "tun1"}, root), {"tun0": "openvpn"})
+            self.assertEqual(tunnels._state["carriers"], {"tun0": "unit:openvpn.service"})
             self.assertEqual(tunnels.holders({"tun1"}, root), {})
 
 

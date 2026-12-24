@@ -11358,6 +11358,7 @@ ES = {
     ", in the container {name}": ", en el contenedor {name}",
     ", held by {program}": ", abierto por {program}",
     ", made by {unit}": ", creado por {unit}",
+    "UDP destinations": "destinos por UDP",
     "the containers of the network {name}": "los contenedores de la red {name}",
     "the tunnel {name}": "el túnel {name}",
     "what goes through it has no account behind it, and the machine at the other end decides where it goes. A VPN, a cluster network or a "

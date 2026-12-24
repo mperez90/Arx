@@ -9,7 +9,7 @@ reinicios de Arx:
   · `hours`: en qué horas de los dos últimos días habló (lo lee `lasting`);
   · `slots`: en qué medias horas de los diez últimos días, un bit por cada una (lo lee `lasting`);
   · `days`: lo enviado por hora en las últimas 24 y el día más alto (lo lee `volume`);
-  · `since`: cuándo se empezó a contar lo de los túneles y lo de los contenedores (lo lee `volume`);
+  · `since`: cuándo se empezó a contar cada cosa que otra versión no contaba (los túneles, los contenedores, el UDP);
   · `listed`: lo aprendido que ya se dio a revisar (lo lee `secondlook`);
   · `busy`: las conexiones de más que cada actor abría mientras se aprendía (lo lee `sensorcap`);
   · `measure`: lo que cada prueba nueva habría dicho con otros umbrales, y cuándo. Son las cifras para elegirlos con el
@@ -29,6 +29,7 @@ SLOTS_MAX, SLOTS_PER_WHO = 1024, 256
 DAYS_MAX = 1024
 BUSY_MAX, LISTED_MAX = 256, 4096
 MEASURE_MAX, MEASURE_KEEP_S = 256, 60 * 86400
+SETTLE_S = 7 * 86400
 USE_KEEP_S = 100 * 86400          # más de un trimestre: lo que se hace cada mes no vuelve a ser nuevo
 SAID_KEEP_S = 30 * 86400
 _lock = threading.RLock()
@@ -96,6 +97,19 @@ def _trim(table: dict, top: int, last) -> None:
 
 
 # ── desde cuándo ─────────────────────────────────────────────────────────────
+def began(kind: str, now: float) -> float:
+    """Cuándo empezó Arx a contar esa clase de cosas (la primera vez que se pregunta, ahora)."""
+    with _lock:
+        at = part("since").setdefault(kind, {"at": round(now)}).get("at")
+        return float(at) if _num(at) else 0.0
+
+
+def settling(kind: str, now: float) -> bool:
+    """¿Lleva menos de una semana contándola? Entonces lo que ve es lo de siempre. Una semana, que es lo que tarda en verse lo que
+    se hace cada semana."""
+    return 0 <= now - began(kind, now) < SETTLE_S
+
+
 def use(who: str, dest: str, port, now: float) -> float:
     """Ese actor habla ahora con ese destino: la primera vez que lo hizo."""
     with _lock:
