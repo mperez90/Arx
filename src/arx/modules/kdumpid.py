@@ -272,11 +272,12 @@ def ids_of(pkgs) -> dict[str, str]:
 
 
 def owners_of(paths) -> set[str]:
+    """Los paquetes de esas rutas. Refused si el gestor de paquetes no contesta: «de ninguno» no pediría nada."""
     from arx.modules import pkgdb, provenance
     try:
         return {p for p in pkgdb.owners(list(dict.fromkeys(paths))).values() if p}
     except provenance.NoAnswer:
-        return set()
+        raise Refused("late") from None
 
 
 def trust(ids: dict[str, str], accepted: dict[str, str]) -> tuple[list[str], list[str]]:
@@ -306,8 +307,12 @@ def edition() -> dict[str, str] | None:
     rpm = pkgdb.backend() == "rpm"
     if not rpm and pkgseal.dpkg_busy():
         return None
+    try:
+        pkgs = owners_of(p for p in loader_files() if os.path.exists(p))
+    except Refused:
+        return None
     out = {}
-    for pkg in owners_of(p for p in loader_files() if os.path.exists(p)):
+    for pkg in pkgs:
         got = [h.evr() for h in rpmtrust._headers(pkg)] if rpm else [(pkgseal._status_for(pkg) or {}).get("version")]
         out[pkg] = max(got, key=functools.cmp_to_key(pkgver.rpm_cmp), default=None) if rpm else got[0]
     return out if out and all(out.values()) else None
@@ -1112,7 +1117,13 @@ class Watch:
         """Avala el initramfs, la configuración y los paquetes de kdump que hay ahora."""
         conf, known = unproven(conf_files(None, True)), self.current_initrds()
         here = [p for p in (*loader_files(), "/bin/sh", f"/boot/vmlinuz-{os.uname().release}") if os.path.exists(p)]
-        self._seal(conf, known, how, pkgs=ids_of(owners_of(here) | self.refused_pkgs))
+        try:
+            pkgs = owners_of(here)
+        except Refused:
+            if how == "first":                  # otra vuelta: lo avalado la primera vez es para siempre
+                raise
+            pkgs = set()
+        self._seal(conf, known, how, pkgs=ids_of(pkgs | self.refused_pkgs))
         self.refused_pkgs = set()
         return sorted([*conf, *known.values()])
 

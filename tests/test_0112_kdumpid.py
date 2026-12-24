@@ -364,7 +364,10 @@ class Judged(Case):
                     self.dpkg.busy = self.w.waiting = None
                     self.dpkg.install(pkg, was, data=b"another manifest")    # dice ser la misma versión
                     self.refused("pending")
+                    self.dpkg.judge(pkg, "pending")
+                    self.refused("pending")
                     self.dpkg.judge(pkg, "signed", kind="tamper", md5=self.dpkg.now(pkg).split()[1])
+                    self.refused("unsigned", pkg)
                     self.w.waiting = None
                     for lvl in ("local", "mismatch"):
                         self.dpkg.install(pkg, "9", lvl)
@@ -374,8 +377,23 @@ class Judged(Case):
                     self.judge()
                     self.gate.window = None
                     self.dpkg.install(pkg, was, "signed")
+        with mock.patch.object(kd, "packaged", lambda paths: dict.fromkeys(paths, True)), \
+                mock.patch.object(kd, "kernel_intact", lambda *a: True):
+            from arx.modules import pkgdb, provenance
+            with mock.patch.object(pkgdb, "owners", side_effect=provenance.NoAnswer("x")):
+                self.gate.turn = True
+                self.refused("late")                                         # sin saber de quién es nada
         self.dpkg.valid = False                                              # un sello reescrito no dice nada
         self.refused("unsigned")
+
+    def test_accepting_while_the_package_system_does_not_answer(self):
+        with mock.patch.object(kd, "owners_of", side_effect=kd.Refused("late")), mock.patch.object(self.w, "_seal") as seal:
+            with self.assertRaises(kd.Refused):
+                self.w.accept("first")                       # otra vuelta: es la que queda
+            seal.assert_not_called()
+            self.w.refused_pkgs = {"kexec-tools"}
+            self.w.accept()
+        self.assertEqual(set(seal.call_args.kwargs["pkgs"]), {"kexec-tools"})
 
     def test_an_account_accepts_a_package_of_ones_own(self):
         self.dpkg.install("kexec-tools", "9", "local")
@@ -685,7 +703,10 @@ class Judged(Case):
         self.assertEqual((pid, ticks, kernel, initrd, window),
                          (30, 300, (self.kernel.stat().st_ino, 5), (self.initrd.stat().st_ino, 5), False))
         self.assertEqual((self.gate.dropped, self.gate.done), ([(30, 300)], 1))
+        self.assertEqual(exes, set(self.w.exes.values()))
         self.assertNotIn((30, 300), self.w.held)
+        plan = self.judge()                                                  # queda dicho qué cargó y con qué versiones
+        self.assertEqual((self.gate.mark, self.gate.box["eds"]), (plan["mark"], {kd.edition_id(plan["ed"]).hex(): plan["ed"]}))
 
     def test_what_did_not_load_does_not_spend_the_turn(self):
         self.patch(m, "crash_kernel", lambda: (False, True))
