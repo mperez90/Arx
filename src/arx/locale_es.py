@@ -10261,6 +10261,10 @@ ES = {
         "{n} de sus ficheros compilados (.pyc) son de otra versión de Python, y Arx no puede compararlos con su fuente",
     "Python packages in {dir} that say pip installed them, and Arx did not see it run: {names}":
         "paquetes de Python en {dir} que dicen que los instaló pip, y Arx no lo vio correr: {names}",
+    "Arx does not see here with which arguments each Python starts ({why}): only an installer run by its own name (pip, uv) counts as seen":
+        "Arx no ve aquí con qué argumentos arranca cada Python ({why}): solo cuenta como visto un instalador ejecutado por su nombre (pip, uv)",
+    "not loaded yet":
+        "aún sin cargar",
     "they match the list next to them (RECORD), but whoever puts files there can write that list too. Python programs of this "
     "server load from there, also the ones of root. If it was you, accept it (arx accept)":
         "casan con la lista que tienen al lado (RECORD), pero quien ponga ficheros ahí también puede escribir esa lista. De "

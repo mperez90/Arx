@@ -227,6 +227,10 @@ def or_reg(dst, src):
     return insn(0x4F, dst, src)
 
 
+def sub_reg(dst, src):
+    return insn(0x1F, dst, src)
+
+
 def lsh_reg(dst, src):
     return insn(0x6F, dst, src)
 

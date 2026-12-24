@@ -409,6 +409,9 @@ def _tell(d: str, files: list, known: set[str], dirs: list[str], runs: list, sin
                 why = tr("they match the list next to them (RECORD), but whoever puts files there can write that list too. "
                          "Python programs of this server load from there, also the ones of root. If it was you, accept it "
                          "(arx accept)")
+                if blind := piprun.blind():
+                    why += "  · " + tr("Arx does not see here with which arguments each Python starts ({why}): only an installer "
+                                       "run by its own name (pip, uv) counts as seen", why=blind)
             out.append(_finding("med" if sure else "high", f"pip|{d}|" + ",".join(items[n] for n in some), detail,
                                 why + _uncompared(sum(len(dists[n]["other"]) for n in some)),
                                 [f"{d}/{n.replace('==', '-')}.dist-info" for n in some]))
@@ -660,6 +663,7 @@ def sweep(base: dict, sets: dict) -> list[dict]:
 
 def _go(sets: dict, learning: bool, maturing: bool) -> None:
     began, half = time.monotonic(), False
+    piprun.start()
     if len(_told) > FILES_MAX:
         _told.clear()
     try:

@@ -280,13 +280,13 @@ class WhoWasIt(unittest.TestCase):
             got = secretreads.look(seen.record(100), seen.scripts)
         self.assertEqual((got.get("gone"), got.get("exe")), (True, None))
 
-    def exec_(self, line, script, head, flags=0, exe=PY, name=None, **k):
+    def exec_(self, line, script, head, flags=0, exe=PY, name=None, comm=None, **k):
         """Un proceso con esa línea de órdenes, del que el núcleo apuntó en su exec ese guion (con esa primera línea)."""
         seen = Processes(self, {100: (1000, exe, line)})
         seen.first[script] = head
         seen.scripts.name = lambda said: name or script
         said = {"key": key(script), "gen": 0, "flags": flags, "at": 0}
-        return secretreads.look(seen.record(100, script=said, comm=os.path.basename(script)[:15], **k), seen.scripts)
+        return secretreads.look(seen.record(100, script=said, comm=comm or os.path.basename(script)[:15], **k), seen.scripts)
 
     def test_the_script_is_the_one_of_its_exec(self):
         """Lo que diga su línea de órdenes no cambia cuál es; lo que se le dio, con otra línea que la suya, no se sabe."""
@@ -320,8 +320,8 @@ class WhoWasIt(unittest.TestCase):
 
     def test_what_a_script_became(self):
         """El `exec java -jar …` de una shell: el programa es java, y quien lo lanzó, el guion que ya no está."""
-        got = self.exec_("java -jar /srv/copia.jar", "/srv/copia.sh", [BASH], execscript.VIA, exe=JAVA)
-        self.assertEqual((got["exe"], got["jars"]), (JAVA, ["/srv/copia.jar"]))
+        got = self.exec_("java -jar /srv/copia.jar", "/srv/copia.sh", [BASH], execscript.VIA, exe=JAVA, comm="java")
+        self.assertEqual((got["exe"], got["script"]), (JAVA, "/srv/copia.jar"))
         by = got["by"]
         self.assertEqual((by["script"], by["lang"], by["via"], by["told"]["same"], by["env"]),
                          ("/srv/copia.sh", "sh", True, True, {}))

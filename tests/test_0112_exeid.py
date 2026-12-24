@@ -121,6 +121,14 @@ class WhatAProcessRuns(_Procs):
                 self.run_(self.file(f"c{n}/prog"))
         self.assertEqual(len(exeid._sums), 2)
 
+    def test_one_that_was_just_written_is_read_again(self):
+        copy = self.file("copia/prog")
+        os.utime(copy, (T0 + 1, T0 + 1))
+        for times in (1, 2):
+            self.hashed.clear()
+            self.assertEqual(self.run_(copy), exeid.COPY)
+            self.assertIn("/proc/7/exe", self.hashed, times)
+
     def test_another_content(self):
         for name, text in (("a", "y" * 100), ("b", "x" * 99)):
             self.hashed.clear()

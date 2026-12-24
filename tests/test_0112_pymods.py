@@ -17,7 +17,7 @@ os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
-from arx.modules import baseline, fsworker, pkgdb, pkgtx, provenance, pycache, pymods, response  # noqa: E402
+from arx.modules import baseline, fsworker, pkgdb, pkgtx, piprun, provenance, pycache, pymods, response  # noqa: E402
 from arx.modules.response import policy  # noqa: E402
 
 
@@ -37,7 +37,7 @@ class _Host(unittest.TestCase):
         self.put(self.std + "/json/__init__.py", self.std + "/os.py", pkg="libpython")
         self.put(self.dist + "/apt/__init__.py", self.dist + "/six.py", pkg="python3-apt")
         state = tempfile.mkdtemp(dir=self.root)
-        self.now, self.runs = [None], []
+        self.now, self.runs, self.n = [None], [], 0
         for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": state, "ARX_LOG_DIR": state}),
                   mock.patch.object(fsworker, "INPROC", True),
                   mock.patch.object(pymods, "QUIET_S", 0.0),
@@ -169,6 +169,23 @@ class WhatChanges(_Host):
         self.put(self.dist + "/six.py")                            # como estaba
         self.touched.clear()
         self.assertEqual(self.look(), [])
+
+    def test_the_file_of_a_package_that_pip_wrote_over(self):
+        self.sealed()
+        self.touched.add(self.dist + "/six.py")
+        self.install("six", "2", d=self.dist, **{"six.py": "v = 2\n"})
+        got = self.look()
+        self.assertEqual([f["sev"] for f in got], ["high"])
+        self.assertIn("De un paquete, y no como lo instaló: " + self.dist + "/six.py", got[0]["why"])
+
+    def test_what_was_accepted_is_not_kept_open(self):
+        self.sealed()
+        with mock.patch.object(pymods, "SUMS_MAX", 0):             # sin sitio para recordar su contenido
+            self.put(self.pip + "/mio.py")
+            self.accept(pymods.SET, self.look()[0]["item"])
+            os.utime(self.pip + "/mio.py")
+            self.look()
+            self.assertEqual(pymods._state["open"], [])
 
     def test_a_package_that_is_updated_says_nothing(self):
         self.sealed()
@@ -315,6 +332,38 @@ class WhatPipInstalls(_Host):
         self.install("jinja2", "3.1")
         self.assertEqual([(f["sev"], ": click 8.1, jinja2 3.1" in f["detail"]) for f in self.look()], [("med", True)])
 
+    def test_with_which_arguments_a_python_started(self):
+        """Los que dio el núcleo en su exec; ni lo que diga /proc después, ni lo que no se vio, cuentan."""
+        self.sealed()
+        exe = self.root + "/python3.13"
+        self.put(exe, pkg="python3")
+        for given, sev in (((time.time(), ["-c", "pass"]), "high"), (None, "high"),
+                           ((time.time(), ["-m", "pip", "install", "x"]), "med")):
+            with self.subTest(given):
+                piprun.reset()
+                self.later()
+                with mock.patch.object(piprun, "_given", lambda pid, path, given=given: given if path == exe else None):
+                    piprun.note(os.getpid(), exe)
+                    piprun.on_exec(os.getpid())
+                    ran = RUNS()
+                self.assertEqual(len(ran), int(sev == "med"))
+                self.runs += ran
+                name = f"paq{self.n}"
+                self.n += 1
+                self.install(name, "1", seen=False)
+                self.assertEqual({f["sev"] for f in self.look() if name in f["detail"]}, {sev})
+        with open(piprun.__file__, encoding="utf-8", newline="\n") as f:
+            self.assertNotIn("cmdline", f.read())
+
+    def test_it_says_when_it_does_not_see_them(self):
+        self.sealed()
+        self.install("flask", "3.0", seen=False)
+        with mock.patch.object(piprun, "blind", lambda: "EPERM"):
+            self.assertIn("no ve aquí con qué argumentos arranca cada Python (EPERM)", self.look()[0]["why"])
+        self.install("click", "8", seen=False)
+        with mock.patch.object(piprun, "blind", lambda: None):
+            self.assertNotIn("con qué argumentos", self.look()[-1]["why"])
+
     def test_when_it_ran(self):
         for at, sev in ((-5, "med"), (-1700, "med"), (-2000, "high"), (30, "high")):
             with self.subTest(at):
@@ -414,6 +463,12 @@ class WhatPipInstalls(_Host):
             sums = {}
             self.assertIs(pymods._learn(self.pip, fsworker.tree(self.pip), sums, began, "", time.monotonic() + 60), True)
             self.assertEqual(rec in sums, there)
+        self.put(self.pip + "/mio.py", self.pip + "/otro.py")
+        tree, sums = fsworker.tree(self.pip), {}
+        time.sleep(0.02)
+        self.put(self.pip + "/mio.py", code="x = 2\n")             # cambió después de darse por normal
+        pymods._learn(self.pip, tree, sums, time.time(), "", time.monotonic() + 60)
+        self.assertEqual([p for p in sums if p.endswith(".py")], [self.pip + "/otro.py"])
 
     def test_what_changes_while_it_is_read(self):
         self.sealed()
@@ -808,7 +863,7 @@ def pycache_of(source):
     return importlib.util.cache_from_source(source)
 
 
-REAL_INTERPRETERS, REAL_PLACES = pymods.interpreters, pymods.places
+REAL_INTERPRETERS, REAL_PLACES, RUNS = pymods.interpreters, pymods.places, piprun.runs
 
 if __name__ == "__main__":
     unittest.main()

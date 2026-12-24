@@ -205,6 +205,18 @@ class WhatTheKernelNotes(unittest.TestCase):
         self.m.free(33)
         self.assertEqual(self.m.tables["scripts"], before)
 
+    def test_a_thread_of_the_same_instant_does_not_take_it_away(self):
+        """Lo sembrado lleva el nacimiento en ticks de /proc: un hilo puede haber empezado en el mismo."""
+        tick = 1_000_000_000 // os.sysconf("SC_CLK_TCK")
+        self.m.born(10, start=5 * tick)
+        self.m.tables["scripts"][struct.pack("<I", 10)] = \
+            struct.pack("<Q", kshield.TICKS | 5) + key(7) + struct.pack("<IIQ", 5, execscript.SEED, 9)
+        self.m.born(33, tgid=10, start=5 * tick + 1)
+        self.m.free(33)
+        self.assertEqual(self.m.of(10), (7, execscript.SEED))
+        self.m.free(10)
+        self.assertIsNone(self.m.of(10))
+
     def test_a_number_used_again_inherits_nothing(self):
         self.m.exec(10, script=7)
         self.m.born(10, start=77_000)                      # otro proceso con el mismo número
