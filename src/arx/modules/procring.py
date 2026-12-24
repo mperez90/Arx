@@ -176,27 +176,33 @@ def _note_name(pid: int, ppid: int, start: int, now: float) -> None:
         uid = os.stat(f"/proc/{pid}").st_uid
     except OSError:
         uid = None
+    try:   # el fichero que corre, por su inodo
+        st = os.stat(f"/proc/{pid}/exe")
+        ident = [st.st_dev, st.st_ino]
+    except OSError:
+        ident = None
     with _lock:
         if len(_names) >= NAMES_MAX:
             for old in [p for p, rows in _names.items() if rows and now - rows[-1][4] > NAMES_TTL_S][:NAMES_MAX // 4] \
                     or list(_names)[:NAMES_MAX // 4]:
                 _names.pop(old, None)
         rows = [r for r in _names.get(pid, []) if now - r[4] <= NAMES_TTL_S and r[0] != start][-3:]
-        rows.append([start, exe, uid, ppid, now, None])
+        rows.append([start, exe, uid, ppid, now, None, ident])
         _names[pid] = rows
 
 
 def name_of(pid: int, at: float | None = None) -> dict | None:
-    """{exe, uid, ppid, start, gone} del proceso que tenía ese número en `at`, aunque ya haya salido: lo que se vio en su
+    """{exe, uid, ppid, start, gone, exe_id} del proceso que tenía ese número en `at`, aunque ya haya salido: lo que se vio en su
     exec, como mucho NAMES_TTL_S atrás. Sin `at`, el último que lo tuvo (vivo, o salido hace menos de NAMES_TTL_S).
     None si no se vio."""
     now = time.time()
     with _lock:
-        for start, exe, uid, ppid, born, gone in reversed(_names.get(pid, [])):
+        for start, exe, uid, ppid, born, gone, ident in reversed(_names.get(pid, [])):
             if now - born > NAMES_TTL_S and (gone is None or now - gone > NAMES_TTL_S):
                 continue
             if at is None or (born - SLACK_S <= at and (gone is None or at <= gone + SLACK_S)):
-                return {"exe": exe, "uid": uid, "ppid": ppid, "start": start, "gone": gone is not None}
+                return {"exe": exe, "uid": uid, "ppid": ppid, "start": start, "gone": gone is not None,
+                        **({"exe_id": ident} if ident else {})}
             if at is not None:
                 continue
     return None

@@ -403,6 +403,11 @@ def _proc(pid: int) -> dict:
         out["exe"] = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         pass
+    try:   # el fichero que corre, por su inodo (la ruta puede ser la de otro espacio de montajes)
+        st = os.stat(f"/proc/{pid}/exe")
+        out["exe_id"] = [st.st_dev, st.st_ino]
+    except OSError:
+        pass
     raw = _read(f"/proc/{pid}/stat", 4096)
     try:
         fields = raw.rsplit(")", 1)[1].split()
@@ -987,6 +992,14 @@ class Deletes:
             return key, set(st[4])
         return None
 
+    def first_at(self, key: str) -> float | None:
+        """Cuándo (en el reloj de `now`) empezó lo que cuenta la ventana de esa clave: su primer cubo. None si nada."""
+        q = self.by.get(key)
+        if q:
+            return q[0][5] if len(q[0]) > 5 else q[0][0] * DELETE_BUCKET_S
+        st = self.slow.get(key)
+        return st[0] if st else None
+
     def slow_net(self, key: str) -> int:
         st = self.slow.get(key)
         return int(st[1] - min(st[2], st[3])) if st else 0
@@ -1004,7 +1017,7 @@ class Deletes:
             self.by.move_to_end(key)
         slot = int(t // DELETE_BUCKET_S)
         if not q or q[-1][0] != slot:
-            q.append([slot, 0, 0, 0, set()])
+            q.append([slot, 0, 0, 0, set(), t])   # t: el primer evento del cubo (first_at)
             while q and (slot - q[0][0]) * DELETE_BUCKET_S >= DELETE_WINDOW_S:
                 x = q.popleft()
                 tot = self._tot[key]
@@ -1238,13 +1251,19 @@ def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None =
 
 # FP (podman sin root): el almacén de capas del motor de contenedores sin root, por quién lo borra y por lo que es
 CONTAINER_ENGINES = ("podman", "buildah")
-STORE_MARKS = ("storage.lock", "overlay-layers", "vfs-layers", "overlay-images", "vfs-images")
+# las carpetas internas de containers/storage (no los volúmenes: son datos de la persona) y la marca de que lo es
+STORE_INNER = ("overlay", "overlay-layers", "overlay-images", "overlay-containers", "vfs", "vfs-layers", "vfs-images",
+               "vfs-containers", "libpod")
+STORE_FORM = ("overlay-layers/layers.json", "vfs-layers/layers.json")
 
 
-def _engine_stores(uid: int) -> list[str]:
-    """Dónde guarda sus contenedores y sus capas el motor sin root de esa cuenta (containers/storage): el directorio de
-    datos (~/.local/share/containers, con su caché) y el graphroot que diga su storage.conf, si son suyos y tienen la
-    forma de ese almacén (su storage.lock o sus capas). [] si no hay ninguno."""
+SUBUID = "/etc/subuid"
+
+
+def _engine_inner(uid: int) -> list[str]:
+    """Las carpetas internas del almacén del motor sin root de esa cuenta: las de containers/storage en su sitio de
+    siempre (~/.local/share/containers/storage) y su caché, si son suyas y el almacén tiene su forma (el layers.json de
+    sus capas). Solo el sitio de siempre: el graphroot de storage.conf lo escribe la propia cuenta. [] si no hay."""
     import pwd
     try:
         home = pwd.getpwuid(uid).pw_dir
@@ -1253,47 +1272,114 @@ def _engine_stores(uid: int) -> list[str]:
     if not home.startswith("/"):
         return []
     data = os.path.join(home, ".local", "share", "containers")
-    roots = [(data, os.path.join(data, "storage"))]
-    conf = os.path.join(home, ".config", "containers", "storage.conf")
+    graph = os.path.join(data, "storage")
     try:
-        with open(conf, encoding="utf-8", errors="replace", newline="\n") as f:
-            text = f.read(1 << 16)
+        if any(os.lstat(p).st_uid != uid for p in (data, graph)):
+            return []
     except OSError:
-        text = ""
-    for line in textlines(text):
-        m = re.match(r"\s*(?:rootless_storage_path|graphroot)\s*=\s*[\"']([^\"']+)[\"']", line)
-        if m:
-            g = m.group(1).replace("$HOME", home).replace("${HOME}", home)
-            if g.startswith("/"):
-                roots.append((g, g))
+        return []
+    if not any(os.path.isfile(os.path.join(graph, f)) for f in STORE_FORM):
+        return []
+    return [os.path.join(graph, d) for d in STORE_INNER] + [os.path.join(data, "cache")]
+
+
+def _subuid_ranges(uid: int) -> list[tuple[int, int]]:
+    """[(primero, cuántos)] de los uid subordinados de esa cuenta (/etc/subuid, de root y que solo root escribe): los
+    de los ficheros de sus contenedores sin root. [] si no tiene o el fichero no es de fiar."""
+    import pwd
+    try:
+        name = pwd.getpwuid(uid).pw_name
+    except (KeyError, OverflowError, TypeError):
+        name = None
+    try:
+        st = os.stat(SUBUID)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            return []
+        with open(SUBUID, encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        return []
     out = []
-    for top, graph in roots:
-        try:
-            if os.lstat(top).st_uid != uid or not any(os.path.exists(os.path.join(graph, x)) for x in STORE_MARKS):
-                continue
-        except OSError:
+    for line in text.split("\n"):
+        parts = line.strip().split(":")
+        if len(parts) != 3 or parts[0] not in {str(uid), name} - {None}:
             continue
-        out.append(top)
+        try:
+            first, n = int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if first > 0 and n > 0:
+            out.append((first, n))
     return out
 
 
-def engine_store_cleanup(info: dict, dirs: list[str]) -> bool:
-    """FP (podman sin root): ¿es el motor de contenedores de su paquete (podman, también su «container cleanup», o
-    buildah), de una cuenta sin root, borrando solo dentro de su propio almacén de capas y contenedores? Por las dos
-    cosas: el mismo directorio borrado por otro programa sigue juzgándose, y lo que ese motor borre fuera, también."""
-    exe = str(info.get("exe") or "")
-    uid = info.get("uid")
-    if os.path.basename(exe) not in CONTAINER_ENGINES or not isinstance(uid, int) or uid == 0 or not dirs:
+def _subordinate(owner: int, ranges: list[tuple[int, int]]) -> bool:
+    """¿Es `owner` uno de esos uid subordinados, y no el de una cuenta de verdad (un rango mal puesto)?"""
+    import pwd
+    if not any(first <= owner < first + n for first, n in ranges):
         return False
-    stores = _engine_stores(uid)
-    if not stores or not all(any(d == s_ or d.startswith(s_ + "/") for s_ in stores) for d in dirs):
+    try:
+        pwd.getpwuid(owner)
+    except KeyError:
+        return True
+    except (OverflowError, TypeError):
+        return False
+    return False
+
+
+def _engine_exe(info: dict) -> bool:
+    """¿El que borra es el motor de contenedores (podman, buildah) de su paquete, de una cuenta sin root, y el fichero
+    que corre es ese, por su inodo? Una ruta que dice /usr/bin/podman puede ser otro fichero montado encima en un
+    espacio de montajes de la propia cuenta."""
+    exe, uid, ident = str(info.get("exe") or ""), info.get("uid"), info.get("exe_id")
+    if os.path.basename(exe) not in CONTAINER_ENGINES or not exe.startswith("/") or not isinstance(uid, int) or uid == 0:
+        return False
+    if not (isinstance(ident, (list, tuple)) and len(ident) == 2):
+        return False
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return False
+    if [st.st_dev, st.st_ino] != list(ident):
         return False
     from arx.modules import secretreads
     try:
         return bool(secretreads._signed(exe))   # de un paquete de un repositorio firmado, y como lo instaló
     except Exception as _err:  # noqa: BLE001 - el gestor de paquetes no contesta: no se exime
-        vitals.swallowed("ransomware.engine_store_cleanup", _err)
+        vitals.swallowed("ransomware.engine_exe", _err)
         return False
+
+
+def engine_store_dirs(info: dict, dirs: list[str]) -> list[str]:
+    """FP (podman sin root): de esos directorios, los del almacén de capas y contenedores del motor sin root de esa
+    cuenta, si es él quien borra (_engine_exe): las carpetas internas de su almacén de siempre (_engine_inner) y, si lo
+    tiene en otro sitio, solo los directorios cuyo dueño es uno de sus uid subordinados (los de las capas), nunca los de
+    su propio uid. Esos no cuentan en el juicio; lo demás que borre sí, y lo mismo borrado por otro programa, también."""
+    if not dirs or not _engine_exe(info):
+        return []
+    uid = info["uid"]
+    inner = _engine_inner(uid)
+    ranges = None
+    mine = []
+    for d in dirs:
+        if any(d == i or d.startswith(i + "/") for i in inner):
+            mine.append(d)
+            continue
+        ranges = _subuid_ranges(uid) if ranges is None else ranges
+        if not ranges:
+            continue
+        try:
+            owner = os.lstat(d).st_uid
+        except OSError:
+            continue                       # ya no está: no se sabe de quién era, se juzga
+        if owner != uid and _subordinate(owner, ranges):
+            mine.append(d)
+    return mine
+
+
+def engine_store_cleanup(info: dict, dirs: list[str]) -> bool:
+    """¿Es todo lo de esos directorios el motor limpiando su propio almacén? (engine_store_dirs)"""
+    return bool(dirs) and len(engine_store_dirs(info, dirs)) == len(dirs)
 
 
 class Watch:
@@ -1526,13 +1612,24 @@ class Watch:
         # de basura lo tapaba); lo que además cifra lo juzga también la vía del cifrado, con otra huella
         n = max(0, self.deletes.slow_net(via) if slow else self.deletes.net(via)) or (SLOW_MIN if slow else DELETE_MIN)
         info = proc(pid)
-        if not info.get("exe"):   # FP (podman sin root): ya salió; su nombre, el de su exec (procring)
-            seen = procring.name_of(pid)
+        if not info.get("exe"):   # FP (podman sin root): ya salió; quién era cuando borraba
+            first = self.deletes.first_at(via)
+            read, then = self._who.get(pid) or (None, {})
+            # lo que se leyó de /proc mientras borraba (en esta ventana), si sigue siendo el mismo proceso
+            if then.get("exe") and then.get("start") is not None and info.get("start") in (None, then["start"]) \
+                    and read is not None and first is not None and read >= first - PROC_TTL_S:
+                seen = then
+            else:                                  # o, de su exec, el de ese número cuando empezó a borrar (F2)
+                seen = procring.name_of(pid, at=None if first is None else time.time() - (self.deletes.now() - first))
             if seen:
                 info = {**info, "exe": seen["exe"], **({"uid": seen["uid"]} if isinstance(seen.get("uid"), int) else {}),
-                        **{k: seen[k] for k in ("ppid", "start") if k not in info}, "gone": True}
-        if engine_store_cleanup(info, dirs):
-            return None   # el motor de contenedores sin root, de su paquete, limpiando su propio almacén de capas
+                        **({"exe_id": seen["exe_id"]} if seen.get("exe_id") else {}),
+                        **{k: seen[k] for k in ("ppid", "start") if k not in info and k in seen}, "gone": True}
+        inner = engine_store_dirs(info, dirs)
+        if inner:   # el motor de contenedores sin root, de su paquete, en las carpetas internas de su almacén: no cuentan
+            dirs = [d for d in dirs if d not in inner]
+            if len(dirs) < DELETE_DIRS:
+                return None
         uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
         shared = shared_trees(self.roots)
         owners = set()
