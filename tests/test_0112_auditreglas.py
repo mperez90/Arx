@@ -9,6 +9,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import shutil  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -42,7 +43,9 @@ def _static(mach):
 class Checked(unittest.TestCase):
     def setUp(self):
         auditrules._known.clear()
+        auditrules._stamp_at.clear()
         self.addCleanup(auditrules._known.clear)
+        self.addCleanup(auditrules._stamp_at.clear)
 
     def test_system_calls_by_architecture_without_ausyscall(self):
         p = _static("aarch64")
@@ -97,9 +100,88 @@ class Checked(unittest.TestCase):
                                                                                     st_size=2)):
             self.assertFalse(auditrules.syscall_exists("fchmodat2", "b64", now=1.0))
             state["known"].add(("aarch64", "fchmodat2"))
-            self.assertFalse(auditrules.syscall_exists("fchmodat2", "b64", now=2.0))     # lo sabido, mientras dura
+            self.assertFalse(auditrules.syscall_exists("fchmodat2", "b64", now=20.0))    # lo sabido, mientras dura
             state["mtime"] = 2                                                          # un audit nuevo
-            self.assertTrue(auditrules.syscall_exists("fchmodat2", "b64", now=3.0))
+            self.assertTrue(auditrules.syscall_exists("fchmodat2", "b64", now=40.0))
+
+    def test_an_ausyscall_that_does_not_answer_is_not_a_no(self):
+        """M1: openat resuelve y la llamada no contesta a tiempo: no se sabe. La tabla, y se pregunta otra vez pronto."""
+        state = {"hang": True}
+
+        def run(argv, **k):
+            if argv[2] == "fchmodat2" and state["hang"]:
+                raise subprocess.TimeoutExpired(argv, 5)
+            if argv[2] == "fchmodat2":
+                return SimpleNamespace(returncode=1, stdout="")      # ya contesta: este audit no la conoce
+            return SimpleNamespace(returncode=0, stdout="56\n")
+        with mock.patch.object(auditrules, "machine", lambda: "aarch64"), \
+                mock.patch.object(auditrules.runcmd, "tool", lambda name: "/usr/bin/ausyscall"), \
+                mock.patch.object(auditrules.runcmd, "run", run), \
+                mock.patch.object(auditrules.os, "stat", lambda p: SimpleNamespace(st_mtime_ns=1, st_size=2)):
+            self.assertTrue(auditrules.syscall_exists("fchmodat2", "b64", now=1.0))     # la tabla: existe
+            state["hang"] = False
+            self.assertTrue(auditrules.syscall_exists("fchmodat2", "b64", now=2.0))      # lo no sabido, un rato
+            self.assertFalse(auditrules.syscall_exists("fchmodat2", "b64", now=1.0 + auditrules.UNSURE_TTL_S + 1))
+        with mock.patch.object(auditrules, "machine", lambda: "aarch64"), \
+                mock.patch.object(auditrules.runcmd, "tool", lambda name: "/usr/bin/ausyscall"), \
+                mock.patch.object(auditrules.runcmd, "run", lambda argv, **k: (_ for _ in ()).throw(OSError("x"))), \
+                mock.patch.object(auditrules.os, "stat", lambda p: SimpleNamespace(st_mtime_ns=3, st_size=2)):
+            self.assertFalse(auditrules.syscall_exists("open", "b64", now=500.0))       # la tabla: arm64 no la tiene
+            self.assertTrue(auditrules.syscall_exists("openat", "b64", now=500.0))
+
+    def test_a_libaudit_without_the_32_bit_abi_drops_b32_rules(self):
+        """B1: ausyscall conoce aarch64 y no arm: auditctl tampoco traduce arch=b32."""
+        def run(argv, **k):
+            ok = argv[1] == "aarch64"
+            return SimpleNamespace(returncode=0 if ok else 1, stdout="56\n" if ok else "")
+        with mock.patch.object(auditrules, "machine", lambda: "aarch64"), \
+                mock.patch.object(auditrules.runcmd, "tool", lambda name: "/usr/bin/ausyscall"), \
+                mock.patch.object(auditrules.runcmd, "run", run), \
+                mock.patch.object(auditrules.os, "stat", lambda p: SimpleNamespace(st_mtime_ns=1, st_size=2)):
+            self.assertEqual(auditrules.rule_problem(["-a", "always,exit", "-F", "arch=b32", "-S", "ptrace", "-k", "k"]),
+                             ("arch", "b32"))
+            self.assertIsNone(auditrules.rule_problem(["-a", "always,exit", "-F", "arch=b64", "-S", "ptrace", "-k",
+                                                       "k"]))
+
+    def test_the_stamp_is_taken_once_per_pass(self):
+        """B3: una pasada (cientos de llamadas) mira el núcleo y el ausyscall una vez."""
+        stats = []
+        with mock.patch.object(auditrules, "machine", lambda: "aarch64"), \
+                mock.patch.object(auditrules.runcmd, "tool", lambda name: "/usr/bin/ausyscall"), \
+                mock.patch.object(auditrules.runcmd, "run", lambda argv, **k: SimpleNamespace(returncode=0,
+                                                                                            stdout="56\n")), \
+                mock.patch.object(auditrules.os, "stat", lambda p: stats.append(p) or SimpleNamespace(st_mtime_ns=1,
+                                                                                                    st_size=2)):
+            for sc in ("ptrace", "openat", "fchmodat", "unshare", "clone"):
+                auditrules.syscall_exists(sc, "b64", now=1.0)
+                auditrules.syscall_exists(sc, "b32", now=1.5)
+        self.assertEqual(len(stats), 1)
+
+    def test_all_and_numbers_are_not_asked_to_ausyscall(self):
+        def run(argv, **k):
+            ok = argv[2] in ("openat", "ptrace")
+            return SimpleNamespace(returncode=0 if ok else 1, stdout="56\n" if ok else "")
+        with mock.patch.object(auditrules, "machine", lambda: "aarch64"), \
+                mock.patch.object(auditrules.runcmd, "tool", lambda name: "/usr/bin/ausyscall"), \
+                mock.patch.object(auditrules.runcmd, "run", run), \
+                mock.patch.object(auditrules.os, "stat", lambda p: SimpleNamespace(st_mtime_ns=1, st_size=2)):
+            for sc in ("all", "117", "ptrace,117"):
+                self.assertIsNone(auditrules.rule_problem(["-a", "always,exit", "-F", "arch=b64", "-S", sc, "-k", "k"]),
+                                  sc)
+
+    def test_a_dir_watch_needs_the_folder_itself_and_lists_numbers_and_all_are_fine(self):
+        """B4, y lo que auditctl también admite en reglas ajenas: «-S a,b», números y «all»."""
+        for x in _static("aarch64"):
+            x.start()
+            self.addCleanup(x.stop)
+        self.assertEqual(auditrules.rule_problem(["-a", "always,exit", "-F", "dir=/no/esta", "-k", "k"]),
+                         ("folder", "/no/esta"))
+        self.assertIsNone(auditrules.rule_problem(["-a", "always,exit", "-F", "dir=/etc", "-k", "k"]))
+        self.assertIsNone(auditrules.rule_problem(["-a", "always,exit", "-F", "arch=b64", "-S", "all", "-k", "k"]))
+        self.assertIsNone(auditrules.rule_problem(["-a", "always,exit", "-F", "arch=b64", "-S", "56,openat", "-k",
+                                                   "k"]))
+        self.assertEqual(auditrules.rule_problem(["-A", "always,exit", "-F", "arch=b64", "-S", "openat,open", "-k",
+                                                  "k"]), ("syscall", "open", "aarch64"))
 
 
 class Written(unittest.TestCase):
@@ -109,7 +191,9 @@ class Written(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         auditrules._known.clear()
+        auditrules._stamp_at.clear()
         self.addCleanup(auditrules._known.clear)
+        self.addCleanup(auditrules._stamp_at.clear)
         self.file = os.path.join(self.tmp, "50-arx.rules")
         for obj, name, value in ((sensors, "AUDIT_RULES_D", self.tmp), (sensors, "ARX_AUDIT_RULES", self.file),
                                  (sensors, "_is_root", lambda: True), (auditrules, "machine", lambda: "aarch64"),
@@ -209,7 +293,8 @@ class AfterItWasValid(unittest.TestCase):
         os.makedirs(os.path.join(self.home, ".ssh"))
         with open(self.file, "w") as f:
             f.write(f"-c\n-w {self.home}/.ssh -p wa -k arx_cfg\n-w /etc/passwd -p wa -k arx_ident\n")
-        for obj, name, value in ((sensors, "ARX_AUDIT_RULES", self.file), (sensors, "_is_root", lambda: True)):
+        for obj, name, value in ((sensors, "ARX_AUDIT_RULES", self.file), (sensors, "_is_root", lambda: True),
+                                 (sensors, "AUDIT_RULES_D", self.tmp)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -237,8 +322,10 @@ class AfterItWasValid(unittest.TestCase):
 
 
 class AtBoot(unittest.TestCase):
-    """3 y 5: auditd no arrancó. Con la causa en las reglas de Arx (también las que dejó una versión anterior), se
-    reescriben y se arrancan audit-rules y auditd; si no es suya, se dice la causa exacta. Una vez por arranque."""
+    """3 y 5: auditd no arrancó. Dos comprobaciones seguidas, sin trabajos pendientes y con el sistema arrancado; con la
+    causa en las reglas de Arx (también las que dejó una versión anterior), se reescriben y se piden audit-rules y
+    auditd, y el aviso sale en la comprobación siguiente, con si arrancó; si no es suya, se dice la causa exacta. Una
+    vez por arranque."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -252,10 +339,12 @@ class AtBoot(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "state"))
         saved = dict(sensors._audit_watch)
         self.addCleanup(lambda: (sensors._audit_watch.clear(), sensors._audit_watch.update(saved)))
-        sensors._audit_watch.pop("boot_told", None)
-        sensors._audit_watch.pop("fixed_file", None)
+        for k in ("boot_told", "fixed_file", "boot_down_n", "boot_pending"):
+            sensors._audit_watch.pop(k, None)
         auditrules._known.clear()
+        auditrules._stamp_at.clear()
         self.addCleanup(auditrules._known.clear)
+        self.addCleanup(auditrules._stamp_at.clear)
         for obj, name, value in ((sensors, "ARX_AUDIT_RULES", self.file), (sensors, "_boot_id", lambda: "b1"),
                                  (auditrules, "machine", lambda: "aarch64"),
                                  (auditrules.runcmd, "tool", lambda name: None),
@@ -267,12 +356,19 @@ class AtBoot(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.started = []
+        self.jobs, self.state = [], "degraded"
 
-    def sd(self, enabled="enabled", active="failed"):
-        units = {"auditd.service": {"UnitFileState": enabled, "ActiveState": active, "Result": "dependency"},
+    def sd(self, enabled="enabled", active="inactive", result="success"):
+        units = {"auditd.service": {"UnitFileState": enabled, "ActiveState": active, "Result": result},
                  "audit-rules.service": {"LoadState": "loaded", "ActiveState": "failed", "Result": "exit-code"}}
         return SimpleNamespace(show=lambda unit, props: units.get(unit), start_unit=lambda u: self.started.append(u)
-                               or True)
+                               or True, list_jobs=lambda: list(self.jobs), system_state=lambda: self.state)
+
+    def boot(self, sd, running_after=True):
+        """Las comprobaciones del guardián tras arrancar: dos que lo ven parado y la siguiente, que ve el resultado."""
+        out = sensors.auditd_boot_findings(sd=sd) + sensors.auditd_boot_findings(sd=sd)
+        with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: (77, 1) if running_after else None):
+            return out + sensors._boot_result()
 
     def fix(self, *a, **k):
         with open(self.file, "w") as f:
@@ -280,30 +376,42 @@ class AtBoot(unittest.TestCase):
         return True
 
     def test_arx_rules_were_the_cause_they_are_rewritten_and_auditd_starts(self):
-        with mock.patch.object(sensors, "persist_audit_rules", self.fix), \
-                mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: (77, 1)):
-            f = sensors.auditd_boot_findings(sd=self.sd())
-        self.assertEqual(self.started, ["audit-rules.service", "auditd.service"])
+        """Por una dependencia (audit-rules falló): auditd queda inactive con Result=success."""
+        with mock.patch.object(sensors, "persist_audit_rules", self.fix):
+            self.assertEqual(sensors.auditd_boot_findings(sd=self.sd()), [])     # una sola vez: aún no
+            self.assertEqual((self.started, sensors._audit_watch.get("boot_pending")), ([], None))
+            self.assertEqual(sensors.auditd_boot_findings(sd=self.sd()), [])     # la segunda: lo pide, sin esperar
+            self.assertEqual(self.started, ["audit-rules.service", "auditd.service"])
+            with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: (77, 1)):
+                f = sensors._boot_result()                                      # la siguiente: el aviso
         self.assertEqual((f[0]["kind"], f[0]["sev"], f[0]["target"]["ours"], f[0]["target"]["started"]),
                          ("audit_blind", "high", True, True))
         self.assertIn("Syscall name unknown: open", f[0]["detail"])           # la causa exacta
         self.assertIn("vuelve a estar en marcha", f[0]["detail"])
+        self.assertEqual(sensors._boot_result(), [])
         self.assertEqual(sensors.auditd_boot_findings(sd=self.sd()), [])       # una vez por arranque
+
+    def test_it_says_so_when_auditd_still_does_not_start(self):
+        with mock.patch.object(sensors, "persist_audit_rules", self.fix):
+            f = self.boot(self.sd(active="failed", result="exit-code"), running_after=False)
+        self.assertEqual((f[0]["target"]["ours"], f[0]["target"]["started"]), (True, False))
+        self.assertIn("sigue sin arrancar", f[0]["detail"])
 
     def test_an_old_file_already_rewritten_at_start_still_counts_as_the_cause(self):
         self.fix()
         sensors._audit_watch["fixed_file"] = {"boot": "b1", "n": 1, "why": "la llamada open no existe", "rule": "x"}
-        with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: (77, 1)):
-            f = sensors.auditd_boot_findings(sd=self.sd())
+        f = self.boot(self.sd())
         self.assertTrue(f[0]["target"]["ours"])
         self.assertIn("auditd.service", self.started)
 
     def test_a_cause_that_is_not_arx_is_said_and_not_touched(self):
+        """Por sí mismo (failed, exit-code), y no por las reglas de Arx: se dice ya en la segunda, sin tocar nada."""
         self.fix()
-        with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: None), \
-                mock.patch("arx.modules.bootlock.CONTAINER_MARKS", ()):
-            f = sensors.auditd_boot_findings(sd=self.sd())
+        with mock.patch("arx.modules.bootlock.CONTAINER_MARKS", ()):
+            self.assertEqual(sensors.auditd_boot_findings(sd=self.sd(active="failed", result="exit-code")), [])
+            f = self.boot(self.sd(active="failed", result="exit-code"))
         self.assertEqual(self.started, [])                                     # ni se reescribe ni se arranca
+        self.assertEqual(len(f), 1)
         self.assertFalse(f[0]["target"]["ours"])
         self.assertIn("Syscall name unknown", f[0]["detail"])
         self.assertEqual(f[0]["sev"], "high")
@@ -313,14 +421,31 @@ class AtBoot(unittest.TestCase):
         mark = os.path.join(self.tmp, "container")
         with open(mark, "w") as f:
             f.write("lxc\n")
-        with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: None), \
-                mock.patch("arx.modules.bootlock.CONTAINER_MARKS", (mark,)):
-            f = sensors.auditd_boot_findings(sd=self.sd())
+        with mock.patch("arx.modules.bootlock.CONTAINER_MARKS", (mark,)):
+            f = self.boot(self.sd())
         self.assertEqual((f[0]["kind"], f[0]["sev"]), ("audit_blind", "med"))
 
+    def test_still_queued_or_being_installed_or_the_system_still_starting_is_waited_for(self):
+        """M2: inactive con un trabajo pendiente (en la cola del arranque, o apt que lo habilita antes de arrancarlo), o
+        el sistema aún arrancando: no es un fallo, y no gasta el aviso de este arranque."""
+        with mock.patch.object(sensors, "persist_audit_rules", self.fix):
+            for jobs, state in (([("auditd.service", "start")], "degraded"), ([("audit-rules.service", "start")],
+                                                                              "running"), ([], "starting")):
+                self.jobs, self.state = jobs, state
+                for _ in range(3):
+                    self.assertEqual(sensors.auditd_boot_findings(sd=self.sd()), [], (jobs, state))
+                self.assertEqual(self.started, [])
+            self.assertNotEqual(sensors._audit_watch.get("boot_told"), "b1")
+            self.jobs, self.state = [], "running"
+            f = self.boot(self.sd())                                          # ya sin nada pendiente: dos y el aviso
+        self.assertTrue(f and f[0]["target"]["started"])
+
     def test_auditd_not_enabled_or_running_says_nothing(self):
-        self.assertEqual(sensors.auditd_boot_findings(sd=self.sd(enabled="disabled")), [])
-        self.assertEqual(sensors.auditd_boot_findings(sd=self.sd(active="active")), [])
+        for _ in range(3):
+            self.assertEqual(sensors.auditd_boot_findings(sd=self.sd(enabled="disabled")), [])
+            self.assertEqual(sensors.auditd_boot_findings(sd=self.sd(active="active")), [])
+            self.assertEqual(sensors.auditd_boot_findings(sd=self.sd(active="activating")), [])
+        self.assertEqual(self.started, [])
 
     def test_the_old_file_is_remembered_when_it_is_rewritten(self):
         for obj, name, value in ((sensors, "AUDIT_RULES_D", self.tmp), (sensors, "_is_root", lambda: True),
@@ -336,8 +461,7 @@ class AtBoot(unittest.TestCase):
         self.assertEqual(sensors._audit_watch["fixed_file"]["boot"], "b1")
         self.assertEqual(auditrules.file_problems(self.file), [])
         sensors._audit_watch.pop("fixed_file")                                 # el guardián, otro proceso: del estado
-        with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: (77, 1)):
-            f = sensors.auditd_boot_findings(sd=self.sd())
+        f = self.boot(self.sd())
         self.assertTrue(f[0]["target"]["ours"])
         self.assertEqual(self.started, ["audit-rules.service", "auditd.service"])
 
@@ -347,6 +471,19 @@ class AtBoot(unittest.TestCase):
         with mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: None), \
                 mock.patch.object(sensors, "auditd_boot_findings", lambda: [{"kind": "audit_blind"}]):
             self.assertEqual(sensors.audit_rules_check_inner(None, 1.0, w), [{"kind": "audit_blind"}])
+
+    def test_the_result_is_given_by_the_next_check_of_the_guard(self):
+        """B2: audit_rules_check da lo repuesto en la comprobación siguiente, también con auditd ya en marcha."""
+        sensors._audit_watch["boot_pending"] = {"boot": "b1", "cause": "c", "why": "w"}
+        with mock.patch.object(sensors, "_is_root", lambda: True), \
+                mock.patch.object(sensors.runcmd, "tool", lambda n: f"/sbin/{n}"), \
+                mock.patch.object(sensors, "auditd_space_findings", lambda: []), \
+                mock.patch.object(sensors, "audit_rules_check_inner", lambda c, m, w: []), \
+                mock.patch.object(sensors, "_auditd_identity", lambda ask_kernel=True: (77, 1)), \
+                mock.patch.dict(sensors._audit_watch, {"disabled": False}):
+            f = sensors.audit_rules_check(now=1.0)
+            self.assertEqual([(x["kind"], x["target"]["started"]) for x in f], [("audit_blind", True)])
+            self.assertEqual(sensors.audit_rules_check(now=2.0), [])
 
 
 class OffSinceBoot(unittest.TestCase):
@@ -425,12 +562,91 @@ class OffSinceBoot(unittest.TestCase):
         self.assertEqual(seen, ["boot", "again", "run", "again"])   # y lo persistente, en cada comprobación
 
 
+class OtherRules(unittest.TestCase):
+    """B5: una regla ajena que no carga también deja sin auditd al próximo arranque. No se toca; se dice antes, una vez,
+    con su fichero y su línea, y solo lo cierto (una llamada que no existe, una carpeta que no está)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        auditrules._known.clear()
+        auditrules._stamp_at.clear()
+        self.addCleanup(auditrules._known.clear)
+        self.addCleanup(auditrules._stamp_at.clear)
+        self.arx = os.path.join(self.tmp, "50-arx.rules")
+        self.other = os.path.join(self.tmp, "30-stig.rules")
+        with open(self.other, "w") as f:
+            f.write("## de otro\n-a always,exit -F arch=b64 -S open -F success=0 -k acceso\n"
+                    "-w /no/esta/carpeta/x -p wa -k cambio\n-a always,exit -F arch=b64 -S all -k todo\n"
+                    "-a always,exit -S 56 -k numero\n-a always,exit -F arch=b64 -S openat,fchmodat -k lista\n"
+                    "-w /etc/raro\x01 -p wa -k dudosa\n-e 2\n")                 # lo que Arx no sabe leer: no se dice
+        with open(self.arx, "w") as f:
+            f.write("-c\n-a always,exit -F arch=b64 -S open -k arx_denied\n")   # el de Arx: otra cosa (no es ajeno)
+        for obj, name, value in ((sensors, "AUDIT_RULES_D", self.tmp), (sensors, "ARX_AUDIT_RULES", self.arx),
+                                 (sensors, "_is_root", lambda: True), (auditrules, "machine", lambda: "aarch64"),
+                                 (auditrules.runcmd, "tool", lambda name: None)):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        saved = dict(sensors._audit_watch)
+        self.addCleanup(lambda: (sensors._audit_watch.clear(), sensors._audit_watch.update(saved)))
+        sensors._audit_watch.pop("foreign_told", None)
+        sensors._audit_watch.pop("revalidated", None)
+
+    def test_only_what_surely_does_not_load_is_said_once_with_its_file_and_line(self):
+        got = sensors.foreign_rule_problems()
+        self.assertEqual([(os.path.basename(p), n, pr[0]) for p, n, _r, pr in got],
+                         [("30-stig.rules", 2, "syscall"), ("30-stig.rules", 3, "folder")])
+        f = sensors.foreign_rules_findings()
+        self.assertEqual([(x["kind"], x["sev"], x["target"]["line"]) for x in f],
+                         [("audit_rules_unfit", "med", 2), ("audit_rules_unfit", "med", 3)])
+        self.assertIn(f"{self.other}, línea 2", f[0]["detail"])
+        self.assertIn("Arx no toca las reglas ajenas", f[0]["detail"])
+        self.assertEqual(sensors.foreign_rules_findings(), [])                 # una vez
+        with open(self.other) as fh:
+            self.assertIn("-S open ", fh.read())                               # no se toca
+
+    def test_the_guard_says_it_also_without_a_file_of_arx(self):
+        os.unlink(self.arx)
+        f = sensors.revalidate_persisted(now=1.0)
+        self.assertEqual(len(f), 2)
+        self.assertTrue(all(x["target"]["ours"] is False for x in f))
+
+    def test_doctor_says_it_when_the_rest_is_fine_and_does_not_hide_a_failure(self):
+        from arx.modules import doctor
+        with open(self.arx, "w") as fh:
+            fh.write("-c\n")
+        log = os.path.join(self.tmp, "audit.log")
+        with open(log, "w") as fh:
+            fh.write("")
+
+        def check(loaded):
+            with mock.patch.object(doctor.runcmd, "tool", lambda name: f"/sbin/{name}"), \
+                    mock.patch.object(doctor, "_systemd", lambda: False), \
+                    mock.patch.object(doctor, "_is_root", lambda: True), \
+                    mock.patch.object(doctor, "_run", lambda argv, *a, **k: (0, loaded)), \
+                    mock.patch("arx.modules.canaries._load", lambda: {"canaries": []}), \
+                    mock.patch.object(sensors, "_wanted_rules", lambda c=None: []), \
+                    mock.patch.object(sensors, "dropped_rules", lambda: {}), \
+                    mock.patch.object(sensors, "audit_immutable", lambda: False), \
+                    mock.patch.object(sensors, "_audit_log_path", lambda: log), \
+                    mock.patch.object(doctor, "_audit_lag", lambda p: None):
+                return doctor.check_auditd({})
+        c = check("".join(f"-w /x -p wa -k {k}\n" for k in doctor.AUDIT_KEYS))
+        self.assertEqual(c["status"], doctor.WARN)
+        self.assertIn(f"{self.other}, línea 2", c["detail"])
+        self.assertIn("(1 más)", c["detail"])
+        self.assertIn("augenrules --load", c["fix"])
+        self.assertEqual(check("")["status"], doctor.FAIL)                    # sin las reglas de Arx: eso primero
+
+
 class EveryRuleArxCanWrite(unittest.TestCase):
     """6 (guardiana): toda regla que Arx puede generar es válida en x86_64 y en arm64, sus llamadas por arquitectura."""
 
     def test_valid_on_x86_64_and_arm64(self):
         for mach, abis in (("x86_64", ("x86_64", "i386")), ("aarch64", ("aarch64", "arm"))):
             auditrules._known.clear()
+            auditrules._stamp_at.clear()
             with mock.patch.object(auditrules, "machine", lambda m=mach: m), \
                     mock.patch.object(auditrules.runcmd, "tool", lambda name: None), \
                     mock.patch("arx.modules.filewatch.sensitive_files", lambda: ["/etc/shadow", "/etc/gshadow"]), \
@@ -441,6 +657,14 @@ class EveryRuleArxCanWrite(unittest.TestCase):
                 rules = sensors._wanted_rules(["/srv/cebo"])
             keys = {r[-1] for r in rules}
             self.assertTrue({"arx_denied", "arx_privbit", "arx_ptrace", "arx_userns", "arx_procmem"} <= keys, mach)
+            # B4: toda regla con una ruta (-w, path=, dir=) la mira rule_problem: sin su carpeta, no se escribe
+            with mock.patch.object(auditrules, "machine", lambda m=mach: m), \
+                    mock.patch.object(auditrules.runcmd, "tool", lambda name: None), \
+                    mock.patch.object(auditrules.os.path, "isdir", lambda p: False):
+                for r in rules:
+                    fields = [v for k, v in zip(r, r[1:]) if k == "-F"]
+                    if r[0] == "-w" or any(v.startswith(("path=", "dir=")) for v in fields):
+                        self.assertEqual((auditrules.rule_problem(r) or ("",))[0], "folder", f"{mach}: {' '.join(r)}")
             for r in rules:
                 if "-S" not in r:
                     continue

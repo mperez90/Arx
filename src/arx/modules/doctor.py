@@ -341,6 +341,14 @@ def _audit_rules_unfit(planted: list[str]) -> dict | None:
                                          "auditd may not start at the next boot", path=sensors.ARX_AUDIT_RULES,
                                          k=len(in_file), n=n, why=auditrules.problem_text(p)),
                       tr("the guard rewrites it within a minute; now:  sudo arx service install"))
+    foreign = sensors.foreign_rule_problems()
+    if foreign:   # B5: una regla ajena que no carga también deja sin auditd al arrancar; Arx no la toca
+        path, n, rule, p = foreign[0]
+        return _check("auditd", WARN, tr("{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); "
+                                         "with audit 4, auditd will not start at the next boot", path=path, n=n,
+                                         why=auditrules.problem_text(p), rule=" ".join(rule)[:120])
+                      + (tr(" ({k} more)", k=len(foreign) - 1) if len(foreign) > 1 else ""),
+                      tr("fix or remove that line (Arx does not touch other rules), then:  sudo augenrules --load"))
     other = {r: p for r, p in dropped.items() if p[0] != "syscall"}   # por la arquitectura: es lo normal, se dice al final
     if other:
         first, p = next(iter(other.items()))
@@ -377,7 +385,7 @@ def check_auditd(c: dict) -> dict:
     wanted = list(AUDIT_KEYS)
     planted = [str(c.get("path")) for c in canaries._load().get("canaries") or [] if isinstance(c, dict) and c.get("path")]
     unfit = _audit_rules_unfit(planted)
-    if unfit:   # rev auditreglas (1): lo que no carga en esta máquina no se escribe ni se carga, y se dice aquí
+    if unfit and unfit["status"] == FAIL:   # rev auditreglas (1): lo que no carga en esta máquina no se escribe ni se carga
         return unfit
     gone = [p for p in planted if not os.path.exists(p)]
     if len(gone) < len(planted):  # el guardián solo vigila los señuelos que existen: sin ninguno, no hay regla que pedir
@@ -407,6 +415,8 @@ def check_auditd(c: dict) -> dict:
                                          n=len(gone), paths=", ".join(gone[:3])),
                       tr("Arx already raised a high alert; if it was not you, investigate. New ones:  "
                          "sudo arx canaries plant"))
+    if unfit:   # un aviso de reglas (las ajenas que no cargan, las de Arx que se quedan fuera), si lo demás va bien
+        return unfit
     return _check("auditd", OK, tr("auditd running · rules loaded ({keys}) · log readable", keys=", ".join(wanted))
                   + _audit_arch_note())
 

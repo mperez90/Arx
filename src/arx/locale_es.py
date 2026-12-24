@@ -11681,4 +11681,12 @@ ES = {
         "-e 0 en {path}, línea {n}",
     "auditing is off in the kernel since boot ({cause}): that is how this machine is configured, and Arx leaves it so. If it was not you, remove it and reboot":
         "la auditoría del núcleo está apagada desde el arranque ({cause}): así está configurada esta máquina, y Arx lo deja así. Si no fuiste tú, quítalo y reinicia",
+    "{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); with audit 4, auditd will not start at the next boot. Arx does not touch other rules: fix or remove that line":
+        "{path}, línea {n}: una regla que no carga en esta máquina ({why}: {rule}); con audit 4, auditd no arrancará en el próximo inicio. Arx no toca las reglas ajenas: corrige o quita esa línea",
+    "{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); with audit 4, auditd will not start at the next boot":
+        "{path}, línea {n}: una regla que no carga en esta máquina ({why}: {rule}); con audit 4, auditd no arrancará en el próximo inicio",
+    "fix or remove that line (Arx does not touch other rules), then:  sudo augenrules --load":
+        "corrige o quita esa línea (Arx no toca las reglas ajenas) y después:  sudo augenrules --load",
+    " ({k} more)":
+        " ({k} más)",
 }

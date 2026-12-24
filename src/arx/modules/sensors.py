@@ -656,7 +656,6 @@ def audit_off_boot_findings(run=None) -> list[dict]:
 
 REVALIDATE_S = 60      # rev auditreglas (2): lo que dejó de cargar en 50-arx.rules, mirado así de a menudo
 AUDIT_FIX_STATE = "audit-rules-fix.json"
-AUDITD_START_WAIT_S = 10
 
 
 def revalidate_persisted(now: float | None = None) -> list[dict]:
@@ -668,15 +667,16 @@ def revalidate_persisted(now: float | None = None) -> list[dict]:
     if last is not None and 0 <= now - last < REVALIDATE_S:
         return []
     _audit_watch["revalidated"] = now
-    if not (_is_root() and os.path.exists(ARX_AUDIT_RULES)):
+    if not _is_root():
         return []
-    bad = auditrules.file_problems(ARX_AUDIT_RULES)
+    out = foreign_rules_findings()
+    bad = auditrules.file_problems(ARX_AUDIT_RULES) if os.path.exists(ARX_AUDIT_RULES) else []
     if not bad:
-        return []
+        return out
     persist_audit_rules()
     left = auditrules.file_problems(ARX_AUDIT_RULES)
     first = bad[0]
-    return [{"sev": "med" if left else "low", "kind": "audit_rules_unfit",
+    return out + [{"sev": "med" if left else "low", "kind": "audit_rules_unfit",
              "detail": tr("{n} of Arx's audit rules for the next boot no longer load on this machine ({why}: {rule}): "
                           "rewritten without them", n=len(bad), why=auditrules.problem_text(first[2]),
                           rule=redact.cut(" ".join(first[1]), 160, show=True)) if not left else
@@ -686,6 +686,44 @@ def revalidate_persisted(now: float | None = None) -> list[dict]:
              "why": tr("a rule that does not load makes augenrules fail at boot, and with audit 4 auditd then does not "
                        "start"),
              "target": {"path": ARX_AUDIT_RULES}, "fp_key": f"audit_rules_unfit|{' '.join(first[1])}"}]
+
+
+FOREIGN_SURE = ("syscall", "folder")   # lo que con certeza no carga (no lo que Arx no sabe leer)
+
+
+def foreign_rule_problems() -> list[tuple[str, int, list[str], tuple]]:
+    """rev auditreglas (B5): [(fichero, línea, regla, problema)] de las reglas de los OTROS ficheros de rules.d que con
+    certeza no cargan aquí (una llamada que no existe en su arquitectura, una carpeta que no está). Arx no las toca."""
+    from arx.modules import auditrules
+    out = []
+    for path in sorted(glob.glob(f"{AUDIT_RULES_D}/*.rules")):
+        if os.path.abspath(path) == os.path.abspath(ARX_AUDIT_RULES):
+            continue
+        out += [(path, n, rule, p) for n, rule, p in auditrules.file_problems(path) if p[0] in FOREIGN_SURE]
+    return out
+
+
+def foreign_rules_findings() -> list[dict]:
+    """B5: una regla ajena que no carga también deja sin auditd al próximo arranque (con audit 4). No se toca: se dice
+    antes, una vez por regla, con su fichero y su línea."""
+    from arx.modules import auditrules
+    told = _audit_watch.setdefault("foreign_told", set())
+    out = []
+    for path, n, rule, p in foreign_rule_problems():
+        text = " ".join(rule)
+        if (path, text) in told:
+            continue
+        told.add((path, text))
+        out.append({"sev": "med", "kind": "audit_rules_unfit",
+                    "detail": tr("{path}, line {n}: a rule that does not load on this machine ({why}: {rule}); with "
+                                 "audit 4, auditd will not start at the next boot. Arx does not touch other rules: fix "
+                                 "or remove that line", path=path, n=n, why=auditrules.problem_text(p),
+                                 rule=redact.cut(text, 160, show=True)),
+                    "why": tr("a rule that does not load makes augenrules fail at boot, and with audit 4 auditd then "
+                              "does not start"),
+                    "target": {"path": path, "line": n, "ours": False},
+                    "fp_key": f"audit_rules_unfit|{path}|{text}"})
+    return out
 
 
 def _unit_journal(unit: str, n: int = 40) -> list[str]:
@@ -700,58 +738,84 @@ def _unit_journal(unit: str, n: int = 40) -> list[str]:
             if re.search(r"error|unknown|invalid|failed|no such|not supported", ln, re.I)][:6]
 
 
+AUDITD_UNITS = ("auditd.service", "audit-rules.service")
+BOOTING = ("initializing", "starting")
+
+
+def _boot_cause(sd, has_rules_unit: bool, unit: dict) -> str:
+    cause = (_unit_journal("audit-rules.service") if has_rules_unit else []) or _unit_journal("auditd.service")
+    return "; ".join(cause) or tr("{unit}: {state}", unit="auditd.service",
+                                  state=str(unit.get("Result") or unit.get("ActiveState") or "?"))
+
+
+def _boot_finding(detail: str, ours: bool, started: bool, sev: str = "high") -> dict:
+    return {"sev": sev, "kind": "audit_blind", "fp_key": f"audit_blind|boot|{_boot_id()}", "detail": detail,
+            "why": tr("without auditd nothing reaches the audit log: authorship, canaries, SUID bits and denied reads "
+                      "go blind while everything else looks normal"),
+            "target": {"service": "auditd", "ours": ours, "started": started}}
+
+
 def auditd_boot_findings(sd=None, now: float | None = None) -> list[dict]:
-    """rev auditreglas (3): auditd no corre y este guardián nunca lo vio en marcha. Si su unidad está habilitada, no
-    arrancó (no es un contenedor sin auditoría): aviso alto con la causa exacta (lo que dijo audit-rules.service o
-    auditd.service en este arranque) y, si la causa son las reglas de Arx (las de ahora, o las que dejó una versión
-    anterior y Arx ya reescribió), se reescribe el fichero y se arrancan audit-rules y auditd. Una vez por arranque."""
+    """rev auditreglas (3): auditd no corre y este guardián nunca lo vio en marcha. Con su unidad habilitada, sin
+    trabajos pendientes de auditd ni de audit-rules y con el sistema ya arrancado, dos comprobaciones seguidas (como
+    en la caída normal): no arrancó. Falle por sí mismo (failed) o por una dependencia (inactive, Result=success), la
+    causa exacta es lo que dijeron audit-rules.service o auditd.service en este arranque. Si son las reglas de Arx (las
+    de ahora, o las que dejó una versión anterior y Arx ya reescribió), se reescribe el fichero y se piden audit-rules y
+    auditd, sin esperar: el aviso sale en la comprobación siguiente (_boot_result), con si arrancó. Una vez por
+    arranque."""
     from arx.modules import auditrules
-    if _audit_watch.get("boot_told") == _boot_id():
+    w = _audit_watch
+    if w.get("boot_told") == _boot_id():
         return []
     if sd is None:
         from arx import sdbus as sd
     unit = sd.show("auditd.service", ("UnitFileState", "ActiveState", "Result")) or {}
-    if str(unit.get("UnitFileState") or "") not in ("enabled", "enabled-runtime", "static", "alias", "indirect"):
-        return []   # auditd no está habilitado: es una decisión de quien administra (doctor lo dice)
-    if str(unit.get("ActiveState") or "") in ("active", "activating", "reloading"):
+    if str(unit.get("UnitFileState") or "") not in ("enabled", "enabled-runtime", "static", "alias", "indirect") or \
+            str(unit.get("ActiveState") or "") in ("active", "activating", "reloading", "deactivating"):
+        w["boot_down_n"] = 0   # no habilitado (decisión de quien administra: doctor lo dice) o en marcha
         return []
-    _audit_watch["boot_told"] = _boot_id()
+    jobs = sd.list_jobs()
+    if jobs is None or any(u in AUDITD_UNITS for u, _t in jobs) or (sd.system_state() or "") in BOOTING:
+        w["boot_down_n"] = 0   # aún en la cola del arranque, o instalándose (apt lo habilita antes de arrancarlo)
+        return []
+    w["boot_down_n"] = w.get("boot_down_n", 0) + 1
+    if w["boot_down_n"] < AUDITD_DOWN_CHECKS:
+        return []
+    w["boot_told"] = _boot_id()
     rules = sd.show("audit-rules.service", ("LoadState", "ActiveState", "Result")) or {}
     has_rules_unit = str(rules.get("LoadState") or "") == "loaded"
-    cause = (_unit_journal("audit-rules.service") if has_rules_unit else []) or _unit_journal("auditd.service")
+    cause = _boot_cause(sd, has_rules_unit, unit)
     now_bad = auditrules.file_problems(ARX_AUDIT_RULES) if os.path.exists(ARX_AUDIT_RULES) else []
-    fixed = _audit_watch.get("fixed_file") or config.read_json(config.state_dir() / AUDIT_FIX_STATE, {}) or {}
-    ours = bool(now_bad) or fixed.get("boot") == _boot_id()
-    started = False
-    if ours:
-        if now_bad:
-            persist_audit_rules()
-        if has_rules_unit:
-            sd.start_unit("audit-rules.service")
-        sd.start_unit("auditd.service")
-        for _ in range(int(AUDITD_START_WAIT_S * 10)):
-            if _auditd_identity(ask_kernel=True) is not None:
-                started = True
-                break
-            time.sleep(0.1)
-    why_text = "; ".join(cause) or tr("{unit}: {state}", unit="auditd.service",
-                                     state=str(unit.get("Result") or unit.get("ActiveState") or "?"))
-    if ours and started:
-        detail = tr("auditd did not start at boot ({cause}); Arx's own audit rules were the cause ({why}): rewritten "
-                    "for this machine, and auditd is running again", cause=why_text,
-                    why=fixed.get("why") or (auditrules.problem_text(now_bad[0][2]) if now_bad else "?"))
-    elif ours:
-        detail = tr("auditd did not start at boot ({cause}); Arx's own audit rules were the cause and were rewritten, "
-                    "but auditd still does not start:  sudo systemctl status audit-rules auditd", cause=why_text)
-    else:
-        detail = tr("auditd did not start at boot: {cause}", cause=why_text)
-    from arx.modules import bootlock
-    boxed = not ours and any(os.path.exists(p) for p in bootlock.CONTAINER_MARKS)   # un contenedor sin auditoría propia
-    return [{"sev": "med" if boxed else "high", "kind": "audit_blind", "fp_key": f"audit_blind|boot|{_boot_id()}",
-             "detail": detail,
-             "why": tr("without auditd nothing reaches the audit log: authorship, canaries, SUID bits and denied reads "
-                       "go blind while everything else looks normal"),
-             "target": {"service": "auditd", "ours": ours, "started": started}}]
+    fixed = w.get("fixed_file") or config.read_json(config.state_dir() / AUDIT_FIX_STATE, {}) or {}
+    if not (now_bad or fixed.get("boot") == _boot_id()):
+        from arx.modules import bootlock
+        boxed = any(os.path.exists(p) for p in bootlock.CONTAINER_MARKS)   # un contenedor sin auditoría propia
+        return [_boot_finding(tr("auditd did not start at boot: {cause}", cause=cause), False, False,
+                              "med" if boxed else "high")]
+    if now_bad:
+        persist_audit_rules()
+    if has_rules_unit:
+        sd.start_unit("audit-rules.service")
+    sd.start_unit("auditd.service")
+    w["boot_pending"] = {"boot": _boot_id(), "cause": cause,
+                         "why": fixed.get("why") or (auditrules.problem_text(now_bad[0][2]) if now_bad else "?")}
+    return []
+
+
+def _boot_result() -> list[dict]:
+    """rev auditreglas (B2): la comprobación siguiente a reponer auditd tras un arranque fallido: el aviso, con si
+    arrancó."""
+    p = _audit_watch.pop("boot_pending", None)
+    if not p or p.get("boot") != _boot_id():
+        return []
+    started = _auditd_identity(ask_kernel=True) is not None
+    if started:
+        return [_boot_finding(tr("auditd did not start at boot ({cause}); Arx's own audit rules were the cause ({why}): "
+                                 "rewritten for this machine, and auditd is running again", cause=p["cause"],
+                                 why=p["why"]), True, True)]
+    return [_boot_finding(tr("auditd did not start at boot ({cause}); Arx's own audit rules were the cause and were "
+                             "rewritten, but auditd still does not start:  sudo systemctl status audit-rules auditd",
+                             cause=p["cause"]), True, False)]
 
 
 def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]:
@@ -759,10 +823,8 @@ def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]
     w, mono = _audit_watch, time.monotonic() if now is None else now
     if w["disabled"] or not (_is_root() and runcmd.tool("auditctl")):
         return []
-    space = auditd_space_findings()
-    if space:
-        return space + audit_rules_check_inner(canary_paths, mono, w)
-    return audit_rules_check_inner(canary_paths, mono, w)
+    out = auditd_space_findings() + _boot_result()   # B2: lo repuesto tras arrancar, visto ahora
+    return out + audit_rules_check_inner(canary_paths, mono, w)
 
 
 def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:

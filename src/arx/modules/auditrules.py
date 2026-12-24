@@ -34,7 +34,10 @@ GENERIC_MISSING = frozenset({"open", "creat", "chmod", "chown", "lchown", "link"
                              "ipc", "stime", "sigaction", "sigprocmask", "signal", "ugetrlimit", "mmap2", "fstat64",
                              "stat64", "lstat64"})
 KNOWN_TTL_S = 3600.0
-_known: dict = {}   # (llamada, ABI, sello) → (cuándo, existe)
+UNSURE_TTL_S = 30.0       # lo que no se supo (ausyscall no contestó a tiempo): la tabla, y se vuelve a preguntar pronto
+STAMP_TTL_S = 5.0         # el sello (núcleo y ausyscall), una vez por pasada
+_known: dict = {}   # (llamada o ABI, ABI, sello) → (cuándo, existe, cuánto vale)
+_stamp_at: list = []
 
 
 def machine() -> str:
@@ -49,51 +52,83 @@ def abi_of(arch: str, mach: str | None = None) -> str | None:
     return pair[0] if arch == "b64" else pair[1]
 
 
-def _stamp() -> tuple:
-    """Lo que, si cambia, invalida lo sabido: el núcleo que corre y el ausyscall (el paquete de audit)."""
+def _stamp(now: float) -> tuple:
+    """Lo que, si cambia, invalida lo sabido: el núcleo que corre y el ausyscall (el paquete de audit). Una vez por
+    pasada (STAMP_TTL_S): una pasada mira cientos de llamadas."""
+    if _stamp_at and 0 <= now - _stamp_at[0] < STAMP_TTL_S:
+        return _stamp_at[1]
     exe = runcmd.tool("ausyscall")
     try:
         st = os.stat(exe) if exe else None
     except OSError:
         st = None
-    return (platform.release(), exe, st.st_mtime_ns if st else None, st.st_size if st else None)
+    val = (platform.release(), exe, st.st_mtime_ns if st else None, st.st_size if st else None)
+    _stamp_at[:] = [now, val]
+    return val
 
 
-def _ausyscall(abi: str, name: str) -> bool | None:
-    """¿Conoce ausyscall esa llamada en esa ABI? None si ausyscall no está o no conoce la ABI."""
+def _number(abi: str, name: str) -> str | None:
+    """El número de esa llamada en esa ABI según ausyscall: «» si no la conoce (o no conoce la ABI); None si no se pudo
+    saber (no está, no contestó a tiempo, no se pudo lanzar)."""
     exe = runcmd.tool("ausyscall")
     if not exe:
         return None
-
-    def number(sc: str) -> str | None:
-        try:
-            r = runcmd.run([exe, abi, sc, "--exact"], capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        out = str(r.stdout or "").strip()
-        return out if r.returncode == 0 and out.isdigit() else ""
-    if not number("openat"):   # openat existe en todas: si no la resuelve, no conoce esa ABI
+    try:
+        r = runcmd.run([exe, abi, name, "--exact"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
         return None
-    return bool(number(name))
+    out = str(r.stdout or "").strip()
+    return out if r.returncode == 0 and out.isdigit() else ""
+
+
+def _remember(key: tuple, now: float, got, ttl: float):
+    while len(_known) >= 1024:
+        _known.pop(next(iter(_known)))
+    _known[key] = (now, got, ttl)
+    return got
+
+
+def _recall(key: tuple, now: float):
+    hit = _known.get(key)
+    return hit[1] if hit is not None and 0 <= now - hit[0] < hit[2] else _MISS
+
+
+_MISS = object()
+
+
+def abi_known(abi: str, now: float | None = None) -> bool | None:
+    """¿Conoce ausyscall (la libaudit con la que se cargarán las reglas) esa ABI? None si no se sabe."""
+    now = time.monotonic() if now is None else now
+    key = ("", abi, _stamp(now))
+    got = _recall(key, now)
+    if got is not _MISS:
+        return got
+    n = _number(abi, "openat")   # openat existe en todas: si no la resuelve, no conoce esa ABI
+    return _remember(key, now, None if n is None else bool(n), UNSURE_TTL_S if n is None else KNOWN_TTL_S)
 
 
 def syscall_exists(name: str, arch: str, mach: str | None = None, now: float | None = None) -> bool:
-    """¿Existe esa llamada para una regla de esa arquitectura (b64/b32) en esta máquina?"""
+    """¿Existe esa llamada para una regla de esa arquitectura (b64/b32) en esta máquina? Lo que dice ausyscall para
+    esa ABI; si no se sabe (no está, no conoce la ABI o no contestó), la tabla genérica del núcleo, y lo no sabido se
+    vuelve a preguntar pronto."""
     abi = abi_of(arch, mach)
     if abi is None:
         return False
+    if name == "all" or name.isdigit():
+        return True
     now = time.monotonic() if now is None else now
-    key = (name, abi, _stamp())
-    hit = _known.get(key)
-    if hit is not None and now - hit[0] < KNOWN_TTL_S:
-        return hit[1]
-    got = _ausyscall(abi, name) if (mach is None or mach == machine()) else None
-    if got is None:
-        got = not (abi in GENERIC_ABIS and name in GENERIC_MISSING)
-    while len(_known) >= 1024:
-        _known.pop(next(iter(_known)))
-    _known[key] = (now, got)
-    return got
+    key = (name, abi, _stamp(now))
+    got = _recall(key, now)
+    if got is not _MISS:
+        return got
+    sure = None
+    if mach is None or mach == machine():
+        if abi_known(abi, now):
+            n = _number(abi, name)
+            sure = None if n is None else bool(n)
+    if sure is not None:
+        return _remember(key, now, sure, KNOWN_TTL_S)
+    return _remember(key, now, not (abi in GENERIC_ABIS and name in GENERIC_MISSING), UNSURE_TTL_S)
 
 
 def _folder(path: str) -> str:
@@ -108,28 +143,35 @@ def rule_problem(rule: list[str], mach: str | None = None) -> tuple | None:
     if rule[0] == "-w":
         path = rule[1] if len(rule) > 1 else ""
         return None if os.path.isdir(_folder(path)) else ("folder", path)
-    if rule[0] != "-a":
+    if rule[0] not in ("-a", "-A"):
         return None
     fields = [v for k, v in zip(rule, rule[1:]) if k == "-F"]
     arch = next((v[5:] for v in fields if v.startswith("arch=")), None)
     if arch is not None and abi_of(arch, mach) is None:
         return ("arch", arch)
+    if arch == "b32" and (mach is None or mach == machine()) and abi_known(abi_of("b32", mach)) is False and \
+            abi_known(abi_of("b64", mach)) is True:
+        return ("arch", arch)   # una libaudit sin la ABI de 32 bits: auditctl tampoco traduce arch=b32
     for k, v in zip(rule, rule[1:]):
-        if k == "-S" and not syscall_exists(v, arch or "b64", mach):
-            return ("syscall", v, abi_of(arch or "b64", mach))
+        if k == "-S":
+            for sc in v.split(","):   # auditctl también admite «-S a,b», números y «all»
+                if not syscall_exists(sc, arch or "b64", mach):
+                    return ("syscall", sc, abi_of(arch or "b64", mach))
     for v in fields:
         if v.startswith("path=") and not os.path.isdir(_folder(v[5:])):
             return ("folder", v[5:])
+        if v.startswith("dir=") and not os.path.isdir(v[4:]):   # dir=: la carpeta misma (-w de una carpeta)
+            return ("folder", v[4:])
     return None
 
 
 def parse(line: str) -> list[str] | None:
-    """Una regla de un fichero de rules.d (-w o -a), en sus palabras; None si es otra cosa (comentario, -c, -e…)."""
+    """Una regla de un fichero de rules.d (-w, -a o -A), en sus palabras; None si es otra cosa (comentario, -c, -e…)."""
     s = line.strip()
     if not s or s.startswith("#"):
         return None
     words = s.split()
-    return words if words[0] in ("-w", "-a") else None
+    return words if words[0] in ("-w", "-a", "-A") else None
 
 
 def file_problems(path: str, mach: str | None = None) -> list[tuple[int, list[str], tuple]]:
