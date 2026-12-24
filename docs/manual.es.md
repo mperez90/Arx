@@ -1420,7 +1420,7 @@ Las claves:
 | `pkgseal.snapshot` | true / false | false | comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), que ven entonces qué versiones tiene este servidor |
 | `ports.bind_trace` | on / off | on | ver en el núcleo qué programa abre cada puerto en escucha |
 | `protect.tpm_strict` | true / false | false | el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM; apagado, se avisa (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs): esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar y verificado contra su repositorio firmado (con apt, cuando alguien con cuenta acepta la llave de pkgs.k8s.io; con dnf, cuando alguien con cuenta acepta la llave que dnf importó de pkgs.k8s.io), que dice usar cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs), para una unidad de Arx instalada antes de `arx.slice` que aún corre en `system.slice` hasta que vuelve a arrancar: esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar y verificado contra su repositorio firmado (con apt, cuando alguien con cuenta acepta la llave de pkgs.k8s.io; con dnf, cuando alguien con cuenta acepta la llave que dnf importó de pkgs.k8s.io), que dice usar cgroupfs |
 | `public_ports` | puerto, puerto… | — | puertos públicos: un escaneo nunca corta las conexiones nuevas hacia ellos (los que alcanzan muchas redes se descubren solos) |
 | `ransomware.canaries` | true / false | true | ficheros cebo que un cifrador encuentra primero |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | como mucho, cuántos directorios reciben un cebo |
@@ -3699,8 +3699,9 @@ sudo arx protect off             # apagarla (cuenta)
 
 Con la autoprotección encendida, los topes de las unidades de Arx (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) son
 los que declaran, o los que aceptó una cuenta con `arx protect limits`: systemd solo aplica otros con la ventana de una
-cuenta, un drop-in que Arx no puso se quita, y un tope del slice de encima (system.slice) más bajo de lo que necesita
-Arx se repone. Cada una de esas cosas es un aviso crítico. Aceptar otros topes necesita cuentas de Arx, y cada unidad
+cuenta, y un drop-in que Arx no puso se quita. Las unidades de Arx corren en su propio slice de primer nivel,
+`arx.slice`: lo que se haga con `system.slice` (un `set-property`, la reserva de kubelet, congelarlo) no les llega, y un
+tope puesto al propio `arx.slice` se quita. Cada una de esas cosas es un aviso crítico. Aceptar otros topes necesita cuentas de Arx, y cada unidad
 tiene un suelo por debajo del cual no se aceptan (lo que necesita para hacer su trabajo, y nunca menos de lo que ocupa
 ahora).
 

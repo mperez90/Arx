@@ -1094,14 +1094,18 @@ def user_slice_id() -> int | None:
     return b.cgroup_id("user.slice")
 
 
+OWN_NAME_SLICES = ("system.slice", "arx.slice")      # las unidades de estas se dicen por su nombre a secas
+
+
 def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
-    """La unidad de un cgroup de segundo nivel, en cualquier slice: su nombre (en system.slice), «slice/unidad» (en otro)
-    o None si es la sesión de alguien (user-UID.slice) o no hay ninguno. «» si ya no existe (una unidad efímera)."""
+    """La unidad de un cgroup de segundo nivel, en cualquier slice: su nombre (en system.slice y en arx.slice),
+    «slice/unidad» (en otro) o None si es la sesión de alguien (user-UID.slice) o no hay ninguno. «» si ya no existe (una
+    unidad efímera)."""
     if not cg_id:
         return None
     try:
         tops = sorted((e.name for e in os.scandir(root) if e.is_dir(follow_symlinks=False)),
-                      key=lambda n: (n != "system.slice", n))
+                      key=lambda n: (n not in OWN_NAME_SLICES, n))
     except OSError:
         return None
     for top in tops:
@@ -1110,7 +1114,7 @@ def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
                 for e in units:
                     if e.is_dir(follow_symlinks=False) and e.inode() == cg_id:
                         return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", e.name) else \
-                            e.name if top == "system.slice" else f"{top}/{e.name}"
+                            e.name if top in OWN_NAME_SLICES else f"{top}/{e.name}"
         except OSError:
             continue
     return ""

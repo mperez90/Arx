@@ -3983,12 +3983,15 @@ def strict_devmem() -> bool | None:
 
 
 def arx_cgroups(root: str = b.CGROUP_ROOT) -> set[int]:
-    """Los id de los cgroups de las unidades de Arx (system.slice/arx.service, arx-gate.service)."""
+    """Los id de los cgroups de las unidades de Arx (arx.slice/arx.service, arx-gate.service; y en system.slice, la
+    que aún corra ahí, instalada antes de su slice propio)."""
     out = set()
     for unit in ("arx.service", "arx-gate.service"):
-        cg = b.cgroup_id(f"system.slice/{unit}")
-        if cg:
-            out.add(cg)
+        for slice_ in ("arx.slice", "system.slice"):
+            cg = b.cgroup_id(f"{slice_}/{unit}")
+            if cg:
+                out.add(cg)
+                break
     return out
 
 
