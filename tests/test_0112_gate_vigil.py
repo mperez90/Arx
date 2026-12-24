@@ -91,6 +91,12 @@ class NoBeatWithoutTheVigil(unittest.TestCase):
         with mock.patch.dict(gate._vigil, {"thread": Dead()}), mock.patch.dict(gate._giving_up, {"done": False}):
             self.assertFalse(gate._beats(keeper))
 
+    def test_stopping_on_purpose_keeps_the_beat(self):
+        stop = __import__("threading").Event()
+        stop.set()
+        with mock.patch.dict(gate._vigil, {"thread": Dead(), "stop": stop}):
+            self.assertTrue(gate._vigil_ok())
+
     def test_the_first_beat_starts_it(self):
         stop = threading.Event()
         self.addCleanup(stop.set)

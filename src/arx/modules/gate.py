@@ -3107,7 +3107,10 @@ def threads_vigil(stop: threading.Event, exit_=os._exit, sleep=time.sleep, now=t
 
 
 def _vigil_ok() -> bool:
-    """El hilo principal, antes de cada WATCHDOG=1: el vigilante de hilos vive (la primera vez, lo arranca)."""
+    """El hilo principal, antes de cada WATCHDOG=1: el vigilante de hilos vive (la primera vez, lo arranca). Parando a
+    propósito ya no vigila, y eso no le quita el latido."""
+    if _vigil["stop"].is_set():
+        return True
     t = _vigil["thread"]
     if t is None:
         t = threading.Thread(target=threads_vigil, args=(_vigil["stop"],), name="arx-gate-vigil", daemon=True)
@@ -3394,6 +3397,7 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("The gate needs Linux (fanotify)."))
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
+    _vigil.update(thread=None, stop=threading.Event())   # el vigilante de este gate, nuevo
     other = selfprotect.other_gate()
     if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo
         return _gate_taken(other)
