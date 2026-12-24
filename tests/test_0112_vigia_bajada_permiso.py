@@ -237,15 +237,27 @@ class OnlyTheOneRealManagerOfRootIsBound(_RoundTrip):
         """V5: «apt remove arx» o «apt install ./arx_….deb» (los dos llevan arx) y «apt install arx=…» (solo dpkg):
         una sola transacción, la de apt, que vive toda ella. Dos cadenas distintas, ninguna."""
         import contextlib
-        for arx_args in ({4000, 4001}, {4001}):
-            with contextlib.ExitStack() as stack:
-                for p in self.chain(arx_args):
-                    stack.enter_context(p)
-                self.assertEqual(selfprotect.package_manager(strict=True), 4000, arx_args)
+        with contextlib.ExitStack() as stack:
+            for p in self.chain({4000, 4001}):          # «apt remove arx», un .deb local, «apt install arx=…»
+                stack.enter_context(p)
+            self.assertEqual(selfprotect.package_manager(strict=True), 4000)
+        self.assertTrue(selfprotect.re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", "arx=0.1.1"))
         with contextlib.ExitStack() as stack:
             for p in self.chain({4000, 4001, 5000}):
                 stack.enter_context(p)
             self.assertIsNone(selfprotect.package_manager(strict=True), "otro dpkg aparte: dos cadenas")
+
+    def test_a_daemon_that_does_not_go_away_is_not_the_outer_one(self):
+        """packagekitd (sin Arx en su orden) lanza el dpkg: el de fuera es el dpkg, que acaba con la transacción."""
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for p in self.chain({4001}):
+                stack.enter_context(p)
+            self.assertEqual(selfprotect._outer_manager(4001), 4001)
+        with contextlib.ExitStack() as stack:
+            for p in self.chain({4000, 4001}):
+                stack.enter_context(p)
+            self.assertEqual(selfprotect._outer_manager(4001), 4000, "apt con Arx en su orden, sí")
 
     def test_bound_later_from_the_script_under_dpkg_to_apt(self):
         import contextlib
@@ -283,10 +295,14 @@ class WithoutAPermitItIsSaidOnce(unittest.TestCase):
         said = []
         p = selfprotect.StopPolicy({"protect": {"enabled": True}}, record=lambda e: None, unit="arx-dnsearly.service",
                                    ask=lambda req, **kw: {"ok": True, "live": False} if req.get("op") ==
-                                   "package_permitted" else {"ok": True, "permit": None}, gate_vouches=True)
+                                   "package_permitted" else {"ok": True, "accounts": True, "permit": None},
+                                   gate_vouches=True)
         ticks = iter(range(10_000))
         left = []
-        with mock.patch.object(selfprotect, "exit_now", lambda *a, **k: left.append(a)), \
+        from arx import accounts
+        with mock.patch.object(accounts, "governed", lambda *a, **k: True), \
+                mock.patch.object(accounts, "gate_silent", lambda *a, **k: False), \
+                mock.patch.object(selfprotect, "exit_now", lambda *a, **k: left.append(a)), \
                 mock.patch.object(selfprotect, "guardian_leave_secrets", lambda why: None), \
                 mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: 900), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 777)), \
@@ -312,8 +328,12 @@ class WithoutAPermitItIsSaidOnce(unittest.TestCase):
         said, targets = [], [[]]
         p = selfprotect.StopPolicy({"protect": {"enabled": True}}, record=lambda e: None, unit="arx-dnsearly.service",
                                    ask=lambda req, **kw: {"ok": True, "live": False} if req.get("op") ==
-                                   "package_permitted" else {"ok": True, "permit": None}, gate_vouches=True)
-        with mock.patch.object(selfprotect.os.path, "exists", lambda path: path == selfprotect.PLANNED_STOP), \
+                                   "package_permitted" else {"ok": True, "accounts": True, "permit": None},
+                                   gate_vouches=True)
+        from arx import accounts
+        with mock.patch.object(accounts, "governed", lambda *a, **k: True), \
+                mock.patch.object(accounts, "gate_silent", lambda *a, **k: False), \
+                mock.patch.object(selfprotect.os.path, "exists", lambda path: path == selfprotect.PLANNED_STOP), \
                 mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True), \
                 mock.patch.object(selfprotect, "package_manager", lambda proc="/proc", strict=False: 900), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 777)), \

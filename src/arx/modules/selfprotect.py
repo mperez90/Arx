@@ -12855,7 +12855,7 @@ def _is_arx_manager(proc: str, p: str) -> bool:
         names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
     if not names & set(PKG_TOOLS):
         return False
-    return any(re.search(r"(?:^|[/_\s])arx(?:[_.:\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p)
+    return any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p)
 
 
 def _true_manager(proc: str, pid: int, idents=None) -> bool:
@@ -12867,12 +12867,13 @@ def _true_manager(proc: str, pid: int, idents=None) -> bool:
 
 def _outer_manager(pid: int, proc: str = "/proc", idents=None) -> int:
     """El gestor de paquetes de fuera de la cadena de ese (apt, si lo lanzó apt; él mismo, si no): sube por sus padres
-    mientras sean gestores de verdad de root."""
+    mientras sean gestores de verdad de root que instalan, actualizan o quitan Arx (por su orden). Un demonio que no se
+    va (packagekitd) no lleva Arx en la suya: la subida para antes de él."""
     out = pid
     for _ in range(8):
         st = _stat(out)
         up_pid = st[0] if st else 0
-        if up_pid <= 1 or not _true_manager(proc, up_pid, idents):
+        if up_pid <= 1 or not _is_arx_manager(proc, str(up_pid)) or not _true_manager(proc, up_pid, idents):
             return out
         out = up_pid
     return out
@@ -12937,7 +12938,7 @@ def package_manager(proc: str = "/proc", strict: bool = False) -> int | None:
         if not names & set(PKG_TOOLS):
             continue
         # «arx:amd64»: apt le da a dpkg el paquete con su arquitectura (--remove, --purge)
-        if any(re.search(r"(?:^|[/_\s])arx(?:[_.:\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
+        if any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
             return int(p)
     return None
 
