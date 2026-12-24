@@ -16,6 +16,8 @@ step() { echo; echo "══ $1 ══"; }
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1"; FAILED=1; }
 v() { limactl shell "$VM" sudo "$@"; }
+# testigo: la VM contesta antes de que cuente que algo no está
+vm_absent() { v true || return 1; ! v test -e "$1"; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
 fresh_login() { ssh -F "$SSHCFG" -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=10 "lima-$VM" true; }
@@ -99,7 +101,7 @@ frozen() { local out; out=$(v sh -c 'for p in $(pgrep -f "xz-lab-payloa[d]"); do
 check "la orden queda congelada" wait_for 30 frozen
 sleep 3
 if limactl shell "$VM" test -e /tmp/xz-lab-ran; then fail "en milisegundos: no llegó a dejar su marca (200 ms)"
-  v sh -c 'stat -c "  marca: %y" /tmp/xz-lab-ran; date "+  ahora: %F %T.%N"; for p in $(pgrep -f "xz-lab-payloa[d]"); do echo "  $p $(ps -o stat=,etimes= -p $p) $(cut -d: -f3- /proc/$p/cgroup)"; done; journalctl -u arx --no-pager -n 30 | grep -iE "freez|congel|sshd|error" | tail -n 8'
+  v sh -c 'stat -c "  marca: %y" /tmp/xz-lab-ran; date "+  ahora: %F %T.%N"; for p in $(pgrep -f "xz-lab-payloa[d]"); do echo "  $p $(ps -o stat=,etimes= -p $p) $(cut -d: -f3- /proc/$p/cgroup)"; done; journalctl -u arx --no-pager -n 30 --since -10min | grep -iE "freez|congel|sshd|error" | tail -n 8'
 else pass "en milisegundos: no llegó a dejar su marca (200 ms)"; fi
 check "alerta crítica: sshd ejecutó algo antes de autenticar" wait_for 40 incident "sshd, before authenticating anyone, ran"
 crit() { local out; out=$(v cat /var/lib/arx/incidents.jsonl); grep "before authenticating anyone" <<<"$out" | grep -q '"sev": "crit"'; }
@@ -119,7 +121,7 @@ spawned() { v sh -c 'pgrep -f "sleep 0.0[1]" | sort | tr "\n" " "'; }
 sleep 3
 A=$(spawned); sleep 3; B=$(spawned)
 check "nadie de su familia sigue creando procesos" test "$A" = "$B"
-check "no llegó a dejar su marca" sh -c "! limactl shell $VM test -e /tmp/xz-fork-ran"
+check "no llegó a dejar su marca" vm_absent /tmp/xz-fork-ran
 check "Arx sigue respondiendo" v sh -c 'timeout 30 arx status >/dev/null'
 check "y sigue en guardia" v systemctl is-active -q arx
 # el scope de ESTE escenario (el de su primer proceso), no uno cualquiera
@@ -129,7 +131,7 @@ v sh -c 'pkill -CONT -f "xz-lab-payloa[d]"; pkill -CONT -f "sleep 0.0[1]"; true'
 sleep 3
 C=$(spawned)
 check "un SIGCONT ajeno no la despierta: ni procesos nuevos" test "$B" = "$C"
-check "ni su marca" sh -c "! limactl shell $VM test -e /tmp/xz-fork-ran"
+check "ni su marca" vm_absent /tmp/xz-fork-ran
 
 step "la puerta trasera se hace pasar por el usuario del comando de claves (A#10)"
 v sh -c 'for c in /sys/fs/cgroup/arxconfine.slice/arxconfine-*.scope; do echo 1 > $c/cgroup.kill; done 2>/dev/null; pkill -KILL -f "xz-lab-payloa[d]"; rm -f /tmp/xz-lab-ran; true'

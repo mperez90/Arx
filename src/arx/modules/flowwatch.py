@@ -130,6 +130,12 @@ def parse_tcp_info(info: bytes) -> dict:
     return out
 
 
+def cookie_int(raw: bytes) -> int:
+    """La cookie de inet_diag (dos u32, primero la mitad baja) como el número que da el núcleo."""
+    low, high = struct.unpack("=II", raw)
+    return low | high << 32
+
+
 def parse_dump(data: bytes) -> tuple[list[dict], bool]:
     """(sockets, ¿terminó?) de un bloque de respuestas de sock_diag."""
     out, done, off = [], False, 0
@@ -151,7 +157,7 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
         # compara con la que vio el vigía del DNS desde el arranque
         sock = {"family": fam, "state": state, "sport": struct.unpack("!H", sport)[0],
                 "dport": struct.unpack("!H", dport)[0], "src": _addr(fam, src), "dst": _addr(fam, dst),
-                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None}
+                "cookie": cookie_int(cookie), "uid": uid, "inode": inode, "mark": None}
         a = _MSG.size
         while a + 4 <= len(body):
             alen, atype = struct.unpack_from("=HH", body, a)
@@ -240,13 +246,12 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
     listening = _listening_ports() if listening is None else set(listening)
     seen, hits = set(), 0
     entries = []
-    own = None
     for s in socks or ():
         if s.get("mark") == selfnet.OWN_MARK:
-            # revisión #1: la marca de Arx en un socket que no es de Arx (CAP_NET_RAW basta para ponerla desde 5.17)
-            own = _own_socket_inodes() if own is None else own
-            if s.get("inode") and str(s["inode"]) not in own and not _arx_cgroup(s.get("cgroup")) \
-                    and len(_foreign_marks) < 64:
+            # revisión #1: la marca de Arx en un socket que no abrió Arx (CAP_NET_RAW basta para ponerla desde 5.17). De
+            # Arx es el que marcó este proceso (también si ya lo cerró: la descarga de un .deb, H11), y se compara la
+            # cookie del socket, no su inodo ni su cgroup
+            if s.get("cookie") is not None and not selfnet.opened(s["cookie"]) and len(_foreign_marks) < 64:
                 _foreign_marks.append({"uid": s.get("uid"), "inode": s.get("inode"), "dst": s.get("dst"),
                                        "port": s.get("dport"), "netns": s.get("netns"), "cgroup": s.get("cgroup")})
             continue
@@ -433,33 +438,6 @@ def _dns_saw_opening(cookies, now: float | None = None) -> bool:
 _foreign_marks: list[dict] = []
 
 
-def _arx_cgroup(cg_id) -> bool:
-    """H11 (campo rc3): ¿es el socket del cgroup del servicio de Arx (o de uno de sus hijos)? Lo dice el id del cgroup
-    que trae el propio socket (INET_DIAG, 5.7+), como exige la exención de nft. Un socket de Arx ya cerrado (la descarga
-    de un .deb de pkgseal) no estaba en /proc/self/fd cuando se miraba, y salía «? marca su conexión con la de Arx»."""
-    if not cg_id:
-        return False
-    from arx.modules import selfnet
-    mine = selfnet.own_cgroup()
-    path = _cgroup_path(cg_id) if mine else None
-    return bool(path) and (path == mine or path.startswith(mine + "/"))
-
-
-def _own_socket_inodes() -> set[str]:
-    out = set()
-    try:
-        for fd in os.listdir("/proc/self/fd"):
-            try:
-                t = os.readlink(f"/proc/self/fd/{fd}")
-            except OSError:
-                continue
-            if t.startswith("socket:["):
-                out.add(t[8:-1])
-    except OSError:
-        pass
-    return out
-
-
 def _overflow_findings(now: float) -> list[dict]:
     """Una cuenta con más conexiones de salida vivas que su cupo: lo nuevo no se sigue (se dice, una vez al día)."""
     from arx.i18n import tr
@@ -485,17 +463,26 @@ def _overflow_findings(now: float) -> list[dict]:
 
 
 def foreign_mark_findings(now: float | None = None) -> list[dict]:
-    """Los sockets con la marca de Arx que no son de Arx: alguien intenta pasar por Arx (la exención exige además su
-    cgroup, así que no pasa; pero intentarlo ya dice mucho)."""
+    """Los sockets con la marca de Arx que no abrió Arx, y los paquetes que ownmark descartó por lo mismo: alguien intenta
+    pasar por Arx."""
     from arx.i18n import tr
     now = time.time() if now is None else now
     out = []
     told = _state.setdefault("told_marks", {})
+    why = tr("only Arx's guardian marks its sockets, so that its channels survive its own blocks; anyone else doing it is "
+             "trying to slip past them")
+    from arx.modules import ownmark
+    out += ownmark.findings()
+    n = ownmark.new_drops()
+    if n and not ("dropped" in told and now - told["dropped"] < 3600):
+        told["dropped"] = now
+        out.append({"sev": "high", "kind": "own_mark_foreign",
+                    "detail": tr("the kernel dropped {n} packet(s) with Arx's own mark from a socket Arx did not open, "
+                                 "inside Arx's service", n=n),
+                    "why": why, "target": {"dropped": n}, "fp_key": "own_mark_foreign|dropped"})
     while _foreign_marks:
         e = _foreign_marks.pop(0)
         pid = _owner_pid(e.get("inode"))
-        if pid is None and not e.get("cgroup") and e.get("uid") == os.geteuid():
-            continue   # H11: de la cuenta de Arx, ya sin dueño y sin su cgroup: se cerró (la descarga de un .deb)
         try:
             exe = os.readlink(f"/proc/{pid}/exe") if pid else "?"
         except OSError:
@@ -509,9 +496,7 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
         out.append({"sev": "high", "kind": "own_mark_foreign",
                     "detail": tr("{exe} (pid {pid}, uid {uid}) marks its connection to {ip}:{port} with Arx's own mark",
                                  exe=exe, pid=pid or "?", uid=e.get("uid"), ip=e.get("dst"), port=e.get("port")),
-                    "why": tr("only Arx's service marks its sockets so its channels survive its own blocks; anyone else "
-                              "doing it is trying to slip past them (it does not work: the exemption also requires "
-                              "Arx's cgroup)"),
+                    "why": why,
                     "target": {"pid": pid, "exe": exe, "uid": e.get("uid"), "ip": e.get("dst"), "port": e.get("port")},
                     "fp_key": f"own_mark_foreign|{key}"})
     return out

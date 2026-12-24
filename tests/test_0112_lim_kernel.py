@@ -49,7 +49,7 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
                "agent": {"other": 1}, "userns": {}, "memexec": {"bprm": 0}, "mmapx": {"file": 0, "prot": 2, "flags": 3},
                "memopen": {"file": 0}, "credexec": {"old": 1}, "memdev": {"what": 0}}}
 NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonadmins", "sessions", "fcaps", "userns",
-         "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxcg", "agents", "credexp", "shield_state",
+         "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxid", "agents", "credexp", "shield_state",
          "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux")
 FDS = {k: n for n, k in enumerate(NAMES, 3)}
 
@@ -73,7 +73,7 @@ class Programs(unittest.TestCase):
                 code = kguard.program(hook, OFF, {**FDS, "_sleepable": sleepable})
                 self.assertEqual(len(code) % 8, 0, hook)
                 self.assertLess(len(code) // 8, 4096, hook)
-            bare = {k: v for k, v in FDS.items() if k not in ("exempt", "hashes", "anon_ok", "swapdevs", "arxcg",
+            bare = {k: v for k, v in FDS.items() if k not in ("exempt", "hashes", "anon_ok", "swapdevs", "arxid",
                                                               "agents")}
             kguard.program(hook, OFF, bare)
 
@@ -393,13 +393,12 @@ class Helpers(unittest.TestCase):
         put = {}
         sm.set_exempt = put.update
         sm.set_hashes = lambda h: put.__setitem__("hashes", h)
-        sm.set_swapdevs = sm.set_arxcg = lambda *a: None
+        sm.set_swapdevs = sm.set_arxid = lambda *a: None
         with mock.patch.object(kshield, "exempt_paths", return_value={}), \
                 mock.patch.object(kshield, "inner_runtime_verdicts",
                                   return_value=[{"key": b"k" * 24, "verified": True, "path": "/x", "pid": 40},
                                                 {"key": b"n" * 24, "verified": False, "path": "/y", "pid": 41}]), \
-                mock.patch.object(kshield, "swap_devices", return_value=set()), \
-                mock.patch.object(kshield, "arx_cgroups", return_value=set()):
+                mock.patch.object(kshield, "swap_devices", return_value=set()):
             sm.refresh()
         self.assertEqual(put.get(b"k" * 24), kshield.X_RUNTIME)
         self.assertNotIn(b"n" * 24, put)
@@ -799,7 +798,7 @@ class Pinned(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(root, "nobpf")))
 
     def test_the_guard_and_the_tick_births_assemble(self):
-        fds = {"pindir": 3, "pinids": 4, "pindeny": 5, "arxcg": 6}
+        fds = {"pindir": 3, "pinids": 4, "pindeny": 5, "arxid": 6}
         for dirs in ((0,), (0, 2), None):
             self.assertGreater(len(kshield.pin_guard_program(OFF, fds, dirs)), 40)
         code = kshield._birth_ne(-48, "ne", "t")
@@ -973,7 +972,7 @@ class ValuableTrees(unittest.TestCase):
 
     def test_the_programs_assemble(self):
         off = {**OFF, "func_ids": {}, "i_generation": 72, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0}
-        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxid": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18, "vabudget": 19, "vtotal": 20, "vwinused": 21}
         for _name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items():
             self.assertGreater(len(kshield.valuable_program(off, fds, kind, arg)), 8 * kshield.VT_DEPTH * 10)
 
@@ -1193,11 +1192,10 @@ class ThirdVerification(unittest.TestCase):
         put = {}
         sm.set_exempt = put.update
         sm.set_hashes = lambda h: put.__setitem__("hashed", h)
-        sm.set_swapdevs = sm.set_arxcg = lambda *a: None
+        sm.set_swapdevs = sm.set_arxid = lambda *a: None
         with mock.patch.object(kshield, "exempt_paths", return_value={}), \
                 mock.patch.object(kshield, "inner_runtime_verdicts", return_value=[]), \
                 mock.patch.object(kshield, "swap_devices", return_value=set()), \
-                mock.patch.object(kshield, "arx_cgroups", return_value=set()), \
                 mock.patch.object(kshield, "runtime_hashes", side_effect=lambda paths: {p.encode().ljust(32, b"_")
                                                                                      for p in paths}), \
                 mock.patch.object(kshield, "exe_key_of", return_value=key), \
@@ -1209,7 +1207,6 @@ class ThirdVerification(unittest.TestCase):
         with mock.patch.object(kshield, "exempt_paths", return_value={}), \
                 mock.patch.object(kshield, "inner_runtime_verdicts", return_value=[]), \
                 mock.patch.object(kshield, "swap_devices", return_value=set()), \
-                mock.patch.object(kshield, "arx_cgroups", return_value=set()), \
                 mock.patch.object(kshield, "exe_key_of", return_value=b"Z" * 24):
             put.clear()
             sm.refresh()
