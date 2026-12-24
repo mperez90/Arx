@@ -754,7 +754,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
         with mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
                 mock.patch("sys.stdout", new=out):
             accounts_cli.show_totp("ana", "JBSWY3DPEHPK3PXP")
-        self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8", self.calls[0][0][3]], 10)])
+        self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8"], 10)])   # el enlace, por la entrada estándar
         self.assertIn("JBSW Y3DP EHPK 3PXP", out.getvalue())   # la clave sale igual
 
     def test_profile_says_systemd_did_not_answer(self):

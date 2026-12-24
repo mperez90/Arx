@@ -3210,7 +3210,7 @@ sudo arx witness verify <servidor>           # comprobar su copia del registro d
 En cada servidor a proteger:
 
 ```bash
-sudo arx witness add https://testigo:8445 --pin <sha256> --code <código> --key <llave>   # emparejar (cuenta; lo imprime `pair`)
+sudo arx witness add https://testigo:8445 --pin <sha256> --key <llave>   # emparejar (cuenta): pide el código que imprime `pair` (o --code-stdin)
 sudo arx witness status                      # testigos, último latido aceptado, cuánto registro se envió
 sudo arx witness test                        # un latido ahora (cuenta)
 sudo arx witness pause 30m --reason "actualizar el kernel"   # vas a parar Arx (cuenta; como mucho 24 h)
@@ -3590,7 +3590,7 @@ sudo arx console passkey                     # un código de un solo uso para a�
 sudo arx console password                    # la clave de la consola: con el código de 6 dígitos, la otra forma de entrar
 ```
 
-En cada servidor: `sudo arx witness add https://consola:8445 --pin <sha256> --code <código>` (se reconoce sola
+En cada servidor: `sudo arx witness add https://consola:8445 --pin <sha256>`, escribiendo el código cuando lo pida (se reconoce sola
 como consola). Luego abre la pantalla desde tu ordenador por un túnel SSH:
 
 ```bash
@@ -3984,7 +3984,7 @@ Core es gratis y no necesita clave. Pro y Business se abren tras la fase de prue
 
 ```bash
 sudo arx license status                # nivel, clave (tapada), caducidad, última comprobación
-sudo arx license activate <CLAVE>      # activar una clave Pro/Business en este servidor
+sudo arx license activate              # activar una clave Pro/Business en este servidor (la pide; o --key-stdin)
 sudo arx license deactivate            # liberar la activación (antes de reinstalar el servidor)
 ```
 
@@ -3994,7 +3994,7 @@ como mucho, baja a Core: la defensa nunca se detiene.
 **Flota (Business):**
 
 ```bash
-sudo arx fleet enroll --console <URL> --token <TOKEN>
+sudo arx fleet enroll --console <URL>   # pide el token (o --token-stdin)
 sudo arx fleet status
 sudo arx fleet sync            # latido e incidentes ahora
 ```
@@ -4206,9 +4206,9 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
-| `arx license` | `activate <CLAVE>`, `status`, `deactivate` | licencia |
-| `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | consola de flota (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --code <código> [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
+| `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | licencia |
+| `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | consola de flota (Business) |
+| `arx witness` | `add <URL> --pin <sha256> --key <llave> [--code-stdin] [--name N]`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock`, `tree-accept <árbol>` | autoprotección: nadie para Arx sin una cuenta (sección 11.16) |
