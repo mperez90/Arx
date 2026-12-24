@@ -78,5 +78,11 @@ class TheVouchedTransactionOfThePackage(unittest.TestCase):
         self.assertEqual(len(self.poll(k, MGR_START + 1)), 1)          # su número es de otro proceso
 
 
+class WithoutAProcessTable(unittest.TestCase):
+    def test_there_is_no_transaction(self):
+        self.assertIsNone(selfprotect.package_manager("/no/such/proc"))
+        self.assertFalse(selfprotect.package_transaction("/no/such/proc"))
+
+
 if __name__ == "__main__":
     unittest.main()

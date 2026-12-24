@@ -10278,7 +10278,7 @@ def package_manager(proc: str = "/proc") -> int | None:
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
-        return False
+        return None
     for p in pids:
         try:
             with open(f"{proc}/{p}/cmdline", "rb") as f:
