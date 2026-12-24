@@ -24,8 +24,8 @@ _ONE = "NFT.S"                                                    # los que Pyth
 _FIXED = {"i": 4, "g": 8, "y": 16}
 _ERRORS = (SyntaxError, ValueError, IndexError, RecursionError, MemoryError, OverflowError)
 # lo que lleva un objeto de código, según la versión (el número con el que empieza el .pyc): cuántos números delante, y
-# detrás «o» un objeto, «n» un número y «-» la ruta. De 3.8 a 3.10, y de 3.11 a 3.14
-_CODE = ((3400, 3450, 6, "oooooo-ono"), (3450, 3650, 5, "ooooo-oonoo"))
+# detrás «o» un objeto, «n» un número y «-» la ruta. De 3.8 a 3.10, y de 3.11 a 3.15 (la 3.16 empieza en el 3700)
+_CODE = ((3400, 3450, 6, "oooooo-ono"), (3450, 3700, 5, "ooooo-oonoo"))
 
 
 class _Reader:
@@ -112,6 +112,11 @@ def _node(kind: str, parts) -> bytes:
     return h.digest()
 
 
+def known(cache: bytes) -> bool:
+    """¿Es de una versión de Python de la que se sabe qué lleva cada parte? De otra no se puede decir nada."""
+    return _Reader(b"", cache).code is not None
+
+
 def digest(cache: bytes) -> str | None:
     """El resumen de lo que hay en un .pyc, el mismo cada vez que Python lo escribe de la misma fuente. None si no es
     bytecode de una versión que se conozca, o no lo escribió Python: todo lo de una fuente dice la misma ruta."""
@@ -123,12 +128,12 @@ def digest(cache: bytes) -> str | None:
     return _leaf(cache[:4].hex(), got).hex() if len(reader.paths) < 2 else None
 
 
-def compiled_from(source: bytes, cache: bytes, name: str, mark: str | None = None) -> bool:
+def compiled_from(source: bytes, cache: bytes, name: str, mark: str | None = None) -> bool | None:
     """¿`cache` (un .pyc entero, que se llama `name`) es lo que sale de compilar `source` con este Python? `mark`: su
-    resumen, si ya se tiene. False también si no se puede saber."""
+    resumen, si ya se tiene. None: no se puede saber (es de otro Python, o de uno que no se conoce); no es un sí."""
     magic = importlib.util.MAGIC_NUMBER
-    if cache[:4] != magic:
-        return False
+    if cache[:4] != magic or not known(cache):
+        return None
     level = re.search(r"\.opt-([12])\.pyc$", name)
     got = mark or digest(cache)
     try:

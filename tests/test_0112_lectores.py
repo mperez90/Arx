@@ -740,6 +740,21 @@ class TheModulesNextToAScript(_Server):
         self.near["/opt/c/copia.py"] = [self.mod("/opt/c/a.py"), self.mod("/opt/c/b.py", at=2)]
         self.assertIsNone(self.said(self.ev(PY, "/opt/c/copia.py")), "el mismo contenido, tocado")
 
+    def test_bytecode_of_a_python_arx_does_not_know(self):
+        """No se da por bueno: cuenta como está, se dice que no se sabe, y si cambia se vuelve a decir."""
+        self.content["/opt/c/copia.py"] = "c"
+        kept = "/opt/c/__pycache__/a.cpython-399.pyc"
+        self.near["/opt/c/copia.py"] = [self.mod("/opt/c/a.py")]
+        self.assertNotIn("no conoce", self.said(self.ev(PY, "/opt/c/copia.py"))["why"])
+        self.near["/opt/c/copia.py"] = [self.mod(kept, fsworker.UNKNOWN + "1" * 64), self.mod("/opt/c/a.py")]
+        f = self.said(self.ev(PY, "/opt/c/copia.py"))
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("1 de los ficheros que tiene al lado son bytecode de una versión de Python que Arx no conoce", f["why"])
+        self.accept(f)
+        self.assertIsNone(self.said(self.ev(PY, "/opt/c/copia.py")))
+        self.near["/opt/c/copia.py"][0] = self.mod(kept, fsworker.UNKNOWN + "2" * 64)
+        self.assertEqual(self.said(self.ev(PY, "/opt/c/copia.py"))["sev"], "crit")
+
     def test_a_script_of_a_package(self):
         self.packages["/usr/bin/otro.py"] = "otro"
         self.near["/usr/bin/borg"] = [self.mod("/usr/bin/otro.py")]

@@ -109,6 +109,7 @@ _IMPORTS = (".py", ".pyc", ".so")
 _METADATA = (".dist-info", ".egg-info")
 SOURCE_CAP = 256 << 10   # un fichero de Python más grande no se compila (cuesta memoria): cuenta el bytecode que haya de él
 CACHE_CAP = 2 << 20      # y el bytecode más grande no se lee: cuenta el resumen del fichero
+UNKNOWN = "?"            # delante del resumen de un bytecode que no se sabe leer: ni es el de su fuente ni deja de serlo
 WALK_S = 10.0            # lo más que se tarda en mirar lo que hay junto a un guion
 NAMES_CAP = 50_000       # los nombres que se miran, entre todos los directorios, para saber qué puede cargar un guion
 MEMORY_CAP = 96 << 20    # lo que ese trabajador puede pedir de más (un módulo de verdad de 256 KB pide menos de 40)
@@ -149,7 +150,8 @@ def _module(path: str) -> list:
 def _caches(folder: str, names: list[str], until: float) -> list | None:
     """El bytecode guardado (`folder`/__pycache__) de las fuentes de ese directorio que no es el que sale de compilarlas,
     como lo de _module: Python lo carga en su lugar. Su resumen es el de lo que lleva (pycache.digest), sin la fecha de la
-    fuente. El que sí lo es no cuenta: Python lo escribe solo. None si se hace tarde (`until`) o hay demasiado."""
+    fuente; el de un Python que no se conoce, el del fichero, con UNKNOWN delante. El que sí lo es no cuenta: Python lo
+    escribe solo. None si se hace tarde (`until`) o hay demasiado."""
     from arx.modules import pycache
     out, at, sources = [], os.path.join(folder, "__pycache__"), {n for n in names if n.endswith(".py")}
     inside = _names(at)
@@ -169,10 +171,10 @@ def _caches(folder: str, names: list[str], until: float) -> list | None:
         _beat()
         mark = pycache.digest(data)
         _beat()
-        if mark and src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name, mark):
+        if mark and src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name, mark) is True:
             continue
         mine = _module(path)               # se firma después de leerlo: uno que cambie entre medias no se reconoce
-        mine[2] = mine[2] and (mark or mine[2])
+        mine[2] = mine[2] and (mark or (mine[2] if pycache.known(data) else UNKNOWN + mine[2]))
         out.append(mine)
     return out
 

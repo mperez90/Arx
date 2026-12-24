@@ -218,6 +218,20 @@ class TheBytecodePythonKept(_Tree):
             f.write(b"\x61\x0d\r\n" + data[4:])
         self.assertEqual(self.near(), ["__pycache__/a.cpython-39.pyc", "a.py"])
 
+    def test_of_a_python_nobody_knows_yet(self):
+        """No se sabe si sale de su fuente: cuenta, por el fichero entero, y se dice que no se sabe."""
+        at = os.path.relpath(self.compile(), self.d)
+        with open(os.path.join(self.d, at), "rb") as f:
+            data = f.read()
+        self.assertEqual(self.near(), ["a.py"])
+        with mock.patch.object(pycache, "_CODE", ()):
+            self.assertEqual(self.near(), [at, "a.py"])
+            self.assertEqual(self.whole[0][2], fsworker.UNKNOWN + hashlib.sha256(data).hexdigest())
+            self.assertEqual(self.whole[1][2], hashlib.sha256(SOURCE).hexdigest())
+            with mock.patch.object(fsworker, "_module", lambda p: [p, None, None]):
+                self.near()
+            self.assertEqual(self.whole[0][1:], [None, None], "el que no se deja leer sigue sin resumen")
+
     def test_without_its_source_python_does_not_look_at_it(self):
         self.put("c/__pycache__/b.cpython-313.pyc", "c/__pycache__/nota.txt", "c/__pycache__/a.py")
         self.assertEqual(self.near(), ["a.py"])
@@ -403,7 +417,8 @@ class TheComparison(unittest.TestCase):
         self.assertIsNone(pycache.digest(b"\1\2\r\n" + bytes(12) + good), "de una versión que no se conoce")
         self.assertFalse(self.same(b"N"))
         with mock.patch.object(pycache, "compile", create=True) as asked:      # de otra versión, ni se compila
-            self.assertFalse(pycache.compiled_from(SOURCE, b"\0\0\r\n" + bytes(12) + good, "a.cpython-313.pyc"))
+            for magic in (b"\0\0\r\n", b"\x61\x0d\r\n"):
+                self.assertIsNone(pycache.compiled_from(SOURCE, magic + bytes(12) + good, "a.cpython-313.pyc"))
         asked.assert_not_called()
         for source in (b"print 'dos'\n", b"\xff\xfe", b"\0"):
             self.assertFalse(self.same(self.code, source=source))
@@ -448,7 +463,7 @@ class TheComparison(unittest.TestCase):
         old = b"c" + b"".join(nums) + b"".join(objs[:8]) + nums[1] + objs[9]
         new = b"c" + b"".join(nums[:5]) + b"".join(objs[:8]) + nums[1] + b"".join(objs[8:])
         for magic, good, bad in ((3413, old, new), (3425, old, new), (3439, old, new), (3495, new, old), (3531, new, old),
-                                 (3571, new, old), (3627, new, old)):
+                                 (3571, new, old), (3627, new, old), (3650, new, old), (3666, new, old), (3699, new, old)):
             head = struct.pack("<H", magic) + b"\r\n" + bytes(12)
             self.assertTrue(pycache.digest(head + good), magic)
             self.assertIsNone(pycache.digest(head + bad), magic)
@@ -456,12 +471,17 @@ class TheComparison(unittest.TestCase):
             self.assertEqual(pycache.digest(head + good), pycache.digest(head + other), "la ruta no cuenta")
             for part in (nums[1], objs[0], objs[7]):
                 self.assertNotEqual(pycache.digest(head + good), pycache.digest(head + good.replace(part, part[:-1] + b"!")), part)
-        for magic in (3379, 3399, 3650, 9999):
+            self.assertTrue(pycache.known(head))
+        for magic in (0, 3379, 3399, 3700, 9999):
+            head = struct.pack("<H", magic) + b"\r\n" + bytes(12)
+            self.assertFalse(pycache.known(head), magic)
             for code in (old, new):
-                self.assertIsNone(pycache.digest(struct.pack("<H", magic) + b"\r\n" + bytes(12) + code), magic)
-        self.assertTrue(self.same(self.code))
+                self.assertIsNone(pycache.digest(head + code), magic)
+        self.assertIs(self.same(self.code), True)
         with mock.patch.object(pycache, "_CODE", ()):              # ni la de este Python: no se sabe si es el mismo
-            self.assertFalse(self.same(self.code))
+            self.assertIsNone(self.same(self.code))
+            self.assertIsNone(pycache.compiled_from(SOURCE, self.HEAD + marshal.dumps(self.code), "a.pyc", "ya resumido"))
+        self.assertTrue(pycache.known(self.HEAD), "la de este Python")
 
     def test_so_many_parts_and_no_more(self):
         of = lambda n: pycache.digest(self.HEAD + b"<" + struct.pack("<i", n) + b"N" * n)  # noqa: E731

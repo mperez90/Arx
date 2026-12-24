@@ -642,7 +642,8 @@ def identify(e: dict) -> dict:
     if near:
         others += f"|+{hashlib.sha256(repr([[p, h] for p, _s, h in near]).encode()).hexdigest()[:16]}"
     return {**out, "pkg": None, "id": f"{path}|sha256:{sums[0][:32]}{tail}{others}{end}",
-            "with": [p for p in loose if p in site] + code + strange, "near": 0 if strange else len(near)}
+            "with": [p for p in loose if p in site] + code + strange, "near": 0 if strange else len(near),
+            "unread": sum(h.startswith(fsworker.UNKNOWN) for _p, _s, h in near)}
 
 
 def _load() -> dict:
@@ -808,6 +809,10 @@ def finding(e: dict) -> dict | None:
             out["why"] += "  · " + tr("The Python modules next to it ({n}) count as part of it: a change in any of them "
                                        "is told again. If it does not use them, put it in a directory of its own",
                                        n=who["near"])
+        if who.get("unread") and codes:
+            out["why"] += "  · " + tr("{n} of the files next to it are bytecode of a Python version Arx does not know: it "
+                                       "cannot tell whether Python made them from their source, so they count as they are, "
+                                       "and it is told again when Python writes them again", n=who["unread"])
     elif who.get("crowd"):
         out["why"] += ". " + tr("It says it was {path}, and next to it there are more Python modules than Arx compares: "
                                 "put it in a directory of its own and you will be able to accept it", path=who["crowd"])
