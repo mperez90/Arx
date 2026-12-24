@@ -430,6 +430,7 @@ class Refresh(unittest.TestCase):
         self.assertEqual(self.r.ubuntu(doc), (
             {"6.8.0": {"generic": "8.8"}, "6.14.0": {"generic": "37.37"}},
             {"4.4.0": ["aws"], "4.15.0": ["generic"], "6.17.0": ["aws", "generic"]}))
+        self.assertEqual(self.r._ubuntu_base("linux-hwe-6.14", "noble", ""), "6.14.0")      # el nombre, aunque sin versión
 
     def test_debian(self):
         row = "<tr><td>linux{own}</td><td>source</td><td>{rel}</td><td>{ver}</td></tr>\n"
