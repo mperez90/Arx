@@ -225,6 +225,7 @@ class Uninstalling(_WithTPM, _Gate):
         for i in range(5):
             with open(os.path.join(real, f"cosa{i}.json"), "w") as f:
                 f.write("{}")                                               # lo que no es huella, que va primero
+        os.symlink(os.path.join(real, uninstall.UNFINISHED_MARK), os.path.join(real, "otra"))   # un enlace a ella, no es ella
         with mock.patch.dict(os.environ, {"ARX_STATE_DIR": link}), \
                 mock.patch.object(tpmseal, "available", lambda: False):
             ctx = {"dirs": uninstall._dirs(), "by": "mperez"}
@@ -243,6 +244,7 @@ class Uninstalling(_WithTPM, _Gate):
                     break
                 self.assertTrue(os.path.exists(os.path.join(link, uninstall.UNFINISHED_MARK)), k)
         self.assertIsNone(why)
+        self.assertFalse(os.path.lexists(os.path.join(real, "otra")))
 
     def test_without_accounts_no_permit_is_asked_and_root_is_who_did_it(self):
         self._services_stop()
