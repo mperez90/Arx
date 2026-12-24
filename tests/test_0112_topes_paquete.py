@@ -105,6 +105,24 @@ class TheVouchedTransactionOfThePackage(unittest.TestCase):
         self.assertEqual(len(self.poll(k, MGR_START + 1)), 1)          # su número es de otro proceso
 
 
+class TheRefusedDowngradeIsAskedToTheGate(unittest.TestCase):
+    def refused(self, status, absent):
+        from arx.modules import upgrade_permit
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: status), \
+                mock.patch.object(selfprotect, "gate_absent", lambda: absent), \
+                mock.patch.object(upgrade_permit, "_in_transaction", lambda pid, root, born: (root, born) == (MGR, 5)):
+            return upgrade_permit.refused_here()
+
+    def test_what_the_gate_says(self):
+        self.assertTrue(self.refused({"ok": True, "downgrade_refused": [MGR, 5]}, False))
+        self.assertFalse(self.refused({"ok": True, "downgrade_refused": [MGR, 6]}, False))   # otra transacción
+        self.assertFalse(self.refused({"ok": True, "downgrade_refused": None}, False))
+
+    def test_a_gate_alive_that_does_not_answer_refuses_and_without_a_gate_nothing_is_refused(self):
+        self.assertTrue(self.refused(None, False))
+        self.assertFalse(self.refused(None, True))
+
+
 class WithoutAProcessTable(unittest.TestCase):
     def test_there_is_no_transaction(self):
         self.assertIsNone(selfprotect.package_manager("/no/such/proc"))

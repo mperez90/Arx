@@ -774,6 +774,10 @@ class WhatThePackageSaysAtTheEnd(_Scripts):
         r, _calls = self.postinst("abort-upgrade", "0.1.1.1")
         self.assertNotIn("updated", r.stdout)
         self.assertIn("Arx stays at 0.1.3: the change to 0.1.1.1 was undone.", r.stdout)
+        for args in (("abort-remove",), ("abort-remove", "in-favour", "otro", "1.0"),
+                     ("abort-deconfigure", "in-favour", "otro", "1.0")):
+            r, _calls = self.postinst(*args)
+            self.assertNotIn("updated", r.stdout, args)           # solo configure dice de qué versión a cuál
 
     def test_an_upgrade_of_a_configured_arx_says_one_line(self):
         with open(os.path.join(self.d, "etc/arx/config.json"), "w") as f:
