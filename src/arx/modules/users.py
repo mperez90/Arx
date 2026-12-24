@@ -3569,8 +3569,69 @@ def explain_template(a: dict, ctx: dict) -> dict:
             "does_not_fit": [s["text"] for s in a["signals"]], "recommendation": rec, "evidence_used": []}
 
 
+EXPLAIN_DAILY = 10          # 0.1.3 (F5): explanations of the AI per account and day
+EXPLAIN_KEEP_S = 24 * 3600  # the last one is kept and shown again (the chat, the console)
+
+
+def _explain_path():
+    return config.state_dir() / "users-explain.json"
+
+
+def explain_cached(name: str, now: float | None = None) -> dict | None:
+    """The last explanation of the AI for that account, if it is less than a day old."""
+    now = time.time() if now is None else now
+    e = (config.read_json(_explain_path(), {}) or {}).get(name) or {}
+    last = e.get("last") if isinstance(e, dict) else None
+    return last if isinstance(last, dict) and now - float(last.get("at") or 0) < EXPLAIN_KEEP_S else None
+
+
+def explain_left(name: str, now: float | None = None) -> int:
+    """How many explanations of the AI are left today for that account."""
+    now = time.time() if now is None else now
+    e = (config.read_json(_explain_path(), {}) or {}).get(name) or {}
+    used = int(e.get("n") or 0) if isinstance(e, dict) and e.get("day") == time.strftime("%Y-%m-%d", time.gmtime(now)) \
+        else 0
+    return max(0, EXPLAIN_DAILY - used)
+
+
+def _explain_spend(name: str, ex: dict | None, now: float) -> bool:
+    """One explanation of today's for that account (False: none left today); with `ex`, it is kept as the last."""
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    with config.locked("users-explain", soft=True):
+        d = config.read_json(_explain_path(), {}) or {}
+        d = {k: v for k, v in d.items() if isinstance(v, dict) and now - float((v.get("last") or {}).get("at") or now)
+             < 7 * 86400} if isinstance(d, dict) else {}
+        e = d.setdefault(name, {})
+        if e.get("day") != day:
+            e.update(day=day, n=0)
+        if ex is None:
+            if int(e.get("n") or 0) >= EXPLAIN_DAILY:
+                return False
+            e["n"] = int(e.get("n") or 0) + 1
+        else:
+            e["last"] = {**ex, "at": now}
+        if _is_root():
+            try:
+                config.write_json(_explain_path(), d)
+            except OSError:
+                pass
+    return True
+
+
 def explain_ai(a: dict, ctx: dict, cfg: dict | None = None, eng=None) -> dict | None:
-    """La explicación del operador IA sobre el expediente; None sin IA o si no contesta bien (sale la plantilla)."""
+    """La explicación del operador IA sobre el expediente; None sin IA o si no contesta bien (sale la plantilla).
+    0.1.3 (F5): at most EXPLAIN_DAILY a day per account (the gauge of AI spending still counts); the last one stays a
+    day."""
+    now = time.time()
+    if not _explain_spend(a["name"], None, now):
+        return None
+    ex = _explain_ai(a, ctx, cfg, eng)
+    if ex is not None:
+        _explain_spend(a["name"], ex, now)
+    return ex
+
+
+def _explain_ai(a: dict, ctx: dict, cfg: dict | None = None, eng=None) -> dict | None:
     from arx import engine, redact
     from arx.ai import dossier as ds
     from arx.ai import privacy
@@ -3582,6 +3643,12 @@ def explain_ai(a: dict, ctx: dict, cfg: dict | None = None, eng=None) -> dict | 
         return None
     d = dossier(a, ctx)
     anon = privacy.Anonymizer(bool(((cfg.get("ai") or {}).get("anonymize"))))
+    lg = a.get("logins") or {}
+    try:   # 0.1.3 (F5): the person's own origins, as net-N with their country if the reputation cache has it
+        from arx.modules import intel
+        anon.personal([*(lg.get("origins") or []), lg.get("last_origin")], intel.cached)
+    except Exception:  # noqa: BLE001 - without the cache, net-N alone
+        anon.personal([*(lg.get("origins") or []), lg.get("last_origin")])
     fence = redact.nonce()
     data = redact.untrusted("telemetry", anon.text(ds.render(d)), fence)
     system = redact.fenced(EXPLAIN_SYSTEM.format(lang="Spanish" if lang() == "es" else "English"), fence)
@@ -3630,7 +3697,9 @@ def explain_cli(name: str, ai: bool = True, as_json: bool = False) -> int:
         for p in a["paths"][:10]:
             print(f"    · [{level_name(p['level'])}] {printable(p['text'])}")
     by = tr("by your AI ({model})", model=ex.get("model") or ex.get("provider") or "?") if ex["by"] == "ai" \
-        else tr("from Arx's template (no AI configured or no answer)")
+        else tr("from Arx's template (no AI configured or no answer)") if not ai or explain_left(name) \
+        else tr("from Arx's template (the {n} explanations of the AI of today for this account are used up)",
+                n=EXPLAIN_DAILY)
     print(tr("\n  In plain words, {by}:", by=by))
     print("    " + printable_lines(ex["summary"]).replace("\n", "\n    "))
     if ex["timeline"]:
@@ -3713,11 +3782,12 @@ def chat_explain(name: str, ctx: dict | None = None) -> str:
     a = _find(name, ctx)
     if a is None:
         return tr("There is no account {name} on this server. See them all with:  /users", name=for_chat(name))
-    ex = explain_template(a, ctx)
+    ex = explain_cached(a["name"]) or explain_template(a, ctx)   # the AI's, if one was made on the server today
     lines = [for_chat(ex["summary"])]
     if ex["does_not_fit"]:
         lines.append(tr("What does not fit:"))
         lines += ["  · " + for_chat(t) for t in ex["does_not_fit"][:5]]
     lines.append(tr("Recommendation: {r}", r=for_chat(ex["recommendation"])))
-    lines.append(tr("With your AI, on the server:  sudo arx users explain {name}", name=for_chat(a["name"])))
+    if ex.get("by") != "ai":
+        lines.append(tr("With your AI, on the server:  sudo arx users explain {name}", name=for_chat(a["name"])))
     return "\n".join(lines)

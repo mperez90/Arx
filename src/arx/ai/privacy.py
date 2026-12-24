@@ -66,6 +66,7 @@ class Anonymizer:
         self._users: list[str] = []
         self._hosts: list[str] = []
         self._own: set[str] = set()
+        self._personal: dict[str, str] = {}   # 0.1.3 (F5): a person's own origins, as net-N (with country if known)
         if enabled:
             self._own = _own_ips()
             self._users = sorted(self._accounts(), key=len, reverse=True)
@@ -104,12 +105,28 @@ class Anonymizer:
             s = re.sub(rf"(?<![\w.-]){re.escape(u)}(?![\w-])", lambda m, u=u: self._token(u, "user"), s)
         return s
 
+    def personal(self, ips, info=None) -> None:
+        """The public addresses a person logs in from are personal data, not an attacker's: they go to the model as
+        net-N (and the country, if Arx already knows it), never in clear. `info(ip)` → {"country": …} or None."""
+        for ip in ips or ():
+            try:
+                norm = str(ipaddress.ip_address(str(ip)))
+            except ValueError:
+                continue
+            if norm in self._own or _internal(norm) or ipaddress.ip_address(norm).is_loopback:
+                continue
+            got = (info(norm) if info else None) or {}
+            cc = str(got.get("country") or "")[:2]
+            self._personal[norm] = f" ({cc})" if re.fullmatch(r"[A-Z]{2}", cc) else ""
+
     def _ip(self, m) -> str:
         ip = m.group(0)
         try:
             norm = str(ipaddress.ip_address(ip))
         except ValueError:
             return ip
+        if norm in self._personal:
+            return self._token(norm, "net") + self._personal[norm]
         if norm in self._own:
             return self._token(ip, "ip-host")
         return self._token(ip, "ip-int") if _internal(ip) else ip

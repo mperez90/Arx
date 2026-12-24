@@ -13836,4 +13836,6 @@ ES = {
         'La lista cambió desde que se vio: no se aceptó nada. Mírala otra vez.',
     '· {id} · {account} · until {until} UTC · {reason} · scope: {scope}':
         '· {id} · {account} · hasta las {until} UTC · {reason} · alcance: {scope}',
+    "from Arx's template (the {n} explanations of the AI of today for this account are used up)":
+        'de la plantilla de Arx (las {n} explicaciones de la IA de hoy para esta cuenta ya se usaron)',
 }

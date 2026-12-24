@@ -308,6 +308,7 @@ _ENTRIES = (
     StateFile("trust.json", "trust", run_overlay=True, lock="trust"),
     StateFile("trusttime.json", "trusttime"),
     StateFile("upgrade-permit.json", "upgrade_permit"),
+    StateFile("users-explain.json", "users", lock="users-explain"),
     StateFile("users-known.json", "users"),
     StateFile("users-tx.json", "users", lock="users-tx"),
     StateFile("work-windows.json", "workwin", lock="work-windows"),
