@@ -76,6 +76,12 @@ class Base(unittest.TestCase):
             f.write(data)
         return path
 
+    def tick(self):
+        """La hora que el núcleo pone a los ficheros avanza a saltos: hasta el siguiente, para que lo de antes quede antes."""
+        now = webroots._file_clock()
+        while webroots._file_clock() == now:
+            time.sleep(0.001)
+
 
 class WhatRuns(Base):
     def host(self, procs, ports=()):
@@ -748,7 +754,8 @@ class ASiteWithItsOwnAccount(Base):
         webworkers.reset()
         self.live(servers={FPM}, uids={ME})
         self.patch(webroots, "time", mock.Mock(wraps=time, time_ns=lambda: time.time_ns() + 10**9))
-        self.patch(webroots, "_file_clock", time.time_ns)
+        if sys.platform != "linux":                             # ahí lee su reloj, que no es el cambiado
+            self.patch(webroots, "_file_clock", time.time_ns)
         self.scan(), self.scan()
         webworkers.missed()
         with open(path, "ab") as f:
@@ -768,6 +775,7 @@ class ASiteWithItsOwnAccount(Base):
         self.live(servers={FPM}, uids={ME})
         with open(a, "ab") as f:
             f.write(SHELL)
+        self.tick()
         self.assertEqual(self.told(), [])                       # sin avisos perdidos, el directorio no ha cambiado
         webworkers.missed()
         with open(b, "ab") as f:
@@ -1010,6 +1018,7 @@ class AWholeLap(Base):
     def test_without_room_to_remember_them_what_is_new_is_what_changed(self):
         self.patch(webroots, "FILES_LOOSE", 0)
         self.patch(webroots, "max", lambda a, b=None: b if a == 1000 else max(a) if b is None else max(a, b))
+        self.tick()
         self.lap(), self.lap()
         self.assertLess(len(webroots.state()[self.root]["files"]), len(self.want))
         self.assertEqual(self.lap()[1], [])

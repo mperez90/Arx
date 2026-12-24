@@ -732,11 +732,12 @@ class TheWholeActor(Base):
         self.host.add(63, 1002, 1001, cron, "/usr/bin/dash")                              # corre con otra
         self.host.add(64, 1001, 1001, cron, "/usr/sbin/sshd")
         self.host.add(65, 1001, 1001, cron, "/usr/bin/arx")
-        self.host.add(66, 1001, 1001, "system.slice/arx.service", "/usr/bin/arx")        # se está comprobando si es de Arx
+        # con la cuenta y la sesión de ella no hay ningún servicio de Arx que esperar a comprobar
+        other = self.host.add(66, 1001, 1001, "system.slice/arx.service", "/usr/bin/arx")
         with mock.patch.object(r, "protected_daemon", lambda exe, pid=None: "sshd" if pid == 64 else None), \
                 mock.patch.object(r, "_is_own_process", lambda pid: pid == 65), \
                 mock.patch.object(selfprotect, "maybe_arx", lambda pid: True):
-            self.assertEqual(actors._rest_of(1001), [(mine, 1060)])
+            self.assertEqual(actors._rest_of(1001), [(mine, 1060), (other, 1066)])
 
     def test_what_counts_as_clear_signs(self):
         f = {"kind": "executables", "sev": "high", "target": {"exe": "/x"}}

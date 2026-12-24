@@ -703,7 +703,8 @@ def _hold_rest(f: dict, a: dict, now=None) -> bool:
 
 def _rest_of(uid: int) -> list[tuple[int, int]]:
     """Los procesos con la sesión de entrada de esa cuenta y su uid que no están ya en una sesión congelada ni en una celda
-    de Arx (su `systemd --user` y lo que lance, sus tareas de cron)."""
+    de Arx (su `systemd --user` y lo que lance, sus tareas de cron). Aquí no se espera a saber si algo es un servicio de Arx
+    (actuators._spared): ninguno lleva la cuenta ni la sesión de entrada de nadie."""
     from arx.modules import proctable
     out = []
     for pid in proctable.pids():
@@ -711,7 +712,7 @@ def _rest_of(uid: int) -> list[tuple[int, int]]:
             continue
         cg, birth = confinement._cgroup_of(pid) or "", procsig.birth_of(pid)
         if birth is None or f"{confinement._CONFINE_SLICE}/" in f"/{cg}/" or freezer._cgroup_frozen(cg) \
-                or actuators._spared(pid) or policy.protected_daemon(None, pid):
+                or actuators._is_own_process(pid) or policy.protected_daemon(None, pid):
             continue
         out.append((pid, birth))
         if len(out) >= 512:

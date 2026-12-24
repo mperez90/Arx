@@ -327,6 +327,9 @@ class ServiceOrder(unittest.TestCase):
             poll = rec("keeper.poll", [])
             close = rec("keeper.close")
 
+            def loose(self):
+                """Aún no se sabe: la llave no se ha abierto."""
+
         def loop_once(g):
             calls.append("loop_once")
             g.stop.set()
