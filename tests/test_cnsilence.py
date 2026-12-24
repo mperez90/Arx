@@ -180,6 +180,19 @@ class Hears(Base):
             self.beat(a, b)
         self.assertEqual((self.k.threads, a.deaf, b.deaf), (1, False, False))
 
+    @mock.patch.object(cnsilence, "_tries", [0])
+    def test_a_try_of_one_is_not_a_birth_for_the_other(self):
+        e, seen, fork = self.ear(), [], self.k.fork
+        self.k.untold()
+        self.k.fork = lambda **kw: (fork(**kw), seen.append(cnsilence.births()))       # el otro lector mira en medio
+        self.beat(e)
+        self.beat(e)
+        self.assertEqual((seen, cnsilence.births(), cnsilence._tries), ([101], 101, [1]))
+        self.k.room = False
+        self.k.untold()
+        self.beat(e)
+        self.assertEqual((cnsilence.births(), cnsilence._tries), (102, [1]))           # sin sitio para el hilo no se cuenta
+
     def test_a_short_wait_is_not_a_beat(self):
         e = self.ear()
         self.k.untold()
