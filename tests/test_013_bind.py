@@ -4,6 +4,10 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
 import argparse  # noqa: E402
 import io  # noqa: E402
 import unittest  # noqa: E402
@@ -38,6 +42,7 @@ class LearntHere(unittest.TestCase):
     def test_creating_the_superadmin_binds_the_session(self):
         with mock.patch.object(accounts, "load", return_value={"accounts": {}}), \
                 mock.patch.object(accounts, "lost", return_value=False), \
+                mock.patch.object(accounts, "governed_traces", return_value=None, create=True), \
                 mock.patch.object(config, "load_config", return_value={}), \
                 mock.patch.object(accounts, "init_superadmin", return_value=(True, "", "s", ["w"] * 12)), \
                 mock.patch.object(accounts, "require_key", return_value=False), \

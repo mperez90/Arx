@@ -5,6 +5,10 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
 import io  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402

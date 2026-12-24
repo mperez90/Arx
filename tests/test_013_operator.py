@@ -3,6 +3,10 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
 import time  # noqa: E402
 import threading  # noqa: E402
 import unittest  # noqa: E402
@@ -150,6 +154,27 @@ class TheGateKeepsTheWindows(unittest.TestCase):
         r = self.k._lock_window_of(1001, 7, 100)                        # containing the account closes it
         self.assertTrue(r["closed"])
         self.assertEqual(self.k.windows[-1]["closed_by"], "contained")
+
+    def test_it_ends_with_its_session_and_opens_no_valuable_tree(self):
+        with mock.patch.object(selfprotect, "_session_anchor", return_value={"anchor": [4242, 99]}):
+            self._open()
+        w = self.k.windows[-1]
+        self.assertEqual(w["anchor"], [4242, 99])
+        kc = mock.Mock()
+        with mock.patch.object(selfprotect, "_session_alive", return_value=True):
+            self.k._valuable_windows(kc)
+        self.assertEqual(kc.set_valuable_windows.call_args[0][0], [])          # never a door to the trees
+        self.assertIsNone(w["closed_by"])
+        with mock.patch.object(selfprotect, "_session_alive", return_value=False):
+            self.k._valuable_windows(kc)
+        self.assertEqual(w["closed_by"], "session_ended")
+        self.assertLessEqual(w["until"], time.time())
+
+    def test_taking_back_an_accounts_codes_closes_its_work_window(self):
+        self._open()
+        out = self.k._revoke_with({"ana"})
+        self.assertTrue(out.get("window"))
+        self.assertEqual(self.k.windows[-1]["closed_by"], "codes_revoked")
 
     def test_the_officer_confirms_it_is_that_person(self):
         self._open()

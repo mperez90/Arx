@@ -583,7 +583,8 @@ def _alerts_between(since: float, until: float) -> list[str]:
 
 
 HOW = {None: N_("it expired"), "session": N_("closed from its session"), "another": N_("another one was opened"),
-       "contained": N_("the account was contained")}
+       "contained": N_("the account was contained"), "session_ended": N_("its session ended"),
+       "codes_revoked": N_("the codes of its Arx account were taken back")}
 
 
 def summary(w: dict, rec: dict | None = None) -> str:

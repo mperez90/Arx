@@ -13768,4 +13768,8 @@ ES = {
         '{detail}: no es algo que Arx acepte aquí; sigue su propio camino (arx findings)',
     'confirmed by {name}':
         'confirmado por {name}',
+    'its session ended':
+        'acabó su sesión',
+    'the codes of its Arx account were taken back':
+        'se retiraron los códigos de su cuenta de Arx',
 }

@@ -4260,8 +4260,13 @@ class Keeper:
         if gone:
             out["passes"] = len(gone)
         now = time.time()
+        for w in list(getattr(self, "windows", None) or []):   # 0.1.3: the work windows of those accounts, too
+            if w.get("kind") == "work" and w.get("account") in names and float(w.get("until") or 0) > now:
+                self._end_work(w, "codes_revoked", now)
+                out["window"] = True
         if float(getattr(self, "unlocked_until", 0) or 0) > now and \
-                any(w.get("account") in names and w.get("until", 0) > now for w in getattr(self, "windows", None) or []):
+                any(w.get("account") in names and w.get("until", 0) > now and w.get("kind") != "work"
+                    for w in getattr(self, "windows", None) or []):
             self._unlock_until(0.0, None, "lock")
             out["window"] = True
         if float(getattr(self, "mod_unlocked_until", 0) or 0) > now and \
@@ -5983,14 +5988,17 @@ class Keeper:
         now = time.time()
         for w in list(self.windows):   # la sesión que la abrió ya acabó: lo que quede de ella no la hereda
             if float(w.get("until") or 0) > now and not _session_alive(w):
-                self._window_session_ended(w, now)
+                if w.get("kind") == "work":   # 0.1.3: a work window too, with its summary
+                    self._end_work(w, "session_ended", now)
+                else:
+                    self._window_session_ended(w, now)
         mw = self.__dict__.get("mod_window")
         if mw and self.mod_unlocked_until > now and not _session_alive(mw):   # la de módulos, igual
             self.mod_unlocked_until = now
             self.mod_window = self._mod_unlocked_by = None
             self._sync_modules()
         open_ = [w for w in list(self.windows) if w.get("loginuid") is not None and w.get("ses") is not None
-                 and float(w.get("until") or 0) > now]
+                 and float(w.get("until") or 0) > now and w.get("kind") != "work"]   # a work window opens no tree
         kc.set_valuable_windows([(w["loginuid"], w["ses"], float(w["until"])) for w in open_])
         was = self.__dict__.get("_vt_open", {})
         cur = {(w["loginuid"], w["ses"]): w for w in open_}
@@ -9792,7 +9800,7 @@ class Keeper:
         w = {"kind": "work", "id": secrets.token_hex(4), "account": g["account"], "loginuid": ident[0],
              "ses": ident[1], "since": now, "until": until, "b_since": nb, "b_until": nb + spec["seconds"],
              "reason": spec["reason"], "scope": spec["scope"], "origin": spec.get("origin"), "closed_by": None,
-             "confirmed": None}
+             "confirmed": None, **_session_anchor(pid, ident[1])}   # it ends with its session, as Arx's windows do
         works = [x for x in self.windows if x.get("kind") == "work"][-(WORK_WINDOWS_KEPT - 1):]
         self.windows = [x for x in self.windows if x.get("kind") != "work"][-WINDOWS_KEPT:] + works + [w]
         self._event("work_window_opened", account=g["account"], id=w["id"], until=until, reason=spec["reason"])
