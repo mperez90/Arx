@@ -381,6 +381,7 @@ class Tracker:
         self.unmarked_at = 0.0
         self.busy = False          # el bucle del gate tiene eventos leídos sin atender
         self.counts = collections.Counter()
+        self.failed: list[str] = []         # carpetas que no se pudieron tratar, con su motivo
 
     # las ventanas, de la autoprotección (mismo proceso)
     def windows(self, now: float) -> list[dict]:
@@ -412,12 +413,11 @@ class Tracker:
         with self.lock:
             if open_now:
                 for d in dirs:
-                    if d not in self.marked and self.libc.fanotify_mark(
-                            self.fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR, DIR_MASK, -100, d.encode()) == 0:
+                    if d not in self.marked and self._mark_dir(FAN_MARK_ADD, d):
                         self.marked.append(d)
             else:
                 for d in self.marked:
-                    self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE | FAN_MARK_ONLYDIR, DIR_MASK, -100, d.encode())
+                    self._mark_dir(FAN_MARK_REMOVE, d)
                 if self.marked:
                     self.unmarked_at = time.monotonic()
                 self.marked = []
@@ -426,6 +426,20 @@ class Tracker:
             for key in [k for k, r in self.authored.items() if not 0 <= now - r["at"] <= KEEP_S]:
                 self.authored.pop(key, None)
                 self._unmark_inode(key)
+
+    def _mark_dir(self, how: int, d: str) -> bool:
+        """La ruta, en los bytes del sistema de ficheros. Una que falla, sea por lo que sea, no para las demás: se cuenta
+        y sale en el estado del gate."""
+        try:
+            return self.libc.fanotify_mark(self.fd, how | FAN_MARK_ONLYDIR, DIR_MASK, -100, os.fsencode(d)) == 0
+        except Exception as _err:  # noqa: BLE001
+            from arx.modules import vitals
+            vitals.swallowed("opwrites.Tracker._mark_dir", _err)
+            self.counts["path_errors"] += 1
+            line = f"{d}: {type(_err).__name__}"
+            if len(self.failed) < 20 and line not in self.failed:
+                self.failed.append(line)
+            return False
 
     def _mark_inode(self, efd: int, key: tuple[int, int]) -> bool:
         if key in self.inode_fds:
