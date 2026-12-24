@@ -1233,17 +1233,18 @@ def _drop_jobs(user: str) -> list[str]:
     return out
 
 
-def _can_log_in(user: str) -> bool:
+def _can_log_in(user: str, ips=None) -> bool:
     """¿Es una puerta? Con shell de entrada y con contraseña o llaves, también una cuenta de sistema (en pruebas:
     `backup`, uid 34, con /bin/bash y la contraseña que el bot adivinó desde dentro, quedó abierta tras la contención)."""
-    from arx.modules import response
+    from arx.modules import doors, response
     try:
         p = pwd.getpwnam(user)
     except KeyError:
         return False
     if p.pw_uid == 0 or not response._login_shell(user):
         return False
-    return p.pw_uid >= 1000 or response._can_log_in(user)
+    # rc4 (puertas): la misma verdad que la guarda de no dejar fuera, leída al revés: lo seguro y lo dudoso son puerta
+    return doors.can_get_in(user, origins=ips)   # from where the intruder came: the sshd of those addresses
 
 
 def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
@@ -1265,10 +1266,12 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
     if rep["evidence"]:
         rep["done"].append(tr("programs kept as evidence: {q}", q=", ".join(rep["evidence"])))
     # la cuenta: si puede entrar al sistema y no es la última de administración
-    if _can_log_in(user) and priv != "root":
+    if _can_log_in(user, actor.get("ips")) and priv != "root":
         ip = (actor.get("ips") or [""])[0]
+        ats = sorted(str(s.get("at")) for s in actor["signals"] if s.get("at"))
         f = {"kind": "login_users", "sev": "crit", "detail": tr("intrusion confirmed on account {user}", user=user),
-             "target": {"user": f"{user}@{ip}" if ip else user}, "fp_key": f"intrusion|{user}"}
+             "target": {"user": f"{user}@{ip}" if ip else user}, "fp_key": f"intrusion|{user}",
+             **({"since": ats[0]} if ats else {})}   # rc4 (puertas): el comienzo, para «lo de antes del incidente»
         ident = response.contain_identity(f, tr("Arx, on its own: intrusion confirmed by deterministic signals"),
                                           cfg=cfg, indefinite_origin=True)
         rep["done"].append(ident.get("summary") or "")

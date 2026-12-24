@@ -422,7 +422,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "guard_restart_hung", "hold_area_stop_slow", "hold_ended", "hold_ended_origin_gone", "hold_ended_orphan",
     "hold_reapplied", "identity_refused", "identity_unlocked", "incident", "intel_key_rejected", "intel_off",
     "intel_report_off", "intel_report_on", "intel_reported", "intrusion_brake", "landlock_followed",
-    "landlock_healed", "lock_reapplied", "log_flooded", "log_foreign_file", "net_blocked", "network_error",
+    "landlock_healed", "lock_reapplied", "lockout_accepted", "log_flooded", "log_foreign_file", "net_blocked", "network_error",
     "notify_result", "operator_action", "operator_block", "orphan_released", "pending_linked", "pidfd_fallback",
     "profile_cut_open",
     "profile_shared", "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten",

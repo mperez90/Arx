@@ -405,6 +405,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     if not sealed:
         return []  # una base sin nada sellado (formato antiguo): no hay contra qué comparar
     findings: list[dict] = []
+    _quietly(baseline.refresh_door_seals, False)   # rc4 (puertas): la contraseña y los grupos de cada cuenta, sellados
     sensors.poll_writers()  # la autoría al día antes de comparar (y para invalidar la caché)
     now_files, overflow = integrity.snapshot(cached=True, writers=sensors.writers_of)
     for g in overflow:

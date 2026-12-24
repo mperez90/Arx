@@ -2357,6 +2357,16 @@ medium otherwise, and `arx accept` for an Ansible or a CI account that does it o
 For root or the last admin account the only response is your decision: `sudo arx authorize <id>` blocks the origin
 and closes that session. The account itself stays open.
 
+**Who counts as another way in.** Before it takes access away from an account, Arx checks whether anyone else who
+administers can still get in today, as sshd, PAM, shadow and sudo really work for each account (its shell, the expiry
+of the account and of its password, `AllowUsers` and `DenyUsers`, `PermitRootLogin`, `AuthenticationMethods`, the
+StrictModes of its keys file, each key's options, `PubkeyAcceptedAlgorithms`, revoked keys, the PAM stack, `sudo`
+and `requiretty`). Only what is certain counts, and only what was already in the accepted baseline before the
+incident started: a key, a group or a sudo rule added since then does not make anyone "another way in". When Arx does
+not lock an account for this reason, the alert says why, which accounts still get in and why each of the others does
+not count, and gives the exact order to lock it anyway: `sudo arx authorize <id> --accept-lockout` (an account with
+`decide`, key and code; if nobody else can get in, only your provider's console will).
+
 ### 10.3 Guardrails
 
 - Arx never acts on your SSH port, PID 1, itself, the host's own IPs (IPv4 and IPv6), its default gateways and DNS

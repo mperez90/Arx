@@ -644,9 +644,13 @@ def cmd_authorize(args: argparse.Namespace) -> int:
     # lo que vas a autorizar, antes de pedirte nada
     print(f"  [{item['sev']}] {printable(item['detail'])}")
     print(f"  → {printable(item['remediation'])}")
-    if not _authorized("decide", "authorize"):
+    lockout = bool(getattr(args, "accept_lockout", False))
+    if lockout:   # rc4 (puertas): bloquear la cuenta aunque pueda ser la última que puede entrar
+        print(tr("  ⚠ With --accept-lockout the account is locked even if nobody else can get in: then only your "
+                 "provider's console will."))
+    if not _authorized("decide", "authorize --accept-lockout" if lockout else "authorize"):
         return 1
-    item = response.authorize_pending(args.pending_id)
+    item = response.authorize_pending(args.pending_id, accept_lockout=lockout)
     print(tr("✓ Authorized: {detail}", detail=printable(item['detail'])))
     print(tr("  Remediation: {remediation}", remediation=printable(item['remediation'])))
     print(tr("  Executed:    {executed}", executed=printable(item.get('executed', '—'))))
@@ -1183,6 +1187,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help=tr("as JSON, for scripts"))
     p_auth = sub.add_parser("authorize", help=tr("view/approve pending Tier 2 actions"))
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
+    p_auth.add_argument("--accept-lockout", action="store_true",
+                        help=tr("lock the account even if it could be the last one that can get in"))
     from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
     ai_cli.register(sub)
     from arx.modules import config_cli, remote
