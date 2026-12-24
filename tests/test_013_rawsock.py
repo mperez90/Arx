@@ -13,7 +13,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx.modules import attack, baseline, egressbook, flowwatch, netcover, netroles, provenance, rawsock  # noqa: E402
+from arx.modules import attack, baseline, egressbook, exeid, flowwatch, netcover, netroles, provenance, rawsock  # noqa: E402
 
 NOW, DAY = 1_790_000_000.0, 86400
 PACKET = "sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n"
@@ -210,6 +210,34 @@ class Told(Case):
                 self.assertEqual((rawsock.findings([], learning=True, now=NOW), self.learned), ([], learned))   # sin comprobar, tampoco se aprende
         self.assertIn(("ifup@eth0.service", 10), asked)
 
+    def test_every_process_of_who_carries_the_network(self):
+        self.there(*[("unit:keepalived.service", "packet")] * 3)
+        for i, pid in enumerate((10, 11, 12)):
+            rawsock._state["of"][i].update(pid=pid, program=f"p{pid}")
+        for other, told in ((True, []), (None, []), (False, ["p12"])):
+            with mock.patch.object(netroles, "verified", lambda unit, pid, other=other: {11: None if other is False else True, 12: other}.get(pid, True)):
+                self.assertEqual([f["target"]["program"] for f in rawsock.findings([], now=NOW)], told)
+
+    def test_what_cannot_be_checked_for_long(self):
+        self.there(("unit:keepalived.service", "packet"))
+        at = rawsock._state["at"]
+        with mock.patch.object(netroles, "verified", lambda unit, pid: None):
+            for more in (0, 60, rawsock.DOUBT_S - 1):
+                rawsock._state["at"] = at + more
+                self.assertEqual(rawsock.findings([], now=NOW), [])
+            rawsock._state["at"] = at + rawsock.DOUBT_S
+            (f,) = rawsock.findings([], now=NOW)
+            self.assertEqual((f["sev"], f["item"], f["target"]["principal"]), ("low", "unit:keepalived.service unchecked", "unit:keepalived.service"))
+            self.assertIn("no se pudo comprobar que python3 sea el programa de su paquete", f["detail"])
+            self.assertEqual(rawsock.findings(["unit:keepalived.service unchecked"], now=NOW), [])
+            self.assertEqual((rawsock.findings([], learning=True, now=NOW), self.learned), ([], []))
+        with mock.patch.object(netroles, "verified", lambda unit, pid: True):
+            self.assertEqual(rawsock.findings([], now=NOW), [])
+        with mock.patch.object(netroles, "verified", lambda unit, pid: None):
+            self.assertEqual(rawsock.findings([], now=NOW), [])                    # se supo entre medias: se empieza a contar otra vez
+        with mock.patch.object(netroles, "verified", lambda unit, pid: False):       # y haber aceptado aquello no vale para esto
+            self.assertEqual([f["sev"] for f in rawsock.findings(["unit:keepalived.service unchecked"], now=NOW)], ["med"])
+
     def test_a_session_while_somebody_is_there(self):
         for who in ("session:ana", "uid:root"):
             for alone, born, told in ((None, 1e6 - 60, 0), (5000.0 - rawsock.ALONE_S, 1e6 - 60, 1), (5001.0 - rawsock.ALONE_S, 1e6 - 60, 0),
@@ -269,9 +297,12 @@ class ByItsPackage(unittest.TestCase):
             p = mock.patch.object(provenance, name, fn)
             p.start()
             self.addCleanup(p.stop)
-        p = mock.patch("arx.modules.pkgdb.generation", lambda: "1")
-        p.start()
-        self.addCleanup(p.stop)
+        self.its, self.runs, self.born, self.gen = exeid.SAME, (8, 1), 100.0, "1"
+        for what, fn in (("pkgdb.generation", lambda: self.gen), ("exeid.of", lambda pid, path: self.its), ("procid.started_at", lambda pid: self.born),
+                         ("fusefence.stat_proc_exe", lambda pid: mock.Mock(st_dev=self.runs[0], st_ino=self.runs[1]))):
+            p = mock.patch(f"arx.modules.{what}", fn)
+            p.start()
+            self.addCleanup(p.stop)
 
     def ok(self, **more):
         netroles.reset()
@@ -283,7 +314,10 @@ class ByItsPackage(unittest.TestCase):
         self.assertIs(self.ok(), True)
         self.assertIs(netroles.verified("keepalived.service", 10), True)
         self.assertEqual(self.asked, ["keepalived.service"])                      # una vez, y se guarda
-        self.assertIs(self.ok(exe="/usr/sbin/keepalived (deleted)"), True)        # se actualizó con él en marcha
+        for its, good in ((exeid.UPDATED, True), (exeid.COPY, True), (exeid.OTHER, False), (exeid.IMAGE, False), (None, None)):
+            for exe in ("/usr/sbin/keepalived (deleted)", "/usr/sbin/keepalived"):
+                self.assertIs(self.ok(exe=exe, its=its), good, (exe, its))          # lo que corre, no solo su ruta
+        self.its = exeid.SAME
         self.assertIs(self.ok(sound=None), True)
         self.assertIs(self.ok(exe="/usr/sbin/dhclient"), True)                    # un ayudante conocido
 
@@ -302,6 +336,22 @@ class ByItsPackage(unittest.TestCase):
         self.assertIs(self.ok(), True)                                            # no se guardó el «no se sabe»
         with mock.patch.object(provenance, "available", lambda: False):
             self.assertIs(self.ok(frag=None), True)                               # sin base de paquetes, vale el nombre
+
+    def test_what_is_kept_is_of_that_process(self):
+        self.assertIs(self.ok(), True)
+        self.its = exeid.OTHER
+        for name, value in (("born", 200.0), ("runs", (8, 2)), ("gen", "2"), ("exe", "/usr/sbin/keepalived (deleted)")):
+            before = getattr(self, name)
+            self.assertIs(netroles.verified("keepalived.service", 10), True)
+            setattr(self, name, value)
+            self.assertIs(netroles.verified("keepalived.service", 10), False, name)
+            setattr(self, name, before)
+        self.assertIs(netroles.verified("keepalived.service", 11), False)
+        self.gen = None                                                            # el gestor acaba de escribir: no se guarda
+        self.assertIs(netroles.verified("keepalived.service", 12), False)
+        self.its = exeid.SAME
+        self.assertIs(netroles.verified("keepalived.service", 12), True)
+        self.assertIsNone(self.ok(born=None))
 
     def test_names(self):
         self.assertEqual([netroles.named(w, netroles.NETWORK) for w in ("unit:frr.service", "unit:ifup@eth0.service", "unit:frr2.service", "image:frr", "unit:web@frr.service")],

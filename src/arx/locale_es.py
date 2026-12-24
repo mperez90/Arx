@@ -11367,6 +11367,8 @@ ES = {
         "un monitor de red: si es tuyo, arx accept",
     "there is an open socket that writes its own packets ({kinds}) and no process shows it as its own":
         "hay un socket abierto que escribe sus propios paquetes ({kinds}) y ningún proceso lo enseña como suyo",
+    "{who} has a socket that writes its own packets ({kinds}), and it could not be checked that {program} is the program of its package":
+        "{who} tiene un socket que escribe sus propios paquetes ({kinds}), y no se pudo comprobar que {program} sea el programa de su paquete",
     "an unknown container": "un contenedor desconocido",
     "{a} and {b} use the same network address on {net}: {mac}": "{a} y {b} usan la misma dirección de red en {net}: {mac}",
     "the interface {name}": "la interfaz {name}",

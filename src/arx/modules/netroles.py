@@ -2,8 +2,9 @@
 
 Un cliente de DHCP abre un socket de paquete, un demonio de rutas uno crudo y el de la hora habla por UDP con direcciones sueltas:
 es su trabajo, y no se dice. Que un servicio se llame como uno de ellos no basta: su unidad es la de un paquete, nada cambia lo que
-arranca, y el programa que lo hace es el de ese mismo paquete, sin tocar. Un ayudante conocido (`dhclient` dentro de
-NetworkManager) vale con ser de un paquete. En un host sin base de paquetes contra la que mirar, vale el nombre."""
+arranca, y el programa que lo hace es el de ese mismo paquete, sin tocar. Se mira lo que corre, no solo su ruta (`exeid`): el fichero
+que hay en ella, o el que había antes de actualizar su paquete con el servicio en marcha. Un ayudante conocido (`dhclient` dentro
+de NetworkManager) vale con ser de un paquete. En un host sin base de paquetes contra la que mirar, vale el nombre."""
 from __future__ import annotations
 
 import os
@@ -17,11 +18,11 @@ NETWORK = frozenset((
     "ovs-vswitchd", "openvswitch-switch", "libvirtd", "virtnetworkd", "arpwatch", "arpwatch@", "suricata", "snort", "zeek", "softflowd",
     "pmacctd", "ntopng"))
 CLOCKS = frozenset(("systemd-timesyncd", "chrony", "chronyd", "ntp", "ntpd", "ntpsec", "openntpd", "ntpd-rs"))
-HELPERS = frozenset(("dhclient", "dhcpcd", "udhcpc", "dnsmasq", "wpa_supplicant", "hostapd", "radvd"))
+HELPERS = frozenset(("dhclient", "dhcpcd", "udhcpc", "dnsmasq", "wpa_supplicant", "hostapd", "radvd", "teamd", "pppoe", "avahi-autoipd", "arping"))
 KEEP_S = 3600.0
 KEPT_MAX = 256
 _lock = threading.Lock()
-_kept: dict[tuple, tuple[float, bool]] = {}      # (unidad, programa, sus paquetes) → (cuándo, sí o no)
+_kept: dict[tuple, tuple[float, bool]] = {}      # (unidad, proceso, lo que corre, los paquetes) → (cuándo, sí o no)
 
 
 def reset() -> None:
@@ -39,22 +40,27 @@ def named(who: str, names: frozenset) -> str | None:
 
 def verified(unit: str, pid: int) -> bool | None:
     """¿Ese proceso es el programa del paquete de esa unidad? None si no se puede saber ahora."""
-    from arx.modules import pkgdb, provenance
+    from arx.modules import exeid, fusefence, pkgdb, procid, provenance
     if not provenance.available():
         return True
-    exe = provenance._exe(pid)
-    if not exe:
+    exe, runs, born = provenance._exe(pid), fusefence.stat_proc_exe(pid), procid.started_at(pid)
+    if not exe or born is None:
         return None
-    exe = exe.removesuffix(" (deleted)")             # se actualizó con el servicio en marcha
     try:
-        key, now = (unit, exe, pkgdb.generation()), time.monotonic()
+        packages, now = pkgdb.generation(), time.monotonic()
+        key = (unit, pid, born, exe, runs and (runs.st_dev, runs.st_ino), packages)
         with _lock:
             hit = _kept.get(key)
         if hit and now - hit[0] < KEEP_S:
             return hit[1]
-        got = _of_its_package(unit, exe)
+        its = exeid.of(pid, exe)
+        if its is None:
+            return None
+        got = its in (exeid.SAME, exeid.COPY, exeid.UPDATED) and _of_its_package(unit, exe.removesuffix(" (deleted)"))
     except provenance.NoAnswer:
         return None
+    if packages is None:                             # el gestor acaba de escribir: vale para ahora
+        return got
     with _lock:
         if len(_kept) >= KEPT_MAX:
             _kept.clear()

@@ -33,13 +33,15 @@ LOOKS = 5                     # las veces que se busca antes de decirlo: al verl
 AGAIN_MAX_S = 3600
 ALONE_S = 300                 # solo durante este tiempo: cerrar una sesión tarda un momento en llevarse lo suyo
 LONG_S = 12 * 3600
+DOUBT_S = 1800                # el tiempo sin poder comprobar de quién es el programa de un servicio de la red antes de decirlo
 _lock = threading.Lock()
-_state: dict = {"now": None, "of": {}, "lost": {}}      # lo que hay; {inodo: de quién es}; {inodo: (veces, cuándo toca otra)}
+# lo que hay; {inodo: de quién es}; {inodo: (veces, cuándo toca otra)}; {servicio sin comprobar: desde cuándo}
+_state: dict = {"now": None, "of": {}, "lost": {}, "doubt": {}}
 
 
 def reset() -> None:
     with _lock:
-        _state.update(now=None, of={}, lost={})
+        _state.update(now=None, of={}, lost={}, doubt={})
 
 
 # ── lo que da el núcleo ──────────────────────────────────────────────────────
@@ -172,11 +174,15 @@ def _counts(of: dict, at: float) -> bool:
     return who.startswith(("unit:", "image:", "pod:", "container:", "cron:", "user-unit:"))
 
 
-def _its_job(of: dict) -> bool | None:
-    """¿Es uno de los servicios que llevan la red de este host? None si no se puede comprobar ahora."""
+def _its_job(ofs: list[dict]) -> tuple[bool | None, dict]:
+    """¿Es uno de los servicios que llevan la red de este host, en cada proceso que tiene uno? None si no se puede comprobar ahora. Y
+    el proceso del que se habla: el primero que no lo es."""
     from arx.modules import netroles
-    unit = netroles.named(of["who"], netroles.NETWORK)
-    return netroles.verified(unit, of["pid"]) if unit else False
+    unit = netroles.named(ofs[0]["who"], netroles.NETWORK)
+    if not unit:
+        return False, ofs[0]
+    got = [(netroles.verified(unit, of["pid"]), of) for of in ofs]
+    return next((g for want in (False, None) for g in got if g[0] is want), (True, ofs[0]))
 
 
 def findings(known, learning: bool = False, now: float | None = None) -> list[dict]:
@@ -193,23 +199,34 @@ def findings(known, learning: bool = False, now: float | None = None) -> list[di
             continue
         # lo de una sesión va con su programa: aceptar uno no vale para lo que esa cuenta abra después
         name = f"{of['who']} {of['exe']}" if _by_hand(of["who"]) else of["who"]
-        by.setdefault(name, {**of, "kinds": set()})["kinds"].add(kind)
+        e = by.setdefault(name, {"kinds": set(), "by": {}})
+        e["kinds"].add(kind)
+        e["by"].setdefault(of["pid"], of)
     mine, learn, out = set(known or ()), [], []
     settling = egressbook.settling("rawsock", time.time() if now is None else now)
+    doubt, _state["doubt"] = _state["doubt"], {}
     for name, e in sorted(by.items()):
         fresh = sorted(item for k in e["kinds"] if (item := printable(f"{name} {k}")) not in mine)
-        if not fresh or (job := _its_job(e)):
+        if not fresh:
             continue
-        # lo que alguien dejó corriendo y se fue no es lo de siempre de este servidor, por mucho que Arx acabe de llegar
-        if learning or known is None or settling and not _by_hand(e["who"]):
-            learn += fresh if job is False else []
+        job, of = _its_job(list(e["by"].values()))
+        if job:
             continue
         if job is None:
-            continue                                                      # se sabrá en la próxima
+            _state["doubt"][name] = doubt.get(name, at)
+        # lo que alguien dejó corriendo y se fue no es lo de siempre de este servidor, por mucho que Arx acabe de llegar
+        if learning or known is None or settling and not _by_hand(of["who"]):
+            learn += fresh if job is False else []
+            continue
         kinds = sorted(e["kinds"])
-        out.append(_told(fresh, tr("{who} has a socket that writes its own packets ({kinds}), opened by {program}", who=e["label"],
-                                   kinds=", ".join(kinds), program=printable(e["program"])),
-                         {"principal": e["who"], "label": e["label"], "program": e["program"], "exe": e["exe"], "pid": e["pid"], "sockets": kinds}))
+        if job is None:                                                   # se sabrá en la próxima; si no, también se dice
+            if at - _state["doubt"][name] >= DOUBT_S and (item := printable(f"{name} unchecked")) not in mine:
+                out.append({**_told([item], tr("{who} has a socket that writes its own packets ({kinds}), and it could not be checked that "
+                                               "{program} is the program of its package", who=of["label"], kinds=", ".join(kinds),
+                                               program=printable(of["program"])), _target(of, kinds)), "sev": "low"})
+            continue
+        out.append(_told(fresh, tr("{who} has a socket that writes its own packets ({kinds}), opened by {program}", who=of["label"],
+                                   kinds=", ".join(kinds), program=printable(of["program"])), _target(of, kinds)))
     if lost and not learning and (fresh := [i for k in lost if (i := f"{NOBODY} {k}") not in mine]):
         out.append(_told(fresh, tr("there is an open socket that writes its own packets ({kinds}) and no process shows it as its own",
                                    kinds=", ".join(lost)), {"sockets": lost}))
@@ -218,6 +235,10 @@ def findings(known, learning: bool = False, now: float | None = None) -> list[di
     elif learn:
         baseline.update_items(SET, learn)
     return out
+
+
+def _target(of: dict, kinds: list[str]) -> dict:
+    return {"principal": of["who"], **{k: of[k] for k in ("label", "program", "exe", "pid")}, "sockets": kinds}
 
 
 def _told(items: list[str], detail: str, target: dict) -> dict:
