@@ -379,6 +379,15 @@ class EveryProgram(unittest.TestCase):
                 self.assertEqual(cfg_problems(kguard.program(hook, OFF, f)), [], hook)
 
 
+class TheMarks(unittest.TestCase):
+    def test_each_mark_says_one_thing(self):
+        """Lo negado llega al guardián con un número (`sig`) por cada cosa: dos con el mismo dirían la una por la otra."""
+        marks = {name: value for name, value in vars(bpflsm).items() if name.endswith("_MARK") and isinstance(value, int)}
+        self.assertGreater(len(marks), 12)
+        self.assertEqual(sorted(marks.values()), sorted(set(marks.values())), marks)
+        self.assertFalse([n for n, v in marks.items() if not 65 <= v <= 255], "por encima de las señales de verdad")
+
+
 class SweepCatchesWhatTheReviewMeasured(unittest.TestCase):
     """La revisión metió un bloque muerto en tres variantes de producción y la prueba anterior pasaba. Esta no."""
 
