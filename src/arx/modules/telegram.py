@@ -32,7 +32,7 @@ POLL_S = 25
 MAX_FAILS = 5
 LOCKOUT_S = 900
 MAX_MUTE_H = 72
-HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
+HELP = (N_("Commands:\n/status · /findings · /pending · /report\n/actions [account]: what an account did\n"
            "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
@@ -48,7 +48,7 @@ HELP = (N_("Commands:\n/status · /findings · /pending · /report\n"
 _ALIASES = {"/ayuda": "/help", "/estado": "/status", "/hallazgos": "/findings", "/pendientes": "/pending",
             "/informe": "/report", "/callar": "/mute", "/autorizar": "/authorize", "/desbloquear": "/unlock",
             "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume",
-            "/confirmar": "/confirm", "/contener": "/contain"}
+            "/confirmar": "/confirm", "/contener": "/contain", "/acciones": "/actions"}
 _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True}
 
 
@@ -613,6 +613,9 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return _pendientes()
     if cmd == "/report":
         return _informe()
+    if cmd == "/actions":   # 0.1.3 (F2): what an account did, by kind; the detail stays on the server
+        from arx.modules import actionlog
+        return actionlog.chat_text(args[0] if args else None)
     if cmd == "/mute":
         hours = args[0].rstrip("h") if args else ""
         if not (hours.isdigit() and 0 <= int(hours) <= MAX_MUTE_H):

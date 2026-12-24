@@ -4603,6 +4603,8 @@ nuevo. No son para uso manual.
 | `/pausa <30m-4h> <código>` | `/pause` | una pausa de mantenimiento (sección 7.13) |
 | `/reanudar` | `/resume` | terminar ya la pausa |
 | `/confirmar <id> <código>` | `/confirm` | confirmar lo que se pidió desde la consola |
+| `/acciones [<cuenta>]` | `/actions` | lo que hizo una cuenta en los últimos 7 días, por tipo (el detalle se queda en el servidor: `arx users actions`) |
+| `/contener <cuenta> [<código>]` | `/contain` | lo que haría contenerla; con el código, lo hace (sección 5.1.5) |
 | `/ayuda` | `/help` | la lista |
 
 **Códigos de salida.** 0 cuando el comando hizo lo que se le pidió; 1 cuando no pudo, o la respuesta es

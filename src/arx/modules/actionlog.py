@@ -3293,3 +3293,61 @@ def verify_cli(as_json: bool = False) -> int:
     for p in r["problems"]:
         print("  · " + printable(p))
     return 1
+
+
+# ── 0.1.3 (demo): what an account did, in the chat ───────────────────────────
+# the chat says kinds and counts, never paths, keys or addresses (the same rule as /contain): the detail stays on the
+# server (arx users actions <account>)
+CHAT_KINDS = (("package_", N_("packages")), ("exec_file", N_("programs no package installed, run")),
+              ("file_", N_("sensitive files")), ("task_", N_("scheduled tasks")), ("service_", N_("units")),
+              ("ssh_key_", N_("SSH keys")), ("port_", N_("ports opened")), ("account_", N_("accounts")),
+              ("loginuid_", N_("accounts")), ("group_", N_("group memberships")),
+              ("password_", N_("passwords")), ("sudo_change", N_("sudo rules")), ("sudo", N_("commands as root")),
+              ("su", N_("commands as root")), ("container_", N_("containers")),
+              ("many", N_("actions counted without detail")))
+CHAT_DAYS = 7
+
+
+def _chat_kind(what: str) -> str:
+    for prefix, label in CHAT_KINDS:
+        if what == prefix or (prefix.endswith("_") and what.startswith(prefix)):
+            return label
+    return N_("other actions")
+
+
+def chat_text(account: str | None = None, days: int = CHAT_DAYS) -> str:
+    """`/actions [account]` in the chat: what an account did in the last `days` days, by kind, with how sure Arx is;
+    without an account, one line each."""
+    from arx.redact import printable
+    if not account:
+        idx = load_state().get("index") or {}
+        lines = [tr("▸ Arx: what each account did ({n} recorded action(s))",
+                    n=sum(int(e.get("n") or 0) for e in idx.values()))]
+        for u, e in sorted(idx.items(), key=lambda kv: -int(kv[1].get("n") or 0))[:20]:
+            lines.append(tr("  {user}: {n} · strong {s} · weak {w} · last {last}", user=printable(u), n=e.get("n", 0),
+                            s=e.get("strong", 0), w=e.get("weak", 0), last=str(e.get("last") or "?")))
+        if not idx:
+            lines.append(tr("  Nothing recorded yet: Arx records what accounts do from the moment it guards the server."))
+        lines.append(tr("One account:  /actions <account>"))
+        return "\n".join(lines)
+    acts = read(account, time.time() - days * 86400)
+    name = printable(account)
+    if not acts:
+        return tr("Arx has recorded nothing done by {name} in the last {days} days.", name=name, days=days)
+    by: dict[str, list[int]] = {}
+    for a in acts:
+        n = 1 + int((a.get("repeat") or {}).get("n") or 0)
+        c = by.setdefault(_chat_kind(str(a.get("what") or "")), [0, 0])
+        c[0 if a.get("certainty") == STRONG else 1] += n
+    strong = sum(c[0] for c in by.values())
+    weak = sum(c[1] for c in by.values())
+    lines = [tr("▸ Arx: what {name} did in the last {days} days ({n} action(s) · {s} strong · {w} weak):", name=name,
+                days=days, n=strong + weak, s=strong, w=weak)]
+    for label, (s, w) in sorted(by.items(), key=lambda kv: -sum(kv[1])):
+        lines.append(tr("  · {what}: {n} ({s} strong, {w} weak)", what=tr(label), n=s + w, s=s, w=w))
+    last = (acts[-1].get("when") or {}).get("t")
+    if isinstance(last, (int, float)):
+        lines.append(tr("  the last: {when}", when=time.strftime("%Y-%m-%d %H:%M", time.localtime(last))))
+    lines.append(tr("The detail, on the server:  arx users actions {name}  ·  to contain it:  /contain {name}",
+                    name=name))
+    return "\n".join(lines)

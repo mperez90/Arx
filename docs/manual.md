@@ -4529,6 +4529,8 @@ manual use.
 | `/pause <30m-4h> <code>` | `/pausa` | a maintenance pause (section 7.13) |
 | `/resume` | `/reanudar` | end the pause now |
 | `/confirm <id> <code>` | `/confirmar` | confirm what was asked from the console |
+| `/actions [<account>]` | `/acciones` | what an account did in the last 7 days, by kind (the detail stays on the server: `arx users actions`) |
+| `/contain <account> [<code>]` | `/contener` | what containing it would do; with the code, do it (section 5.1.5) |
 | `/help` | `/ayuda` | the list |
 
 **Exit codes.** 0 when the command did what was asked; 1 when it could not, or the answer is
