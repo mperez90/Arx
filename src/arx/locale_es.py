@@ -5892,6 +5892,8 @@ ES = {
         "{comm} (pid {pid}) volvió a montar cgroup2, que cambia las opciones de todo el sistema, con el guardián de Arx parado: las repone lo primero al volver",
     "the gate notes it in its chain; only the guardian reconfigures cgroup2. Look at:  findmnt -no OPTIONS /sys/fs/cgroup":
         "el gate lo apunta en su cadena; solo el guardián reconfigura cgroup2. Mira:  findmnt -no OPTIONS /sys/fs/cgroup",
+    '{comm} (pid {pid}) tried to mount cgroup2 again ({n} time(s)): nothing changed':
+        '{comm} (pid {pid}) intentó volver a montar cgroup2 ({n} vez/veces): no cambió nada',
     'nothing fits the copies budget ({gb} GB)':
         'nada cabe en el presupuesto de copias ({gb} GB)',
     '{n} file(s) left out (budget, size or count)':

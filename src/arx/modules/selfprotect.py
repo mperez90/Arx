@@ -3145,6 +3145,7 @@ CGVIEW_OWN = ("arx-gate.service", "arx.service")   # el cgroup del gate y el del
 CGVIEW_BLIND_N = 2             # el del guardián, en dos vistas seguidas (un reinicio suyo lo quita un instante)
 CG_MOUNTS_EVERY_S = 10.0       # rev-cgvista3 (3b): los montajes de cgroup2 y sus opciones, cada esto
 CG2_RECHECK_S = (0.02, 0.1, 0.5)   # cgvista4: tras el aviso de un remontaje, otra vez a estos segundos
+CG2_NOTE_S = 1.0               # cgvista4: los avisos del núcleo, juntados por (pid, gancho) durante esto en la cadena
 def _urgent_state() -> str | None:
     """cgvista4: «on» si el ringbuf urgente de este proceso está en marcha; si no, por qué (o None si no se pidió)."""
     from arx.modules import bpfring
@@ -3294,6 +3295,7 @@ def cg_options_findings(now: float | None = None, force: bool = False, by: dict 
 
 
 _cgwatch: dict = {"watch": None, "why": None}
+_cgpend: dict = {"by": None, "busy": False, "lock": threading.Lock()}   # el repaso que el aviso del núcleo tiene en marcha
 
 
 def guardian_cg_watch() -> str | None:
@@ -3312,6 +3314,22 @@ def guardian_cg_watch() -> str | None:
         _cgwatch["why"] = bpfring.why() or "no ringbuf"
         return _cgwatch["why"]
 
+    def series() -> None:
+        """Un solo repaso en marcha: en el acto y a los CG2_RECHECK_S (el remontaje avisa antes de cambiarlas); lo que
+        llegue mientras tanto se junta con él (una ráfaga de intentos no son una tarea por intento)."""
+        try:
+            done = 0.0
+            for at in (0.0, *CG2_RECHECK_S):
+                time.sleep(max(0.0, at - done))
+                done = at
+                with _cgpend["lock"]:
+                    by = _cgpend["by"]
+                for f in cg_options_findings(force=True, by=by):
+                    vitals.report(f)
+        finally:
+            with _cgpend["lock"]:
+                _cgpend["busy"] = False
+
     def urgent(raw: bytes) -> None:
         if len(raw) < bpflsm.CG2_EVENT_SIZE:
             return
@@ -3320,16 +3338,12 @@ def guardian_cg_watch() -> str | None:
             return      # lo que repone el propio guardián también avisa
         by = {"pid": pid, "comm": raw[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"),
               "hook": "remount" if hook == bpflsm.CG2_HOOK_REMOUNT else "mount"}
-
-        def again(by=by):
-            for f in cg_options_findings(force=True, by=by):
-                vitals.report(f)
-        again()
-        if hook == bpflsm.CG2_HOOK_REMOUNT:
-            for delay in CG2_RECHECK_S:
-                t = threading.Timer(delay, again)
-                t.daemon = True
-                t.start()
+        with _cgpend["lock"]:
+            _cgpend["by"] = by
+            if _cgpend["busy"]:
+                return
+            _cgpend["busy"] = True
+        threading.Thread(target=series, name="arx-cg2-options", daemon=True).start()
     disp.on(bpfring.KIND_CG2_OPTIONS, urgent)
     disp.on_lost(lambda _n: [vitals.report(f) for f in cg_options_findings(force=True)], key=bpfring.KIND_CG2_OPTIONS)
     try:
@@ -5457,23 +5471,46 @@ class Keeper:
 
     def _cg_urgent(self, raw: bytes) -> None:
         """cgvista4: el aviso del núcleo (ringbuf urgente, KIND_CG2_OPTIONS): alguien montó o volvió a montar el cgroup2
-        del sistema. El gate solo lo apunta en la cadena (quién, y si el guardián estaba para reponerlas): las opciones
-        las repone el guardián, con su propio aviso (guardian_cg_watch); si no está, es lo primero que hace al volver."""
+        del sistema, o lo intentó (el gancho avisa antes de decidir). El gate solo lo apunta en su cadena, juntado por
+        (pid, gancho) durante CG2_NOTE_S: cuántas veces, si las opciones cambiaron y si el guardián estaba para
+        reponerlas (las repone él, con su propio aviso). Lo de pid 1 (systemd) y lo que repone Arx, no."""
+        from arx import cgroupfs
         from arx.modules import bpflsm
         if len(raw) < bpflsm.CG2_EVENT_SIZE:
             return
         _kind, pid, hook = struct.unpack_from("<III", raw, 0)
-        by = {"pid": pid, "comm": raw[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"),
-              "hook": "remount" if hook == bpflsm.CG2_HOOK_REMOUNT else "mount"}
-        if pid in arx_procs():
-            return      # lo que repone el guardián también avisa
+        if pid == 1 or pid in arx_procs():
+            return
+        key = (pid, hook)
+        with self.lock:
+            pend = self.__dict__.setdefault("_cgseen", {})
+            if key in pend:
+                pend[key]["n"] += 1
+                return
+            first = not pend
+            pend[key] = {"n": 1, "at": time.time(), "comm": raw[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"),
+                         "hook": "remount" if hook == bpflsm.CG2_HOOK_REMOUNT else "mount"}
+            if first:
+                self._cgseen_opts = cgroupfs.cgroup2_options()
+        if first:
+            t = threading.Timer(CG2_NOTE_S, self._cg_seen_flush)
+            t.daemon = True
+            t.start()
+
+    def _cg_seen_flush(self) -> None:
+        from arx import cgroupfs
         try:
             up = guard_running()
         except Exception:  # noqa: BLE001 - sin saberlo, como si estuviera (no se acusa a nadie)
             up = True
+        now_opts = cgroupfs.cgroup2_options()
         with self.lock:
-            self.events.append({"at": time.time(), "action": "self_cgroup_options_seen", "by": by,
-                                "guardian": bool(up)})
+            pend, self._cgseen = self.__dict__.get("_cgseen") or {}, {}
+            changed = now_opts is not None and set(now_opts) != set(getattr(self, "_cgseen_opts", None) or now_opts)
+            for (pid, _hook), p in pend.items():
+                self.events.append({"at": p["at"], "action": "self_cgroup_options_seen", "guardian": bool(up),
+                                    "by": {"pid": pid, "comm": p["comm"], "hook": p["hook"]}, "n": p["n"],
+                                    "changed": changed})
 
     def _load_guard(self) -> None:
         """Carga SelfGuard con el ringbuf urgente del gate (cgvista4: sus avisos de cgroup2, a la cadena)."""
@@ -14660,13 +14697,19 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": "self_tamper|cgtree"})
         elif a == "self_cgroup_options_seen":   # cgvista4: el aviso del núcleo, apuntado por el gate
             by = e.get("by") if isinstance(e.get("by"), dict) else {}
-            out.append({"sev": "low" if e.get("guardian") else "high", "kind": "self_tamper",
-                        "detail": (tr("{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole "
-                                      "system: Arx's guardian puts them back", comm=by.get("comm") or "?",
-                                      pid=by.get("pid") or "?") if e.get("guardian") else
-                                   tr("{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole "
-                                      "system, with Arx's guardian stopped: it puts them back first thing when it "
-                                      "returns", comm=by.get("comm") or "?", pid=by.get("pid") or "?")),
+            who = {"comm": by.get("comm") or "?", "pid": by.get("pid") or "?", "n": e.get("n") or 1}
+            if not e.get("changed"):
+                detail = tr("{comm} (pid {pid}) tried to mount cgroup2 again ({n} time(s)): nothing changed", **who)
+                sev = "low"
+            elif e.get("guardian"):
+                detail = tr("{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole system: "
+                            "Arx's guardian puts them back", **who)
+                sev = "low"
+            else:
+                detail = tr("{comm} (pid {pid}) mounted cgroup2 again, which changes the options of the whole system, "
+                            "with Arx's guardian stopped: it puts them back first thing when it returns", **who)
+                sev = "high"
+            out.append({"sev": sev, "kind": "self_tamper", "detail": detail,
                         "why": tr("the gate notes it in its chain; only the guardian reconfigures cgroup2. Look at:  "
                                   "findmnt -no OPTIONS /sys/fs/cgroup"),
                         "fp_key": f"self_tamper|cgoptions_seen|{by.get('pid')}"})

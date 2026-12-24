@@ -299,47 +299,106 @@ def _record(pid, hook=B.CG2_HOOK_MOUNT, comm=b"mount"):
     return struct.pack("<IIII", bpfring.KIND_CG2_OPTIONS, pid, hook, 0) + comm.ljust(16, b"\0")
 
 
+class _Sync:
+    """threading.Thread y Timer que corren en el acto (o, con `held`, que no corren: el que está en marcha)."""
+
+    def __init__(self, made, held=False):
+        self.made, self.held = made, held
+
+    def thread(self, target=None, name=None, daemon=None, args=(), kwargs=None):
+        return self._one(lambda: target(*args, **(kwargs or {})))
+
+    def timer(self, delay, fn, args=(), kwargs=None):
+        return self._one(lambda: fn(*args, **(kwargs or {})))
+
+    def _one(self, run):
+        sync = self
+
+        class One:
+            daemon = True
+
+            def start(self):
+                sync.made.append(run)
+                if not sync.held:
+                    run()
+        return One()
+
+
 class TheGateOnlyNotes(unittest.TestCase):
-    """El aviso del núcleo, en el gate: solo lo apunta en su cadena (quién montó, y si el guardián estaba para
-    reponerlas). Nunca reconfigura el superbloque."""
+    """El aviso del núcleo, en el gate: solo lo apunta en su cadena, juntado por (pid, gancho): cuántas veces, si las
+    opciones cambiaron y si el guardián estaba para reponerlas. Nunca reconfigura el superbloque."""
 
     def setUp(self):
+        self.made, self.opts = [], ["nsdelegate"]
         for p in (mock.patch.object(cgroupfs, "restore_options", side_effect=AssertionError("el gate repuso")),
-                  mock.patch.object(selfprotect, "arx_procs", lambda root=None: {500: 1})):
+                  mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: list(self.opts)),
+                  mock.patch.object(selfprotect, "arx_procs", lambda root=None: {500: 1}),
+                  mock.patch.object(selfprotect.threading, "Timer", _Sync(self.made, held=True).timer)):
             p.start()
             self.addCleanup(p.stop)
 
     def seen(self, k):
         return [e for e in k.events if e["action"] == "self_cgroup_options_seen"]
 
-    def test_noted_with_who(self):
+    def flush(self):
+        for run in self.made:
+            run()
+
+    def test_noted_with_who_and_whether_they_changed(self):
         k = selfprotect.Keeper({})
+        k._cg_urgent(_record(4242))
+        self.opts = []                                # cambiaron
         with mock.patch.object(selfprotect, "guard_running", lambda: True):
-            k._cg_urgent(_record(4242))
+            self.flush()
         ev = self.seen(k)
-        self.assertEqual((ev[0]["by"], ev[0]["guardian"]), ({"pid": 4242, "comm": "mount", "hook": "mount"}, True))
+        self.assertEqual((ev[0]["by"], ev[0]["guardian"], ev[0]["changed"], ev[0]["n"]),
+                         ({"pid": 4242, "comm": "mount", "hook": "mount"}, True, True, 1))
         f = selfprotect.findings(ev)[0]
         self.assertEqual(f["sev"], "low")
         self.assertIn("el guardián de Arx las repone", f["detail"])
 
+    def test_an_attempt_that_changed_nothing_is_said_as_such(self):
+        k = selfprotect.Keeper({})
+        k._cg_urgent(_record(4242, B.CG2_HOOK_REMOUNT))
+        with mock.patch.object(selfprotect, "guard_running", lambda: False):
+            self.flush()
+        f = selfprotect.findings(self.seen(k))[0]
+        self.assertEqual(f["sev"], "low")
+        self.assertIn("intentó volver a montar cgroup2 (1 vez/veces): no cambió nada", f["detail"])
+
     def test_with_the_guardian_stopped_it_is_said(self):
         k = selfprotect.Keeper({})
+        k._cg_urgent(_record(4242, B.CG2_HOOK_REMOUNT, b"remount"))
+        self.opts = []
         with mock.patch.object(selfprotect, "guard_running", lambda: False):
-            k._cg_urgent(_record(4242, B.CG2_HOOK_REMOUNT, b"systemd-remount"))
+            self.flush()
         f = selfprotect.findings(self.seen(k))[0]
         self.assertEqual(f["sev"], "high")
         self.assertIn("con el guardián de Arx parado: las repone lo primero al volver", f["detail"])
 
-    def test_what_arx_puts_back_and_short_records_are_not_noted(self):
+    def test_a_burst_is_one_note(self):
         k = selfprotect.Keeper({})
+        for _ in range(500):
+            k._cg_urgent(_record(4242, B.CG2_HOOK_REMOUNT))
+        k._cg_urgent(_record(4243))
+        self.assertEqual(len(self.made), 1, "un solo apunte pendiente")
+        with mock.patch.object(selfprotect, "guard_running", lambda: True):
+            self.flush()
+        self.assertEqual(sorted((e["by"]["pid"], e["n"]) for e in self.seen(k)), [(4242, 500), (4243, 1)])
+
+    def test_not_systemd_nor_arx_nor_short_records(self):
+        k = selfprotect.Keeper({})
+        k._cg_urgent(_record(1))                     # pid 1: systemd pasa, y no se apunta
         k._cg_urgent(_record(500))                   # el guardián, al reponer
         k._cg_urgent(_record(4242)[:8])
-        self.assertEqual(self.seen(k), [])
+        self.flush()
+        self.assertEqual((self.made, self.seen(k)), ([], []))
 
 
 class TheGuardianAnswersAtOnce(unittest.TestCase):
     """El guardián: al arrancar, lo primero, las opciones de este arranque (lo que cambió mientras no estaba);
-    después, su propio aviso del núcleo (Cg2Watch, a su ringbuf urgente), que repone en el acto."""
+    después, su propio aviso del núcleo (Cg2Watch, a su ringbuf urgente), que repone en el acto, con un solo repaso en
+    marcha (lo que llega mientras tanto se junta con él)."""
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -348,8 +407,10 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
         self.addCleanup(selfprotect._cgopts.update, {"opts": None, "told": None, "at": None})
         selfprotect._cgwatch.update(watch=None, why=None)
         self.addCleanup(selfprotect._cgwatch.update, {"watch": None, "why": None})
+        selfprotect._cgpend.update(by=None, busy=False)
+        self.addCleanup(selfprotect._cgpend.update, {"by": None, "busy": False})
         self.now = ["nsdelegate", "memory_recursiveprot"]
-        self.put, self.said, self.handlers, self.lost = [], [], {}, []
+        self.put, self.said, self.handlers, self.lost, self.made, self.slept = [], [], {}, [], [], []
 
         def restore(want):
             self.put.append(list(want))
@@ -372,7 +433,9 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
                   mock.patch.object(cgroupfs, "restore_options", restore),
                   mock.patch.object(selfprotect.vitals, "report", self.said.append),
                   mock.patch.object(bpfring, "urgent", lambda: (mock.Mock(fd=5, lost_fd=6), Disp())),
-                  mock.patch.object(bpflsm, "Cg2Watch", lambda ring: self.watch)):
+                  mock.patch.object(bpflsm, "Cg2Watch", lambda ring: self.watch),
+                  mock.patch.object(selfprotect.threading, "Thread", _Sync(self.made).thread),
+                  mock.patch.object(selfprotect.time, "sleep", lambda s: self.slept.append(s))):
             p.start()
             self.addCleanup(p.stop)
 
@@ -393,26 +456,33 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
         self.now = []
         self.handlers[bpfring.KIND_CG2_OPTIONS](_record(os.getpid()))
         self.handlers[bpfring.KIND_CG2_OPTIONS](_record(4242)[:8])
-        self.assertEqual(self.put, [])
+        self.assertEqual((self.put, self.made), ([], []))
 
-    def test_after_a_remount_again_soon(self):
+    def test_again_soon_after_the_notice(self):
+        """El remontaje avisa antes de cambiarlas: en el acto y a los CG2_RECHECK_S."""
         selfprotect.guardian_cg_watch()
-        timers = []
+        real_sleep = self.slept.append
 
-        class T:
-            def __init__(self, delay, fn):
-                timers.append((delay, fn))
-                self.daemon = False
-
-            def start(self):
-                pass
-        self.now = []
-        with mock.patch.object(selfprotect.threading, "Timer", T):
+        def sleep(s):
+            real_sleep(s)
+            if len(self.slept) == 1:
+                self.now = []                          # cambian después del aviso
+        with mock.patch.object(selfprotect.time, "sleep", sleep):
             self.handlers[bpfring.KIND_CG2_OPTIONS](_record(4242, B.CG2_HOOK_REMOUNT))
-        self.assertEqual([d for d, _f in timers], list(selfprotect.CG2_RECHECK_S))
-        self.now = []                                  # el remontaje las cambia después del gancho
-        timers[0][1]()
-        self.assertEqual(len(self.put), 2)
+        self.assertEqual(len(self.put), 1)
+        done, at = 0.0, []
+        for s in self.slept:
+            done += s
+            at.append(round(done, 3))
+        self.assertEqual(at, [0.0, *selfprotect.CG2_RECHECK_S])
+
+    def test_a_burst_is_one_round(self):
+        selfprotect.guardian_cg_watch()
+        with mock.patch.object(selfprotect.threading, "Thread", _Sync(self.made, held=True).thread):
+            for _ in range(500):
+                self.handlers[bpfring.KIND_CG2_OPTIONS](_record(4242, B.CG2_HOOK_REMOUNT))
+        self.assertEqual(len(self.made), 1, "un solo repaso en marcha")
+        self.assertEqual(selfprotect._cgpend["by"]["pid"], 4242)
 
     def test_lost_records_mean_a_look_at_once(self):
         selfprotect.guardian_cg_watch()
