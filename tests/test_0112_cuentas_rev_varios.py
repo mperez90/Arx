@@ -164,7 +164,7 @@ class S13_AClonedHardwareKeyAtTheTerminal(_Local):
 class D_RequireKey(_Local):
     def test_set_by_hand_it_hardens_and_says_what_is_missing(self):
         secret, _ = self.superadmin()
-        config.save_config({**config.load_config(), "accounts": {"require_key": True}})
+        config.save_config({**config.load_config_disk(), "accounts": {"require_key": True}})
         problem, _ = accounts.second_factor("mperez", accounts.load()["accounts"]["mperez"], KEY, "maintain", "pause",
                                             ask=lambda p: code_for(secret, T0))
         self.assertIn("require_key", problem)

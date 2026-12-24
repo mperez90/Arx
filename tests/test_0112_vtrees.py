@@ -104,7 +104,7 @@ class VM:
         r[1], r[10] = ctx, 0x7FFF0000
         insns = [struct.unpack_from("<BBhi", code, i) for i in range(0, len(code), 8)]
         pc = 0
-        for _ in range(20000):
+        for _ in range(200000):
             op, regs, off, imm = insns[pc]
             dst, src = regs & 0xF, regs >> 4
             pc += 1
