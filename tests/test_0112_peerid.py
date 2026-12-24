@@ -629,10 +629,10 @@ class TheEcho(unittest.TestCase):
         other, _g2 = self.pair()
         table = {3: other.fileno(), 4: c.fileno()}
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
-                mock.patch.object(peerid, "_socket_fds", lambda pid: [4]), \
+                mock.patch.object(peerid, "_socket_fds", lambda pid: [3, 4]), \
                 mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])), \
                 mock.patch.object(peerid, "_cloexec", lambda pid, n: True):
-            self.assertIsNone(peerid.holds_by_echo(g, 9, cloexec=True))
+            self.assertIsNone(peerid.holds_by_echo(g, 9, cloexec=True), "la otra conexión suya primero: se sigue")
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
                 mock.patch.object(peerid, "_socket_fds", lambda pid: [3]), \
                 mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])):

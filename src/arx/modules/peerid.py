@@ -443,10 +443,8 @@ def holds_by_echo(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
             got = _echo_through(conn, d, me, kind)
         finally:
             os.close(d)
-        if got is None:
-            continue
         if not got:
-            return "does not hold it"     # el número no llegó aquí: no se prueba otro (iría a otra conexión suya)
+            continue                      # no es candidato, o es otra conexión suya al gate (allí se quita: strip_echo)
         if cloexec and _cloexec(pid, n) is not True:
             return "not close-on-exec"
         if pidfd_pid(pidfd) != pid or not alive(pidfd):
