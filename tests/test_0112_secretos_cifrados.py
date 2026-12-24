@@ -217,11 +217,11 @@ class TheStrictestIsSaidWithTheWayOut(unittest.TestCase):
 
     def test_the_command_line_says_it_after_recovering(self):
         from arx import accounts_cli
-        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: {"config_unvouched": True}), \
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: {"config_strict": True}), \
                 mock.patch("builtins.print") as out:
             accounts_cli._say_strict()
         self.assertIn("sudo arx protect adopt", out.call_args[0][0])
-        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: {"config_unvouched": False}), \
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: {"config_strict": False}), \
                 mock.patch("builtins.print") as out:
             accounts_cli._say_strict()
         out.assert_not_called()
