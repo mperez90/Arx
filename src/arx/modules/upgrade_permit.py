@@ -189,9 +189,12 @@ def downgrade_lockouts(to: str | None) -> tuple[list[str], list[str]]:
     return [n for n in live if readable(d[n])], [n for n in live if not readable(d[n])]
 
 
-def downgrade_notice(to: str | None) -> str | None:
-    """Lo que se dice ANTES de firmar una bajada: quién no podrá entrar en esa versión, por su nombre, y su salida."""
+def downgrade_notice(to: str | None, signer: str | None = None) -> str | None:
+    """Lo que se dice ANTES de firmar una bajada: quién no podrá entrar en esa versión, por su nombre, y su salida. Con
+    `signer` (quien firma, ya dicho), él no va entre «los demás»."""
     words, none = downgrade_lockouts(to)
+    if signer:
+        words, none = [n for n in words if n != signer], [n for n in none if n != signer]
     if not words and not none:
         return None
     parts = [tr("In Arx {to} only the account that signs this gets its code back.", to=to)]

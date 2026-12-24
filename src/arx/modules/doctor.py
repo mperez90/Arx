@@ -137,6 +137,17 @@ def check_version(c: dict) -> dict:
     return _check("version", OK, detail)
 
 
+def check_package(c: dict) -> dict:
+    """Corte 1: una transacción del paquete de Arx muerta a mitad deja a dpkg con el paquete a medio instalar, y el gestor
+    de paquetes no instala nada más hasta que se vuelve a instalar: la orden exacta."""
+    from arx.modules import selfprotect
+    if selfprotect.package_half_installed():
+        return _check("package", FAIL, tr("the package of Arx is half installed after a package transaction died: the "
+                                          "package manager installs nothing else until it is installed again"),
+                      selfprotect.repair_command())
+    return _check("package", OK, tr("the package of Arx is whole"))
+
+
 def _restart_order() -> str:
     from arx.modules import service
     return service.restart_order()
@@ -1482,7 +1493,7 @@ def check_samba(c: dict) -> dict:
                   "sudo arx proposals apply smb-auth-audit")
 
 
-CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
+CHECKS = (("version", check_version), ("package", check_package), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets),
           ("peer_identity", check_peer_identity), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),

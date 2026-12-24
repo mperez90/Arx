@@ -109,6 +109,14 @@ ES = {
         "vuelve a instalarlo (con el permiso de una cuenta):  {cmd}",
     "start the DNS watch again if it is enabled and down (arx-revive runs it)":
         "volver a arrancar el vigía del DNS si está habilitado y parado (lo lanza arx-revive)",
+    "start Arx again after a package transaction of Arx that died with it stopped (arx-txwatch runs it)":
+        "volver a arrancar Arx tras una transacción del paquete de Arx que murió con él parado (lo lanza arx-txwatch)",
+    "Arx: a package transaction of Arx died with Arx stopped; what is enabled starts again with the code on the disk":
+        "Arx: una transacción del paquete de Arx murió con Arx parado; lo habilitado vuelve a arrancar con el código del disco",
+    "the package of Arx is whole":
+        "el paquete de Arx está entero",
+    "  package        ✗ half installed after a package transaction died. Fix:  {cmd}":
+        "  paquete        ✗ a medio instalar tras morir una transacción del paquete. Arreglo:  {cmd}",
     "Arx's gate keeps guarding. Fix:  {cmd}":
         "el gate de Arx sigue guardando. Arreglo:  {cmd}",
     "the permit of {a} to {what} was used by Arx's guardian while no single package manager of the system was installing Arx: it is not tied to any transaction":

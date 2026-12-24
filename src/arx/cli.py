@@ -311,11 +311,12 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
             return 0 if ok else 1
         print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
         return 0
-    if args.to and (notice := up.downgrade_notice(args.to)):   # alta12: quién se queda fuera, antes de firmar
-        print(notice)
+    def notice(signer: str) -> None:   # alta12: quién se queda fuera, en cuanto se sabe quién firma y antes de firmar
+        if args.to and (text := up.downgrade_notice(args.to, signer=signer)):
+            print(text)
     # verificación S5/C7: quien firma ve si permite quitar Arx o a qué versión volver, y el gate lo compara
     creds = accounts.authorize_creds("configure", "authorize-upgrade --remove" if args.remove
-                                     else f"authorize-upgrade --to {args.to}")
+                                     else f"authorize-upgrade --to {args.to}", on_name=notice)
     if creds is None:
         return 1
     ok, msg = up.issue("remove" if args.remove else "downgrade", args.to, creds)
@@ -452,6 +453,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
     cfg = config.load_config()
     print(tr("\n▸ Arx: status"))
+    from arx.modules import selfprotect as _sp
+    if _sp.package_half_installed():   # corte 1: dpkg lo deja a medio instalar; la salida, aquí
+        print(tr("  package        ✗ half installed after a package transaction died. Fix:  {cmd}",
+                 cmd=_sp.repair_command()))
     print(tr("  configured     {v}", v=tr("yes") if cfg else tr("no  (arx setup)")))
     if cfg:
         print(tr("  providers      {v}", v=', '.join(cfg.get('providers', {})) or tr("none")))
@@ -1430,6 +1435,8 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("scrub-codes", help=tr("take out of /etc/arx/secrets.json the code secrets Arx's gate holds "
                                            "(its gate runs it)"))
     ssub.add_parser("revive-dns", help=tr("start the DNS watch again if it is enabled and down (arx-revive runs it)"))
+    ssub.add_parser("revive-tx", help=tr("start Arx again after a package transaction of Arx that died with it stopped "
+                                         "(arx-txwatch runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
     ssub.add_parser("mend", help=tr("write again any unit of Arx left empty or cut short (systemd runs it)"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))
