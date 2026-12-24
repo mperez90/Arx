@@ -9,6 +9,7 @@ modo OBSERVAR; las acciones Tier 1 automáticas exigen `--enforce` explícito.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -228,8 +229,10 @@ UnsetEnvironment={UNSET_ENV}
 # (OnFailure records it). The external witness (arx witness) notices within 3 minutes.
 WatchdogSec=15min
 NotifyAccess=main
-# Whoever stops Arx gets reported outside the host (unless it is Arx's own uninstall, or a shutdown).
-ExecStopPost=-{exec_start} service stopped
+# Whoever stops Arx gets reported outside the host (unless it is Arx's own uninstall, or a shutdown): the guardian says it
+# as it leaves, with the code it has loaded. Here, only a stop it did not say (it died, or was killed) is left noted for
+# the next start; nothing of Arx runs here (its program may be being replaced) and nothing it reads decides anything.
+ExecStopPost={STOP_POST}
 # Alerts have a 45 s total budget; the rest is margin to persist every channel result.
 TimeoutStopSec=90
 Restart=always
@@ -885,12 +888,24 @@ def refresh_maintenance() -> int:
     whole = not failed
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
-    if not os.path.exists(dnsearly.UNIT_PATH):   # 0.1.2: el vigía del DNS desde el arranque llega con la actualización
-        whole = _install_dnsearly(exe) and whole
+    reenable = config.state_dir() / dnsearly.REENABLE_MARK
+    if not os.path.exists(dnsearly.UNIT_PATH) or os.path.exists(reenable):
+        # 0.1.2: el vigía del DNS desde el arranque llega con la actualización. B1: y vuelve habilitado tras una bajada que
+        # lo deshabilitó (la versión anterior no lo conoce), si lo estaba
+        if _install_dnsearly(exe):
+            with contextlib.suppress(OSError):
+                os.unlink(reenable)
+        else:
+            whole = False   # la marca se queda: la próxima vez lo vuelve a intentar
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
     from arx.modules import selfprotect
-    if selfprotect.settings(config.load_config())["enabled"] and not selfprotect.write_dropin():   # B4: el preinst lo quitó para parar; vuelve
+    cfg = config.load_config() or {}
+    if selfprotect.settings(cfg)["enabled"] and not selfprotect.write_dropin():   # B4: con el texto de esta versión (por rename)
         print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+        whole = False
+    # el proxy de Arx, como lo dice su configuración (network.proxy): su drop-in, o ninguno
+    if not write_proxy_dropin((cfg.get("network") or {}).get("proxy") or None):
+        print(tr("⚠ the proxy Arx's connections use (network.proxy) could not be written in its unit."))
         whole = False
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
@@ -1043,6 +1058,63 @@ def mend_at_boot() -> None:
 
 # ── autoprotección (DoD-6): parar o tocar a Arx se avisa fuera del host ───────
 PLANNED_STOP = "/run/arx/planned-stop"
+# 0.1.2: el proxy de las conexiones de Arx (arx config set network.proxy): un drop-in de Arx en su unidad, con el texto
+# exacto que sale de la configuración avalada; keep_units lo reconoce como suyo (selfprotect.foreign_dropins)
+PROXY_DROPIN = "/etc/systemd/system/arx.service.d/60-arx-proxy.conf"
+_PROXY_URL = re.compile(r"^https?://(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\])"
+                        r":[0-9]{1,5}/?$")
+
+
+def proxy_url_problem(url: str) -> str | None:
+    """Por qué esa URL no vale como proxy de Arx, o None. http o https, un host y su puerto; ni espacios, ni saltos, ni
+    comillas, ni nada más (una ruta, una consulta). Usuario y clave no: irían en un drop-in que lee cualquiera."""
+    if not isinstance(url, str) or not url:
+        return tr("empty")
+    if any(ch.isspace() or ch in "\"'`\\$;" or ord(ch) < 32 for ch in url):
+        return tr("no spaces, line breaks, quotes or shell characters")
+    if "@" in url:
+        return tr("a proxy with a user and a password would be readable by anyone in the unit of Arx: not accepted "
+                  "(use a proxy that accepts Arx's address, or one on this host)")
+    if not _PROXY_URL.match(url):
+        return tr("http://host:port or https://host:port")
+    port = int(url.rstrip("/").rsplit(":", 1)[1])
+    if not 0 < port < 65536:
+        return tr("the port goes from 1 to 65535")
+    return None
+
+
+def proxy_dropin_text(url: str | None) -> str | None:
+    """El drop-in del proxy para esa URL (ya comprobada), o None sin proxy o con una que no vale."""
+    if not url or proxy_url_problem(url) is not None:
+        return None
+    u = url.rstrip("/")
+    return ("# Arx (arx config set network.proxy): the proxy of Arx's own connections. To change it:  arx config set "
+            "network.proxy <URL>\n[Service]\n"
+            f"Environment=https_proxy={u} http_proxy={u} no_proxy=localhost,127.0.0.1,::1\n")
+
+
+def write_proxy_dropin(url: str | None) -> bool:
+    """El drop-in del proxy como lo dice la configuración: escrito (de una vez) si hay proxy, quitado si no. True si
+    quedó así (y systemd lo volvió a leer)."""
+    from arx.modules import safepath
+    text = proxy_dropin_text(url)
+    try:
+        if text is None:
+            if not os.path.exists(PROXY_DROPIN):
+                return True
+            os.unlink(PROXY_DROPIN)
+        else:
+            os.makedirs(os.path.dirname(PROXY_DROPIN), mode=0o755, exist_ok=True)
+            if safepath.replace_file(PROXY_DROPIN, text.encode(), 0o644) != "ok":
+                return False
+    except OSError:
+        return False
+    return runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60).returncode == 0
+# 0.1.2: el guardián que se va lo dice él (goodbye); el ExecStopPost solo deja anotado lo que no dijo
+GOODBYE = "/run/arx/goodbye"
+UNSAID = "/run/arx/stopped-unsaid"
+STOP_POST = ("-/bin/sh -c 'if [ -e " + GOODBYE + " ]; then /bin/rm -f " + GOODBYE + "; else /bin/mkdir -p /run/arx && "
+             "/bin/echo \"$${SERVICE_RESULT:-} $${EXIT_CODE:-} $${EXIT_STATUS:-}\" > " + UNSAID + "; fi'")
 PLANNED_STOP_S = 300
 # El preinst la deja al parar un Arx activo antes de reemplazar su zipapp; el postinst lo arranca si sigue.
 UPGRADE_MARK = "/run/arx/package-upgrade-active"
@@ -1609,7 +1681,44 @@ def _drop(path: Path | None) -> None:
         pass
 
 
-def stopped(env=None, notify_send=None) -> int:
+def goodbye(why: str) -> None:
+    """0.1.2: el guardián que se va (una salida aceptada, o su reinicio por memoria) dice él lo que antes decía su
+    ExecStopPost, con el código que ya tiene cargado: el último latido, el registro y los avisos. Primero deja su marca
+    (el ExecStopPost ya no anota una parada sin decir) y todo va dentro del tope de su salida (selfprotect.exit_now)."""
+    try:
+        os.makedirs(os.path.dirname(GOODBYE), exist_ok=True)
+        with open(GOODBYE, "w", encoding="ascii", newline="\n") as f:
+            f.write(f"{str(why)[:32]}\n")
+    except OSError as _err:
+        from arx.modules import vitals
+        vitals.counted("service.goodbye", _err)
+    if why == "memory":
+        _final_beat("memory")   # lo demás ya lo registró y avisó el guardián (guard._memory_restart)
+        return
+    stopped(in_guardian=True)
+
+
+def report_unsaid() -> dict | None:
+    """Al arrancar el guardián: una parada que el anterior no dijo (murió, o lo mataron) y que su ExecStopPost dejó
+    anotada, en crítico, con lo que systemd contó de ella. None si no hubo."""
+    try:
+        with open(UNSAID, "rb") as f:
+            raw = f.read(256)
+        os.unlink(UNSAID)
+    except OSError:
+        return None
+    parts = [p for p in raw.decode("ascii", "replace").split() if p][:3]
+    safe = [p if (p.isascii() and p.replace("-", "").isalnum() and len(p) <= 24) else "?" for p in parts]
+    result, code, status = (safe + ["?", "?", "?"])[:3]
+    from arx.modules import response
+    rec = {"kind": "self_stopped", "sev": "crit", "result": result, "exit_code": code, "exit_status": status,
+           "detail": tr("Arx's guardian stopped before without saying why (systemd: {result}, {code} {status}): it died "
+                        "or was killed", result=result, code=code, status=status)}
+    response.record(rec)
+    return rec
+
+
+def stopped(env=None, notify_send=None, in_guardian: bool = False) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
     env = os.environ if env is None else env
@@ -1633,7 +1742,8 @@ def stopped(env=None, notify_send=None) -> int:
         # la deja la desinstalación o una actualización del paquete (que además deja su marca y vuelve a arrancarlo)
         _final_beat("upgrade" if os.path.exists(UPGRADE_MARK) else "uninstall")
         return 0
-    memory, bad_mark = _memory_restart(env)   # el reinicio por memoria que el propio guardián ya registró y avisó
+    # el reinicio por memoria que el propio guardián ya registró y avisó (desde el guardián lo dice él: goodbye)
+    memory, bad_mark = (False, None) if in_guardian else _memory_restart(env)
     if memory:
         _final_beat("memory")
         return 0
@@ -1758,6 +1868,7 @@ def _own_dropin(path: str) -> bool:
 
 
 UNINSTALL_PROTECTED = 3
+UNINSTALL_STILL_RUNNING = 4   # 0.1.2: el guardián (o el vigía del DNS) negó la parada y sigue: no se quitó nada
 
 
 def _in_package_script() -> bool:
@@ -1801,6 +1912,23 @@ def uninstall() -> int:
         pass
     # 0.1.2: el vigía del DNS se va con el guardián, mientras el gate (que dice si la ventana está abierta) sigue
     systemctl("disable", "--now", "arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly", check=False)
+    # 0.1.2: el código de `systemctl` no dice si se fue (sale con 0 aunque el proceso negara la parada y siga): sin el
+    # guardián de verdad parado, no se quita nada más y la autoprotección vuelve a quedar como estaba
+    alive = [u for u in ("arx.service", "arx-dnsearly.service") if not selfprotect.unit_gone(u)]
+    if alive:
+        try:
+            os.unlink(PLANNED_STOP)
+        except OSError:
+            pass
+        for unit in ("arx-revive.timer", "arx", "arx-firewall", "arx-dnsearly"):   # cada una: una que falte no frena
+            systemctl("enable", unit, check=False, capture_output=True)                 # a las demás
+            if unit != "arx":
+                systemctl("start", unit, check=False, capture_output=True)
+        if selfprotect.settings(config.load_config())["enabled"]:
+            selfprotect.write_dropin()
+        print(tr("⚠ {units} did not stop (still running): nothing was removed. Open the window first:  sudo arx protect "
+                 "unlock", units=", ".join(alive)))
+        return UNINSTALL_STILL_RUNNING
     # y el gate, todavía en marcha, deja de recordarlo (si no, una instalación posterior sin vigía lo echaría en falta)
     try:
         Path(DNSEARLY_UNIT_PATH).unlink()
@@ -1823,15 +1951,20 @@ def uninstall() -> int:
                  "apt remove arx  (or dnf remove arx)"))
     else:
         systemctl("disable", "--now", "arx-gate", check=False)
-        try:   # y, ya sin gate, los conjuntos que quedaron sin nadie
-            selfprotect.release_relay(wait=0.0)
-        except Exception:  # noqa: BLE001
-            pass
-        try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
-            from arx.modules import kshield
-            kshield.PinStore(create=False).clear()
-        except Exception:  # noqa: BLE001
-            pass
+        if not selfprotect.unit_gone("arx-gate.service"):
+            # 0.1.2: el gate negó su parada y sigue: lo suyo (el conjunto, el linaje en bpffs) no se suelta bajo él
+            print(tr("⚠ arx-gate did not stop (still running): what it holds stays; remove the package with the window "
+                     "open:  sudo arx protect unlock"))
+        else:
+            try:   # y, ya sin gate, los conjuntos que quedaron sin nadie
+                selfprotect.release_relay(wait=0.0)
+            except Exception:  # noqa: BLE001
+                pass
+            try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
+                from arx.modules import kshield
+                kshield.PinStore(create=False).clear()
+            except Exception:  # noqa: BLE001
+                pass
     maintenance.stop_all()
     try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
         from arx.modules import ransomcanary
@@ -1868,6 +2001,14 @@ def uninstall() -> int:
             os.unlink(selfprotect.dropin_limits(unit))
         except OSError:
             pass
+    # y los de sus slices, y el drop-in de su proxy: sin ellos, sus directorios vacíos tampoco quedan
+    for path in (PROXY_DROPIN, *(os.path.join(f"{s}.d", selfprotect.LIMITS_DROPIN_NAME)
+                                 for s in (SLICE_PATH, MAINTENANCE_SLICE_PATH))):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    remove_auto_timer()   # el temporizador de learn --auto apuntaría cada hora a un programa que ya no está
     for d in (*DROPIN_DIRS, *(() if keep_gate else (gate.UNIT_PATH + ".d",))):   # sin sus drop-ins, sus directorios
         try:                                                                       # vacíos tampoco quedan
             os.rmdir(d)

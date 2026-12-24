@@ -66,7 +66,9 @@ def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
         return tr("its root is unknown (the process already ended outside the host's view): no copy")
     got = safepath.open_in_root(root, path) if root else safepath.open_regular(path)
     if got is None:
-        gone = not os.path.lexists(f"{root}{path}" if root else path)
+        from arx.modules import fusefence
+        gone = fusefence.safe_stat(f"{root}{path}" if root else path, follow=False) is None \
+            and fusefence.last_why() == "missing"
         return tr("the script is already gone: no copy") if gone else tr("not a regular file: no copy")
     fd, _st = got
     try:

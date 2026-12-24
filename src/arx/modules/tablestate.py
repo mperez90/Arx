@@ -458,29 +458,44 @@ def _keep(names) -> dict[str, list[str]]:
     return {n: items for n, items in saved.items() if items}
 
 
-def _load(script, saved: dict[str, list[str]]) -> bool:
-    """Carga un guion con lo guardado. Si algo de eso no entra (un servicio que ya no está, algo de un conjunto que era de otra clase),
-    se busca qué es y se carga sin ello: lo que falte lo repone el barrido desde el registro."""
-    if script is None:
-        return False
-    if not (text := script(saved)) or nftrules._load(text):
-        return True
-    if not saved or not nftrules.fits(script({})):
-        return False
+def _load(scripts, names, lock: bool = True) -> bool:
+    """Carga el primero de esos guiones que entre, con lo que tienen esos conjuntos. Leerlo y volver a ponerlo va de una vez con el
+    cerrojo de los bloqueos. Si algo no entra (un servicio que ya no está, algo de un conjunto que era de otra clase), se busca qué es
+    con una copia y sin el cerrojo, que mientras tanto se puede bloquear y soltar, y se carga lo de entonces sin ello: lo que falte lo
+    repone el barrido desde el registro."""
+    out: set[tuple[str, str]] = set()
+    for script in filter(None, scripts):
+        for searched in (False, True):
+            with _blocks_lock() if lock else contextlib.nullcontext():
+                kept = _keep(names)
+                saved = {n: good for n, items in kept.items() if (good := [x for x in items if (n, _which(x)) not in out])}
+                if not (text := script(saved)) or nftrules._load(text):
+                    if less := [f"{len(kept[n]) - len(saved.get(n, ()))} of {n}" for n in kept if saved.get(n) != kept[n]]:
+                        vitals.swallowed("tablestate._load", RuntimeError(f"left out: {', '.join(less)}"))
+                    return True
+            if searched or not saved or not nftrules.fits(script({})):
+                break                      # no es lo guardado: el siguiente
+            out |= _misfits(script, saved)
+    return False
+
+
+def _which(item: str) -> str:
+    """Un elemento, sin el plazo que le queda."""
+    return item.split(" timeout ", 1)[0]
+
+
+def _misfits(script, saved: dict[str, list[str]]) -> set[tuple[str, str]]:
+    """Los elementos guardados que no entran con ese guion: por mitades, sin cargar nada. Lo que no dé tiempo a mirar cuenta como que no."""
     asked, until = [0], time.monotonic() + CHECKS_S
 
-    def fit(name: str, items: list[str]) -> list[str]:
-        if asked[0] >= CHECKS or time.monotonic() > until:
-            return []
+    def look_in(name: str, items: list[str]) -> set[tuple[str, str]]:
+        late = asked[0] >= CHECKS or time.monotonic() > until
         asked[0] += 1
-        if nftrules.fits(script({name: items})):
-            return items
+        if not late and nftrules.fits(script({name: items})):
+            return set()
         half = len(items) // 2
-        return fit(name, items[:half]) + fit(name, items[half:]) if half else []
-    good = {n: fit(n, items) for n, items in saved.items()}
-    if less := [f"{len(saved[n]) - len(items)} of {n}" for n, items in good.items() if len(items) < len(saved[n])]:
-        vitals.swallowed("tablestate._load", RuntimeError(f"left out: {', '.join(less)}"))
-    return nftrules._load(script({n: items for n, items in good.items() if items}))
+        return {(name, _which(x)) for x in items} if late or not half else look_in(name, items[:half]) | look_in(name, items[half:])
+    return set().union(*(look_in(n, items) for n, items in saved.items()))
 
 
 def _write(v: _View) -> bool:
@@ -492,9 +507,8 @@ def _write(v: _View) -> bool:
         if "asleep" in kinds:
             nftrules._load("add table inet arx\n")
         remade = {d.at for d in v.found if d.what == "set"}
-        with _blocks_lock() if remade else contextlib.nullcontext():
-            saved = _keep(remade & v.table.sets.keys())
-            done = any(_load(_mend(v, others, dark), saved) for others, dark in ((True, True), (False, True), (False, False)))
+        done = _load((_mend(v, others, dark) for others, dark in ((True, True), (False, True), (False, False))),
+                     remade & v.table.sets.keys(), lock=bool(remade))
         if not done or set(look() or ()) & set(v.found):      # no entra, o sigue mal lo mismo
             return _whole(v)
         if kinds - {"asleep", "passes", "stale"}:             # quien tocó eso pudo llevarse lo de los sensores: que lo miren
@@ -518,10 +532,9 @@ def _whole(v: _View) -> bool:
     want = profile.enforced_now()
     cut = cutchain.text() if want else ""
     names = {n for name in v.pieces for n in _made(_groups()[name][1])} | {n for ls in v.ways.values() for n in _made(ls)}
-    with _blocks_lock():
-        saved = _keep(names & v.table.sets.keys())
-        done = any(_load(_script(v, dark, extra), kept) for kept in (saved, {}) for dark in (True, False)
-                   for extra in dict.fromkeys((cut + "".join(w["text"] for w in want.values()), cut, "")))
+    scripts = [_script(v, dark, extra) for dark in (True, False)
+               for extra in dict.fromkeys((cut + "".join(w["text"] for w in want.values()), cut, ""))]
+    done = any(_load(scripts, kept) for kept in (names & v.table.sets.keys(), ()))
     if done:
         nft._tracking.update(ok_until=0.0, handle=None, epoch=nft._tracking["epoch"] + 1)   # los sensores ponen otra vez lo suyo
     return done

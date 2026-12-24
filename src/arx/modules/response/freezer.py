@@ -12,7 +12,6 @@ from arx import runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, actuators, confinement, policy
-from arx.textio import kernel_set
 from arx.textio import kernel_set, textlines
 
 

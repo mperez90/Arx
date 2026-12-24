@@ -658,7 +658,7 @@ class WhatTheGuardSays(Base):
     def test_the_service_uses_it_before_the_marks(self):
         src = inspect.getsource(gate._run_service)
         self.assertLess(src.index("g.take_loose(keeper)"), src.index("g.mode = effective_mode(cfg, g.said)"))
-        self.assertLess(src.index("g.mode = effective_mode(cfg, g.said)"), src.index("g.mark_zones()"))
+        self.assertLess(src.index("g.mode = effective_mode(cfg, g.said)"), src.index("g.rounds.start("))
         self.assertLess(src.index("g.said = keeper.guard_said()"), src.index("effective_mode(cfg_now, g.said)"))
         self.assertLess(src.index("effective_mode(cfg_now, g.said)"), src.index("g.load_policy()"))
 

@@ -341,6 +341,20 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
         self.assertIn("sealed", str(cm.exception))
         self.assertEqual(list(bpflsm.sealed_now().values()), ["arx_self_cgf"])
 
+    def test_with_its_map_full_nothing_more_is_marked_and_the_stop_still_fits(self):
+        aux = bpflsm.seal_aux()
+        for i in range(bpflsm.PROG_ANCHORS_MAX):
+            self.sec.p[(bpflsm.ANCHOR_PROG_SEALED, aux, 1000 + i)] = (1.0, b"s" * 32)
+        before = dict(self.sec.p)
+        with self.assertRaises(bpflsm.BpfError):
+            self.load(22)
+        self.assertEqual(self.sec.p, before)                    # ni «cargando» ni otro sellado
+        self.assertTrue(self.sec.anchor_put(bpflsm.ANCHOR_STOP_SHUTDOWN, 0, 1, 1.0, b"x" * 32))
+        self.sec.p.pop((bpflsm.ANCHOR_PROG_SEALED, aux, 1000))
+        with self.assertRaises(bpflsm.BpfError):
+            self.load(22)
+        self.assertEqual(len(self.sec.p), bpflsm.PROG_ANCHORS_MAX)   # con un sitio, sí
+
     def test_a_passing_failure_is_not_sealed(self):
         with self.assertRaises(bpflsm.BpfError):
             self.load(12)                                           # ENOMEM: otra vez puede ir

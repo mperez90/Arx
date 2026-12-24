@@ -437,6 +437,8 @@ class Unit(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = d
+        from _stopped import units_stopped
+
         from arx.modules import maintenance, profile
         with mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \
@@ -445,6 +447,7 @@ class Unit(unittest.TestCase):
                 mock.patch.object(maintenance, "stop_all", lambda: None), \
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \
+                units_stopped(), \
                 mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
             service.uninstall()
         self.assertIn(["systemctl", "disable", "--now", "arx-gate"], calls)
