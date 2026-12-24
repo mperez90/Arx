@@ -13108,7 +13108,7 @@ def live_permitted_transaction(permits) -> dict | None:
     now = time.time()
     for what in ("downgrade", "remove"):
         p = (permits or {}).get(what)
-        if not isinstance(p, dict) or float(p.get("until") or 0) <= now or not p.get("used_at"):
+        if not isinstance(p, dict) or not obstime.alive(p, ttl_max=PERMIT_TTL_S, now=now) or not p.get("used_at"):
             continue
         by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
         vp, born = by.get("via_pid"), by.get("via_born")

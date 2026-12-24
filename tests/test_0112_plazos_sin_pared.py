@@ -35,6 +35,8 @@ REVIEWED = {
         "it detects a beat from the future, which is what a wall clock moved back looks like",
     ("modules/dnsearly.py", '-FUTURE_S <= now - data["at"] <= LIVE_S'):
         "bounded on both sides (a little clock skew allowed)",
+    ("modules/selfprotect.py", "fresh = time.time() - at < KEXEC_LEFT_S"):
+        "strict on purpose: with the wall moved back the kexec kernel loaded in the window counts as fresh and is unloaded",
     ("modules/vitals.py", 'now - d["ok_since"] < DETECTOR_OK_S'):
         "strict on purpose: with the wall moved back a detector stays unproven longer, never proven sooner",
 }
