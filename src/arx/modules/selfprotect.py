@@ -5950,30 +5950,29 @@ class Keeper:
         turn = self.kdump_turn()
         return None if turn and not getattr(self.mg, "kdump_left", False) else turn
 
-    def kdump_mark(self) -> bytes | None:
-        """Lo último que cargó el kdump de la distribución en este arranque (kdumpid.Watch); ceros si no se vio qué era, y
-        None si no ha cargado o no se sabe."""
+    def kdump_mark(self) -> bytes | bool | None:
+        """Lo último que cargó el kdump de la distribución en este arranque (kdumpid.Watch); ceros si no se vio qué era,
+        None si no ha cargado y False si ahora no se puede saber."""
         from arx.modules import bpflsm
         try:
             got = [v[1] for k, v in (self.sec.anchors() if self.sec is not None else {}).items()
                    if k[0] == bpflsm.ANCHOR_KDUMP]
         except OSError as e:
             vitals.swallowed("selfprotect.Keeper.kdump_mark", e)
-            return None
+            return False
         return got[0] if got else self.__dict__.get("kdump_last")
 
     def kdump_done(self, mark: bytes | None = None) -> None:
         """Ya cargó el suyo: la vez de este arranque queda gastada, y qué cargó, también para el gate siguiente. Sin `mark`
-        (no se vio qué era), lo que ya esté apuntado se queda."""
+        (no se vio qué era), lo que ya esté apuntado se queda, se pueda leer ahora o no."""
         from arx.modules import bpflsm
         with _KDUMP_LOCK:
             self.kdump_spent = time.time()
-            if mark is None and self.kdump_mark() is not None:
-                return
-            self.kdump_last = mark or bytes(32)
+            if mark is not None or not self.__dict__.get("kdump_last"):
+                self.kdump_last = mark or bytes(32)
             try:
                 if self.sec is not None:
-                    self.sec.anchor_put(bpflsm.ANCHOR_KDUMP, 0, 0, self.kdump_spent, self.kdump_last, only=True)
+                    self.sec.anchor_put(bpflsm.ANCHOR_KDUMP, 0, 0, self.kdump_spent, self.kdump_last, new=mark is None)
             except OSError as e:
                 vitals.swallowed("selfprotect.Keeper.kdump_done", e)
 
