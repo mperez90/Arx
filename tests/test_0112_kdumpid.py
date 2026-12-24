@@ -103,6 +103,9 @@ class Command(Case):
             with self.subTest(argv=argv), self.assertRaises(kd.Refused) as r:
                 kd.parse(["kexec", *argv])
             self.assertEqual(r.exception.code, "option")
+        with self.assertRaises(kd.Refused) as r:            # y se dice cuál
+            kd.parse(["kexec", "-p", "--module=/x", "--initrd=/i", "/k"])
+        self.assertEqual(r.exception.what, "--module=/x")
 
     def test_who_starts_in_the_crash_kernel(self):
         said = 'KDUMP_CMDLINE_APPEND="reset_devices systemd.unit=kdump-tools-dump.service nr_cpus=1"\nroot=UUID=1 ro'

@@ -918,7 +918,7 @@ class Watch:
             files = [ln["exe"], ln["script"]] if ln["script"] else [ln["exe"]]
             if ln["script"] != "" and os.path.basename(files[-1]) in PACKAGERS and all(packaged(files).values()):
                 return
-        if window and ours[-1]["ses"] is not None and ours[-1]["ses"] == tuple(window[1:3]):
+        if window and ours[-1]["ses"] == tuple(window[1:3]):       # sin sesión, None: no es la de nadie
             return
         self._unit_of(links)
 
