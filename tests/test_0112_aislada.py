@@ -45,6 +45,16 @@ class TheSuiteIsolatesItself(unittest.TestCase):
         self.assertEqual(got, [mine, mine])
         self.assertEqual(os.listdir(self.tmp), [])                      # ni un temporal de más cuando ya venían puestos
 
+    def test_the_runner_takes_every_file_pattern(self):
+        """unittest se queda con el último -p: el lanzador corre los ficheros de todos."""
+        def ran(*args):
+            r = self.run_bare("scripts/run_tests.py", "-v", *args, ARX_PRIVATE_TESTS="off")
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            return [m for m in ("test_0112_cadena_ci", "test_0112_saltos", "test_0112_marcas") if f"({m}." in r.stderr]
+        self.assertEqual(ran("-p", "test_0112_saltos.py", "--pattern=test_0112_marcas.py"),
+                         ["test_0112_saltos", "test_0112_marcas"])
+        self.assertEqual(ran("-ptest_0112_saltos.py"), ["test_0112_saltos"])
+
 
 if __name__ == "__main__":
     unittest.main()

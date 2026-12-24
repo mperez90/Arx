@@ -296,7 +296,7 @@ class LabConsole_TheBeatHearsTheScreen(ConsoleBase):
     def test_a_witness_that_is_not_a_console_does_not_speed_the_beat(self):
         from arx import config
         self.pair()
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         for t in cfg["witness"]["targets"]:
             t["console"] = False
         config.save_config(cfg)

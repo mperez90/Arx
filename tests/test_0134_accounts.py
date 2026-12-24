@@ -282,9 +282,13 @@ class Lost(_Base):
             self.assertIsNone(accounts.authorize("decide", "x", ask_secret=lambda p: "la palabra de antes, larga"))
         self.assertIn("accounts_missing", self.records)
         self.assertIn("falta o está dañado", accounts.warning() or "")
-        ok, *_ = accounts.init_superadmin("mperez2", "M", KEY)
+        ok, why, *_ = accounts.init_superadmin("mperez2", "M", KEY)
+        self.assertFalse(ok)   # alta12: sin otra primera cuenta libre; las 12 palabras, o empezar de nuevo a la vista
+        self.assertIn("--start-over", why)
+        with mock.patch.object(accounts, "start_installed_gate", lambda wait_s=15.0: False):
+            ok, *_ = accounts.init_superadmin("mperez2", "M", KEY, start_over=True)
         self.assertTrue(ok)
-        self.assertIn("accounts_recreated", self.records)
+        self.assertIn("accounts_start_over", self.records)
         self.assertTrue(any("se está quedando con Arx" in t for t in self.sent))
 
 

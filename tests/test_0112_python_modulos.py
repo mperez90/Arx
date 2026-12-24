@@ -533,12 +533,14 @@ class TheComparison(unittest.TestCase):
         """Python la cambia al cargarlo solo donde pone la del módulo."""
         raw, path = marshal.dumps(self.code, 2), b"/otra/ruta.py"  # sin referencias: la dice cada función
         n = raw.count(path)
-        self.assertEqual(n, 5)
+        parts = lambda c: 1 + sum(parts(k) for k in c.co_consts if hasattr(k, "co_code"))  # noqa: E731
+        self.assertEqual(n, parts(self.code))  # antes de Python 3.12 la lista por comprensión es una más
+        self.assertGreaterEqual(n, 5)
         self.assertTrue(self.same(raw))
         self.assertTrue(self.same(raw.replace(path, b"/otra/sitio.p")))
         for i in range(n):
-            parts = raw.split(path)
-            one = path.join(parts[:i + 1]) + b"/otra/sitio.p" + path.join(parts[i + 1:])
+            cut = raw.split(path)
+            one = path.join(cut[:i + 1]) + b"/otra/sitio.p" + path.join(cut[i + 1:])
             self.assertIsNone(pycache.digest(self.HEAD + one), i)
             self.assertFalse(self.same(one), i)
 

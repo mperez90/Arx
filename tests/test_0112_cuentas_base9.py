@@ -246,7 +246,7 @@ class Y5TheCommandRepeatsItsOwnAnnouncement(_Born):
                 self.restart()                                                    # y vuelve
         with mock.patch.object(accounts, "_ask_gate", ask), mock.patch.object(accounts, "_sleep", sleep), \
                 mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 5.0), contextlib.redirect_stderr(io.StringIO()):
-            config.save_config({**config.load_config(), "channels": {"loosen": "code"}})
+            config.save_config({**config.load_config_disk(), "channels": {"loosen": "code"}})
         self.assertEqual(self.k.files["config"].get("channels"), {"loosen": "code"})
         self.watch()
         self.watch(after=START)
@@ -258,7 +258,7 @@ class Y5TheCommandRepeatsItsOwnAnnouncement(_Born):
         self.restart()
         accounts._see_gate()
         accounts._GATE.update(grant=token, account="mperez")                     # la misma orden, con su pase
-        config.save_config({**config.load_config(), "channels": {"loosen": "code"}})
+        config.save_config({**config.load_config_disk(), "channels": {"loosen": "code"}})
         self.assertEqual(self.k.files["config"].get("channels"), {"loosen": "code"})
         self.watch()
         self.watch(after=START)
