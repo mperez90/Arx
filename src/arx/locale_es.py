@@ -7878,6 +7878,12 @@ ES = {
         "{comm} (pid {pid}) intentó quitar {path} de los ficheros de Arx sin una cuenta de Arx: el núcleo se lo siguió negando",
     "Arx's files change only through Arx and its accounts":
         "los ficheros de Arx solo cambian a través de Arx y sus cuentas",
+    "DNS watch: took over from the instance that was still running":
+        "vigía del DNS: toma el relevo de la instancia que seguía en marcha",
+    "⚠ DNS watch: another process holds its lock and is not Arx's DNS watch":
+        "⚠ vigía del DNS: otro proceso tiene su cerrojo y no es el vigía del DNS de Arx",
+    "DNS watch: handed over to the new instance":
+        "vigía del DNS: relevo dado a la instancia nueva",
     "arx: Arx did not get out of the way for this downgrade (the reason is above): nothing was replaced":
         "arx: Arx no se apartó para esta bajada (el motivo está arriba): no se sustituyó nada",
     "Arx's gate came back after another version or a removal authorized with an account's permit, and took the Arx accounts from /etc/arx; changed: {names}":

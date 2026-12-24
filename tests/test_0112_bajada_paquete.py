@@ -182,9 +182,14 @@ class TheDebDowngrade(_Down):
     def test_a_dns_watch_that_does_not_stop_fails_the_transaction(self):
         self.put("arx-dnsearly.service.refuse", "1")
         self.alive_in_cgroup("arx-dnsearly.service")
-        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("DNS watch did not stop", r.stderr)
+        # la unidad «failed» con su proceso vivo vuelve a estar sana: una instancia nueva toma el relevo de la vieja
+        at = calls.index("reset-failed arx-dnsearly.service")
+        self.assertEqual(calls[at + 1], "start arx-dnsearly.service")
+        self.assertEqual(self.state("arx-dnsearly.service"), "active")
+        self.assertEqual(self.state("arx-gate.service"), "active")     # el gate no se tocó
         self.assertTrue(self.exists(self.REFUSED))
 
     def test_a_stale_refusal_of_another_transaction_is_cleared(self):
