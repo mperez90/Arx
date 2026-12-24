@@ -24,6 +24,7 @@ servicio) este backend no se activa: no puede casar rutas en el núcleo.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import stat
@@ -1912,6 +1913,10 @@ def sec_free_program(off: dict, m: dict) -> bytes:
         ldx_w(2, 1, off["pid"]),
         ldx_w(3, 1, off["tgid"]),
         ("jne_reg", 2, 3, "out"),              # un hilo: el proceso sigue
+        # P2 (rev-pinancla): una tarea que no llegó a nacer (copy_process falló en alloc_pid) se libera siendo aún copia
+        # de quien la creaba: su pid, tgid y comienzo, pero su líder es el de aquella. Solo el líder de verdad se apunta
+        ldx_dw(2, 1, off["group_leader"]),
+        ("jne_reg", 2, 1, "out"),
         stx_w(10, 3, -16),
         ldx_dw(2, 1, off["start"]),            # su propio comienzo (es el líder)
         div_imm(2, NSEC_PER_TICK),
@@ -2324,6 +2329,7 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
 ANCHOR_PLACES = 6         # la huella de lo que el gate deja en /run de sus directorios: aux, la cuenta de soft-reboots
+ANCHOR_SET_MADE = 7       # P4: el gate que hizo el conjunto lo anota en él al hacerlo: aux, la cuenta de soft-reboots
 
 
 def pin_root() -> str:
@@ -2689,6 +2695,62 @@ def link_program(lfd: int) -> tuple[int, bytes, bytes]:
 PROG_INFO_SIZE = 232     # bpf_prog_info hasta attach_btf_id (offset 224)
 
 
+BPF_PROG_GET_NEXT_ID = 11
+SEC_OPEN_NAME = b"arx_sec_open"     # el programa que lleva todo conjunto de los secretos, de cualquier versión
+
+
+def sec_programs_loaded(limit: int = 8192) -> list[list[int]] | None:
+    """P3 (rev-pinancla): de los programas del núcleo, los «arx_sec_open» (uno por conjunto de los secretos, esté o no
+    su directorio a la vista): los ids de los mapas de cada uno. None si este núcleo no enumera (o no deja mirarlos)."""
+    out: list[list[int]] = []
+    cur = 0
+    for _ in range(limit):
+        try:
+            nxt = next_id(BPF_PROG_GET_NEXT_ID, cur)
+        except BpfError:
+            return None
+        if nxt is None:
+            return out
+        cur = nxt
+        try:
+            pfd = _sys(BPF_PROG_GET_FD_BY_ID, _attr([(0, "I", nxt)]))
+        except BpfError:
+            continue                  # ya no está, o no es de mirar: no es uno de Arx que se pueda decir
+        try:
+            info = obj_info(pfd, PROG_INFO_SIZE)
+            if bytes(info[64:80]).split(b"\0")[0] == SEC_OPEN_NAME:
+                out.append(prog_map_ids(pfd))
+        except BpfError:
+            continue
+        finally:
+            os.close(pfd)
+    return out
+
+
+def pin_root_covered(root: str | None = None, mountinfo: str = "/proc/self/mountinfo") -> bool:
+    """P3: ¿hay un bpffs montado en `root` que otra cosa tapa (montada después en ese sitio o en uno de sus padres)? Lo
+    de debajo no se ve: un conjunto puede seguir ahí sin directorio a la vista."""
+    root = os.path.normpath(root or pin_root())
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return False
+    bpf_seen = False
+    for line in lines:
+        left, _, right = line.partition(" - ")
+        parts, rparts = left.split(), right.split()
+        if len(parts) < 5 or not rparts:
+            continue
+        point = parts[4].replace("\\040", " ")
+        if point == root and rparts[0] == "bpf":
+            bpf_seen = True
+            continue
+        if bpf_seen and (point == root or root.startswith(point.rstrip("/") + "/")):
+            return True               # montado después, en ese sitio o encima de un padre
+    return False
+
+
 def prog_tag(pinfo: bytes) -> bytes:
     """bpf_prog_info.tag: el resumen de las instrucciones que calcula el núcleo (con las referencias a mapas puestas a
     cero: el mismo programa con otros mapas da el mismo)."""
@@ -2750,6 +2812,12 @@ def pin_root_ok(root: str | None = None) -> bool | None:
     return None if kind is None else kind == BPF_FS_MAGIC
 
 
+# lab de soft-reboot: los errores que no dicen nada del conjunto (sin memoria, sin descriptores, ocupado, una señal); con
+# ellos set_shape_why responde «unsure: …» y quien pregunta lo vuelve a mirar pronto en vez de recordarlo un minuto
+SHAPE_TRANSIENT = frozenset({errno.ENOMEM, errno.EAGAIN, errno.EINTR, errno.EMFILE, errno.ENFILE, errno.EBUSY,
+                             errno.ENOBUFS})
+
+
 def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
     """pinroot: ¿es `path` un conjunto de Arx, mirado desde un proceso que no está registrado en él? Sus mapas tienen la
     forma de los de Arx y su `ids` los lista; cada enlace fijado es un programa de Arx (de esta versión o de una
@@ -2758,11 +2826,14 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
     sustituye, para calcular el tag, por uno de la misma forma (el tag no depende de los mapas): en su sitio, el
     programa fijado tiene que usar un mapa que el conjunto lista con IDS_ANY_FD. None si lo es; si no, por qué."""
     import errno as _errno
+
+    def passing(e) -> bool:      # lab de soft-reboot: lo que no dice nada del conjunto (selfprotect.UNSURE)
+        return getattr(e, "errno", None) in SHAPE_TRANSIENT
     try:
         with open(btf_path, "rb") as f:
             off = sec_offsets(BTF(f.read()))
     except (OSError, ValueError):
-        off = None
+        return "unsure: btf"
     if off is None:
         return "btf"
     fds: dict[str, int] = {}
@@ -2772,8 +2843,8 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
             fds["ids"] = obj_get(os.path.join(path, "ids"), BPF_F_RDONLY)
             listed = {struct.unpack("<I", k)[0]: struct.unpack("<I", v)[0]
                       for k, v in map_items(fds["ids"], 4, 4, MAX_IDS).items()}
-        except OSError:
-            return "ids"
+        except OSError as e:
+            return "unsure: ids" if passing(e) else "ids"
         for name in SEC_MAPS + SEC_OPTIONAL:
             if name in fds:
                 continue
@@ -2784,9 +2855,12 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                 if name in SEC_OPTIONAL and e.errno == _errno.ENOENT:
                     continue
                 if name in SEC_ANY_FD and e.errno == _errno.EPERM:
-                    fds[name] = stand[name] = map_create(ks, vs, n, kname)
+                    try:
+                        fds[name] = stand[name] = map_create(ks, vs, n, kname)
+                    except OSError:
+                        return f"unsure: map {name}"
                     continue
-                return f"map {name}"
+                return f"unsure: map {name}" if passing(e) else f"map {name}"
             got = map_info(fds[name])
             if (got["key"], got["value"]) != (ks, vs) or got["id"] not in listed or \
                     (name in SEC_RDONLY_PROG and not got["flags"] & BPF_F_RDONLY_PROG):
@@ -2796,7 +2870,9 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
         for hook, link, build, kname in SEC_PROGRAMS:
             try:
                 lfd = obj_get(os.path.join(path, link))
-            except OSError:
+            except OSError as e:
+                if passing(e):
+                    return f"unsure: {link}"
                 if hook in SEC_OPTIONAL_HOOKS:
                     continue
                 return f"missing {link}"
@@ -2804,13 +2880,14 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
             try:
                 pfd, linfo, pinfo = link_program(lfd)
                 tag, used = prog_tag(pinfo), prog_map_ids(pfd)
-                want = None
+                want, doubt = None, False
                 for bld in (build, *old_builds(link)):
                     if off.get(hook) is None:
                         break
                     try:
                         qfd, _log = prog_load(bld(off, fds), off[hook], kname)
-                    except (BpfError, KeyError):
+                    except (BpfError, KeyError) as e:
+                        doubt = doubt or passing(e)   # sin memoria para el verificador: no dice que no sea este
                         continue
                     try:
                         qinfo = obj_info(qfd, PROG_INFO_SIZE)
@@ -2819,6 +2896,8 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                             break
                     finally:
                         os.close(qfd)
+                if want is None and doubt:
+                    return f"unsure: {link}"
                 if want is None or not link_hook_ok(linfo, pinfo, off.get(hook) or 0, want[1]) or \
                         len(used) != len(want[0]):
                     return f"foreign {link}"
@@ -2828,8 +2907,8 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                             return f"foreign {link}"
                     elif a != e:
                         return f"foreign {link}"
-            except OSError:
-                return f"foreign {link}"
+            except OSError as e:
+                return f"unsure: {link}" if passing(e) else f"foreign {link}"
             finally:
                 for fd in (lfd, pfd):
                     if fd is not None:
@@ -3002,6 +3081,17 @@ class SecretGuard:
                 raise
             self.fds[name], self.ids[name] = fd, mid
         self.set_lead()
+
+    def not_gone(self, key: bytes) -> None:
+        """P2 (rev-pinancla): el registrado que sigue vivo quita su clave de `gone` (la que una tarea copiada de él dejó al
+        liberarse en un núcleo que no la distinga): `lead` vuelve a contar con él."""
+        fd = self.fds.get("gone")
+        if fd is None:
+            return
+        try:
+            map_delete(fd, key)
+        except OSError:
+            pass
 
     def set_lead(self) -> None:
         """pinroot: `lead` con lo que hay en `who` del gate y del relevo (o vacío): lo que mira sec_name_program para
