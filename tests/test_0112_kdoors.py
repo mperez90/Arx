@@ -279,7 +279,7 @@ class Proposal(Host):
         self.assertIn("modo FIPS", why())
         (self.d / "proc" / "cmdline").write_text("root=/dev/sda1 ro nofips=1\n")
         tab = self.d / "crypttab"
-        tab.write_text("# win /dev/sdc none bitlk\nroot UUID=1 none luks,discard\nswap /dev/sdb /dev/urandom swap\n")
+        tab.write_text("# win /dev/sdc none bitlk\n#win /dev/sdc none bitlk\nroot UUID=1 none luks,discard\nswap /dev/sdb /dev/urandom swap\n")
         self.assertIsNone(why())
         for option in ("tcrypt-veracrypt,noauto", "noauto,tcrypt", "bitlk"):
             tab.write_text(f"win /dev/sdc none {option}\n")
