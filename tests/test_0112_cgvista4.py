@@ -407,8 +407,8 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
         self.addCleanup(selfprotect._cgopts.update, {"opts": None, "told": None, "at": None})
         selfprotect._cgwatch.update(watch=None, why=None)
         self.addCleanup(selfprotect._cgwatch.update, {"watch": None, "why": None})
-        selfprotect._cgpend.update(by=None, busy=False)
-        self.addCleanup(selfprotect._cgpend.update, {"by": None, "busy": False})
+        selfprotect._cgpend.update(by=None, busy=False, n=0)
+        self.addCleanup(selfprotect._cgpend.update, {"by": None, "busy": False, "n": 0})
         self.now = ["nsdelegate", "memory_recursiveprot"]
         self.put, self.said, self.handlers, self.lost, self.made, self.slept = [], [], {}, [], [], []
 
@@ -483,6 +483,26 @@ class TheGuardianAnswersAtOnce(unittest.TestCase):
                 self.handlers[bpfring.KIND_CG2_OPTIONS](_record(4242, B.CG2_HOOK_REMOUNT))
         self.assertEqual(len(self.made), 1, "un solo repaso en marcha")
         self.assertEqual(selfprotect._cgpend["by"]["pid"], 4242)
+
+    def test_a_notice_during_the_last_round_gets_another(self):
+        """Un aviso que llega con las opciones ya leídas en la última vuelta (y la serie aún en marcha): otra vuelta."""
+        selfprotect.guardian_cg_watch()
+        handler = self.handlers[bpfring.KIND_CG2_OPTIONS]
+        rounds = []
+        real = selfprotect.cg_options_findings
+
+        def look(force=False, by=None):
+            rounds.append(1)
+            got = real(force=force, by=by)
+            if len(rounds) == 1 + len(selfprotect.CG2_RECHECK_S):     # la última mirada de la primera vuelta
+                self.now = []                                       # otro montaje cambia las opciones…
+                handler(_record(4243))                              # …y su aviso llega con la serie en marcha
+            return got
+        with mock.patch.object(selfprotect, "cg_options_findings", look):
+            handler(_record(4242))
+        self.assertEqual(len(rounds), 2 * (1 + len(selfprotect.CG2_RECHECK_S)), "otra vuelta")
+        self.assertEqual(self.put, [["memory_recursiveprot", "nsdelegate"]])
+        self.assertFalse(selfprotect._cgpend["busy"])
 
     def test_lost_records_mean_a_look_at_once(self):
         selfprotect.guardian_cg_watch()

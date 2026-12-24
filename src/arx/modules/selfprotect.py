@@ -3296,7 +3296,7 @@ def cg_options_findings(now: float | None = None, force: bool = False, by: dict 
 
 
 _cgwatch: dict = {"watch": None, "why": None}
-_cgpend: dict = {"by": None, "busy": False, "lock": threading.Lock()}   # el repaso que el aviso del núcleo tiene en marcha
+_cgpend: dict = {"by": None, "busy": False, "n": 0, "lock": threading.Lock()}   # el repaso que el aviso del núcleo tiene en marcha
 
 
 def guardian_cg_watch() -> str | None:
@@ -3318,19 +3318,28 @@ def guardian_cg_watch() -> str | None:
 
     def series() -> None:
         """Un solo repaso en marcha: en el acto y a los CG2_RECHECK_S (el remontaje avisa antes de cambiarlas); lo que
-        llegue mientras tanto se junta con él (una ráfaga de intentos no son una tarea por intento)."""
+        llegue mientras tanto se junta con él (una ráfaga de intentos no son una tarea por intento). Si llegó algo
+        durante una vuelta, otra al acabar: un aviso de la última vuelta no se queda sin mirar."""
         try:
-            done = 0.0
-            for at in (0.0, *CG2_RECHECK_S):
-                time.sleep(max(0.0, at - done))
-                done = at
+            while True:
                 with _cgpend["lock"]:
-                    by = _cgpend["by"]
-                for f in cg_options_findings(force=True, by=by):
-                    vitals.report(f)
-        finally:
+                    seen = _cgpend["n"]
+                done = 0.0
+                for at in (0.0, *CG2_RECHECK_S):
+                    time.sleep(max(0.0, at - done))
+                    done = at
+                    with _cgpend["lock"]:
+                        by = _cgpend["by"]
+                    for f in cg_options_findings(force=True, by=by):
+                        vitals.report(f)
+                with _cgpend["lock"]:
+                    if _cgpend["n"] == seen:
+                        _cgpend["busy"] = False
+                        return
+        except BaseException:
             with _cgpend["lock"]:
                 _cgpend["busy"] = False
+            raise
 
     def urgent(raw: bytes) -> None:
         if len(raw) < bpflsm.CG2_EVENT_SIZE:
@@ -3342,6 +3351,7 @@ def guardian_cg_watch() -> str | None:
               "hook": "remount" if hook == bpflsm.CG2_HOOK_REMOUNT else "mount"}
         with _cgpend["lock"]:
             _cgpend["by"] = by
+            _cgpend["n"] += 1
             if _cgpend["busy"]:
                 return
             _cgpend["busy"] = True
