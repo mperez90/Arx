@@ -171,7 +171,8 @@ def _skip(st: dict, ip: str, now: float) -> bool:
 def cached(ip: str, now: float | None = None) -> dict | None:
     now = time.time() if now is None else now
     e = _load()["cache"].get(ip)
-    return e if isinstance(e, dict) and now - e.get("at", 0) < CACHE_TTL_S else None
+    # C2-5: una respuesta guardada «del futuro» (la pared atrás) no vale: se vuelve a preguntar
+    return e if isinstance(e, dict) and 0 <= now - e.get("at", 0) < CACHE_TTL_S else None
 
 
 def _http(method: str, path: str, params: dict) -> dict:
