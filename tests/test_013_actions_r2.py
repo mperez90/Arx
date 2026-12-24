@@ -801,3 +801,167 @@ class Holes(Isolated):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── rev-013 cierre: H1b, H2b y los mutantes vivos de F2 ─────────────────────
+def _ex(uid, ses, i, t, euid=None, path=None, sha=None):
+    return actionlog.action("exec_file", actionlog.who_session(uid, ses, euid=uid if euid is None else euid),
+                            {"path": path or f"/tmp/w/d{i}", "sha256": sha or f"{i:064d}"}, t, "strong",
+                            ["kernel_session"], None, src="test", now=t)
+
+
+class BeforeRootH1b(Isolated):
+    sweep = Rationing.sweep
+
+    def _the_one_before_root_among_many(self, t, ses=9):
+        acts = [_ex(1001, ses, i, t + i * 0.01) for i in range(30)]
+        acts.append(_ex(1001, ses, 99, t + 0.5, path="/tmp/w/pwnkit", sha="e" * 64))
+        acts += [_ex(1001, ses, 100 + i, t + 0.6 + i * 0.01) for i in range(11)]
+        return acts
+
+    def _root(self, t, ses=9):
+        return actionlog.action("file_write", actionlog.who_session(1001, ses, euid=0), {"path": "/etc/passwd"}, t,
+                                "strong", ["kernel_audit"], None, src="test", now=t)
+
+    def _written(self, out):
+        return [a["object"].get("path") for a in out if a["what"] == "exec_file"]
+
+    def test_the_the_one_before_root_among_many_before_and_after_stays(self):
+        out, _ = self.sweep(self._the_one_before_root_among_many(T0) + [self._root(T0 + 2)], T0 + 3)
+        self.assertIn("/tmp/w/pwnkit", self._written(out))
+
+    def test_also_when_root_comes_from_another_session_of_the_account(self):
+        out, _ = self.sweep(self._the_one_before_root_among_many(T0) + [self._root(T0 + 2, ses=10)], T0 + 3)
+        self.assertIn("/tmp/w/pwnkit", self._written(out))
+
+    def test_and_in_a_later_sweep_from_another_session(self):
+        out, _ = self.sweep(self._the_one_before_root_among_many(T0), T0 + 1)
+        self.assertNotIn("/tmp/w/pwnkit", self._written(out))
+        out, _ = self.sweep([self._root(T0 + 40, ses=11)], T0 + 41)
+        kept = [a for a in out if a["object"].get("path") == "/tmp/w/pwnkit"]
+        self.assertEqual(len(kept), 1)
+        self.assertIn("before_root", kept[0]["why"])
+
+    def test_what_runs_after_root_is_rationed_as_always(self):
+        acts = [self._root(T0)] + [_ex(1001, 9, i, T0 + 1 + i * 0.01) for i in range(40)]
+        out, _ = self.sweep(acts, T0 + 3)
+        self.assertLess(len(self._written(out)), 40)
+        self.assertFalse(any("before_root" in (a.get("why") or []) for a in out))
+
+    def test_a_root_without_a_session_does_not_count(self):
+        svc = actionlog.action("file_write", {**actionlog.who_session(1001, 9, euid=0), "ses": None},
+                               {"path": "/etc/passwd"}, T0 + 2, "strong", ["kernel_audit"], None, src="test", now=T0)
+        out, _ = self.sweep(self._the_one_before_root_among_many(T0) + [svc], T0 + 3)
+        self.assertNotIn("/tmp/w/pwnkit", self._written(out))
+
+    def test_what_is_held_is_bounded(self):
+        acts = [_ex(1001, 9, i, T0 + i * 0.001) for i in range(500)]
+        self.sweep(acts, T0 + 1)
+        held = actionlog.load_state()["before_root"]["bob|9"]["items"]
+        self.assertEqual(len(held), actionlog.BEFORE_ROOT_KEEP)
+
+
+class CapsH2b(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.cap_rec.stop()
+        self.addCleanup(self.cap_rec.start)
+
+    def _cfg(self, new, key="actions.max_mb", t=T0):
+        self._record({"kind": "config_changed", "sev": "med", "key": key, "new": new, "at": actionlog.iso(t),
+                      "fp_key": f"cfg{new}{key}"})
+
+    def test_a_lowering_the_gate_never_saw_does_not_count(self):
+        from arx import accounts
+        self._cfg(1)
+        with mock.patch.object(accounts, "governed", return_value=True), \
+                mock.patch.object(accounts, "attested", return_value=True), \
+                mock.patch.object(actionlog.config, "load_config", return_value={"actions": {"max_mb": 256}}):
+            self.assertEqual(actionlog.recorded_cap(T0 + 10), actionlog.MAX_MB << 20)
+        with mock.patch.object(accounts, "governed", return_value=True), \
+                mock.patch.object(accounts, "attested", return_value=False):
+            self.assertEqual(actionlog.recorded_cap(T0 + 10), actionlog.MAX_MB << 20)
+
+    def test_the_lowering_an_account_left_counts(self):
+        from arx import accounts
+        self._cfg(64)
+        with mock.patch.object(accounts, "governed", return_value=True), \
+                mock.patch.object(accounts, "attested", return_value=True), \
+                mock.patch.object(actionlog.config, "load_config", return_value={"actions": {"max_mb": 64}}):
+            self.assertEqual(actionlog.recorded_cap(T0 + 10), 64 << 20)
+
+    def test_a_raise_always_counts_and_the_cap_is_bounded(self):
+        self._cfg(100000)
+        self.assertEqual(actionlog.recorded_cap(T0 + 10), actionlog.MAX_MB_MAX << 20)
+        self._cfg(1, t=T0 + 20)
+        self.assertEqual(actionlog.recorded_cap(T0 + 30), actionlog.MAX_MB_MIN << 20)   # without accounts
+
+    def test_only_the_size_cap_key_counts(self):
+        self._cfg(1, key="actions.retention_days")
+        self.assertEqual(actionlog.recorded_cap(T0 + 10), actionlog.MAX_MB << 20)
+
+    def test_a_removal_line_that_lies_about_a_segment_size_is_not_believed(self):
+        """The size of a closed day is the one its closing line sealed, never what a removal line says of it."""
+        for d in range(4):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        segs = actionlog.load_chain()["segs"]
+        lied = [{**segs[0], "bytes": 10 ** 12}]
+        with mock.patch.object(actionlog, "status", return_value={"bytes": 10 ** 12, "max_bytes": 1, "days": 90,
+                                                                   "expired": []}):
+            actionlog.remove(lied, "size_cap", by="arx", now=T0 + 4 * DAY)
+        r = actionlog.verify()
+        self.assertTrue(any("tope de tamaño" in p for p in r["problems"]), r["problems"])
+
+    def test_the_live_file_is_counted_once(self):
+        """The file the removal line is in counts by the place of that line, not again by its sealed size."""
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        actionlog.append([self.act(t=T0 + 3 * DAY)], now=T0 + 3 * DAY)
+        segs = actionlog.load_chain()["segs"]
+        t_rm = T0 + 3 * DAY + 3600   # an hour into the live day
+        with mock.patch.object(actionlog, "status", return_value={"bytes": 10 ** 9, "max_bytes": 1, "days": 90,
+                                                                   "expired": []}):
+            actionlog.remove(segs[:1], "size_cap", by="arx", now=t_rm)
+        for d in range(4, 7):   # the file with the removal line gets closed: now its size is sealed too
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        paths = sorted(Path(os.environ["ARX_STATE_DIR"]).glob("actions*.jsonl"))
+        where, off, sizes = None, 0, {}
+        for p in paths:
+            pos = 0
+            for raw in p.read_bytes().split(b"\n"):
+                if b'"actions_removed"' in raw:
+                    where, off = p.name, pos
+                if b'"actions_chain_cont"' in raw:
+                    c = json.loads(raw)["cont"]
+                    sizes[c["name"]] = c["bytes"]
+                pos += len(raw) + 1
+        total = off + sum(b for n, b in sizes.items() if n != where and (actionlog._seg_t0(n) or 0) < t_rm)
+        self.assertIn(where, sizes)   # its own size is sealed too: it must not count twice
+        with mock.patch.object(actionlog, "recorded_caps", return_value=[(0, total)]):
+            self.assertTrue(actionlog._false_caps(paths))       # at its cap: no size cap was due
+        with mock.patch.object(actionlog, "recorded_caps", return_value=[(0, total - 1)]):
+            self.assertFalse(actionlog._false_caps(paths))      # just over it: it was
+
+
+class F2Mutants(BeforeRootH1b):
+    def test_what_was_held_after_the_root_time_is_not_before_root(self):
+        acts = [_ex(1001, 9, i, T0 + 100 + i * 0.01) for i in range(40)]     # held at T0+100…
+        self.sweep(acts, T0 + 101)
+        late_root = self._root(T0 + 50)                                      # a root that the kernel dated before
+        out, _ = self.sweep([late_root], T0 + 102)
+        self.assertFalse(any("before_root" in (a.get("why") or []) for a in out))
+
+
+class F2SealedSizes(CapsH2b):
+    def test_the_sealed_size_of_a_day_wins_over_what_a_removal_says(self):
+        for d in range(4):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        st = actionlog.load_chain()
+        segs = st["segs"]
+        st["segs"][0]["bytes"] = 10 ** 12   # root edits the chain's state: the removal line will say that size
+        config.write_json(actionlog._chain_path(), st)
+        with mock.patch.object(actionlog, "status", return_value={"bytes": 10 ** 12, "max_bytes": 1, "days": 90,
+                                                                   "expired": []}):
+            actionlog.remove(segs[:1], "size_cap", by="arx", now=T0 + 4 * DAY)
+        paths = sorted(Path(os.environ["ARX_STATE_DIR"]).glob("actions*.jsonl"))
+        self.assertIn(segs[0]["name"], actionlog._false_caps(paths))
