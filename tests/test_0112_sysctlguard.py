@@ -25,8 +25,12 @@ from arx.modules import bpflsm, doctor, ftguard, gate, procsys, selfprotect, sys
 
 FTRACE, JIT, SYSRQ = b"kernel/ftrace_enabled", b"net/core/bpf_jit_enable", b"kernel/sysrq"
 OFF = {"tgid": 0x500, "comm": 0x700}
-TRIES, OCCUPIED, KNOBS, WHO, UNITS = 5, 6, 7, 8, 9
+TRIES, OCCUPIED, KNOBS, WHO, JUDGED = 5, 6, 7, 8, 9
 NOW = 10 ** 9
+
+
+def knob(n: int, size: int = 4) -> bytes:
+    return struct.pack("<I", n).ljust(size, b"\0")
 
 
 class Program(unittest.TestCase):
@@ -110,68 +114,142 @@ class Program(unittest.TestCase):
 
 class WhoChangesThem(unittest.TestCase):
     """sec_bpf_program: BPF_PROG_ATTACH, BPF_PROG_DETACH y BPF_LINK_CREATE de un programa de sysctl."""
-    OFF = {"tgid": 8, "group_leader": 72, "start": 80, "real_parent": 88, "mm": 96, "exe_file": 16, "f_inode": 24, "i_ino": 32,
-           "i_sb": 40, "s_dev": 48, "i_generation": 56}
-    EXE = (4242, 0x801, 9)              # inodo, dispositivo, generación
+    OFF = {"tgid": 8, "group_leader": 72, "start": 80}
 
-    def ask(self, cmd, kind=18, who=None, vacant=False, pid=5, parent=1, exe=EXE, units=((4242, 0x801, 9),), off=None,
-            high=0):
-        maps = {OCCUPIED: HashMap(4, 4, {} if vacant else {bytes(4): b"\6\0\0\0"}),
-                WHO: HashMap(16, 4, {bpflsm.who_key(*who): b"\1\0\0\0"} if who else {}), TRIES: HashMap(4, 48),
-                UNITS: HashMap(16, 4, {bpflsm.file_key(d, i, g): b"\1\0\0\0" for i, d, g in units or ()})}
+    def ask(self, cmd, kind=18, who=None, vacant=False, pid=5, high=0, open_=None, knobs=True):
+        """`open_`: lo que dice `knobs` de poner otros; None, nada. `knobs` False: un conjunto sin ese mapa."""
+        maps = {OCCUPIED: HashMap(4, 4, {} if vacant else {bytes(4): b"\6\0\0\0"}), TRIES: HashMap(4, 48),
+                WHO: HashMap(16, 4, {bpflsm.who_key(*who): b"\1\0\0\0"} if who else {}),
+                KNOBS: HashMap(4, 16, {} if open_ is None else {knob(bpflsm.KNOB_OPEN_TO_ALL): knob(open_, 16)})}
         self.vm = vm = VM(maps, pid=pid)
         vm.put(CTX, struct.pack("<QQQ", cmd | high, 0x30000, 128))
         vm.put(0x30000, struct.pack("<IIII", 3, 4, kind, 2))
-        leader, father, mm, exe_f, inode, sb = 0x50000, 0x51000, 0x52000, 0x53000, 0x54000, 0x55000
-        for at, v in ((TASK + 72, leader), (leader + 80, 123 * bpflsm.NSEC_PER_TICK), (TASK + 88, father),
-                      (TASK + 96, mm), (mm + 16, exe_f), (exe_f + 24, inode), (inode + 32, exe[0]), (inode + 40, sb)):
+        for at, v in ((TASK + 72, 0x50000), (0x50000 + 80, 123 * bpflsm.NSEC_PER_TICK)):
             vm.put(at, struct.pack("<Q", v))
-        for at, v in ((father + 8, parent), (sb + 48, exe[1]), (inode + 56, exe[2])):
-            vm.put(at, struct.pack("<I", v))
-        m = {"occupied": OCCUPIED, "who": WHO, "tries": TRIES, "units": UNITS}
-        return vm.run(bpflsm.sec_bpf_program(off or self.OFF, m if units is not None else {**m, "units": None}))
+        return vm.run(bpflsm.sec_bpf_program(self.OFF, {"occupied": OCCUPIED, "who": WHO, "tries": TRIES,
+                                                        **({"knobs": KNOBS} if knobs else {})}))
 
     def test_only_the_registered_gate(self):
         gate_ = (5, bpflsm.ROLE_GATE, 123)
         for cmd in (8, 9, 28):
             self.assertEqual(self.ask(cmd, who=gate_), 0)
-            self.assertEqual(self.ask(cmd, vacant=True, parent=7), 0)
+            self.assertEqual(self.ask(cmd, vacant=True), 0)
             for who in (None, (5, bpflsm.ROLE_GUARD, 123), (5, bpflsm.ROLE_RELAY, 123), (5, bpflsm.ROLE_GATE, 122),
                         (6, bpflsm.ROLE_GATE, 123)):
-                self.assertEqual(self.ask(cmd, who=who, parent=7), -1, (cmd, who))
+                self.assertEqual(self.ask(cmd, who=who), -1, (cmd, who))
+
+    def test_once_the_gate_says_so_anyone_puts_one_and_only_the_gate_takes_it_out(self):
+        for who in (None, (5, bpflsm.ROLE_GUARD, 123)):
+            for cmd, want in ((8, 0), (28, 0), (9, -1)):
+                self.assertEqual(self.ask(cmd, who=who, open_=1), want, cmd)
+                self.assertEqual(self.ask(cmd, who=who, open_=0), -1, cmd)
+                self.assertEqual(self.ask(cmd, who=who, open_=1, knobs=False), -1, cmd)
 
     def test_the_rest_of_bpf_is_not_looked_at(self):
         for cmd in (0, 1, 2, 5, 6, 7, 13, 16, 17, 30, 34):
-            self.assertEqual(self.ask(cmd, parent=7), 0)
+            self.assertEqual(self.ask(cmd), 0)
         for kind in (0, 6, 17, 19, 27):
             for cmd in (8, 9, 28):
-                self.assertEqual(self.ask(cmd, kind=kind, parent=7), 0)
+                self.assertEqual(self.ask(cmd, kind=kind), 0)
 
     def test_the_command_is_its_32_bits(self):
-        self.assertEqual(self.ask(8, parent=7, high=0x7 << 32), -1)
-
-    def test_networkd_as_its_package_installed_it_puts_its_own_by_link(self):
-        self.assertEqual(self.ask(28), 0)
-        self.assertEqual(self.ask(8), -1)
-        self.assertEqual(self.ask(9), -1)
-        self.assertEqual(self.ask(28, parent=2), -1)
-        for exe in ((4243, 0x801, 9), (4242, 0x802, 9), (4242, 0x801, 8)):
-            self.assertEqual(self.ask(28, exe=exe), -1, exe)
-        self.assertEqual(self.ask(28, units=()), -1)
-
-    def test_without_that_map_or_those_fields_nobody_else(self):
-        self.assertEqual(self.ask(28, units=None), -1)
-        for k in ("mm", "real_parent", "exe_file"):
-            self.assertEqual(self.ask(28, off={**self.OFF, k: None}), -1, k)
+        self.assertEqual(self.ask(8, high=0x7 << 32), -1)
 
     def test_it_is_noted(self):
-        self.ask(9, parent=7)
+        self.ask(9)
         (k, v), = self.vm.items(TRIES).items()
         self.assertEqual((k, struct.unpack_from("<QQQ", v)), (bpflsm.try_key(5, 241), (1, 241, 9)))
 
 
+class WhatTheyDo(unittest.TestCase):
+    """sec_prog_program: qué hace un programa de sysctl, en sus instrucciones, y quién puede tenerlo."""
+    OFF = {**WhoChangesThem.OFF, "p_type": 4, "p_len": 8, "p_aux": 0x20, "p_insns": 0x48, "a_id": 0x10, "a_dst": 0x40}
+    PROG, AUX, SET, GET = 0x100000, 0x200000, 0x3E5A0, 0x3E4F0
+    GATE = (5, bpflsm.ROLE_GATE, 123)
+    LOOKS = (bpflsm.mov_imm(0, 1), bpflsm.call(GET), bpflsm.call(14), bpflsm.insn(0x85, 0, 1, 0, 3),
+             sysctlguard._imm64(1, SET), bpflsm.mov_imm(0, SET), bpflsm.exit_())
+
+    def ask(self, code, kind=23, who=None, vacant=False, number=SET, dst=0, unreadable=None):
+        insns = b"".join(code)
+        maps = {OCCUPIED: HashMap(4, 4, {} if vacant else {bytes(4): b"\6\0\0\0"}), TRIES: HashMap(4, 48),
+                WHO: HashMap(16, 4, {bpflsm.who_key(*who): b"\1\0\0\0"} if who else {}), JUDGED: HashMap(4, 16),
+                KNOBS: HashMap(4, 16, {} if number is None else {knob(bpflsm.KNOB_NEW_VALUE): knob(number, 16)})}
+        self.vm = vm = VM(maps, pid=5)
+        vm.put(CTX, struct.pack("<Q", self.PROG))
+        vm.put(self.PROG + 4, struct.pack("<II", kind, len(insns) // 8))
+        vm.put(self.PROG + 0x20, struct.pack("<Q", self.AUX))
+        vm.put(self.PROG + 0x48, insns)
+        vm.put(self.AUX + 0x10, struct.pack("<I", 77))
+        vm.put(self.AUX + 0x40, struct.pack("<I", dst))
+        for at, v in ((TASK + 72, 0x50000), (0x50000 + 80, 123 * bpflsm.NSEC_PER_TICK)):
+            vm.put(at, struct.pack("<Q", v))
+        if unreadable is not None:
+            vm.unreadable.add(self.PROG + 0x48 + 8 * unreadable)
+        return vm.run(bpflsm.sec_prog_program(self.OFF, {"occupied": OCCUPIED, "who": WHO, "tries": TRIES, "knobs": KNOBS,
+                                                         "judged": JUDGED}), limit=200000)
+
+    def judged(self):
+        return struct.unpack("<IIII", self.vm.maps[JUDGED].items[bytes(4)])
+
+    def test_one_that_only_looks_is_anyones(self):
+        self.assertEqual(self.ask(self.LOOKS), 0)
+        self.assertEqual((self.vm.items(TRIES), self.vm.maps[JUDGED].items), ({}, {}))
+
+    def test_one_that_changes_what_is_written_is_only_the_gates(self):
+        for at in range(len(self.LOOKS)):
+            code = [*self.LOOKS[:at], bpflsm.call(self.SET), *self.LOOKS[at:]]
+            self.assertEqual(self.ask(code), -1, at)
+            (k, v), = self.vm.items(TRIES).items()
+            self.assertEqual((k, struct.unpack_from("<QQQ", v)), (bpflsm.try_key(5, 241), (1, 241, 104)))
+            for who in ((5, bpflsm.ROLE_GUARD, 123), (5, bpflsm.ROLE_GATE, 122)):
+                self.assertEqual(self.ask(code, who=who), -1)
+            self.assertEqual(self.ask(code, who=self.GATE), 0)
+            self.assertEqual(self.judged()[1:3], (1, 77))
+            self.assertEqual(self.ask(code, vacant=True), 0)
+
+    def test_one_whose_end_it_does_not_see_counts_as_changing(self):
+        self.assertEqual(self.ask([*self.LOOKS, bpflsm.insn(0xF5)]), -1)                         # salta a otro programa
+        self.assertEqual(self.ask(self.LOOKS, unreadable=3), -1)
+        fill = [bpflsm.mov_imm(0, 1)]
+        self.assertEqual(self.ask(fill * bpflsm.JUDGE_MAX), 0)
+        self.assertEqual(self.ask(fill * (bpflsm.JUDGE_MAX - 1) + [bpflsm.call(self.SET)]), -1)
+        self.assertEqual(self.ask(fill * (bpflsm.JUDGE_MAX + 1)), -1)
+
+    def test_without_the_number_of_that_call_all_count_as_changing(self):
+        self.assertEqual(self.ask(self.LOOKS, number=None), -1)
+        self.assertEqual(self.ask(self.LOOKS, number=None, who=self.GATE), 0)
+        self.assertEqual(self.judged(), (self.GET, 1, 77, 0))
+
+    def test_the_gate_reads_what_it_does(self):
+        self.assertEqual(self.ask(self.LOOKS, who=self.GATE), 0)
+        self.assertEqual(self.judged(), (self.GET, 0, 77, 0))
+        self.assertEqual(self.ask([bpflsm.call(self.SET), *self.LOOKS], who=self.GATE, number=None), 0)
+        self.assertEqual(self.judged(), (self.SET, 1, 77, 0))
+
+    def test_the_reference_calls_only_that(self):
+        code = sysctlguard.reference()
+        calls = [struct.unpack_from("<i", code, i + 4)[0] for i in range(0, len(code), 8) if code[i] == 0x85]
+        self.assertEqual(calls, [104])
+
+    def test_one_that_stands_in_for_a_function_of_a_sysctl_program_counts_as_changing(self):
+        self.assertEqual(self.ask(self.LOOKS, kind=28, dst=23), -1)
+        self.assertEqual(self.ask(self.LOOKS, kind=28, dst=23, who=self.GATE), 0)
+        self.assertEqual(self.judged()[1:3], (1, 77))
+        self.assertEqual(self.ask(self.LOOKS, kind=28, dst=6), 0)
+
+    def test_the_other_types_are_not_looked_at(self):
+        for kind in (1, 6, 8, 22, 24, 26, 29):
+            self.assertEqual(self.ask([bpflsm.call(self.SET)], kind=kind), 0)
+            self.assertEqual(self.vm.calls, [])
+
+    def test_a_set_without_those_maps_lets_them_go(self):
+        code = bpflsm.sec_prog_program(self.OFF, {"occupied": OCCUPIED, "who": WHO, "tries": TRIES})
+        self.assertEqual(VM({}).run(code), 0)
+
+
 class Kernel:
     """Los programas de sysctl de los cgroups, los mapas y bpffs, de mentira."""
+    NUMBER = 0x3E5A0                              # lo que lleva en él la llamada a bpf_sysctl_set_new_value
 
     def __init__(self):
         self.next_fd, self.next_id = 100, 1000
@@ -187,15 +265,39 @@ class Kernel:
         self.keys = {"kernel/sysrq": "176", FTRACE.decode(): "1", JIT.decode(): "1"}
         self.blocks: dict[str, int] = {}          # clave → id del programa que no la deja escribir
         self.log: list[tuple] = []
+        self.set = None                           # el conjunto del gate (sec_prog_program mira lo que pide)
 
     def fd(self) -> int:
         self.next_fd += 1
         return self.next_fd
 
-    def prog(self, name="ajeno", tag="ff", uid=0, maps=None) -> int:
+    def prog(self, name="ajeno", tag="ff", uid=0, maps=None, changes=False, kind=23) -> int:
         self.next_id += 1
-        self.progs[self.next_id] = {"id": self.next_id, "name": name, "tag": tag, "uid": uid, "maps": maps}
+        self.progs[self.next_id] = {"id": self.next_id, "name": name, "tag": tag, "uid": uid, "maps": maps, "type": kind,
+                                    "changes": changes}
         return self.next_id
+
+    def prog_load(self, code, btf_id, name, **kw):
+        """El de `sysctlguard.reference`: nadie más lo tiene, así que no sale entre los del núcleo (id con signo menos)."""
+        self._may("reference")
+        assert (code, kw) == (sysctlguard.reference(), {"prog_type": 23, "attach_type": 18})
+        fd, i = self.fd(), self.prog(name.decode(), changes=True)
+        self.judge(i)
+        self.progs[-i] = self.progs.pop(i)
+        self.fds[fd] = -i
+        return fd, ""
+
+    def judge(self, i):
+        """Lo que sec_prog_program deja en `judged` cuando el gate pide ese programa."""
+        s = self.set.fds if self.set is not None else {}
+        if self.progs[i]["type"] != 23 or s.get("l_prog") is None or s.get("judged") is None:
+            return
+        changes, known = self.progs[i]["changes"], any(self.maps[s["knobs"]].get(knob(bpflsm.KNOB_NEW_VALUE), b"")[:4])
+        self.maps[s["judged"]][bytes(4)] = struct.pack("<IIII", self.NUMBER if changes else 0x111, int(changes or not known),
+                                                       i, 0)
+
+    def all_progs(self):
+        return [i for i in self.progs if i > 0]
 
     def _may(self, what):
         if self.deny.get(what):
@@ -229,8 +331,11 @@ class Kernel:
         return (self.flags.get(cg, 2) if self.at.get(cg) else 0), list(self.at.get(cg, []))
 
     def prog_fd(self, i):
+        if i not in self.progs:
+            raise bpflsm.BpfError(errno.ENOENT, "prog")
         fd = self.fd()
         self.fds[fd] = i
+        self.judge(i)
         return fd
 
     def link_of(self, i):
@@ -250,7 +355,7 @@ class Kernel:
         return 0
 
     def describe(self, fd):
-        return {k: v for k, v in self.progs[self.fds[fd]].items() if k != "maps"}
+        return {k: v for k, v in self.progs[self.fds[fd]].items() if k not in ("maps", "changes")}
 
     def map_create(self, key, value, n, name, kind=1, flags=0):
         self._may("map")
@@ -292,25 +397,20 @@ class Fake(unittest.TestCase):
     def setUp(self):
         self.k = k = Kernel()
         self.clock = 1000.0
-        self.root = types.SimpleNamespace(fd=1, read=lambda rel: self.networkd, _dir=lambda rel: self.dirs[rel])
+        self.root = types.SimpleNamespace(fd=1, _dir=lambda rel: self.dirs[rel])
         self.dirs = {"": 1}
-        self.networkd = b""
-        self.open_by: dict[int, set] = {}
         self.sets: dict[str, bool] = {}             # conjunto → ¿ocupado?
-        self.verdict = None
         for obj, name, new in (
                 *((sysctlguard, n, getattr(k, n)) for n in ("load", "attach", "detach", "attached", "prog_fd", "link_of",
-                                                            "describe")),
+                                                            "describe", "all_progs")),
                 *((bpflsm, n, getattr(k, n)) for n in ("map_create", "map_update", "map_delete", "replace_pin", "obj_get")),
-                (bpflsm, "_elem", k.elem), (bpflsm, "_sys", k.sys), (bpflsm, "_close_quiet", k.closed.append),
+                (bpflsm, "prog_load", k.prog_load), (bpflsm, "_elem", k.elem), (bpflsm, "_sys", k.sys), (bpflsm, "_close_quiet", k.closed.append),
                 (bpflsm, "seed_tries", lambda fd: True), (bpflsm, "drain_tries", self._drain),
                 (bpflsm, "map_items", lambda fd, *a: dict(k.maps[fd])),
                 (bpflsm, "timens_monotonic_offset_ns", lambda *a: 0),
                 (bpflsm, "secret_sets", lambda root=None: sorted(self.sets)),
                 (selfprotect, "_set_occupied", lambda p: self.sets[p]),
                 (sysctlguard, "offsets", lambda *a: OFF),
-                (sysctlguard, "open_progs", lambda pid, proc="/proc": self.open_by.get(pid, set())),
-                (sysctlguard, "networkd_key", lambda p: self.verdict),
                 (sysctlguard, "cgroup_chain", lambda proc="/proc": sorted(self.dirs, reverse=True)),
                 (procsys, "read", lambda key: k.keys.get(key)), (procsys, "write", k.write),
                 (sysctlguard.time, "monotonic", lambda: self.clock),
@@ -327,15 +427,19 @@ class Fake(unittest.TestCase):
         return out, 0
 
     def set_(self, path="/sys/fs/bpf/arx-sec-1", **maps):
-        fds = {}
-        for n in ("tries", "occupied", "knobs", "units"):
+        fds = {"l_bpf": self.k.fd(), "l_prog": self.k.fd()}
+        for n in ("tries", "occupied", "knobs", "judged"):
             fds[n] = self.k.fd()
             self.k.maps[fds[n]] = {}
         self.sets[path] = True
-        return types.SimpleNamespace(path=path, fds={**fds, **maps})
+        self.k.set = types.SimpleNamespace(path=path, fds={**fds, **maps})
+        return self.k.set
 
-    def knob(self, maps):
-        return struct.unpack("<IIQ", self.k.maps[maps["knobs"]][bytes(4)])
+    def knob(self, maps, which=bpflsm.KNOB_SYSRQ):
+        return struct.unpack("<IIQ", self.k.maps[maps["knobs"]][knob(which)])
+
+    def says(self, s, which):
+        return self.knob(s.fds, which)[0]
 
 
 class InTheRoot(Fake):
@@ -417,40 +521,130 @@ class InTheRoot(Fake):
         self.assertEqual(self.knob(s.fds)[0], 176)              # lo que se cambió sin él no entra en la base
         self.assertEqual(self.g.round(True, s), [])
 
-    def test_networkds_own_is_left_alone_and_arxs_goes_after_it(self):
+    def test_one_that_only_looks_stays_and_arxs_goes_after_it(self):
         s = self.set_()
         self.g.round(True, s)
-        theirs = self.k.prog("sysctl_monitor", "bb")
-        self.k.links.add(theirs)
-        self.k.at[1].append(theirs)
-        self.networkd, self.open_by = b"300\n301\n", {301: {theirs}}
-        for _ in range(4):
-            self.assertEqual(self.g.round(True, s), [])
-            self.assertEqual(self.k.at[1], [theirs, self.g.id])
-        self.assertTrue(self.g.status()["others"][0]["systemd"])
+        theirs = []
+        for name, linked in (("sysctl_monitor", True), ("otro", False)):
+            theirs.append(self.k.prog(name, "bb", 1000))
+            if linked:
+                self.k.links.add(theirs[-1])
+            self.k.at[1].append(theirs[-1])
+            for _ in range(4):
+                self.assertEqual(self.g.round(True, s), [])
+                self.assertEqual(self.k.at[1], [*theirs, self.g.id])
+        self.assertEqual([o["name"] for o in self.g.status()["others"]], ["sysctl_monitor", "otro"])
 
-    def test_a_new_one_of_another_origin_is_taken_out_and_said(self):
+    def test_one_that_changes_what_others_write_is_taken_out_and_said(self):
         s = self.set_()
         self.g.round(True, s)
-        for linked in (False, True):
-            i = self.k.prog("otro", "cc", 1000)
+        for name, linked in (("otro", False), ("otro", True), ("sysctl_monitor", True)):
+            i = self.k.prog(name, "cc", changes=True)
             if linked:
                 self.k.links.add(i)
             self.k.at[1].append(i)
             got = self.g.round(True, s) + self.g.round(True, s)
-            self.assertEqual([(e["what"], e["why"], e["prog"]["name"]) for e in got], [("evicted", "new", "otro")])
+            self.assertEqual([(e["what"], e["why"], e["prog"]["name"]) for e in got], [("evicted", "changes", name)])
             self.assertEqual(self.k.at[1], [self.g.id])
             f, = ftguard.findings(got)
             self.assertEqual((f["sev"], f["kind"]), ("crit", "kernel_switch"))
-            self.assertIn("otro", f["detail"])
+            self.assertIn(name, f["detail"])
+            self.assertIn("lo que otros escriben", f["why"])
 
-    def test_what_was_there_before_is_listed_and_left(self):
-        old = self.k.prog("agente", "dd")
-        self.k.at[1].append(old)
+    def test_one_it_cannot_take_out_is_tried_on_every_round(self):
+        s = self.set_()
+        self.g.round(True, s)
+        self.k.at[1].insert(0, i := self.k.prog("otro", changes=True))
+        with mock.patch.object(sysctlguard, "_take", side_effect=bpflsm.BpfError(errno.EBUSY, "detach")):
+            self.assertEqual(self.g.round(True, s), [])
+        self.assertIn(i, self.k.at[1])
+        self.assertEqual([e["prog"]["id"] for e in self.g.round(True, s)], [i])
+
+    def test_what_was_there_is_looked_at_as_soon_as_the_gate_has_its_set(self):
+        looks, changes = self.k.prog("agente", "dd"), self.k.prog("otro", "de", changes=True)
+        self.k.at[1] += [looks, changes]
         for _ in range(4):
             self.assertEqual(self.g.round(), [])
-        self.assertEqual(self.k.at[1], [old, self.g.id])
+        self.assertEqual(self.k.at[1], [looks, changes, self.g.id])
+        self.assertEqual([o["name"] for o in self.g.status()["others"]], ["agente", "otro"])
+        s = self.set_()
+        self.assertEqual([(e["why"], e["prog"]["id"]) for e in self.g.round(True, s)], [("changes", changes)])
+        self.assertEqual(self.k.at[1], [looks, self.g.id])
         self.assertEqual([o["name"] for o in self.g.status()["others"]], ["agente"])
+
+    def test_where_it_cannot_be_looked_at_every_other_one_goes(self):
+        for gone in ("l_prog", "judged"):
+            with self.subTest(gone=gone):
+                s = self.set_()
+                del s.fds[gone]
+                g = sysctlguard.SysctlGuard(root=lambda: self.root)
+                self.k.at[1] = [i := self.k.prog("sysctl_monitor")]
+                self.assertEqual([(e["why"], e["prog"]["id"]) for e in g.round(True, s)], [("changes", i)])
+                self.assertEqual((self.k.at[1], g.status()["guarded"]), ([g.id], False))
+                self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 0)
+                self.assertTrue(ftguard.sysctl_problems({"sysctl": g.status()}))
+                g.leave()
+
+    def test_others_can_be_put_once_no_program_of_the_server_changes_what_is_written(self):
+        other = self.k.prog("suelto", changes=True)              # cargado, en ningún cgroup
+        self.k.prog("sensor", kind=6, changes=True)              # de otro tipo: no cuenta
+        s = self.set_()
+        self.g.round(True, s)
+        self.assertEqual(self.says(s, bpflsm.KNOB_NEW_VALUE), self.k.NUMBER)
+        self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 0)
+        self.assertTrue(self.g.status()["guarded"])
+        del self.k.progs[other]
+        self.clock += sysctlguard.JUDGE_EVERY_S - 1
+        self.g.round(True, s)
+        self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 0)
+        self.clock += 1
+        self.g.round(True, s)
+        self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 1)
+        with mock.patch.object(self.k, "judge", side_effect=AssertionError):       # hecho: nada más que mirar
+            self.clock += 10 * sysctlguard.JUDGE_EVERY_S
+            self.g.round(True, s)
+
+    def test_the_next_gate_looks_again_before_letting_others_be_put(self):
+        s = self.set_()
+        self.g.round(True, s)
+        self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 1)
+        self.k.prog("suelto", changes=True)
+        order, real = [], self.k.map_update
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: (order.append((k, v[:4])), real(fd, k, v))):
+            sysctlguard.SysctlGuard(root=lambda: self.root).round(True, s)
+        self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 0)
+        self.assertEqual(order[0], (knob(bpflsm.KNOB_OPEN_TO_ALL), bytes(4)))
+
+    def test_without_the_reference_nothing_is_decided_yet(self):
+        s = self.set_()
+        self.k.at[1].append(i := self.k.prog("otro", changes=True))
+        self.k.deny = {"reference": errno.EPERM}
+        self.assertEqual(self.g.round(True, s), [])
+        self.assertEqual((self.g.state, self.k.at[1]), ("on", [i, self.g.id]))
+        self.assertEqual(self.says(s, bpflsm.KNOB_OPEN_TO_ALL), 0)
+        self.k.deny = {}
+        self.assertEqual(self.g.round(True, s), [])
+        self.clock += sysctlguard.JUDGE_EVERY_S
+        self.assertEqual([e["prog"]["id"] for e in self.g.round(True, s)], [i])
+
+    def test_an_answer_about_another_program_is_asked_again(self):
+        s = self.set_()
+        self.g.round(True, s)
+        looks, changes = self.k.prog("a"), self.k.prog("b", changes=True)
+        real, n = self.k.judge, [0]
+
+        def crossed(i):                                          # otro hilo del gate pide otro programa entre medias
+            real(i)
+            n[0] += 1
+            if n[0] % sysctlguard.JUDGE_TRIES:
+                real(self.g.id)
+        with mock.patch.object(self.k, "judge", crossed):
+            self.assertEqual((self.g._changes(looks), self.g._changes(changes)), (False, True))
+        for kind, want in ((23, True), (28, False), (6, False)):       # sin la suya, uno de sysctl cuenta como que cambia
+            i = self.k.prog("c", kind=kind)
+            with mock.patch.object(self.k, "judge", lambda _i: real(self.g.id)):
+                self.assertEqual(self.g._changes(i), want, kind)
+        self.assertFalse(self.g._changes(99999))                 # uno que ya no está
 
     def test_one_that_admits_no_other_gives_its_place(self):
         old = self.k.prog("solo", "ee")
@@ -575,30 +769,13 @@ class InTheRoot(Fake):
         self.assertEqual(seen, [0, 3])
         self.assertEqual(set(self.g.own_fds()), {self.g.fd, *self.g.maps.values()})
 
-    def test_networkds_file_in_the_set(self):
-        s = self.set_()
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "systemd-networkd")
-            with open(path, "w", encoding="ascii", newline="\n") as f:
-                f.write("x")
-            with mock.patch.object(sysctlguard, "NETWORKD", (path,)):
-                units = self.k.maps[s.fds["units"]]
-                self.g.round(True, s)                                # aún no se sabe si es el de su paquete
-                self.assertEqual(units, {})
-                self.verdict = b"k" * 16
-                self.g.round(True, s)
-                self.assertEqual(units, {})
-                self.clock += sysctlguard.UNITS_EVERY_S
-                self.g.round(True, s)
-                self.assertEqual(list(units), [b"k" * 16])
-                self.verdict = b""                                    # cambiado, y ya no es el del paquete
-                os.utime(path, ns=(1, 1))
-                os.rename(path, path + "2")
-                os.rename(path + "2", path)
-                self.clock += sysctlguard.UNITS_EVERY_S
-                self.g._units = (0.0, frozenset())
-                self.g.round(True, s)
-                self.assertEqual(units, {})
+    def test_the_base_is_read_again_if_it_could_not_be_at_the_start(self):
+        s, was = self.set_(), self.k.keys.pop("kernel/sysrq")
+        self.g.round(True, s)
+        self.assertNotIn(struct.pack("<I", bpflsm.KNOB_SYSRQ), self.k.maps[s.fds["knobs"]])
+        self.k.keys["kernel/sysrq"] = was
+        self.g.round(True, s)
+        self.assertEqual(self.knob(s.fds)[0], sysctlguard.sysrq_mask(was))
 
 
 class Unblock(Fake):
@@ -629,16 +806,6 @@ class Unblock(Fake):
                 self.assertEqual(e["cgroup"], {1: "/", 2: "/system.slice", 3: "/system.slice/arx-gate.service"}[where])
                 self.assertIn("kernel.ftrace_enabled", ftguard.findings([e])[0]["why"])
                 g.leave()
-
-    def test_networkds_is_never_one_of_them(self):
-        theirs = self.k.prog("sysctl_monitor")
-        self.k.at[1].append(theirs)
-        self.networkd, self.open_by = b"300", {300: {theirs}}
-        self.g.round()
-        self.k.keys[JIT.decode()], self.k.blocks = "0", {JIT.decode(): theirs}
-        self.assertFalse(self.g.unblock(ftguard.JIT_KEY))
-        self.assertIn(theirs, self.k.at[1])
-        self.assertEqual(self.g.round(), [])
 
     def test_one_by_link_goes_after_the_others(self):
         a, bad = self.k.prog("a"), self.k.prog("malo")
@@ -698,10 +865,10 @@ class TheSet(Fake):
     def test_an_older_set_gets_the_new_maps(self):
         for schema in (3, 4, 5):
             with self.subTest(schema=schema):
-                fds = {"ids": self.k.fd(), "occupied": self.k.fd(), "units": self.k.fd()}
+                fds = {"ids": self.k.fd(), "occupied": self.k.fd(), "knobs": self.k.fd()}
                 self.k.maps.update({fd: {} for fd in fds.values()})
-                g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-9", dict(fds), {"ids": fds["ids"], "units": fds["units"]}, False)
-                self.k.maps[fds["ids"]][struct.pack("<I", fds["units"])] = b"\1\0\0\0"
+                g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-9", dict(fds), {"ids": fds["ids"], "knobs": fds["knobs"]}, False)
+                self.k.maps[fds["ids"]][struct.pack("<I", fds["knobs"])] = b"\1\0\0\0"
                 g.schema = schema
                 order = []
                 with mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
@@ -709,13 +876,13 @@ class TheSet(Fake):
                         mock.patch.object(bpflsm.SecretGuard, "mend", lambda s, links, b: order.append("mend")):
                     self.assertTrue(g.upgrade_programs())
                     self.assertTrue(g.upgrade_programs())
-                new = {n: g.fds[n] for n in ("units", "knobs")}
-                self.assertNotEqual(new["units"], fds["units"])     # lo que hubiera con ese nombre no vale
-                self.assertEqual(order, [(new["units"], "units"), (new["knobs"], "knobs"), "mend"])
+                new = {n: g.fds[n] for n in ("knobs", "judged")}
+                self.assertNotEqual(new["knobs"], fds["knobs"])     # lo que hubiera con ese nombre no vale
+                self.assertEqual(order, [(new["knobs"], "knobs"), (new["judged"], "judged"), "mend"])
                 self.assertEqual(set(self.k.maps[fds["ids"]]), {struct.pack("<I", i) for i in new.values()})
                 self.assertEqual({n: g.ids[n] for n in new}, new)
                 self.assertEqual(self.k.maps[fds["occupied"]][bytes(4)], struct.pack("<I", bpflsm.SET_SCHEMA))
-                self.assertIn(fds["units"], self.k.closed)
+                self.assertIn(fds["knobs"], self.k.closed)
 
     def test_a_map_that_cannot_be_pinned_leaves_nothing_in_ids(self):
         fds = {"ids": self.k.fd()}
@@ -727,7 +894,7 @@ class TheSet(Fake):
             g.upgrade_programs()
         self.assertEqual((self.k.maps[fds["ids"]], g.fds, g.schema), ({}, fds, 4))
 
-    def test_the_fields_only_these_programs_use_are_optional(self):
+    def test_a_kernel_without_that_hook_still_has_the_set(self):
         class Btf:
             KIND_FUNC = 12
             gone: tuple = ()
@@ -740,9 +907,11 @@ class TheSet(Fake):
 
             def member(self, struct_, field):
                 return None if field in self.gone else 8
-        for name in ("comm", "mm", "real_parent", "exe_file", "bpf_lsm_bpf"):
-            Btf.gone = (name,)
-            self.assertIsNotNone(bpflsm.sec_offsets(Btf()), name)
+        for gone, want in (("bpf_lsm_bpf", (None, 1)), ("bpf_lsm_bpf_prog", (1, None)), ("saved_dst_prog_type", (1, None)),
+                           ("insnsi", (1, None))):
+            Btf.gone = (gone,)
+            off = bpflsm.sec_offsets(Btf())
+            self.assertEqual((off["bpf"], off["prog"]), want, gone)
         for name in ("tgid", "group_leader", "bpf_lsm_file_open"):
             Btf.gone = (name,)
             self.assertIsNone(bpflsm.sec_offsets(Btf()), name)
@@ -791,27 +960,19 @@ class Calls(unittest.TestCase):
 
 
 class WhatItReads(unittest.TestCase):
-    def test_networkds_key(self):
-        from arx.modules import tpmusers
-        for verdict, ident, want in ((True, (77, 5), bpflsm.file_key(0x801, 77, 5)), (None, (77, 5), None),
-                                     (False, (77, 5), b""), (True, None, b"")):
-            with mock.patch.object(tpmusers, "verdict", lambda p, v=verdict: v), \
-                    mock.patch.object(tpmusers, "_ident", lambda p, i=ident: i), \
-                    mock.patch.object(tpmusers, "kernel_dev_of", lambda p: 0x801):
-                self.assertEqual(sysctlguard.networkd_key("/x"), want)
-
-    def test_who_has_a_program_open_and_the_cgroups_above(self):
+    def test_the_cgroups_above(self):
         with tempfile.TemporaryDirectory() as d:
-            for rel, text in (("300/fdinfo/3", "pos:\t0\nlink_type:\tcgroup\nlink_id:\t4\nprog_tag:\tab\nprog_id:\t41\n"),
-                              ("300/fdinfo/4", "pos:\t0\nprog_type:\t23\nprog_id:\t42\n"), ("300/fdinfo/5", "pos:\t0\n"),
-                              ("self/cgroup", "1:name=systemd:/x\n0::/system.slice/arx-gate.service\n")):
-                path = os.path.join(d, rel)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "w", encoding="ascii", newline="\n") as f:
-                    f.write(text)
-            self.assertEqual(sysctlguard.open_progs(300, d), {41, 42})
-            self.assertEqual(sysctlguard.open_progs(301, d), set())
+            self.assertEqual(sysctlguard.cgroup_chain(d), [""])
+            os.mkdir(os.path.join(d, "self"))
+            with open(os.path.join(d, "self/cgroup"), "w", encoding="ascii", newline="\n") as f:
+                f.write("1:name=systemd:/x\n0::/system.slice/arx-gate.service\n")
             self.assertEqual(sysctlguard.cgroup_chain(d), ["system.slice/arx-gate.service", "system.slice", ""])
+
+    def test_every_program_of_the_kernel(self):
+        asked = []
+        with mock.patch.object(bpflsm, "next_id", lambda cmd, at: asked.append(cmd) or {0: 4, 4: 9, 9: 30}.get(at)):
+            self.assertEqual(sysctlguard.all_progs(), [4, 9, 30])
+        self.assertEqual(set(asked), {11})
 
     def test_the_link_of_a_program(self):
         info = {50: struct.pack("<III", 3, 1, 41), 51: struct.pack("<III", 2, 2, 42), 52: struct.pack("<III", 3, 3, 42)}
@@ -830,7 +991,7 @@ class WhatItReads(unittest.TestCase):
         struct.pack_into("<I", raw, 48, 1000)
         raw[64:70] = b"nombre"
         with mock.patch.object(bpflsm, "obj_info", lambda fd, n: bytes(raw)):
-            self.assertEqual(sysctlguard.describe(3), {"id": 77, "tag": "0102030405060708", "uid": 1000, "name": "nombre"})
+            self.assertEqual(sysctlguard.describe(3), {"type": 23, "id": 77, "tag": "0102030405060708", "uid": 1000, "name": "nombre"})
 
 
 class InTheKeeper(Fake):
@@ -930,10 +1091,16 @@ class Told(unittest.TestCase):
         self.assertIn("kernel.sysrq", f["detail"])
         self.assertIn("arx protect unlock", f["why"])
         f = self.finding(sig=241, target=8)
+        self.assertEqual(f["sev"], "med")
+        self.assertIn("poner un programa de sysctl en un cgroup", f["detail"])
+        self.assertEqual(self.finding(sig=241, target=28)["detail"], f["detail"])
+        f = self.finding(sig=241, target=9)
         self.assertEqual(f["sev"], "crit")
-        self.assertIn("cgroup", f["detail"])
-        f = self.finding(sig=241, target=28, exe="/usr/lib/systemd/systemd-networkd")
-        self.assertEqual(f["sev"], "info")
+        self.assertIn("quitar un programa de sysctl de un cgroup", f["detail"])
+        f = self.finding(sig=241, target=104)
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("que cambia lo que escriben otros", f["detail"])
+        self.assertIn("los que solo miran se pueden usar", f["why"])
 
     def test_status_and_doctor(self):
         base = {"switches": {"kernel.ftrace_enabled": {"value": "1", "ok": True, "why": None}}}

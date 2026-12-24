@@ -11294,19 +11294,26 @@ ES = {
         "el programa de sysctl de Arx ya no estaba en el cgroup raíz: Arx lo volvió a poner",
     "only Arx's gate changes the sysctl programs of the cgroups while self-protection is on":
         "solo el gate de Arx cambia los programas de sysctl de los cgroups mientras la autoprotección está puesta",
+    "it changes what others write to the kernel's settings":
+        "cambia lo que otros escriben en los ajustes del núcleo",
     "it did not let Arx's program run next to it": "no dejaba que el de Arx corriera junto a él",
     "with it there, the kernel refused to set {key} to 1": "con él puesto, el núcleo no dejaba poner {key} en 1",
     "Arx removed a sysctl program that is not its own from the cgroup {cgroup}: {name} (id {id}, tag {tag}, loaded by uid "
     "{uid})":
         "Arx quitó del cgroup {cgroup} un programa de sysctl que no es suyo: {name} (id {id}, tag {tag}, lo cargó el uid "
         "{uid})",
-    "systemd-networkd did not put its sysctl program ({n} time(s)): Arx has not checked yet that its file is the one its "
-    "signed package installed":
-        "systemd-networkd no puso su programa de sysctl ({n} vez/veces): Arx aún no ha comprobado que su fichero sea el "
-        "que instaló su paquete firmado",
-    "systemd-networkd works the same without it; once checked, it can the next time it starts":
-        "systemd-networkd funciona igual sin él; una vez comprobado, puede en cuanto vuelva a arrancar",
-    "put or remove a sysctl program on a cgroup": "poner o quitar un programa de sysctl en un cgroup",
+    "load or open a sysctl program that changes what others write":
+        "cargar o abrir un programa de sysctl que cambia lo que escriben otros",
+    "while self-protection is on, a program like that is only for Arx's gate; those that only look can be used":
+        "con la autoprotección puesta, un programa así solo lo tiene el gate de Arx; los que solo miran se pueden usar",
+    "put a sysctl program on a cgroup": "poner un programa de sysctl en un cgroup",
+    "Arx lets others be put once it has checked that no sysctl program of this server changes what others write; until "
+    "then, only its own":
+        "Arx deja poner otros cuando ha comprobado que ningún programa de sysctl de este servidor cambia lo que escriben "
+        "los demás; hasta entonces, solo el suyo",
+    "remove a sysctl program from a cgroup": "quitar un programa de sysctl de un cgroup",
+    "only Arx's gate removes the sysctl programs of the cgroups while self-protection is on":
+        "solo el gate de Arx quita los programas de sysctl de los cgroups mientras la autoprotección está puesta",
     "give kernel.sysrq functions it did not have on this server":
         "dar a kernel.sysrq funciones que no tenía en este servidor",
     "if it was you: sudo arx protect unlock, change it, and Arx keeps the new value":

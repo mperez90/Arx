@@ -1090,10 +1090,10 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
              "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
-             "bpf": "bpf_lsm_bpf"}
+             "bpf": "bpf_lsm_bpf", "prog": "bpf_lsm_bpf_prog"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
 SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
-             "l_bpf")
+             "l_bpf", "l_prog")
 SEC_SYSCTL = "c_sysctl"     # el programa de sysctl del gate (sysctlguard), fijado en el conjunto: no tiene enlace
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
@@ -1102,24 +1102,29 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
 # Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
-# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 6 = l_bpf y los mapas
-# `units` y `knobs` (sysctlguard). Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
-SET_SCHEMA = 6
+# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); SYSCTL_SCHEMA = l_bpf,
+# l_prog y los mapas `knobs` y `judged` (sysctlguard). Un gate que adopta uno de esquema menor pone sus programas encima
+# (upgrade_programs)
+SYSCTL_SCHEMA = 6
+SET_SCHEMA = SYSCTL_SCHEMA
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "bpf")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
-#                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
-#                                                     reto y no atiende cuentas)
-SEC_OPTIONAL_FIELDS = ("comm", "mm", "real_parent", "exe_file")   # solo los usan sec_bpf_program y sysctlguard
+# si un núcleo no los acepta, el conjunto se crea igual (sin la guarda del relevo; sin la de ioctl y bloqueos, el relevo no
+# da el reto y no atiende cuentas)
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "bpf", "prog")
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
 SWITCH_MARK, SYSRQ_MARK = 245, 244   # un interruptor del núcleo (ftguard) o kernel.sysrq (sysctlguard)
-CGBPF_MARK = 241           # 241 = poner o quitar un programa de sysctl en un cgroup (sec_bpf_program)
+CGBPF_MARK = 241           # 241 = poner o quitar un programa de sysctl en un cgroup (sec_bpf_program), o tener uno que cambia lo
+#                            que escriben los demás (sec_prog_program: el destino es SET_NEW_VALUE)
 NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
+PROG_TYPE_CGROUP_SYSCTL, PROG_TYPE_EXT = 23, 28
+SET_NEW_VALUE = 104        # bpf_sysctl_set_new_value
+JUDGE_MAX = 2048           # las instrucciones que sec_prog_program mira de un programa
 BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
 # 0.1.2 (gatesign): «files» guarda el fichero de los secretos (dos mientras se reescribe), tpm-auth.key y las cinco llaves
@@ -1136,12 +1141,13 @@ def sec_offsets(btf: BTF) -> dict | None:
                 "i_sb": btf.member("inode", "i_sb"), "s_dev": btf.member("super_block", "s_dev"),
                 "i_generation": btf.member("inode", "i_generation"),
                 "d_inode": btf.member("dentry", "d_inode"), "mnt_sb": btf.member("vfsmount", "mnt_sb"),
-                "map_id": btf.member("bpf_map", "id"), "tgid": btf.member("task_struct", "tgid"),
-                "comm": btf.member("task_struct", "comm"), "mm": btf.member("task_struct", "mm"),
-                "real_parent": btf.member("task_struct", "real_parent"),
-                "exe_file": btf.member("mm_struct", "exe_file")})
-    return out if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS + SEC_OPTIONAL_FIELDS) \
-        else None
+                "map_id": btf.member("bpf_map", "id"), "tgid": btf.member("task_struct", "tgid")})
+    prog = {"p_type": btf.member("bpf_prog", "type"), "p_len": btf.member("bpf_prog", "len"),
+            "p_insns": btf.member("bpf_prog", "insnsi"), "p_aux": btf.member("bpf_prog", "aux"),
+            "a_id": btf.member("bpf_prog_aux", "id"), "a_dst": btf.member("bpf_prog_aux", "saved_dst_prog_type")}
+    if None in prog.values():
+        out["prog"] = None
+    return {**out, **prog} if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS) else None
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -1799,11 +1805,12 @@ def sec_ptrace_program(off: dict, m: dict) -> bytes:
 
 
 def sec_bpf_program(off: dict, m: dict) -> bytes:
-    """bpf(2): los programas de sysctl de un cgroup los pone y los quita el gate registrado (con el conjunto vacante,
-    cualquiera con permiso). Además, un hijo directo de pid 1 cuyo ejecutable está en `units` (el servicio de
-    systemd-networkd, que lleva el suyo) puede enganchar con BPF_LINK_CREATE; el gate se pone después otra vez el último
-    (sysctlguard)."""
-    out = [
+    """bpf(2): los programas de sysctl de un cgroup los quita el gate registrado. Poner uno lo puede cualquiera con permiso
+    desde que el gate dice en `knobs` (KNOB_OPEN_TO_ALL) que ninguno de los que hay cambia lo que escriben los demás: los
+    que se cargan después los mira sec_prog_program. Con el conjunto vacante no se niega nada."""
+    may = [("jeq_imm", 8, BPF_PROG_DETACH, "no"), *_knob(m["knobs"], KNOB_OPEN_TO_ALL), ("jeq_imm", 0, 0, "no"),
+           ldx_w(1, 0, 0), ("jne_imm", 1, 0, "allow"), "no"] if m.get("knobs") is not None else []
+    return assemble([
         mov_reg(6, 1),
         ldx_w(8, 6, 0),                        # la orden: un int, sus 32 bits de abajo
         *[("jeq_imm", 8, cmd, "look") for cmd in (BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_LINK_CREATE)],
@@ -1815,21 +1822,56 @@ def sec_bpf_program(off: dict, m: dict) -> bytes:
         ("jne_imm", 3, BPF_CGROUP_SYSCTL, "allow"),
         *_sec_vacant(m["occupied"], "allow"),
         *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
-    ]
-    if m.get("units") is not None and all(off.get(k) is not None for k in ("mm", "real_parent", "exe_file")):
-        out += [
-            ("jne_imm", 8, BPF_LINK_CREATE, "no"),
-            call(HELPER_CURRENT_TASK_BTF),
-            mov_reg(7, 0),
-            ldx_dw(1, 7, off["real_parent"]),
-            ("jeq_imm", 1, 0, "no"),
-            ldx_w(1, 1, off["tgid"]),
-            ("jne_imm", 1, 1, "no"),
-            *_exe_in(off, 7, m["units"], "no"),
-            ("ja", "allow"),
-            "no",
-        ]
-    return assemble([*out, mov_imm(7, CGBPF_MARK), *_sec_tail(m["tries"])])
+        *may, mov_imm(7, CGBPF_MARK), *_sec_tail(m["tries"])])
+
+
+def _knob(knobs_fd: int, knob: int) -> list:
+    return [st_w(10, -60, knob), ld_map_fd(1, knobs_fd), mov_reg(2, 10), add_imm(2, -60), call(HELPER_MAP_LOOKUP)]
+
+
+def sec_prog_program(off: dict, m: dict) -> bytes:
+    """bpf_prog: el núcleo pasa por aquí antes de dar un descriptor de un programa (al cargarlo, por su id, desde bpffs). De
+    los de sysctl mira qué hacen, en sus instrucciones ya comprobadas. Uno que llama a bpf_sysctl_set_new_value cambia lo que
+    escriben los demás: solo lo tiene el gate registrado. Cuentan igual uno que salta a otro programa, uno de más de JUDGE_MAX
+    instrucciones o que no se deja leer, y uno que sustituye una función de otro de sysctl. Los que solo miran, pasan.
+    El número que esa llamada lleva en este núcleo está en `knobs` (KNOB_NEW_VALUE; lo apunta sysctlguard, y sin él todos
+    cuentan). Lo que ve cuando lo pide el gate queda en `judged`: {primera llamada, ¿cambia lo que se escribe?, id}."""
+    if m.get("knobs") is None or m.get("judged") is None:
+        return assemble([mov_imm(0, 0), exit_()])          # un conjunto de antes, que aún no tiene esos mapas
+    return assemble([
+        ldx_dw(6, 1, 0),
+        ("jeq_imm", 6, 0, "allow"),
+        st_dw(10, -56, 0),                                 # la primera llamada
+        ldx_w(1, 6, off["p_type"]),
+        ("jeq_imm", 1, PROG_TYPE_CGROUP_SYSCTL, "scan"),
+        ("jne_imm", 1, PROG_TYPE_EXT, "allow"),
+        ldx_dw(1, 6, off["p_aux"]), ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["a_dst"]), ("jne_imm", 1, PROG_TYPE_CGROUP_SYSCTL, "allow"),
+        ("ja", "changes"),
+        "scan",
+        *_knob(m["knobs"], KNOB_NEW_VALUE), mov_imm(9, 0), ("jeq_imm", 0, 0, "known"), ldx_w(9, 0, 0), "known",
+        ldx_w(7, 6, off["p_len"]), ("jgt_imm", 7, JUDGE_MAX, "changes"),
+        mov_imm(8, 0),
+        "loop", ("jgt_reg", 7, 8, "more"),
+        mov_imm(7, 0), ("jne_imm", 9, 0, "who"), ("ja", "changes"),
+        "more",
+        mov_reg(3, 8), insn(0x67, 3, 0, 0, 3), insn(0x0F, 3, 6), add_imm(3, off["p_insns"]),
+        mov_reg(1, 10), add_imm(1, -72), mov_imm(2, 8), call(HELPER_PROBE_READ_KERNEL), ("jne_imm", 0, 0, "changes"),
+        insn(0x69, 1, 10, -72),                            # código y registros
+        ("jeq_imm", 1, 0x85, "call"), ("jeq_imm", 1, 0xF5, "changes"),
+        "next", add_imm(8, 1), ("ja", "loop"),
+        "call",                                            # una función del núcleo (no una del propio programa: src_reg 1)
+        ldx_w(1, 10, -68), ldx_w(2, 10, -56), ("jne_imm", 2, 0, "later"), stx_w(10, 1, -56),
+        "later", ("jeq_reg", 1, 9, "changes"), ("ja", "next"),
+        "changes", mov_imm(7, 1),
+        "who", *_sec_vacant(m["occupied"], "allow"), *_sec_who(off, m["who"], (ROLE_GATE,), "gate"),
+        ("jeq_imm", 7, 0, "allow"),
+        mov_imm(8, SET_NEW_VALUE), mov_imm(7, CGBPF_MARK), *_sec_tail(m["tries"]),
+        "gate",
+        ldx_w(1, 10, -56), stx_w(10, 1, -88), stx_w(10, 7, -84), st_dw(10, -80, 0),
+        ldx_dw(1, 6, off["p_aux"]), ("jeq_imm", 1, 0, "note"), ldx_w(1, 1, off["a_id"]), stx_w(10, 1, -80),
+        "note", st_w(10, -60, 0), ld_map_fd(1, m["judged"]), mov_reg(2, 10), add_imm(2, -60), mov_reg(3, 10),
+        add_imm(3, -88), mov_imm(4, BPF_ANY), call(HELPER_MAP_UPDATE), ("ja", "allow")])
 
 
 SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
@@ -1842,7 +1884,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
                 ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
                 ("lock", "l_lock", sec_open_program, b"arx_sec_lock"),
-                ("bpf", "l_bpf", sec_bpf_program, b"arx_sec_bpf"))
+                ("bpf", "l_bpf", sec_bpf_program, b"arx_sec_bpf"),
+                ("prog", "l_prog", sec_prog_program, b"arx_sec_prog"))
 
 
 def old_builds(link: str) -> tuple:
@@ -2203,19 +2246,18 @@ SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_S
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
                  "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor"),
-                 "units": (16, 4, 8, b"arx_sec_units"), "knobs": (4, 16, 4, b"arx_sec_knobs")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "units", "knobs")
+                 "knobs": (4, 16, 4, b"arx_sec_knobs"), "judged": (4, 16, 1, b"arx_sec_judged")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors", "knobs")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
-# Desde el esquema 6: `units`, los ejecutables que sec_bpf_program deja pasar (la clave, como la de `files`), y `knobs`,
-# lo que el programa de sysctl compara (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo vale una ventana, en el
-# CLOCK_MONOTONIC del núcleo)
-SEC_OPTIONAL = ("episode", "anchors", "units", "knobs")
-SEC_NEW_MAPS = {6: ("units", "knobs")}   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
-KNOB_SYSRQ = 0
+# Desde SYSCTL_SCHEMA: `knobs`, lo que el gate les dice a estos programas (KNOB_SYSRQ: la base de kernel.sysrq y hasta cuándo
+# vale una ventana, en el CLOCK_MONOTONIC del núcleo), y `judged`, lo que sec_prog_program le contesta
+SEC_OPTIONAL = ("episode", "anchors", "knobs", "judged")
+SEC_NEW_MAPS = {SYSCTL_SCHEMA: ("knobs", "judged")}   # los que trae cada esquema: al subir, nacen vacíos (upgrade_programs)
+KNOB_SYSRQ, KNOB_NEW_VALUE, KNOB_OPEN_TO_ALL = 0, 2, 3
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
 # el siguiente de este arranque. Clave {tipo, aux, id}; valor {at, digest}. Escriben solo el gate o el guardián

@@ -25,6 +25,7 @@ class VM:
         self.comm, self.uid, self.task = comm, uid, task
         self.heap, self.live = 0x800000, {}
         self.calls: list[int] = []
+        self.unreadable: set[int] = set()                   # direcciones que probe_read_kernel no puede leer
 
     def put(self, at: int, data: bytes) -> None:
         for i, c in enumerate(data):
@@ -113,6 +114,8 @@ class VM:
         if fn in (35, 158):
             return self.task
         if fn == 113:                                       # probe_read_kernel
+            if r[3] in self.unreadable:
+                return -14
             self.put(r[1], self.get(r[3], r[2]))
             return 0
         if fn in (101, 103):                                # sysctl_get_name, sysctl_get_new_value

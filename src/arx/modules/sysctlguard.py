@@ -13,8 +13,10 @@ Vive en el conjunto fijado (bpflsm, SEC_SYSCTL) y usa sus mapas: `occupied` (con
 registrado (bpflsm.sec_bpf_program). Hasta que el gate tiene su conjunto, uno provisional con mapas propios.
 
 `SysctlGuard` lo tiene el gate (ftguard.Guard.cg): lo pone antes de su primer programa LSM, en cada vuelta mira que sigue
-enganchado y el último (cada programa ve lo que dejó escrito el anterior), y quita los ajenos que no dejan que las
-claves valgan lo que deben. El de systemd-networkd (`sysctl_monitor`, que solo mira) no se toca.
+enganchado y el último (cada programa ve lo que dejó escrito el anterior), y quita los ajenos que cambian lo que se escribe o
+que no dejan que las claves valgan lo que deben. De los ajenos cuenta lo que hacen, no de quién son: bpflsm.sec_prog_program
+no da a nadie más uno que llame a bpf_sysctl_set_new_value, y los que solo miran se pueden poner (systemd-networkd lleva
+uno, `sysctl_monitor`).
 """
 from __future__ import annotations
 
@@ -23,7 +25,6 @@ import contextlib
 import ctypes
 import errno
 import os
-import re
 import struct
 import threading
 import time
@@ -36,7 +37,7 @@ PROG_TYPE = 23                    # BPF_PROG_TYPE_CGROUP_SYSCTL
 HELPER_NAME, HELPER_NEW_VALUE = 101, 103        # bpf_sysctl_get_name, bpf_sysctl_get_new_value
 F_MULTI = 2                       # BPF_F_ALLOW_MULTI: varios programas en el mismo cgroup
 LINK_TYPE_CGROUP = 3
-BPF_LINK_GET_FD_BY_ID, BPF_LINK_GET_NEXT_ID, BPF_LINK_DETACH = 30, 31, 34
+BPF_PROG_GET_NEXT_ID, BPF_LINK_GET_FD_BY_ID, BPF_LINK_GET_NEXT_ID, BPF_LINK_DETACH = 11, 30, 31, 34
 MAX_PROGS = 64                    # los que caben en un cgroup (BPF_CGROUP_MAX_PROGS)
 NAME = b"arx_sysctl"
 SYSRQ_KEY = "kernel/sysrq"
@@ -44,10 +45,8 @@ KEYS = (ftguard.FTRACE_KEY, ftguard.JIT_KEY, SYSRQ_KEY)      # su orden es el «
 SYSRQ_ALL = 0x1FF                 # lo que vale kernel.sysrq = 1: todas las funciones
 OWN_MAPS = ("tries", "occupied", "knobs")
 WAIT_S, WAIT_MAX_S = 2.0, 300.0   # tras un fallo, la espera hasta volver a probar (se dobla)
-UNITS_EVERY_S = 60.0
-NETWORKD = ("/usr/lib/systemd/systemd-networkd", "/lib/systemd/systemd-networkd")
-NETWORKD_CGROUP = "system.slice/systemd-networkd.service"
-FOREIGN_LOOKS = 2                 # vueltas seguidas sin que un programa nuevo sea de systemd antes de quitarlo
+JUDGE_EVERY_S = 60.0              # mientras un programa de los que ya había cambie lo que se escribe, cada cuánto se mira
+JUDGE_TRIES = 3
 
 
 def _imm64(dst: int, value: int) -> bytes:
@@ -115,6 +114,13 @@ def program(off: dict, m: dict) -> bytes:
         "allow", b.mov_imm(0, 1), b.exit_()])
 
 
+def reference() -> bytes:
+    """Un programa que solo llama a bpf_sysctl_set_new_value: de él sale el número que esa llamada lleva en este núcleo. No se
+    engancha a nada."""
+    return b.assemble([b.st_dw(10, -8, 0), b.mov_reg(2, 10), b.add_imm(2, -8), b.mov_imm(3, 2), b.call(b.SET_NEW_VALUE),
+                       b.mov_imm(0, 1), b.exit_()])
+
+
 # ── el núcleo ────────────────────────────────────────────────────────────────
 def load(off: dict, m: dict) -> int:
     return b.prog_load(program(off, m), 0, NAME, prog_type=PROG_TYPE, attach_type=b.BPF_CGROUP_SYSCTL)[0]
@@ -143,11 +149,19 @@ def prog_fd(prog_id: int) -> int:
     return b._sys(b.BPF_PROG_GET_FD_BY_ID, b._attr([(0, "I", prog_id)]))
 
 
+def all_progs() -> list[int]:
+    """Los ids de todos los programas BPF del núcleo."""
+    out, at = [], 0
+    while (at := b.next_id(BPF_PROG_GET_NEXT_ID, at)) is not None:
+        out.append(at)
+    return out
+
+
 def describe(fd: int) -> dict:
-    """Quién es un programa: {id, name, tag, uid}."""
+    """Quién es un programa: {type, id, name, tag, uid}."""
     raw = b.obj_info(fd, b.PROG_INFO_SIZE)
-    return {"id": struct.unpack_from("<I", raw, 4)[0], "tag": b.prog_tag(raw).hex(),
-            "uid": struct.unpack_from("<I", raw, 48)[0],
+    return {"type": struct.unpack_from("<I", raw, 0)[0], "id": struct.unpack_from("<I", raw, 4)[0],
+            "tag": b.prog_tag(raw).hex(), "uid": struct.unpack_from("<I", raw, 48)[0],
             "name": raw[64:80].split(b"\0", 1)[0].decode("ascii", "replace")}
 
 
@@ -262,8 +276,8 @@ class SysctlGuard:
         self.base: int | None = None
         self.until = 0                              # hasta cuándo dura la ventana (CLOCK_MONOTONIC del núcleo)
         self.others: dict[int, dict] = {}           # los programas ajenos de la raíz, con lo que se sabe de ellos
-        self._first = True
-        self._units: tuple = (0.0, None)
+        self._known = self._opened = None           # el conjunto que ya sabe qué mirar, y el que ya deja poner otros
+        self._judge_next = 0.0
         self._seen: dict[int, int] = {}
         self._tries: list[dict] = []
         self._asked = None                          # el último conjunto con el que se probó
@@ -314,7 +328,7 @@ class SysctlGuard:
                 b._close_quiet(fd)
             self._drop_maps()
             self.sec, self.base, self.until, self.held, self.others = None, None, 0, None, {}
-            self.state, self.why, self._first = "off", None, True
+            self.state, self.why, self._known, self._opened = "off", None, None, None
 
     def own_fds(self) -> list[int]:
         """Sin cerrojo: lo pide quien está creando otros objetos (Keeper.creating), y este los crea con el suyo tomado."""
@@ -336,8 +350,9 @@ class SysctlGuard:
     def status(self) -> dict:
         with self._lock:
             return {"state": self.state, "why": self.why, "sysrq": self.base,
-                    "guarded": self.sec.fds.get("l_bpf") is not None if self.sec is not None and self.sec.fds else None,
-                    "others": [{k: v for k, v in o.items() if k != "looks"} for _i, o in sorted(self.others.items())]}
+                    "guarded": self.sec.fds.get("l_bpf") is not None and self._judges()
+                    if self.sec is not None and self.sec.fds else None,
+                    "others": [{k: v for k, v in o.items() if k != "pending"} for _i, o in sorted(self.others.items())]}
 
     # una vuelta
     def _cg(self):
@@ -381,13 +396,16 @@ class SysctlGuard:
             self._write_knob()
             self._put(cg)
         elif ids[-1] != self.id:
-            self._put(cg)                    # otra vez el último (el de networkd se engancha cuando arranca)
+            self._put(cg)                    # otra vez el último
         self.state, self.why = "on", None
+        self._open_to_all()
         self._look(cg, attached(cg.fd)[1])
+        if self.base is None:
+            self._start_base()               # no se pudo leer al empezar
+            self._write_knob()
         if self.until:
             self._keep_base()
             self._write_knob()
-        self._sync_units()
 
     def _held_by_set(self, ids: list[int], but: str | None) -> int | None:
         """El programa de sysctl enganchado de un conjunto fijado y ocupado (que no sea `but`), si lo hay."""
@@ -475,6 +493,7 @@ class SysctlGuard:
         was = self.sec
         self.sec = sec
         try:
+            self._knob(b.KNOB_OPEN_TO_ALL, 0)      # pudo estar vacante: antes de dejar poner otros se mira lo que hay
             self._start_base()
             self._write_knob()
             self._put(cg)
@@ -483,7 +502,7 @@ class SysctlGuard:
             raise
         self._drain()
         self._drop_maps()
-        self._units = (0.0, None)
+        self._judge_next = 0.0
 
     # kernel.sysrq
     def _start_base(self) -> None:
@@ -511,58 +530,78 @@ class SysctlGuard:
         if maps is not None and self.base is not None and maps.get("knobs") is not None:
             b.map_update(maps["knobs"], struct.pack("<I", b.KNOB_SYSRQ), struct.pack("<IIQ", self.base, 0, self.until))
 
-    # systemd-networkd
-    def _sync_units(self) -> None:
-        """`units` del conjunto: el ejecutable de systemd-networkd, si es el que instaló su paquete firmado. Se vuelve a
-        mirar si cambia; mientras no se sepa, no está."""
-        if self.sec is None or self.sec.fds.get("units") is None:
-            return
-        at, had = self._units
-        now = time.monotonic()
-        if had is not None and now - at < UNITS_EVERY_S:
-            return
-        want = {}
-        for path in NETWORKD:
-            with contextlib.suppress(OSError):
-                st = os.stat(path)
-                want[(st.st_dev, st.st_ino, st.st_ctime_ns)] = path
-        if had == frozenset(want):
-            self._units = (now, had)
-            return
-        keys, known = set(), True
-        for path in want.values():
-            key = networkd_key(path)
-            known = known and key is not None
-            if key:
-                keys.add(key)
-        fd = self.sec.fds["units"]
-        for k in set(b.map_items(fd, 16, 4, b.SEC_MAP_SPECS["units"][2])) - keys:
-            b.map_delete(fd, k)
-        for k in keys:
-            b.map_update(fd, k, struct.pack("<I", 1))
-        self._units = (now, frozenset(want) if known else frozenset({None}))
-
-    def _by_networkd(self, cg, ids: list[int]) -> set[int]:
-        """De esos programas, los que tiene abiertos un proceso del servicio de systemd-networkd."""
-        try:
-            pids = cg.read(NETWORKD_CGROUP + "/cgroup.procs").split()[:64]
-        except OSError:
-            return set()
-        return {i for pid in pids for i in open_progs(int(pid), self.proc) if i in ids}
-
     # los de otros
+    def _judge(self, fd: int) -> tuple[int, bool] | None:
+        """Qué hace ese programa, que se acaba de pedir con `fd` (sec_prog_program lo dejó en `judged`): (su primera llamada,
+        ¿cambia lo que escriben los demás?). None si no se miró: no es de sysctl."""
+        try:
+            raw = b._elem(b.BPF_MAP_LOOKUP_ELEM, self.sec.fds["judged"], struct.pack("<I", 0), b"\0" * 16)
+        except OSError as e:
+            vitals.swallowed("sysctlguard.SysctlGuard._judge", e)
+            return None
+        first, changes, pid = struct.unpack_from("<III", raw)
+        return (first, bool(changes)) if pid == describe(fd)["id"] else None
+
+    def _judges(self) -> bool:
+        """¿Está l_prog en el conjunto? Entonces se sabe qué hace cada programa."""
+        return self.sec is not None and all(self.sec.fds.get(n) is not None for n in ("l_prog", "judged", "knobs"))
+
+    def _open_to_all(self) -> None:
+        """Dice al conjunto qué número lleva bpf_sysctl_set_new_value en este núcleo (el de la llamada de `reference`, que se
+        carga para eso) y, si ninguno de los programas que ya hay la hace, que cualquiera con permiso puede poner uno.
+        Mientras alguno la haga, se vuelve a mirar cada JUDGE_EVERY_S."""
+        if not self._judges() or self._opened is self.sec or time.monotonic() < self._judge_next:
+            return
+        self._judge_next = time.monotonic() + JUDGE_EVERY_S
+        try:
+            if self._known is not self.sec:
+                with self.creating():
+                    fd = b.prog_load(reference(), 0, b"arx_reference", prog_type=PROG_TYPE,
+                                     attach_type=b.BPF_CGROUP_SYSCTL)[0]
+                try:
+                    got = self._judge(fd)
+                finally:
+                    b._close_quiet(fd)
+                if got is None or not got[0]:
+                    raise b.BpfError(errno.ENODATA, "l_prog")
+                self._knob(b.KNOB_NEW_VALUE, got[0])
+                self._known = self.sec
+            if not any(self._changes(i) for i in all_progs()):
+                self._knob(b.KNOB_OPEN_TO_ALL, 1)
+                self._opened = self.sec
+        except OSError as e:
+            vitals.swallowed("sysctlguard.SysctlGuard._open_to_all", e)
+
+    def _knob(self, knob: int, value: int) -> None:
+        b.map_update(self.sec.fds["knobs"], struct.pack("<I", knob), struct.pack("<IIQ", value, 0, 0))
+
+    def _changes(self, prog_id: int) -> bool:
+        """¿Cambia ese programa lo que escriben los demás? Uno que ya no está, no; uno de sysctl que no se pudo mirar, sí."""
+        for _ in range(JUDGE_TRIES):         # `judged` guarda solo el último: otro hilo del gate pudo pedir uno entre medias
+            try:
+                fd = prog_fd(prog_id)
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    vitals.swallowed("sysctlguard.SysctlGuard._changes", e)
+                return e.errno != errno.ENOENT
+            try:
+                if (got := self._judge(fd)) is not None:
+                    return got[1]
+                kind = describe(fd)["type"]
+                if kind not in (PROG_TYPE, b.PROG_TYPE_EXT):
+                    return False
+            finally:
+                b._close_quiet(fd)
+        return kind == PROG_TYPE             # uno que sustituye a otro y no se miró: el otro no es de sysctl
+
     def _look(self, cg, ids: list[int]) -> None:
-        """Los ajenos de la raíz. Los suyos de antes, fuera. Uno que aparece con el gate en marcha y que no es de
-        systemd-networkd se quita; los que ya estaban se apuntan (y si no dejan que una clave valga lo suyo, `unblock`)."""
+        """Los ajenos de la raíz. Los de Arx de antes, fuera. De los demás, el que cambia lo que escriben otros se quita y se
+        dice, sea de quien sea; el que solo mira (el `sysctl_monitor` de systemd-networkd) se apunta y se queda. Hasta que el
+        gate tiene su conjunto no se sabe qué hacen: quedan pendientes, y el de Arx, detrás de ellos."""
         theirs = [i for i in ids if i not in (self.id, self.held)]
         for gone in set(self.others) - set(theirs):
             del self.others[gone]
-        fresh = [i for i in theirs if i not in self.others or self.others[i].get("looks") is not None]
-        if not fresh:
-            self._first = False
-            return
-        networkd = self._by_networkd(cg, fresh)
-        for i in fresh:
+        for i in [i for i in theirs if self.others.get(i, {"pending": True})["pending"]]:
             try:
                 fd = prog_fd(i)
             except OSError:
@@ -577,19 +616,12 @@ class SysctlGuard:
                 continue
             finally:
                 b._close_quiet(fd)
-            if i in networkd:
-                self.others[i] = {**who, "systemd": True}
-            elif self._first or self.state == "held":
-                self.others[i] = {**who, "systemd": False}
-            else:
-                looks = (self.others.get(i, {}).get("looks") or 0) + 1
-                self.others[i] = {**who, "systemd": False, "looks": looks}
-                if looks >= FOREIGN_LOOKS:
-                    if self._evict(cg.fd, i, "", "new"):
-                        del self.others[i]
-                    else:
-                        self.others[i]["looks"] = None
-        self._first = False
+            known = self.sec is not None and (self._known is self.sec or not self._judges())
+            self.others[i] = {**who, "pending": not known}
+            if known and (not self._judges() or self._changes(i)):
+                self.others[i]["pending"] = True         # si no se deja quitar, otra vez en la vuelta siguiente
+                if self._evict(cg.fd, i, "", "changes"):
+                    del self.others[i]
 
     def _evict(self, cg_fd: int, prog_id: int, where: str, why: str, key: str | None = None) -> bool:
         """Quita de un cgroup un programa de sysctl ajeno (y su enlace, si va por enlace), y lo cuenta."""
@@ -626,7 +658,7 @@ class SysctlGuard:
                     except OSError:
                         continue
                     try:
-                        if self._unblock_in(root, cg_fd, rel, key, good, linked):
+                        if self._unblock_in(cg_fd, rel, key, good, linked):
                             return True
                     except OSError as e:
                         vitals.swallowed("sysctlguard.SysctlGuard.unblock", e)
@@ -634,10 +666,9 @@ class SysctlGuard:
                         b._close_quiet(cg_fd)
         return False
 
-    def _unblock_in(self, root, cg_fd: int, rel: str, key: str, good: str, linked: bool) -> bool:
+    def _unblock_in(self, cg_fd: int, rel: str, key: str, good: str, linked: bool) -> bool:
         flags, ids = attached(cg_fd)
-        ids = [i for i in ids if i not in (self.id, self.held)]
-        for i in sorted(set(ids) - self._by_networkd(root, ids)):
+        for i in sorted(set(ids) - {self.id, self.held}):
             lfd = link_of(i)
             if lfd is not None:
                 b._close_quiet(lfd)
@@ -664,15 +695,17 @@ def denied_finding(e: dict) -> dict:
     out = {"kind": "self_tamper", "sev": "crit",
            "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
            "fp_key": f"self_tamper|kernel|{e.get('exe')}|{sig}"}
-    if sig == b.CGBPF_MARK and e.get("exe") in NETWORKD:
-        return {**out, "sev": "info",
-                "detail": tr("systemd-networkd did not put its sysctl program ({n} time(s)): Arx has not checked yet that "
-                             "its file is the one its signed package installed", n=e.get("n")),
-                "why": tr("systemd-networkd works the same without it; once checked, it can the next time it starts"),
-                "fp_key": f"self_tamper|networkd|{int(float(e.get('at') or 0)) // 86400}"}
-    if sig == b.CGBPF_MARK:
-        what = tr("put or remove a sysctl program on a cgroup")
-        why = tr("only Arx's gate changes the sysctl programs of the cgroups while self-protection is on")
+    if sig == b.CGBPF_MARK and at == b.SET_NEW_VALUE:
+        what = tr("load or open a sysctl program that changes what others write")
+        why = tr("while self-protection is on, a program like that is only for Arx's gate; those that only look can be used")
+    elif sig == b.CGBPF_MARK and at != b.BPF_PROG_DETACH:
+        out["sev"] = "med"
+        what = tr("put a sysctl program on a cgroup")
+        why = tr("Arx lets others be put once it has checked that no sysctl program of this server changes what others write; "
+                 "until then, only its own")
+    elif sig == b.CGBPF_MARK:
+        what = tr("remove a sysctl program from a cgroup")
+        why = tr("only Arx's gate removes the sysctl programs of the cgroups while self-protection is on")
     elif sig == b.SYSRQ_MARK:
         out["sev"] = "high"
         what = tr("give kernel.sysrq functions it did not have on this server")
@@ -704,23 +737,6 @@ def _take(cg_fd: int, fd: int, prog_id: int) -> None:
         b._close_quiet(lfd)
 
 
-_PROG_ID = re.compile(r"^prog_id:\s*(\d+)", re.M)
-
-
-def open_progs(pid: int, proc: str = "/proc", limit: int = 1024) -> set[int]:
-    """Los ids de los programas BPF que un proceso tiene abiertos, también los de sus enlaces (fdinfo)."""
-    out: set[int] = set()
-    try:
-        names = os.listdir(f"{proc}/{pid}/fdinfo")[:limit]
-    except OSError:
-        return out
-    for n in names:
-        with contextlib.suppress(OSError):
-            with open(f"{proc}/{pid}/fdinfo/{n}", encoding="ascii", errors="replace", newline="\n") as f:
-                out.update(int(x) for x in _PROG_ID.findall(f.read(4096)))
-    return out
-
-
 def cgroup_chain(proc: str = "/proc") -> list[str]:
     """El cgroup de este proceso y los de encima, hasta la raíz («»)."""
     try:
@@ -730,13 +746,3 @@ def cgroup_chain(proc: str = "/proc") -> list[str]:
         rel = ""
     parts = rel.split("/") if rel else []
     return ["/".join(parts[:n]) for n in range(len(parts), -1, -1)]
-
-
-def networkd_key(path: str) -> bytes | None:
-    """La clave de `units` de ese ejecutable; b"" si no es el que instaló un paquete firmado; None si aún no se sabe."""
-    from arx.modules import tpmusers
-    ok = tpmusers.verdict(path)
-    if ok is None:
-        return None
-    got, dev = tpmusers._ident(path), tpmusers.kernel_dev_of(path)
-    return b.file_key(dev, got[0], got[1]) if ok and got is not None and dev is not None else b""

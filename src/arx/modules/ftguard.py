@@ -231,8 +231,7 @@ def _program_finding(e: dict) -> dict:
                 "fp_key": f"kernel_switch|program|lost|{int(float(e.get('at') or 0)) // 3600}"}
     why = {"exclusive": tr("it did not let Arx's program run next to it"),
            "blocks": tr("with it there, the kernel refused to set {key} to 1", key=dotted(str(e.get("key") or "?")))
-           }.get(str(e.get("why")), tr("only Arx's gate changes the sysctl programs of the cgroups while self-protection "
-                                       "is on"))
+           }.get(str(e.get("why")), tr("it changes what others write to the kernel's settings"))
     return {"kind": "kernel_switch", "sev": "crit", "item": "sysctl",
             "target": {"prog": p, "cgroup": e.get("cgroup"), "why": e.get("why")},
             "detail": tr("Arx removed a sysctl program that is not its own from the cgroup {cgroup}: {name} (id {id}, "
