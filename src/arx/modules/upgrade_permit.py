@@ -194,13 +194,14 @@ def downgrade_notice(to: str | None) -> str | None:
     if not words and not none:
         return None
     parts = [tr("In Arx {to} only the account that signs this gets its code back.", to=to)]
+    back = tr("All of them get in again with their codes when you come back to this version.")
     if words:
         parts.append(tr("The others with no code there ({names}) get back in with their 12 words:  sudo arx account "
                         "recover <name>", names=", ".join(words)))
     if none:
         parts.append(tr("{names} cannot get in there at all: their 12 words were saved with a cost Arx {to} cannot "
                         "read. If one of them signs, only that one gets in", names=", ".join(none), to=to))
-    return "⚠ " + " ".join(parts)
+    return "⚠ " + " ".join([*parts, back])
 
 
 def restore_totp(held: dict) -> int:

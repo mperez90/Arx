@@ -959,15 +959,15 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
         kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
-        today = time.strftime("%Y%m%d", time.gmtime(self.now))
+        today = self.day()
         disk = self.k.auth["counters"]["mperez"]
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.login("mperez", _KEY), "mperez")     # gastado con el disco lleno: solo en memoria
         used = self.k.auth["counters"]["mperez"]
         self.assertGreater(used, disk)
         self.k.auth.setdefault("sk_counters", {})[kid] = 10
-        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {"streak": 7, "until": 0,
-                                                                                    "days": {today: 7}}
+        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {
+            "e": self.k._seen_now()[0], "streak": 7, "until": 0, "days": {today: 7}}
         out = self.unsaved_restart()
         self.assertEqual(self.k.auth["counters"]["mperez"], used)          # exacto: el que se gastó
         self.assertEqual(self.k.auth["sk_counters"][kid], 10)              # el del disco se quedó atrás
@@ -982,6 +982,15 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertNotEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")   # gastado
         self.now += totp.STEP_S
         self.assertEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")
+
+    def test_its_clock_goes_on_from_the_mark(self):
+        """Lo que contó de más que el estado del disco (el que dejó el arranque anterior) tampoco se pierde."""
+        self.start()
+        self.k._own.base += 5000
+        epoch, seen = self.k._seen_now()
+        self.unsaved_restart()
+        self.assertEqual(self.k._seen_now()[0], epoch)
+        self.assertGreaterEqual(self.k._seen_now()[1], seen)
 
     def rewrite_mark(self, change):
         import json as _json
@@ -1060,11 +1069,11 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
         kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
-        today = time.strftime("%Y%m%d", time.gmtime(self.now))
+        today, (epoch, seen) = self.day(), self.k._seen_now()
         self.k.auth["counters"]["mperez"] = 10 ** 12
         self.k.auth.setdefault("sk_counters", {})[kid] = 2 ** 62
         self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {
-            "streak": 10 ** 6, "until": self.now + 10 ** 9, "days": {"20991231": 500, today: 500}}
+            "e": epoch, "streak": 10 ** 6, "until": seen + 10 ** 9, "days": {str(int(today) + 9999): 500, today: 500}}
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(self.k._persist_auth())
         self.k.auth["counters"]["mperez"] = 0                               # que no se cuele lo de esta memoria
@@ -1073,7 +1082,7 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertLessEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) + 1)
         self.assertLessEqual(self.k.auth["sk_counters"][kid], selfprotect.SK_MARGIN)
         e = self.k.auth["fails"]["mperez"]["telegram"]
-        self.assertLessEqual(e["until"], self.now + throttle.CAP_S + 5)   # el reloj del gate (accounts._now)
+        self.assertLessEqual(e["until"], self.k._seen_now()[1] + throttle.CAP_S)   # el tiempo que ve el gate
         self.assertLessEqual(e["streak"], selfprotect.STREAK_MAX)
         self.assertEqual(e["days"], {today: throttle.WINDOW_MAX})
 

@@ -351,6 +351,14 @@ def _write_enrollment(name: str, secret: str, seed: list) -> None:
              "over and delete it.", name=name, path=path))
 
 
+def can_block() -> bool | None:
+    """¿Hay con qué cortar una dirección aquí (nftables, o ufw activo)? None: fuera de Linux no se sabe."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from arx.modules.response import nft
+    return nft._nft_available() or nft._ufw_active()
+
+
 def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
     """Lo que hay ahora en disco, con lo que el asistente cambió desde `before` (y sin lo que quitó)."""
     out = dict(current or {})
@@ -402,7 +410,8 @@ def _run() -> int:
         if key or prov in store:
             providers[prov] = _ask(tr("   Model for {prov}", prov=prov), default_model, key=f"{prov}_model")
     if not providers:
-        print(tr("   ⚠ No providers: Arx cannot reason until you configure at least one."))
+        print(tr("   No providers: Arx defends exactly the same. What would need the model to judge waits for you, and "
+                 "findings come without its explanation (add one later:  sudo arx setup)."))
     order = [p for p, _ in PROVIDERS if p in providers]
 
     auth = _superadmin_step(cfg)
@@ -550,6 +559,9 @@ def _run() -> int:
                                  key="min_sev")
 
     print(tr("\n7) Automatic response  (the unequivocal is always contained; this is about what is only new)"))
+    if can_block() is False:
+        print(tr("   ⚠ nftables is not installed and ufw is not active: Arx sees and warns, but cannot block an address "
+                 "or a port here. Install it:  sudo apt install nftables  (or dnf)"))
     ip_response = _ask(tr("   On a scan: block (cut the IP) or tarpit (throttle it: useful if the "
                           "IP may be shared)"), cfg.get("ip_response", "block"), key="ip_response").lower()
     llm_acts = True
@@ -674,6 +686,30 @@ def _run() -> int:
             print(tr("   ⚠ The service could not be installed ({e}):  arx service install", e=type(e).__name__))
         print(tr("\nArx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse "
                  "shell, brute force) is contained already, while it learns what is normal here. See it:  arx status\n"))
+        _first_key_left()
         return 0
-    print(tr("\nNext step:  arx recon\n"))
+    print(_next_step(can_start))
+    _first_key_left()
     return 0
+
+
+def _next_step(can_start: bool) -> str:
+    """Lo que toca al acabar: si el servicio ya está de guardia, nada que lanzar encima de él; si no, instalarlo."""
+    from arx.modules import service
+    if service.guarding():
+        return tr("\nArx already guards this server. What you changed applies when the service restarts:  {cmd}  ·  see it "
+                  "with:  sudo arx status  ·  sudo arx doctor\n", cmd=service.restart_order())
+    if can_start:
+        return tr("\nNext step, to protect this server from now on:  sudo arx service install\n")
+    return tr("\nNext step:  arx recon\n")
+
+
+def _first_key_left() -> None:
+    """Lo último en pantalla, si falta: la primera llave del superadmin. Lo crítico pide su firma, y sin ella lo primero
+    que se quisiera cambiar no se podría."""
+    from arx import accounts
+    d = accounts.load()
+    if d["accounts"] and accounts.require_key() and not any(accounts.keys_of(a) for a in d["accounts"].values()):
+        print(tr("One thing left: {name}'s first key. The configuration, the accounts and opening self-protection ask for "
+                 "its signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key "
+                 "add\n", name=accounts.owner() or "?"))

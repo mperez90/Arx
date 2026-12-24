@@ -463,7 +463,10 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.k._sync_secrets()
         self.k._sync_totp()
         self.assertEqual(os.stat(path).st_ino, before)
-        self.assertEqual(self.created[-1].files, {selfprotect._totp_ident()})   # su inodo, antes de nada
+        # su inodo, antes de nada; junto a él, las llaves que firman que haya ya (0.1.2, gatesign)
+        keys = {os.stat(p).st_ino for p in (config.state_dir() / n for n in ("witness.key", "node.key", "node.x25519",
+                                                                            "logchain.key", "logchain.sign")) if p.exists()}
+        self.assertEqual({f for f in self.created[-1].files if f[1] not in keys}, {selfprotect._totp_ident()})
 
     def test_a_file_it_cannot_open_is_waited_for_never_overwritten(self):
         self.held_and_scrubbed()
@@ -764,14 +767,15 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertFalse(r.get("ok"))
         self.assertNotIn("totp", r)
 
-    def test_the_gate_leaving_for_that_version_takes_its_file_and_its_guard(self):
+    def test_the_gate_leaving_for_that_version_takes_its_guard_and_only_what_went_back(self):
+        """Lo devuelto (el de quien firmó, ya en secrets.json) sale del fichero; el de las demás cuentas se queda."""
         self.held_and_scrubbed()
         self.assertTrue(self.downgrade_to("0.1.1")[0])
         g = FakeSet()
         self.k.sec = g
         self.k.leave_secrets()
         self.assertTrue(g.unpinned)
-        self.assertFalse((config.state_dir() / selfprotect.TOTP_FILE).exists())
+        self.assertEqual(selfprotect.load_totp(), {n: self.secrets[n] for n in ("ana", "luis")})
 
     def test_only_well_formed_secrets_are_written(self):
         self.held_and_scrubbed()

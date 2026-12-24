@@ -21,7 +21,7 @@ from pathlib import Path
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import maintenance, pkgdb, provenance
+from arx.modules import maintenance, pkgdb, provenance, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 
@@ -534,6 +534,20 @@ def start_if_pending() -> str:
     return "started" if ok else "failed"
 
 
+def restart_order() -> str:
+    """La orden que reinicia el servicio aquí y ahora: con la autoprotección en el núcleo, systemctl solo no lo para, y
+    primero se abre su ventana (con tu cuenta). Una sola línea, para copiarla tal cual."""
+    order = "sudo systemctl restart arx"
+    try:
+        from arx.modules import selfprotect
+        st = selfprotect.status(config.load_config())
+        if st["kernel"] and not st["unlocked_until"]:
+            return f"sudo arx protect unlock && {order}"
+    except Exception as _err:  # noqa: BLE001 - un consejo nunca rompe la orden que lo da
+        vitals.swallowed("service.restart_order", _err)
+    return order
+
+
 def guarding() -> bool:
     """El servicio está en marcha (o arrancando)."""
     if not _systemd_available():
@@ -546,6 +560,32 @@ def guarding() -> bool:
     return r.stdout.strip() in ("active", "activating", "reloading")
 
 
+# needrestart, tras actualizar bibliotecas, reiniciaría los servicios de Arx; con la autoprotección esa parada se niega
+# (y llega al testigo como crítica). Arx los vuelve a arrancar él mismo con su actualización: needrestart no los toca. El
+# .deb y el .rpm lo traen; en cualquier otra instalación (.pyz, pip) lo pone `arx service install`, y el guardián en su
+# barrido si needrestart llega después
+NEEDRESTART_DIR = "/etc/needrestart"
+NEEDRESTART_CONF = "/etc/needrestart/conf.d/50-arx.conf"
+NEEDRESTART_TEXT = ("# Arx: its services restart with Arx's own updates; needrestart leaves them alone (with Arx's\n"
+                    "# self-protection on, a restart from here would be refused).\n"
+                    "$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\\.service$)} = 0;\n")
+
+
+def ensure_needrestart() -> bool:
+    """Con needrestart instalado, su configuración para las unidades de Arx en su sitio (la de los paquetes, tal cual).
+    True si la escribió ahora."""
+    if not os.path.isdir(NEEDRESTART_DIR):
+        return False
+    try:
+        if textread(Path(NEEDRESTART_CONF)) == NEEDRESTART_TEXT:
+            return False
+    except OSError:
+        pass
+    from arx.modules import safepath
+    os.makedirs(os.path.dirname(NEEDRESTART_CONF), mode=0o755, exist_ok=True)
+    return safepath.replace_file(NEEDRESTART_CONF, NEEDRESTART_TEXT.encode(), 0o644) == "ok"
+
+
 def install(exec_start: str | None = None, enforce: bool = False) -> int:
     # R3 (rev-sudopath4): el ExecStart lanza el mismo `python -I -m arx.cli` como root en cada arranque: si otro puede
     # escribir el intérprete o el paquete (pip), sería root; no se instala, como arx remote init
@@ -554,6 +594,10 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         print(tr("✗ others than root can write Arx's interpreter or package ({who}): the service is not installed "
                  "(leave them to root only: chown root, chmod go-w)", who="; ".join(writers[:3])))
         return 1
+    try:
+        ensure_needrestart()
+    except OSError as e:
+        print(tr("⚠ needrestart: its configuration for Arx's units could not be written ({e})", e=e))
     pending = not _prereqs_ok()
     if pending:
         print(tr("⚠ Prerequisites missing to run 24/7:"))
@@ -1604,7 +1648,7 @@ def _stop_empty_slices() -> list[str]:
     stopped = []
     for unit in ARX_SLICES:
         r = systemctl("show", "-p", "ControlGroup", "--value", unit, capture_output=True, text=True, check=False)
-        cg = str(r.stdout or "").strip()
+        cg = str(getattr(r, "stdout", None) or "").strip()
         if not cg.startswith("/") or ".." in cg:
             continue
         try:

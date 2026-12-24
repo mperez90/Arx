@@ -424,11 +424,16 @@ arx --version
 
 ## 5. First run: setup, recon, learn, guard
 
-Arx's life cycle is four steps:
+`arx setup` is the only step you have to run. If you answer yes to its last question, «Start protecting now?», it checks
+the server, installs the service, and from then on the service guards and learns by itself and seals the baseline when it
+is mature. The rest of this section explains each part, for when you want to look at it or do it by hand:
 
 ```
 setup  →  recon  →  learn  →  guard
 ```
+
+With the service on guard, do not also run `arx learn` or `arx guard` in a terminal: `sudo arx status` shows what it sees
+and how the learning goes, and `sudo arx doctor` whether everything works.
 
 ### 5.1 `arx setup`: configuration, question by question
 
@@ -464,9 +469,9 @@ Language / Idioma (en/es) [en]:
 ```
 
 For each provider you want, paste its API key; Enter skips it. After a key, Arx asks which model to
-use, with a default (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3`). The order is the fallback order:
+use, with a default (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3.1-pro`). The order is the fallback order:
 if the first does not answer, Arx asks the next. Keys are saved in `/etc/arx/secrets.json` (0600,
-root only). If you skip them all, Arx says `⚠ No providers` and defends exactly the same: findings
+root only). If you skip them all, Arx defends exactly the same, and says so: findings
 are not explained in plain language, and decisions that would use the model wait for you.
 
 Keys can also come from the environment instead of the file: `ARX_OPENAI_API_KEY`,
@@ -495,6 +500,11 @@ This step creates the first one, the **superadmin**: the person responsible for 
 4. **The 12 recovery words.** Arx shows them once, numbered, and then asks for two of them at random to
    check you wrote them down. Keep them on paper, off the server. With them (and root on this server)
    you can get back in if you lose your phone or your computer.
+5. **The first key.** On a new install, what is critical (changing the configuration, managing accounts, opening
+   self-protection, removing or downgrading Arx) asks for the signature of a **key** as well: a FIDO2 hardware key or an
+   SSH key file with a passphrase. Setup reminds you at the end; enroll it right then with
+   `sudo arx account key add` (section 7.12). Until the superadmin has one, those changes wait. To go without keys,
+   answer an unattended install with `"require_key": false`.
 
 Setup cannot finish without the superadmin. On a server that already has accounts, this step only says
 who the superadmin is. On a server installed before 0.1.0 that still uses the authorization word, the
@@ -568,9 +578,10 @@ by step for someone who has never used Telegram.
 ```
 7) Automatic response  (the unequivocal is always contained; this is about what is only new)
    On a scan: block (cut the IP) or tarpit (throttle it: useful if the IP may be shared) [block]:
-   If the model confirms unknown access as a threat, Arx can lock that account and
-   close its sessions without waiting for you, and alerts you with the full context. It never touches root,
-   system accounts or the last admin account.
+   An account is judged by what it does after logging in. An intrusion the rules confirm is contained
+   at once, with or without a model. The AI operator may also lock an account whose session
+   behaves like an intruder, within its autonomy levels. Never root, system accounts or the
+   last admin account; always with an Unlock button.
    Allow it? (y/n) [y]:
 ```
 
@@ -596,6 +607,26 @@ by step for someone who has never used Telegram.
    Join? (y/n) [n]:
 ```
 
+With a model configured, it also asks whether to join the Arx network (section 11.4.1), default no.
+
+**Step 9: known vulnerabilities** (default yes). Every day Arx compares what is installed with public lists; nothing
+about this server is sent to them. With a model configured it offers a first security review now: it reads, proposes
+fixes and changes nothing.
+
+```
+9) Known vulnerabilities  (public lists: OSV for your distribution, CISA KEV, EPSS; nothing about this server is sent to them)
+   Check every day what is installed here? (y/n) [y]:
+   Security review of this server with your model now? It reads the vulnerabilities, what is exposed and what leaks, and proposes fixes; it changes nothing (y/n) [y]:
+```
+
+**Step 10: protection from now on** (as root, on a server with systemd). With yes, Arx first checks that the server is not
+already compromised (section 5.1.1) and then installs the service, which guards and learns at the same time.
+
+```
+10) Protection from now on  (first a check that this server is not already compromised; then Arx guards it and learns it at the same time, and seals the baseline by itself)
+   Start protecting now? (y/n) [y]:
+```
+
 At the end:
 
 ```
@@ -603,8 +634,14 @@ At the end:
     /etc/arx/config.json  (0600)
     /etc/arx/secrets.json  (0600)
 
-Next step:  arx recon
+Arx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse shell, brute force) is contained already, while it learns what is normal here. See it:  arx status
+
+One thing left: ana's first key. The configuration, the accounts and opening self-protection ask for its signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key add
 ```
+
+If you answered no to step 10, it says how to install the service instead (`sudo arx service install`). If the service was
+already on guard, it says that what you changed applies when it restarts, with the order to do it (with self-protection
+on, `sudo arx protect unlock` goes first).
 
 Show the current configuration, with secrets redacted:
 
@@ -1004,13 +1041,17 @@ or your code. While anything waits, `arx status` says so and Arx reminds you onc
 firewall does not give the channel back: Arx puts it back. Brute-force sources are different: their blocks still expire
 (an address changes hands), and grow if they come back.
 
-### 7.5 `arx unblock`: lift a block early
+### 7.5 `arx block` and `arx unblock`: block an address now, or lift a block early
 
 ```bash
+sudo arx block <ip>            # block one address now (60 minutes; no account needed: it hardens)
 sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
 sudo arx unblock <network>     # lift the brake on a whole network (such as 2001:db8:1:2::/64)
 ```
+
+`arx block` is the same action as the **Block the source** button of an alert, with the same safeguards: it never blocks
+this server's own addresses, the one you are connected from, or one you marked out-of-bounds.
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
 source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours, then 7 days (the
@@ -1405,11 +1446,14 @@ right permission, its security key and a fresh code from its authenticator app.
     by hand. The account only becomes active after you type one valid code.
   - Each code works once. Wrong codes (and wrong security keys) count **per channel**: the terminal, Telegram, the
     console and each `arx remote` device have their own count, so wrong tries on one never lock the others. Three
-    free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). A remote channel that reaches 100
-    failures in 30 days closes for that account until `sudo arx account reopen <name> <channel>`; the terminal never
-    closes. Arx tells you when a wait starts and when a channel closes. The gate decides the channel by the process that
-    asks: Telegram and the console, the guardian; `arx remote`, the command of a device enrolled for that account. What
-    says it comes from elsewhere is counted apart, with the same limit, and closes none of your channels.
+    free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). The three belong to the account: the
+    terminal and its `arx remote` devices share them (Telegram and the console have their own). Once spent in one place,
+    the first failure in another already waits 30 s; a wait only starts with a failure of that same channel. A remote
+    channel that reaches 100 failures in 30 days closes for that account until
+    `sudo arx account reopen <name> <channel>`; the terminal never closes. Waits and the 30 days are counted by the time
+    the server has been on, not by its clock. Arx tells you when a wait starts and when a channel closes. The gate decides the channel by the process that asks: Telegram and the console, the guardian;
+    `arx remote`, the command of a device enrolled for that account, inside its session on the system's sshd. What says
+    it comes from elsewhere is counted apart, with the same limit, and closes none of your channels.
 - **Keys (recommended).** For what is critical, a **key** is stronger than the code: an SSH key or, best, a FIDO2
   hardware key, whose secret never reaches the server. `sudo arx account key add` asks for the public half (the line of
   your `.pub` file) and for a signature that proves you hold it. From then on, what is critical for that account
@@ -3077,9 +3121,9 @@ sudo arx witness verify <server>             # check its copy of that server's l
 On each server to protect:
 
 ```bash
-sudo arx witness add https://witness:8445 --pin <sha256> --code <code>   # pair (printed by `pair`)
+sudo arx witness add https://witness:8445 --pin <sha256> --code <code> --key <key>   # pair (account; printed by `pair`)
 sudo arx witness status                      # witnesses, last beat accepted, how much log was sent
-sudo arx witness test                        # a beat now
+sudo arx witness test                        # a beat now (account)
 sudo arx witness pause 30m --reason "kernel upgrade"   # you are going to stop Arx (account; at most 24 h)
 sudo arx witness pause --end
 sudo arx witness deadman https://hc-ping.com/<uuid>     # optional: a dead-man URL called on each healthy beat
@@ -3091,6 +3135,14 @@ number that only grows (nothing can be replayed), the boot id, when the guard la
 and the head of the sealed incident log. The **new lines of the log travel with it**, and anything high or
 critical leaves in seconds, not at the next minute. When Arx stops, its last beat says why: a restart, a
 shutdown, your declared pause, its uninstall, or a stop nobody announced.
+
+The keys Arx signs with (the beat, the Arx network and the sealed incident log) live with **Arx's gate**
+(`arx-gate.service`): with self-protection on, the kernel lets only the gate open them, and the gate signs what the
+guard, the last beat of a stop and the commands above ask for, each with its account permission. When Arx is
+removed with a removal permit (`arx authorize-upgrade --remove`), the last beat carries that permit, signed by the
+gate: the witness reports the uninstall with the account that allowed it, and an uninstall without one as critical.
+The witness has its own key (`--key`, printed by `arx witness pair`): if the same server is installed again and
+paired with it, the witness tells it, signed, what it saw of the previous Arx.
 
 The witness alerts through its own Arx channels (Telegram or webhook of that host; always in its journal) when a
 server **goes silent** for 3 minutes (stopped, frozen, cut off, down), when **Arx stops** without being a
@@ -3757,8 +3809,9 @@ model keys, and anything not on the list.
 
 **Records and lockouts.** Every request, allowed or refused, goes to the sealed log with the device, where it came from,
 the level and the result (`arx remote log`). What operates or is sensitive is also announced on your alert channels.
-Wrong codes and security keys count per account and per device: three free tries, then a wait that doubles each time
-(30 s, 1, 2, 4 min… up to 15), and after 100 failures in 30 days that device closes for that account until
+Wrong codes and security keys count per account and per device: three free tries (the account's, shared with the terminal
+and its other devices), then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15), and after 100 failures in 30
+days that device closes for that account until
 `sudo arx account reopen <name> remote:<id>`. Every failed authentication for something sensitive is announced at
 once. On a server still without accounts, three wrong authorization words in an hour disable that device until you
 enable it again on the server (`arx remote enable <id>`).
@@ -3900,9 +3953,11 @@ its counter in the TPM. With the counter gone and nothing of Arx left, installin
 installation. While the counter is there, a new installation asks for the 12 words of an account (or
 `--start-over`, said on every channel).
 
-Removing gives the network back to everything Arx confined and takes its units, drop-ins and
-nftables table with it. Its auditd rules disappear on reboot. auditd itself stays installed; remove
-it with `sudo apt autoremove` if nothing else needs it. Your Telegram bot keeps existing; delete it in
+Removing gives the network back to everything Arx confined and takes its units, drop-ins (and their
+directories) and nftables table with it. Its auditd rules go from the kernel too, by their Arx keys (the
+rules of other programs stay), and from `/etc/audit/rules.d`. None of its units is left failed, and its
+slices stop once they are empty. auditd itself stays installed; remove it with `sudo apt autoremove` if
+nothing else needs it. Your Telegram bot keeps existing; delete it in
 BotFather with `/deletebot` if you no longer need it.
 
 ---

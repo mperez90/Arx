@@ -81,3 +81,34 @@ def node_secret() -> bytes:
     with os.fdopen(fd, "w") as f:
         f.write(secret.hex() + "\n")
     return secret
+
+
+def _gate_holds() -> bool:
+    from arx.modules import gatesign
+    return gatesign.held()
+
+
+def node_public() -> str:
+    """The node's public key (hex). 0.1.2 (gatesign): with the key in the gate, the one it gives (not read here)."""
+    if _gate_holds():
+        from arx.modules import gatesign
+        return gatesign.pubs()[gatesign.NODE]
+    return ed25519.public_key(node_secret()).hex()
+
+
+def node_seal(obj: dict) -> dict:
+    """`obj` sealed with the node key: here, or by the gate when it holds the key (gatesign.Unavailable if it does not
+    sign it)."""
+    if _gate_holds():
+        from arx.modules import gatesign
+        return gatesign.seal_node(obj)
+    return seal(obj, node_secret())
+
+
+def node_obs_salt(at: int) -> str:
+    """The salt of a commitment of what this node sees (beaconstats.obs_salt), from the node key."""
+    if _gate_holds():
+        from arx.modules import gatesign
+        return gatesign.obs_salt(at)
+    from arx import beaconstats
+    return beaconstats.obs_salt(node_secret(), at)

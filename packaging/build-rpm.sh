@@ -48,6 +48,11 @@ else
   : > "$TOP/stage/maintainers.sig"
 fi
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
+# needrestart (EPEL en las de Red Hat), tras actualizar bibliotecas, reiniciaría los servicios de Arx; con la
+# autoprotección esa parada se niega. Arx los vuelve a arrancar él mismo con su actualización: el mismo fichero que el
+# .deb (service.NEEDRESTART_TEXT)
+"$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from arx.modules import service; sys.stdout.write(service.NEEDRESTART_TEXT)' \
+  "$ROOT/src" > "$TOP/stage/50-arx.conf"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
 # El primer Python ≥ 3.10 que haya: en EL9 el de sistema (python3) es 3.9 y Arx corre con python3.11 o 3.12.
@@ -93,6 +98,7 @@ install -D -m 0644 $TOP/stage/RPM-GPG-KEY-arx %{buildroot}/usr/lib/arx/keys/RPM-
 install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys/retired-fingerprints
 install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintainers
 install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/maintainers.sig
+install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50-arx.conf
 
 %files
 /usr/lib/arx/arx.pyz
@@ -102,6 +108,9 @@ install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/main
 /usr/lib/arx/keys/retired-fingerprints
 /usr/lib/arx/keys/maintainers
 /usr/lib/arx/keys/maintainers.sig
+%config(noreplace) /etc/needrestart/conf.d/50-arx.conf
+%dir /etc/needrestart
+%dir /etc/needrestart/conf.d
 %dir /usr/lib/arx
 %dir /usr/lib/arx/keys
 
@@ -346,7 +355,9 @@ arx_leave_for_downgrade "\$to" || exit 1
 exit 0
 
 %postun
-# \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo
+# \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo.
+# Su configuración y su estado se quedan (rpm no distingue quitar de purgar): los borra  arx uninstall , antes
+[ "\$1" -eq 0 ] && rm -rf /run/arx
 if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then
   rm -f /etc/yum.repos.d/arx.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 fi
