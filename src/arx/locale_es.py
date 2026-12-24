@@ -11270,4 +11270,47 @@ ES = {
         "reinicia cuando puedas: el conjunto que se crea entonces tiene sitio para todas",
     "⚠ needrestart: its configuration for Arx's units could not be written ({e})":
         "⚠ needrestart: no se pudo escribir su configuración para las unidades de Arx ({e})",
+    # rev auditreglas: cada regla de auditd que Arx escribe, comprobada contra esta máquina
+    "the system call {sc} does not exist for {abi} here":
+        "la llamada al sistema {sc} no existe para {abi} aquí",
+    "this machine has no {arch} system calls":
+        "esta máquina no tiene llamadas al sistema {arch}",
+    "the folder of {path} does not exist":
+        "la carpeta de {path} no existe",
+    "it is not one clean line of text":
+        "no es una línea de texto limpia",
+    "{n} of Arx's audit rules for the next boot no longer load on this machine ({why}: {rule}): rewritten without them":
+        "{n} de las reglas de auditoría de Arx para el próximo arranque ya no cargan en esta máquina ({why}: {rule}): reescritas sin ellas",
+    "{n} of Arx's audit rules for the next boot no longer load on this machine ({why}: {rule}) and the file could not be rewritten":
+        "{n} de las reglas de auditoría de Arx para el próximo arranque ya no cargan en esta máquina ({why}: {rule}) y el fichero no se pudo reescribir",
+    "a rule that does not load makes augenrules fail at boot, and with audit 4 auditd then does not start":
+        "una regla que no carga hace fallar a augenrules al arrancar, y con audit 4 auditd ya no arranca",
+    "{unit}: {state}":
+        "{unit}: {state}",
+    "auditd did not start at boot ({cause}); Arx's own audit rules were the cause ({why}): rewritten for this machine, and auditd is running again":
+        "auditd no arrancó al iniciar ({cause}); la causa eran las propias reglas de auditoría de Arx ({why}): reescritas para esta máquina, y auditd vuelve a estar en marcha",
+    "auditd did not start at boot ({cause}); Arx's own audit rules were the cause and were rewritten, but auditd still does not start:  sudo systemctl status audit-rules auditd":
+        "auditd no arrancó al iniciar ({cause}); la causa eran las propias reglas de auditoría de Arx y se reescribieron, pero auditd sigue sin arrancar:  sudo systemctl status audit-rules auditd",
+    "auditd did not start at boot: {cause}":
+        "auditd no arrancó al iniciar: {cause}",
+    "without auditd nothing reaches the audit log: authorship, canaries, SUID bits and denied reads go blind while everything else looks normal":
+        "sin auditd no llega nada al registro de auditoría: la autoría, los señuelos, los bits SUID y las lecturas denegadas quedan ciegos mientras todo lo demás parece normal",
+    "Arx's audit rules could not be checked against this machine ({e})":
+        "las reglas de auditoría de Arx no se pudieron comprobar contra esta máquina ({e})",
+    "{path} has {k} rule(s) that do not load on this machine (line {n}: {why}): auditd may not start at the next boot":
+        "{path} tiene {k} regla(s) que no cargan en esta máquina (línea {n}: {why}): puede que auditd no arranque en el próximo inicio",
+    "the guard rewrites it within a minute; now:  sudo arx service install":
+        "el guardián lo reescribe en menos de un minuto; ya:  sudo arx service install",
+    "{k} of Arx's audit rules do not load on this machine and are left out ({why}: {rule})":
+        "{k} de las reglas de auditoría de Arx no cargan en esta máquina y se quedan fuera ({why}: {rule})",
+    "nothing to do: the rest are loaded and written for the next boot":
+        "nada que hacer: las demás están cargadas y escritas para el próximo arranque",
+    " · left out here, by architecture: {calls}":
+        " · fuera aquí, por la arquitectura: {calls}",
+    "audit=0 on the kernel command line":
+        "audit=0 en la línea del núcleo",
+    "-e 0 in {path}, line {n}":
+        "-e 0 en {path}, línea {n}",
+    "auditing is off in the kernel since boot ({cause}): that is how this machine is configured, and Arx leaves it so. If it was not you, remove it and reboot":
+        "la auditoría del núcleo está apagada desde el arranque ({cause}): así está configurada esta máquina, y Arx lo deja así. Si no fuiste tú, quítalo y reinicia",
 }
