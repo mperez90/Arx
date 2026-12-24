@@ -85,6 +85,30 @@ ES = {
         "el gate de Arx se volvió a arrancar antes de que se cerrara la ventana de {account}",
     "a stop with an account's window lasts as long as the window":
         "una parada con la ventana de una cuenta dura lo que dura la ventana",
+    "take out of /etc/arx/secrets.json the code secrets Arx's gate holds (its gate runs it)":
+        "quitar de /etc/arx/secrets.json los secretos de los códigos que vuelve a tener el gate de Arx (lo lanza su gate)",
+    "Arx: the secrets of the codes of {names} are out of /etc/arx/secrets.json (Arx's gate holds them)":
+        "Arx: los secretos de los códigos de {names} ya no están en /etc/arx/secrets.json (los tiene el gate de Arx)",
+    "▸ gate: the package transaction that used the permit of {a} to {what} died before it finished ({tool}, pid {pid}); what it stopped starts again: {units}":
+        "▸ gate: la transacción del paquete que usó el permiso de {a} para {what} murió antes de acabar ({tool}, pid {pid}); lo que paró vuelve a arrancar: {units}",
+    "🚨 gate: Arx's guardian did not start again after the package transaction died ({state}); the gate keeps guarding. Fix:  {cmd}":
+        "🚨 gate: el guardián de Arx no volvió a arrancar tras morir la transacción del paquete ({state}); el gate sigue guardando. Arreglo:  {cmd}",
+    "the package transaction that used the permit of {a} to {what} died before it finished ({tool}, pid {pid}): Arx's gate gave the permit up and started again what it had stopped ({units})":
+        "la transacción del paquete que usó el permiso de {a} para {what} murió antes de acabar ({tool}, pid {pid}): el gate de Arx dio el permiso por gastado y volvió a arrancar lo que había parado ({units})",
+    "to go back to that version, ask for the permit again:  sudo arx authorize-upgrade --to <version>":
+        "para volver a esa versión, pide el permiso otra vez:  sudo arx authorize-upgrade --to <versión>",
+    "Arx's guardian did not start again after the package transaction died ({state}): the package is half installed":
+        "el guardián de Arx no volvió a arrancar tras morir la transacción del paquete ({state}): el paquete está a medio instalar",
+    "the lock files of the package database were replaced while a package transaction that uses the permit of an account was running ({files}): Arx's gate does not take it for finished":
+        "los ficheros de cerrojo de la base de paquetes se sustituyeron mientras corría una transacción del paquete que usa el permiso de una cuenta ({files}): el gate de Arx no la da por acabada",
+    "dpkg and rpm do not do that; someone may be trying to make Arx's gate give the permit up in the middle of the transaction":
+        "dpkg y rpm no hacen eso; alguien puede estar intentando que el gate de Arx dé el permiso por gastado a mitad de la transacción",
+    "Arx's gate keeps guarding. Fix:  {cmd}":
+        "el gate de Arx sigue guardando. Arreglo:  {cmd}",
+    "the permit of {a} to {what} was used by Arx's guardian while no single package manager of the system was installing Arx: it is not tied to any transaction":
+        "el permiso de {a} para {what} lo usó el guardián de Arx sin un único gestor de paquetes del sistema instalando Arx: no queda atado a ninguna transacción",
+    "the DNS watch and the gate leave only for the transaction of a real package manager":
+        "el vigía del DNS y el gate solo se van por la transacción de un gestor de paquetes de verdad",
     "whether arx-revive has to start Arx again (systemd runs it)":
         "si arx-revive tiene que volver a arrancar Arx (lo lanza systemd)",
     "during a shutdown, systemd tried {n} time(s) to freeze, kill or limit Arx through its cgroup; the kernel held it, "

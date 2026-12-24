@@ -73,7 +73,8 @@ LIMIT_MIN = {
     "arx-gate.service": {"MemoryHigh": GATE_MEMORY_MIN, "MemoryMax": GATE_MEMORY_MIN, "MemorySwapMax": 0,
                          "TasksMax": 40},
     "arx.service": {"MemoryHigh": 256 << 20, "MemoryMax": 384 << 20, "MemorySwapMax": 0, "TasksMax": 128},
-    "arx-dnsearly.service": {"MemoryHigh": 96 << 20, "MemoryMax": 96 << 20, "MemorySwapMax": 0, "TasksMax": 8},
+    # el vigía del DNS, dos a la vez mientras uno le pasa el relevo al otro (el nuevo arranca antes de que el viejo se vaya)
+    "arx-dnsearly.service": {"MemoryHigh": 96 << 20, "MemoryMax": 192 << 20, "MemorySwapMax": 0, "TasksMax": 8},
 }
 LIMITS_USE_MARGIN = 1.25  # un tope nunca por debajo de lo que la unidad ocupa ahora, con este margen
 LIMITS_WINDOW_S = 30      # lo que dura, como mucho, la ventana para que systemd aplique los topes aceptados
@@ -673,6 +674,9 @@ def _program_id() -> list | None:
         return None
     digest = relsig.file_sha256(f[:i + 4])
     return [digest, arx.__version__] if digest else None
+
+
+RETURNED_TTL_S = 6 * 3600   # lo que dura, sin que el guardián lo vea, «volví de una bajada o retirada con permiso»
 
 
 def _reseal_valid(mark) -> bool:
@@ -1990,6 +1994,74 @@ def _arx_argv(pid: int) -> list[str] | None:
     if not os.path.basename(exe).startswith("python"):
         return None
     return argv if arxprog.arx_args(argv) is not None else None
+
+
+CAP_SYS_PTRACE = 19
+
+
+def _capless(status: str = "/proc/self/status") -> bool:
+    """¿Corre este proceso sin CAP_SYS_PTRACE (el vigía del DNS: solo CAP_NET_ADMIN)? Sin ella, el núcleo no le deja leer
+    el ejecutable, la memoria ni los descriptores de un proceso con más capacidades que él o que no se deja volcar (el
+    gate, el guardián, otro vigía): solo lo que cualquiera ve (su orden, su padre y su nacimiento, su cgroup)."""
+    try:
+        with open(status, encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    return not (int(line.split()[1], 16) >> CAP_SYS_PTRACE) & 1
+    except (OSError, ValueError, IndexError):
+        return False
+    return False
+
+
+def _exe_hidden(pid: int) -> bool:
+    """¿El núcleo no deja leer el ejecutable de ese proceso a este (EACCES/EPERM: no se deja volcar, o tiene capacidades
+    que este no tiene)? Uno que se deja leer se juzga por su ejecutable, como siempre."""
+    try:
+        os.readlink(f"/proc/{int(pid)}/exe")
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _cmdline_argv(pid: int) -> list[str] | None:
+    """Los argumentos de /proc/<pid>/cmdline, si son los del programa de Arx (un intérprete de Python que corre arx):
+    lo que puede comprobar quien no lee el ejecutable de otro (_capless, _exe_hidden). None si no, o si su ejecutable sí
+    se lee (entonces vale lo que dice _arx_argv)."""
+    if not _exe_hidden(pid):
+        return _arx_argv(pid)
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):
+        return None
+    argv = [a.decode("utf-8", "replace") for a in raw.removesuffix(b"\0").split(b"\0")] if raw else []
+    if not argv or not os.path.basename(argv[0]).startswith("python"):
+        return None
+    return argv if arxprog.arx_args(argv) is not None else None
+
+
+def capless_main_pid(unit: str) -> int | None:
+    """El proceso principal de la unidad, para quien no puede comprobarlo entero (_capless): el que systemd tiene por
+    principal (MAINPID solo lo cambia el propio proceso principal, NotifyAccess=main), en el cgroup que systemd le dio a la
+    unidad, con la orden de esa unidad, hijo de pid 1 y nacido con este arranque de la unidad. None si algo no cuadra."""
+    claimed = _systemd_main(unit)
+    if not claimed:
+        return None
+    st = _stat(claimed)
+    if not st or st[0] != 1:
+        return None
+    cg = _proc_cgroup(claimed)
+    said = systemd_unit_cgroup(unit)
+    if not cg or not said or cg != said or cg not in (_unit_cgroup(unit), _unit_cgroup(unit, LEGACY_CGROUP)):
+        return None
+    if not arxprog.runs_unit(_cmdline_argv(claimed), unit):
+        return None
+    began, _active, _kind = _unit_times(unit)
+    if began is None or st[1] / _clk_tck() < began - LAUNCH_SLACK_S + _suspended():
+        return None                                  # sin saber cuándo arrancó la unidad, o de antes de ese arranque
+    return claimed
 
 
 def _said_channel(req: dict) -> str:
@@ -6881,6 +6953,106 @@ class Keeper:
         from arx import sdbus
         return [u for u in units if sdbus.start_unit(u, mode=mode)]
 
+    def _package_tx_check(self, now: float | None = None) -> None:
+        """B1 (corte 1): una bajada o una retirada con permiso cuyo gestor de paquetes murió a medias deja al guardián
+        parado (se fue por ella), la marca de la parada planeada y, si el gate los devolvió, los secretos de los códigos
+        en /etc/arx/secrets.json. Si su gestor (pid y nacimiento) ya no vive, ningún otro tiene la base de dpkg o de rpm
+        y nadie instala Arx durante TX_DEAD_S, se da por muerta: _package_tx_dead. Después, si el guardián vuelto a
+        arrancar no está en marcha, se dice en crítico con la orden que lo arregla (_revive_followup)."""
+        now = time.monotonic() if now is None else now
+        dead = bound = None
+        for what in ("downgrade", "remove"):
+            p = self.permits.get(what)
+            if isinstance(p, dict) and isinstance((p.get("used_by") or {}).get("via_pid"), int) and p.get("used_at"):
+                bound = (what, p)
+                if _bound_dead(p):
+                    dead = (what, p)
+                break
+        if bound is not None:
+            # los ficheros de cerrojo de dpkg y rpm, como los vio el gate desde que el permiso quedó atado (vivo aún)
+            seen = self.__dict__.setdefault("_tx_locks", {})
+            key = (bound[0], (bound[1].get("used_by") or {}).get("via_pid"))
+            now_ids = lock_ids()
+            if key not in seen:
+                seen.clear()
+                seen[key] = now_ids
+            elif seen[key] != now_ids:
+                # alguien quitó y volvió a crear un fichero de cerrojo a mitad de la transacción: no se da por muerta, y
+                # se dice una vez
+                if not self.__dict__.get("_tx_locks_said") == key:
+                    self.__dict__["_tx_locks_said"] = key
+                    self._event("self_package_locks_replaced", what=bound[0], to=bound[1].get("to"),
+                                files=sorted(p for p in set(seen[key]) | set(now_ids)
+                                             if seen[key].get(p) != now_ids.get(p)))
+                self.__dict__.pop("_tx_dead_since", None)
+                return
+        if dead is None or arx_managers() or package_db_busy():
+            self.__dict__.pop("_tx_dead_since", None)
+            self._revive_followup(now)
+            if dead is None:
+                self._stale_planned_stop()
+            return
+        since = self.__dict__.setdefault("_tx_dead_since", now)
+        if now - since >= TX_DEAD_S:
+            self.__dict__.pop("_tx_dead_since", None)
+            self._package_tx_dead(*dead, now=now)
+
+    def _package_tx_dead(self, what: str, p: dict, now: float | None = None) -> None:
+        """La transacción del permiso, muerta: el permiso se da por gastado (otra bajada pide otro), los secretos de los
+        códigos vuelven a ser del gate (sin el permiso, el guardián los quita de secrets.json en cuanto vuelve), las
+        marcas de la parada planeada fuera, y lo de Arx que esa transacción paró vuelve a arrancar, con el código que
+        haya en el disco. Dicho una vez."""
+        from arx.modules import dnsearly
+        self.permits.pop(what, None)
+        self.package_stop_until = 0.0
+        for mark in (PLANNED_STOP, UPGRADE_ACTIVE):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(mark)
+        units = ["arx.service"] + ([dnsearly.UNIT] if dnsearly.installed(ask=False) else [])
+        down = [u for u in units if (_systemd_show(u, ("ActiveState",)).get("ActiveState") or "") in STOPPED]
+        started = self._start_units(down, "replace") if down else []
+        if p.get("totp_back"):
+            # el gate no escribe /etc/arx: lo devuelto para la bajada sale de secrets.json en su unidad de un solo uso
+            # (sin esperar a que vuelva el guardián: los códigos no se quedan legibles mientras tanto)
+            from arx.modules import service
+            started += self._start_units([service.SCRUB_UNIT], "replace")
+        by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
+        self._event("self_package_tx_dead", what=what, to=p.get("to"), account=p.get("by"), via=by.get("via"),
+                    via_pid=by.get("via_pid"), started=started, down=down)
+        print(tr("▸ gate: the package transaction that used the permit of {a} to {what} died before it finished "
+                 "({tool}, pid {pid}); what it stopped starts again: {units}", a=p.get("by") or "?",
+                 what=tr("remove Arx") if what == "remove" else tr("go back to Arx {to}", to=p.get("to") or "?"),
+                 tool=by.get("via") or "?", pid=by.get("via_pid") or "?", units=", ".join(down) or "—"), flush=True)
+        self.__dict__["_revive_at"] = ((time.monotonic() if now is None else now) + REVIVE_CHECK_S, what, p.get("to"))
+        self._persist_auth()
+
+    def _stale_planned_stop(self) -> None:
+        """La marca de la parada planeada que dejó una transacción ya acabada (bien): con el guardián en marcha y nadie
+        instalando Arx ni con la base de dpkg o de rpm, fuera. Solo se mira si está."""
+        if not os.path.exists(PLANNED_STOP):
+            return
+        if arx_managers() or package_db_busy():
+            return
+        if (_systemd_show("arx.service", ("ActiveState",)).get("ActiveState") or "") != "active":
+            return
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(PLANNED_STOP)
+
+    def _revive_followup(self, now: float) -> None:
+        """Tras _package_tx_dead: si el guardián no quedó en marcha (el código del disco, a medias), se dice en crítico
+        una vez, con la orden exacta. El gate sigue."""
+        r = self.__dict__.get("_revive_at")
+        if not r or now < r[0]:
+            return
+        self.__dict__.pop("_revive_at", None)
+        state = _systemd_show("arx.service", ("ActiveState",)).get("ActiveState") or ""
+        if state == "active":
+            return
+        cmd = repair_command()
+        self._event("self_package_tx_broken", what=r[1], to=r[2], state=state or "?", cmd=cmd)
+        print(tr("🚨 gate: Arx's guardian did not start again after the package transaction died ({state}); the gate "
+                 "keeps guarding. Fix:  {cmd}", state=state or "?", cmd=cmd), flush=True)
+
     def _remember_dns_watch(self) -> None:
         """El vigía del DNS, una vez instalado, queda en el estado sellado del gate: si luego faltan su unidad y lo que
         selló Arx, sigue en la identidad, en el barrido y en los drop-ins, y el guardián lo avisa en alto. Lo olvida
@@ -6958,6 +7130,11 @@ class Keeper:
             try:
                 self._remember_dns_watch()
             except Exception as _err:  # noqa: BLE001 - recordarlo nunca tumba al gate
+                vitals.swallowed("selfprotect.Keeper.sync", _err)
+        with section("keeper.package_tx"):
+            try:
+                self._package_tx_check()
+            except Exception as _err:  # noqa: BLE001 - mirarlo nunca tumba al gate
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.slice_writer"):
             try:   # protect.slice_writer, de la configuración buena: lo usa el núcleo y lo lee el guardián (estado)
@@ -9653,6 +9830,13 @@ class Keeper:
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "lock":
             reply = self._unlock_until(0.0, pid, "lock")
+        elif op == "returned_seen" and is_service(pid):
+            # punto 4: el guardián ya dijo la vuelta con permiso: desde aquí, otras cuentas son otra cosa
+            with self.state_lock:
+                self._return_seen = True
+                if (self.sealed or {}).pop("returned", None) is not None:
+                    self._persist_auth()
+            reply = {"ok": True}
         elif op == "forget_dns_watch":
             reply = self._forget_dns_watch()
         elif op == "downgrade_refused":
@@ -9712,7 +9896,8 @@ class Keeper:
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
                      "accounts_body": _accounts_body(self.accts),
-                     **({"resealed": self._resealed()} if (self.sealed or {}).get("reseal") else {}),
+                     **({"resealed": self._resealed()} if not getattr(self, "_return_seen", False) and
+                        ((self.sealed or {}).get("reseal") or (self.sealed or {}).get("returned")) else {}),
                      "trusted": getattr(self, "trusted", None),
                      "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
                      # lo escrito: lo que el guardián puede quitar (nada mientras están devueltos para una bajada)
@@ -10081,6 +10266,12 @@ class Keeper:
                     self.sealed[k] = d.get(k)
             if d.get("reseal") and _reseal_valid(d.get("reseal")):
                 self.sealed["reseal"] = d.get("reseal")
+                if isinstance(d["reseal"].get("left"), dict):
+                    # punto 4: la vuelta con permiso se dice hasta que el guardián la ve, aunque el gate vuelva a arrancar
+                    # antes (la marca se gasta al sellar)
+                    self.sealed["returned"] = {**d["reseal"], "until": time.time() + RETURNED_TTL_S}
+            elif isinstance(d.get("returned"), dict) and float(d["returned"].get("until") or 0) > time.time():
+                self.sealed["returned"] = d.get("returned")
             elif d.get("reseal"):
                 # Y3: el permiso se consultó, pero el programa instalado es el mismo: no hubo otra versión. La marca no
                 # vale (se compara con lo sellado, como siempre), se quita y se dice
@@ -11009,6 +11200,9 @@ class Keeper:
         out["photos"] = photos
         if getattr(self, "_reseal", None):
             out["reseal"] = self._reseal
+        ret = (getattr(self, "sealed", None) or {}).get("returned")
+        if isinstance(ret, dict) and float(ret.get("until") or 0) > time.time():
+            out["returned"] = ret
         return out
 
     def _persist_if_changed(self) -> None:
@@ -11948,7 +12142,7 @@ class Keeper:
     def _resealed(self) -> dict:
         """B1: este gate tomó el disco al arrancar por la marca de una bajada o retirada con permiso (Y3). Qué era y qué
         cuentas cambiaron respecto a la foto sellada de antes (las escribió la otra versión, o se hicieron mientras)."""
-        mark = (self.sealed or {}).get("reseal") or {}
+        mark = (self.sealed or {}).get("reseal") or (self.sealed or {}).get("returned") or {}
         before = ((self.sealed or {}).get("accounts_photo") or {}).get("accounts") or {}
         now_ = (self.accts or {}).get("accounts") or {}
         changed = sorted(n for n in set(before) | set(now_) if before.get(n) != now_.get(n))[:32]
@@ -11968,8 +12162,11 @@ class Keeper:
         if p and what == "downgrade" and not (to and p.get("to") and up.same_version(p["to"], str(to))):
             p = None
         out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
+        if p and p.get("used_at") and not (p.get("used_by") or {}).get("via_pid"):
+            self._permit_bind(p, pid)   # B1: usado por el guardián; su transacción, por quien pregunta desde ella
         if p and not p.get("used_at") and self._permit_counts(p, pid, out["permit"]):
             p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
+            p["used_tick"] = _boot_ticks()
             # W2: la bajada o la retirada se está haciendo con permiso; otra versión (o ninguna) puede cambiar lo
             # vigilado mientras tanto. Queda dicho, sellado: en el arranque siguiente se toma el disco y se sella de nuevo
             self._reseal = {"what": what, "at": now, "program": _program_id()}   # Y3: con el programa de ahora
@@ -11984,11 +12181,20 @@ class Keeper:
         by = {"pid": pid, "comm": _comm(pid) if pid else None}
         if pid is not None and (pid == os.getpid() or is_service(pid)):
             by["via"] = "arx"
-        elif (via := up.asking_manager(pid)) is not None:
-            by["via"], by["via_pid"] = via
-            st = _stat(via[1]) if isinstance(via[1], int) else None
+            # B1: el guardián lo usa al pararse por una transacción del paquete: queda atado a ESA transacción (su gestor,
+            # por pid y nacimiento), la que el vigía del DNS pregunta después si sigue (live_permitted_transaction)
+            mgr = package_manager(strict=True)
+            st = _stat(mgr) if mgr else None
             if st:
-                by["via_born"] = st[1]   # B1: la transacción que lo usó, por su gestor (pid y nacimiento)
+                by["via_pid"], by["via_born"] = mgr, st[1]
+            else:
+                self._event("self_permit_unbound", account=p.get("by"), what=p.get("what"), to=p.get("to"))
+        elif (via := up.asking_manager(pid)) is not None:
+            outer = _outer_manager(via[1]) if isinstance(via[1], int) else via[1]
+            by["via"], by["via_pid"] = via[0], outer
+            st = _stat(outer) if isinstance(outer, int) else None
+            if st:
+                by["via_born"] = st[1]   # B1: la transacción que lo usó, por su gestor de fuera (pid y nacimiento)
         reply["counted"] = "via" in by
         if "via" in by:
             p["used_by"] = by
@@ -12000,6 +12206,20 @@ class Keeper:
             self._event("self_permit_asked", account=p.get("by"), what=p.get("what"), to=p.get("to"), peer=pid,
                         comm=by["comm"])
         return False
+
+    def _permit_bind(self, p: dict, pid) -> None:
+        """Un permiso que se apuntó como usado sin su transacción (lo usó el guardián sin gestor a la vista): la de quien
+        pregunta ahora desde un gestor de paquetes de verdad (asking_manager), sin volver a avisar. Solo si ese gestor
+        nació antes de que se usara el permiso y es el único gestor de verdad que instala Arx (otro dpkg aparte, con su
+        propia base, no se la lleva)."""
+        from arx.modules import upgrade_permit as up
+        via = up.asking_manager(pid) if pid is not None else None
+        outer = _outer_manager(via[1]) if via is not None and isinstance(via[1], int) else None
+        st = _stat(outer) if outer else None
+        tick = p.get("used_tick")
+        if not st or not isinstance(tick, int) or st[1] > tick or package_manager(strict=True) != outer:
+            return
+        p["used_by"] = {**(p.get("used_by") or {}), "via_pid": outer, "via_born": st[1]}
 
     def _trust(self, req: dict, pid) -> dict:
         """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
@@ -13262,6 +13482,10 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = REP
             return None
         # del relevo, lo mismo: todo lo que no necesita su socket, antes (rev-gatepin9); dentro, solo el reto
         gate = relay_checked() if relay else _main_pid("arx-gate.service")
+        if gate is None and not relay and _capless():
+            # el vigía del DNS no puede leer el programa del gate (no se deja volcar y tiene más capacidades que él): lo
+            # que sí puede comprobar, que es el proceso principal que systemd tiene en el cgroup del gate
+            gate = capless_main_pid("arx-gate.service")
         if gate is None:
             return None
         try:
@@ -14439,6 +14663,65 @@ def _holds_arx_package(proc: str, pid: str) -> bool:
     return False
 
 
+def _is_arx_manager(proc: str, p: str) -> bool:
+    """¿Ese proceso es un gestor de paquetes (por su orden) que instala, actualiza o quita Arx?"""
+    try:
+        with open(f"{proc}/{p}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return False
+    if not argv:
+        return False
+    names = {os.path.basename(a) for a in argv[:2]}
+    if os.path.basename(argv[0]).startswith(("python", "platform-python")):
+        names.add(os.path.basename(next((a for a in argv[1:] if not a.startswith("-")), "")))
+    if not names & set(PKG_TOOLS):
+        return False
+    return any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p)
+
+
+def _true_manager(proc: str, pid: int, idents=None) -> bool:
+    """¿Es un gestor de paquetes de verdad (su ejecutable, por inodo) que corre como root?"""
+    from arx.modules import upgrade_permit as up
+    return _root_owned(proc, str(pid)) and \
+        up._real_manager(proc, str(pid), (_exe_argv(int(pid)) or ("", []))[1], idents)
+
+
+def _outer_manager(pid: int, proc: str = "/proc", idents=None) -> int:
+    """El gestor de paquetes de fuera de la cadena de ese (apt, si lo lanzó apt; él mismo, si no): sube por sus padres
+    mientras sean gestores de verdad de root que instalan, actualizan o quitan Arx (por su orden). Un demonio que no se
+    va (packagekitd) no lleva Arx en la suya: la subida para antes de él."""
+    out = pid
+    for _ in range(8):
+        st = _stat(out)
+        up_pid = st[0] if st else 0
+        if up_pid <= 1 or not _is_arx_manager(proc, str(up_pid)) or not _true_manager(proc, up_pid, idents):
+            return out
+        out = up_pid
+    return out
+
+
+def _root_owned(proc: str, p: str) -> bool:
+    """¿Corre como root (uid real y efectivo 0)?"""
+    try:
+        with open(f"{proc}/{p}/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    ids = line.split()[1:3]
+                    return ids == ["0", "0"]
+    except OSError:
+        return False
+    return False
+
+
+def _boot_ticks() -> int | None:
+    """Ahora, en el reloj de los comienzos de /proc/<pid>/stat (ticks desde el arranque, con la suspensión)."""
+    try:
+        return int(time.clock_gettime(time.CLOCK_BOOTTIME) * _clk_tck())
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def package_transaction(proc: str = "/proc") -> bool:
     """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
     argumentos, o con un paquete de Arx abierto). Un paquete llamado arx que se instala es una actualización, y se
@@ -14446,13 +14729,22 @@ def package_transaction(proc: str = "/proc") -> bool:
     return package_manager(proc) is not None
 
 
-def package_manager(proc: str = "/proc") -> int | None:
+def package_manager(proc: str = "/proc", strict: bool = False) -> int | None:
     """El pid del gestor de paquetes que instala, actualiza o quita el paquete de Arx ahora (package_transaction), o
-    None."""
+    None. Con `strict` (lo que queda atado a un permiso): solo un gestor de verdad (su ejecutable, por inodo:
+    upgrade_permit._real_manager) que corre como root, y solo si es el único; si hay más de uno, ninguno (cualquiera se
+    llama dpkg y lleva «arx» en sus argumentos)."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
         return None
+    if strict:
+        from arx.modules import upgrade_permit as up
+        idents = up._manager_idents()
+        found = [int(p) for p in pids if _is_arx_manager(proc, p) and _true_manager(proc, int(p), idents)]
+        # una transacción es una cadena de gestores (apt y el dpkg que lanza): cuenta el de fuera, que vive toda ella
+        tops = {_outer_manager(p, proc, idents) for p in found}
+        return next(iter(tops)) if len(tops) == 1 else None
     for p in pids:
         try:
             with open(f"{proc}/{p}/cmdline", "rb") as f:
@@ -14468,7 +14760,7 @@ def package_manager(proc: str = "/proc") -> int | None:
         if not names & set(PKG_TOOLS):
             continue
         # «arx:amd64»: apt le da a dpkg el paquete con su arquitectura (--remove, --purge)
-        if any(re.search(r"(?:^|[/_\s])arx(?:[_.:\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
+        if any(re.search(r"(?:^|[/_\s])arx(?:[_.:=\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
             return int(p)
     return None
 
@@ -14520,6 +14812,7 @@ class StopPolicy:
         self._pending = False     # un SIGTERM apuntado por el manejador, por decidir (el hilo o `poll`)
         self._take = threading.Lock()          # tomar lo apuntado: una sola vez, lo decida quien lo decida (R2)
         self._wake: tuple[int, int] | None = None   # la tubería que despierta al hilo que decide (install)
+        self._rechecking = False   # volviendo a decidir tras negar (_watch): la negativa ya se dijo, no se repite
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
@@ -14593,21 +14886,28 @@ class StopPolicy:
         try:
             from arx.modules import upgrade_permit as up
             targets = up.transaction_packages(strict=True)
+            mgr = package_manager()
+            born = (_stat(mgr) or (None, None))[1] if mgr else None
+            key = (tuple((str(p), str(v)) for p, v in targets), mgr, born)
+            # la misma negativa que ya se apuntó (misma transacción, mismo gestor): no se repite; otra, sí
+            quiet = bool(getattr(self, "_rechecking", False)) and key == getattr(self, "_said_key", None)
+            self._said_key = key
             if not targets:
-                ok, why = up.check("remove", ask=self._ask(), background=background)
+                ok, why = up.check("remove", ask=self._ask(), background=background, quiet=quiet)
                 if not ok:
                     return why
             from arx import __version__
             for path, v in targets:
                 if up.is_downgrade(v) or up.same_version(v, __version__):
                     # la misma versión que la instalada, como una bajada: con el permiso de una cuenta (o la ventana)
-                    ok, why = up.check("downgrade", v, ask=self._ask(), background=background)
+                    ok, why = up.check("downgrade", v, ask=self._ask(), background=background, quiet=quiet)
                 else:
                     # 0.1.2 · lim-confianza (L3-5): una versión mayor solo aparta al guardián si es un paquete que
                     # firmó el mantenedor (relsig); un paquete fabricado con una versión alta ya no basta. Revisión
                     # gatepin N4: `path` es la copia de una sola lectura del paquete (la misma de la que sale el
                     # resumen del programa que el relevo espera)
-                    ok, why = up.check("upgrade", v, path=path, ask=self._ask(), background=background)
+                    ok, why = up.check("upgrade", v, path=path, ask=self._ask(), background=background,
+                                       quiet=quiet)
                 if not ok:
                     return why
         except Exception as e:  # noqa: BLE001
@@ -14738,7 +15038,11 @@ class StopPolicy:
         unit = self.unit or own_unit()
         end = time.monotonic() + STOP_RECHECK_MAX_S
         while time.monotonic() < end and not self._woken(STOP_RECHECK_S):
-            why = self.decide()
+            self._rechecking = True
+            try:
+                why = self.decide()
+            finally:
+                self._rechecking = False
             if why:
                 self.leave(why)
                 return True
@@ -14844,6 +15148,103 @@ def poll_stop() -> None:
             pol.poll()
         except Exception as _err:  # noqa: BLE001 - quien llama (el barrido) sigue
             vitals.swallowed("selfprotect.poll_stop", _err)
+
+
+# B1 (corte 1): una bajada o una retirada con permiso cuyo gestor de paquetes murió a medias (kill -9, un corte). El gate lo
+# da por muerto si su proceso ya no vive, ningún otro gestor tiene la base de dpkg o de rpm y nadie instala Arx, durante
+# TX_DEAD_S (apt lanza dpkg varias veces y entre una y otra sigue con su cerrojo)
+TX_DEAD_S = 10.0
+REVIVE_CHECK_S = 90.0      # lo que se espera a que el guardián vuelto a arrancar esté en marcha
+PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/rpm/.rpm.lock",
+             "/usr/lib/sysimage/rpm/.rpm.lock")
+UPGRADE_ACTIVE = "/run/arx/package-upgrade-active"
+
+
+def lock_ids(locks=PKG_LOCKS) -> dict:
+    """{fichero de cerrojo: (dispositivo, inodo)} de los de dpkg y rpm que hay."""
+    out = {}
+    for path in locks:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        out[path] = (st.st_dev, st.st_ino)
+    return out
+
+
+def arx_managers(proc: str = "/proc") -> list[int]:
+    """Todos los gestores de paquetes de verdad (por inodo) de root que instalan, actualizan o quitan Arx, sean una
+    cadena o varias: para dar por muerta una transacción no tiene que quedar NINGUNO."""
+    from arx.modules import upgrade_permit as up
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return []
+    idents = up._manager_idents()
+    return [int(p) for p in pids if _is_arx_manager(proc, p) and _true_manager(proc, int(p), idents)]
+
+
+def package_db_busy(locks=PKG_LOCKS, proc_locks: str = "/proc/locks", proc: str = "/proc") -> bool:
+    """¿Tiene alguien la base de dpkg o de rpm (un cerrojo puesto en alguno de sus ficheros, según /proc/locks), o un
+    cerrojo cualquiera que tenga un gestor de paquetes de verdad de root (los ficheros de cerrojo se pueden quitar y
+    volver a crear: el del gestor ya no casaría por inodo)? Sin poder leer /proc/locks, sí (no se da por acabado lo que
+    no se puede ver)."""
+    ids = {(os.major(d), os.minor(d), i) for d, i in lock_ids(locks).values()}
+    try:
+        with open(proc_locks, encoding="ascii", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return True
+    holders = set()
+    for line in text.splitlines():
+        words = [w for w in line.split() if w != "->"]
+        if len(words) > 4 and words[4].isdigit():
+            holders.add(int(words[4]))
+        for tok in words:
+            parts = tok.split(":")
+            if len(parts) != 3:
+                continue
+            try:
+                if (int(parts[0], 16), int(parts[1], 16), int(parts[2])) in ids:
+                    return True
+            except ValueError:
+                continue
+    if holders:
+        from arx.modules import upgrade_permit as up
+        idents = up._manager_idents()
+        if any(_true_manager(proc, pid, idents) for pid in holders if pid > 1):
+            return True
+    return False
+
+
+def _bound_dead(p: dict) -> bool:
+    """¿El gestor de paquetes al que quedó atado ese permiso usado (pid y nacimiento) ya no vive?"""
+    by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
+    vp, born = by.get("via_pid"), by.get("via_born")
+    if not p.get("used_at") or not isinstance(vp, int) or born is None:
+        return False
+    st = _stat(vp)
+    return not (st and st[1] == born)
+
+
+def _pkg_version(v: str) -> str:
+    """La versión de Arx como la escriben dpkg y rpm (0.1.2rc8 → 0.1.2~rc8)."""
+    return re.sub(r"(\d)(rc|a|b)(\d+)$", r"\1~\2\3", str(v))
+
+
+def repair_command(version: str | None = None) -> str:
+    """La orden que vuelve a dejar instalado el Arx de ahora tras una transacción del paquete muerta a medias (dpkg la deja
+    «a medio instalar» y solo la arregla volver a instalar ese mismo paquete, con el permiso de una cuenta)."""
+    from arx import __version__
+    v = version or __version__
+    pv = _pkg_version(v)
+    if os.path.exists("/var/lib/dpkg/status"):
+        import glob
+        cached = sorted(glob.glob(f"/var/cache/apt/archives/arx_{glob.escape(pv)}_*.deb"))
+        deb = cached[-1] if cached else f"arx_{pv}_*.deb"
+        get = "" if cached else f"cd /tmp && apt-get download arx={pv} && "
+        return f"sudo arx authorize-upgrade --to {v} && {get}sudo dpkg -i {deb}"
+    return f"sudo arx authorize-upgrade --to {v} && sudo dnf reinstall -y arx-{pv}"
 
 
 def live_permitted_transaction(permits) -> dict | None:
@@ -15727,6 +16128,40 @@ def findings(events: list[dict]) -> list[dict]:
                                      what=tr("remove Arx") if e.get("what") == "remove" else
                                      tr("go back to Arx {to}", to=e.get("to") or "?")),
                         "fp_key": f"self_permit|{e.get('what')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_package_tx_dead":   # B1 (corte 1)
+            out.append({"sev": "high", "kind": "self_permit",
+                        "detail": tr("the package transaction that used the permit of {a} to {what} died before it "
+                                     "finished ({tool}, pid {pid}): Arx's gate gave the permit up and started again "
+                                     "what it had stopped ({units})", a=e.get("account") or "?",
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?"), tool=e.get("via") or "?",
+                                     pid=e.get("via_pid") or "?", units=", ".join(e.get("down") or []) or "—"),
+                        "why": tr("to go back to that version, ask for the permit again:  sudo arx authorize-upgrade "
+                                  "--to <version>"),
+                        "fp_key": f"self_permit|tx_dead|{int(float(e.get('at') or 0))}"})
+        elif a == "self_package_locks_replaced":   # revisión de c4fffe0b: los cerrojos de dpkg o rpm, otros
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("the lock files of the package database were replaced while a package transaction "
+                                     "that uses the permit of an account was running ({files}): Arx's gate does not "
+                                     "take it for finished", files=", ".join(e.get("files") or []) or "?"),
+                        "why": tr("dpkg and rpm do not do that; someone may be trying to make Arx's gate give the "
+                                  "permit up in the middle of the transaction"),
+                        "fp_key": f"self_tamper|pkg_locks|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_package_tx_broken":   # B1 (corte 1): el código del disco, a medias
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's guardian did not start again after the package transaction died ({state}):"
+                                     " the package is half installed", state=e.get("state") or "?"),
+                        "why": tr("Arx's gate keeps guarding. Fix:  {cmd}", cmd=e.get("cmd") or repair_command()),
+                        "fp_key": f"self_tamper|tx_broken|{int(float(e.get('at') or 0))}"})
+        elif a == "self_permit_unbound":   # V1: el permiso usado por el guardián, sin un gestor único al que atarlo
+            out.append({"sev": "info", "kind": "self_permit",
+                        "detail": tr("the permit of {a} to {what} was used by Arx's guardian while no single package "
+                                     "manager of the system was installing Arx: it is not tied to any transaction",
+                                     a=e.get("account") or "?",
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?")),
+                        "why": tr("the DNS watch and the gate leave only for the transaction of a real package manager"),
+                        "fp_key": f"self_permit|unbound|{int(float(e.get('at') or 0))}"})
         elif a == "self_permit_used":
             who = tr("Arx itself") if e.get("via") == "arx" else tr("{tool} (pid {pid})", tool=e.get("via") or "?",
                                                                     pid=e.get("via_pid") or "?")
@@ -18898,6 +19333,10 @@ def _permitted_return(st: dict) -> bool:
 
 
 def _permitted_return_finding(st: dict) -> dict:
+    try:      # punto 4: dicha; el gate deja de decirla (otra vuelta con otras cuentas ya no es esta)
+        ask_gate({"op": "returned_seen"}, timeout=1.5)
+    except Exception as _err:  # noqa: BLE001 - sin poder decírselo, caduca sola
+        vitals.swallowed("selfprotect._permitted_return_finding", _err)
     r = st.get("resealed") or {}
     names = ", ".join(str(n) for n in (r.get("changed") or [])[:32])
     return {"sev": "info", "kind": "self_accounts",
