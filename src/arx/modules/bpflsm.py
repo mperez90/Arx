@@ -60,7 +60,7 @@ UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
-LOG_SIZE = 1 << 20
+LOG_SIZE = 4 << 20        # lo que se le deja al verificador para decir por qué no
 # 0.1.2 (gatepin): fijado en el conjunto protegido, el programa del gate mantiene la protección mientras el gate vuelve;
 # niega cuando el último latido del gate es más reciente que esto
 GATE_GRACE_S = 300
@@ -612,22 +612,31 @@ def verifier_error(e: OSError, log: bytes, tail: int = 2000) -> BpfError:
 
 
 def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs", flags: int = 0,
-              prog_type: int | None = None, attach_type: int | None = None) -> tuple[int, str]:
-    """(fd, registro del verificador). `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir).
-    `prog_type`/`attach_type`: otro tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
+              prog_type: int | None = None, attach_type: int | None = None,
+              lic: bytes = b"Dual BSD/GPL") -> tuple[int, str]:
+    """(fd, ""): el programa, verificado y cargado. Se pide sin registro del verificador, y solo si el núcleo no lo acepta
+    se pide otra vez con él, para saber por qué: con el registro puesto tarda más, y si no le cabe rechaza también lo que
+    está bien. `flags`: prog_flags (BPF_F_SLEEPABLE para los ganchos que pueden dormir). `prog_type`/`attach_type`: otro
+    tipo que un LSM (BPF_PROG_TYPE_TRACING + BPF_TRACE_FENTRY para un fentry)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
-    lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
-    log = ctypes.create_string_buffer(LOG_SIZE)
-    a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM if prog_type is None else prog_type), (4, "I", len(insns) // 8),
-                         (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (24, "I", 1),
-                         (28, "I", LOG_SIZE), (32, "Q", ctypes.addressof(log)), (44, "I", flags),
-                         (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id)]))
-    a[48:48 + 16] = name[:15].ljust(16, b"\0")
+    text = ctypes.create_string_buffer(lic)
+
+    def ask(*with_log) -> int:
+        a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM if prog_type is None else prog_type), (4, "I", len(insns) // 8),
+                             (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(text)), (44, "I", flags),
+                             (68, "I", BPF_LSM_MAC if attach_type is None else attach_type), (108, "I", attach_btf_id),
+                             *with_log]))
+        a[48:48 + 16] = name[:15].ljust(16, b"\0")
+        return _sys(BPF_PROG_LOAD, bytes(a))
     try:
-        fd = _sys(BPF_PROG_LOAD, bytes(a))
+        return ask(), ""
     except BpfError as e:
-        raise verifier_error(e, log.value) from None
-    return fd, log.value.decode("ascii", "replace")
+        first = e
+    log = ctypes.create_string_buffer(LOG_SIZE)
+    try:
+        return ask((24, "I", 1), (28, "I", LOG_SIZE), (32, "Q", ctypes.addressof(log))), ""
+    except BpfError:
+        raise verifier_error(first, log.value) from None
 
 
 def attach(prog_fd: int) -> int:

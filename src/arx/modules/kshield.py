@@ -2665,17 +2665,7 @@ ESC_VALUE = 32            # ktime, cgroup de origen, raíz (ino), n
 
 def _raw_load(insns: bytes, name: bytes) -> int:
     """Un programa BPF_PROG_TYPE_RAW_TRACEPOINT (4.17+): no depende del LSM bpf."""
-    ibuf = ctypes.create_string_buffer(insns, len(insns))
-    lic = ctypes.create_string_buffer(b"GPL")
-    log = ctypes.create_string_buffer(1 << 16)
-    a = bytearray(b._attr([(0, "I", BPF_PROG_TYPE_RAW_TRACEPOINT), (4, "I", len(insns) // 8),
-                           (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic)), (24, "I", 1),
-                           (28, "I", 1 << 16), (32, "Q", ctypes.addressof(log))]))
-    a[48:48 + 16] = name[:15].ljust(16, b"\0")
-    try:
-        return b._sys(b.BPF_PROG_LOAD, bytes(a))
-    except b.BpfError as e:
-        raise b.verifier_error(e, log.value) from None
+    return b.prog_load(insns, 0, name, 0, BPF_PROG_TYPE_RAW_TRACEPOINT, 0, lic=b"GPL")[0]
 
 
 def _raw_attach(prog_fd: int, tp: str) -> int:
