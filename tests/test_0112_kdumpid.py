@@ -292,6 +292,8 @@ class Judged(Case):
     def test_once_in_a_boot(self):
         self.gate.turn = False
         self.refused("turn")
+        self.gate.mark = False                                               # no se puede saber ahora: se vuelve a mirar
+        self.refused("late")
         self.gate.window = ("ana", 1000, 7)
         self.assertTrue(self.judge()["window"])
 
@@ -1294,8 +1296,9 @@ class Keeper(Case):
         s = mock.Mock(fds={"anchors": 5 if anchors else None}, created=created, pinned=pinned)
         s.anchors = lambda: dict(got)
 
-        def put(kind, aux, aid, at, digest, only=False):
-            got.update({(kind, aux, aid): (at, digest)} if anchors else {})
+        def put(kind, aux, aid, at, digest, only=False, new=False):
+            if anchors and not (new and (kind, aux, aid) in got):
+                got[(kind, aux, aid)] = (at, digest)
             return anchors
         s.anchor_put = put
         return s
@@ -1329,8 +1332,22 @@ class Keeper(Case):
             k = self.keeper(sec=sec)
             k.kdump_done()
             self.assertEqual(k.kdump_mark(), bytes(32))
-        broken = mock.Mock(anchors=mock.Mock(side_effect=OSError(1, "x")))
-        self.assertIsNone(self.keeper(sec=broken, kdump_last=b"c" * 32).kdump_mark())
+
+    def test_what_was_loaded_cannot_be_read_now(self):
+        """No se sabe: ni «no cargó nada», ni ceros encima de lo apuntado."""
+        sec = self.secrets()
+        self.keeper(sec=sec).kdump_done(b"a" * 32)
+        read, sec.anchors = sec.anchors, mock.Mock(side_effect=OSError(1, "x"))
+        k = self.keeper(sec=sec)
+        self.assertIs(k.kdump_mark(), False)
+        self.assertIs(k.kdump_turn(), False)
+        k.kdump_done()                                                      # el gate siguiente, que no vio qué era
+        self.assertIs(k.kdump_mark(), False)
+        self.assertIs(k.kdump_turn(), False)
+        sec.anchors = read
+        self.assertEqual((k.kdump_mark(), self.keeper(sec=sec).kdump_mark()), (b"a" * 32, b"a" * 32))
+        k.kdump_done(b"b" * 32)
+        self.assertEqual(k.kdump_mark(), b"b" * 32)
 
     def test_restarting_its_service(self):
         from arx import sdbus
