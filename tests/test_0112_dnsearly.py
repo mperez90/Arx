@@ -123,21 +123,26 @@ class Rules(unittest.TestCase):
 
     def test_idempotent_and_replaces_what_is_not_its_own(self):
         lim = "update @{s} {{ socket cgroupv2 level 2 limit rate 100/second burst 200 packets }}"
+        q, a = dnsearly._logs("arxdnseq:"), dnsearly._logs("arxdnse:")      # registran en los dos grupos (el relevo)
         present = ("table inet arx {\n\tset dnse_rl {\n\t}\n\tset dnse_rlq {\n\t}\n\tchain output {\n"
-                   f'\t\tudp dport 53 {lim.format(s="dnse_rlq")} log prefix "arxdnseq:" group 10 # handle 51\n'
-                   f'\t\ttcp dport 53 tcp flags & psh == psh {lim.format(s="dnse_rlq")} log prefix "arxdnseq:" '
-                   'group 10 # handle 52\n\t}\n\tchain input {\n'
-                   f'\t\tct state established ct direction reply udp sport 53 {lim.format(s="dnse_rl")} '
-                   'log prefix "arxdnse:" group 10 # handle 41\n'
+                   f'\t\tudp dport 53 {lim.format(s="dnse_rlq")} {q} # handle 51\n'
+                   f'\t\ttcp dport 53 tcp flags & psh == psh {lim.format(s="dnse_rlq")} {q} # handle 52\n'
+                   '\t}\n\tchain input {\n'
+                   f'\t\tct state established ct direction reply udp sport 53 {lim.format(s="dnse_rl")} {a} # handle 41\n'
                    f'\t\tct state established ct direction reply tcp sport 53 tcp flags & psh == psh '
-                   f'{lim.format(s="dnse_rl")} log prefix "arxdnse:" group 10 # handle 42\n\t}}\n}}\n')
+                   f'{lim.format(s="dnse_rl")} {a} # handle 42\n\t}}\n}}\n')
         self.assertEqual(dnsearly.rules_text(present), "")
-        for broken in (present.replace("group 10 # handle 42", "group 11 # handle 42"),
-                       present.replace("ct state established ct direction reply udp", "udp")):   # la de antes
+        one = 'log prefix "arxdnse:" group 10'
+        for broken in (present.replace(f"{a} # handle 42", f"{one} # handle 42"),       # la de antes: un solo grupo
+                       present.replace("ct state established ct direction reply udp", "udp")):
             text = dnsearly.rules_text(broken)
             for h in ("input handle 41", "input handle 42", "output handle 51", "output handle 52"):
                 self.assertIn(f"delete rule inet arx {h}", text)
             self.assertEqual(text.count("add rule"), 4)
+            self.assertEqual(text.count("group 11"), 4)
+
+    def test_each_rule_logs_to_both_groups(self):
+        self.assertEqual(dnsearly._logs("p:"), 'log prefix "p:" group 10 log prefix "p:" group 11')
 
 
 # ── el proceso ───────────────────────────────────────────────────────────────
@@ -151,7 +156,7 @@ class Listening(unittest.TestCase):
         self.net = [False]
         for obj, name, value in (
                 (dnsearly, "boot_id", lambda: "arranque-1"),
-                (dnsearly, "_subscribe", lambda: self.sock), (dnsearly, "_changes_socket", lambda: self.changes),
+                (dnsearly, "_subscribe", lambda group=dnsearly.GROUP: self.sock), (dnsearly, "_changes_socket", lambda: self.changes),
                 (dnsearly, "rule_identity", lambda: self.ident[0]), (dnsearly, "tcp_cookies", lambda: self.cookies),
                 (dnsearly, "network_up", lambda proc="/proc": self.net[0]), (dnsearly, "uptime", lambda proc="/proc": 4.5),
                 (dnsearly.select, "select", lambda r, w, x, t=None: (r, [], []))):
@@ -282,7 +287,7 @@ class Listening(unittest.TestCase):
         self.assertIn(C2, other["resolved"])
 
     def test_without_its_group_it_says_why_and_keeps_trying(self):
-        def busy():
+        def busy(group=dnsearly.GROUP):
             raise OSError(errno.EPERM, "Operation not permitted")
         with mock.patch.object(dnsearly, "_subscribe", busy), mock.patch.object(dnsearly.time, "sleep", lambda s: None):
             w = dnsearly.Watch(now=self.clock)
@@ -671,7 +676,7 @@ class NoProcesses(unittest.TestCase):
                     return x
                 def close(self): pass
             sock = S([bytes.fromhex(sys.argv[2]), OSError(errno.ENOBUFS, "x")])
-            dnsearly._subscribe = lambda: sock
+            dnsearly._subscribe = lambda group=dnsearly.GROUP: sock
             dnsearly._changes_socket = lambda: S([b"x" * 20])
             dnsearly.rule_identity = lambda: (1, (2, 3))
             dnsearly.tcp_cookies = lambda: {5}
