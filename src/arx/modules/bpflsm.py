@@ -3222,6 +3222,11 @@ def set_shape_why(path: str, btf_path: str = BTF_PATH) -> str | None:
                 pass
 
 
+def new_set_name() -> str:
+    """El nombre de un conjunto nuevo (único en un arranque): el gate lo anota como su intención antes de crearlo."""
+    return f"{PIN_PREFIX}{time.monotonic_ns()}"
+
+
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
     on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
@@ -3245,9 +3250,10 @@ class SecretGuard:
 
     @classmethod
     def create(cls, me: tuple[int, int], root: str | None = None, btf_path: str = BTF_PATH,
-               pin: bool = True) -> "SecretGuard":
+               pin: bool = True, name: str | None = None) -> "SecretGuard":
         """Un conjunto nuevo, con `me` = (tgid, comienzo en ticks) registrado como gate y ocupado ANTES de fijar nada
-        (nadie más llega a tener un descriptor para escribir). Sin bpffs (pin=False), vive con el gate, como antes."""
+        (nadie más llega a tener un descriptor para escribir). Sin bpffs (pin=False), vive con el gate, como antes.
+        `name`: el que el gate anotó antes como su intención (new_set_name); sin él, uno nuevo."""
         with open(btf_path, "rb") as f:
             off = sec_offsets(BTF(f.read()))
         if off is None:
@@ -3278,7 +3284,7 @@ class SecretGuard:
                 fds["p_" + hook] = pfd
                 fds[link] = attach(pfd)
             if pin:
-                path = os.path.join(root or pin_root(), f"{PIN_PREFIX}{time.monotonic_ns()}")
+                path = os.path.join(root or pin_root(), name or new_set_name())
                 os.mkdir(path, 0o700)
                 st = os.stat(path)
                 kdev = kernel_dev(st.st_dev)

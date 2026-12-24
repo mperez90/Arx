@@ -3638,13 +3638,9 @@ class Keeper:
         if bpflsm.pin_root_ok() is not True:
             return                         # sin bpffs en su sitio: nada que intentar aún
         old = self.sec
-        try:
-            with self.creating():
-                new = bpflsm.SecretGuard.create(self._me())
-        except OSError:
-            return                         # el sitio sigue guardado por otro: la vez siguiente, más tarde
-        self._record_set(new)              # P1: anotado antes de que guarde nada
-        self._mark_made(new)
+        new, _why = self._new_pinned(self._me())
+        if new is None:
+            return                         # el sitio sigue guardado por otro, o sin anotarlo: la vez siguiente, más tarde
         try:
             # lo que se está escribiendo aparte (hold_file, gatesign) pasa retenido como estaba: ningún repaso lo quita
             # del conjunto nuevo antes de que su dueño lo suelte o lo asiente
@@ -3668,6 +3664,76 @@ class Keeper:
                  "gate stopped", path=new.path), flush=True)
         self._event("self_set_pinned", path=str(new.path)[:120], why=why[:160])
         self._record_set()
+
+    def _new_pinned(self, me) -> tuple:
+        """Lab de pinroot (protect off → protect on): un conjunto fijado nuevo, en tres pasos y sin usarlo antes del
+        último: su nombre en el estado sellado (_record_intent), el conjunto con ese nombre, y el conjunto anotado del
+        todo (_record_set, con los ids de sus mapas). Si el gate muere entre medias, el siguiente lo reconoce (lo
+        iba a crear: no guarda nada) o lo espera (anotado). Si no se puede anotar, se quita y no se usa; lo que estaba
+        anotado antes sigue anotado. (conjunto, None) o (None, por qué)."""
+        from arx.modules import bpflsm
+        unrecorded = "the set could not be recorded in the gate's sealed state"
+        name = bpflsm.new_set_name()
+        if not self._record_intent(name):
+            return None, unrecorded
+        before = self.auth.get("set")
+        try:
+            with self.creating():
+                new = bpflsm.SecretGuard.create(me, name=name)
+        except OSError as e:
+            return None, f"{type(e).__name__}: {str(e)[:120]}"
+        if not self._record_set(new):
+            with contextlib.suppress(OSError):
+                new.unpin()
+            if isinstance(before, dict):
+                self.auth["set"] = before  # el que sigue guardando, anotado como estaba
+            else:
+                self.auth.pop("set", None)
+            return None, unrecorded
+        self._mark_made(new)
+        return new, None
+
+    def _unconfirmed(self, path: str) -> bool:
+        """¿Es el que el gate anterior de este arranque iba a crear y no llegó a anotar del todo? (no guarda nada: ni se
+        espera ni es ajeno)."""
+        rec = self._intent_for_wait()
+        return bool(rec) and os.path.basename(path) == rec.get("name") and \
+            recorded_set_ok(path, self._record_for_wait()) is not None
+
+    def _may_take(self, path: str) -> bool:
+        """Lab de pinroot: con un conjunto suyo y sin poder leer los códigos porque otro conjunto los guarda (totp_wait
+        «kernel»), el que anotó el gate anterior de este arranque (en el estado sellado: «set», o «set_prev» si este ya
+        anotó el suyo) se toma cuando se lo pasan: el suyo no guarda nada que no guarde aquel. Así ninguna cuenta se
+        queda sin código y sin salida."""
+        if self.sec is None or path == self.sec.path or not getattr(self, "totp_wait", False) or \
+                getattr(self, "totp_wait_why", None) != "kernel":
+            return False
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
+            return False
+        for key in ("set", "set_prev"):
+            rec = self.auth.get(key)
+            if isinstance(rec, dict) and rec.get("boot") == _boot_id() and recorded_set_ok(path, rec) is None:
+                return True
+        return False
+
+    def _drop_own_for(self, path: str) -> None:
+        """_may_take: el suyo fuera (registrado aún: lo puede quitar) y el que le pasan, anotado como el del gate
+        anterior, para compararlo al adoptarlo (_check_adopted)."""
+        own, self.sec = self.sec, None
+        with contextlib.suppress(OSError):
+            own.unpin()
+        with contextlib.suppress(OSError):
+            own.close()
+        for key in ("set", "set_prev"):
+            rec = self.auth.get(key)
+            if isinstance(rec, dict) and recorded_set_ok(path, rec) is None:
+                self.auth["set"] = rec
+                break
+        self.auth.pop("set_prev", None)
+        self._recorded = None
+        self.sec_state = "waiting"
+        self._event("self_set_retaken", own=os.path.basename(str(getattr(own, "path", "") or ""))[:60] or None,
+                    path=os.path.basename(path)[:60])
 
     @staticmethod
     def _live_guard() -> tuple[int, int, int] | None:
@@ -3807,6 +3873,15 @@ class Keeper:
             except (OSError, ValueError, TypeError) as e:
                 self.sec_state = f"waiting: handover refused ({type(e).__name__})"
         occupied = [p for p in sets if (self.sec is None or p != self.sec.path) and _set_occupied(p)]
+        # lab de pinroot: el que el gate anterior iba a crear y no anotó del todo no guarda nada (los ficheros entran
+        # después de anotarlo): ni se espera ni es ajeno; se dice una vez, informativo
+        unconfirmed = [p for p in occupied if self._unconfirmed(p)]
+        if unconfirmed:
+            occupied = [p for p in occupied if p not in unconfirmed]
+            told = self.__dict__.setdefault("_unconfirmed_told", set())
+            for p in [p for p in unconfirmed if p not in told]:
+                told.add(p)
+                self._event("self_set_unconfirmed", path=os.path.basename(p)[:60])
         # lab de gatepin: un conjunto que dejó un Arx anterior cuyos procesos ya no están y que no guarda el fichero de
         # los secretos de ahora (purgado y reinstalado) no se espera: nadie lo va a pasar. El núcleo no deja quitarlo a
         # quien no está registrado (ni adoptarlo): se queda hasta reiniciar, y con la generación en sus claves no niega
@@ -3834,22 +3909,20 @@ class Keeper:
             return
         if self.sec is None:
             me = self._me()
-            try:
-                with self.creating():
-                    self.sec = bpflsm.SecretGuard.create(me)
-                self.sec_state = "kernel"
-                # P1 (rev-pinancla): anotado ANTES de que guarde nada: el guardián solo pasa el conjunto anotado, y uno que
-                # guardara los ficheros sin estarlo (el gate muerto entre medias) no lo pasaría nadie
-                self._record_set()
-                self._mark_made(self.sec)
-            except OSError as e:
-                try:                       # sin bpffs donde fijarlo: con el gate, como antes
+            # P1 (rev-pinancla) y lab de pinroot: anotado ANTES de que guarde nada (_new_pinned): el guardián solo pasa
+            # el conjunto anotado, y uno que guardara los ficheros sin estarlo (el gate muerto entre medias) no lo
+            # pasaría nadie. Sin poder anotarlo, uno sin fijar (vive con el gate) y se vuelve a intentar (_repin)
+            new, why = self._new_pinned(me)
+            if new is not None:
+                self.sec, self.sec_state = new, "kernel"
+            else:
+                try:
                     with self.creating():
                         self.sec = bpflsm.SecretGuard.create(me, pin=False)
-                    self.sec_state = f"unpinned ({type(e).__name__}: {str(e)[:120]})"
+                    self.sec_state = f"unpinned ({why})"
                     self._repin_at = None      # pinroot: se vuelve a intentar fijarlo (_repin)
                 except OSError as e2:
-                    self.sec_state = f"error: {type(e2).__name__}: {str(e2)[:120]} ({type(e).__name__})"
+                    self.sec_state = f"error: {type(e2).__name__}: {str(e2)[:120]} ({why})"
                     return
             if self.totp_inode is None:
                 self.totp_inode = _totp_ident()
@@ -3916,7 +3989,8 @@ class Keeper:
         el núcleo le niega escribir en su «who»; y si hay fichero de secretos, ese conjunto lo lista y abrirlo se niega.
         Un conjunto que da escritura a quien no está registrado no es de Arx (se dice)."""
         path = self._handover_path(req)
-        if self.sec is not None and not (path == self.sec.path and (self.totp_wait or not self._registered())):
+        if self.sec is not None and not (path == self.sec.path and (self.totp_wait or not self._registered())) and \
+                not self._may_take(path):
             if path != self.sec.path:
                 self._event("self_handover_refused", path=path[:120], why="has a set")
             return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
@@ -4128,27 +4202,31 @@ class Keeper:
             return False
         return True
 
-    def _record_set(self, sec=None) -> None:
+    def _record_set(self, sec=None) -> bool:
         """Revisión gatepin N5: el conjunto de este gate (nombre, ids de sus mapas y arranque), en su estado
         (gate-auth.json, que solo escribe él; con TPM, sellado). Del relevo, el gate siguiente de este arranque solo
         acepta este; y los clientes solo le preguntan al relevo registrado en este. P1 (rev-pinancla): el guardián solo
         pasa el anotado; lo que no se pudo guardar se vuelve a intentar (como mucho cada RECORD_RETRY_S) hasta verlo en el
-        disco."""
+        disco. True si está en el disco (lab de pinroot: un conjunto nuevo no se usa sin eso)."""
         sec = sec if sec is not None else self.sec
         if sec is None or not getattr(sec, "pinned", False):
-            return
+            return False
         if sec is self.sec and getattr(self, "_adopt_unverified", False):
-            return          # P1: el que le pasaron, solo después de compararlo con lo anotado (_check_adopted)
+            return False    # P1: el que le pasaron, solo después de compararlo con lo anotado (_check_adopted)
         done = getattr(self, "_recorded", None)
         if isinstance(done, dict) and done.get("name") == os.path.basename(sec.path):
-            return
+            return True
         try:
             rec = {"name": os.path.basename(sec.path), "ids": set_ids(sec.path), "boot": _boot_id()}
         except OSError:
-            return
+            return False
         if not rec["boot"]:
-            return
+            return False
         if self.auth.get("set") != rec:
+            prev = self.auth.get("set")
+            if isinstance(prev, dict) and prev.get("name") != rec["name"] and prev.get("boot") == rec["boot"] and \
+                    not getattr(self, "_recorded", None):
+                self.auth["set_prev"] = prev   # el del gate anterior de este arranque: _may_take, y el guardián
             self.auth["set"] = rec
             self._persist_auth(now=True)
         elif time.monotonic() >= getattr(self, "_record_retry_at", 0.0) and gate_record() != rec:
@@ -4156,6 +4234,28 @@ class Keeper:
             self._persist_auth(now=True)   # en memoria y no en el disco (no se pudo guardar): otra vez
         if gate_record() == rec:
             self._recorded = rec
+            return True
+        return False
+
+    def _record_intent(self, name: str) -> bool:
+        """Lab de pinroot (protect off → protect on): antes de crear un conjunto fijado, su nombre en el estado sellado
+        («set_intent», aparte de «set», que sigue siendo el que guarda ahora). Si el gate muere entre crearlo y anotarlo
+        del todo, el siguiente lo reconoce como suyo sin terminar (no guarda nada: no se espera ni se da por ajeno). True
+        si quedó en el disco; si no, no se crea fijado."""
+        rec = {"name": str(name), "boot": _boot_id()}
+        if not rec["boot"]:
+            return False
+        if self.auth.get("set_intent") != rec:
+            self.auth["set_intent"] = rec
+        self._persist_auth(now=True)
+        return gate_record(key="set_intent") == rec
+
+    def _intent_for_wait(self) -> dict | None:
+        """El conjunto que el gate anterior de este arranque iba a crear (set_intent), como _record_for_wait."""
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back"):
+            return None
+        rec = (getattr(self, "auth", None) or {}).get("set_intent")
+        return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
 
     def _record_for_wait(self) -> dict | None:
         """P1: el conjunto anotado por el gate anterior de este arranque, para esperar a que se lo pasen: el de su estado,
@@ -7427,6 +7527,9 @@ class Keeper:
             # (gatepin): o el relevo de una actualización, registrado en ese conjunto, que trae lo negado en el hueco
             relay = not is_service(pid)
             with self.state_lock:
+                if self.sec is not None and self._may_take(self._handover_path(req)) and \
+                        self._handover_proof(req) is None:
+                    self._drop_own_for(self._handover_path(req))   # lab de pinroot: el anotado del gate anterior
                 if self.sec is not None:
                     if self.sec.path == self._handover_path(req) and not self.totp_wait:
                         return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
@@ -7938,6 +8041,10 @@ class Keeper:
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
         if not unverifiable and isinstance(d.get("set"), dict):
             self.auth["set"] = d["set"]   # revisión gatepin N5: el conjunto del gate anterior de este arranque
+        if not unverifiable and isinstance(d.get("set_intent"), dict):
+            self.auth["set_intent"] = d["set_intent"]   # lab de pinroot: el que iba a crear
+        if not unverifiable and isinstance(d.get("set_prev"), dict):
+            self.auth["set_prev"] = d["set_prev"]
         if not unverifiable and isinstance(d.get("tpm_origins"), dict):
             # gatepin: lo que dijo el guardián del origen de los paquetes (solo de un estado que se comprueba; sin él,
             # lo trae el guardián en el relevo: rev-gatepin15, Q1)
@@ -8173,6 +8280,10 @@ class Keeper:
                     mine[kid] = max(mine.get(kid, n), n)
             if isinstance(d.get("set"), dict) and not isinstance(self.auth.get("set"), dict):
                 self.auth["set"] = d["set"]   # N5: comprobado ahora
+            if isinstance(d.get("set_intent"), dict) and not isinstance(self.auth.get("set_intent"), dict):
+                self.auth["set_intent"] = d["set_intent"]
+            if isinstance(d.get("set_prev"), dict) and not isinstance(self.auth.get("set_prev"), dict):
+                self.auth["set_prev"] = d["set_prev"]
             if isinstance(d.get("tpm_origins"), dict) and not isinstance(self.auth.get("tpm_origins"), dict):
                 self.auth["tpm_origins"] = d["tpm_origins"]
             if isinstance(d.get("unit_limits"), dict) and not self.auth.get("unit_limits"):
@@ -8735,6 +8846,8 @@ class Keeper:
                 **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
                 **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {}),
                 **({"set": self.auth["set"]} if isinstance(self.auth.get("set"), dict) else {}),
+                **({"set_intent": self.auth["set_intent"]} if isinstance(self.auth.get("set_intent"), dict) else {}),
+                **({"set_prev": self.auth["set_prev"]} if isinstance(self.auth.get("set_prev"), dict) else {}),
                 **({"tpm_origins": self.auth["tpm_origins"]} if isinstance(self.auth.get("tpm_origins"), dict)
                    else {}),
                 **({"totp_prints": self.auth["totp_prints"]} if isinstance(self.auth.get("totp_prints"), list)
@@ -10440,11 +10553,11 @@ def gate_listening(path: str = SOCK) -> bool:
         return True
 
 
-def gate_record() -> dict | None:
+def gate_record(key: str = "set") -> dict | None:
     """El conjunto que el gate de ESTE arranque dejó anotado en su estado: {"name", "ids", "boot"}. None si no hay, es de
     otro arranque o no va dentro del estado sellado (revisión R2: con TPM, el estado lleva su sello; sin TPM vale la foto
     sellada sin más, como decidió cuentasfix4). El cliente no abre el TPM (lo que lo prueba de verdad es el reto:
-    relay_holds_secrets)."""
+    relay_holds_secrets). `key`="set_intent": el que iba a crear (_record_intent)."""
     from arx import accounts
     d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
     if not isinstance(d, dict):
@@ -10452,7 +10565,7 @@ def gate_record() -> dict | None:
     seal_ = d.get("tpm")
     if not isinstance(seal_, dict) or not seal_.get("mac"):
         return None                       # fuera del estado sellado (escrito a mano, o de antes de sellar)
-    rec = d.get("set")
+    rec = d.get(key)
     if not isinstance(rec, dict) or not rec.get("boot") or rec.get("boot") != _boot_id():
         return None
     return rec
@@ -10469,7 +10582,18 @@ def recorded_set_ok(path: str, rec: dict | None) -> str | None:
         ids = set_ids(path)
     except OSError:
         return "not the recorded set"
-    return None if ids == rec.get("ids") else "not the recorded set"
+    return None if same_set_ids(ids, rec.get("ids")) else "not the recorded set"
+
+
+def same_set_ids(got, rec_ids) -> bool:
+    """Lab de pinroot (protect off → protect on): ¿los mismos mapas? «who» en los dos, y lo que vean los dos, igual. El
+    gate que lo anotó estaba registrado y leía `gone`; uno que arranca sin estarlo no lo abre (IDS_ANY_FD): comparar
+    todo daba por ajeno el conjunto del gate anterior, y sin él nadie leía los códigos. Un mapa que se añadió después
+    (ensure_maps) tampoco está en lo anotado. Los ids son únicos en un arranque: el de «who» ya dice cuál es."""
+    if not isinstance(got, dict) or not isinstance(rec_ids, dict):
+        return False
+    common = set(got) & set(rec_ids)
+    return "who" in common and all(got[n] == rec_ids[n] for n in common)
 
 
 def relay_trusted(pid, timeout: float = 3.0) -> bool:
@@ -12964,6 +13088,21 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("only the set the gate made in this boot is handed over; look at who made that one:  "
                                   "ls -l /sys/fs/bpf"),
                         "fp_key": f"self_tamper|set_not_recorded|{e.get('path')}"})
+        elif a == "self_set_unconfirmed":   # lab de pinroot: el gate anterior murió creando su conjunto
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("Arx's gate found the set the previous gate was making when it stopped ({path}): it "
+                                     "was never put to use and guards nothing; the gate keeps the secrets of the codes "
+                                     "in its own", path=e.get("path") or "?"),
+                        "fp_key": f"self_tamper|set_unconfirmed|{e.get('path')}"})
+        elif a == "self_set_retaken":   # lab de pinroot: el suyo fuera, el anotado del gate anterior dentro
+            out.append({"sev": "med", "kind": "self_tamper",
+                        "detail": tr("Arx's gate had made its own set ({own}) while the one of the previous gate ({path}) "
+                                     "still guarded the secrets of the codes; the guardian handed that one over, as "
+                                     "recorded in the sealed state, and the gate took it: the codes work again",
+                                     own=e.get("own") or "?", path=e.get("path") or "?"),
+                        "why": tr("it happens when the gate starts before it can tell the set is the previous gate's; "
+                                  "if it repeats, send this report (arx doctor --json)"),
+                        "fp_key": f"self_tamper|set_retaken|{e.get('path')}"})
         elif a == "self_set_pinned":   # pinroot (lab): sin fijar al principio, fijado al volver a intentarlo
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("Arx's gate now keeps the accounts' code secrets in a pinned set ({path}): they "
@@ -14533,8 +14672,8 @@ def _try_handover_locked(st: dict) -> str | None:
                 continue
             if set_foreign_why(path, registered=True):   # pinroot: y con los programas de Arx (tag, gancho y mapas)
                 continue
-            if recorded_set_ok(path, gate_record()):     # P1: y es el que dejó anotado el gate de este arranque
-                continue
+            if recorded_set_ok(path, gate_record()) and recorded_set_ok(path, gate_record(key="set_prev")):
+                continue    # P1: y es el que dejó anotado el gate de este arranque (o el de antes que ese: set_prev)
             # sus sondas no son intentos; y (rev-gatepin15, Q1) lo que el guardián sabe del origen de los paquetes del
             # TPM: el gate lo toma de aquí, no de su estado del disco sin comprobar
             r = hand_set(path, who, gate, extra={"probes": list(_probe_pids), **_handover_origins()})

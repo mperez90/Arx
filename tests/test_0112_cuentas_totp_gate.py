@@ -430,7 +430,11 @@ class V0c8_PinnedSecretsInTheGate(_Held):
                   mock.patch.object(selfprotect, "_set_occupied", lambda p: p in self.occupied),
                   mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: True),
                   # pinroot: los conjuntos simulados son de Arx (lo de ver que lo son, en test_0112_pinroot)
-                  mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None)):
+                  mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None),
+                  # y se anotan en el estado como en un servidor (un arranque con su id; los ids de su «who»): el gate
+                  # usa un conjunto fijado solo anotado (test_0112_conjunto_anotado)
+                  mock.patch.object(selfprotect, "_boot_id", lambda: "boot-1"),
+                  mock.patch.object(selfprotect, "set_ids", lambda p: {"who": 11})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -441,8 +445,9 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         with self.as_guardian():
             selfprotect.gate_restart_findings(self.ask({"op": "status"}))
 
-    def create(self, me, root=None, btf_path=None, pin=True):
-        g = FakeSet(f"/sys/fs/bpf/arx-sec-{len(self.created) + 2}")
+    def create(self, me, root=None, btf_path=None, pin=True, name=None):
+        g = FakeSet(f"/sys/fs/bpf/{name}" if name else f"/sys/fs/bpf/arx-sec-{len(self.created) + 2}")
+        g.pin_asked = pin
         g.who = {(me[0], bpflsm.ROLE_GATE, me[1])}
         self.created.append(g)
         return g

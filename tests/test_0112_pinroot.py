@@ -804,7 +804,10 @@ class TheGateMakesItsOwnInstead(unittest.TestCase):
         k._me = lambda: (1, 2)
         k.creating = lambda: contextlib.nullcontext()
         k._load_held = lambda: None
-        k._record_set = lambda: None
+        k._record_set = lambda sec=None: True
+        k._record_intent = lambda name: True
+        k._intent_for_wait = lambda: None
+        k.auth = {}
         made = []
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
@@ -814,7 +817,7 @@ class TheGateMakesItsOwnInstead(unittest.TestCase):
                 mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: why), \
                 mock.patch.object(selfprotect, "_set_holder", lambda p: "arx"), \
                 mock.patch.object(bpflsm.SecretGuard, "create",
-                                  lambda me, pin=True: made.append(me) or mock.Mock(path=SET + "0")):
+                                  lambda me, pin=True, name=None: made.append(me) or mock.Mock(path=SET + "0")):
             k._establish_secrets()
         return k, made
 
@@ -1006,7 +1009,11 @@ class WhileItIsBeingHandedOver(unittest.TestCase):
         k._me = lambda: self.ME
         k.creating = lambda: contextlib.nullcontext()
         k._load_held = lambda: None
-        k._record_set = lambda sec=None: None
+        k._record_set = lambda sec=None: True
+        k._record_intent = lambda name: True
+        k._intent_for_wait = lambda: None
+        k._mark_made = lambda sec: None
+        k.auth = {}
         return k
 
     def waitable(self, who, k=None):
@@ -1040,7 +1047,7 @@ class WhileItIsBeingHandedOver(unittest.TestCase):
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
                 mock.patch.object(selfprotect, "_set_orphan", lambda p: None), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me)):
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True, name=None: made.append(me)):
             self.waitable(who, k)
             got, k = self.waitable(who, k)
             with mock.patch.object(bpflsm, "obj_get", who.obj_get), \
@@ -1225,7 +1232,7 @@ class TheRecordedSetOnly(unittest.TestCase):
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
                 mock.patch.object(selfprotect, "probe_outsider", lambda p: None), \
                 mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
-                mock.patch.object(selfprotect, "gate_record", lambda: self.REC), \
+                mock.patch.object(selfprotect, "gate_record", lambda key="set": self.REC if key == "set" else None), \
                 mock.patch.object(selfprotect, "recorded_set_ok", lambda p, rec: recorded_why), \
                 mock.patch.object(selfprotect, "_handover_origins", lambda: {}), \
                 mock.patch.object(selfprotect, "_relay_holding", lambda: None), \
@@ -1296,12 +1303,20 @@ class TheRecordedSetOnly(unittest.TestCase):
         order = []
         guard = mock.Mock(path=self.SET, pinned=True)
         guard.set_files.side_effect = lambda files, gen=None: order.append("files")
-        k._record_set = lambda sec=None: order.append("record")
+        k._record_set = lambda sec=None: order.append("record") or True
+        k._record_intent = lambda name: order.append(("intent", name)) or True
+        k._mark_made = lambda sec: None
+
+        def create(me, pin=True, name=None):
+            order.append(("create", name, pin))
+            return guard
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []), \
                 mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: guard):
+                mock.patch.object(bpflsm.SecretGuard, "create", create):
             k._establish_secrets()
-        self.assertEqual(order[:2], ["record", "files"])
+        name = order[0][1]
+        self.assertEqual(order[:4], [("intent", name), ("create", name, True), "record", "files"],
+                         "su nombre anotado, el conjunto con ese nombre, anotado del todo, y solo entonces lo que guarda")
 
 
 class WhatIsInTheKernelAndNotInSight(unittest.TestCase):
@@ -1461,12 +1476,14 @@ class TheGateTriesToPinItAgain(unittest.TestCase):
         k._me = lambda: (1, 2)
         k.creating = lambda: contextlib.nullcontext()
         self.recorded = []
-        k._record_set = lambda sec=None: self.recorded.append(sec)
+        k._record_set = lambda sec=None: self.recorded.append(sec) or True
+        k._record_intent = lambda name: True
+        k.auth = {}
         self.k = k
         self.made = []
         self.results = []
 
-    def create(self, me, pin=True):
+    def create(self, me, pin=True, name=None):
         self.made.append((me, pin))
         r = self.results.pop(0)
         if isinstance(r, BaseException):

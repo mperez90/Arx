@@ -2637,7 +2637,11 @@ class RevGatepin8(unittest.TestCase):
         k._me = lambda: (1, 2)
         k.creating = lambda: contextlib.nullcontext()
         k._load_held = lambda: None
-        k._record_set = lambda: None
+        k._record_set = lambda sec=None: True
+        k._record_intent = lambda name: True
+        k._intent_for_wait = lambda: None
+        k._mark_made = lambda sec: None
+        k.auth = getattr(k, "auth", None) or {}
         k._totp_guard_key = lambda: (*k.totp_inode, 77)
         k._extra_guard = lambda: set()          # sin tpm-auth.key en este disco de mentira
         made = []
@@ -2657,7 +2661,8 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(selfprotect, "_totp_ident", lambda: ident), \
                 mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None), \
                 mock.patch.object(selfprotect, "_set_holder", lambda p: "arx" if verdict is None else "none"), \
-                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or guard):
+                mock.patch.object(bpflsm.SecretGuard, "create",
+                                  lambda me, pin=True, name=None: made.append(me) or guard):
             k._establish_secrets()
         return k, made
 

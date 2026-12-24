@@ -11677,6 +11677,23 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # 0.1.2 · pinroot (protect off → protect on)
+    "the set could not be recorded in the gate's sealed state":
+        "el conjunto no se pudo anotar en el estado sellado del gate",
+    "Arx's gate found the set the previous gate was making when it stopped ({path}): it was never put to use and "
+    "guards nothing; the gate keeps the secrets of the codes in its own":
+        "el gate de Arx encontró el conjunto que el gate anterior estaba creando cuando se paró ({path}): nunca se llegó "
+        "a usar y no guarda nada; el gate guarda los secretos de los códigos en el suyo",
+    "Arx's gate had made its own set ({own}) while the one of the previous gate ({path}) still guarded the secrets "
+    "of the codes; the guardian handed that one over, as recorded in the sealed state, and the gate took it: the "
+    "codes work again":
+        "el gate de Arx había creado su propio conjunto ({own}) mientras el del gate anterior ({path}) seguía guardando "
+        "los secretos de los códigos; el guardián le pasó ese, como está anotado en el estado sellado, y el gate lo "
+        "tomó: los códigos vuelven a funcionar",
+    "it happens when the gate starts before it can tell the set is the previous gate's; if it repeats, send this "
+    "report (arx doctor --json)":
+        "pasa cuando el gate arranca antes de poder saber que el conjunto es del gate anterior; si se repite, manda este "
+        "informe (arx doctor --json)",
     # 0.1.2 · pinroot
     "make, in bpffs, something named like the sets that guard those secrets":
         "crear en bpffs algo con el nombre de los conjuntos que guardan esos secretos",
