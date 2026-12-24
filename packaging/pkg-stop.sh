@@ -55,3 +55,36 @@ arx_stop_verdict() {
   fi
   return "$arx_rc"
 }
+
+# B1 (0.1.2): a downgrade to an older Arx, with the permit of an account for THAT version already checked (and used) by
+# the script that calls. The older version's own preinst cannot stop a unit that refuses a manual stop, so the
+# installed one does it, in order: the gate leaves (it decides: the permit used by this very transaction) and only with
+# it gone are the self-protection drop-ins of the gate and of the DNS watch removed, systemd reloaded and the DNS watch
+# stopped. The guardian's own drop-in is removed by the older version's preinst, as always. If the gate does not leave,
+# nothing else is touched and the transaction fails before anything is unpacked.
+arx_downgrade_dropins="/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"
+arx_leave_for_downgrade() {
+  if ! arx_unit_gone arx-gate.service && ! arx_stop_unit arx-gate.service; then
+    echo "arx: Arx's gate did not leave for the downgrade to ${1:-the older version}: nothing was replaced. The permit for that version may have expired or was not used by this package manager:  sudo arx authorize-upgrade --to ${1:-<version>}" >&2
+    return 1
+  fi
+  arx_finish_downgrade
+}
+# arx_finish_downgrade: what follows the gate leaving; idempotent, so the old postrm («upgrade <older>») finishes it when
+# the prerm was cut halfway. With the gate still running nothing is touched (its drop-in stays while it lives).
+arx_finish_downgrade() {
+  arx_unit_gone arx-gate.service || return 0
+  arx_left=""
+  for arx_f in $arx_downgrade_dropins; do
+    [ -e "$arx_f" ] && arx_left=1
+  done
+  if [ -n "$arx_left" ]; then
+    rm -f $arx_downgrade_dropins
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  if ! arx_unit_gone arx-dnsearly.service && ! arx_stop_unit arx-dnsearly.service; then
+    echo "arx: Arx's DNS watch did not stop for the downgrade: it would keep running on the code being replaced" >&2
+    return 1
+  fi
+  return 0
+}

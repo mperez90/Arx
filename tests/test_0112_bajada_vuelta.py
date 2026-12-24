@@ -1,0 +1,267 @@
+"""0.1.2 · bajada (B1): la vuelta de una bajada autorizada (0.1.2 → 0.1.1.1 → 0.1.2), sin avisos falsos.
+
+Del lab (fotos-3b, 23-dic), a la vuelta salían tres avisos que no eran de nadie:
+  · «alguien bajó los topes del gate de Arx» (memory.max=256M, pids.max=16): no era el gate nuevo. Lo apuntó el gate de
+    0.1.2 que siguió vivo durante la 0.1.1.1 (B1): el daemon-reload de la 0.1.1.1 le puso los topes de su unidad y él los
+    repuso; el guardián de vuelta leyó esos eventos de antes. Con B1 ese gate ya no sigue vivo. Y la unidad del gate de la
+    0.1.1.1, sellada por ella, se reescribe con la de esta versión ANTES de arrancar el gate nuevo;
+  · «volvió con otras cuentas de Arx de las que tenía»: con el gate ido por el permiso de esa bajada, a la vuelta es
+    informativo y dice qué cuentas cambiaron; sin permiso sigue crítico;
+  · «el permiso se usó, pero el Arx instalado es el mismo»: el gate se fue por ese permiso (lo selló al irse): en la ida y
+    vuelta el programa del final es el mismo, pero entre medias corrió otra versión.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import hashlib  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
+sys.path.insert(0, HERE)
+
+from arx import config  # noqa: E402
+from arx.modules import gate, selfprotect, service  # noqa: E402
+from _cuentas_fake import _Gate  # noqa: E402
+import _fakeproc  # noqa: E402,F401  (pids inventados: su /proc, simulado)
+
+MANAGER, BORN = 900, 777      # el dpkg de la transacción (from_package) y su nacimiento
+
+
+class _RoundTrip(_Gate):
+    def setUp(self):
+        super().setUp()
+        selfprotect._gate_seen.clear()
+        selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
+        self.addCleanup(selfprotect._gate_seen.clear)
+        self.prog = ["a" * 64, "0.1.2"]
+        for p in (mock.patch.object(selfprotect, "_program_id", lambda: list(self.prog)),
+                  mock.patch.object(selfprotect, "shutting_down", lambda *a, **k: False)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.alive = True        # el dpkg de la transacción sigue
+
+    def stat(self, pid):
+        return (1, BORN) if pid == MANAGER and self.alive else None
+
+    def sweep(self):
+        return selfprotect.gate_restart_findings(self.ask({"op": "status"}))
+
+    def go_down(self, permit=True, leave=True, package_branch=False):
+        """0.1.2 instalada y vigilada; la bajada a 0.1.1.1: el permiso, su comprobación desde el prerm (un hijo de dpkg) y
+        el SIGTERM que el gate decide."""
+        self.start()
+        self.sweep()                                   # el guardián lo conoce (la primera vez: qué cuentas tomó)
+        self.assertEqual(self.sweep(), [])
+        if permit:
+            self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez",
+                                           "until": time.time() + 600, "used_at": None, "gate": True}
+        decided = None
+        with self.from_package(), mock.patch.object(selfprotect, "_stat", self.stat):
+            if permit:
+                self.assertTrue(self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})["permit"])
+            if leave:
+                self.k.package_stop_until = time.monotonic() + 60 if package_branch else 0.0
+                with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": package_branch):
+                    decided = selfprotect.GateStopPolicy(self.k, {"protect": {"enabled": True}}).decide()
+        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            self.k.close()
+        return decided
+
+    def come_back(self, change=None):
+        """Lo que hizo la otra versión con las cuentas (`change`), y de vuelta a 0.1.2: el guardián y el gate, nuevos."""
+        before = self.k.started
+        if change:
+            self.by_hand(change)
+        selfprotect._gate_seen.update(started=None, accounts=None)       # el guardián se reinició con el paquete
+        self.start()
+        self.k.started = before + 5
+        return self.sweep()
+
+    def said(self, *actions):
+        return [e["action"] for e in self.k.events if e["action"] in actions]
+
+
+def _carla_from_0111(d):
+    """La 0.1.1.1 dio de alta a carla (con sus órdenes de entonces: lo que el gate de 0.1.2 no vio)."""
+    d["accounts"]["carla"] = {**d["accounts"]["luis"], "name": "carla"}
+
+
+class TheGateLeavesForThePermitAndSaysSo(_RoundTrip):
+    def test_it_seals_that_it_left_for_that_permit(self):
+        self.assertEqual(self.go_down(), "permit")
+        left = (self.k._reseal or {}).get("left")
+        self.assertEqual((left["what"], left["to"]), ("downgrade", "0.1.1.1"))
+        self.k = selfprotect.Keeper(selfprotect.read_config_capped())      # sellado: lo lee el gate siguiente
+        self.assertIsInstance((self.k.sealed.get("reseal") or {}).get("left"), dict)
+
+    def test_also_when_the_guardian_had_already_let_the_package_through(self):
+        self.assertEqual(self.go_down(package_branch=True), "package")
+        self.assertIsInstance((self.k._reseal or {}).get("left"), dict)
+
+    def test_without_a_live_transaction_it_does_not_leave_nor_mark(self):
+        self.start()
+        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez",
+                                       "until": time.time() + 600, "used_at": None, "gate": True}
+        with self.from_package(), mock.patch.object(selfprotect, "_stat", self.stat):
+            self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
+            self.alive = False                                                 # ese dpkg ya acabó
+            with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": False):
+                self.assertIsNone(selfprotect.GateStopPolicy(self.k, {"protect": {"enabled": True}}).decide())
+        self.assertNotIn("left", self.k._reseal or {})
+
+
+class TheReturn(_RoundTrip):
+    def test_the_same_program_after_the_round_trip_is_not_the_unused_permit(self):
+        self.go_down()
+        self.come_back()
+        self.assertEqual(self.said("self_reseal_unused"), [])
+        self.assertTrue(self.k.sealed.get("reseal"))
+
+    def test_other_accounts_after_the_authorized_downgrade_are_info_with_their_names(self):
+        self.go_down()
+        f = self.come_back(_carla_from_0111)
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("info", "self_accounts")])
+        self.assertIn("carla", f[0]["detail"])
+        self.assertNotIn("mperez", f[0]["detail"])
+        self.assertFalse(selfprotect._gate_seen.get("tainted"))
+        self.assertTrue(selfprotect.gate_trusted(self.ask({"op": "status"})))
+        self.assertEqual(self.sweep(), [])                                     # una vez
+
+    def test_with_the_same_accounts_there_is_nothing_to_say(self):
+        self.go_down()
+        self.assertEqual(self.come_back(), [])
+        self.assertEqual(self.ask({"op": "status"})["resealed"]["changed"], [])
+
+    def test_with_the_guardian_still_running_it_is_info_too(self):
+        self.go_down()
+        before = self.k.started
+        self.by_hand(_carla_from_0111)
+        self.start()
+        self.k.started = before + 5
+        f = self.sweep()
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("info", "self_accounts")])
+        self.assertFalse(selfprotect._gate_seen.get("tainted"))
+
+    def test_an_aborted_downgrade_brings_back_the_gate_without_an_alarm(self):
+        self.go_down()
+        before = self.k.started
+        self.start()                                   # postinst abort-upgrade: el mismo gate vuelve
+        self.k.started = before + 5
+        f = self.sweep()
+        self.assertEqual([x["sev"] for x in f], ["info"])
+
+
+class WithoutThePermitNothingChanges(_RoundTrip):
+    def test_other_accounts_after_a_restart_stay_critical(self):
+        self.go_down(permit=False, leave=False)
+        self.assertEqual(self.come_back(_carla_from_0111), [])       # el gate no las toma: sigue con las suyas
+        self.assertNotIn("carla", (self.k.accts or {}).get("accounts") or {})
+        found = selfprotect.findings([e for e in self.k.events if e["action"] == "self_state_tampered"])
+        self.assertEqual([(x["sev"], x["kind"]) for x in found], [("crit", "self_tamper")])
+
+    def test_and_a_gate_that_took_them_without_a_permit_is_critical_for_the_guardian(self):
+        self.go_down(permit=False, leave=False)
+        self.by_hand(_carla_from_0111)
+        before = self.k.started
+        selfprotect._gate_seen.update(started=None, accounts=None)
+        os.unlink(config.state_dir() / __import__("arx.accounts", fromlist=["x"]).GATE_STATE)   # sin estado: las toma
+        self.start()
+        self.k.started = before + 5
+        f = self.sweep()
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
+
+    def test_a_used_permit_without_the_gate_leaving_for_it_compares_with_what_was_sealed(self):
+        self.go_down(leave=False)
+        self.come_back()
+        self.assertEqual(self.said("self_reseal_unused"), ["self_reseal_unused"])
+        self.assertFalse(self.k.sealed.get("reseal"))
+
+    def test_a_status_that_says_resealed_without_left_is_not_a_permitted_return(self):
+        st = {"started": 1.0, "accounts": "x", "resealed": {"what": "downgrade", "left": False, "changed": []}}
+        self.assertFalse(selfprotect._permitted_return(st))
+        st["resealed"] = {"what": "upgrade", "left": True}
+        self.assertFalse(selfprotect._permitted_return(st))
+
+
+# La unidad del gate de 0.1.1.1 (la que su refresh-maintenance escribió y selló en la bajada), con el ExecStart del lab
+GATE_UNIT_0111 = os.path.join(HERE, "data", "arx-gate-0.1.1.1.service")
+EXEC = "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz"
+
+
+class TheGateUnitOfThisVersionBeforeItsGateStarts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        d = Path(self.tmp)
+        self.paths = {"unit": d / "arx.service", "gate": d / "arx-gate.service"}
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": str(d / "s")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.makedirs(d / "s")
+        for p in (mock.patch.object(service, "UNIT_PATH", str(self.paths["unit"])),
+                  mock.patch.object(gate, "UNIT_PATH", str(self.paths["gate"]))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.paths["unit"].write_text(service.unit_text(EXEC, True))
+        self.paths["gate"].write_text(Path(GATE_UNIT_0111).read_text())
+
+    def seal(self):
+        return {str(self.paths["unit"]): service._sha(str(self.paths["unit"])),
+                str(self.paths["gate"]): service._sha(str(self.paths["gate"]))}
+
+    def test_the_fixture_is_the_unit_of_0111(self):
+        text = Path(GATE_UNIT_0111).read_text()
+        self.assertIn("MemoryMax=256M", text)
+        self.assertIn("TasksMax=16", text)
+        self.assertIn(f"ExecStart={EXEC} gate", text)
+
+    def test_the_unit_that_0111_sealed_is_rewritten_with_the_limits_of_this_version(self):
+        sealed = self.seal()
+        done = service._refresh_own_units(sealed)
+        self.assertIn(str(self.paths["gate"]), done)
+        text = self.paths["gate"].read_text()
+        self.assertEqual(text, gate.unit_text(EXEC))
+        self.assertIn(f"MemoryMax={gate.GATE_MEMORY_MAX_TEXT}", text)
+        self.assertIn(f"TasksMax={gate.GATE_TASKS_MAX}", text)
+        self.assertEqual(sealed[str(self.paths["gate"])], hashlib.sha256(text.encode()).hexdigest())
+
+    def test_and_before_the_gate_starts(self):
+        """refresh-maintenance: la unidad nueva, escrita; después el daemon-reload y solo entonces el arranque."""
+        order = []
+        real = service._refresh_own_units
+
+        def refresh(sealed):
+            out = real(sealed)
+            order.append(("units", self.paths["gate"].read_text() == gate.unit_text(EXEC)))
+            return out
+
+        def run(argv, **kw):
+            order.append(tuple(argv[1:]))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        config.write_json(config.state_dir() / "self.json", self.seal())
+        from arx.modules import dnsearly
+        with mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "_refresh_auto_timer", lambda: None), \
+                mock.patch.object(service, "MAINTENANCE_SLICE_PATH", os.path.join(self.tmp, "arx-maintenance.slice")), \
+                mock.patch.object(service, "_persist_audit_rules", lambda: None), \
+                mock.patch.object(service, "_refresh_own_units", refresh), \
+                mock.patch.object(dnsearly, "UNIT_PATH", os.path.join(self.tmp, "arx-dnsearly.service")), \
+                mock.patch.object(service, "_install_dnsearly", lambda e: None), \
+                mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
+                mock.patch.object(service.runcmd, "run", run):
+            self.assertEqual(service.refresh_maintenance(), 0)
+        self.assertEqual(order[0], ("units", True))
+        self.assertLess(order.index(("daemon-reload",)), order.index(("start", "arx-gate")))
+
+
+if __name__ == "__main__":
+    unittest.main()

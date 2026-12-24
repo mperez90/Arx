@@ -1,0 +1,228 @@
+"""0.1.2 · bajada (B1): los scripts del paquete en una bajada autorizada a una versión anterior.
+
+El preinst de una versión anterior no sabe parar una unidad que niega la parada a mano (RefuseManualStop, el drop-in de
+la autoprotección). Lo hace el prerm de la instalada («upgrade <anterior>»; en el .rpm, su %triggerprein): con el
+permiso de esa versión ya comprobado, el gate se va (lo decide él) y solo entonces se quitan sus drop-ins y el del vigía
+del DNS, se relee systemd y se para el vigía. Sin permiso, o si el gate no se va, nada se toca y la transacción falla
+antes de desempaquetar. Cortado a mitad, lo termina el postrm de la que se va, o el postinst abort-upgrade devuelve el
+gate. Y el gate solo se va con el permiso usado por ESA transacción, viva.
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import types  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
+
+from test_0112_preinst import _Scripts, deb_script, read  # noqa: E402
+
+DPKG = r"""#!/bin/sh
+[ "$1" = --compare-versions ] || exit 1
+exec "$REAL_PY" -c '
+import re, sys
+def k(v):
+    m = re.match(r"(\d+(?:\.\d+)*)(?:~?(rc|a|b)(\d+))?", v)
+    n = tuple(int(x) for x in m.group(1).split(".")) + (0,) * 6
+    return n[:6] + (({"a": 0, "b": 1, "rc": 2}[m.group(2)], int(m.group(3))) if m.group(2) else (3, 0))
+a, op, b = sys.argv[1:4]
+r = {"gt": k(a) > k(b), "lt": k(a) < k(b), "ge": k(a) >= k(b), "le": k(a) <= k(b), "eq": k(a) == k(b)}[op]
+sys.exit(0 if r else 1)' "$2" "$3" "$4"
+"""
+ARX = r"""#!/bin/sh
+echo "arx $*" >> "$FAKE/calls"
+case "$*" in
+  "authorize-upgrade --help") cat "$FAKE/arx.help" 2>/dev/null; exit 0 ;;
+  "authorize-upgrade --check stop") exit "$(cat "$FAKE/verdict.rc" 2>/dev/null || echo 0)" ;;
+  "authorize-upgrade --check upgrade"*) cat "$FAKE/arx.check.out" 2>/dev/null
+    exit "$(cat "$FAKE/arx.check.rc" 2>/dev/null || echo 0)" ;;
+esac
+exit 0
+"""
+
+
+def rpm_trigger() -> str:
+    build = read("packaging/build-rpm.sh")
+    spec = build.split('cat > "$TOP/SPECS/arx.spec" <<EOF\n', 1)[1].split("\nEOF\n", 1)[0]
+    env = {"PATH": "/usr/bin:/bin", "VERSION": "0.1.3", "RPMVER": "0.1.3", "RELEASE": "1", "TOP": "/x",
+           "GATE_RESCUE_B64": "eA=="}
+    spec = subprocess.run(["bash", "-c", "cat <<EOF\n" + spec + "\nEOF\n"], env=env, capture_output=True, text=True,
+                          check=True).stdout
+    from _pkg_scripts import inline
+    spec = inline(spec)
+    head = "\n%triggerprein -- arx < %{version}-%{release}\n"
+    assert spec.count(head) == 1
+    return "#!/bin/sh\n" + spec.split(head, 1)[1].split("\n%postun\n", 1)[0] + "\n"
+
+
+class _Down(_Scripts):
+    DPKG = DPKG
+    ARX = ARX
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.d, "etc/systemd/system/arx-dnsearly.service.d"))
+        open(os.path.join(self.d, "etc/systemd/system/arx-dnsearly.service"), "w").close()
+        self.ddropin = os.path.join(self.d, "etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf")
+        with open(self.ddropin, "w") as f:
+            f.write("[Unit]\nRefuseManualStop=yes\n")
+        self.put("arx-dnsearly.service.state", "active")
+
+    def gone(self, path):
+        return not os.path.exists(path)
+
+
+class TheDebDowngrade(_Down):
+    def test_with_the_permit_the_gate_leaves_and_then_its_dropins_go(self):
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state("arx-gate.service"), "inactive")
+        self.assertEqual(self.state("arx-dnsearly.service"), "inactive")
+        self.assertTrue(self.gone(self.gdropin) and self.gone(self.ddropin))
+        self.assertTrue(os.path.exists(self.dropin))           # el del guardián lo quita el preinst de la anterior
+        self.assertEqual(self.state("arx.service"), "active")
+        gate_at = calls.index("conflict-stop arx-gate.service")
+        self.assertIn("daemon-reload", calls[gate_at:])        # el drop-in sale con el gate ya fuera
+
+    def test_without_the_permit_nothing_is_touched(self):
+        self.put("arx.check.rc", "3")
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
+        self.assertNotIn("conflict-stop arx-gate.service", calls)
+
+    def test_a_gate_that_does_not_leave_keeps_everything_and_the_transaction_fails(self):
+        self.put("arx-gate.service.refuse", "1")
+        self.alive_in_cgroup("arx-gate.service")             # niega el SIGTERM y sigue en su cgroup
+        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("gate did not leave", r.stderr)
+        self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
+        self.assertEqual(self.state("arx-dnsearly.service"), "active")
+
+    def test_an_upgrade_does_not_stop_the_gate_here(self):
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertTrue(os.path.exists(self.gdropin))
+        self.assertNotIn("arx authorize-upgrade --check upgrade --to 0.1.4", calls)
+
+    def test_a_dns_watch_that_does_not_stop_fails_the_transaction(self):
+        self.put("arx-dnsearly.service.refuse", "1")
+        self.alive_in_cgroup("arx-dnsearly.service")
+        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("DNS watch did not stop", r.stderr)
+
+
+class CutHalfway(_Down):
+    """El prerm cortado en cada paso: lo que queda lo terminan el postrm de la versión que se va (con «upgrade
+    <anterior>», tras desempaquetar) o, si dpkg aborta, el postinst abort-upgrade de la instalada."""
+
+    def gate_left(self):
+        self.put("arx-gate.service.state", "inactive")
+
+    def test_cut_after_the_gate_left_the_postrm_finishes(self):
+        self.gate_left()
+        r, calls = self.run_script(deb_script("postrm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.gone(self.gdropin) and self.gone(self.ddropin))
+        self.assertEqual(self.state("arx-dnsearly.service"), "inactive")
+        self.assertIn("daemon-reload", calls)
+
+    def test_cut_after_the_dropins_went_the_postrm_stops_the_dns_watch(self):
+        self.gate_left()
+        os.unlink(self.gdropin)
+        os.unlink(self.ddropin)
+        r, _calls = self.run_script(deb_script("postrm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state("arx-dnsearly.service"), "inactive")
+
+    def test_the_postrm_touches_nothing_while_the_gate_lives(self):
+        r, _calls = self.run_script(deb_script("postrm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
+
+    def test_the_postrm_of_an_upgrade_touches_nothing(self):
+        self.gate_left()
+        r, _calls = self.run_script(deb_script("postrm"), "upgrade", "0.1.4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
+
+    def test_an_aborted_downgrade_brings_the_gate_back(self):
+        self.gate_left()
+        r, calls = self.run_script(deb_script("postinst"), "abort-upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertIn("arx service refresh-maintenance", calls)   # repone lo que faltara de la autoprotección
+
+
+class TheRpmDowngrade(_Down):
+    def test_the_trigger_runs_the_same_ordered_exit(self):
+        self.put("arx.check.out", "0.1.1.1-1")
+        r, calls = self.run_script(rpm_trigger())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("arx authorize-upgrade --check upgrade", calls)
+        self.assertEqual(self.state("arx-gate.service"), "inactive")
+        self.assertTrue(self.gone(self.gdropin) and self.gone(self.ddropin))
+
+    def test_without_the_permit_the_trigger_refuses(self):
+        self.put("arx.check.rc", "3")
+        r, _calls = self.run_script(rpm_trigger())
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertTrue(os.path.exists(self.gdropin))
+
+
+class TheGateLeavesOnlyForTheTransactionThatUsedThePermit(unittest.TestCase):
+    def policy(self, permits):
+        from arx.modules import selfprotect
+        p = selfprotect.GateStopPolicy.__new__(selfprotect.GateStopPolicy)
+        p.keeper = types.SimpleNamespace(permits=permits)
+        return p
+
+    def permit(self, used=True, via_pid=4242, born=777, until=None):
+        import time
+        p = {"what": "downgrade", "to": "0.1.1.1", "until": until or time.time() + 600}
+        if used:
+            p.update(used_at=time.time(), used_by={"via": "/usr/bin/dpkg", "via_pid": via_pid, "via_born": born})
+        return p
+
+    def test_used_by_a_live_transaction(self):
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 777) if pid == 4242 else None):
+            self.assertTrue(self.policy({"downgrade": self.permit()})._permitted_transaction())
+
+    def test_not_used_or_expired_or_another_process(self):
+        import time
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 777) if pid == 4242 else (1, 9)):
+            self.assertFalse(self.policy({"downgrade": self.permit(used=False)})._permitted_transaction())
+            self.assertFalse(self.policy({"downgrade": self.permit(until=time.time() - 1)})._permitted_transaction())
+            self.assertFalse(self.policy({"downgrade": self.permit(via_pid=5555)})._permitted_transaction())
+            self.assertFalse(self.policy({"downgrade": self.permit(born=None)})._permitted_transaction())
+        with mock.patch.object(selfprotect, "_stat", lambda pid: None):       # la transacción ya acabó
+            self.assertFalse(self.policy({"downgrade": self.permit()})._permitted_transaction())
+
+    def test_the_used_permit_notes_its_transaction(self):
+        from arx.modules import selfprotect, upgrade_permit
+        k = types.SimpleNamespace(_event=lambda *a, **kw: None)
+        p = {"what": "downgrade", "to": "0.1.1.1", "by": "ana"}
+        reply = {}
+        with mock.patch.object(upgrade_permit, "asking_manager", lambda pid: ("/usr/bin/dpkg", 4242)), \
+                mock.patch.object(selfprotect, "is_service", lambda pid: False), \
+                mock.patch.object(selfprotect, "_comm", lambda pid: "arx"), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 777)):
+            self.assertTrue(selfprotect.Keeper._permit_counts(k, p, 99, reply))
+        self.assertEqual((p["used_by"]["via_pid"], p["used_by"]["via_born"]), (4242, 777))
+
+
+if __name__ == "__main__":
+    unittest.main()

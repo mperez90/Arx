@@ -256,6 +256,24 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
             print(why, file=sys.stderr)
             return 3
         return 0
+    if args.check == "upgrade" and not args.to and not getattr(args, "file", None):
+        # B1: el %triggerprein del .rpm no sabe qué versión se instala: la del paquete que tiene abierto el gestor de
+        # paquetes (leída del paquete, no de su nombre). Cada una se comprueba como siempre; se imprimen en la salida.
+        # Sin poder leerla, como hasta ahora: con cuentas, negado
+        import sys
+        try:
+            found = up.transaction_packages(strict=True)
+        except ValueError:
+            found = []
+        for path, v in found:
+            ok, msg = up.check("upgrade", v, background=True, path=path)
+            if msg:
+                print(msg, file=sys.stderr)
+            if not ok:
+                return 3
+        if found:
+            print(" ".join(v for _p, v in found))
+            return 0
     if args.check:
         import sys
         ok, msg = up.check(args.check, args.to, background=True,   # S-H3: decide antes de avisar

@@ -692,7 +692,7 @@ class TheSharedHelpers(unittest.TestCase):
         self.assertNotIn("`", helpers)
         self.assertEqual(deb_script("preinst").count("arx_unit_gone() {"), 1)
         self.assertEqual(rpm_scriptlet("pre", "post").count("arx_unit_gone() {"), 1)
-        self.assertEqual(read("packaging/build-rpm.sh").count("@ARX_PKG_STOP@\n"), 2)
+        self.assertEqual(read("packaging/build-rpm.sh").count("@ARX_PKG_STOP@\n"), 3)   # %pre, %preun y %triggerprein (B1)
 
     def test_no_script_trusts_the_exit_code_of_a_stop(self):
         for text in (deb_script("preinst"), deb_script("prerm"), rpm_scriptlet("pre", "post"),
