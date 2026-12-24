@@ -134,6 +134,100 @@ class C1_3TheBinariesOfTheMinerCheck(unittest.TestCase):
             self.assertIs(sensors._verified_exe(self.f.name), False)
 
 
+class C1_1HalfAnswered(unittest.TestCase):
+    def test_a_file_whose_digest_could_not_be_read_is_asked_again(self):
+        """El gestor contesta, pero el resumen de uno no se pudo leer: lo probado vale ahora y se vuelve a preguntar."""
+        intact = iter([True, OSError("md5sums"), True, True])
+
+        def check(path, pkg):
+            got = next(intact)
+            if isinstance(got, Exception):
+                raise got
+            return got
+        with mock.patch.object(kshield, "_verified_memo", memo.Memo(ttl=3600, retry=0.0)), \
+                mock.patch.object(pkgdb, "backend", return_value="dpkg"), \
+                mock.patch.object(pkgdb, "generation", return_value="g1"), \
+                mock.patch.object(kshield, "_dpkg_owners", return_value={"/usr/bin/a": "a", "/usr/bin/b": "b"}), \
+                mock.patch.object(kshield, "_sig", return_value=(1,)), \
+                mock.patch.object(provenance, "_intact_uncached", side_effect=check):
+            self.assertEqual(kshield.verified_files(["/usr/bin/a", "/usr/bin/b"]), frozenset({"/usr/bin/a"}))
+            self.assertEqual(kshield.verified_files(["/usr/bin/a", "/usr/bin/b"]),
+                             frozenset({"/usr/bin/a", "/usr/bin/b"}))
+
+
+class C1_2ThePrivilegeOfAnAccount(unittest.TestCase):
+    def setUp(self):
+        from arx.modules import intrusion
+        self.i = intrusion
+        intrusion._priv_cache.forget()
+        self.addCleanup(intrusion._priv_cache.forget)
+
+    def test_an_unanswered_sudo_counts_as_admin_and_is_asked_again(self):
+        from types import SimpleNamespace
+
+        from arx.modules import response
+        unsure = admins.Census({"ana"})
+        unsure.unsure = frozenset({"ana"})
+        answers = iter([unsure, admins.Census(set())])
+        with mock.patch.object(self.i.pwd, "getpwnam", lambda u: SimpleNamespace(pw_uid=1001, pw_shell="/bin/bash")), \
+                mock.patch.object(response, "_admin_accounts", side_effect=lambda: next(answers)), \
+                mock.patch.object(self.i._priv_cache, "retry", 0.0):
+            self.assertEqual(self.i.privilege("ana"), "admin")          # sin saberlo, se exige más
+            self.assertEqual(self.i.privilege("ana"), "user")           # y no se recordó: ya contestó
+
+    def test_what_was_known_is_kept(self):
+        from types import SimpleNamespace
+
+        from arx.modules import response
+        asked = []
+        with mock.patch.object(self.i.pwd, "getpwnam", lambda u: SimpleNamespace(pw_uid=1001, pw_shell="/bin/bash")), \
+                mock.patch.object(response, "_admin_accounts", side_effect=lambda: asked.append(1) or admins.Census()):
+            self.assertEqual(self.i.privilege("ana"), "user")
+            self.assertEqual(self.i.privilege("ana"), "user")
+        self.assertEqual(len(asked), 1)
+
+
+class C1_3AnUnknownBinaryIsNotAMiner(unittest.TestCase):
+    """Sin poder saber si un binario es de un paquete (None), ni la línea de órdenes ni la CPU lo dan por minero."""
+
+    def setUp(self):
+        import shutil
+
+        from arx.modules import execwatch, response
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for d in (sensors._cpu_seen, sensors._pid_key, sensors._cg_cpu):
+            d.clear()
+        for target, name, value in ((sensors, "_verified_exe", lambda exe, now=None: None),
+                                    (sensors, "_proc_cgroup", lambda pid: ""),
+                                    (response, "_is_own_process", lambda pid: False),
+                                    (response, "shared_exe", lambda exe: False),
+                                    (execwatch, "_stat", lambda pid: None),
+                                    (sensors.os, "sysconf", lambda name: 100)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def proc(self, pid, exe, cmd, ticks):
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        fields = ["S", "1"] + ["0"] * 48
+        fields[11], fields[12], fields[19] = str(ticks), "0", "500"
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{pid} (x) " + " ".join(fields))
+        with open(os.path.join(d, "cmdline"), "wb") as f:
+            f.write(cmd.replace(" ", "\0").encode())
+        if not os.path.lexists(os.path.join(d, "exe")):
+            os.symlink(exe, os.path.join(d, "exe"))
+
+    def test_neither_by_its_words_nor_by_its_cpu(self):
+        ev = []
+        for i in range(5):
+            self.proc(300, "/opt/app/worker", "/opt/app/worker --stats nicehash", int(i * 30 * 100 * 0.9))
+            ev = sensors.detect_miners(now=i * 30.0, proc_root=self.root)
+        self.assertEqual(ev, [])
+
+
 class TheUnitFilesAreReadAgainIfOneCouldNotBe(unittest.TestCase):
     def setUp(self):
         from arx.modules import selfprotect

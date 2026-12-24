@@ -290,11 +290,14 @@ def _leaves_no_admin(user: str) -> bool:
     Una defensa que te deja fuera de tu propio servidor es peor que ninguna: pase lo que pase,
     siempre queda otra puerta. Sin poder comprobarlo, se asume que no queda.
     """
-    census = _admin_census()
-    if census is None:
-        return True
-    sure, unsure = census
-    return user in (sure | unsure) and not any(_can_log_in(a) for a in sure - {user})   # solo cuentan las sabidas
+    try:
+        admins_now = _admin_accounts()
+    except OSError:
+        return True                                   # sin saber quién administra: se asume que no queda nadie
+    unsure = set(getattr(admins_now, "unsure", ()) or ())
+    sure = set(admins_now) - unsure
+    # de respaldo solo cuenta una cuenta que se SABE que administra: una dudosa nunca deja bloquear a la última segura
+    return user in admins_now and not any(_can_log_in(a) for a in sure - {user})
 
 
 def _session_only_reason(user: str) -> str | None:
