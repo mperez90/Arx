@@ -977,22 +977,24 @@ class Watch:
         return why is None
 
     def _service(self, unit: str) -> Refused | None:
-        """None si esa unidad es el servicio de kdump de este servidor: cargada, con el fichero de su paquete o con uno de
-        /etc avalado (si aún no se sabe qué hay avalado, vale: se mira otra vez antes de reiniciarla). Si no, por qué."""
+        """None si esa unidad es el servicio de kdump de este servidor: cargada, con el fichero de un paquete de la
+        distribución (o aceptado) o con uno de /etc avalado. Si aún no se sabe qué hay avalado, vale: se mira otra vez
+        antes de reiniciarla. Si no, por qué."""
         from arx import sdbus
         got = sdbus.show(unit, ("LoadState", "FragmentPath"))
         if got is None:
             return Refused("late")
         try:
-            owners_of([str(got.get("FragmentPath") or "")])     # si el sistema de paquetes no contesta, no se sabe
+            pkgs = owners_of([str(got.get("FragmentPath") or "")])     # si el sistema de paquetes no contesta, no se sabe
             frag = self._fragment(got)
         except Refused as r:
             return r
         if not frag:
             return Refused("unit", unit)
-        if packaged([frag]).get(frag):
-            return None
         box = self.gate.kdump_box()
+        if packaged([frag]).get(frag):
+            bad = trust(ids_of(pkgs), box.get("pkgs") or {})[0] if box else []
+            return Refused("unsigned", " ".join(bad)) if bad else None
         if box is False:
             return Refused("state")
         return Refused("conf", frag) if box and unproven([frag]).get(frag) != (box.get("conf") or {}).get(frag) else None
