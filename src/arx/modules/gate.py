@@ -2659,7 +2659,7 @@ def open_limit_files() -> None:
     if _limit_files["files"] is not None:
         return
     rel = _own_cgroup_rel()
-    if not rel or not selfprotect.in_unit_cgroup("/" + rel, "arx-gate.service"):
+    if not rel or not selfprotect.in_unit_cgroup("/" + rel, "arx-gate.service", unsure=True):
         _limit_files["why"] = "not in its own unit's cgroup (cgroup v2)"
         return
     dirs = [rel]
@@ -2778,7 +2778,7 @@ class HeldSliceLimits:
         """Lo que pide recorrer /proc (si este proceso está en su unidad), una vez."""
         from arx.modules import selfprotect
         if self.in_unit is None:
-            self.in_unit = selfprotect.in_unit_cgroup(selfprotect._proc_cgroup(os.getpid()), "arx-gate.service")
+            self.in_unit = selfprotect.in_own_unit("arx-gate.service")
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -2802,7 +2802,7 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
         if not held.in_unit:
             return []
     else:
-        if not selfprotect.in_unit_cgroup(selfprotect._proc_cgroup(os.getpid()), "arx-gate.service"):
+        if not selfprotect.in_own_unit("arx-gate.service"):
             return []
         above = selfprotect.keep_slices()
     files = _limit_files["files"]
