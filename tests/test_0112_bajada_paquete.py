@@ -79,26 +79,57 @@ class _Down(_Scripts):
 
 
 class TheDebDowngrade(_Down):
-    def test_with_the_permit_the_gate_leaves_and_then_its_dropins_go(self):
+    MARK = "run/arx/package-upgrade-active"
+    REFUSED = "run/arx/downgrade-refused"
+
+    def test_with_the_permit_the_guardian_then_the_gate_leave_and_then_their_dropins_go(self):
         r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.state("arx-gate.service"), "inactive")
-        self.assertEqual(self.state("arx-dnsearly.service"), "inactive")
+        self.assertEqual([self.state(u) for u in ("arx.service", "arx-gate.service", "arx-dnsearly.service")],
+                         ["inactive"] * 3)
         self.assertTrue(self.gone(self.gdropin) and self.gone(self.ddropin))
-        self.assertTrue(os.path.exists(self.dropin))           # el del guardián lo quita el preinst de la anterior
-        self.assertEqual(self.state("arx.service"), "active")
+        self.assertTrue(os.path.exists(self.dropin))           # el del guardián no se quita nunca
+        self.assertTrue(self.exists(self.MARK))                # la versión anterior arranca su guardián (su postinst)
+        self.assertFalse(self.exists("run/arx/planned-stop") or self.exists(self.REFUSED))
+        guard_at = calls.index("conflict-stop arx.service")
         gate_at = calls.index("conflict-stop arx-gate.service")
+        self.assertLess(calls.index("arx authorize-upgrade --check stop"), guard_at)
+        self.assertLess(guard_at, gate_at)                     # el gate avala la parada del guardián: después
         self.assertIn("daemon-reload", calls[gate_at:])        # el drop-in sale con el gate ya fuera
 
     def test_without_the_permit_nothing_is_touched(self):
         self.put("arx.check.rc", "3")
         r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertEqual([self.state(u) for u in ("arx.service", "arx-gate.service")], ["active"] * 2)
         self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
         self.assertNotIn("conflict-stop arx-gate.service", calls)
+        self.assertNotIn("conflict-stop arx.service", calls)
 
-    def test_a_gate_that_does_not_leave_keeps_everything_and_the_transaction_fails(self):
+    def refused(self):
+        with open(os.path.join(self.d, self.REFUSED)) as f:
+            return f.read().split()
+
+    def test_a_guardian_that_would_refuse_is_not_asked_and_the_transaction_is_marked(self):
+        self.put("verdict.rc", "3")
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("guardian does not stop", r.stderr)
+        self.assertEqual([self.state(u) for u in ("arx.service", "arx-gate.service")], ["active"] * 2)
+        self.assertNotIn("conflict-stop arx.service", calls)
+        self.assertEqual(self.refused()[0], str(os.getpid()))  # el gestor de paquetes: quien lanzó el script
+
+    def test_a_guardian_that_does_not_stop_leaves_no_mark_to_start_it(self):
+        self.put("arx.service.refuse", "1")
+        self.alive_in_cgroup("arx.service")
+        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("guardian did not stop", r.stderr)
+        self.assertFalse(self.exists(self.MARK) or self.exists("run/arx/planned-stop"))
+        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertTrue(self.exists(self.REFUSED))
+
+    def test_a_gate_that_does_not_leave_keeps_its_dropins_and_the_transaction_is_refused(self):
         self.put("arx-gate.service.refuse", "1")
         self.alive_in_cgroup("arx-gate.service")             # niega el SIGTERM y sigue en su cgroup
         r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
@@ -106,11 +137,13 @@ class TheDebDowngrade(_Down):
         self.assertIn("gate did not leave", r.stderr)
         self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
         self.assertEqual(self.state("arx-dnsearly.service"), "active")
+        self.assertTrue(self.exists(self.MARK))              # el postrm abort-upgrade devuelve el guardián
+        self.assertTrue(self.exists(self.REFUSED))           # y el preinst de la anterior se niega (upgrade_permit)
 
-    def test_an_upgrade_does_not_stop_the_gate_here(self):
+    def test_an_upgrade_does_not_stop_anything_here(self):
         r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.4")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.state("arx-gate.service"), "active")
+        self.assertEqual([self.state(u) for u in ("arx.service", "arx-gate.service")], ["active"] * 2)
         self.assertTrue(os.path.exists(self.gdropin))
         self.assertNotIn("arx authorize-upgrade --check upgrade --to 0.1.4", calls)
 
@@ -120,6 +153,15 @@ class TheDebDowngrade(_Down):
         r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("DNS watch did not stop", r.stderr)
+        self.assertTrue(self.exists(self.REFUSED))
+
+    def test_a_stale_refusal_of_another_transaction_is_cleared(self):
+        os.makedirs(os.path.join(self.d, "run/arx"), exist_ok=True)
+        with open(os.path.join(self.d, self.REFUSED), "w") as f:
+            f.write("1 1\n")
+        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.exists(self.REFUSED))
 
 
 class CutHalfway(_Down):
@@ -170,8 +212,10 @@ class TheRpmDowngrade(_Down):
         r, calls = self.run_script(rpm_trigger())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("arx authorize-upgrade --check upgrade", calls)
-        self.assertEqual(self.state("arx-gate.service"), "inactive")
+        self.assertEqual([self.state(u) for u in ("arx.service", "arx-gate.service")], ["inactive"] * 2)
+        self.assertLess(calls.index("conflict-stop arx.service"), calls.index("conflict-stop arx-gate.service"))
         self.assertTrue(self.gone(self.gdropin) and self.gone(self.ddropin))
+        self.assertTrue(self.exists("run/arx/package-upgrade-active"))   # el %post de la anterior arranca su guardián
 
     def test_without_the_permit_the_trigger_refuses(self):
         self.put("arx.check.rc", "3")

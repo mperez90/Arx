@@ -249,7 +249,9 @@ def permitted(what: str, to: str | None = None, now: float | None = None, ask=No
     if ruled:       # 01-H3: donde el gate conoce cuentas, él dice si hay permiso (aunque en disco ya no haya cuentas)
         return p
     if accounts.gate_was_ruling() or accounts.governs_mark():
-        return None   # revisión S4: el gate mandaba y calla (lo pararon): sin él no hay permiso, se borre lo que se borre
+        # revisión S4: el gate mandaba y calla (lo pararon): sin él no hay permiso, se borre lo que se borre. B1: salvo
+        # el permiso con el que se fue, sellado por él, y solo para la transacción que lo usó
+        return left_permit(what, to, now)
     if not accounts.exist():
         return {}
     p = _file_permit(now)
@@ -258,6 +260,63 @@ def permitted(what: str, to: str | None = None, now: float | None = None, ask=No
     if what == "remove" or (to and p.get("to") and same_version(p["to"], to)):
         return p
     return None
+
+
+REFUSED_MARK = "/run/arx/downgrade-refused"   # B1: el prerm no consiguió apartar a Arx para esta transacción
+
+
+def _in_transaction(pid, root, born) -> bool:
+    """¿Es `pid` (o uno de sus padres) el proceso `root` nacido en `born`? (la transacción de un gestor de paquetes)"""
+    from arx.modules import selfprotect
+    if not (isinstance(root, int) and isinstance(born, int)) or root <= 1:
+        return False
+    st = selfprotect._stat(root)
+    if not st or st[1] != born:
+        return False
+    for _ in range(ASK_DEPTH):
+        if pid == root:
+            return True
+        st = selfprotect._stat(pid) if isinstance(pid, int) else None
+        if not st or st[0] <= 1:
+            return False
+        pid = st[0]
+    return False
+
+
+def left_permit(what: str, to: str | None, now: float) -> dict | None:
+    """B1: sin gate, el permiso con el que el gate se fue (lo selló al irse, GateStopPolicy._note_left), si es para
+    esto, sigue vigente, el gate de verdad no está y quien pregunta es de la misma transacción que lo usó (un hijo de su
+    gestor de paquetes): el preinst (o el %pre) de la versión anterior, que pregunta al Arx instalado después de que
+    su prerm apartara al gate. Para cualquier otro, nada (como siempre sin gate: negado)."""
+    from arx.modules import selfprotect
+    try:
+        verdict, body = selfprotect._state_at_start()
+        mark = body.get("reseal") if verdict in ("ok", "plain") else None
+        left = mark.get("left") if isinstance(mark, dict) else None
+        if not isinstance(left, dict) or left.get("what") != what or now >= float(left.get("until") or 0):
+            return None
+        if what == "downgrade" and not (to and left.get("to") and same_version(str(left["to"]), str(to))):
+            return None
+        via = left.get("via") if isinstance(left.get("via"), list) and len(left["via"]) == 2 else [None, None]
+        if not _in_transaction(os.getpid(), via[0], via[1]) or not selfprotect.gate_absent():
+            return None
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no hay permiso
+        return None
+    return {"what": what, "to": left.get("to"), "by": left.get("by"), "used_at": left.get("at"), "gate": True,
+            "left": True}
+
+
+def refused_here() -> bool:
+    """B1: ¿el prerm de esta misma transacción no consiguió apartar a Arx (el gate no se fue)? Entonces la versión
+    anterior no se instala (dpkg sigue tras un prerm que falla si el de la nueva acepta «failed-upgrade»: su preinst,
+    que pregunta aquí, es quien lo para)."""
+    try:
+        with open(REFUSED_MARK, encoding="ascii", errors="replace") as f:
+            parts = f.read(64).split()
+        root, born = int(parts[0]), int(parts[1])
+    except (OSError, ValueError, IndexError):
+        return False
+    return _in_transaction(os.getpid(), root, born)
 
 
 def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
@@ -353,6 +412,9 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
            unsigned: bool = False, ask=None) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
+    if what == "downgrade" and refused_here():
+        return False, tr("arx: Arx did not get out of the way for this downgrade (the reason is above): nothing was "
+                         "replaced")
     p = permitted(what, to, now, ask) if ask is not None else permitted(what, to, now)
     # el uso lo anota y lo avisa el gate, con quién preguntó. «counted»: esta pregunta es ese uso (la del paquete), y se
     # avisa además desde aquí, porque quitar Arx para al guardián enseguida y lo del gate podría no llegar a salir. La de

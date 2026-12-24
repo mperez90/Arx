@@ -10294,7 +10294,11 @@ class GateStopPolicy(StopPolicy):
             mark = getattr(k, "_reseal", None)
             if not isinstance(mark, dict) or isinstance(mark.get("left"), dict):
                 return
-            mark["left"] = {"what": p.get("what"), "to": p.get("to"), "at": time.time()}
+            by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
+            # lo que el Arx instalado necesita para el preinst de la versión anterior, ya sin gate (upgrade_permit):
+            # para qué, hasta cuándo, de quién y la transacción (su gestor de paquetes, por pid y nacimiento)
+            mark["left"] = {"what": p.get("what"), "to": p.get("to"), "at": time.time(), "until": p.get("until"),
+                            "by": p.get("by"), "via": [by.get("via_pid"), by.get("via_born")]}
             try:
                 k._persist_auth(now=True)
             except Exception as _err:  # noqa: BLE001 - sin sellarlo, a la vuelta se compara con lo sellado (como antes)

@@ -58,17 +58,47 @@ arx_stop_verdict() {
 
 # B1 (0.1.2): a downgrade to an older Arx, with the permit of an account for THAT version already checked (and used) by
 # the script that calls. The older version's own preinst cannot stop a unit that refuses a manual stop, so the
-# installed one does it, in order: the gate leaves (it decides: the permit used by this very transaction) and only with
-# it gone are the self-protection drop-ins of the gate and of the DNS watch removed, systemd reloaded and the DNS watch
-# stopped. The guardian's own drop-in is removed by the older version's preinst, as always. If the gate does not leave,
-# nothing else is touched and the transaction fails before anything is unpacked.
+# installed one does it, in order and as an upgrade does: first the guardian (while the gate is there to vouch for this
+# transaction; with the mark that has the older version start its own guardian), then the gate (it decides: the permit
+# used by this very transaction, and it seals that it left for it), and only with it gone are the self-protection
+# drop-ins of the gate and of the DNS watch removed, systemd reloaded and the DNS watch stopped. If something does not
+# leave, nothing else is touched and the transaction is refused: dpkg goes on after a failed prerm when the new
+# package's prerm accepts «failed-upgrade», so this transaction is also marked, and the installed Arx refuses the older
+# version's preinst (or pre) when it asks.
 arx_downgrade_dropins="/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"
+arx_refused_mark=/run/arx/downgrade-refused
+# arx_refuse_downgrade MESSAGE: say it and mark this transaction (its package manager, by pid and start time)
+arx_refuse_downgrade() {
+  echo "$1" >&2
+  arx_born=$(sed 's/^.*) //' "/proc/$PPID/stat" 2>/dev/null | cut -d' ' -f20) || arx_born=""
+  mkdir -p /run/arx
+  echo "$PPID $arx_born" > "$arx_refused_mark" 2>/dev/null || true
+  return 1
+}
 arx_leave_for_downgrade() {
+  rm -f "$arx_refused_mark"
+  arx_to_v=${1:-<version>}
+  if ! arx_unit_gone arx.service; then
+    arx_rc=0; arx_stop_verdict || arx_rc=$?
+    if [ "$arx_rc" = 3 ]; then
+      arx_refuse_downgrade "arx: Arx's guardian does not stop for the downgrade to $arx_to_v (the reason is above): nothing was replaced"
+      return 1
+    fi
+    mkdir -p /run/arx
+    : > /run/arx/package-upgrade-active
+    : > /run/arx/planned-stop
+    if ! arx_stop_unit arx.service; then
+      rm -f /run/arx/package-upgrade-active /run/arx/planned-stop
+      arx_refuse_downgrade "arx: Arx's guardian did not stop for the downgrade to $arx_to_v and keeps running: nothing was replaced"
+      return 1
+    fi
+    rm -f /run/arx/planned-stop
+  fi
   if ! arx_unit_gone arx-gate.service && ! arx_stop_unit arx-gate.service; then
-    echo "arx: Arx's gate did not leave for the downgrade to ${1:-the older version}: nothing was replaced. The permit for that version may have expired or was not used by this package manager:  sudo arx authorize-upgrade --to ${1:-<version>}" >&2
+    arx_refuse_downgrade "arx: Arx's gate did not leave for the downgrade to $arx_to_v: nothing was replaced. The permit for that version may have expired or was not used by this package manager:  sudo arx authorize-upgrade --to $arx_to_v"
     return 1
   fi
-  arx_finish_downgrade
+  arx_finish_downgrade || { arx_refuse_downgrade "arx: nothing was replaced"; return 1; }
 }
 # arx_finish_downgrade: what follows the gate leaving; idempotent, so the old postrm («upgrade <older>») finishes it when
 # the prerm was cut halfway. With the gate still running nothing is touched (its drop-in stays while it lives).

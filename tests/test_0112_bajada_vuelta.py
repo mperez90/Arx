@@ -191,6 +191,93 @@ class WithoutThePermitNothingChanges(_RoundTrip):
         self.assertFalse(selfprotect._permitted_return(st))
 
 
+class TheOlderVersionsPreinstAsksTheInstalledArx(_RoundTrip):
+    """dpkg: prerm de la instalada (aparta guardián y gate) → preinst de la anterior, que pregunta al Arx instalado por
+    el permiso. El gate ya no está: vale el permiso con el que se fue, para esa transacción y nadie más."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import upgrade_permit as up
+        self.up = up
+        self.absent = True
+        self.mark = os.path.join(self.tmp, "downgrade-refused")
+        for p in (mock.patch.object(up, "_say", lambda *a, **k: None),
+                  mock.patch.object(up, "_record", lambda *a, **k: None),
+                  mock.patch.object(up, "REFUSED_MARK", self.mark),
+                  mock.patch.object(selfprotect, "gate_absent", lambda: self.absent)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.me = os.getpid()
+        self.child = True       # quien pregunta es un hijo del dpkg de la transacción
+
+    def tree(self, pid):
+        if pid == self.me:
+            return (MANAGER if self.child else 4321, 5)
+        return self.stat(pid)
+
+    def ask_preinst(self, to="0.1.1.1"):
+        with mock.patch.object(selfprotect, "_stat", self.tree):
+            return self.up.check("upgrade", to, background=True)
+
+    def gone(self, **kw):
+        self.go_down(**kw)
+        self.k = None
+        __import__("arx.accounts", fromlist=["x"])._forget_gate()
+
+    def test_the_same_transaction_passes(self):
+        self.gone()
+        self.assertEqual(self.ask_preinst(), (True, ""))
+
+    def test_nobody_else(self):
+        self.gone()
+        self.child = False
+        self.assertFalse(self.ask_preinst()[0])
+
+    def test_not_after_the_transaction(self):
+        self.gone()
+        self.alive = False
+        self.assertFalse(self.ask_preinst()[0])
+
+    def test_not_for_another_version(self):
+        self.gone()
+        self.assertFalse(self.ask_preinst("0.1.1")[0])
+
+    def test_not_once_the_permit_expired_nor_for_something_else(self):
+        self.gone()
+        with mock.patch.object(selfprotect, "_stat", self.tree):
+            self.assertIsNotNone(self.up.left_permit("downgrade", "0.1.1.1", time.time()))
+            self.assertIsNone(self.up.left_permit("downgrade", "0.1.1.1", time.time() + 3600))
+            self.assertIsNone(self.up.left_permit("remove", None, time.time()))
+
+    def test_not_while_a_gate_runs(self):
+        self.gone()
+        self.absent = False
+        self.assertFalse(self.ask_preinst()[0])
+
+    def test_not_without_the_gate_having_left_for_it(self):
+        self.gone(leave=False)
+        self.assertFalse(self.ask_preinst()[0])
+
+    def test_not_with_the_state_forged(self):
+        self.gone()
+        path = config.state_dir() / __import__("arx.accounts", fromlist=["x"]).GATE_STATE
+        d = __import__("json").loads(path.read_text())
+        d["reseal"]["left"]["to"] = "0.1.1"
+        path.write_text(__import__("json").dumps(d))
+        self.assertFalse(self.ask_preinst("0.1.1")[0])
+
+    def test_the_prerm_that_could_not_get_arx_out_of_the_way_refuses_it_even_with_the_gate(self):
+        self.start()
+        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez",
+                                       "until": time.time() + 600, "used_at": None, "gate": True}
+        self.absent = False
+        self.assertTrue(self.ask_preinst()[0])                      # el gate vivo, con el permiso
+        Path(self.mark).write_text(f"{MANAGER} {BORN}\n")          # el prerm: el gate no se fue
+        self.assertFalse(self.ask_preinst()[0])
+        Path(self.mark).write_text(f"{MANAGER} 1\n")               # el de otra transacción no cuenta
+        self.assertTrue(self.ask_preinst()[0])
+
+
 # La unidad del gate de 0.1.1.1 (la que su refresh-maintenance escribió y selló en la bajada), con el ExecStart del lab
 GATE_UNIT_0111 = os.path.join(HERE, "data", "arx-gate-0.1.1.1.service")
 EXEC = "/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz"
