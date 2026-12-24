@@ -5605,6 +5605,10 @@ ES = {
         "Arx guarda ahora una huella de los secretos de destino de secrets.json ({entries}): desde aquí solo los cambia una cuenta de Arx (arx ai key set, arx setup, arx protect adopt)",
     "⚠ Arx's gate did not answer: {entry} in secrets.json is not used until it can check it":
         "⚠ el gate de Arx no contestó: {entry} de secrets.json no se usa hasta que pueda comprobarlo",
+    "Arx's strict loader does not accept secrets.json: Arx uses none of its destination secrets until it does":
+        "el cargador estricto de Arx no acepta secrets.json: Arx no usa ninguno de sus secretos de destino hasta que lo acepte",
+    "look at the file (a repeated key, a byte order mark), or, if what is there is yours:  sudo arx protect adopt":
+        "mira el fichero (una clave repetida, una marca BOM) o, si lo que hay es tuyo:  sudo arx protect adopt",
     'refused (drop-in)':
         'se niega (drop-in)',
     "unknown: systemd did not answer (the drop-in is written):  systemctl show arx -p RefuseManualStop":

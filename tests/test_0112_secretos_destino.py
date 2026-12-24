@@ -166,8 +166,155 @@ class TheOfficialOrderRenewsItsOwn(_Dest):
         from arx import accounts
         d = self.ask({"op": "diff", "grant": accounts._GATE["grant"]})
         self.assertEqual(d["dest"], ["ai.openai"])
-        self.assertTrue(self.ask({"op": "dest_wrote", "grant": accounts._GATE["grant"]})["ok"])
+        self.assertTrue(self.ask({"op": "dest_wrote", "grant": accounts._GATE["grant"],
+                                  "adopt": d["dest_seen"]})["ok"])
         self.assertTrue(self.check("ai.openai", OTHER)["match"])
+
+    def test_adopt_takes_only_what_it_showed(self):
+        from arx import accounts
+        self.start()
+        self.put(openai=OTHER)
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="protect adopt", creds=True))
+        d = self.ask({"op": "diff", "grant": accounts._GATE["grant"]})
+        sec = config.load_secrets()
+        sec["openai"] = "sk-otra-vez-" + "d" * 32
+        with open(config.secrets_path(), "w") as f:                  # otro lo cambia después de enseñarlo
+            json.dump(sec, f)
+        r = self.ask({"op": "dest_wrote", "grant": accounts._GATE["grant"], "adopt": d["dest_seen"]})
+        self.assertEqual((r["ok"], r.get("held")), (False, ["ai.openai"]))
+        self.assertTrue(self.check("ai.openai", OPENAI)["match"])
+
+
+class WhatIsTakenIsWhatTheCommandWrote(_Dest):
+    def test_not_what_the_disk_says_when_the_gate_reads_it(self):
+        """La huella sale de lo que la orden escribió y anunció (config.written_content), no del disco al atenderla:
+        un cambio en medio no entra con su pase, y el vigilante lo dice."""
+        self.start()
+        self.assertTrue(self.login("mperez", KEY, perm="configure", action="ai key set openai"))
+        mine, later = "sk-de-la-cuenta-nueva-" + "n" * 32, "sk-escrito-despues-" + "z" * 32
+        real = self.ask
+
+        def ask(req, *a, **k):
+            if req.get("op") == "dest_wrote":
+                path = config.secrets_path()
+                with open(path) as f:
+                    sec = json.load(f)
+                sec["openai"] = later
+                with open(path, "w") as f:
+                    json.dump(sec, f)
+            return real(req, *a, **k)
+        with mock.patch.object(selfprotect, "ask_gate", ask):
+            self.put(openai=mine)
+        self.assertTrue(self.check("ai.openai", mine)["match"])
+        self.assertFalse(self.check("ai.openai", later)["match"])
+        self.k._dest_watch()
+        self.assertIn("self_dest_unvouched", self.events())
+
+
+class WithTheGateStopped(_Dest):
+    def test_the_relay_is_asked_too(self):
+        self.assertIn("dest_check", selfprotect.RELAY_OPS)
+        asked = []
+        with mock.patch.object(selfprotect, "ask_relaying",
+                               lambda req, **k: asked.append(req["op"]) or {"ok": True, "match": True}):
+            self.assertEqual(notify.bot_token(), "123:abc")
+        self.assertEqual(asked, ["dest_check"])
+
+
+class StatesThatCannotBeBelieved(_Dest):
+    def test_none_is_taken_from_the_disk(self):
+        self.start()
+        self.k.auth.pop("dest_prints", None)
+        self.k._dest_strict = True                                    # rolled_back, key_lost…
+        self.k._dest_baseline()
+        self.assertEqual(self.k.auth["dest_prints"], {})
+
+    def test_without_prints_it_does_not_match(self):
+        self.start()
+        self.k.auth.pop("dest_prints", None)
+        self.k._dest_wait = False
+        with mock.patch.object(self.k, "_dest_baseline", lambda *a, **k: None):
+            self.assertFalse(self.check("ai.openai", OPENAI)["match"])
+
+    def test_an_unreadable_file_is_said_and_nothing_is_vouched(self):
+        self.start()
+        self.k.auth.pop("dest_prints", None)
+        with mock.patch.object(self.k, "_dest_now", lambda: None):    # el cargador estricto no lo acepta
+            self.k._dest_baseline()
+            self.assertEqual(self.k.auth["dest_prints"], {})
+            self.assertFalse(self.check("ai.openai", OPENAI)["match"])
+            self.k._dest_sig = None
+            self.k._dest_watch()
+            self.k._dest_sig = None
+            self.k._dest_watch()
+        said = [e for e in self.k.events if e["action"] in ("self_dest_taken", "self_dest_unvouched")
+                and e.get("unreadable")]
+        self.assertEqual(len(said), 2)                                 # al tomarlas, y el vigilante una vez
+        self.assertIn("secrets.json", selfprotect.findings(said[:1])[0]["detail"])
+
+
+class TheReaderAndTheMemory(_Dest):
+    def test_the_telegram_reader_uses_only_the_vouched_token(self):
+        from arx.modules import telegram
+        self.start()
+        cfg = {"notify": {"telegram_interactive": True, "telegram_chat_id": 5}}
+        self.assertTrue(telegram.enabled(cfg))
+        self.put(telegram_bot_token="999:otro")
+        with mock.patch("sys.stderr"):
+            self.assertFalse(telegram.enabled(cfg))
+
+    def test_after_adopt_it_is_used_soon(self):
+        from arx import accounts
+        self.start()
+        self.put(openai=OTHER)
+        with mock.patch("sys.stderr"), mock.patch.object(selfprotect._dest_memo, "retry", 0.0):
+            self.assertIsNone(config.get_api_key("openai"))
+            self.assertTrue(self.login("mperez", KEY, perm="configure", action="protect adopt", creds=True))
+            d = self.ask({"op": "diff", "grant": accounts._GATE["grant"]})
+            self.ask({"op": "dest_wrote", "grant": accounts._GATE["grant"], "adopt": d["dest_seen"]})
+            self.assertEqual(config.get_api_key("openai"), OTHER)
+
+
+from test_0112_cuentas_tpm_espera import _Waiting  # noqa: E402
+
+
+class WithTheTpmLate(_Waiting):
+    """El TPM no contesta al arrancar: las huellas quedan pendientes (ni se vacían ni se toma el disco) y vuelven al
+    comprobarse el estado."""
+
+    def setUp(self):
+        super().setUp()
+        unit = tempfile.NamedTemporaryFile(delete=False)
+        unit.close()
+        self.addCleanup(os.unlink, unit.name)
+        p = mock.patch.object(gate, "UNIT_PATH", unit.name)
+        p.start()
+        self.addCleanup(p.stop)
+        selfprotect._dest_memo.forget()
+        self.addCleanup(selfprotect._dest_memo.forget)
+        sec = config.load_secrets()
+        sec.update(openai=OPENAI)
+        config.save_secrets(sec)
+
+    def test_pending_then_back(self):
+        from arx import tpmseal as T
+        self.start()
+        self.k._dest_watch()
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        T._keys.clear()
+        self.net.down = True
+        self.start()
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        r = self.ask({"op": "dest_check", "entry": "ai.openai", "value": OPENAI})
+        self.assertEqual((r["ok"], r.get("why")), (False, "wait"))     # sin respuesta: vale lo que ya sabía el cliente
+        self.k._dest_watch()
+        self.assertNotIn("self_dest_unvouched", [e["action"] for e in self.k.events])
+        self.assertNotIn("dest_prints", self.k._auth_body())          # ni vaciadas ni tomadas del disco
+        self._back()
+        self.assertEqual(self.k.auth_seal, "ok")
+        self.assertTrue(self.ask({"op": "dest_check", "entry": "ai.openai", "value": OPENAI})["match"])
+        self.assertIn("ai.openai", self.k._auth_body()["dest_prints"])
 
 
 if __name__ == "__main__":

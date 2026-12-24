@@ -2143,8 +2143,11 @@ def _on_write(path) -> None:
     (config._write_observers). Las de cuentas no pasan por aquí: cada operación declara qué cuentas tocó."""
     if getattr(path, "name", "") == "secrets.json" and _GATE["seen"] and _GATE.get("grant") and not _GATE.get("quiet"):
         try:   # los secretos de destino que esta orden escribió: el gate renueva las huellas de los suyos
-            if path.parent == config.config_dir():
-                _ANNOUNCED["dest"] = _ask_gate({"op": "dest_wrote", "grant": _GATE["grant"]}, timeout=10.0)
+            if path.parent == config.config_dir() and (got := config.written_content(path)) is not None:
+                from arx.modules import selfprotect
+                # S3: lo que esta orden escribió (no lo que haya en el disco cuando el gate lo atienda)
+                _ANNOUNCED["dest"] = _ask_gate({"op": "dest_wrote", "grant": _GATE["grant"],
+                                                "content": selfprotect.dest_entries(got)}, timeout=10.0)
                 _tell_dest_held(_ANNOUNCED["dest"])
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass

@@ -225,7 +225,8 @@ REQUEST_SMALL = 16384      # lo que vale para cualquiera (revisión de gatefix, 
 # aparte. La cabecera (una línea de hasta REQUEST_SMALL) dice la operación, el pase y el tamaño; el gate comprueba el pase
 # y solo entonces pide el cuerpo. Un cuerpo cada vez (BODIES_MAX), de hasta BODY_MAX bytes y BODY_MIB de memoria una vez
 # leído (heavy_max la descuenta del MemoryMax de la unidad).
-BODY_OPS = ("base", "wrote", "sign_beat", "sign_node", "lc_seal", "lc_check")   # 0.1.2 (gatesign): lo que firma el gate
+BODY_OPS = ("base", "wrote", "sign_beat", "sign_node", "lc_seal", "lc_check",   # 0.1.2 (gatesign): lo que firma el gate
+            "dest_wrote")   # lo que escribió una orden en secrets.json (sus secretos de destino)
 BODY_MAX = 16 << 20
 BODY_MIB = 64
 BODIES_MAX = 1
@@ -1164,12 +1165,18 @@ def dest_secret_ok(entry: str, value) -> bool:
         return False                       # el propio gate no usa estos secretos (ni se pregunta a sí mismo)
 
     def ask():
-        r = ask_gate({"op": "dest_check", "entry": entry, "value": value}, timeout=DEST_ASK_S)
+        # S2: también al relevo de una actualización (el gate parado): sus avisos no se quedan sin canal
+        r = ask_relaying({"op": "dest_check", "entry": entry, "value": value}, timeout=DEST_ASK_S)
         if not isinstance(r, dict) or not r.get("ok"):
             return memo.UNKNOWN
-        return True if (r.get("none") or r.get("unknown")) else bool(r.get("match"))
+        if r.get("none") or r.get("unknown"):
+            return True
+        # S7: lo que no cuadra no se recuerda como respuesta: tras protect adopt vale al poco, no a los 5 min
+        return True if r.get("match") else memo.Partial(False)
     got = _dest_memo.get((entry, value), ask, None)
-    if got is not True and (entry, value, got) not in _dest_told:
+    if got is True:
+        _dest_told.difference_update({(entry, value, False), (entry, value, None)})   # si vuelve a no cuadrar, se dice
+    elif (entry, value, got) not in _dest_told:
         _dest_told.add((entry, value, got))
         print(tr("⚠ {entry} in secrets.json is not the one an Arx account set: Arx does not use it. If it was you:  "
                  "sudo arx protect adopt", entry=entry) if got is False else
@@ -7824,12 +7831,15 @@ class Keeper:
             self._take_unit_limits(d["unit_limits"])   # arx protect limits
         if not unverifiable and isinstance(d.get("first_counter"), int) and not isinstance(d["first_counter"], bool):
             self.auth["first_counter"] = d["first_counter"]   # alta12: lo que arx setup aún no dijo
-        if isinstance(d.get("dest_key"), str) and re.fullmatch(r"[0-9a-f]{64}", d["dest_key"]):
-            self.auth["dest_key"] = d["dest_key"]
-        if isinstance(d.get("dest_prints"), dict):
-            # los secretos de destino avalados: de un estado que no se comprueba, ninguno (lo acepta una cuenta)
-            self.auth["dest_prints"] = {} if unverifiable else \
-                {str(e): h for e, h in d["dest_prints"].items() if isinstance(h, str)}
+        # los secretos de destino avalados: de un estado que se comprueba, los suyos. Con el TPM sin contestar aún
+        # («unavailable»), pendientes: ni se vacían ni se toma el disco hasta comprobarlo (_recheck_auth). De un estado
+        # que no se puede creer, ninguno, y una llave nueva: los acepta una cuenta (protect adopt)
+        self._dest_wait = verdict == "unavailable"
+        self._dest_strict = unverifiable and verdict != "unavailable"
+        if not unverifiable:
+            self._take_dest(d)
+        elif self._dest_strict:
+            self.auth["dest_prints"] = {}
         # 0.1.2 (gatesign): que el gate tiene las llaves que firman, y sus públicas: solo endurece (los demás procesos no
         # vuelven a leerlas), así que vale también de un estado que no se puede comprobar
         if isinstance(d.get("keys"), dict) and d["keys"].get("held") is True:
@@ -8037,6 +8047,14 @@ class Keeper:
             (verdict == "rolled_back" and self._unsaved_trusted(mark) is None) or \
             (verdict == "key_lost" and not _reseal_prepared())
         self._unverified_why = "gone" if not raw and verdict in ("forged", "gone") else None
+        if getattr(self, "_dest_wait", False) and (verdict in NO_REFERENCE or verdict in ("forged", "rolled_back",
+                                                                                          "key_lost")):
+            # comprobado ahora y no se puede creer: ningún secreto de destino avalado, y una llave nueva
+            self._dest_wait = False
+            self._dest_strict = True
+            self.auth.pop("dest_key", None)
+            self.auth.pop("dest_prints", None)
+            self._dest_baseline(strict=True)
         if raw and verdict in ("forged", "rolled_back", "key_lost"):   # sin estado, ya dicho arriba
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
                   "by": None} if verdict != "key_lost" else \
@@ -8062,6 +8080,10 @@ class Keeper:
             # A1: lo del disco frente a lo sellado ya comprobado (las cuentas incluidas); después, los secretos de
             # esas cuentas frente a las huellas (U1: _totp_check y, abajo, _totp_settle)
             self._after_waiting(verdict, d, now)
+            if getattr(self, "_dest_wait", False):   # las huellas de los secretos de destino, comprobadas ahora
+                self._dest_wait = False
+                self._take_dest(d)
+                self._dest_sig = None
             if isinstance(d.get("totp_prints"), list):
                 # U1, comprobado ahora: las huellas (lo que se dejó sin tomar al arrancar se compara con ellas abajo)
                 self.auth["totp_prints"] = [p for p in d["totp_prints"] if isinstance(p, dict)][-2:]
@@ -9000,6 +9022,13 @@ class Keeper:
         self._event("self_accounts_adopted", peer=g.get("pid"), accounts=sorted(new.get("accounts") or {}), by=name)
         return {"ok": True, "adopted": True, "refused": []}
 
+    def _take_dest(self, d: dict) -> None:
+        """La llave y las huellas de los secretos de destino de un estado comprobado."""
+        if isinstance(d.get("dest_key"), str) and re.fullmatch(r"[0-9a-f]{64}", d["dest_key"]):
+            self.auth["dest_key"] = d["dest_key"]
+        if isinstance(d.get("dest_prints"), dict):
+            self.auth["dest_prints"] = {str(e): h for e, h in d["dest_prints"].items() if isinstance(h, str)}
+
     def _dest_key(self) -> bytes:
         k = self.auth.get("dest_key")
         if not (isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k)):
@@ -9020,14 +9049,19 @@ class Keeper:
         """Con las primeras cuentas, o la primera vez que este gate guarda huellas (una actualización): toma lo que hay
         y lo dice. Con el estado sin referencia (`strict`), nada: lo acepta una cuenta (protect adopt). Al arrancar
         (`persist` falso) se guarda en el primer repaso."""
-        if isinstance(self.auth.get("dest_prints"), dict) or not self.accts.get("accounts"):
+        if getattr(self, "_dest_wait", False) or isinstance(self.auth.get("dest_prints"), dict) or \
+                not self.accts.get("accounts"):
             return
+        strict = strict or getattr(self, "_dest_strict", False)
         now = {} if strict else self._dest_now()
-        if now is None:
-            return                                   # ilegible: se vuelve a intentar en el repaso siguiente
+        unreadable = now is None
+        if unreadable:
+            # S5: ilegible al tomarlas (el cargador estricto no lo acepta): nada avalado, y se dice
+            now, strict = {}, True
         self.auth["dest_prints"] = now
         self._dest_seen = None
-        event = {"at": time.time(), "action": "self_dest_taken", "entries": sorted(now)[:24], "strict": strict}
+        event = {"at": time.time(), "action": "self_dest_taken", "entries": sorted(now)[:24], "strict": strict,
+                 **({"unreadable": True} if unreadable else {})}
         if now or strict:
             if hasattr(self, "events"):
                 with self.lock:
@@ -9040,27 +9074,44 @@ class Keeper:
             self._dest_dirty = True
 
     def _dest_wrote(self, req: dict, pid) -> dict:
-        """Una orden con su pase escribió secrets.json: renueva las huellas de SUS entradas (lo que se quita, siempre);
-        lo demás que cambió se queda como estaba avalado, y se dice cuáles."""
+        """Una orden con su pase escribió secrets.json: renueva las huellas de SUS entradas con lo que ella escribió
+        («content»: {entrada: secreto}, de config.written_content; S3: nunca lo que haya en el disco al atenderla, que
+        otro pudo cambiar entretanto); lo que quitó, siempre. `adopt` ({entrada: huella o None}, de _diff): protect
+        adopt toma lo que enseñó, solo si el disco sigue siendo eso. Lo demás se queda como estaba avalado y se dice."""
         g = self._grant(req.get("grant"), pid)
         if not g or not g["full"] or g["perm"] not in ("configure", "maintain"):
             return {"ok": False, "why": "grant"}
-        now = self._dest_now()
-        if now is None:
-            return {"ok": False, "why": "unreadable"}
         prints = dict(self.auth.get("dest_prints") or {})
         held = []
-        for e in sorted(set(prints) | set(now)):
-            if prints.get(e) == now.get(e):
-                continue
-            if e not in now:
-                prints.pop(e, None)                  # quitar un destino nunca manda datos a nadie
-            elif dest_covered(g["op"], e):
-                prints[e] = now[e]
-            else:
-                held.append(e)
+        if isinstance(req.get("adopt"), dict):
+            now = self._dest_now()
+            if now is None:
+                return {"ok": False, "why": "unreadable"}
+            for e, h in req["adopt"].items():
+                if not dest_covered(g["op"], str(e)) or now.get(e) != h:
+                    held.append(str(e))              # otra cosa que lo enseñado: no se toma
+                elif h is None:
+                    prints.pop(e, None)
+                else:
+                    prints[e] = h
+        else:
+            content = req.get("content")
+            if not isinstance(content, dict):
+                return {"ok": False, "why": "content"}
+            key = self._dest_key()
+            sent = {str(e): dest_print(key, str(e), v) for e, v in content.items() if isinstance(v, str) and v}
+            for e in sorted(set(prints) | set(sent)):
+                if prints.get(e) == sent.get(e):
+                    continue
+                if e not in sent:
+                    prints.pop(e, None)              # quitar un destino nunca manda datos a nadie
+                elif dest_covered(g["op"], e):
+                    prints[e] = sent[e]
+                else:
+                    held.append(e)
         if prints != (self.auth.get("dest_prints") or {}):
             self.auth["dest_prints"] = prints
+            self._dest_sig = None                    # el vigilante compara el disco con esto en el repaso siguiente
             self._persist_auth()
         return {"ok": not held, **({"held": held[:24]} if held else {})}
 
@@ -9070,9 +9121,11 @@ class Keeper:
             return {"ok": False, "why": "root"}
         if not has_accounts:
             return {"ok": True, "none": True}
+        if getattr(self, "_dest_wait", False):
+            return {"ok": False, "why": "wait"}      # el estado aún sin comprobar: vale lo que el cliente ya sabía
         prints = self.auth.get("dest_prints")
         if not isinstance(prints, dict):
-            return {"ok": True, "unknown": True}
+            return {"ok": True, "match": False}       # S5: sin huellas tomadas (ilegible al tomarlas): no cuadra
         entry, value = str(req.get("entry") or ""), req.get("value")
         if not isinstance(value, str):
             return {"ok": False, "why": "value"}
@@ -9082,7 +9135,7 @@ class Keeper:
 
     def _dest_watch(self) -> None:
         """En cada repaso, si secrets.json cambió: lo que no cuadra con lo avalado se dice una vez por contenido."""
-        if not self.accts.get("accounts"):
+        if not self.accts.get("accounts") or getattr(self, "_dest_wait", False):
             return
         if not isinstance(self.auth.get("dest_prints"), dict):
             self._dest_baseline()
@@ -9095,7 +9148,11 @@ class Keeper:
         self._dest_sig = sig
         now = self._dest_now()
         if now is None:
+            if not getattr(self, "_dest_unreadable_told", False):   # S5: dicho, no callado
+                self._dest_unreadable_told = True
+                self._event("self_dest_unvouched", entries=["secrets.json"], unreadable=True)
             return
+        self._dest_unreadable_told = False
         prints = self.auth["dest_prints"]
         bad = sorted(e for e, h in now.items() if prints.get(e) != h)
         told = getattr(self, "_dest_seen", None) or set()
@@ -9133,7 +9190,8 @@ class Keeper:
             cur = _project_raw(key, raws[key])
             out[key] = cur if cur != self.files.get(key) and not _hardens_state(key, cur) else None
         now, prints = self._dest_now() or {}, self.auth.get("dest_prints") or {}
-        out["dest"] = sorted(e for e, h in now.items() if prints.get(e) != h)
+        out["dest"] = sorted(e for e in set(now) | set(prints) if prints.get(e) != now.get(e))
+        out["dest_seen"] = {e: now.get(e) for e in out["dest"]}   # S3: lo que se enseña, para adoptar solo eso
         return out
 
     def _confirm(self, op: str, req: dict, pid) -> dict:
@@ -10383,7 +10441,7 @@ _SIGN_OPS = frozenset(("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign
                        "lc_promote",
                        "lc_discard", "lc_anchor"))   # gatesign.OPS
 RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names",
-             "grant_check", "secrets_state")
+             "grant_check", "secrets_state", "dest_check")
 RELAY_SERVED = RELAY_OPS + ("relay_proof",)   # lo que atiende el socket del relevo (relay_proof: el reto, R2)
 
 
@@ -13116,6 +13174,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("kernel modules can be loaded from a session with your word until {t} UTC",
                                      t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
                         "fp_key": f"modules_unlocked|{int(float(e.get('at') or 0))}"})
+        elif a in ("self_dest_unvouched", "self_dest_taken") and e.get("unreadable"):
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's strict loader does not accept secrets.json: Arx uses none of its "
+                                     "destination secrets until it does"),
+                        "why": tr("look at the file (a repeated key, a byte order mark), or, if what is there is "
+                                  "yours:  sudo arx protect adopt"),
+                        "fp_key": f"self_tamper|dest_unreadable|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_dest_unvouched":   # un secreto de destino cambiado sin cuenta: no se usa
             entries = ", ".join(str(x) for x in (e.get("entries") or [])[:8])
             out.append({"sev": "high", "kind": "self_tamper",
@@ -13712,8 +13777,8 @@ def adopt_cmd(ask=None) -> int:
             r = accounts.announce(key, sha256=(d.get("sha256") or {}).get(key)) or {}
             if not r.get("ok"):
                 refused.append(key)
-    if d.get("dest"):                           # los secretos de destino que hay: con el mismo pase
-        r = ask_gate({"op": "dest_wrote", "grant": creds.gate.get("grant")}) or {}
+    if d.get("dest"):                           # los secretos de destino que se enseñaron: con el mismo pase
+        r = ask_gate({"op": "dest_wrote", "grant": creds.gate.get("grant"), "adopt": d.get("dest_seen") or {}}) or {}
         if not r.get("ok"):
             refused.append("secrets.json")
     if d.get("accounts") or d.get("doc"):
