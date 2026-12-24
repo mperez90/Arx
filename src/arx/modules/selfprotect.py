@@ -14682,7 +14682,8 @@ def _set_shape_why(path: str, who_ino: int | None = None) -> str | None:
     if ok:
         return why
     try:
-        why = bpflsm.set_shape_why(path)
+        with creating_bpf():      # carga sus programas (y un mapa en el sitio de `gone`) para leer sus tags
+            why = bpflsm.set_shape_why(path)
     except OSError as e:          # lo que no se pudo abrir o crear ahora (sin memoria, sin descriptores): dudoso
         why = f"{UNSURE}: {type(e).__name__} {getattr(e, 'errno', '?')}"
     _cache_put(_shape_cache, path, who_ino, why, _SHAPE_CACHE_S)
