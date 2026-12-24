@@ -133,12 +133,14 @@ class Ear:
     def _answers(self, sock) -> bool:
         """¿Le llega el nacimiento de un hilo suyo? Sin sitio para crearlo no se puede saber, y se da por bueno."""
         for wait in TRIES_S:
+            with _lock:
+                _tries[0] += 1       # antes de crearlo: el otro lector no lo toma por uno de verdad
             try:
                 threading.Thread(target=int, name="arx-cn-probe", daemon=True).start()
             except RuntimeError:
+                with _lock:
+                    _tries[0] -= 1
                 return True
-            with _lock:
-                _tries[0] += 1
             if _waiting(sock, wait):
                 return True
         return False
