@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 
 from arx.i18n import tr
-from arx.textio import textlines
+from arx.textio import textlines, textread
 
 MAX_TEXT = 1_000_000   # 1 MB de configuración ya es sospechoso por sí mismo
 MAX_ITEMS = 5_000      # repos, directivas, claves o líneas por fichero
@@ -576,12 +576,57 @@ def _pam_risk(line: str) -> str:
 # línea del kernel. /proc/cmdline es la del arranque actual: cambia al reiniciar con otra.
 _KVER = re.compile(r"\b\d+\.\d+(?:\.\d+)*(?:-[\w.+~]+)?\b")
 _UUID = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", re.I)
-_BOOT_DANGER = re.compile(r"(?:^|\s)(?:init|rdinit)=|(?:^|\s)lsm=(?![^\s]*landlock)|"
-                          r"(?:^|\s)(?:apparmor=0|selinux=0|enforcing=0|security=none|module\.sig_enforce=0|lockdown=none|"
-                          r"audit=0|ima_appraise=off|ima=off|systemd\.unit=emergency(?:\.target)?|single|rd\.break|"
+_BOOT_DANGER = re.compile(r"(?:^|[\s\"'])(?:init|rdinit)=[^\s\"']*|(?:^|\s)single(?=[\s\"']|$)|"
+                          r"(?:^|[\s\"'])(?:apparmor=0|selinux=0|enforcing=0|security=none|module\.sig_enforce=0|lockdown=none|"
+                          r"audit=0|ima_appraise=off|ima=off|systemd\.unit=emergency(?:\.target)?|rd\.break|"
                           r"nokaslr|mitigations=off|"
                           # revisión S12: una shell de root en tty9 sin contraseña, y otro LSM en lugar del de siempre
                           r"systemd\.debug_shell(?:=\S+)?|security=(?!apparmor\b|selinux\b)\S+)(?=[\s\"']|$)", re.I)
+
+
+_LSM_LIST = re.compile(r"(?:^|[\s\"'])lsm=([^\s\"']*)")
+_PREEMPT = re.compile(r"(?:^|[\s\"'])preempt=[^\s\"']*")
+LSM_NEEDED = ("landlock", "bpf")       # lo que Arx usa para negar
+CMDLINE = "/proc/cmdline"
+
+
+def _lsm_lost(line: str) -> set[str]:
+    """Los que Arx usa, están ahora en el núcleo y esa línea dejaría fuera."""
+    said = _LSM_LIST.findall(line)
+    if not said:
+        return set()
+    try:
+        now = textread("/sys/kernel/security/lsm").strip().split(",")
+    except OSError:
+        now = LSM_NEEDED
+    return {f"lsm= ({n})" for n in LSM_NEEDED if n in now and n not in said[-1].split(",")}
+
+
+def _boot_danger(line: str) -> set[str]:
+    """Las opciones de una línea de arranque que se saltan o apagan una defensa."""
+    from arx.modules import sysctls
+    return {m.group().strip(" \t\"'") for m in _BOOT_DANGER.finditer(line)} | _lsm_lost(line) | set(sysctls.on_cmdline(line))
+
+
+def _new_options(options, added: tuple, removed: tuple, running: bool) -> list:
+    """Las líneas añadidas con alguna de esas opciones que no estuviera ya en lo que se quitó (la misma línea, con otra cosa
+    cambiada) o, si `running`, en el arranque de ahora (la entrada de un núcleo nuevo lleva las del anterior)."""
+    if not (bad := {i: got for i in added if (got := options(str(i)))}):
+        return []
+    known = set().union(*(options(str(i)) for i in removed))
+    if running:
+        try:
+            known |= options(textread(CMDLINE, errors="replace"))
+        except OSError:
+            pass
+    return [i for i, got in bad.items() if got - known]
+
+
+@_safe
+def sysctl_lines(text: str) -> Parsed:
+    """Lo que un fichero de sysctl.d pone en las claves que cuentan: el resto no dice nada."""
+    from arx.modules import sysctls
+    return Parsed(True, tuple(f"{k}={v}" for k, v in sysctls.values(text)))
 
 
 @_safe
@@ -690,7 +735,7 @@ def ifupdown_lines(text: str) -> Parsed:
     return Parsed(True, tuple(out))
 
 
-_ANALYZERS.update({"gitconfig": gitconfig_lines, "net_ifupdown": ifupdown_lines})
+_ANALYZERS.update({"gitconfig": gitconfig_lines, "net_ifupdown": ifupdown_lines, "sysctl_conf": sysctl_lines})
 
 
 def _classify_0_1_2(group: str, added: tuple, removed: tuple) -> Change | None:
@@ -744,15 +789,21 @@ def _classify_0_1_2(group: str, added: tuple, removed: tuple) -> Change | None:
                           added, removed)
         return Change("med", tr("polkit rules lost entries: {items}", items=_short(removed)), added, removed)
     if group in ("boot", "boot_menu"):
-        bad = [i for i in added if _BOOT_DANGER.search(str(i))]
+        bad = _new_options(_boot_danger, added, removed, group == "boot_menu")
         if bad:
             return Change("crit", tr("the kernel boots with an option that bypasses or switches off a defense: {items}",
                                      items=_short(bad)), added, removed)
         if group == "boot_menu":
+            if odd := _new_options(lambda line: set(_PREEMPT.findall(line)), added, removed, True):
+                return Change("med", tr("the kernel boots with another way of sharing the processor: {items}", items=_short(odd)), added, removed)
             return None   # grub.cfg lo regenera update-grub: sin una opción peligrosa, no es noticia
         if added:
             return Change("high", tr("how the system boots changed: {items}", items=_short(added)), added, removed)
         return Change("low", tr("boot configuration lost entries: {items}", items=_short(removed)), added, removed)
+    if group == "sysctl_conf":
+        from arx.modules import sysctls
+        got = sysctls.boot_change(added, removed)
+        return Change(*got, added, removed) if got else None
     if group == "fstab":
         weak = [i for i in added if _FSTAB_WEAK.search(str(i))]
         lost = [i for i in removed if re.search(r"\b(?:noexec|nosuid|nodev)\b", str(i))
@@ -1038,7 +1089,7 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
         return Change("med", tr("auditd rules or settings removed (it sees less): {items}", items=_short(removed)),
                       added, removed)
     got = _classify_0_1_2(group, added, removed)   # 0.1.2 · cobertura-red (06-H9)
-    if got is not None:
+    if got is not None or group in ("boot_menu", "sysctl_conf"):   # de estos, solo lo que dice esa función es noticia
         return got
     if group == "passwd":
         return Change("high" if added else "med", tr("accounts changed: {items}", items=_short(added or removed)),

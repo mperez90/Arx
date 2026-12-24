@@ -55,7 +55,7 @@ NOT_PATHS = {
     ("modules/kshield.py", 'f"arx_{name}"[:15]'): "el nombre de un programa BPF de Arx",
     ("modules/kshield.py", 'f"arx_ks_{name}"'): "el nombre de un programa BPF de Arx",
     ("modules/modguard.py", 'f"arx_mod_{hook}"'): "el nombre de un programa BPF de Arx",
-    ("modules/nftrules.py", 'f"{chain}\\n{body}"'): "el texto de una cadena de nftables de Arx",
+    ("modules/nftrules.py", 'f"{what}\\n{text(\'arx\')}"'): "el texto de una tabla o cadena de nftables de Arx",
     ("modules/pkgseal.py", "name"): "el nombre de un fichero de la publicación de Arx (SELF_RELEASE_URL)",
     ("modules/ransomcanary.py", 'f"xref\\n0 {len(objs) + 1}\\n0000000000 65535 f \\n"'): "un PDF de Arx",
     ("modules/ransomcanary.py", 'f"{off:010d} 00000 n \\n"'): "un PDF de Arx",
@@ -68,7 +68,6 @@ NOT_PATHS = {
     ("modules/secretreads.py", "repr([[p, h] for p, _s, h in near])"): "repr() escapa los sustitutos",
     ("modules/selfprotect.py", 'f"{unit} {shown}"'): "una unidad de Arx y sus topes",
     ("modules/smbprobe.py", "name"): "el nombre de un símbolo ELF, del código",
-    ("modules/uninstall.py", "f\"{ctx.get('by')} {time.time():.0f}\\n\""): "el nombre de una cuenta de Arx y una hora",
     ("modules/vaccines.py", 'f"{host}|{vid}"'): "el nombre del equipo y un id",
     ("modules/witness.py", 'f"arx-witness-pair|{str(code).strip().upper()}|{pub}"'): "un código y una llave",
     ("modules/witness.py", 'f"arx-witness-pair-node|{str(code).strip().upper()}|{pub}|{chain_id}|{pk0}"'):

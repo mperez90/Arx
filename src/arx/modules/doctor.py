@@ -241,6 +241,9 @@ def check_exec_watch(c: dict) -> dict:
     if process.get("lost"):
         detail += tr(" · {n} lost event(s)", n=process["lost"])
         status = _worst(status, WARN)
+    if (process.get("connector") or {}).get("deaf"):
+        detail += tr(" · the kernel is not telling Arx about new processes now")
+        status = _worst(status, FAIL)
     fix = ""
     if status == FAIL:
         fix = tr("the kernel connector or fanotify is not available here (a container or a locked-down kernel?): "
@@ -1103,6 +1106,26 @@ def check_gate_pin(c: dict) -> dict:
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}
+    sealed = [str(x) for x in (st.get("programs_sealed") or []) if x]
+    if sealed:          # gate-vuelve (2): lo que no se vuelve a cargar en este arranque, y qué deja de cubrir
+        from arx.modules import bpflsm
+        covers = [tr(c) for c in (bpflsm.program_covers(n) for n in sealed) if c]
+        return _check("gate_pin", FAIL,
+                      tr("not loaded in this boot (the kernel failed with them): {names}; not covered until the server "
+                         "restarts or Arx or the kernel is updated: {covers}", names=", ".join(sealed),
+                         covers="; ".join(covers) or tr("what those programs do")),
+                      tr("look at  journalctl -k -b | grep -i bpf; a restart of the server loads them again"))
+    from arx.modules import selfprotect
+    gst = selfprotect.ask_gate({"op": "status"}) or {}
+    if gst.get("self_missing"):         # gate-vuelve: la autoprotección sin sus programas LSM, y lo que sigue
+        what = tr("self-protection not in the kernel ({why}); not covered: {missing}; in force: {kept}",
+                  why=str(gst.get("why") or "?")[:200], missing="; ".join(gst["self_missing"]),
+                  kept="; ".join(gst.get("self_kept") or []))
+        if gst.get("why_code") == "no_attach":
+            return _check("gate_pin", WARN, what, tr("a kernel that attaches LSM programs (BPF trampolines) loads them; "
+                                                     "this one is looked at once per gate start"))
+        return _check("gate_pin", WARN, what, tr("the gate tries again by itself; look at  journalctl -u arx-gate  and "
+                                                 "at the policy of the security modules listed"))
     lim = st.get("limits") if isinstance(st.get("limits"), dict) else {}
     limits = tr("the gate cannot put back its limits nor those of Arx's slice: {why}", why=str(lim["why"])[:160]) \
         if lim.get("why") else None    # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups

@@ -39,7 +39,7 @@ BY_THE_CALLER = {("modules/ownmark.py", "start"), ("modules/ownmark.py", "Grants
 LOOKING = {"BPF_MAP_LOOKUP_ELEM", "BPF_MAP_UPDATE_ELEM", "BPF_MAP_DELETE_ELEM", "BPF_MAP_GET_NEXT_KEY", "BPF_MAP_FREEZE",
            "BPF_OBJ_PIN", "BPF_OBJ_GET", "BPF_OBJ_GET_INFO_BY_FD", "BPF_PROG_GET_NEXT_ID", "BPF_PROG_GET_FD_BY_ID",
            "BPF_MAP_GET_FD_BY_ID", "BPF_LINK_GET_FD_BY_ID", "BPF_PROG_QUERY", "BPF_TASK_FD_QUERY",
-           "BPF_MAP_LOOKUP_AND_DELETE_ELEM", "BPF_PROG_DETACH", "BPF_LINK_DETACH"}
+           "BPF_LINK_GET_NEXT_ID", "BPF_MAP_LOOKUP_AND_DELETE_ELEM", "BPF_PROG_DETACH", "BPF_LINK_DETACH"}
 SYSCALLS = {"_sys", "_bpf", "_elem"}
 # quien conoce el número de bpf(2): por aquí pasa toda petición al núcleo
 NUMBER = {("modules/bpflsm.py", ""), ("modules/bpflsm.py", "_sys"), ("modules/bpflsm.py", "next_id"),
@@ -220,7 +220,7 @@ class WhatTheGuardianLoads(unittest.TestCase):
 
     def test_who_opens_a_web_log(self):
         with mock.patch.dict(webopen._state, {"mode": None}):
-            self.assertEqual(self.order(webopen), ["[", "map", "map", "prog", "link", "]"])
+            self.assertEqual(self.order(webopen), ["[", "map", "map", "map", "prog", "link", "]"])
 
 
 if __name__ == "__main__":
