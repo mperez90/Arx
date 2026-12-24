@@ -1,6 +1,16 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "Arx's gate cannot take its own copy of the cgroup tree ({why}): it keeps protecting what it protected before "
+    "and takes nothing away":
+        "el gate de Arx no puede tomar su propia copia del árbol de cgroups ({why}): sigue protegiendo lo que protegía "
+        "y no quita nada",
+    "without that copy, what is mounted under /sys/fs/cgroup in its mount namespace would hide what is under it. Look "
+    "at:  sudo arx doctor":
+        "sin esa copia, lo montado bajo /sys/fs/cgroup en su espacio de montajes taparía lo que hay debajo. Mira:  "
+        "sudo arx doctor",
+    "the gate cannot put back its limits nor those of Arx's slice: {why}":
+        "el gate no puede reponer sus topes ni los del slice de Arx: {why}",
     "full": "completa",
     "partial": "parcial",
     "degraded": "degradada",
@@ -11272,13 +11282,12 @@ ES = {
         "vez/veces): Arx mantiene los que declara su unidad",
     "to change the limits of Arx's units: arx protect limits (with an Arx account)":
         "para cambiar los topes de las unidades de Arx: arx protect limits (con una cuenta de Arx)",
-    "the limits of the slice above Arx's units were below what Arx needs ({what}): put back":
-        "los topes del slice de encima de las unidades de Arx estaban por debajo de lo que necesita Arx ({what}): "
-        "repuestos",
-    "a lower limit on the slice above (systemctl set-property system.slice) slows Arx down as much as one on its own "
-    "unit: look at who changed it":
-        "un tope más bajo en el slice de encima (systemctl set-property system.slice) frena a Arx tanto como uno en su "
-        "propia unidad: mira quién lo cambió",
+    "someone put limits on Arx's slice ({what}): taken off":
+        "alguien puso topes al slice de Arx ({what}): quitados",
+    "a limit on Arx's slice (systemctl set-property arx.slice) slows Arx down as much as one on its own unit: look at "
+    "who changed it":
+        "un tope en el slice de Arx (systemctl set-property arx.slice) frena a Arx tanto como uno en su propia unidad: "
+        "mira quién lo cambió",
     "the memory and task limits of Arx's units; to change them, an account with configure":
         "los topes de memoria y de tareas de las unidades de Arx; para cambiarlos, una cuenta con configure",
     "arx, arx-gate or arx-dnsearly":

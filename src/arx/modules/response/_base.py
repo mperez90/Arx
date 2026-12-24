@@ -129,7 +129,7 @@ except (OSError, ValueError):
 
 # Solo las unidades del SISTEMA: sin anclar, `systemd-run --user --unit=arx-minero` (de cualquier usuario, sin root)
 # casaba y su proceso pasaba por el propio Arx (revisión de la fase 1). Relativo al contenedor del propio Arx.
-_OWN_CGROUP_RE = re.compile(r"^(?:system\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
+_OWN_CGROUP_RE = re.compile(r"^(?:(?:arx|system)\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
 
 
 _SSHD_EXES = ("sshd", "sshd-session")
