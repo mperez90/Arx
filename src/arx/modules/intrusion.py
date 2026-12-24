@@ -34,7 +34,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 
@@ -943,7 +943,7 @@ def _artifact_c2(user: str) -> list[tuple[str, int]]:
     seen = 0
     for base in _WRITABLE_PLACES:
         base = base.rstrip("/")
-        for dirpath, dirnames, files in os.walk(base, followlinks=False):
+        for dirpath, dirnames, files in fswalk.tree(base):
             if dirpath.count("/") - base.count("/") >= SWEEP_DEPTH:
                 dirnames[:] = []
             for name in files:
@@ -1121,7 +1121,7 @@ def _sweep_drops(user: str, ran=()) -> list[str]:
     found, seen = [], 0
     for base in _WRITABLE_PLACES:
         base = base.rstrip("/")
-        for dirpath, dirnames, files in os.walk(base, followlinks=False):
+        for dirpath, dirnames, files in fswalk.tree(base):
             if dirpath.count("/") - base.count("/") >= SWEEP_DEPTH:
                 dirnames[:] = []
             for name in files:

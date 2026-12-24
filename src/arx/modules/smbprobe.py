@@ -58,7 +58,7 @@ import struct
 import subprocess
 import time
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.statelock import serialized
 
@@ -1184,7 +1184,7 @@ def _cgid(pid: int | None) -> int | None:
 def _cgroup_path(cgid: int) -> str:
     """La ruta de un cgroup por su id (para decir cuál llena el mapa); su número si ya no está."""
     root = _cgroup_mount().rstrip("/")
-    for d, dirs, _files in os.walk(root):
+    for d, dirs, _files in fswalk.tree(root):
         try:
             if os.stat(d).st_ino == cgid:
                 return d[len(root):] or "/"
@@ -1373,7 +1373,7 @@ def _restore_record() -> None:
         tgid, start, by, by_start, mode, comm = m
         if _start(int(tgid)) != str(start):
             continue
-        val = struct.pack("<IIQ16s", int(by), int(mode), int(by_start), str(comm).encode()[:16])
+        val = struct.pack("<IIQ16s", int(by), int(mode), int(by_start), os.fsencode(str(comm))[:16])
         try:
             bpflsm.map_update(_live["tainted"], struct.pack("<IIQ", int(tgid), 0, int(start)), val)
         except bpflsm.BpfError:

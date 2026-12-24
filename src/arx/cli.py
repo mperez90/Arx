@@ -1416,7 +1416,18 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
+def _streams_never_break() -> None:
+    """Un nombre de fichero que no es UTF-8 (un str con sustitutos) escrito en la terminal o en el journal no tumba al
+    que avisa: lo que no se puede codificar sale escapado (fsname.shown es lo que lo enseña bien)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _streams_never_break()
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
     p = build_parser()

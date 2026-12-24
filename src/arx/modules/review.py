@@ -26,7 +26,7 @@ import stat
 import subprocess
 import time
 
-from arx import config, runcmd
+from arx import config, fsname, fswalk, runcmd
 from arx.i18n import tr
 from arx.statelock import serialized
 
@@ -101,20 +101,20 @@ def leaks(webroots: list[str] | None = None, key_dirs=KEY_DIRS) -> list[dict]:
             webroots = []
     seen = 0
     for root in webroots:
-        for dirpath, dirnames, files in os.walk(root, followlinks=False):
+        for dirpath, dirnames, files in fswalk.tree(root):
             seen += len(files) + len(dirnames)
             if seen > SCAN_MAX:
                 break
             if ".git" in dirnames and os.path.isfile(os.path.join(dirpath, ".git", "HEAD")):
                 out.append({"id": f"leak:git:{dirpath}", "what": "git", "path": os.path.join(dirpath, ".git"),
                             "detail": tr("a git repository inside the web root: its history and secrets may be "
-                                         "downloadable ({p})", p=os.path.join(dirpath, ".git"))})
+                                         "downloadable ({p})", p=fsname.shown(os.path.join(dirpath, ".git")))})
             dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules")]
             for f in files:
                 if f in SECRET_NAMES or f.endswith((".pem", ".key", ".sql.gz", ".sql")):
                     p = os.path.join(dirpath, f)
                     out.append({"id": f"leak:file:{p}", "what": "file", "path": p,
-                                "detail": tr("a secret-looking file inside the web root: {p}", p=p)})
+                                "detail": tr("a secret-looking file inside the web root: {p}", p=fsname.shown(p))})
     for pattern in key_dirs:
         for d in glob.glob(pattern):
             try:
@@ -133,7 +133,7 @@ def leaks(webroots: list[str] | None = None, key_dirs=KEY_DIRS) -> list[dict]:
                     continue
                 out.append({"id": f"key-perms:{p}", "what": "key", "path": p, "mode": st.st_mode & 0o777,
                             "detail": tr("a private key readable by others ({mode}): {p}",
-                                         mode=oct(st.st_mode & 0o777), p=p)})
+                                         mode=oct(st.st_mode & 0o777), p=fsname.shown(p))})
     return out[:100]
 
 
@@ -411,9 +411,9 @@ def apply(pid: str) -> tuple[bool, str]:
         try:   # por un descriptor abierto sin seguir enlaces: un enlace puesto entre medias no lo redirige
             before, after = _chmod_same_file(path, 0o600)
             done[pid] = {"mode": before.st_mode & 0o7777, **{k: getattr(after, k) for k in _IDENT}}
-            ok, status = True, tr("{p} is now 0600", p=path)
+            ok, status = True, tr("{p} is now 0600", p=fsname.shown(path))
         except OSError as e:
-            ok, status = False, tr("could not change {p} ({e})", p=path, e=type(e).__name__)
+            ok, status = False, tr("could not change {p} ({e})", p=fsname.shown(path), e=type(e).__name__)
     elif kind == "unit-harden":
         ok, status = _harden_unit(pid.split(":", 1)[1])
         if ok:
@@ -524,7 +524,7 @@ def _harden_unit(unit: str, wait_s: float = 20.0) -> tuple[bool, str]:
     integrity.register_own(path, text)
     if safepath.replace_file(path, text.encode(), 0o644) != "ok":
         integrity.retire_own(path)
-        return False, tr("could not write {p}", p=path)
+        return False, tr("could not write {p}", p=fsname.shown(path))
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "restart", unit], timeout=120)
     deadline = time.monotonic() + wait_s

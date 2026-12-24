@@ -114,7 +114,7 @@ def watch(paths, libc=None, now: float | None = None) -> int:
             continue
         rc = libc.fanotify_mark(_state["fd"], FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
                                 FAN_MODIFY | FAN_CLOSE_WRITE | FAN_OPEN | FAN_CLOSE_NOWRITE | FAN_EVENT_ON_CHILD,
-                                webrce.AT_FDCWD, d.encode())
+                                webrce.AT_FDCWD, os.fsencode(d))
         if rc == 0:
             _state["dirs"][d] = {"since": now}
             n += 1

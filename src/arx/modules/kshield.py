@@ -2962,14 +2962,14 @@ class PinStore:
         return os.path.exists(self.path(name))
 
     def get(self, name: str) -> int | None:
-        p = ctypes.create_string_buffer(self.path(name).encode())
+        p = ctypes.create_string_buffer(os.fsencode(self.path(name)))
         try:
             return b._sys(BPF_OBJ_GET, b._attr([(0, "Q", ctypes.addressof(p)), (8, "I", 0), (12, "I", 0)]))
         except b.BpfError:
             return None
 
     def _pin(self, fd: int, path: str) -> None:
-        p = ctypes.create_string_buffer(path.encode())
+        p = ctypes.create_string_buffer(os.fsencode(path))
         b._sys(BPF_OBJ_PIN, b._attr([(0, "Q", ctypes.addressof(p)), (8, "I", fd)]))
 
     def pin(self, fd: int, name: str) -> bool:

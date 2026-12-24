@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, provenance, vitals
 from arx.textio import textlines, textread
@@ -171,7 +171,7 @@ def install_writers(argv: list[str] | None = None, pkg: str | None = None, sites
             except OSError:
                 continue
     seen = 0
-    for top, dirs, files in os.walk(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
+    for top, dirs, files in fswalk.tree(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
         for n in dirs + files:
             seen += 1
             if seen > INSTALL_ENTRIES_MAX:
