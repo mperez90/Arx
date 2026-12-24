@@ -940,7 +940,7 @@ class WhatTheRelayCgroupGets(unittest.TestCase):
     cgroup, no leer los secretos; de pid 1 (systemd aplicando otra vez lo de su unidad), informativo."""
 
     def test_the_gate_remembers_them_when_it_adopts(self):
-        with mock.patch.object(selfprotect.os, "stat", lambda p: os.stat_result((0, 0, 77) + (0,) * 7)), \
+        with mock.patch.object(selfprotect, "_cg_stat", lambda p, ns=True: os.stat_result((0, 0, 77) + (0,) * 7)), \
                 mock.patch.object(bpflsm, "kernel_dev", lambda d: d * 10):
             self.assertEqual(selfprotect._cgroup_inodes({(770, 5, 0), (770, 6, 1), (9, 7, 0)}), {5, 6})
 

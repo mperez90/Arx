@@ -366,6 +366,24 @@ class TheGateDiesAtEachStep(_Patched):
         self.assertEqual(len(said), 1, "no en silencio")
         self.assertIn("files or who 24", said[0]["why"])
 
+    def test_one_not_recorded_that_cannot_be_looked_at_has_the_same_cap(self):
+        other = self.w.create((70, 1070), name="arx-sec-other")
+        self.w.sets[other.path]["who"] = {70}
+        b = keeper(self.w, 20, disk_state={})
+        self.w.caller = 20
+        clock = [1000.0]
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(selfprotect, "set_foreign_why",
+                                  lambda p, registered=False: f"{selfprotect.UNSURE}: shape 24"):
+            b._establish_secrets()
+            self.assertEqual((b.sec_state, b.events), ("waiting", []))
+            clock[0] += selfprotect.UNSURE_WAIT_MAX_S + 1
+            b._establish_secrets()
+        self.assertEqual(b.sec_state, "kernel")
+        said = [e for e in b.events if e["action"] == "self_set_not_arx"]
+        self.assertEqual(len(said), 1)
+        self.assertIn("shape 24", said[0]["why"])
+
     def test_a_doubt_that_went_away_starts_again_from_zero(self):
         self.gate_a_makes_its_set(None, guard_alive=True)
         (left,) = list(self.w.sets)
@@ -527,6 +545,25 @@ class TheWayOutWhenItMadeItsOwn(_Patched):
         got = selfprotect.findings([dict(ev, at=1.0)])[0]
         self.assertEqual(got["sev"], "high")
         self.assertIn("no todo lo que guardaba", got["detail"])
+
+    def test_an_anchor_that_does_not_fit_leaves_out_only_itself(self):
+        b, old = self.stuck()
+        own_set = b.sec
+        own_set.anchor_put(15, 0, 9, 1.0, b"m" * 32)
+        own_set.anchor_put(14, 0, 1, 3.0, b"w" * 32)          # la ventana
+        b._start_take(old)
+        b.sec = adopted = self.w.sets[old]["obj"]
+        put = adopted.anchor_put
+
+        def picky(kind, *a, **kw):
+            if kind == 15:
+                raise OSError(7, "E2BIG")
+            return put(kind, *a, **kw)
+        adopted.anchor_put = picky
+        with mock.patch.object(selfprotect.vitals, "swallowed", lambda where, err: None):
+            b._end_take(old)
+        self.assertEqual(adopted.anchors().get((14, 0, 1)), (3.0, b"w" * 32), "la ventana pasa igual")
+        self.assertFalse(b.events[-1].get("carried", True))
 
     def test_only_that_one_and_only_while_it_cannot_read_the_codes(self):
         b, old = self.stuck()

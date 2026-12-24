@@ -1328,6 +1328,7 @@ class WhoTouchesTheTreeByItsPath(unittest.TestCase):
         ("modules/selfprotect.py", "_cg_other_root"): OPEN,
         ("modules/selfprotect.py", "_cg_view"): VIEW,
         ("modules/selfprotect.py", "_cgroup_id"): COPY,
+        ("modules/selfprotect.py", "_cgroup_inodes"): COPY,
         ("modules/selfprotect.py", "_cgroup_members"): COPY,
         ("modules/selfprotect.py", "_cgroup_tree"): COPY,
         ("modules/selfprotect.py", "_open_cg_root"): OPEN,

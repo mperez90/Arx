@@ -4496,12 +4496,19 @@ class Keeper:
         steps = [lambda: new.carry_held(old)]
         if files:
             steps.append(lambda: new.set_files(set(old.files) - set(held), gen=new.generation()))   # uno nuevo
-        steps.append(lambda: [new.episode_put(kind, eid, since, sha)
-                              for (kind, eid), (since, sha) in old.episodes().items()])
-        steps.append(lambda: [new.anchor_put(kind, aux, aid, at, digest)
-                              for (kind, aux, aid), (at, digest) in old.anchors().items()])
-        steps += [gate_ids, guardian]
         ok = True
+        try:
+            # uno a uno: un ancla que no cabe no deja fuera las demás (la de la ventana)
+            steps += [lambda e=e: new.episode_put(e[0][0], e[0][1], e[1][0], e[1][1]) for e in old.episodes().items()]
+            steps += [lambda e=e: new.anchor_put(*e[0], *e[1]) for e in old.anchors().items()]
+        except OSError as e:
+            if undo:
+                with contextlib.suppress(OSError):
+                    new.unpin()
+                return False
+            vitals.swallowed("selfprotect.Keeper._carry_into", e)
+            ok = False
+        steps += [gate_ids, guardian]
         for step in steps:
             try:
                 step()
@@ -4972,9 +4979,6 @@ class Keeper:
             # al lado. Con este gate ya en su «who» con su nacimiento, esa prueba no aplica: forma y titular, y se espera
             mine = _gate_in_who(p, me)
             why = set_foreign_why(p, registered=mine)
-            if unsure(why):
-                out.append(p)               # no se pudo mirar ahora: se espera y se vuelve a mirar en la vuelta siguiente
-                continue
             holder = _set_holder(p) if why is None else None
             if holder == "other":
                 why = "held by a process that is not Arx"
@@ -14635,7 +14639,7 @@ def _cgroup_inodes(files) -> set:
     del cgroup del relevo (gaterelay.guard_cgroup), que el gate recuerda al adoptarlo."""
     from arx.modules import bpflsm
     try:
-        dev = bpflsm.kernel_dev(os.stat("/sys/fs/cgroup").st_dev)
+        dev = bpflsm.kernel_dev(_cg_stat(CGROUP_ROOT, ns=False).st_dev)   # por la copia del árbol (cgvista)
     except OSError:
         return set()
     return {int(e[1]) for e in files if len(e) >= 2 and int(e[0]) == dev}
