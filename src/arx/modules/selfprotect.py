@@ -1337,13 +1337,14 @@ def _clk_tck() -> int:
         return 100
 
 
-def _in_session(pid: int) -> bool | None:
-    """¿Nació ese proceso de un inicio de sesión (loginuid puesto)? None si ya no está."""
+def _whose_login(pid: int) -> dict:
+    """{"session": ¿nació ese proceso de un inicio de sesión? (None si ya no está), "loginuid": de qué cuenta, si lo es}."""
     try:
         with open(f"/proc/{pid}/loginuid", encoding="ascii", newline="\n") as f:
-            return int(f.read(32)) != 0xFFFFFFFF
+            uid = int(f.read(32))
     except (OSError, ValueError):
-        return None
+        return {"session": None}
+    return {"session": False} if uid == 0xFFFFFFFF else {"session": True, "loginuid": uid}
 
 
 def _suspended() -> float:
@@ -5992,12 +5993,14 @@ class Keeper:
         window = max(self.unlocked_until, self.mod_unlocked_until) > time.time()
         if core.due(now, window):
             had = (self.auth.get("host") or {}).get("core")
-            base, added = core.look(had, now, window, self._state_checked(), coreguard.wanted(self.cfg))
+            base, added = core.look(had, now, window, self._state_checked(), coreguard.wanted(self.cfg),
+                                    skip={os.getpid(), _main_pid("arx.service")} - {None})
             if base is not None and base != had and not self._keep_core(base, had):
                 core.at = None                    # una cuenta lo cambió mientras tanto: la vuelta siguiente
                 return
             if added:
-                self._event("self_host_core", added=added, later=had is not None and "modules" in added)
+                self._event("self_host_core", added=added,
+                            later=had is not None and any(k in added for k in coreguard.LISTS))
             core.prepare(getattr(self, "shield_learned", None), memory=self.memlock(),
                          code=modguard.settings(self.cfg)["guard"] == "enforce")
             self._sync_memlock()
@@ -7829,11 +7832,16 @@ class Keeper:
 
     def _core_told(self, a: dict, guard: int | None) -> bool:
         """¿Se dice ese intento de coreguard? Lo del propio Arx mientras se registra, no; y lo que se dejó pasar, solo si
-        aún no estaba modguard para apuntarlo (el gate se reiniciaba)."""
+        aún no estaba modguard para apuntarlo (el gate se reiniciaba) o, si es un programa de BPF de un contenedor, cuando no
+        es de los que ya lo hacían. Deja en `a` de qué contenedor es."""
         from arx.modules import coreguard
         if a["sender"] in (os.getpid(), guard):
             return False
-        return int(a["target"] or 0) < coreguard.WIDE or not getattr(self, "_core_seen", False)
+        at = int(a["target"] or 0)
+        if at & 0xFFFFFFFF == coreguard.TRACE:
+            a["box"] = coreguard.box_of(a["sender"])
+            return at < coreguard.WIDE or not self._core().usual(a["box"])
+        return at < coreguard.WIDE or not getattr(self, "_core_seen", False)
 
     def poll(self) -> list[dict]:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
@@ -7911,7 +7919,8 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
-                            **({"session": _in_session(a["sender"])} if a["sig"] == coreguard.CORE_MARK else {})})
+                            **({**_whose_login(a["sender"]), **({"box": a["box"]} if a.get("box") else {})}
+                               if a["sig"] == coreguard.CORE_MARK else {})})
             self._core_seen = self.mg is not None
             out += _tries_full(self.sec)
         out += self._who_tried(tried)

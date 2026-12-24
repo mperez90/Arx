@@ -337,7 +337,10 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
            "map_id": 9, "tgid": 10, "i_generation": 11, "p_type": 12, "p_len": 13, "p_aux": 14, "p_insns": 15, "a_id": 16,
            "a_dst": 17, "f_mode": 18, "s_magic": 19, "sysctl_entry": -20, "procname": 21, "i_flags": 22, "i_mode": 23,
-           "i_rdev": 24, "loginuid": 25, "mm": 26, "exe_file": 27, "reasons": {"LOCKDOWN_KCORE": 20}}
+           "i_rdev": 24, "loginuid": 25, "mm": 26, "exe_file": 27, "reasons": {"LOCKDOWN_KCORE": 20},
+           **{name: 28 + i for i, name in enumerate((
+               "real_parent", "task_fs", "fs_root", "path_dentry", "thread_pid", "pid_level", "pid_numbers", "upid_ns",
+               "child_reaper", "cgroups", "dfl_cgrp", "cg_level", "cg_kn", "cg_self", "css_parent", "kn_name"))}}
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "knobs": 9, "judged": 10, "core": 11,
             "coreok": 12, "swaps": 13}
 

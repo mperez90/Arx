@@ -583,8 +583,10 @@ every Arx.
   program and files. After changing kdump's configuration, `sudo arx protect modules unlock --kdump` accepts it.
 - **The same rules while the gate restarts.** Reading `/proc/kcore`, `/dev/mem` or the swap, kexec, hibernating and
   loading a module without a signature the kernel accepts are also judged by the programs Arx leaves pinned in the
-  kernel. The swap needs a window from administrators and services too, except the system's own disk tools. What the
-  server already used when self-protection was turned on (such modules, hibernation) stays as it was; `sudo arx protect
+  kernel. The swap needs a window from administrators and services too, except the system's own disk tools. A service or a
+  container that starts loading BPF programs able to read the kernel's memory needs a window or your approval, except known
+  agents from their packages. What the server already used when self-protection was turned on (such modules, such agents,
+  hibernation) stays as it was; `sudo arx protect
   hibernate allow` lets a computer hibernate without a window, and `arx setup` asks it once on a laptop.
 - **Modules the kernel loads on demand.** When the running kernel lacks your distribution's fix for a known flaw that is
   reached through a module this server does not use (AF_ALG, IPsec ESP, RxRPC, the ebtables snat target), `arx proposals`

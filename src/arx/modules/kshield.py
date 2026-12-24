@@ -3763,7 +3763,8 @@ SWAP_TOOLS = ("systemd-udevd", "udevadm", "systemd-logind", "systemd-sleep", "bl
 # del núcleo a voluntad de quien la usa; quien la necesite, la acepta
 KCORE_TOOLS = ("kexec", "makedumpfile", "kdump-config")
 BPF_TOOLS = ("falco", "tetragon", "cilium-agent", "bpftrace", "bpftool", "ebpf.plugin", "system-probe", "sysdig",
-             "osqueryd", "tracee", "kubearmor", "pixie", "parca-agent", "pyroscope", "beyla", "systemd")
+             "osqueryd", "tracee", "kubearmor", "pixie", "parca-agent", "pyroscope", "beyla", "systemd", "systemd-nsresourced",
+             "udev-hid-bpf", "bpftune", "xdp-loader", "xdp-filter")
 TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib/systemd", "/usr/libexec",
              "/usr/lib/openssh", "/usr/libexec/openssh", "/usr/local/bin", "/usr/local/sbin",
              "/usr/libexec/netdata/plugins.d", "/usr/lib/netdata/plugins.d", "/opt/falco/bin",

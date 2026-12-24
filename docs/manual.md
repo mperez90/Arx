@@ -1830,6 +1830,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
 | "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` from that same session and do it again; if the alert says kdump's configuration or initramfs changed and it was you, add `--kdump` |
 | "the kernel stopped … when it tried to read the swap" (medium), or "… read the kernel's memory…", "… prepare another kernel with kexec", "… load a kernel module without a signature this kernel accepts" (high) (since 0.1.2) | The kernel refused it, also if it happened while Arx's gate was restarting | Not yours: someone with root was after the memory or the kernel; find how they got root. A backup program: leave the swap file out, or `sudo arx accept <id>`. A driver built here: `sudo arx protect modules unlock --minutes 10` and load it; Arx keeps it for this server |
+| "the kernel stopped … when it tried to load a BPF program that can read the kernel's memory" (medium in a session, high in a service or a container) (since 0.1.2) | The kernel refused it: nobody loaded it here when self-protection was turned on (section 11.16) | An observability or security agent you just added: `sudo arx accept <id>`, or `sudo arx protect modules unlock --minutes 10` and start it. In your session (bpftrace, bcc): the same window. If you do not know what it is: someone with root wanted to read the kernel's memory |
 | "… unloaded the crash kernel (kdump) from …" or "the crash kernel (kdump) was unloaded" (high; info with a window open) (since 0.1.2) | Alerted, with who unloaded it | Not yours: someone with root removed what saves the dump of a crash. Yours: load it again with the window open |
 | "the window closed with a kernel for kexec still loaded" (medium if Arx unloaded it or you asked to keep it; high if it could not) (since 0.1.2) | Unloaded it, unless you asked to keep it | To reboot with it, `sudo systemctl kexec` before the window closes, or open it with `--keep-kexec` |
 | "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what (and via which service, if one asked for an account) | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
@@ -2622,6 +2623,7 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | With self-protection on, **refused** without an open window; otherwise recorded |
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted. With self-protection on, the swap is **refused** without an open window except to the system's disk tools and what you accepted | With self-protection on, **refused** without an open window (the system's disk tools may read the swap); otherwise recorded |
+| Loading a tracing BPF program, with self-protection on | **Refused** without an open window | **Refused** without an open window, unless this server already loaded it, it is a known agent from its package or you accepted it | **Refused** without an open window |
 | Loading a module without a signature the kernel accepts, with self-protection on | **Refused** without an open window | **Refused** without an open window, unless this server already used such modules | **Refused** without an open window |
 | Loading a kernel for kexec, or a crash kernel other than your distribution's kdump, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
 | Hibernation | With self-protection on, **refused** without an open window unless this server had already hibernated or an account allowed it (`arx protect hibernate`); otherwise recorded | The same | The same |
@@ -3815,12 +3817,21 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
 
    **What stays in place while the gate restarts (0.1.2).** The rules above for `/proc/kcore`, `/dev/mem`, kexec and
    hibernating also live in the programs Arx leaves pinned in the kernel, so an update or a restart of the gate does not
-   lift them. Two more live there. The **swap**, and the disk the computer resumes from, are read with a window, by
+   lift them. Three more live there. The **swap**, and the disk the computer resumes from, are read with a window, by
    services and administrators alike: they hold parts of the memory of every process. The system's own tools (udev,
    blkid, swapon, LVM, fsck…) need nothing; a backup program should leave the swap file out, or you accept it from its
    alert. And a **module without a signature this kernel accepts** needs a window whoever asks for it, unless this server
    already used such modules when you turned self-protection on. To add one later (a driver built here), open the window
    and load it: Arx keeps it for this server and says so. `sudo arx protect status` lists what this server keeps.
+
+   The third one is **BPF programs that can read the kernel's memory** (the tracing ones: kprobe, tracepoint, perf_event,
+   tracing, LSM, struct_ops…). A session loads them with a window. A service, if it already did when you turned
+   self-protection on, if it is a known agent as its package installed it (falco, tetragon, bpftrace, netdata, sysdig,
+   tracee, systemd…) or if you accepted it. The kernel refuses it to the rest and Arx tells you: for a new agent, `sudo arx
+   accept <id>` from its alert, or open the window and start it (`sudo arx protect modules unlock --minutes 10`), and Arx
+   keeps it for this server. In a container they pass if there were already containers here that loaded them, and one with
+   a new image raises an alert; if there were none, the same window. The network ones (XDP, tc, cgroup) need nothing for
+   this. One that writes in the memory of other processes is always refused without a window.
 
    On Linux 6.3 or later `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at
    all until the next reboot, where nothing uses it.

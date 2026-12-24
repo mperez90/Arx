@@ -132,6 +132,11 @@ class VM:
                 return -14
             self.put(r[1], self.get(r[3], r[2]))
             return 0
+        if fn == 115:                                       # probe_read_kernel_str
+            there = r[3] >= 0x1000 and r[3] not in self.unreadable
+            text = self.get(r[3], r[2] - 1).split(b"\0")[0] + b"\0" if there else b""
+            self.put(r[1], text or bytes(r[2]))
+            return len(text) or -14
         if fn in (101, 103):                                # sysctl_get_name, sysctl_get_new_value
             text = self.name if fn == 101 else self.value
             self.put(r[2], text[:r[3] - 1].ljust(r[3], b"\0") if fn == 101 or len(text) >= r[3] else text.ljust(r[3], b"\0"))

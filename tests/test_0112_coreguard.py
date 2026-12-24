@@ -28,7 +28,7 @@ from arx.modules import bpflsm, coreguard, doctor, kguard, kshield, modguard, pr
 from arx.modules import selfprotect, setup  # noqa: E402
 
 cg = coreguard
-S, O, QUIET, TELL, TOOLS = cg.SESSIONS, cg.OTHERS, cg.QUIET, cg.TELL, cg.TOOLS
+S, O, QUIET, TELL, TOOLS, BOXES = cg.SESSIONS, cg.OTHERS, cg.QUIET, cg.TELL, cg.TOOLS, cg.CONTAINERS
 NOW, PID, UNSET = 10 ** 9, 900, 0xFFFFFFFF
 CORE, COREOK, SWAPS, WHO, OCCUPIED, TRIES = 3, 4, 5, 6, 7, 8
 MAPS = {"core": CORE, "coreok": COREOK, "swaps": SWAPS, "who": WHO, "occupied": OCCUPIED, "tries": TRIES}
@@ -37,10 +37,14 @@ REGS = {"nr": 0x78, "nr_size": 8, "load_nr": 246, "load_flags": 0x38, "load_segs
 OFF = {"tgid": 0x10, "group_leader": 0x18, "start": 0x28, "loginuid": 0x30, "mm": 0x38, "exe_file": 0x40, "f_inode": 0x20,
        "f_mode": 0x08, "i_sb": 0x28, "i_ino": 0x48, "i_generation": 0x50, "s_dev": 0x10, "i_flags": 0x0C, "i_mode": 0x00,
        "i_rdev": 0x4C + 0x10, "kexec_regs": REGS,
-       "reasons": {"LOCKDOWN_KCORE": 20, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_MODULE_SIGNATURE": 1, "LOCKDOWN_HIBERNATION": 5}}
+       "reasons": {"LOCKDOWN_KCORE": 20, "LOCKDOWN_DEV_MEM": 2, "LOCKDOWN_MODULE_SIGNATURE": 1, "LOCKDOWN_HIBERNATION": 5,
+                   "LOCKDOWN_BPF_READ_KERNEL": 23, "LOCKDOWN_BPF_WRITE_USER": 16},
+       "real_parent": 0x50, "task_fs": 0x58, "thread_pid": 0x60, "cgroups": 0x68, "fs_root": 0x18, "path_dentry": 0x08,
+       "pid_level": 0x04, "pid_numbers": 0x60, "upid_ns": 0x08, "child_reaper": 0x40, "dfl_cgrp": 0x88, "cg_level": 0xEC,
+       "cg_kn": 0x100, "cg_self": 0x10, "css_parent": 0xD0, "kn_name": 0x70}
 MM, EXE, EXE_INODE, EXE_SB, FILE, INODE, PT = (0x100000 * i for i in range(2, 9))
 KEY = bpflsm.file_key(0x800002, 77, 5)
-WAYS = {cg.KCORE: 20, cg.DEVMEM: 2, cg.MODULE: 1, cg.HIBERNATE: 5}
+WAYS = {cg.KCORE: 20, cg.DEVMEM: 2, cg.MODULE: 1, cg.HIBERNATE: 5, cg.BPFREAD: 23, cg.BPFWRITE: 16}
 
 
 def u32(*n):
@@ -53,10 +57,10 @@ def u64(*n):
 
 class Programs(unittest.TestCase):
     def ask(self, *args, flags=None, session=False, until=0, role=None, vacant=False, exe=0, pid=PID, off=None,
-            maps=MAPS, call=None, swaps=(), file=None, start=70):
+            maps=MAPS, call=None, swaps=(), file=None, start=70, more=(), unreadable=()):
         """(lo que devuelve, {marca: destino} de lo apuntado). `flags`: {código: qué se hace}; `exe`: los códigos que se
         le dejan al ejecutable de quien lo pide; `call`: (número, banderas, segmentos) de su llamada; `file`: (modo, tipo,
-        banderas, dispositivo) del fichero que abre."""
+        banderas, dispositivo) del fichero que abre; `more`: [(dirección, bytes)] de más en su memoria."""
         off = OFF if off is None else off
         who = {} if role is None else {bpflsm.who_key(pid, role, 70): u32(1)}
         self.vm = vm = VM({
@@ -86,6 +90,9 @@ class Programs(unittest.TestCase):
             put(INODE + OFF["i_flags"], u32(iflags))
             put(INODE + OFF["i_mode"], struct.pack("<H", kind | 0o660))
             put(INODE + OFF["i_rdev"], u32(dev))
+        for at, data in more:
+            put(at, data)
+        vm.unreadable = set(unreadable)
         got = vm.run(self.program(off, maps))
         tried = {}
         for k, v in vm.items(TRIES).items():
@@ -227,6 +234,89 @@ class TheSwap(Programs):
         self.assertEqual(self.ask(FILE, flags=self.RULE, swaps=(0x800003,), file=file, until=NOW + 1), (0, {}))
 
 
+class ABpfProgram(Programs):
+    """Cargar un programa de una clase que sigue punteros del núcleo: quién es, y qué se hace."""
+    program = staticmethod(cg.trace_program)
+    DENIED, PASS = (-1, {cg.CORE_MARK: cg.TRACE}), (0, {})
+    TOLD = (0, {cg.CORE_MARK: cg.TRACE | cg.WIDE})
+    ATTR, PARENT, THREAD, NS, INIT, FS, INIT_FS, SET, UNIT_CG, SLICE_CG, UNIT_KN, SLICE_KN, UNIT_NAME, SLICE_NAME = (
+        0x2000000 + 0x1000 * i for i in range(14))
+    ROOT, ELSEWHERE = 0xFFFF888000111000, 0xFFFF888000222000
+
+    def load(self, kind=26, cmd=5, unit=b"falco.service", top=b"system.slice", level=2, parent=1, ns=0, root=ROOT, gone=(),
+             flags=S | O, **k):
+        """`unit`, `top`, `level`: su cgroup; `parent`: quién lo lanzó; `ns`: cuántos espacios de procesos tiene encima;
+        `root`: su directorio raíz; `gone`: los campos que no se pueden leer."""
+        f = OFF
+        pointers = [(TASK + f["real_parent"], self.PARENT), (TASK + f["thread_pid"], self.THREAD), (TASK + f["task_fs"], self.FS),
+                    (TASK + f["cgroups"], self.SET), (self.THREAD + f["pid_numbers"] + f["upid_ns"], self.NS),
+                    (self.NS + f["child_reaper"], self.INIT), (self.INIT + f["task_fs"], self.INIT_FS),
+                    (self.INIT_FS + f["fs_root"] + f["path_dentry"], self.ROOT), (self.FS + f["fs_root"] + f["path_dentry"], root),
+                    (self.SET + f["dfl_cgrp"], self.UNIT_CG), (self.UNIT_CG + f["cg_kn"], self.UNIT_KN),
+                    (self.UNIT_CG + f["cg_self"] + f["css_parent"], self.SLICE_CG + f["cg_self"]),
+                    (self.SLICE_CG + f["cg_kn"], self.SLICE_KN), (self.UNIT_KN + f["kn_name"], self.UNIT_NAME),
+                    (self.SLICE_KN + f["kn_name"], self.SLICE_NAME)]
+        more = [(self.ATTR, u32(kind)), (self.PARENT + f["tgid"], u32(parent)), (self.THREAD + f["pid_level"], u32(ns)),
+                (self.UNIT_CG + f["cg_level"], u32(level)), (self.UNIT_NAME, unit + b"\0basura"),
+                (self.SLICE_NAME, top + b"\0basura"), *((at, u64(to)) for at, to in pointers)]
+        return self.ask(cmd, self.ATTR, flags={cg.TRACE: flags}, more=more, unreadable=gone, **k)
+
+    def test_which_ones(self):
+        for kind in range(1, 34):
+            want = self.DENIED if kind in modguard.KMEM_TYPES else self.PASS
+            for session in (True, False):
+                self.assertEqual(self.load(kind, session=session), want, kind)
+        for cmd in (0, 1, 4, 6, 7, 17, 28, 36):
+            self.assertEqual(self.load(cmd=cmd, session=True), self.PASS, cmd)
+        self.assertEqual(self.ask(5, 0, flags={cg.TRACE: S | O}, session=True), self.PASS, "sin la petición")
+
+    def test_who_is_asked(self):
+        for flags, session, want in ((S, True, self.DENIED), (S, False, self.PASS), (O, True, self.PASS), (O, False, self.DENIED),
+                                     (0, True, self.PASS), (S | O | BOXES, True, self.DENIED),
+                                     (S | O | BOXES, False, self.DENIED)):
+            self.assertEqual(self.load(flags=flags, session=session), want, (flags, session))
+        for k in ({"until": NOW + 1}, {"vacant": True}, {"role": bpflsm.ROLE_GATE}, {"role": bpflsm.ROLE_GUARD}, {"pid": 1}):
+            self.assertEqual(self.load(**k), self.PASS, k)
+        self.assertEqual(self.load(role=bpflsm.ROLE_RELAY), self.DENIED)
+
+    def test_the_listed_executables(self):
+        self.assertEqual(self.load(exe=(cg.TRACE,)), self.PASS)
+        self.assertEqual(self.load(exe=(cg.TRACE,), session=True), self.DENIED)
+        self.assertEqual(self.load(exe=(cg.SWAP, cg.KCORE)), self.DENIED)
+
+    def test_arx_as_it_starts(self):
+        for unit in (b"arx-gate.service", b"arx.service"):
+            self.assertEqual(self.load(unit=unit, top=b"arx.slice"), self.PASS, unit)
+            self.assertEqual(self.load(unit=unit, top=b"arx.slice", session=True), self.DENIED, unit)
+        for k in ({"unit": b"arx-gate.servicex"}, {"unit": b"arx-gate.service.d"}, {"unit": b"arx.servic"}, {"unit": b"arx"},
+                  {"unit": b""}, {"unit": b"xarx.service"}, {"unit": b"arx-gate.service-otra-mas-larga"},
+                  {"top": b"system.slice"}, {"top": b"arx.slice2"}, {"top": b"arx.slic"}, {"level": 1}, {"level": 3},
+                  {"parent": 2}, {"parent": PID}, {"parent": 0}):
+            self.assertEqual(self.load(**{"unit": b"arx-gate.service", "top": b"arx.slice", **k}), self.DENIED, k)
+
+    def test_a_field_that_cannot_be_read(self):
+        """Lo que no se puede leer no reconoce a nadie: ni a Arx ni a un contenedor."""
+        f, arx = OFF, {"unit": b"arx.service", "top": b"arx.slice"}
+        for at in (TASK + f["real_parent"], self.PARENT + f["tgid"], TASK + f["cgroups"], self.SET + f["dfl_cgrp"],
+                   self.UNIT_CG + f["cg_level"], self.UNIT_CG + f["cg_kn"], self.UNIT_KN + f["kn_name"], self.UNIT_NAME,
+                   self.UNIT_CG + f["cg_self"] + f["css_parent"], self.SLICE_CG + f["cg_kn"], self.SLICE_KN + f["kn_name"],
+                   self.SLICE_NAME):
+            self.assertEqual(self.load(gone=(at,), **arx), self.DENIED, hex(at))
+        for at in (TASK + f["thread_pid"], self.THREAD + f["pid_level"], self.THREAD + f["pid_numbers"] + f["upid_ns"],
+                   self.NS + f["child_reaper"], self.INIT + f["task_fs"], self.INIT_FS + f["fs_root"] + f["path_dentry"],
+                   TASK + f["task_fs"], self.FS + f["fs_root"] + f["path_dentry"]):
+            self.assertEqual(self.load(gone=(at,), root=self.ELSEWHERE, flags=S | O | BOXES), self.DENIED, hex(at))
+
+    def test_a_container(self):
+        for where in ({"ns": 1}, {"ns": 2}, {"root": self.ELSEWHERE}, {"ns": 1, "root": self.ELSEWHERE}):
+            for flags, want in ((S | O | BOXES, self.TOLD), (S | O, self.DENIED), (S, self.PASS)):
+                self.assertEqual(self.load(flags=flags, **where), want, (where, flags))
+            self.assertEqual(self.load(flags=S | O | BOXES, session=True, **where), self.DENIED, where)
+
+    def test_a_set_from_before(self):
+        self.assertEqual(self.load(session=True, maps={**MAPS, "core": None}), self.PASS)
+
+
 class TheTables(unittest.TestCase):
     def test_they_are_in_the_set(self):
         by_hook = {hook: (link, build) for hook, link, build, _name in bpflsm.SEC_PROGRAMS}
@@ -246,12 +336,18 @@ class TheTables(unittest.TestCase):
 
     def btf(self, reasons=OFF["reasons"], gone=()):
         fields = {("file", "f_mode"): 8, ("inode", "i_flags"): 12, ("inode", "i_mode"): 0, ("inode", "i_rdev"): 0x5C,
-                  ("task_struct", "loginuid"): 0x30, ("task_struct", "mm"): 0x38, ("mm_struct", "exe_file"): 0x40}
+                  ("task_struct", "loginuid"): 0x30, ("task_struct", "mm"): 0x38, ("mm_struct", "exe_file"): 0x40,
+                  **{at: 8 * i for i, at in enumerate((
+                      ("task_struct", "real_parent"), ("task_struct", "fs"), ("fs_struct", "root"), ("path", "dentry"),
+                      ("task_struct", "thread_pid"), ("pid", "level"), ("pid", "numbers"), ("upid", "ns"),
+                      ("pid_namespace", "child_reaper"), ("task_struct", "cgroups"), ("css_set", "dfl_cgrp"), ("cgroup", "level"),
+                      ("cgroup", "kn"), ("cgroup", "self"), ("cgroup_subsys_state", "parent"), ("kernfs_node", "name")))}}
         return types.SimpleNamespace(member=lambda s, f: None if f in gone else fields.get((s, f)), types=True), reasons
 
     def test_what_each_hook_needs(self):
         for reasons, gone, want in ((OFF["reasons"], (), set()), ({}, (), {"core"}), ({"OTHER": 1}, (), {"core"}),
-                                    (OFF["reasons"], ("i_flags",), {"swap"}), (OFF["reasons"], ("loginuid", "mm"), set())):
+                                    (OFF["reasons"], ("i_flags",), {"swap"}), (OFF["reasons"], ("loginuid", "mm"), set()),
+                                    *((OFF["reasons"], (field,), {"trace"}) for field in ("child_reaper", "ns", "self", "name"))):
             btf, known = self.btf(reasons, gone)
             with mock.patch.object(kshield, "enum_values", lambda t, name: known), \
                     mock.patch.object(modguard, "kexec_regs", lambda t: REGS):
@@ -288,6 +384,57 @@ class WhatThisServerUses(unittest.TestCase):
         self.put("lib/modules/6.1.0/extra/older.ko")
         self.assertEqual(cg.foreign_modules(self.root), ["nvidia", "vboxdrv", "wire_guard", "x"])
         self.assertEqual(cg.foreign_modules(self.root + "/nada"), [])
+
+    def process(self, pid, exe, fds=(), cgroup="0::/system.slice/x.service", login=str(0xFFFFFFFF), nspid=None, root=None):
+        """Un proceso en self.root/proc, con esos descriptores: [(a qué apunta, su fdinfo)]."""
+        self.put(f"proc/{pid}/cgroup", cgroup + "\n")
+        self.put(f"proc/{pid}/loginuid", login)
+        self.put(f"proc/{pid}/status", f"Name:\tx\nNSpid:\t{nspid or pid}\n")
+        os.makedirs(os.path.join(self.root, f"proc/{pid}/fd"), exist_ok=True)
+        os.symlink(exe, os.path.join(self.root, f"proc/{pid}/exe"))
+        os.symlink(root or self.root, os.path.join(self.root, f"proc/{pid}/root"))
+        for i, (to, info) in enumerate(fds):
+            os.symlink(to, os.path.join(self.root, f"proc/{pid}/fd/{i}"))
+            self.put(f"proc/{pid}/fdinfo/{i}", info)
+
+    PROG = ("anon_inode:bpf-prog", "pos:\t0\nprog_type:\t2\nprog_jited:\t1\n")
+
+    def test_who_loads_bpf_programs(self):
+        from arx.modules import containers, fusefence, procid
+        docker = "0::/system.slice/docker-" + "a" * 64 + ".scope"
+        away = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, away, True)
+        self.process(1, "/usr/lib/systemd/systemd", [self.PROG])
+        self.process(10, "/usr/bin/falco", [("/dev/null", ""), self.PROG])
+        self.process(11, "/usr/sbin/agente (deleted)", [("anon_inode:bpf_link", "link_type:\tperf\n")])
+        self.process(12, "/usr/sbin/otro", [("anon_inode:bpf-link", "link_type:\ttracing\n")])
+        self.process(13, "/usr/sbin/red", [("anon_inode:bpf-prog", "prog_type:\t3\n"), ("anon_inode:bpf_link", "link_type:\txdp\n"),
+                                          ("anon_inode:bpf-map", "prog_type:\t2\n"), ("socket:[4]", "link_type:\tperf\n")])
+        self.process(14, "/home/ana/x", [self.PROG])                                             # no es de root
+        self.process(15, "/usr/bin/bpftrace", [self.PROG], login="1000")
+        self.process(16, "/usr/bin/python3", [self.PROG], cgroup="0::/arx.slice/x.scope")
+        self.process(17, "/usr/bin/python3", [self.PROG], cgroup="0::/system.slice/arx-gate.service")
+        self.process(18, "/usr/bin/python3", [self.PROG])                                        # el que se salta
+        self.process(20, "/app/sonda", [self.PROG], cgroup=docker, nspid="20 1", root=away)
+        self.process(21, "/usr/sbin/enjaulado", [self.PROG], root=away)
+        self.process(22, "/usr/bin/anidado", [self.PROG], nspid="22 1")
+        self.put("proc/self/x")
+        with mock.patch.object(procid, "trusted_file", lambda p: p if p.startswith("/usr/") else None), \
+                mock.patch.object(fusefence, "proc_stat", os.stat), \
+                mock.patch.object(containers, "image_name", lambda box: self.image):
+            for self.image, name in (("falcosecurity/falco", "falcosecurity/falco"), (None, "docker")):
+                self.assertEqual(cg.loaders(self.root + "/proc", {18}), (
+                    ["/usr/bin/falco", "/usr/sbin/agente", "/usr/sbin/otro"], sorted([name, "chroot:enjaulado", "chroot:anidado"])))
+            self.assertEqual(cg.box_of(20, self.root + "/proc"), "docker")
+            self.assertIsNone(cg.box_of(10, self.root + "/proc"))
+            self.assertIsNone(cg.box_of(99, self.root + "/proc"))
+        self.assertEqual(cg.loaders(self.root + "/nada"), ([], []))
+
+    def test_where_the_gate_runs(self):
+        for text, want in (("0::/arx.slice/arx-gate.service\n", True), ("1:cpu:/x\n0::/arx.slice/arx-gate.service\n", True),
+                           ("0::/system.slice/arx-gate.service\n", False), ("0::/arx.slice/arx-gate.service/x\n", False),
+                           ("0::/\n", False), ("1:name=systemd:/arx.slice/arx-gate.service\n", False), ("", False)):
+            self.assertIs(cg.in_own_units(self.put("cgroup", text)), want, text)
 
     def test_a_laptop(self):
         for text, want in (("10\n", True), ("9", True), ("31\n", True), ("3\n", False), ("1\n", False), ("", False),
@@ -326,15 +473,19 @@ class WhatThisServerUses(unittest.TestCase):
             ask.assert_called_once_with()
 
     def test_the_base_that_was_kept(self):
+        none = {"loaders": [], "boxes": []}
         self.assertEqual(cg.clean_base({"modules": ["b", "a", "a"], "hibernate": "used", "at": 5, "x": 1}),
-                         {"modules": ["a", "b"], "hibernate": "used", "at": 5})
+                         {"modules": ["a", "b"], **none, "hibernate": "used", "at": 5})
+        self.assertEqual(cg.clean_base({"modules": [], "loaders": ["/b", "/a", "c", 7], "boxes": ["x", "x"], "hibernate": ""}),
+                         {"modules": [], "loaders": ["/a", "/b"], "boxes": ["x"], "hibernate": "", "at": 0})
+        self.assertEqual({k: cg.clean_base({"modules": [], "loaders": "/a", "boxes": 3})[k] for k in none}, none)
         for how, want in ((None, None), ("", ""), ("accepted", "accepted"), ("laptop", ""), (True, "")):
             self.assertEqual(cg.clean_base({"modules": [], "hibernate": how, "at": "x"}),
-                             {"modules": [], "hibernate": want, "at": 0}, how)
+                             {"modules": [], **none, "hibernate": want, "at": 0}, how)
         self.assertEqual(cg.clean_base({"modules": []})["hibernate"], None)
         for bad in (None, [], {}, {"modules": "zfs"}):
             self.assertIsNone(cg.clean_base(bad))
-        core = {"modules": ["zfs"], "hibernate": "", "at": 3}
+        core = {"modules": ["zfs"], **none, "hibernate": "", "at": 3}
         self.assertEqual(procguard.clean_base({"ha": [], "at": 1, "core": core})["core"], core)
         self.assertNotIn("core", procguard.clean_base({"ha": [], "at": 1, "core": 7}))
 
@@ -353,12 +504,12 @@ class WhatThisServerUses(unittest.TestCase):
 
 
 class TheRules(unittest.TestCase):
-    CLEAN = {"modules": [], "hibernate": "", "at": 1}
+    CLEAN = {"modules": [], "loaders": [], "boxes": [], "hibernate": "", "at": 1}
 
     def test_a_server_that_used_none_of_it(self):
         self.assertEqual(cg.rules(self.CLEAN, True), {
             cg.KCORE: S | O, cg.DEVMEM: S, cg.HIBERNATE: S | O | QUIET, cg.SWAP: S | O | TOOLS, cg.MODULE: S | O,
-            cg.KEXEC: S | O, cg.CRASH: S | TELL})
+            cg.KEXEC: S | O, cg.CRASH: S | TELL, cg.TRACE: S | O, cg.BPFREAD: S, cg.BPFWRITE: S | O})
 
     def test_what_changes_them(self):
         self.assertEqual(cg.rules(self.CLEAN, False)[cg.DEVMEM], S | O)
@@ -367,7 +518,12 @@ class TheRules(unittest.TestCase):
             self.assertEqual(cg.rules({**self.CLEAN, "hibernate": how}, True)[cg.HIBERNATE], 0, how)
         self.assertEqual(cg.rules({**self.CLEAN, "modules": ["zfs"]}, True)[cg.MODULE], S | TELL)
         self.assertEqual(set(cg.rules(self.CLEAN, True, memory=False)), {cg.MODULE, cg.KEXEC, cg.CRASH})
-        self.assertEqual(set(cg.rules(self.CLEAN, True, code=False)), {cg.KCORE, cg.DEVMEM, cg.HIBERNATE, cg.SWAP})
+        self.assertEqual(set(cg.rules(self.CLEAN, True, code=False)),
+                         {cg.KCORE, cg.DEVMEM, cg.HIBERNATE, cg.SWAP, cg.TRACE, cg.BPFREAD, cg.BPFWRITE})
+        boxed = {**self.CLEAN, "boxes": ["falco"]}
+        for base, units, want in ((boxed, True, S | O | BOXES), (self.CLEAN, False, S), (boxed, False, S | BOXES),
+                                  ({**self.CLEAN, "loaders": ["/usr/bin/x"]}, True, S | O)):
+            self.assertEqual(cg.rules(base, True, units=units)[cg.TRACE], want)
 
     def test_the_executables(self):
         paths = {"/usr/sbin/makedumpfile": kshield.X_KCORE, "/usr/sbin/blkid": kshield.X_SWAP,
@@ -378,14 +534,26 @@ class TheRules(unittest.TestCase):
                                                  b"/opt/x": 1 << cg.DEVMEM | 1 << cg.SWAP})
         for tool in ("systemd-logind", "systemd-sleep", "swapon", "btrfs"):
             self.assertIn(tool, kshield.SWAP_TOOLS)
+        self.assertIn("systemd-nsresourced", kshield.BPF_TOOLS)
+
+    def test_the_executables_that_load_bpf_programs(self):
+        from arx.modules import procid
+        exempt = {"/usr/bin/falco": kshield.X_BPFREAD, "/usr/bin/agente": kshield.X_SWAP}
+        with mock.patch.object(kshield, "exempt_paths", lambda learned: exempt), \
+                mock.patch.object(procid, "trusted_file", lambda p: None if p.startswith("/home") else p), \
+                mock.patch.object(cg, "file_ids", lambda want: {p: p.encode() for p in want}):
+            self.assertEqual(cg.allowed(None, ["/usr/bin/agente", "/usr/bin/tetragon", "/home/x"]), {
+                b"/usr/bin/falco": 1 << cg.TRACE, b"/usr/bin/agente": 1 << cg.TRACE | 1 << cg.SWAP,
+                b"/usr/bin/tetragon": 1 << cg.TRACE})
 
 
 class TheBase(unittest.TestCase):
     def setUp(self):
-        self.c, self.there = cg.CoreGuard(), ["zfs"]
-        p = mock.patch.object(cg, "foreign_modules", lambda: list(self.there))
-        p.start()
-        self.addCleanup(p.stop)
+        self.c, self.there, self.bpf = cg.CoreGuard(), ["zfs"], ([], [])
+        for p in (mock.patch.object(cg, "foreign_modules", lambda: list(self.there)),
+                  mock.patch.object(cg, "loaders", lambda skip: self.bpf)):
+            p.start()
+            self.addCleanup(p.stop)
 
     def look(self, had, window=False, trusted=True, wish=False, now=100.0):
         base, added = self.c.look(had, now, window, trusted, wish)
@@ -400,6 +568,35 @@ class TheBase(unittest.TestCase):
             self.assertEqual(got[1], {"modules": ["zfs"], **({"hibernate": how} if how else {})})
             self.assertIs(self.c.hibernates(), how != "")
 
+    def test_who_already_loaded_bpf_programs(self):
+        self.there, self.c.told, self.bpf = [], False, (["/usr/bin/falco"], ["agente"])
+        base, added = self.c.look(None, 100.0, False, True, skip={5})
+        self.assertEqual((base["loaders"], base["boxes"], added),
+                         (["/usr/bin/falco"], ["agente"], {"loaders": ["/usr/bin/falco"], "boxes": ["agente"]}))
+        self.assertTrue(self.c.usual("agente"))
+        self.assertFalse(self.c.usual("otro"))
+        self.assertFalse(self.c.usual(None))
+        self.bpf = (["/usr/bin/tetragon"], ["agente", "otro"])
+        self.assertEqual(self.c.look(base, 200.0, False, True), (base, {}))
+        got, added = self.c.look(base, 300.0, True, True)
+        self.assertEqual((got["loaders"], got["boxes"]), (["/usr/bin/falco", "/usr/bin/tetragon"], ["agente", "otro"]))
+        self.assertEqual(added, {"loaders": ["/usr/bin/tetragon"], "boxes": ["otro"]})
+
+    def test_when_one_of_them_is_updated(self):
+        """En cuanto el fichero es otro, los mapas se escriben de nuevo."""
+        self.bpf, now = (["/usr/bin/falco"], []), {"/usr/bin/falco": 1, "/opt/x": 1, "/opt/y": 1}
+        self.c.look(None, 100.0, False, True)
+        with mock.patch.object(cg, "signature", lambda paths: tuple(now[p] for p in paths)), \
+                mock.patch.object(cg, "allowed", lambda learned, trusted: {}), mock.patch.object(cg, "swap_ids", set):
+            self.c.prepare({"/opt/x": kshield.X_BPFREAD | kshield.X_SWAP, "/opt/y": kshield.X_SWAP})
+            self.assertFalse(self.c.due(101.0, False))
+            for path, want in (("/usr/bin/falco", True), ("/opt/x", True), ("/opt/y", False)):
+                now[path] += 1
+                self.assertIs(self.c.due(101.0, False), want, path)
+                self.c.prepare({"/opt/x": kshield.X_BPFREAD})
+                self.assertFalse(self.c.due(101.0, False))
+        self.assertEqual(cg.signature(["/no/existe"]), (None,))
+
     def test_the_guardian_says_it_later(self):
         for told, want, added in ((True, "used", {"hibernate": "used"}), (False, "", {})):
             self.c.told, self.c.base, self.c.at = None, None, None
@@ -412,7 +609,7 @@ class TheBase(unittest.TestCase):
             self.assertFalse(self.c.due(101.0, False))
 
     def test_once_kept_it_only_grows_with_a_window(self):
-        had = {"modules": ["zfs"], "hibernate": "", "at": 1}
+        had = {"modules": ["zfs"], "loaders": [], "boxes": [], "hibernate": "", "at": 1}
         self.there, self.c.told = ["nvidia"], True
         kept = {"modules": ["zfs"], "hibernate": ""}
         self.assertEqual(self.look(had, wish=True), (kept, {}))
@@ -448,10 +645,10 @@ class Sec:
 
 
 class TheMaps(unittest.TestCase):
-    BASE = {"modules": [], "hibernate": "", "at": 1}
+    BASE = {"modules": [], "loaders": [], "boxes": [], "hibernate": "", "at": 1}
 
     def setUp(self):
-        self.c, self.sec, self.fail = cg.CoreGuard(), Sec(), False
+        self.c, self.sec, self.fail, self.units = cg.CoreGuard(), Sec(), False, True
         self.c.base = dict(self.BASE)
         self.ok, self.dev = {b"k" * 16: 1 << cg.SWAP}, {0x800003}
 
@@ -464,7 +661,8 @@ class TheMaps(unittest.TestCase):
                   mock.patch.object(bpflsm, "map_delete", lambda fd, k: self.sec.maps[fd].pop(k)),
                   mock.patch.object(bpflsm, "map_items", lambda fd, *spec: dict(self.sec.maps[fd])),
                   mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 100),
-                  mock.patch.object(cg, "allowed", lambda learned: self.ok), mock.patch.object(cg, "swap_ids", lambda: self.dev),
+                  mock.patch.object(cg, "allowed", lambda learned, trusted: self.ok if trusted == self.c.base["loaders"] else None),
+                  mock.patch.object(cg, "swap_ids", lambda: self.dev), mock.patch.object(cg, "in_own_units", lambda: self.units),
                   mock.patch.object(kshield, "strict_devmem", lambda: True)):
             p.start()
             self.addCleanup(p.stop)
@@ -478,7 +676,7 @@ class TheMaps(unittest.TestCase):
         self.assertTrue(self.c.apply(self.sec))
         self.assertEqual({k: self.rule(k) for k in cg.NAMES}, {k: (f, 0, 0) for k, f in cg.rules(self.BASE, True).items()})
         self.assertEqual((self.sec.maps[2], self.sec.maps[3]), ({b"k" * 16: u32(1 << cg.SWAP)}, {u32(0x800003): u32(1)}))
-        self.assertEqual([fd for fd, _k in self.sec.wrote], [2, 3] + [1] * 7, "lo que pasa, antes que lo que se niega")
+        self.assertEqual([fd for fd, _k in self.sec.wrote], [2, 3] + [1] * 10, "lo que pasa, antes que lo que se niega")
         self.assertEqual(self.c.flags(), cg.rules(self.BASE, True))
         self.sec.wrote.clear()
         self.assertTrue(self.c.apply(self.sec))
@@ -539,6 +737,11 @@ class TheMaps(unittest.TestCase):
             self.assertEqual(st["rules"]["swap"], S | O | TOOLS)
             self.c.base = {**self.BASE, "hibernate": "used"}
             self.assertIs(self.c.status()["ask"], False)
+        self.assertIs(st["units"], True)
+        self.units = False
+        self.c.prepare(None)
+        self.assertIs(self.c.status()["units"], False)
+        self.assertEqual(self.c._want["core"][u32(cg.TRACE)], S)
 
     def test_what_is_told_once(self):
         """La lectura del swap que kshield apunta y deja pasar, y que niega el programa de aquí, la dice este módulo."""
@@ -569,9 +772,12 @@ class InTheKeeper(unittest.TestCase):
         k.memlock = lambda: self.memory
         k.sec, k._registered, self.there, self.memory = Sec(), lambda: True, [], True
         self.applied = []
+        self.bpf, self.skipped = ([], []), []
         for p in (mock.patch.object(cg, "foreign_modules", lambda: list(self.there)),
+                  mock.patch.object(cg, "loaders", lambda skip: self.skipped.append(skip) or self.bpf),
+                  mock.patch.object(selfprotect, "_main_pid", lambda unit: 7 if unit == "arx.service" else None),
                   mock.patch.object(cg.CoreGuard, "apply", lambda c, sec: self.applied.append((sec, c.until, c._want))),
-                  mock.patch.object(cg, "allowed", lambda learned: {}), mock.patch.object(cg, "swap_ids", set),
+                  mock.patch.object(cg, "allowed", lambda learned, trusted: {}), mock.patch.object(cg, "swap_ids", set),
                   mock.patch.object(kshield, "strict_devmem", lambda: True),
                   mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 0)):
             p.start()
@@ -584,7 +790,8 @@ class InTheKeeper(unittest.TestCase):
         self.there = ["zfs"]
         self.k._core().told = False
         self.k._sync_core()
-        self.assertEqual(self.core(), {"modules": ["zfs"], "hibernate": ""})
+        self.assertEqual(self.core(), {"modules": ["zfs"], "loaders": [], "boxes": [], "hibernate": ""})
+        self.assertEqual(self.skipped, [{7, os.getpid()}])
         self.assertEqual([(e["action"], e["added"], e["later"]) for e in self.k.events],
                          [("self_host_core", {"modules": ["zfs"]}, False)])
         self.k._persist_auth.assert_called_once_with()
@@ -637,6 +844,11 @@ class InTheKeeper(unittest.TestCase):
             self.assertEqual(self.applied[-1][1], 0)
             self.there = [*self.there, field]
         self.assertEqual([e["later"] for e in self.k.events], [True, True])
+        self.there, self.bpf = self.core()["modules"], (["/usr/bin/falco"], [])
+        with mock.patch.object(self.k, "unlocked_until", selfprotect.time.time() + 60):
+            self.k._sync_core()
+        self.assertEqual(self.core()["loaders"], ["/usr/bin/falco"])
+        self.assertEqual((self.k.events[-1]["added"], self.k.events[-1]["later"]), ({"loaders": ["/usr/bin/falco"]}, True))
 
     def test_only_a_registered_gate_writes(self):
         for sec, registered in ((None, True), (Sec(), False), (Sec(), None)):
@@ -698,6 +910,41 @@ class InTheKeeper(unittest.TestCase):
         self.k._core_seen = True
         self.assertFalse(self.k._core_told(wide, 7))
         self.assertTrue(self.k._core_told(a, 7))
+        self.k._core().base = {"boxes": ["agente"]}
+        for box, passed, want in (("agente", True, False), ("otro", True, True), (None, True, True), ("agente", False, True)):
+            bpf = {**a, "target": cg.TRACE | (cg.WIDE if passed else 0)}
+            with mock.patch.object(cg, "box_of", lambda pid, box=box: box if pid == 9 else "?"):
+                self.assertIs(self.k._core_told(bpf, 7), want, (box, passed))
+            self.assertEqual(bpf["box"], box)
+
+    def test_whose_session_it_is(self):
+        real = open
+        for text, want in (("1000", {"session": True, "loginuid": 1000}), (str(0xFFFFFFFF), {"session": False}),
+                           ("", {"session": None}), (None, {"session": None})):
+            def fake(path, *a, text=text, **kw):
+                if path != "/proc/9/loginuid":
+                    return real(path, *a, **kw)
+                if text is None:
+                    raise FileNotFoundError(path)
+                return io.StringIO(text)
+            with mock.patch("builtins.open", fake):
+                self.assertEqual(selfprotect._whose_login(9), want)
+
+    def test_what_goes_with_an_attempt(self):
+        k = self.k
+        k.sg = k.mg = k.kc = None
+        k._gates_that_left, k._who_tried = dict, lambda tried: []
+        who = {"session": True, "loginuid": 1000}
+        k.sec.lost = 0
+        for sig, target, box, want in ((cg.CORE_MARK, cg.TRACE, "agente", {**who, "box": "agente"}),
+                                       (cg.CORE_MARK, cg.TRACE, None, who), (cg.CORE_MARK, cg.KCORE, "agente", who),
+                                       (255, 9, "agente", {})):
+            k.sec.attempts = lambda sig=sig, target=target: [
+                {"sender": 9, "sig": sig, "n": 1, "target": target, "uid": 0, "comm": "x"}]
+            with mock.patch.object(selfprotect, "_whose_login", lambda pid: dict(who) if pid == 9 else {}), \
+                    mock.patch.object(cg, "box_of", lambda pid, box=box: box):
+                ev, = [e for e in k.poll() if e.get("sig") == sig]
+            self.assertEqual({n: ev[n] for n in ("session", "loginuid", "box") if n in ev}, want, (sig, target, box))
 
 
 class TheLock(unittest.TestCase):
@@ -726,8 +973,9 @@ class WhatThePersonSees(unittest.TestCase):
             f = self.find(target=code, session=True)
             self.assertIn("el núcleo frenó a dd (pid 9, uid 0) cuando intentó", f["detail"])
             self.assertIn("sudo arx protect modules unlock --minutes 10", f["why"])
-            self.assertEqual(f["sev"], "med" if code == cg.SWAP else "high")
-            self.assertEqual(f["kind"], "kernel_code_denied" if code in (cg.MODULE, cg.KEXEC, cg.CRASH) else "memory_access")
+            self.assertEqual(f["sev"], "med" if code in (cg.SWAP, cg.TRACE) else "high")
+            self.assertEqual(f["kind"], "kernel_code_denied" if code in (cg.MODULE, cg.KEXEC, cg.CRASH) else
+                             "bpf_load" if code == cg.TRACE else "memory_access")
             texts.add(f["detail"])
         self.assertEqual(len(texts), len(cg.NAMES))
 
@@ -735,6 +983,41 @@ class WhatThePersonSees(unittest.TestCase):
         f = self.find(target=cg.MODULE | cg.WIDE)
         self.assertEqual((f["kind"], f["sev"]), ("kernel_code_load", "info"))
         self.assertNotEqual(f["fp_key"], self.find(target=cg.MODULE)["fp_key"])
+
+    def test_an_account_that_does_not_administer(self):
+        from arx.modules import privwatch
+        with mock.patch.object(privwatch, "_is_admin", lambda uid: {1000: True, 1001: False}.get(uid)):
+            for uid, crit in ((1000, False), (1001, True), (1002, False), (None, False)):
+                for code in cg.NAMES:
+                    f = self.find(target=code, session=True, loginuid=uid, exe="/usr/bin/bpftool")
+                    self.assertEqual(f["sev"] == "crit", crit, (uid, code))
+                    self.assertEqual(f["target"].get("session"), "nonadmin" if crit else None)
+            self.assertNotEqual(self.find(target=cg.TRACE, session=False, loginuid=1001)["sev"], "crit")
+            self.assertEqual(self.find(target=cg.MODULE | cg.WIDE, session=True, loginuid=1001)["sev"], "info")
+
+    def test_a_bpf_program(self):
+        from arx.modules import procid
+        why = "sudo arx protect modules unlock --minutes 10"
+        with mock.patch.object(kshield, "_exempt_item", lambda e, cls, bit: {"item": (cls, bit)}), \
+                mock.patch.object(procid, "package_state", lambda path: self.state):
+            f = self.find(target=cg.TRACE, session=False)
+            self.assertEqual((f["kind"], f["sev"], f["item"]), ("bpf_load", "high", ("service", kshield.X_BPFREAD)))
+            self.assertIn(why, f["why"])
+            self.assertNotIn("item", self.find(target=cg.TRACE, session=None))
+            box = self.find(target=cg.TRACE, session=False, box="agente")
+            self.assertEqual((box["sev"], box["target"]["container"], "item" in box), ("high", "agente", False))
+            self.assertIn("en el contenedor agente", box["detail"])
+            self.assertIn(why, box["why"])
+            told = [self.find(target=cg.TRACE | cg.WIDE, session=False, **k) for k in ({"box": "agente"}, {"box": "otro"}, {})]
+            self.assertEqual([(t["kind"], t["sev"]) for t in told], [("bpf_load", "med")] * 3)
+            self.assertIn("en el contenedor agente", told[0]["detail"])
+            self.assertIn("en otro directorio raíz", told[2]["detail"])
+            self.assertEqual(len({x["fp_key"] for x in (f, box, *told)}), 5)
+            for self.state, exe, sev in ((None, "/usr/sbin/bpftool", "info"), ("intact", "/usr/lib/systemd/systemd", "info"),
+                                         ("modified", "/usr/sbin/bpftool", "med"), ("foreign", "/tmp/bpftool", "med"),
+                                         ("foreign", "/usr/lib/systemd/systemd", "med"), ("intact", "/usr/bin/bpftrace", "med"),
+                                         ("intact", None, "med")):
+                self.assertEqual(self.find(target=cg.TRACE, session=True, exe=exe)["sev"], sev, (self.state, exe))
 
     def test_a_service_that_reads_the_swap_can_be_accepted(self):
         item = {"kernel_exempt": ["/usr/bin/dd", kshield.X_SWAP]}
@@ -752,6 +1035,8 @@ class WhatThePersonSees(unittest.TestCase):
             self.assertEqual(f["sev"], sev)
             self.assertIn("zfs", f["detail"])
             self.assertIn("hibernación", f["detail"])
+        f, = selfprotect.findings([{"action": "self_host_core", "added": {"loaders": ["/usr/bin/falco"], "boxes": ["agente"]}}])
+        self.assertIn("falco, el contenedor agente", f["detail"])
         yes, = selfprotect.findings([{"action": "self_hibernate", "allow": True, "account": "ana", "at": 5}])
         no, = selfprotect.findings([{"action": "self_hibernate", "allow": False, "account": "ana", "at": 6}])
         self.assertIn("ana", yes["detail"])
@@ -767,6 +1052,10 @@ class WhatThePersonSees(unittest.TestCase):
         self.assertIn("sudo arx protect hibernate allow", lines[2])
         self.assertIn("file_open", lines[3])
         self.assertEqual(len(cg.status_lines({"coreguard": {**got, "base": None, "missing": [], "ask": False}})), 1)
+        self.assertEqual(cg.problems({"coreguard": {**got, "missing": [], "units": True}}), [])
+        (hook, why), = cg.problems({"coreguard": {**got, "missing": [], "units": False}})
+        self.assertEqual(hook, "bpf")
+        self.assertIn("su propia unidad", why)
 
     def test_doctor(self):
         st = {"procguard": {"loaded": [], "missing": {}}, "coreguard": {"on": True, "missing": ["kload"]}}
