@@ -776,7 +776,7 @@ def _extend_containment(blk: dict) -> int:
     if tool == "sigstop" and exe.startswith(baseline._SYSTEM_DIRS):
         return 0   # 03-H12: los procesos nuevos de un programa del sistema no se suspenden «por ser ese programa»
     births: dict = {}
-    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
+    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._spared(p)]
     if tool == "sigstop":
         cands = [p for p in pids if p not in (revert.get("pids") or [])]
         plan = {"tool": "sigstop", "exe": exe, "pids": cands, "pid_only": True,

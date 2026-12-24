@@ -25,6 +25,8 @@ fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 waitfor() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 on() { limactl shell "$VM" sudo env ARX_LANG=en bash -c "$1"; }
+# testigo: cat lo intentó y el núcleo contestó que no (EPERM o EACCES), no que el fichero no esté
+denied_read() { on "cat '$1' 2>&1 >/dev/null | grep -qE 'Operation not permitted|Permission denied'"; }
 # un código NUEVO de una cuenta, con su secreto tomado como lo haría la persona: el fichero de alta de `arx setup` o el
 # que el lab guardó al dar de alta al subadmin (secrets.json ya no lo tiene en cuanto el gate lo toma)
 fresh() {
@@ -98,7 +100,7 @@ check "el gate escribe su fichero (0600)" waitfor 30 on "test \"\$(stat -c %a /v
 check "y el guardián los quita de secrets.json" waitfor 90 disk_gone "$ACCT"
 
 step "3. nadie más puede leerlo"
-check "root no puede abrirlo (el núcleo lo niega)" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "root no puede abrirlo (el núcleo lo niega)" denied_read /var/lib/arx/gate-totp.json
 check "arx protect lo dice (fijado en bpffs)" on "arx protect | grep -q 'also with the gate stopped (pinned in bpffs)'"
 check "el intento es un aviso crítico" waitfor 60 on "grep -q \"read the secrets of the Arx accounts' codes\" /var/lib/arx/incidents.jsonl"
 
@@ -137,13 +139,15 @@ from arx.modules import selfprotect as s; print((s.ask_gate({'op': 'status'}) or
 if on "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"; then
     pass "el conjunto está fijado en bpffs"
     # lo destructivo, solo con el conjunto fijado (si no, un umount que pasa deja la VM sin bpffs hasta reiniciar)
+    # testigo: después del intento, el fichero fijado sigue ahí (ls lo ve)
     check "root no quita lo fijado" on "! rm -f /sys/fs/bpf/arx-sec-*/who 2>/dev/null && ls /sys/fs/bpf/arx-sec-*/who >/dev/null"
-    check "ni desmonta /sys/fs/bpf" on "! umount /sys/fs/bpf 2>/dev/null"
+    # testigo: después del intento, /sys/fs/bpf sigue montado
+    check "ni desmonta /sys/fs/bpf" on "umount /sys/fs/bpf 2>/dev/null; mountpoint -q /sys/fs/bpf"
 else
     fail "el conjunto está fijado en bpffs (el gate dice: $(gate_secrets))"
 fi
 on "systemctl stop arx-gate"
-check "con el gate PARADO, root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "con el gate PARADO, root sigue sin poder abrirlo" denied_read /var/lib/arx/gate-totp.json
 # verificación de c0dbcc0 (alta): un programa BPF escribía en un mapa por un descriptor de SOLO LECTURA
 on "cat > /root/rofd.py" <<'PY'
 import ctypes, glob, struct, sys
@@ -168,14 +172,15 @@ on "systemctl start arx-gate"
 check "el gate vuelve" waitfor 60 on "systemctl is-active -q arx-gate"
 check "el guardián le pasa los secretos (relevo, en segundos)" waitfor 20 on "arx protect | grep -q 'pinned in bpffs'"
 check "el código del superadmin sigue valiendo tras el relevo (protect unlock: «Open for»)" code_ok
-check "y root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "y root sigue sin poder abrirlo" denied_read /var/lib/arx/gate-totp.json
 check "la memoria del gate, fuera del swap" on "arx protect | grep -q 'locked (never written to swap)'"
 
 step "6b. código ajeno en el gate (verificación de c0dbcc0): sin relevo"
 on "systemctl set-environment LD_PRELOAD=/nonexistent-arx-lab.so"
 on "systemctl restart arx-gate"
+# testigo: el gate tiene proceso y su entorno se leyó (no vacío)
 check "con LD_PRELOAD en el entorno de systemd, el gate no lo recibe (UnsetEnvironment)" waitfor 30 on \
-    "G=\$(systemctl show -p MainPID --value arx-gate); ! tr '\\0' '\\n' < /proc/\$G/environ | grep -q '^LD_PRELOAD='"
+    "G=\$(systemctl show -p MainPID --value arx-gate) && [ \"\$G\" != 0 ] && e=\$(tr '\\0' '\\n' < /proc/\$G/environ) && [ -n \"\$e\" ] && ! grep -q '^LD_PRELOAD=' <<<\"\$e\""
 check "y el relevo se hace" waitfor 20 on "arx protect | grep -q 'pinned in bpffs'"
 on "systemctl unset-environment LD_PRELOAD"
 on "ls /lib/*-linux-gnu/libdl.so.2 | head -1 > /etc/ld.so.preload; systemctl restart arx-gate"
@@ -189,11 +194,12 @@ OLDSET=$(on "ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | head -1")
 check "reinstalar el paquete (preinst para los dos; postinst los arranca)" on "cd /tmp/arxsrc && \
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq --reinstall ./dist/arx_all.deb >/dev/null 2>&1"
 check "el guardián y el gate vuelven" waitfor 60 on "systemctl is-active -q arx && systemctl is-active -q arx-gate"
+# testigo: había un conjunto antes (OLDSET) y ahora hay uno
 check "el gate nuevo fija un conjunto nuevo y el vacante se va" waitfor 60 on \
-    "test \"\$(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null)\" != '' && ! test -e '$OLDSET'"
+    "[ -n '$OLDSET' ] && test \"\$(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null)\" != '' && ! test -e '$OLDSET'"
 check "y lee los secretos sin esperar a nadie" waitfor 60 on "arx protect | grep -q 'pinned in bpffs'"
 check "el código del superadmin vale tras la actualización (protect unlock: «Open for»)" code_ok
-check "root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "root sigue sin poder abrirlo" denied_read /var/lib/arx/gate-totp.json
 
 step "8. mantenimiento normal (ventana, parar el guardián, reiniciar el gate): la salida sin reiniciar"
 R=$(acct protect unlock)
@@ -217,7 +223,7 @@ assert accounts.check_code('$ACCT', totp._code(base64.b32decode(secret), int(tim
 KEY=$NEWKEY
 check "el gate empieza de nuevo con lo que tiene, sin esperar" waitfor 30 on "arx protect | grep -q 'pinned in bpffs'"
 check "el código nuevo vale (protect unlock: «Open for»)" code_ok
-check "y root no abre el fichero nuevo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "y root no abre el fichero nuevo" denied_read /var/lib/arx/gate-totp.json
 # verificación de e8f946b: el conjunto viejo lista el inodo del fichero de antes hasta reiniciar; si se liberara, ext4 lo
 # daría a otro fichero y nadie podría abrirlo
 check "el fichero de antes, aparte (su inodo sigue ocupado)" on "ls /var/lib/arx/gate-totp.json.locked-arx-sec-* >/dev/null 2>&1"
@@ -244,7 +250,7 @@ check "matar al gate y, en cuanto se puede, al guardián" on "G=\$(systemctl sho
 check "vuelven los dos (systemd)" waitfor 90 on "systemctl is-active -q arx && systemctl is-active -q arx-gate"
 check "el gate nuevo espera: el núcleo guarda los secretos para el que murió" waitfor 60 on \
     "arx protect | grep -q 'waits for the guardian'"
-check "root sigue sin poder abrirlo" on "! cat /var/lib/arx/gate-totp.json >/dev/null 2>&1"
+check "root sigue sin poder abrirlo" denied_read /var/lib/arx/gate-totp.json
 # el guardián lo mira en cada barrido (cada 30 s) y avisa pasado un minuto desde que vio esperar al gate
 if waitfor 240 on "grep -q \"the guardian could not hand them over\" /var/lib/arx/incidents.jsonl"; then
     pass "y al minuto, un aviso crítico que dice que reiniciar lo libera"
