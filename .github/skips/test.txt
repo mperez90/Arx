@@ -58,7 +58,6 @@ test_0112_lim_kernel_root.Shield.test_a_setuid_run_from_a_thread_keeps_its_ident
 test_0112_lim_kernel_root.Shield.test_a_setuid_that_applies_moves_the_identity_at_commit  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_a_setuid_that_fails_after_the_hook_keeps_its_identity  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_a_valuable_tree_brakes_a_wiper  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
-test_0112_lim_kernel_root.Shield.test_the_kernel_takes_every_program_of_the_tree_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_agent_with_any_path_is_recognised  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_all_load  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_an_accepted_setuid_library_pair  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
@@ -83,7 +82,9 @@ test_0112_lim_kernel_root.Shield.test_selfmem_write_refused  # corre en el traba
 test_0112_lim_kernel_root.Shield.test_setuid_program_mapping_user_code_refused  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_setuid_programs_run_during_the_load_are_not_forged  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_shared_executable_memfd_is_a_jit_and_passes  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_kernel_root.Shield.test_the_kernel_takes_every_program_of_the_tree_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_lim_kernel_root.Shield.test_without_its_trackers_credforge_is_not_armed  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
+test_0112_lim_varios_fuse.ThoseOfTheKernel.test_a_process_in_a_chroot_and_another_mount_namespace  # corre en el trabajo root
 test_0112_limred_ownmark.OwnSocketsAreMarked.test_the_kernel_keeps_the_mark_on_the_socket  # corre en el trabajo root
 test_0112_nucleo_carga_root.EveryProgram.test_bind_trace  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)
 test_0112_nucleo_carga_root.EveryProgram.test_brake  # corre en el trabajo root, en la VM Debian 13 (núcleo de Debian al día)

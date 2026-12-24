@@ -42,6 +42,7 @@ KEYS_MAX_BYTES = 16 << 20   # past this, the keys file is «unknown», never «n
 KEY_LINE_PARSE = 64 << 10   # of each line, what is read for its options and its key (a long comment stays out)
 USER_IO_S = 5.0             # the deadline for what the account controls (its home, its keys)
 CACHE_S = 60.0
+UNKNOWN_S = 5.0            # with something that could not be checked: asked again soon
 CONSOLE_DAYS = 90
 ORIGINS_MAX = 4   # the accepted origins of an account that are tried (sshd's Match blocks, from=), most used first
 FIRST_SEAL_DAYS = 7
@@ -1872,7 +1873,7 @@ def admins_with_door(exclude=(), origin_of=None, since: float | None = None, bas
     if sig is not None:
         with _cache_lock:
             hit = _cache.get(key)
-            if hit and hit[0] == sig and 0 <= time.monotonic() - hit[1] < CACHE_S:
+            if hit and hit[0] == sig and 0 <= time.monotonic() - hit[1] < hit[3]:
                 return list(hit[2])
     out = []
     for name in sorted(set(names) - set(exclude)):
@@ -1887,7 +1888,8 @@ def admins_with_door(exclude=(), origin_of=None, since: float | None = None, bas
         out.append(res)
     if sig is not None:
         with _cache_lock:
-            _cache[key] = (sig, time.monotonic(), list(out))
+            keep = UNKNOWN_S if any(r["state"] == UNKNOWN for r in out) else CACHE_S
+            _cache[key] = (sig, time.monotonic(), list(out), keep)
     return out
 
 
@@ -1900,7 +1902,7 @@ def leaves_no_admin(user: str, since: float | None = None, fresh: bool = False, 
         names = admins.admin_names()
     except Exception:  # noqa: BLE001
         return True, []
-    if user not in names:
+    if user not in names and user not in (getattr(names, "unsure", ()) or ()):   # la que no se sabe, cuenta como suya
         return False, []
     ctx = context(since)
     others = admins_with_door(exclude={user}, since=since, fresh=fresh, after=after, env=env, names=names, **ctx)

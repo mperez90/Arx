@@ -28,6 +28,7 @@ FUNCS = {"bpf_lsm_file_permission": ["file", "mask"], "bpf_lsm_file_open": ["fil
          "bpf_lsm_task_fix_setgroups": ["new", "old"], "bpf_lsm_ptrace_access_check": ["child", "mode"],
          "bpf_lsm_file_ioctl": ["file", "cmd", "arg"], "bpf_lsm_unix_stream_connect": ["sock", "other", "newsk"],
          "bpf_lsm_userns_create": ["cred"], "bpf_lsm_locked_down": ["what"], "bpf_lsm_bprm_creds_from_file": ["bprm", "file"],
+         "bpf_lsm_kernel_module_request": ["kmod_name"],
          "bpf_lsm_kernel_read_file": ["file", "id", "contents"], "bpf_lsm_kernel_load_data": ["id", "contents"],
          "bpf_lsm_bpf": ["cmd", "attr", "size"], "bpf_lsm_socket_post_create": ["sock", "family", "type", "protocol", "kern"],
          "bpf_lsm_socket_bind": ["sock", "address", "addrlen"], "bpf_lsm_inode_setattr": ["idmap", "dentry", "attr"],

@@ -18,8 +18,10 @@ import tempfile  # noqa: E402
 import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from arx.modules import uninstall  # noqa: E402
+from _pkg_scripts import inline  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 MARK = "/var/lib/arx/" + uninstall.UNFINISHED_MARK
@@ -68,7 +70,8 @@ class _Root(unittest.TestCase):
 
 class TheDebPostrm(_Root):
     def script(self):
-        return self.local(scriptlet(read("packaging/build-deb.sh"), 'cat > "$PKG/DEBIAN/postrm" <<\'EOF\'\n'))
+        # como build-deb.sh: con los ayudantes de parada (pkg-stop.sh) en el sitio de su marca
+        return self.local(inline(scriptlet(read("packaging/build-deb.sh"), 'cat > "$PKG/DEBIAN/postrm" <<\'EOF\'\n')))
 
     def test_the_mark_names_the_file_the_command_writes(self):
         self.assertIn(MARK, read("packaging/build-deb.sh"))

@@ -299,9 +299,11 @@ class TheBudgetOfAValuableTree(unittest.TestCase):
         op = accounts._slug("config set kernel.valuable.trees[/srv/a].budget 900")
         old = {"kernel": {"valuable": {"trees": [{"path": "/srv/a", "budget": 500}]}}, "channels": {"loosen": "key"}}
         new = {"kernel": {"valuable": {"trees": [{"path": "/srv/a", "budget": 900}]}}, "channels": {"loosen": "key"}}
-        self.assertEqual(selfprotect.config_outside_op(op, old, new), [])
+        change = {"lists": accounts.list_changes(old, new)}               # lo que anuncia la orden (una lista)
+        self.assertEqual(selfprotect.config_outside_op(op, old, new, change), [])
+        self.assertEqual(selfprotect.config_outside_op(op, old, new), ["kernel.valuable.trees"])   # sin decirlo, no
         new["channels"]["loosen"] = "code"
-        self.assertEqual(selfprotect.config_outside_op(op, old, new), ["channels.loosen"])
+        self.assertEqual(selfprotect.config_outside_op(op, old, new, change), ["channels.loosen"])
 
 
 class TheKeysOfTheGate(unittest.TestCase):

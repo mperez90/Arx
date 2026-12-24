@@ -25,7 +25,7 @@ from pathlib import Path
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import recon
+from arx.modules import recon, vitals
 
 DECOY_NAMES = [".aws_credentials", "id_rsa_backup", "db_dump.sql", ".env.prod", "wallet.dat"]
 
@@ -196,9 +196,8 @@ def _write_local(home: str, name: str, content: str) -> dict | None:
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | safepath.NOFOLLOW, 0o600,
                      dir_fd=hfd)
         try:
-            view = memoryview(content.encode())
-            while view:
-                view = view[os.write(fd, view):]
+            with safepath.or_gone(hfd, name):
+                config.write_all(fd, content.encode())
             st = os.fstat(fd)
         finally:
             os.close(fd)
@@ -412,8 +411,8 @@ def check(persist: bool = True) -> list[dict]:
     try:   # 0.1.2 · canarios: los ecos externos que llegaron por el canal (canaryecho.sync), con su historia
         from arx.modules import canaryecho
         findings += canaryecho.findings()
-    except Exception:  # noqa: BLE001 - un estado del eco ilegible no deja sin los hallazgos locales
-        pass
+    except Exception as _err:  # noqa: BLE001 - un estado del eco ilegible no deja sin los hallazgos locales
+        vitals.swallowed("canaries.check", _err)
     return findings
 
 
@@ -555,9 +554,28 @@ def run_op(action: str, locations: list[str] | None = None, new_key: bool = Fals
     if action == "check":
         f = check(persist)
         if not f:
-            return 0, [tr("✓ All canaries intact.")]
+            return 0, _intact_lines(_load().get("canaries", []))
         return 0, [f"  [{x['sev']}] {x['detail']}" for x in f]
     return 1, out
+
+
+def _intact_lines(cs: list) -> list[str]:
+    """Sin hallazgos: «intactos» solo de los que se miraron aquí. Un cebo de eco sin su llave en este servidor no se
+    mira; uno cuyo registro esta orden no abre (fuera de su ventana) lo mira el guardián."""
+    looked = [c for c in cs if isinstance(c, dict) and c.get("path") and not c.get("locked")]
+    keyless = [c for c in cs if isinstance(c, dict) and c.get("locked")]
+    guard = len(cs) - len(looked) - len(keyless)
+    if not cs:
+        return [tr("No canaries planted: nothing to check (arx canaries plant)")]
+    out = [tr("✓ All canaries intact.") if len(looked) == len(cs) else
+           tr("✓ {k} of {n} canaries intact.", k=len(looked), n=len(cs)) if looked else
+           tr("No canary could be checked by this command.")]
+    if guard:
+        out.append(tr("  {n} echo bait(s): this command does not open their records; the guard checks them in its "
+                      "sweep (arx canaries echo)", n=guard))
+    if keyless:
+        out.append(tr("  ⚠ {n} echo bait(s) cannot be checked: their key is not on this server", n=len(keyless)))
+    return out
 
 
 def _listed(c: dict) -> str:

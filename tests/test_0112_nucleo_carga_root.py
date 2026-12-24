@@ -155,7 +155,7 @@ class Watch:
             tries = [a for a in self.asked if a.name == name]
             for a in tries:
                 if a.error is not None and not older(name, kernel):
-                    log = getattr(a.error, "log", "")[-LOG_SHOWN:]
+                    log = getattr(a.error, "verifier_log", "")[-LOG_SHOWN:]
                     out.append(f"{name} ({a.insns} instrucciones): el núcleo no lo aceptó: {a.error}\n{log}")
             good = sum(a.attached for a in tries)
             if good < n and (tries or not older(name, kernel)):

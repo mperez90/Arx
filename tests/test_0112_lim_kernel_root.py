@@ -810,7 +810,7 @@ except b.BpfError as e:
             try:
                 return load(code, tid, name, *rest, **kw)
             except b.BpfError as e:
-                said[name.decode()] = f"{len(code) // 8} instrucciones · {str(e)[:300]}\n… {e.log[-5000:]}"
+                said[name.decode()] = f"{len(code) // 8} instrucciones · {str(e)[:300]}\n… {e.verifier_log[-5000:]}"
                 raise
         with mock.patch.object(b, "prog_load", noted):
             try:

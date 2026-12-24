@@ -209,7 +209,7 @@ class NobodyLoadsElsewhere(unittest.TestCase):
     """Quién usa bpf(2) en src/arx: solo bpflsm._sys puede cargar un programa."""
     # función → qué hace con el número de bpf(2) (ninguna, salvo _sys, da BPF_PROG_LOAD)
     KNOWN = {("bpflsm.py", "_sys"), ("bpflsm.py", "next_id"), ("bpflsm.py", "available"), ("rootcheck.py", "_bpf"),
-             ("selfprotect.py", "probe_outsider"), ("uprobes.py", "_bpf")}
+             ("selfprotect.py", "probe_outsider"), ("selfprotect.py", "probe"), ("uprobes.py", "_bpf")}
 
     @classmethod
     def setUpClass(cls):
@@ -230,7 +230,8 @@ class NobodyLoadsElsewhere(unittest.TestCase):
         self.assertEqual(got, self.KNOWN)
 
     def test_the_command_that_loads(self):
-        """BPF_PROG_LOAD (5) solo en prog_load, por bpflsm._sys (y _raw_load, por prog_load)."""
+        """BPF_PROG_LOAD (5) solo en _prog_load, por bpflsm._sys. A ese solo lo llama prog_load, que lleva la cuenta de lo
+        sellado (y _raw_load, por prog_load)."""
         users = set()
         for name, tree in self.trees:
             for fn in ast.walk(tree):
@@ -243,7 +244,18 @@ class NobodyLoadsElsewhere(unittest.TestCase):
                         what = a.value if isinstance(a, ast.Constant) else getattr(a, "attr", getattr(a, "id", None))
                         if what in (5, "BPF_PROG_LOAD"):
                             users.add((name, fn.name, getattr(c.func, "attr", getattr(c.func, "id", ""))))
-        self.assertEqual(users, {("bpflsm.py", "prog_load", "_sys")})
+        self.assertEqual(users, {("bpflsm.py", "_prog_load", "_sys")})
+        callers = set()
+        for name, tree in self.trees:
+            for fn in ast.walk(tree):
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for c in ast.walk(fn):
+                        f = c.func if isinstance(c, ast.Call) else None
+                        if (isinstance(f, ast.Name) and f.id == "_prog_load") or \
+                                (isinstance(f, ast.Attribute) and f.attr == "_prog_load" and
+                                 not (isinstance(f.value, ast.Name) and f.value.id == "self")):
+                            callers.add((name, fn.name))          # el de bpflsm (kshield tiene un método suyo)
+        self.assertEqual(callers, {("bpflsm.py", "prog_load")})
 
 
 class TheGuard(Kernel):

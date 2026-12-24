@@ -332,7 +332,7 @@ class Wiring(unittest.TestCase):
         self.assertIsInstance(e, bpflsm.BpfError)
         self.assertEqual((e.errno, e.strerror.split(" \u00b7 ")[0]), (13, "Permission denied: R7 invalid mem access 'scalar'"))
         self.assertIn("r6 = r1", str(e))
-        self.assertEqual(e.log, log.decode().strip())
+        self.assertEqual(e.verifier_log, log.decode().strip())
         long = b"".join(b"%d: (b7) r0 = 0\n" % i for i in range(5000)) + b"BPF program is too large\n"
         got = bpflsm.verifier_error(OSError(7, "Argument list too long"), long).strerror
         self.assertTrue(got.startswith("Argument list too long: BPF program is too large \u00b7 "))
@@ -346,7 +346,7 @@ class Wiring(unittest.TestCase):
         e = bpflsm.verifier_error(PermissionError(13, "Permission denied"), log)
         self.assertEqual(e.strerror.split(" \u00b7 ")[0], "Permission denied: R1 invalid mem access 'trusted_ptr_or_null_'")
         self.assertNotIn("Suggestion", str(e))
-        self.assertIn("Suggestion", e.log)                          # entero, en su registro
+        self.assertIn("Suggestion", e.verifier_log)                          # entero, en su registro
         for before in (b"", b"processed 2 insns (limit 1000000)\n"):   # sin más motivo que el de la explicación
             alone = before + b"Verification failed: Program Too Large\nprocessed 2 insns (limit 1000000)\n"
             self.assertIn("Program Too Large", bpflsm.verifier_error(OSError(7, "x"), alone).strerror)
