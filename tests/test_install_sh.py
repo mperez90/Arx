@@ -130,6 +130,17 @@ class InstallShTests(unittest.TestCase):
         kinds = [c.split()[1] for c in self.apt_calls()]
         self.assertEqual(kinds, ["update", "install"])
 
+    def test_an_old_python_is_told_before_anything_is_touched(self):
+        for version, ok in (("3.9.2-3", False), ("3.8.2-0ubuntu2", False), ("3.10.6-1~22.04", True), ("3.13.5-1", True)):
+            with self.subTest(python=version):
+                open(self.log, "w").close()
+                r = self.run_install(ARX_DEB_PATH=self.deb, FAKE_VERSION=version)
+                self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
+                if not ok:
+                    self.assertIn(version, r.stdout + r.stderr)
+                    self.assertIn("Debian 12", r.stdout + r.stderr)
+                    self.assertEqual(self.apt_calls(), [])
+
     def test_a_failed_install_shows_apt_s_output_and_does_not_claim_success(self):
         r = self.run_install(installed="python3", ARX_DEB_PATH=self.deb, FAKE_APT_FAIL="1")
         self.assertEqual(r.returncode, 1)

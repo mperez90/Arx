@@ -171,7 +171,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   by accounts is now what the gate holds, and the 15-minute permit of `arx authorize-upgrade` lives in the gate's
   memory instead of a file signed with a key root could read. Upgrading still needs nothing.
 - **Wrong codes on one channel no longer lock the account everywhere.** Failures count per account and per channel
-  (per device for `arx remote`), with exponential backoff: three free tries, then 30 s, 1, 2, 4… up to 15 minutes. At
+  (per device for `arx remote`), with exponential backoff: three free tries (per account: the
+  terminal and its devices share them), then 30 s, 1, 2, 4… up to 15 minutes. At
   most 100 failures in 30 days per remote channel; then that channel closes for that account and
   `sudo arx account reopen <name> <channel>` reopens it. The server's own terminal never closes. The gate decides which
   channel an attempt belongs to, by the process that asks.
@@ -410,7 +411,7 @@ every Arx.
 - **Severity**: from a secret scanner or from anywhere else, critical, unless you mark that source as yours with
   `arx canaries trust <AS|CIDR>` (no wider than a /16, or a /32 in IPv6); from this server itself, low right after a
   local read of that bait, high otherwise; a DNS lookup only, high. One alert per episode. If the address has a
-  connection open to your server, the alert says so and suggests `arx block`; Arx never blocks it on its own.
+  connection open to your server, the alert says so and suggests `arx block <ip>` (new: the alert's **Block the source** button, from the terminal); Arx never blocks it on its own.
 - **Arx tells you when the echo cannot work**: a stale channel, a missing or replaced key, a key kept on disk on a
   machine with a TPM, a flooded relay after a bait's first three uses (those always arrive), or a read of the key by
   anything but Arx: high the first time a program does it, then medium once per episode (a nightly backup is not a
