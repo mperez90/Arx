@@ -7389,6 +7389,8 @@ ES = {
         'cuenta {name}: {n} intentos fallidos por {channel} en {d} días; ese canal queda cerrado para ella hasta que alguien lo reabra en el servidor',
     'account {name}: {n} failed attempts in a row through {channel}; next try in {t}':
         'cuenta {name}: {n} intentos fallidos seguidos por {channel}; el siguiente, dentro de {t}',
+    'account {name}: a failed attempt through {channel}, and the attempts without a wait were already used through its other ways in; next try in {t}':
+        'cuenta {name}: un intento fallido por {channel}, y los intentos sin espera ya se habían gastado por sus otras vías; el siguiente, dentro de {t}',
     'every channel':
         'todos los canales',
     'account {name}: {channel} reopened after failed attempts':
