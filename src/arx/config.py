@@ -1748,6 +1748,7 @@ RUN_OVERLAY_NAMES = frozenset({
     "profiles.json", "ransomware-touched.json", "rootcheck.json", "profile-gate-last.json", "profile-last.json",
     "audit-tail.json", "cfg-writers.json", "sensor_cursors.json", "tamper-journald.json", "trust.json",
     "webroots.json", "witness_state.json", "deferred-alerts.json", "notify_status.json", "telemetry.json",
+    "secret-readers.json",
     "ai_usage.json",   # 0.1.2 · límites (L4-2): la cuenta del modelo, compartida con la CLI también con el disco lleno
 })
 RUN_OVERLAY_PREFIXES = ("sensor-window-", "tier1_actions-")

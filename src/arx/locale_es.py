@@ -2810,6 +2810,10 @@ ES = {
         'con contraseña',
     '{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)':
         '{user} desde {origin} con un certificado de la CA {ca} (autorizada desde el sellado)',
+    'the key belongs to a device enrolled with arx remote: only the origin is new':
+        'la clave es de un equipo dado de alta con arx remote: solo el origen es nuevo',
+    '{user} from {origin} with the key of the arx remote device {name} ({fp})':
+        '{user} desde {origin} con la clave del equipo de arx remote {name} ({fp})',
     'the key is one the sealed authorized_keys already trusts: only the origin is new':
         'la clave es una que el authorized_keys sellado ya autoriza: solo el origen es nuevo',
     '{user} from {origin} with the key {fp} (known since sealing)':
@@ -8104,6 +8108,10 @@ ES = {
         "un programa eBPF corre dentro del núcleo: desde la sesión de una cuenta que no administra es un rootkit instalándose con un root que nadie le dio",
     "{who} loaded a BPF program ({type}, {n} instructions) from a session of {user}, who does not administer (the module guard only watches here)":
         "{who} cargó un programa BPF ({type}, {n} instrucciones) desde una sesión de {user}, que no administra (el guardián de módulos aquí solo observa)",
+    "{who}, the session manager of {user}, asked the kernel about a class of BPF program it had not been seen asking about ({type}); it was refused and nothing was loaded":
+        "{who}, el gestor de la sesión de {user}, preguntó al núcleo por una clase de programa BPF por la que no se le había visto preguntar ({type}); se le negó y no se cargó nada",
+    "systemd asks which classes exist when a session starts, with a program that does nothing. A new version of systemd may ask about more (this one: {version})":
+        "systemd pregunta qué clases hay al empezar una sesión, con un programa que no hace nada. Una versión nueva de systemd puede preguntar por más (esta: {version})",
     "{who} loaded a BPF program inside the window you opened with your word":
         "{who} cargó un programa BPF dentro de la ventana que abriste con tu palabra",
     "{who} ran sudo with --chroot (-R) without being an administrator: that is the CVE-2025-32463 exploit, which runs the user's own library as root before sudo checks anything (pid {pid})":
@@ -10170,10 +10178,54 @@ ES = {
         "el gate de Arx no puede preguntar a systemd por {units}: hasta que pueda, no toma ningún proceso nuevo por Arx ni barre sus cgroups",
     "systemd not answering on its private socket (/run/systemd/private) for seconds is a systemd in trouble, or someone in the way. Check:  systemctl status":
         "que systemd no conteste en su socket privado (/run/systemd/private) durante segundos es un systemd con problemas, o alguien en medio. Revisa:  systemctl status",
-    "the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx accounts' codes ({n} time(s))":
-        "el núcleo no dejó a {comm} (pid {pid}) leer {path}, los secretos de los códigos de las cuentas de Arx ({n} vez/veces)",
-    "{tool} looks like a backup or antivirus tool walking /var/lib. Exclude that file from it: only Arx's gate reads it, and backups never carry those secrets (after restoring on another server, the accounts enrol their codes again). If {tool} is not yours, treat it as an attempt":
-        "{tool} parece una herramienta de copias o un antivirus que recorre /var/lib. Excluye ese fichero: solo lo lee el gate de Arx, y las copias nunca llevan esos secretos (al restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Si {tool} no es tuyo, trátalo como un intento",
+    "the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads ({n} time(s))":
+        "el núcleo no dejó a {tool} ({path}, pid {pid}) leer {file}, que solo lee el gate de Arx ({n} vez/veces)",
+    "{tool} (package {pkg}) walks /var/lib to back it up or scan it, and backups never carry those files (after "
+    "restoring on another server, the accounts enrol their codes again). To exclude them:  {line}":
+        "{tool} (paquete {pkg}) recorre /var/lib para copiarlo o analizarlo, y las copias nunca llevan esos ficheros (al "
+        "restaurar en otro servidor, las cuentas vuelven a dar de alta sus códigos). Para excluirlos:  {line}",
+    "{tool} is a program of the package {pkg}. If it walks /var/lib, exclude from it:  {line}":
+        "{tool} es un programa del paquete {pkg}. Si recorre /var/lib, exclúyele:  {line}",
+    "Or accept it (arx accept): the kernel keeps refusing it and Arx stops telling you while the program and its package "
+    "do not change. Until then, a reminder a week. If {tool} is not yours, treat it as an attempt":
+        "O acéptalo (arx accept): el núcleo se lo sigue negando y Arx deja de avisar mientras el programa y su paquete no "
+        "cambien. Hasta entonces, un recordatorio por semana. Si {tool} no es tuyo, trátalo como un intento",
+    "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}  · Or accept "
+    "it (arx accept): it is told again only if it changes":
+        "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}  · O acéptalo (arx "
+        "accept): solo se vuelve a avisar si cambia",
+    "only Arx reads the key of what it seals in the TPM":
+        "solo Arx lee la llave de lo que sella en el TPM",
+    "{path} ({n} time(s), last {at})": "{path} ({n} vez/veces, la última el {at})",
+    "refused without an alert, to the programs you accepted: {who}":
+        "negado sin aviso, a los programas que aceptaste: {who}",
+    "Until it is excluded, a reminder a week: a key of Arx is not accepted for any program. If {tool} is not yours, treat "
+    "it as an attempt":
+        "Hasta que lo excluyas, un recordatorio por semana: una llave de Arx no se acepta para ningún programa. Si {tool} no "
+        "es tuyo, trátalo como un intento",
+    "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}":
+        "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}",
+    "It runs with code of others: {what}": "Corre con código de otros: {what}",
+    "The Python modules next to it ({n}) count as part of it: a change in any of them is told again. If it does not use them, put it in a directory of its own": "Los módulos de Python que tiene al lado ({n}) cuentan como parte de él: si cambia alguno, se vuelve a decir. Si no los usa, ponlo en un directorio para él solo",
+    "{n} of the files next to it are bytecode of a Python version Arx does not know: it cannot tell whether Python made them "
+    "from their source, so they count as they are, and it is told again when Python writes them again":
+        "{n} de los ficheros que tiene al lado son bytecode de una versión de Python que Arx no conoce: no puede decir si los "
+        "hizo Python de su fuente, así que cuentan como están, y se vuelve a decir cuando Python los escriba otra vez",
+    "It says it was {path}, and next to it there are more Python modules than Arx compares: put it in a directory of its own and you will be able to accept it": "Dice que fue {path}, y a su lado hay más módulos de Python de los que Arx compara: ponlo en un directorio para él solo y podrás aceptarlo",
+    "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
+    "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":
+        "{tool} lee lo que se le diga, y nada dice de quién es esta copia. Si es tuya, excluye los ficheros:  {line}  · "
+        "Lanzado desde un guion tuyo, lo que Arx reconoce (y lo que puedes aceptar) es el guion",
+    "The device {name} ({id}) of arx remote came in for the first time from the network {net} (address {ip}, {at} UTC). If "
+    "you do not recognise it, remove it on the server:  sudo arx remote remove {id}":
+        "El equipo {name} ({id}) de arx remote entró por primera vez desde la red {net} (dirección {ip}, {at} UTC). Si no lo "
+        "reconoces, retíralo en el servidor:  sudo arx remote remove {id}",
+    "⚠ gate: the kernel does not tell who opens the files only the gate reads ({e})":
+        "⚠ gate: el núcleo no dice quién abre los ficheros que solo lee el gate ({e})",
+    "this kernel's BTF lacks what telling who opens a file needs":
+        "al BTF de este núcleo le falta lo necesario para decir quién abre un fichero",
+    "this kernel's BTF lacks the fields that tell who did it":
+        "al BTF de este núcleo le faltan los campos que dicen quién lo hizo",
     "only Arx's gate reads the secrets of the accounts' codes":
         "solo el gate de Arx lee los secretos de los códigos de las cuentas",
     # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos
@@ -11283,6 +11335,10 @@ ES = {
         ", quitado con permiso",
     "read Arx's signing key {name}":
         "leer la llave de firma de Arx {name}",
+    "read one of the keys Arx signs with":
+        "leer una de las llaves con las que firma Arx",
+    "a key of Arx":
+        "una llave de Arx",
     "only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)":
         "solo el gate de Arx abre las llaves con las que firma Arx (los latidos, la red, el registro de incidentes)",
     "  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept its signature ({why})":

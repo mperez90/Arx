@@ -1542,7 +1542,7 @@ cuenta con el permiso `accounts`).
 
 **Dónde están los secretos de los códigos.** La clave que usa la app de autenticación de cada cuenta la guarda el gate,
 en `/var/lib/arx/gate-totp.json` (0600), que solo escribe él. Con la autoprotección puesta y el LSM bpf del núcleo, el
-núcleo niega abrir ese fichero a cualquier otro proceso y cada intento es un aviso crítico. Esa guarda está fijada en
+núcleo niega abrir ese fichero a cualquier otro proceso y Arx avisa de quién lo intentó. Esa guarda está fijada en
 bpffs (`/sys/fs/bpf/arx-sec-…`) y sigue aunque el gate se pare. Un gate que vuelve recibe los secretos del guardián,
 que antes lo comprueba. Las dos unidades corren con `python3 -I -S` y sin `LD_PRELOAD` ni `PYTHON*` en su entorno.
 La memoria del gate está bloqueada (nunca va al swap), y donde el servidor tiene TPM2 el fichero va cifrado con una
@@ -1560,10 +1560,22 @@ código. Para volver a una versión anterior a 0.1.2 (`arx authorize-upgrade --t
 `/etc/arx/secrets.json`, justo antes de la bajada, el secreto de esa cuenta, y guarda su clave de forma que esa versión
 la compruebe: con ella entras en esa versión, y desde ella das de alta de nuevo a las demás cuentas. Si `/etc` va en un
 repositorio (etckeeper), excluye `arx/secrets.json`. Una herramienta de copias o un antivirus que recorre `/var/lib`
-(restic, borg, rsync, clamscan, AIDE…) tropieza con ese fichero: Arx avisa una vez al día, y basta con excluirlo. El
-aviso es alto si su ejecutable es el de un paquete firmado, sin cambios; si no lo es, o si la herramienta es un programa
-de Python o Perl (borg, por ejemplo: lo que corre es el intérprete), es crítico y dice también cómo excluirlo. Las copias
-no llevan esos secretos, y al restaurar en otro servidor las cuentas vuelven a dar de alta su código.
+(restic, borg, rsnapshot, clamscan, AIDE…) tropieza con ese fichero. El núcleo se lo niega siempre; el aviso depende de
+qué programa es, y un programa de Python, Perl o shell es su guion y el paquete que lo instaló, no el intérprete:
+
+- **De un paquete firmado y sin cambios**: un aviso alto la primera vez, con la línea exacta para excluir los ficheros de
+  Arx de esa herramienta (`--exclude …` en restic o borg, `exclude` en `rsnapshot.conf`…). Mientras no lo excluyas ni lo
+  aceptes, un recordatorio por semana.
+- **De ningún paquete, o cambiado** (un guion tuyo, un agente en Java por su `.jar`…): crítico una vez, y otra solo si el
+  programa cambia.
+- **Una orden que copia o lee lo que se le diga** (`cat`, `cp`, `rsync`, `tar`, `rclone`…): cuenta el guion que la lanza,
+  con esa orden. Suelta, sin un guion detrás, es crítica cada día y no se puede aceptar: ponla en un guion de root.
+- **Aceptado** (`sudo arx accept <id>`): el núcleo lo sigue negando y Arx deja de avisar mientras el programa, su paquete y
+  lo que carga no cambien. `arx doctor` cuenta los intentos. Se aceptan los intentos sobre los secretos de los códigos; las
+  llaves propias de Arx (`tpm-auth.key`, que abre lo que sella en el TPM, y las que usa para firmar: `witness.key`,
+  `node.key`, `node.x25519`, `logchain.key` y `logchain.sign`), nunca: exclúyelas.
+
+Las copias no llevan esos secretos, y al restaurar en otro servidor las cuentas vuelven a dar de alta su código.
 
 Lo que el gate devuelve por una credencial buena es un pase de un solo uso que solo vive en su memoria: vale 120
 segundos, para ese proceso y para esa acción (con una llave, la acción que se firmó). El gate no se va mientras las
@@ -3868,6 +3880,8 @@ comandos de Arx.
 
 - `sudo arx remote init` crea una cuenta de sistema, `arx-admin`, sin contraseña y sin una shell que sirva. Su
   `authorized_keys` es de root, así que la cuenta no puede cambiar sus propias llaves.
+- Cuando un equipo dado de alta entra por primera vez desde una red, Arx te lo dice una vez por tus canales, con su
+  nombre, la red y la orden que lo retira (`sudo arx remote remove <id>`).
 - Cada equipo dado de alta tiene ahí una línea con `restrict` (sin reenvío de puertos, agente, X11 ni rc de usuario) y
   una **orden forzada**. Pida lo que pida el equipo, SSH ejecuta `sudo -n /usr/bin/arx remote serve --device <id>`, y
   Arx lee la petición (`SSH_ORIGINAL_COMMAND`) como datos, partida en palabras.

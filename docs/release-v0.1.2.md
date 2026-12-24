@@ -104,11 +104,13 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx canaries echo` shows whether the echo works. A nightly backup that reads the canary key alerts: exclude
     `canary.keys` from it, or mark the backup program with `sudo arx canaries known-reader <program>`.
 13. **Backups and antivirus**: the accounts' code secrets move from `/etc/arx/secrets.json` to
-    `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsync,
-    clamscan, AIDE…) raises one alert a day (high for a program of a signed package, critical for any other, a Python
-    tool such as borg included): exclude that file. Backups do not need it; after restoring on
-    another server, the accounts enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
-    `arx/secrets.json`.
+    `/var/lib/arx/gate-totp.json`, which only the gate opens, like the keys Arx signs with. A tool that walks
+    `/var/lib` (restic, borg, rsnapshot, clamscan, AIDE…) raises a high alert the first time, with the exact line that
+    excludes those files from it: exclude them (or, for the codes, accept the program with `arx accept`; until then,
+    one reminder a week). A program of no package is critical once, and again only if it changes. For `rsync`, `tar`,
+    `cp` and the like, what counts is the script that runs them; bare, they are critical each day. Backups do not need
+    those files; after restoring on another server, the accounts enroll their code again. If `/etc` is kept in a
+    repository (etckeeper), exclude `arx/secrets.json`.
 14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
     of the log seal's key only when all its witnesses announce they know it, so a server updated first keeps working
     and switches on its own later; `arx witness add` warns if you pair an older witness.
@@ -145,7 +147,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   guess); older hashes are upgraded on the next valid login.
 - **The codes' secrets are the gate's alone.** The key each account's authenticator app uses moves from
   `/etc/arx/secrets.json` to the gate's own file, `/var/lib/arx/gate-totp.json`. With self-protection on and the bpf
-  LSM, the kernel refuses to open it to every other process, and each attempt is a critical alert; that guard is
+  LSM, the kernel refuses to open it to every other process, and Arx tells you which program tried (a Python or Perl
+  tool is known by its script and its package, not by the interpreter); that guard is
   pinned in the kernel, so it stays while the gate restarts, and a gate that comes back gets the secrets from the
   guard, which checks it first. The gate's memory never goes to swap, and where there is a TPM2 the file is encrypted
   with a key the TPM seals. A new key goes through `secrets.json` only until the gate takes it. Going back to a
@@ -692,6 +695,8 @@ every Arx.
 - `arx recon` reports the effective `PasswordAuthentication` and `PermitRootLogin`; root with a key only (the OpenSSH
   default) is low, not high.
 - The snap takes its version from the code.
+- A device enrolled with `arx remote` that connects from a network for the first time: Arx tells you once, with its name
+  and the command that removes it.
 
 ## Breaking changes
 
