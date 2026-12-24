@@ -4443,8 +4443,18 @@ class Keeper:
         except OSError as _err:
             vitals.swallowed("selfprotect.Keeper._mark", _err)
 
+    SHUTDOWN_AFTER_S = 120.0   # lo que PID 1 sigue haciendo con los cgroups tras un apagado que se canceló
+
+    def _in_shutdown(self) -> bool:
+        """¿Hay un apagado de verdad en curso, o acaba de cancelarse uno? (lo que PID 1 haga entonces con los cgroups de
+        Arx es el apagado: parar y volver a arrancar sus unidades)."""
+        last = getattr(self, "shutdown_last", None)
+        return bool(self.shutdown) or (last is not None and 0 <= time.monotonic() - last < self.SHUTDOWN_AFTER_S)
+
     def _shutdown_ends(self) -> None:
         with self.shutdown_lock:
+            if self.shutdown:
+                self.shutdown_last = time.monotonic()   # gate-vuelve (5): lo que PID 1 intentó en él, no es un ataque
             self.shutdown = False
             self.shutdown_power = False
             self.shutdown_at = self.stuck_at = self.jobless_since = None
@@ -5603,7 +5613,9 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
-                            **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {})})
+                            **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {}),
+                            **({"shutdown": True} if a["sender"] == 1 and a["sig"] == bpflsm.CG_MARK
+                               and self._in_shutdown() else {})})
             out += _tries_full(self.sg)
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
@@ -10685,6 +10697,14 @@ def findings(events: list[dict]) -> list[dict]:
                                      file=_unit_limit(e.get("target")), n=e.get("n")),
                         "why": tr("to change the limits of Arx's units: arx protect limits (with an Arx account)"),
                         "fp_key": f"self_tamper|unit_limits|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_denied" and e.get("shutdown") and e.get("sender") == 1:   # gate-vuelve (5)
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("during a shutdown, systemd tried {n} time(s) to freeze, kill or limit Arx through "
+                                     "its cgroup; the kernel held it, and Arx stays until the end",
+                                     n=e.get("n")),
+                        "why": tr("it is how systemd stops the units of a shutdown; if it was cancelled, Arx came back "
+                                  "with the rest"),
+                        "fp_key": f"self_tamper|shutdown_pid1|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \

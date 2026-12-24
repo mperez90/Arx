@@ -1,6 +1,14 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "during a shutdown, systemd tried {n} time(s) to freeze, kill or limit Arx through its cgroup; the kernel held it, "
+    "and Arx stays until the end":
+        "durante un apagado, systemd intentó {n} vez/veces congelar, matar o limitar a Arx por su cgroup; el núcleo lo "
+        "frenó y Arx sigue hasta el final",
+    "it is how systemd stops the units of a shutdown; if it was cancelled, Arx came back with the rest":
+        "es como systemd para las unidades de un apagado; si se canceló, Arx volvió con lo demás",
+    "⚠ gate: its thread \"{name}\" died: the gate leaves and systemd starts it again":
+        "⚠ gate: su hilo «{name}» murió: el gate sale y systemd lo vuelve a arrancar",
     "full": "completa",
     "partial": "parcial",
     "degraded": "degradada",

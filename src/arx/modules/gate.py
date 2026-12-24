@@ -2891,6 +2891,8 @@ def _take_stop_signal(g) -> bool:
     """La señal de parar que apuntó el manejador, hecha g.stop aquí, fuera de él (R7a). True si hay que parar."""
     if getattr(g, "stop_signal", None) is not None and not g.stop.is_set():
         g.stop.set()
+    if g.stop.is_set():
+        _vigil["stop"].set()   # parando: lo que los hilos dejen de hacer ya no es un hilo muerto
     return g.stop.is_set()
 
 
@@ -2899,6 +2901,7 @@ def _decided_to_leave(g) -> None:
     de los secretos: su latido en el núcleo vence ya (SelfGuard.leaving). Así, si la salida pasa del TimeoutStopSec de
     la unidad, el SIGKILL de pid 1 pasa en vez de negarse a un proceso que ya se está yendo (y systemd no se queda en
     «stop-sigterm» con él). Después de dejar el conjunto, nunca antes: un SIGKILL antes lo dejaría sin nadie vivo."""
+    _vigil["stop"].set()
     sg = getattr(getattr(g, "keeper", None), "sg", None)
     if sg is None or getattr(g, "leaving_marked", False):
         return
@@ -3023,6 +3026,7 @@ def _verifier_only(cfg: dict | None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        _vigil["stop"].set()
         limits_stop.set()
         keeper.close()
     return 0
@@ -3065,8 +3069,54 @@ def _look_threads() -> None:
 
 
 def _beats(keeper) -> bool:
-    """¿Late el gate para systemd? Vivo pero sordo no (verificación O-N1), ni con un hilo esencial que ya no vuelve."""
-    return keeper.accept_ok() and not _giving_up["done"]
+    """¿Late el gate para systemd? Vivo pero sordo no (verificación O-N1), ni con un hilo esencial que ya no vuelve, ni sin
+    su vigilante de hilos (threads_vigil): sin él, systemd lo arranca otra vez a los WatchdogSec."""
+    return keeper.accept_ok() and not _giving_up["done"] and _vigil_ok()
+
+
+VIGIL_EVERY_S = 0.5
+VIGIL_NOW = ("fanotify",)          # sin él nadie contesta al núcleo: fuera en el acto
+VIGIL_LATER = ("accept", "kcover")  # muertos más de un latido, y sin otro en su lugar: fuera
+THREAD_EXIT = 70                    # un hilo esencial muerto: systemd lo vuelve a arrancar (Restart=on-failure)
+_vigil: dict = {"thread": None, "stop": threading.Event()}
+
+
+def threads_vigil(stop: threading.Event, exit_=os._exit, sleep=time.sleep, now=time.monotonic) -> None:
+    """El vigilante de los hilos esenciales del gate (turns.essentials): uno muerto no se queda colgado esperando a que
+    nadie lo note. El de fanotify, muerto, saca al gate en el acto; el que atiende conexiones y el de kcover, cuando
+    llevan muertos al menos un latido (WATCHDOG_PING_S) y nadie los ha sustituido. El vigía y el escritor los lleva turns
+    (se rearrancan solos o dejan de latir)."""
+    dead: dict = {}
+    while not stop.is_set():
+        t_now = now()
+        ess = turns.essentials()
+        for name in VIGIL_NOW + VIGIL_LATER:
+            t = ess.get(name)
+            if t is None or t.is_alive():
+                dead.pop(name, None)
+                continue
+            seen = dead.get(name)
+            if seen is None or seen[0] is not t:
+                seen = dead[name] = (t, t_now)
+            if (name in VIGIL_NOW or t_now - seen[1] >= WATCHDOG_PING_S) and not stop.is_set():
+                print(tr("⚠ gate: its thread \"{name}\" died: the gate leaves and systemd starts it again", name=name),
+                      flush=True)
+                exit_(THREAD_EXIT)
+                return
+        sleep(VIGIL_EVERY_S)
+
+
+def _vigil_ok() -> bool:
+    """El hilo principal, antes de cada WATCHDOG=1: el vigilante de hilos vive (la primera vez, lo arranca)."""
+    t = _vigil["thread"]
+    if t is None:
+        t = threading.Thread(target=threads_vigil, args=(_vigil["stop"],), name="arx-gate-vigil", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:
+            return False
+        _vigil["thread"] = t
+    return t.is_alive()
 
 
 def _watchdog(g, writer) -> None:
@@ -3586,6 +3636,7 @@ def run_service(cfg: dict | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        _vigil["stop"].set()   # al parar, los hilos terminan a propósito: el vigilante ya no los cuenta como muertos
         g.stop.set()
         clock = g.stop_clock = StopClock()
         # gatefix: lo primero, soltar fanotify en orden (el de permiso, con todo contestado; después los demás). Con
