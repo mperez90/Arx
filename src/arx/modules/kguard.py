@@ -1981,7 +1981,9 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
     cada antepasado (mismo dispositivo e inodo que el gestor de paquetes del sistema) y, en los que son Python o Perl
     (dnf, unattended-upgrades), por su script, que tiene que ser el del sistema y estar donde va el script (no detrás
     de un -c). Lo de un paquete no se para nunca (grub-install a mitad de escribir el arranque dejaría el servidor sin
-    arrancar: O6/S10)."""
+    arrancar: O6/S10). Lo que corre y la ruta de su script los elige cada proceso: se miran sin esperar a nadie
+    (fusefence.is_one_of)."""
+    from arx.modules import fusefence
     ids = _file_ids(paths)
     if not ids:
         return False
@@ -1992,10 +1994,9 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
             ppid = int(raw.rsplit(")", 1)[1].split()[1])
         except (IndexError, ValueError):
             return False
+        if fusefence.is_one_of(f"{proc}/{p}/exe", ids):
+            return True
         try:
-            st = os.stat(f"{proc}/{p}/exe")
-            if (st.st_dev, st.st_ino) in ids:
-                return True
             exe = os.path.basename(os.readlink(f"{proc}/{p}/exe").removesuffix(" (deleted)"))
         except OSError:
             exe = ""
@@ -2003,7 +2004,7 @@ def package_transaction(pid: int, proc: str = "/proc", depth: int = 16, paths=MA
             argv = _read(f"{proc}/{p}/cmdline", 1024).split("\0")
             script = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else \
                 (argv[2] if len(argv) > 2 and argv[1] in _PY_FLAGS else None)
-            if script and script.startswith("/") and _file_ids([script]) & ids:
+            if script and script.startswith("/") and fusefence.is_one_of(script, ids):
                 return True
         if ppid <= 1:
             return False

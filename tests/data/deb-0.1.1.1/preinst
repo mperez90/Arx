@@ -1,0 +1,53 @@
+#!/bin/sh
+set -e
+# rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
+# el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
+if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
+  rc=0; /usr/bin/arx authorize-upgrade --check upgrade --to "0.1.1.1" || rc=$?
+  [ "$rc" = 3 ] && exit 1
+fi
+# Un zipapp no es un ELF: zipimport vuelve a abrir /usr/lib/arx/arx.pyz en cada import perezoso, así que el
+# archive no puede cambiar bajo un guardián vivo. Va en el preinst del paquete NUEVO: dpkg lo ejecuta antes de
+# unpack en toda actualización, también desde versiones cuyo prerm no paraba nada (≤ 0.0.8), y si falla la
+# actualización se aborta (un prerm fallido lo rescata «new-prerm failed-upgrade» y dpkg seguiría).
+MARK=/run/arx/package-upgrade-active
+if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
+  # El proceso de permisos (arx-gate, 0.1.0) tampoco corre sobre un archive que cambia: el postinst lo vuelve a
+  # arrancar con el código nuevo (service refresh-maintenance); un unpack fallido, el postrm abort-upgrade.
+  systemctl stop arx-gate.service 2>/dev/null || true
+  state=$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
+  case "$state" in
+    inactive|failed)
+      # Parado. Una marca superviviente solo puede venir de una operación de paquete que lo paró y no llegó a
+      # arrancarlo (el guardián la borra al arrancar): se conserva para que el postinst lo arranque.
+      ;;
+    deactivating)
+      # Alguien ya lo está parando: se espera a que termine sin cambiar su intención.
+      systemctl stop arx.service
+      ;;
+    "")
+      echo "arx: cannot read the state of arx.service; not replacing Arx under a possibly running daemon" >&2
+      exit 1
+      ;;
+    *)
+      # active, activating (también auto-restart), reloading…: parada planeada y marca para volver a arrancar.
+      mkdir -p /run/arx
+      : > "$MARK"
+      : > /run/arx/planned-stop
+      # B4: la autoprotección niega `systemctl stop`; para actualizar se quita (refresh-maintenance la devuelve) y el
+      # guardián acepta la parada al ver la marca y la transacción del paquete arx
+      if [ -f /etc/systemd/system/arx.service.d/50-arx-protect.conf ]; then
+        rm -f /etc/systemd/system/arx.service.d/50-arx-protect.conf
+        systemctl daemon-reload 2>/dev/null || true
+      fi
+      if ! systemctl stop arx.service; then
+        rm -f "$MARK" /run/arx/planned-stop
+        echo "arx: arx.service could not be stopped; not replacing Arx under a running daemon" >&2
+        exit 1
+      fi
+      # stop es síncrono: si ExecStopPost no la consumió (auto-restart), no puede tragarse una parada posterior.
+      rm -f /run/arx/planned-stop
+      ;;
+  esac
+fi
+exit 0

@@ -702,6 +702,9 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         # solo con el registro del verificador en la mano: sin él, lo negó otro antes (un módulo de seguridad, la
         # política), y eso se reintenta
         verifier = bool(str(getattr(e, "verifier_log", "") or "").strip())
+        if key is not None:
+            with _quiet():                               # su «cargando» deja sitio al sello
+                sec.prog_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
         if key is not None and e.errno in SEAL_ERRNOS and verifier and _prog_room(sec) and \
                 (may is None or may(bytes(name))):
             with _quiet():
@@ -2786,6 +2789,8 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # retirada con permiso (3, y 4 ya usado)
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
+ANCHOR_PKG_TX = 6         # la transacción del paquete de Arx que el gate avaló: el gestor (pid, comienzo en ticks)
+ANCHOR_DOWNGRADE_REFUSED = 7   # B1: la transacción cuyo prerm no consiguió apartar a Arx: el gestor (pid, comienzo)
 ANCHOR_KDUMP = 8          # el kdump de la distribución ya cargó su kernel en este arranque (selfprotect.kdump_turn)
 ANCHOR_GATE_READY = 9     # gate-vuelve (1): el gate llegó a READY (id: su pid; at: el reloj del arranque)
 # gate-vuelve (2): el programa que se está cargando (si el gate muere en medio, un oops: el siguiente lo sella) y el que

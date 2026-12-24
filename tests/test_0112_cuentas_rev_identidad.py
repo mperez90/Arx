@@ -470,6 +470,19 @@ class N3_WhatDoesNotBelongInArxCgroupsIsKilled(_SweepBase):
         self.sweep()
         self.assertEqual(self.killed, [])
 
+    def test_a_guardian_systemd_started_while_the_old_one_lives_waits_and_is_not_killed(self):
+        """systemd gave up stopping the guardian (it refused) and started another one: the old one still does the work
+        and the new one, systemd's main process now, waits (standby). It is Arx's: not killed; what is not Arx is."""
+        self.sweep()                                         # el guardián aceptado: 500 (y así queda, vivo)
+        self.f.add(960, 1, argv=GUARD_ARGV, start=90000)
+        self.f.add(961, 4242, exe="/usr/bin/bash", argv=["bash"])
+        self.tree["arx.service"]["/cg/arx.service"] += [960, 961]
+        self.unit["arx.service"]["MainPID"] = "960"          # systemd ya nombra al nuevo
+        self.f.main["arx.service"] = 960
+        self.sweep()
+        self.assertNotIn(960, self.killed)
+        self.assertIn(961, self.killed)
+
     def test_a_subcgroup_with_the_guardian_inside_is_not_killed_whole(self):
         self.f.add(779, 4242, exe="/usr/bin/bash", argv=["bash"])
         self.tree["arx.service"] = {"/cg/arx.service": [501], "/cg/arx.service/x": [500, 779]}
