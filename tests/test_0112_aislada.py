@@ -55,6 +55,16 @@ class TheSuiteIsolatesItself(unittest.TestCase):
                          ["test_0112_saltos", "test_0112_marcas"])
         self.assertEqual(ran("-ptest_0112_saltos.py"), ["test_0112_saltos"])
 
+    def test_as_root_other_accounts_get_through_its_temporary(self):
+        # hay pruebas que, como root, corren algo como otra cuenta: su carpeta está dentro del temporal de la suite
+        code = ("import importlib.util, os, stat; from unittest import mock\n"
+                "s = importlib.util.spec_from_file_location('rt', 'scripts/run_tests.py')\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "for uid in (0, 1000):\n"
+                "    with mock.patch.object(os, 'geteuid', lambda: uid):\n"
+                "        print(oct(stat.S_IMODE(os.stat(m._base()).st_mode)))\n")
+        self.assertEqual(self.run_bare("-c", code).stdout.split(), ["0o711", "0o700"])
+
 
 if __name__ == "__main__":
     unittest.main()
