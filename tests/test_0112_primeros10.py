@@ -4,7 +4,7 @@ Corre con:  python3 scripts/run_tests.py
 """
 import os
 
-os.environ["ARX_LANG"] = "en"
+os.environ["ARX_LANG"] = "es"
 
 import argparse  # noqa: E402
 import io  # noqa: E402

@@ -4,8 +4,8 @@ por HTTP de verdad, desde el servicio real. /inject mete un mensaje; /sent dice 
 
 Los mensajes llevan la forma de la Bot API (Update → Message, con su Chat y su User): «chat.type» siempre, y «from»
 con la persona que escribe. /inject recibe {"chat": id, "text": …} y, si hace falta, "type" (private, group,
-supergroup; por defecto, private con un id positivo y supergroup con uno negativo) y "from" (en un privado, la
-misma persona del chat). Uso: fake-telegram.py [puerto] (8081)."""
+supergroup; por defecto, por el id como en Telegram: positivo, privado; por debajo de -10^12, supergrupo; si no, grupo)
+y "from" (en un privado, la misma persona del chat; en un grupo, obligatorio). Uso: fake-telegram.py [puerto] (8081)."""
 import json
 import queue
 import sys
@@ -20,8 +20,8 @@ next_id = [1]
 def message(data: dict, n: int) -> dict:
     """Un Message como lo manda Telegram por getUpdates."""
     cid, text = int(data["chat"]), str(data["text"])
-    ctype = data.get("type") or ("private" if cid > 0 else "supergroup")
-    uid = int(data.get("from", cid if ctype == "private" else 0))
+    ctype = data.get("type") or ("private" if cid > 0 else "supergroup" if cid < -10 ** 12 else "group")
+    uid = int(data["from"] if ctype != "private" else data.get("from", cid))   # en un grupo, quién escribe
     person = {"id": uid, "is_bot": False, "first_name": "Lab", "last_name": str(uid), "username": f"lab{uid}",
               "language_code": "es"}
     chat = ({"id": cid, "first_name": person["first_name"], "last_name": person["last_name"],
