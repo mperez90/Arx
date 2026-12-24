@@ -693,6 +693,9 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         # solo con el registro del verificador en la mano: sin él, lo negó otro antes (un módulo de seguridad, la
         # política), y eso se reintenta
         verifier = bool(str(getattr(e, "verifier_log", "") or "").strip())
+        if key is not None:
+            with _quiet():                               # su «cargando» deja sitio al sello
+                sec.prog_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
         if key is not None and e.errno in SEAL_ERRNOS and verifier and _prog_room(sec) and \
                 (may is None or may(bytes(name))):
             with _quiet():
