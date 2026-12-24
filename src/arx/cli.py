@@ -241,6 +241,8 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     if not _is_root():
         print(tr("This needs root:  sudo arx authorize-upgrade …"))
         return 1
+    if getattr(args, "mark_refused", False):
+        return 0 if up.mark_refused() else 1   # B1: que el gate anote la transacción cuya bajada no apartó a Arx
     if args.check == "stop":
         # 0.1.2: lo que decidiría el guardián en marcha si el paquete que se instala ahora le pidiera parar (el preinst
         # y el %pre lo preguntan antes de parar nada). 3 = lo negaría; 1 = no se pudo saber (el paquete sigue y el
@@ -1239,6 +1241,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aup.add_argument("--check", choices=["upgrade", "remove", "stop"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
     p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
+    p_aup.add_argument("--mark-refused", action="store_true", help=argparse.SUPPRESS)   # B1: el prerm de una bajada
     p_uni = sub.add_parser("uninstall", help=tr("remove Arx's configuration, accounts, state and TPM counter (with the "
                                                 "permit of  arx authorize-upgrade --remove ), before removing the "
                                                 "package"))

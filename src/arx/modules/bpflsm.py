@@ -2376,6 +2376,7 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
 ANCHOR_PKG_TX = 6         # la transacción del paquete de Arx que el gate avaló: el gestor (pid, comienzo en ticks)
+ANCHOR_DOWNGRADE_REFUSED = 7   # B1: la transacción cuyo prerm no consiguió apartar a Arx: el gestor (pid, comienzo)
 
 
 def pin_root() -> str:

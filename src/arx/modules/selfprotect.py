@@ -6673,6 +6673,32 @@ class Keeper:
         except OSError as _err:
             vitals.counted("selfprotect.Keeper._note_package_tx", _err)
 
+    def _downgrade_refused(self, pid) -> dict:
+        """B1: el prerm de una bajada no consiguió apartar a Arx: la transacción de ese gestor (el que la lleva, con su
+        comienzo) queda anotada en el conjunto, donde nadie sin el gate escribe, y el preinst de la versión anterior se
+        niega (upgrade_permit.refused_here). Solo la pide un proceso de esa misma transacción."""
+        from arx.modules import bpflsm, upgrade_permit
+        mgr = package_manager()
+        st = _stat(mgr) if mgr else None
+        if st is None or not upgrade_permit._in_transaction(pid, mgr, st[1]) or self.sec is None:
+            return {"ok": False, "why": "transaction"}
+        put = getattr(self.sec, "anchor_put", None)
+        if put is None or not put(bpflsm.ANCHOR_DOWNGRADE_REFUSED, mgr, st[1], _boot_clock(), bytes(32), only=True):
+            return {"ok": False, "why": "set"}
+        return {"ok": True}
+
+    def refused_downgrade(self) -> list | None:
+        """[gestor, comienzo] de la bajada negada que anotó un gate en este conjunto, o None."""
+        from arx.modules import bpflsm
+        try:
+            anchors = self.sec.anchors() if self.sec is not None else {}
+        except (OSError, AttributeError):
+            return None
+        for (kind, mgr, born), _v in (anchors or {}).items():
+            if kind == bpflsm.ANCHOR_DOWNGRADE_REFUSED:
+                return [mgr, born]
+        return None
+
     def vouched_package_tx(self) -> bool:
         """¿Sigue en marcha la transacción del paquete de Arx que avaló un gate (el de antes, o este)? El mismo gestor,
         con el mismo comienzo, que anotó en el conjunto. Ningún fichero de /run ni ningún tiempo lo dice."""
@@ -7273,6 +7299,8 @@ class Keeper:
             reply = self._unlock_until(0.0, pid, "lock")
         elif op == "forget_dns_watch":
             reply = self._forget_dns_watch()
+        elif op == "downgrade_refused":
+            reply = self._downgrade_refused(pid)
         elif op == "package_stop" and is_service(pid):
             # el guardián se va por una transacción del paquete de Arx que él comprobó (la versión firmada, o el permiso
             # de una cuenta para bajar de versión o quitar Arx): el gate, que no lanza procesos para leerla, se va
@@ -7327,6 +7355,8 @@ class Keeper:
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
                      "proxy": ((self.cfg.get("network") or {}).get("proxy") if isinstance(self.cfg, dict) else None),
+                     # B1: la transacción del paquete cuya bajada se negó (upgrade_permit.refused_here)
+                     "downgrade_refused": self.refused_downgrade(),
                      # H2: los topes que systemd volvió a poner durante la transacción avalada del paquete (sin aviso)
                      "pkg_limits_quiet": int(getattr(self, "pkg_limits_quiet", 0) or 0),
                      # el guardián que este gate tiene registrado (otro arx.service que arranque mira si sigue vivo)

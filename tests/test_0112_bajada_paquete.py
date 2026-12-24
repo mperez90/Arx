@@ -86,7 +86,7 @@ class _Down(_Scripts):
 
 class TheDebDowngrade(_Down):
     MARK = "run/arx/package-upgrade-active"
-    REFUSED = "run/arx/downgrade-refused"
+    REFUSED = "arx authorize-upgrade --mark-refused"     # el gate la anota en su conjunto, no en un fichero
 
     def test_with_the_permit_the_guardian_then_the_gate_leave_and_then_their_dropins_go(self):
         r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
@@ -96,7 +96,8 @@ class TheDebDowngrade(_Down):
         self.assertTrue(self.gone(self.gdropin) and self.gone(self.ddropin))
         self.assertTrue(os.path.exists(self.dropin))           # el del guardián no se quita nunca
         self.assertTrue(self.exists(self.MARK))                # la versión anterior arranca su guardián (su postinst)
-        self.assertFalse(self.exists("run/arx/planned-stop") or self.exists(self.REFUSED))
+        self.assertFalse(self.exists("run/arx/planned-stop"))
+        self.assertNotIn(self.REFUSED, calls)
         guard_at = calls.index("conflict-stop arx.service")
         gate_at = calls.index("conflict-stop arx-gate.service")
         self.assertLess(calls.index("arx authorize-upgrade --check stop"), guard_at)
@@ -128,10 +129,6 @@ class TheDebDowngrade(_Down):
         self.assertNotIn("conflict-stop arx-gate.service", calls)
         self.assertNotIn("conflict-stop arx.service", calls)
 
-    def refused(self):
-        with open(os.path.join(self.d, self.REFUSED)) as f:
-            return f.read().split()
-
     def test_a_guardian_that_would_refuse_is_not_asked_and_the_transaction_is_marked(self):
         self.put("verdict.rc", "3")
         r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
@@ -139,28 +136,28 @@ class TheDebDowngrade(_Down):
         self.assertIn("guardian does not stop", r.stderr)
         self.assertEqual([self.state(u) for u in ("arx.service", "arx-gate.service")], ["active"] * 2)
         self.assertNotIn("conflict-stop arx.service", calls)
-        self.assertEqual(self.refused()[0], str(os.getpid()))  # el gestor de paquetes: quien lanzó el script
+        self.assertIn(self.REFUSED, calls)                     # la transacción, anotada por el gate
 
     def test_a_guardian_that_does_not_stop_leaves_no_mark_to_start_it(self):
         self.put("arx.service.refuse", "1")
         self.alive_in_cgroup("arx.service")
-        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("guardian did not stop", r.stderr)
         self.assertFalse(self.exists(self.MARK) or self.exists("run/arx/planned-stop"))
         self.assertEqual(self.state("arx-gate.service"), "active")
-        self.assertTrue(self.exists(self.REFUSED))
+        self.assertIn(self.REFUSED, calls)
 
     def test_a_gate_that_does_not_leave_keeps_its_dropins_and_the_transaction_is_refused(self):
         self.put("arx-gate.service.refuse", "1")
         self.alive_in_cgroup("arx-gate.service")             # niega el SIGTERM y sigue en su cgroup
-        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("gate did not leave", r.stderr)
         self.assertTrue(os.path.exists(self.gdropin) and os.path.exists(self.ddropin))
         self.assertEqual(self.state("arx-dnsearly.service"), "active")
         self.assertTrue(self.exists(self.MARK))              # el postrm abort-upgrade devuelve el guardián
-        self.assertTrue(self.exists(self.REFUSED))           # y el preinst de la anterior se niega (upgrade_permit)
+        self.assertIn(self.REFUSED, calls)                   # y el preinst de la anterior se niega (upgrade_permit)
 
     def test_an_upgrade_does_not_stop_anything_here(self):
         r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.4")
@@ -172,18 +169,15 @@ class TheDebDowngrade(_Down):
     def test_a_dns_watch_that_does_not_stop_fails_the_transaction(self):
         self.put("arx-dnsearly.service.refuse", "1")
         self.alive_in_cgroup("arx-dnsearly.service")
-        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        r, calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("DNS watch did not stop", r.stderr)
-        self.assertTrue(self.exists(self.REFUSED))
+        self.assertIn(self.REFUSED, calls)
 
-    def test_a_stale_refusal_of_another_transaction_is_cleared(self):
-        os.makedirs(os.path.join(self.d, "run/arx"), exist_ok=True)
-        with open(os.path.join(self.d, self.REFUSED), "w") as f:
-            f.write("1 1\n")
-        r, _calls = self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(self.exists(self.REFUSED))
+    def test_no_file_of_the_refusal_is_written(self):
+        self.put("verdict.rc", "3")
+        self.run_script(deb_script("prerm"), "upgrade", "0.1.1.1")
+        self.assertFalse(self.exists("run/arx/downgrade-refused"))     # nada que root pueda escribir sin cuenta
 
 
 class TheUnitIsGoneOnlyWithNothingLeftInItsCgroup(_Down):
@@ -328,9 +322,11 @@ class TheGateLeavesOnlyForTheTransactionThatUsedThePermit(unittest.TestCase):
 
 OLD = os.path.join(HERE, "data", "deb-0.1.1.1")   # los scripts del .deb de 0.1.1.1, tal cual los dejó su build-deb.sh
 # el Arx instalado niega al preinst de la anterior lo que su prerm marcó (upgrade_permit.refused_here)
+# el gate anota la transacción negada (--mark-refused) y el Arx instalado se la niega al preinst de la anterior
 ARX_SEQ = ARX.replace('  "authorize-upgrade --check upgrade"*) cat',
+                      '  "authorize-upgrade --mark-refused"*) : > "$FAKE/gate-refused"; exit 0 ;;\n'
                       '  "authorize-upgrade --check upgrade"*)\n'
-                      '    [ -f "$FAKE/../run/arx/downgrade-refused" ] && exit 3\n'
+                      '    [ -f "$FAKE/gate-refused" ] && exit 3\n'
                       '    cat')
 
 

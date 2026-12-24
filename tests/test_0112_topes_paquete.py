@@ -76,6 +76,18 @@ class TheVouchedTransactionOfThePackage(unittest.TestCase):
         self.assertEqual(len(self.poll(k, MGR_START, sender=4242)), 1)   # otro proceso, también en la transacción
         self.assertEqual(int(getattr(k, "pkg_limits_quiet", 0) or 0), 0)
 
+    def test_a_refused_downgrade_is_noted_only_for_its_own_transaction(self):
+        from arx.modules import upgrade_permit
+        k = self.keeper()
+        with mock.patch.object(selfprotect, "package_manager", lambda proc="/proc": MGR), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, MGR_START)), \
+                mock.patch.object(upgrade_permit, "_in_transaction", lambda pid, root, born: pid == 4242):
+            self.assertEqual(k._downgrade_refused(4242), {"ok": True})
+            self.assertEqual(k.refused_downgrade(), [MGR, MGR_START])
+            self.assertFalse(k._downgrade_refused(7777)["ok"])          # alguien de fuera de la transacción
+        self.assertEqual([a for a in k.sec.anchors() if a[0] == bpflsm.ANCHOR_DOWNGRADE_REFUSED],
+                         [(bpflsm.ANCHOR_DOWNGRADE_REFUSED, MGR, MGR_START)])
+
     def test_one_transaction_at_a_time(self):
         k = self.keeper()
         k.sec.anchor_put(bpflsm.ANCHOR_PKG_TX, 77, 1, 1.0, bytes(32))       # la de antes

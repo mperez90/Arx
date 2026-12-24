@@ -75,17 +75,14 @@ arx_stop_verdict() {
 # package's prerm accepts «failed-upgrade», so this transaction is also marked, and the installed Arx refuses the older
 # version's preinst (or pre) when it asks.
 arx_downgrade_dropins="/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf /etc/systemd/system/arx-dnsearly.service.d/50-arx-protect.conf"
-arx_refused_mark=/run/arx/downgrade-refused
-# arx_refuse_downgrade MESSAGE: say it and mark this transaction (its package manager, by pid and start time)
+# arx_refuse_downgrade MESSAGE: say it, and Arx's gate notes this transaction (its package manager, by pid and start
+# time) in its pinned set, where nothing without the gate writes: the older version's preinst asks it and refuses
 arx_refuse_downgrade() {
   echo "$1" >&2
-  arx_born=$(sed 's/^.*) //' "/proc/$PPID/stat" 2>/dev/null | cut -d' ' -f20) || arx_born=""
-  mkdir -p /run/arx
-  echo "$PPID $arx_born" > "$arx_refused_mark" 2>/dev/null || true
+  ARX_PKG_SCRIPT=1 $T /usr/bin/arx authorize-upgrade --mark-refused >/dev/null 2>&1 || true
   return 1
 }
 arx_leave_for_downgrade() {
-  rm -f "$arx_refused_mark"
   arx_to_v=${1:-<version>}
   if ! arx_unit_gone arx.service; then
     arx_rc=0; arx_stop_verdict || arx_rc=$?
