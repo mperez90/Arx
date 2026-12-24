@@ -13568,4 +13568,66 @@ ES = {
     "its set-uid, set-gid or write for group and others were taken away":
         "se le quitaron el set-uid, el set-gid o la escritura de grupo y de otros",
     "it had been moved to the vault: it is back": "se había llevado a la bóveda: ha vuelto",
+    'the role is admin, subadmin or operator (there is only one superadmin: use transfer)':
+        'el rol es admin, subadmin u operator (superadmin hay uno solo: usa transfer)',
+    'for a subadmin: read, operate, decide, maintain, configure, window (an operator always has read and window)':
+        'para un subadmin: read, operate, decide, maintain, configure, window (un operator tiene siempre read y window)',
+    'invite someone as admin, subadmin or operator: they choose their own key':
+        'invitar a alguien como admin, subadmin u operator: elige su propia clave',
+    '✓ work window {id} open until {until} UTC for this session. Whoever looks after security is told now; what is dangerous is said at once, the rest goes into one summary when it closes:  sudo arx window close':
+        '✓ ventana de trabajo {id} abierta hasta las {until} UTC para esta sesión. Se avisa ya a quien lleva la seguridad; lo peligroso se dice al momento y lo demás va en un resumen al cerrarla:  sudo arx window close',
+    'a work window for the daily work of this server (with your Arx account)':
+        'una ventana de trabajo para el día a día de este servidor (con tu cuenta de Arx)',
+    'open a work window for this session':
+        'abrir una ventana de trabajo para esta sesión',
+    'from 5m to 8h (4h by default)':
+        'de 5m a 8h (4h si no se dice)',
+    'units, comma-separated (a name, or a prefix ending in *)':
+        'unidades, separadas por comas (un nombre, o un prefijo acabado en *)',
+    'folders or files, comma-separated':
+        'carpetas o ficheros, separados por comas',
+    'packages, comma-separated (or @upgrades)':
+        'paquetes, separados por comas (o @upgrades)',
+    'close your work window now (it only hardens)':
+        'cerrar ya tu ventana de trabajo (solo endurece)',
+    'the work windows open now':
+        'las ventanas de trabajo abiertas ahora',
+    'This needs root:  sudo arx window …':
+        'Esto necesita root:  sudo arx window …',
+    'A work window is opened with an Arx account and its second factor: create the accounts first (sudo arx account init <name>).':
+        'Una ventana de trabajo se abre con una cuenta de Arx y su segundo factor: crea antes las cuentas (sudo arx account init <nombre>).',
+    '✓ work window closed: {ids}. The summary goes to whoever looks after security.':
+        '✓ ventana de trabajo cerrada: {ids}. El resumen va a quien lleva la seguridad.',
+    'No work window is open.':
+        'No hay ninguna ventana de trabajo abierta.',
+    'any':
+        'cualquiera',
+    '  {id}  {account}  until {until} UTC  · {reason} · scope: {scope}':
+        '  {id}  {account}  hasta las {until} UTC  · {reason} · alcance: {scope}',
+    'say why, in 8 to 200 characters:  --reason "…"':
+        'di para qué, de 8 a 200 caracteres:  --reason "…"',
+    'the time is from 5 minutes to 8 hours (for example  --for 2h)':
+        'el tiempo va de 5 minutos a 8 horas (por ejemplo  --for 2h)',
+    'a scope has up to 32 units, paths and packages':
+        'un alcance tiene como mucho 32 unidades, rutas y paquetes',
+    'that is not the name of a unit':
+        'eso no es el nombre de una unidad',
+    "Arx's own units are never in a window":
+        'las unidades de Arx nunca entran en una ventana',
+    'a path is absolute':
+        'una ruta es absoluta',
+    'that path is too broad: give the folder of the work (for example /etc/nginx, not /etc)':
+        'esa ruta es demasiado amplia: da la carpeta del trabajo (por ejemplo /etc/nginx, no /etc)',
+    'Arx, its accounts and the doors into the server (sudoers, PAM, sshd, keys, passwd) are never in a window: a change there is said at once, as always':
+        'Arx, sus cuentas y las puertas del servidor (sudoers, PAM, sshd, llaves, passwd) nunca entran en una ventana: un cambio ahí se dice al momento, como siempre',
+    'that is not the name of a package (a name, a prefix ending in *, or @upgrades)':
+        'eso no es el nombre de un paquete (un nombre, un prefijo acabado en *, o @upgrades)',
+    "Arx's own package is never in a window":
+        'el paquete de Arx nunca entra en una ventana',
+    'the account was not authorized for this window':
+        'la cuenta no se autorizó para esta ventana',
+    'this terminal is not a login session the kernel can name: a window belongs to a session':
+        'esta terminal no es una sesión de login que el núcleo sepa nombrar: una ventana es de una sesión',
+    'there is no open work window of yours here':
+        'aquí no tienes ninguna ventana de trabajo abierta',
 }

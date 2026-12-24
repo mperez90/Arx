@@ -2,7 +2,7 @@
 
     arx account                         las cuentas, sus roles y permisos, y quién es el superadmin
     arx account init <nombre>           crear el superadmin (instalación nueva, o al migrar desde la palabra)
-    arx account invite <nombre> --role admin|subadmin [--perms read,operate,…] [--display «…»]
+    arx account invite <nombre> --role admin|subadmin|operator [--perms read,operate,…] [--display «…»]
     arx account enroll <nombre>         la persona invitada completa su alta (código, clave, autenticador, semilla)
     arx account remove <nombre>         borrar una cuenta por debajo
     arx account perms <nombre> <permisos>
@@ -35,10 +35,11 @@ def register(sub) -> None:
     i.add_argument("--start-over", dest="start_over", action="store_true",
                    help=tr("this server had Arx accounts and nobody has the superadmin's 12 words: start over "
                            "(critical, told on every channel)"))
-    v = s.add_parser("invite", help=tr("invite someone as admin or subadmin: they choose their own key"))
+    v = s.add_parser("invite", help=tr("invite someone as admin, subadmin or operator: they choose their own key"))
     v.add_argument("name")
-    v.add_argument("--role", required=True, choices=["admin", "subadmin"])
-    v.add_argument("--perms", default="read", help=tr("for a subadmin: read, operate, decide, maintain, configure"))
+    v.add_argument("--role", required=True, choices=["admin", "subadmin", "operator"])
+    v.add_argument("--perms", default="read", help=tr("for a subadmin: read, operate, decide, maintain, configure, "
+                                                      "window (an operator always has read and window)"))
     v.add_argument("--display", default="")
     e = s.add_parser("enroll", help=tr("complete your enrollment with the code you were given"))
     e.add_argument("name")
@@ -248,7 +249,8 @@ def run(args: argparse.Namespace) -> int:
                      "sudo arx account init <name>"))
             return 0
         for n, a in sorted(d["accounts"].items(), key=lambda kv: accounts.ROLES.index(kv[1].get("role", "subadmin"))):
-            perms = "all" if a.get("role") != "subadmin" else (",".join(a.get("perms") or []) or "—")
+            perms = "all" if a.get("role") in ("superadmin", "admin") else \
+                ",".join(sorted(accounts.perms_of(a))) or "—"
             print(f"  {n:<20} {a.get('role'):<11} {a.get('status'):<9} {perms:<36} {a.get('display', '')}")
         if (w := accounts.warning()):
             print("\n" + w)

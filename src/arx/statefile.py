@@ -309,7 +309,7 @@ _ENTRIES = (
     StateFile("trusttime.json", "trusttime"),
     StateFile("upgrade-permit.json", "upgrade_permit"),
     StateFile("users-known.json", "users"),
-    StateFile("users-tx.json", "users"),
+    StateFile("users-tx.json", "users", lock="users-tx"),
     StateFile("vaccine-rules.json", "vaccines", lock="vaccine-rules"),
     StateFile("vaccines.json", "vaccines"),
     StateFile("valuable-budget.json", "vbudget"),

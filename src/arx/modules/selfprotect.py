@@ -32,6 +32,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import select
 import signal
 import socket
@@ -7142,7 +7143,9 @@ class Keeper:
             # 0.1.3 (F2): the change windows of Arx accounts with the kernel session that opened each one, only to the
             # guardian (the action log attributes to the Arx account what that session did inside it); status never
             # carries them
-            reply = {"ok": True, "windows": [{k: w.get(k) for k in ("account", "loginuid", "ses", "since", "until")}
+            reply = {"ok": True, "windows": [{k: w.get(k) for k in ("account", "loginuid", "ses", "since", "until",
+                                                                   "kind", "id", "reason", "scope", "origin",
+                                                                   "closed_by", "confirmed") if k in w}
                                              for w in list(getattr(self, "windows", None) or [])
                                              if isinstance(w, dict)]}
         elif op in ("ring_seal", "ring_open"):
@@ -7323,6 +7326,12 @@ class Keeper:
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
+        elif op == "work_open" and self.accts.get("accounts"):
+            reply = self._work_open(req, pid)
+        elif op == "work_close":
+            reply = self._work_close(req, pid)
+        elif op == "work_confirm" and self.accts.get("accounts"):
+            reply = self._work_confirm(req, pid)
         elif op == "lock" and "loginuid" in req:
             # 0.1.3 (F3): containing an account closes the window that one of its sessions opened, and no other
             reply = self._lock_window_of(req.get("loginuid"), req.get("ses"), pid)
@@ -9730,13 +9739,91 @@ class Keeper:
         if type(loginuid) is not int or not (ses is None or type(ses) is int):
             return {"ok": False, "error": "loginuid"}
         now = time.time()
-        if float(getattr(self, "unlocked_until", 0) or 0) <= now:
-            return {"ok": True, "closed": False}
-        theirs = any(w.get("loginuid") == loginuid and (ses is None or w.get("ses") == ses)
-                     and float(w.get("until") or 0) > now for w in getattr(self, "windows", None) or [])
-        if not theirs:
-            return {"ok": True, "closed": False}
+        mine = [w for w in getattr(self, "windows", None) or [] if w.get("loginuid") == loginuid
+                and (ses is None or w.get("ses") == ses) and float(w.get("until") or 0) > now]
+        work = [w for w in mine if w.get("kind") == "work"]
+        for w in work:   # 0.1.3 (operador): containing an account closes its work windows too, whatever Arx's is
+            self._end_work(w, "contained", now)
+        if float(getattr(self, "unlocked_until", 0) or 0) <= now or not any(w.get("kind") != "work" for w in mine):
+            return {"ok": True, "closed": bool(work)}
         return {**self._unlock_until(0.0, pid, "lock"), "closed": True}
+
+    # ── 0.1.3 · the work windows of the system operators (decision 7) ────────
+    def _end_work(self, w: dict, how: str, now: float | None = None) -> None:
+        from arx.modules import opwrites
+        now = time.time() if now is None else now
+        if float(w.get("until") or 0) <= now and w.get("closed_by"):
+            return
+        w["until"] = min(float(w.get("until") or now), now)
+        if isinstance(w.get("b_until"), (int, float)):
+            w["b_until"] = min(w["b_until"], opwrites.boot_now())
+        w["closed_by"] = how
+        self._event("work_window_closed", account=w.get("account"), id=w.get("id"), how=how)
+
+    def _work_open(self, req: dict, pid) -> dict:
+        """A work window of an Arx account, for the session that asks (its loginuid and its audit session, from the
+        kernel by its pidfd: never by uid or name). It needs a full pass of that account for «window» (its second factor;
+        with keys, its signature) for exactly this window. One open per account: a new one closes the one before."""
+        from arx import accounts
+        from arx.modules import opwrites, workwin
+        g = self._grant(req.get("grant"), pid)
+        if not g or not g["full"] or g["perm"] != "window":
+            return {"ok": False, "why": "grant"}
+        spec = workwin.check_request(req)
+        if spec.get("error"):
+            return {"ok": False, "why": "scope", "error": spec["error"]}
+        if g["op"] != accounts._slug(workwin.grant_action(spec)):
+            return {"ok": False, "why": "grant"}
+        ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None)
+        if not ident:
+            return {"ok": False, "why": "session"}
+        now, nb = time.time(), opwrites.boot_now()
+        for w in self.windows:
+            if w.get("kind") == "work" and w.get("account") == g["account"] and float(w.get("until") or 0) > now:
+                self._end_work(w, "another", now)
+        until = now + spec["seconds"]
+        w = {"kind": "work", "id": secrets.token_hex(4), "account": g["account"], "loginuid": ident[0],
+             "ses": ident[1], "since": now, "until": until, "b_since": nb, "b_until": nb + spec["seconds"],
+             "reason": spec["reason"], "scope": spec["scope"], "origin": spec.get("origin"), "closed_by": None,
+             "confirmed": None}
+        works = [x for x in self.windows if x.get("kind") == "work"][-(WORK_WINDOWS_KEPT - 1):]
+        self.windows = [x for x in self.windows if x.get("kind") != "work"][-WINDOWS_KEPT:] + works + [w]
+        self._event("work_window_opened", account=g["account"], id=w["id"], until=until, reason=spec["reason"])
+        return {"ok": True, "id": w["id"], "until": until}
+
+    def _work_close(self, req: dict, pid) -> dict:
+        """Closing only hardens: from the session that opened it, nothing more; from anywhere else, a pass of that same
+        account (its window permission) or of someone with «decide»."""
+        now = time.time()
+        wid = str(req.get("id") or "")
+        ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None)
+        g = self._grant(req.get("grant"), pid) if req.get("grant") else None
+        done = []
+        for w in self.windows:
+            if w.get("kind") != "work" or float(w.get("until") or 0) <= now or (wid and w.get("id") != wid):
+                continue
+            own = bool(ident) and (w.get("loginuid"), w.get("ses")) == tuple(ident)
+            by = None
+            if own:
+                by = "session"
+            elif g and (g["account"] == w.get("account") or g["perm"] == "decide"):
+                by = g["account"]
+            if by:
+                self._end_work(w, by, now)
+                done.append(w["id"])
+        return {"ok": bool(done), "closed": done, **({} if done else {"why": "none"})}
+
+    def _work_confirm(self, req: dict, pid) -> dict:
+        """The security officer says the window is that person's (its signals were a false alarm): with «decide»."""
+        g = self._grant(req.get("grant"), pid)
+        if not g or g["perm"] != "decide":
+            return {"ok": False, "why": "grant"}
+        for w in self.windows:
+            if w.get("kind") == "work" and w.get("id") == str(req.get("id") or ""):
+                w["confirmed"] = g["account"]
+                self._event("work_window_confirmed", account=w.get("account"), id=w.get("id"), by=g["account"])
+                return {"ok": True}
+        return {"ok": False, "why": "none"}
 
     def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
         self.unlocked_until = until
@@ -9746,6 +9833,8 @@ class Keeper:
         from arx.modules import opwrites
         now, nb = time.time(), opwrites.boot_now()
         for w in self.windows:
+            if w.get("kind") == "work":   # 0.1.3 (operador): las ventanas de trabajo viven aparte, una por cuenta
+                continue
             w["until"] = min(w["until"], now)
             if isinstance(w.get("b_until"), (int, float)):
                 w["b_until"] = min(w["b_until"], nb)
@@ -10091,6 +10180,9 @@ def _start_time(pid: int | None) -> int | None:
         return int(st[19]) if st else None
     except (ValueError, IndexError):
         return None
+
+
+WORK_WINDOWS_KEPT = 32     # 0.1.3: las ventanas de trabajo que se recuerdan (abiertas y cerradas), aparte
 
 
 def _peer_pidfd(c: socket.socket, pid) -> int | None:

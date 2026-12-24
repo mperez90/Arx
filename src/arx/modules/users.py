@@ -1865,17 +1865,18 @@ def _tx_fresh(st: dict, md5file: str, now: float | None = None) -> bool:
         return False
     key = f"{st['name']}|{st['version']}|{digest}"
     path = config.state_dir() / "users-tx.json"
-    seen = config.read_json(path, {}) or {}
-    seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 86400} \
-        if isinstance(seen, dict) else {}
-    first = seen.get(key)
-    if first is None:
-        first = seen[key] = now
-        if _is_root():
-            try:
-                config.write_json(path, seen)
-            except OSError:
-                return False   # sin poder apuntarlo, no hay plazo que contar: no explica nada
+    with config.locked("users-tx", soft=True):   # the report and the sweep may note it at the same time
+        seen = config.read_json(path, {}) or {}
+        seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 86400} \
+            if isinstance(seen, dict) else {}
+        first = seen.get(key)
+        if first is None:
+            first = seen[key] = now
+            if _is_root():
+                try:
+                    config.write_json(path, seen)
+                except OSError:
+                    return False   # sin poder apuntarlo, no hay plazo que contar: no explica nada
     return now - first < TX_MAX_S
 
 

@@ -43,8 +43,11 @@ from arx.i18n import N_, lang, tr
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{2,31}$")
 RESERVED = frozenset({"root", "arx", "system", "admin", "superadmin", "daemon", "nobody", "arx-admin", "everyone"})
-ROLES = ("superadmin", "admin", "subadmin")
-PERMS = ("read", "operate", "decide", "maintain", "configure")
+ROLES = ("superadmin", "admin", "subadmin", "operator")
+PERMS = ("read", "operate", "decide", "maintain", "configure", "window")
+# 0.1.3 (operador de sistemas, decisión 7): quien hace el trabajo diario del servidor sin poder sobre Arx. Sus permisos
+# son estos y nunca otros: leer y abrir SU ventana de cambios (window)
+OPERATOR_PERMS = frozenset({"read", "window"})
 PW_MIN, PW_MAX = 12, 128
 DISPLAY_MAX = 64
 TOTP_FAILS_MAX = 5   # intentos de un código de alta antes de anular la invitación
@@ -64,7 +67,7 @@ KEYS_MAX = 5               # llaves por cuenta
 CHALLENGE_TTL_S = 300      # firmar a mano lleva su tiempo: copiar, tocar la llave, pegar
 # lo que pide la firma de una llave cuando la cuenta tiene alguna: lo que debilita a Arx mismo. «accounts» es la
 # gestión de cuentas (`arx account …`), que no mira un permiso sino el rol
-CRITICAL = ("maintain", "configure", "accounts")
+CRITICAL = ("maintain", "configure", "accounts", "window")
 # claves que nadie debería usar (corta: lo importante es la longitud mínima y no contener el nombre)
 COMMON = frozenset({"password1234", "contraseña123", "123456789012", "qwertyuiop12", "administrator",
                     "adminadmin123", "changeme1234", "letmein12345", "iloveyou1234", "passw0rd1234",
@@ -1149,18 +1152,20 @@ def perms_of(a: dict | None) -> set[str]:
         return set()
     if a.get("role") in ("superadmin", "admin"):
         return set(PERMS)
+    if a.get("role") == "operator":   # fixed: whatever its record says, never more
+        return set(OPERATOR_PERMS)
     return {p for p in a.get("perms") or [] if p in PERMS}
 
 
 def can_manage(actor: dict, target: dict) -> bool:
     """¿Puede `actor` crear, borrar o cambiar a `target`? El superadmin, a cualquiera por debajo; un admin, a los
-    subadmins (de cualquiera); un subadmin, a nadie."""
+    subadmins y a los operadores (de cualquiera); un subadmin o un operador, a nadie."""
     if actor is target or actor.get("name") == target.get("name"):
         return False
     if actor.get("role") == "superadmin":
         return target.get("role") != "superadmin"
     if actor.get("role") == "admin":
-        return target.get("role") == "subadmin"
+        return target.get("role") in ("subadmin", "operator")
     return False
 
 
@@ -1223,8 +1228,8 @@ def channel_account(channel: str) -> str | None:
     d = load()
     name = (d.get("channels") or {}).get(channel)
     a = d["accounts"].get(name) if name else None
-    if a and a.get("status") == "active" and a.get("role") == "subadmin":
-        return name
+    if a and a.get("status") == "active" and a.get("role") in ("subadmin", "operator"):
+        return name   # an operator, to read and close its own window (its permissions are fixed)
     return None
 
 
@@ -1248,7 +1253,7 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
         a = d["accounts"].get(name)
         if not a or a.get("status") != "active":
             return False, _no_account(name, active=True)
-        if a.get("role") != "subadmin":
+        if a.get("role") not in ("subadmin", "operator"):
             return False, tr("a channel acts as a dedicated subadmin account with just the permissions it needs, never "
                              "as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo "
                              "arx account invite {c}-ops --role subadmin --perms read,operate,decide", c=channel)
@@ -1400,8 +1405,8 @@ def invite(actor_name: str, name: str, display: str, role: str, perms, now: floa
     conoce la clave de la otra persona: ella la elige en `arx account enroll`, con su autenticador y su semilla.
     Devuelve (hecho, código o motivo)."""
     now = _now() if now is None else now
-    if role not in ("admin", "subadmin"):
-        return False, tr("the role is admin or subadmin (there is only one superadmin: use transfer)")
+    if role not in ("admin", "subadmin", "operator"):
+        return False, tr("the role is admin, subadmin or operator (there is only one superadmin: use transfer)")
     name = clean_name(name)
     problem = name_problem(name)
     if problem:
@@ -1474,8 +1479,8 @@ def add(actor_name: str, name: str, display: str, role: str, perms, pw: str,
         language: str | None = None) -> tuple[bool, str, str | None, list | None]:
     """Una cuenta nueva por debajo de `actor_name` (ya autenticado con clave + TOTP por quien llama), con la clave ya
     elegida (instalaciones desatendidas; en la terminal, `invite` + `enroll`)."""
-    if role not in ("admin", "subadmin"):
-        return False, tr("the role is admin or subadmin (there is only one superadmin: use transfer)"), None, None
+    if role not in ("admin", "subadmin", "operator"):
+        return False, tr("the role is admin, subadmin or operator (there is only one superadmin: use transfer)"), None, None
     name = clean_name(name)
     problem = name_problem(name) or password_problem(pw, name)
     if problem:

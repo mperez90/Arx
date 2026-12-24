@@ -1232,6 +1232,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help=tr("lock the account even if it could be the last one that can get in"))
     from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
     ai_cli.register(sub)
+    from arx.modules import workwin   # 0.1.3: la ventana de trabajo del operador de sistemas
+    workwin.register(sub)
     from arx.modules import config_cli, remote
     config_cli.register(sub)
     remote.register(sub)
@@ -1557,7 +1559,7 @@ def main(argv: list[str] | None = None) -> int:
                 "network": cmd_network, "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
-                "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
+                "window": lambda a: __import__("arx.modules.workwin", fromlist=["run"]).run(a), "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,
