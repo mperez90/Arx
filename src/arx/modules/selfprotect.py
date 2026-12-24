@@ -6795,11 +6795,15 @@ class Keeper:
         gate. La pide el guardián; se anota en el estado sellado y se dice (el guardián, en el registro y en arx status
         hasta que una cuenta la dé por vista)."""
         from arx.modules import selfnet
+        if getattr(self, "_auth_recheck", None) is not None or getattr(self, "auth_seal", None) == "unavailable":
+            # el estado sellado aún sin comprobar (el TPM no contestó todavía): no se siembra nada hasta juzgarlo, que una
+            # siembra de ahora no pise la ya confirmada; el guardián vuelve a pedirla en su siguiente vuelta
+            return {"ok": False, "why": "wait", "egress_hosts": self.egress_trusted()}
         if not isinstance(self.auth.get("egress_seeded"), dict):
             # sin referencia (el estado del gate borrado, falsificado, de antes o de otra instalación), «lo de ahora»
             # pudo ponerlo cualquiera: se toma SIN CONFIRMAR (no es intocable) y se dice alto, hasta que una cuenta lo
             # confirme (accept egress seen) o acepte cada uno (accept egress HOST)
-            unconfirmed = getattr(self, "auth_seal", None) in STRICT_AT_START
+            unconfirmed = getattr(self, "auth_seal", None) in NO_REFERENCE
             self.auth["egress_seeded"] = {"at": time.time(), "hosts": sorted(selfnet.system_egress_hosts()),
                                           "seen": None, "unconfirmed": unconfirmed}
             self._persist_auth(now=True)

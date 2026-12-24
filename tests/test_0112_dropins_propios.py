@@ -8,23 +8,27 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import hashlib  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import guard, selfprotect  # noqa: E402
+from arx.modules import selfprotect, service  # noqa: E402
 
 
 class TheSelfProtectionDropinsAreArxs(unittest.TestCase):
-    def test_each_one_is_expected_with_its_exact_text(self):
-        own, _skip = guard._own_artifacts()
+    """Judged by what they say (service.own_dropin_text, which guard._own_artifacts uses through own_dropins_scan)."""
+
+    def test_each_one_is_arxs_with_its_exact_text(self):
         for path, text in selfprotect.dropins().items():
-            self.assertEqual(own.get(path), hashlib.sha256(text.encode()).hexdigest(), path)
+            self.assertIs(service.own_dropin_text(path, text), True, path)
+
+    def test_with_anything_else_inside_it_is_not(self):
+        for path, text in selfprotect.dropins().items():
+            self.assertIs(service.own_dropin_text(path, text + "ExecStartPre=/tmp/x\n"), False, path)
 
     def test_the_gates_one_too(self):
-        self.assertIn(selfprotect.DROPIN_GATE, guard._own_artifacts()[0])
+        self.assertIn(selfprotect.DROPIN_GATE, selfprotect.dropins())
 
 
 if __name__ == "__main__":

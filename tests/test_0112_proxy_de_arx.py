@@ -280,13 +280,24 @@ class TheSystemsEgressIsTheGates(unittest.TestCase):
 
     def test_a_gate_without_its_sealed_state_takes_them_unconfirmed_and_says_it_loudly(self):
         from arx import accounts
-        for seal in selfprotect.STRICT_AT_START:
+        for seal in selfprotect.NO_REFERENCE:
             self.k.auth, self.k.auth_seal = {}, seal
             got = self.k._egress_seed()
             self.assertTrue(got["egress_seeded"]["unconfirmed"], seal)
             self.assertEqual(self.k.egress_trusted(), [], seal)           # sin confirmar: no son intocables
+        # con el estado aún sin comprobar (el TPM sin contestar), se espera: nada pisa la siembra confirmada
+        confirmed = {"at": 1.0, "hosts": ["deb.debian.org"], "seen": None, "unconfirmed": False}
+        for pending in ({"auth_seal": "unavailable"}, {"auth_seal": "ok", "_auth_recheck": object()}):
+            self.k.auth = {"egress_seeded": dict(confirmed)}
+            self.k.__dict__.update(pending)
+            self.assertEqual(self.k._egress_seed()["why"], "wait")
+            self.assertEqual(self.k.auth["egress_seeded"], confirmed)
+            self.k.__dict__.pop("_auth_recheck", None)
+        self.k.auth, self.k.auth_seal = {}, "unavailable"
+        self.assertEqual(self.k._egress_seed()["why"], "wait")
+        self.assertNotIn("egress_seeded", self.k.auth)
         self.recorded.clear()
-        self.k.auth = {}
+        self.k.auth, self.k.auth_seal = {}, "gone"
         self.assertEqual(self.sealed(), set())
         self.assertEqual([(r["kind"], r["sev"]) for r in self.recorded], [("egress_unconfirmed", "high")])
         with mock.patch.object(selfprotect, "ask_gate", self.ask):
