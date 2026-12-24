@@ -1,6 +1,10 @@
 """Arx · catálogo español. La clave es el texto fuente (inglés) tal como aparece en tr(...)."""
 
 ES = {
+    "⚠ gate: not ready after {s} s: it leaves and systemd starts it again":
+        "⚠ gate: sin estar listo a los {s} s: sale y systemd lo vuelve a arrancar",
+    "▸ gate: the last {n} start(s) did not get ready: waiting {s} s before trying again":
+        "▸ gate: los últimos {n} arranques no llegaron a estar listos: espera {s} s antes de volver a intentarlo",
     "Arx's gate was stopped with the window of {account}: it comes back when the window closes ({t} UTC)":
         "el gate de Arx se paró con la ventana de {account}: vuelve cuando se cierre ({t} UTC)",
     "an account's window lets Arx be stopped for that while; to stop it for good:  arx protect off":

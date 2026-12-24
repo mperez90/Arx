@@ -189,7 +189,7 @@ class TheGateSaysItIsAlive(unittest.TestCase):
     def test_the_orderly_exit_leaves_the_set_before_the_beat_is_over(self):
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertLess(src.index("keeper.leave_secrets()"), src.index("_decided_to_leave(g)"))
         self.assertLess(src.index("_decided_to_leave(g)"), src.index("g.bpf_exit(reason)"))
 
@@ -374,7 +374,7 @@ class TheSelfProtectionGoesLast(unittest.TestCase):
     def test_the_gate_closes_it_after_its_writer(self):
         import inspect
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
+        src = inspect.getsource(gate._run_service)
         self.assertIn("keeper.close(clock, keep_self=True)", src)
         self.assertLess(src.index("side.join("), src.index("keeper.close_self(clock)"))
         self.assertLess(src.index("writer.finish()"), src.index("keeper.close_self(clock)"))

@@ -120,5 +120,103 @@ class AStopWithTheWindowLastsAsLongAsTheWindow(unittest.TestCase):
         self.assertEqual(service.revive_due(run=lambda argv: 0), 0)       # en fallo, como siempre
 
 
+class OnlyStartsThatDieBeforeReadyCount(unittest.TestCase):
+    def setUp(self):
+        import tempfile, shutil
+        from arx.modules import gate
+        self.gate = gate
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": self.d})
+        p.start()
+        self.addCleanup(p.stop)
+        self.clock = [100.0]
+        self.anchors = []
+        for obj, name, fn in ((gate, "_boot_now", lambda: self.clock[0]), (selfprotect, "_boot_id", lambda: "b1"),
+                              (bpflsm, "anchor_entries", lambda root=None: list(self.anchors))):
+            p = mock.patch.object(obj, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(gate._ready_state.update, {"sent": False, "hook": None})
+        gate._ready_state.update(sent=False, hook=None)
+
+    def start(self):
+        self.clock[0] += 1
+        return self.gate.start_wait()
+
+    def test_each_start_that_does_not_get_ready_waits_more_up_to_a_minute(self):
+        waits = [self.start()[0] for _ in range(10)]
+        self.assertEqual(waits, [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0])
+
+    def test_one_that_got_ready_and_died_comes_back_at_once(self):
+        for _ in range(5):
+            self.start()
+        self.gate._ready_state["sent"] = False
+        self.gate._sd_notify("READY=1")                         # sin NOTIFY_SOCKET: solo cuenta
+        self.assertTrue(self.gate._ready_state["sent"])
+        self.assertEqual(self.start(), (0.0, 0))
+
+    def test_the_kernel_says_it_got_ready_whatever_run_says(self):
+        for _ in range(5):
+            self.start()
+        self.anchors.append({"kind": bpflsm.ANCHOR_GATE_READY, "at": self.clock[0] + 0.5, "aux": 0, "id": 7,
+                             "digest": bytes(32), "set": "x"})
+        self.clock[0] += 0.5
+        self.assertEqual(self.start(), (0.0, 0))                 # aunque /run dijera lo contrario
+
+    def test_another_boot_starts_from_zero(self):
+        for _ in range(5):
+            self.start()
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "b2"):
+            self.assertEqual(self.start(), (0.0, 0))
+
+    def test_ready_is_anchored_in_the_kernel(self):
+        put = []
+        keeper = SimpleNamespace(sec=SimpleNamespace(anchor_put=lambda *a, **k: put.append((a, k))))
+        self.gate._ready_state["hook"] = lambda: self.gate._anchor_ready(keeper)
+        self.gate._ready_reached()
+        (args, kw), = put
+        self.assertEqual(args[0], bpflsm.ANCHOR_GATE_READY)
+        self.assertTrue(kw.get("only"))
+
+    def test_not_ready_in_time_leaves(self):
+        exits = []
+        t = self.gate._ready_deadline(0.05, exit_=exits.append)
+        t.join(1)
+        self.assertEqual(exits, [self.gate.PRE_READY_EXIT])
+        self.gate._ready_state["sent"] = True
+        exits.clear()
+        self.gate._ready_deadline(0.05, exit_=exits.append).join(1)
+        self.assertEqual(exits, [])
+
+    def test_the_unit_never_stops_trying(self):
+        text = self.gate.unit_text("/usr/bin/arx").splitlines()
+        self.assertIn("StartLimitIntervalSec=0", text)
+        self.assertIn("RestartSec=500ms", text)
+        self.assertIn("TimeoutStartSec=95", text)
+        self.assertGreaterEqual(95, self.gate.START_WAIT_MAX_S + self.gate.READY_LIMIT_S)
+
+
+class EveryAnchorHasItsOwnNumber(unittest.TestCase):
+    """Guardiana: dos tipos de ancla del núcleo con el mismo número se confundirían (el de uno lo leería el otro)."""
+
+    def test_no_two_anchor_kinds_share_a_number(self):
+        import ast
+        import pathlib
+        src = (pathlib.Path(bpflsm.__file__)).read_text(encoding="utf-8")
+        seen: dict[int, list[str]] = {}
+        for node in ast.parse(src).body:
+            if not isinstance(node, ast.Assign):
+                continue
+            targets = node.targets[0].elts if isinstance(node.targets[0], ast.Tuple) else node.targets
+            values = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
+            for t, v in zip(targets, values):
+                if isinstance(t, ast.Name) and t.id.startswith("ANCHOR_") and isinstance(v, ast.Constant) \
+                        and type(v.value) is int:
+                    seen.setdefault(v.value, []).append(t.id)
+        self.assertEqual({k: v for k, v in seen.items() if len(v) > 1}, {})
+        self.assertEqual(bpflsm.ANCHOR_GATE_READY, 9)
+
+
 if __name__ == "__main__":
     unittest.main()

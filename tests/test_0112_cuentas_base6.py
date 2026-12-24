@@ -203,7 +203,7 @@ class Y2WhatCannotBeReadAtStartIsNeverThePhoto(_Revert):
 
 class Y3TheGateReadsWithItsCapEverywhere(_Gate):
     def test_the_loop_and_the_start_of_the_gate_use_the_strict_loader(self):
-        src = inspect.getsource(gate.run_service) + inspect.getsource(gate._verifier_only)
+        src = inspect.getsource(gate._run_service) + inspect.getsource(gate._verifier_only)
         self.assertNotIn("config.load_config()", src)
         self.assertIn("gate_config", src)                              # al arrancar: la avalada, con tope
         self.assertIn("config_in_force", src)                          # en el bucle: la avalada (W4)

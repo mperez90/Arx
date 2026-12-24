@@ -2307,7 +2307,101 @@ READY_HANDOVER_S = 10.0   # rev-gatepin15: lo más que espera a que le pasen su 
 READY_POLL_S = 0.5        # rev-gatepin16 (R1): cada cuánto, mientras tanto, mira si ya lo tiene
 
 
+# gate-vuelve (1): solo cuentan los arranques que mueren ANTES de READY. Cada uno espera más (hasta START_WAIT_MAX_S) si el
+# anterior no llegó a READY; uno que murió después de READY vuelve en el acto. Nunca deja de intentarlo
+# (StartLimitIntervalSec=0). Que llegó lo dice un ancla del núcleo (ANCHOR_GATE_READY) además de la cuenta en /run.
+START_WAIT_MAX_S = 60.0
+READY_LIMIT_S = 30.0       # sin READY en esto desde que empezó a arrancar (tras su espera): sale, y cuenta
+PRE_READY_EXIT = 1
+STARTS_FILE = "gate-starts.json"
+_ready_state: dict = {"sent": False, "hook": None, "timer": None}
+
+
+def _starts_path():
+    d = config.run_dir()
+    return None if d is None else d / STARTS_FILE
+
+
+def _boot_now() -> float:
+    from arx.modules import opwrites
+    return opwrites.boot_now()
+
+
+def _last_ready_at() -> float | None:
+    """La última vez (reloj del arranque) que un gate de este arranque llegó a READY, según el núcleo (o None)."""
+    from arx.modules import bpflsm
+    try:
+        got = bpflsm.anchor_entries() or []
+    except Exception as _err:  # noqa: BLE001 - sin conjuntos: solo la cuenta de /run
+        vitals.swallowed("gate._last_ready_at", _err)
+        return None
+    ats = [float(a.get("at") or 0) for a in got if a.get("kind") == bpflsm.ANCHOR_GATE_READY]
+    return max(ats) if ats else None
+
+
+def start_wait() -> tuple[float, int]:
+    """(segundos que espera este arranque, arranques seguidos que no llegaron a READY), y apunta este arranque."""
+    from arx.modules import selfprotect
+    p = _starts_path()
+    n, b_at = 0, None
+    if p is not None:
+        try:
+            got = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(got, dict) and got.get("boot") == selfprotect._boot_id():
+                n = int(got.get("n") or 0)
+                b_at = float(got.get("b_at")) if got.get("b_at") is not None else None
+        except (OSError, ValueError, TypeError):
+            n, b_at = 0, None
+    ready = _last_ready_at()
+    if n > 0 and ready is not None and b_at is not None and ready >= b_at:
+        n = 0                                  # el anterior sí llegó: murió después de READY
+    wait = 0.0 if n <= 0 else min(START_WAIT_MAX_S, float(2 ** (min(n, 16) - 1)))
+    if p is not None:
+        with contextlib.suppress(OSError):
+            config.write_file(p, json.dumps({"n": n + 1, "b_at": _boot_now(), "boot": selfprotect._boot_id()}))
+    return wait, n
+
+
+def _ready_reached() -> None:
+    """READY=1: este arranque cuenta como bueno (la cuenta a cero y el ancla en el núcleo, si hay conjunto)."""
+    from arx.modules import selfprotect
+    _ready_state["sent"] = True
+    p = _starts_path()
+    if p is not None:
+        with contextlib.suppress(OSError):
+            config.write_file(p, json.dumps({"n": 0, "b_at": _boot_now(), "boot": selfprotect._boot_id()}))
+    hook = _ready_state.get("hook")
+    if callable(hook):
+        try:
+            hook()
+        except Exception as _err:  # noqa: BLE001 - sin ancla, queda la cuenta de /run
+            vitals.swallowed("gate._ready_reached", _err)
+
+
+def _anchor_ready(keeper) -> None:
+    from arx.modules import bpflsm
+    sec = getattr(keeper, "sec", None)
+    put = getattr(sec, "anchor_put", None)
+    if put is not None:
+        put(bpflsm.ANCHOR_GATE_READY, 0, os.getpid(), _boot_now(), bytes(32), only=True)
+
+
+def _ready_deadline(limit: float = READY_LIMIT_S, exit_=os._exit) -> threading.Timer:
+    """Sin READY en `limit`, el gate sale con error (lo que hacía TimeoutStartSec=30: un arranque colgado no se queda)."""
+    def check():
+        if not _ready_state["sent"]:
+            print(tr("⚠ gate: not ready after {s} s: it leaves and systemd starts it again", s=int(limit)), flush=True)
+            exit_(PRE_READY_EXIT)
+    t = threading.Timer(limit, check)
+    t.daemon = True
+    t.start()
+    _ready_state["timer"] = t
+    return t
+
+
 def _sd_notify(msg: str) -> None:
+    if msg == "READY=1" and not _ready_state["sent"]:
+        _ready_reached()
     addr = os.environ.get("NOTIFY_SOCKET")
     if not addr:
         return
@@ -2999,6 +3093,7 @@ def _verifier_only(cfg: dict | None) -> int:
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
+    _ready_state["hook"] = lambda k=keeper: _anchor_ready(k)   # gate-vuelve (1): READY, al núcleo
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
         keeper.abandon()
         return _gate_taken(keeper.taken_by)
@@ -3393,6 +3488,16 @@ class _Writer:
 def run_service(cfg: dict | None = None) -> int:
     """`arx gate run` (lo lanza arx-gate.service): siempre la identidad de quien abre ficheros sensibles; el bloqueo
     previo de exec, solo si lo activaste."""
+    try:
+        return _run_service(cfg)
+    finally:
+        t = _ready_state.get("timer")
+        if t is not None:
+            t.cancel()            # este gate ya sale por su cuenta: su plazo de READY no saca a nadie más
+        _ready_state["timer"] = None
+
+
+def _run_service(cfg: dict | None = None) -> int:
     if not sys.platform.startswith("linux"):
         print(tr("The gate needs Linux (fanotify)."))
         return 1
@@ -3405,6 +3510,16 @@ def run_service(cfg: dict | None = None) -> int:
         back = selfprotect.window_return_event()
         if back is not None:
             _append_events([back])
+    # gate-vuelve (1): si el arranque anterior no llegó a READY, espera (más cada vez, hasta un minuto); y desde aquí,
+    # READY en READY_LIMIT_S o sale
+    _ready_state.update(sent=False, hook=None)
+    if os.environ.get("NOTIFY_SOCKET"):     # lanzado por systemd (Type=notify): a mano, ni espera ni plazo
+        wait, failed = start_wait()
+        if wait > 0:
+            print(tr("▸ gate: the last {n} start(s) did not get ready: waiting {s} s before trying again", n=failed,
+                     s=int(wait)), flush=True)
+            time.sleep(wait)
+        _ready_deadline()
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,
     # nada se escribe en ellos por ningún camino): config.enforce_rest
@@ -3457,6 +3572,7 @@ def run_service(cfg: dict | None = None) -> int:
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
+        _ready_state["hook"] = lambda k=keeper: _anchor_ready(k)   # gate-vuelve (1): READY, al núcleo
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
@@ -3571,7 +3687,7 @@ def run_service(cfg: dict | None = None) -> int:
                 try:                                  # rc12: `arx profile --gate`, medido dentro del gate
                     selfprofile.maybe_start(gate=True)
                 except Exception as _err:  # noqa: BLE001 - perfilar nunca tumba el gate
-                    vitals.swallowed("gate.run_service", _err)
+                    vitals.swallowed("gate._run_service", _err)
                     pass
                 with sec("gate.2s.brake_poll"):
                     g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
@@ -4039,6 +4155,8 @@ Before=arx.service
 # keep it from starting, and nothing stops the gate when they are unmounted). With a network mount, the gate starts once
 # it is mounted: its state is there.
 After=var.mount var-lib.mount var-lib-arx.mount var-log.mount var-log-arx.mount
+# It never stops trying to start (its own wait grows after starts that did not get ready).
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -4047,14 +4165,17 @@ ExecStart={exec_start} gate run
 # Nothing from the manager's environment loads code into the gate (systemctl set-environment LD_PRELOAD=…).
 UnsetEnvironment={_unset_env()}
 Restart=on-failure
-RestartSec=2
+# Dead after it was ready: back at once. A start that dies before it is ready waits longer each time, up to a minute (the
+# gate itself), and it never stops trying.
+RestartSec=500ms
 # Another Arx gate is running and holds the socket (a start after a refused stop): it leaves without taking over, and
 # the unit is left inactive, not failed (nothing starts it again every quarter of an hour).
 RestartPreventExitStatus={GATE_TAKEN_EXIT}
 SuccessExitStatus={GATE_TAKEN_EXIT}
 # It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
-# hung start never holds a login for more than half a minute.
-TimeoutStartSec=30
+# hung start never holds a login for more than half a minute (the gate leaves if it is not ready by then). Its wait
+# after starts that did not get ready (at most a minute) comes before that half minute.
+TimeoutStartSec=95
 # Frozen or hung, systemd restarts it within 10 s.
 WatchdogSec=10s
 # SIGTERM: it answers everything pending and lets go of its groups in a safe order, in well under a second; its own
