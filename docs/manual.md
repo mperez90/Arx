@@ -3338,7 +3338,7 @@ events), and that answers allow or deny.
 
 What it denies (prevent mode only): a **service, a container or an account without administration running a file
 from a writable place** (the world-writable tmpfs: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` when it is a tmpfs;
-and `/tmp` and `/var/tmp` on the root filesystem, marked directory by directory), unless you allowed it; in a
+and `/tmp` and `/var/tmp` on the root filesystem, at any depth), unless you allowed it; in a
 container whose image you marked as immutable, **anything the image did not bring**; and a **known malicious hash**
 anywhere it watches. An account without administration is one that is not root, not in `sudo`, `wheel` or `admin`
 and gets nothing from sudoers: an employee's account, an application's shell account, the account a bot guessed the
@@ -3370,8 +3370,9 @@ started with the service (`arx service install`, and on upgrade); exec preventio
 **In the kernel (experimental): `arx gate backend bpf-lsm`.** In prevent mode, the main rule (a service, or an account
 without administration, running a file from a tmpfs) is decided by the kernel itself, in its LSM hook, with a small eBPF program Arx assembles for that
 kernel (from its BTF): nothing waits for the gate process. It needs the `bpf` LSM active: Debian 13 and RHEL 9 (Rocky, Alma) have it; on Ubuntu add
-it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers tmpfs only (`/tmp` and
-`/var/tmp` on disk, containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
+it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers the tmpfs and also `/tmp` and
+`/var/tmp` on disk (and the folders you added), by their folder: a directory just created inside them is covered from
+its first instant (containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
 to fanotify (an account with its own allows, `--user`, too); with allows that have neither a service nor an account,
 it does not start. `arx gate` says whether it loaded, how many cgroups it protects and what it denied; a denial is
 the same high finding, marked "denied in the kernel".

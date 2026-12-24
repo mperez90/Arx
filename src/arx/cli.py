@@ -448,7 +448,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     if rb["baits"] or not rb["enabled"]:
         print(tr("  ransom baits   {n} in your data folders · {first} first in their folder", n=rb["baits"],
                  first=rb["first"]) if rb["enabled"] else tr("  ransom baits   off  (arx canaries baits place)"))
-    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    gst = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
+    from arx.modules import gate as _gate
+    zc = _gate.cover_short(gst.get("cover") or {}) if isinstance(gst, dict) else None
+    if zc:   # zonas: /tmp y /var/tmp de la raíz, en el núcleo o por marcas
+        print(tr("  root zones     {v}", v=zc))
+    brake = (gst.get("brake") or {}) if isinstance(gst, dict) else {}
     if brake.get("on") or brake.get("why"):   # rc9: el freno del núcleo para lo parado por ransomware
         print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
                  d=brake.get("denied", 0)) if brake.get("on") else
