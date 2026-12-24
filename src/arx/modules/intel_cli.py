@@ -84,8 +84,10 @@ def _status(_args=None) -> int:
     return 0
 
 
-def _set(**values) -> None:
-    cfg = config.load_config()
+def _set(asked: bool = False, **values) -> bool:
+    """intel.abuseipdb, por el camino oficial (config_cli.official_save). False: no se cambió y ya se dijo por qué."""
+    from arx.modules import config_cli
+    cfg = config.load_config_disk()
     intel = cfg.setdefault("intel", {})
     a = intel.setdefault("abuseipdb", {})
     for k, v in values.items():
@@ -93,16 +95,20 @@ def _set(**values) -> None:
             a.pop(k, None)
         else:
             a[k] = v
-    config.save_config(cfg)
+    ok, why = config_cli.official_save(cfg, "intel abuseipdb", asked=asked)
+    if not ok:
+        print("⛔ " + why)
+    return ok
 
 
 def _abuseipdb(args) -> int:
     from arx.modules import intel, response
     if args.off:
+        if not _set(report=None, off=None):
+            return 1
         sec = config.load_secrets()
         if sec.pop(intel.SECRET, None) is not None:
             config.save_secrets(sec)
-        _set(report=None, off=None)
         response.record({"kind": "intel_off", "sev": "info", "detail": tr("AbuseIPDB turned off")})
         print(tr("✓ AbuseIPDB off: no checks, no reports, key forgotten."))
         return 0
@@ -112,10 +118,11 @@ def _abuseipdb(args) -> int:
         if not key or len(key) < 32 or not key.isalnum():
             print(tr("That does not look like an AbuseIPDB key (letters and digits, about 80 characters)."))
             return 1
+        if not _set(off=None):
+            return 1
         sec = config.load_secrets()
         sec[intel.SECRET] = key
         config.save_secrets(sec)
-        _set(off=None)
         intel.clear_pause()           # una clave nueva: se vuelve a intentar ya
         print(tr("✓ key saved. The IPs in your alerts now carry their AbuseIPDB reputation. Reporting stays off."))
     if args.report == "on":
@@ -126,12 +133,14 @@ def _abuseipdb(args) -> int:
         from arx import accounts
         if accounts.authorize("configure", "abuseipdb report on") is None:
             return 1
-        _set(report=True)
+        if not _set(asked=True, report=True):
+            return 1
         response.record({"kind": "intel_report_on", "sev": "info",
                          "detail": tr("reporting to AbuseIPDB turned on")})
         print(tr("✓ reporting on. Arx reports what it blocks (brute force, scans, guessed passwords)."))
     elif args.report == "off":
-        _set(report=None)
+        if not _set(report=None):
+            return 1
         response.record({"kind": "intel_report_off", "sev": "info",
                          "detail": tr("reporting to AbuseIPDB turned off")})
         print(tr("✓ reporting off. Checking the reputation continues."))
@@ -140,16 +149,25 @@ def _abuseipdb(args) -> int:
     return 0
 
 
+def _saved(cfg: dict, action: str) -> bool:
+    from arx.modules import config_cli
+    ok, why = config_cli.official_save(cfg, action)
+    if not ok:
+        print("⛔ " + why)
+    return ok
+
+
 def _crowdsec(args) -> int:
     from arx.modules import crowdsec, response
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     c = cfg.setdefault("crowdsec", {})
     if args.off:
+        cfg.pop("crowdsec", None)
+        if not _saved(cfg, "crowdsec off"):
+            return 1
         sec = config.load_secrets()
         if sec.pop(crowdsec.SECRET, None) is not None:
             config.save_secrets(sec)
-        cfg.pop("crowdsec", None)
-        config.save_config(cfg)
         crowdsec.flush()
         response.record({"kind": "crowdsec_off", "sev": "info", "detail": tr("CrowdSec decisions no longer applied")})
         print(tr("✓ CrowdSec off: its decisions were removed from Arx's firewall (Arx's own blocks stay)."))
@@ -164,7 +182,8 @@ def _crowdsec(args) -> int:
         c["lapi"] = args.lapi.rstrip("/")
     if args.ca:
         c["ca"] = args.ca
-    config.save_config(cfg)
+    if not _saved(cfg, "crowdsec"):
+        return 1
     if args.key or args.key_stdin:
         key = sys.stdin.readline().strip() if args.key_stdin or not sys.stdin.isatty() \
             else config.read_masked(tr("CrowdSec bouncer key (shown as ***): ")).strip()

@@ -764,7 +764,7 @@ def _integrity_snapshot(path: str) -> dict:
     entry = manifest.get(path)
     snap["vault_entry"] = entry
     if entry:
-        q = response._vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
+        q = response._vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak"
         try:
             snap["vault_b64"] = base64.b64encode(q.read_bytes()).decode()
         except OSError:
@@ -786,7 +786,7 @@ def _integrity_restore(path: str, snap: dict) -> None:
             b["integrity"] = snap.get("integrity") or b.get("integrity") or {}
             baseline.save(b)
     manifest = config.read_json(response._vault_manifest_path(), {}) or {}
-    q = response._vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
+    q = response._vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak"
     if snap.get("vault_entry") is None:
         manifest.pop(path, None)
         try:
@@ -796,9 +796,7 @@ def _integrity_restore(path: str, snap: dict) -> None:
     else:
         manifest[path] = snap["vault_entry"]
         if snap.get("vault_b64"):
-            fd = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(base64.b64decode(snap["vault_b64"]))
+            config.write_file(q, base64.b64decode(snap["vault_b64"]))
     config.write_json(response._vault_manifest_path(), manifest)
 
 

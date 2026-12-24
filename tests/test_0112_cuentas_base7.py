@@ -118,12 +118,12 @@ class U1TheMigration(_Gate):
 
 class U1ByteOrderMark(_Gate):
     def test_the_three_readers_accept_it(self):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         config.save_config({**cfg, "modules": {"guard": "enforce"}})
         p = config.config_path()
         good = json.loads(p.read_text())
         p.write_bytes(BOM + json.dumps(good).encode())
-        self.assertEqual(config.load_config(), good)                              # el guardián y la CLI
+        self.assertEqual(config.load_config_disk(), good)                         # el guardián y la CLI
         self.assertFalse(list(p.parent.glob("config.json.corrupt-*")))
         self.assertEqual(selfprotect.read_config_capped(), good)                  # el gate
         a = accounts._path()

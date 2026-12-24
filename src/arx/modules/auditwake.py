@@ -24,10 +24,16 @@ import threading
 import time
 from typing import Callable
 
+from arx.modules import vitals
+
 URGENT = (b'key="arx_privbit"', b'key="arx_ptrace"', b'key="arx_denied"')
 # borrar una regla de auditoría deja «type=CONFIG_CHANGE … op=remove_rule key="arx_…"»: la comprobación de las reglas de
 # Arx se adelanta (si no, esperaría al sondeo de 5 min; antes era un `auditctl -l` cada minuto)
 _RULE_GONE = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?remove_rule"?[^\n]*key="arx_')
+# 0.1.2: y poner una que no es de Arx, por si calla algo (auditmute); como mucho cada RULE_NEW_S, quien las ponga en bucle no
+# hace releerlas todas cada vez
+_RULE_NEW = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?add_rule"?(?![^\n]*key="arx[_-])')
+RULE_NEW_S = 10.0
 # `auditctl -e 0` apaga la auditoría en el núcleo sin parar auditd ni borrar reglas: el núcleo aún lo anota (lo hace antes
 # de apagarse), «op=set audit_enabled=0 old=1». A4 (ATT&CK T1562.012): no se veía.
 _AUDIT_OFF = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?set"? audit_enabled=0\b')
@@ -39,11 +45,11 @@ IN_ONLYDIR, IN_DONT_FOLLOW = 0x01000000, 0x02000000
 IN_NONBLOCK, IN_CLOEXEC = 0o4000, 0o2000000
 _EVENT = struct.Struct("iIII")
 
-_state: dict = {"mode": "off", "error": None, "wakes": 0, "path": None, "rules_removed": False, "audit_off": False}
+_state: dict = {"mode": "off", "error": None, "wakes": 0, "path": None, "rules_removed": False, "audit_off": False, "new_at": None}
 
 
 def take_rules_removed() -> bool:
-    """¿Se vieron reglas de Arx borradas desde la última vez? (y lo olvida)"""
+    """¿Se vieron reglas de Arx borradas, o puestas por otro, desde la última vez? (y lo olvida)"""
     hit, _state["rules_removed"] = bool(_state.get("rules_removed")), False
     return hit
 
@@ -58,7 +64,7 @@ _handle: list = [None]
 class _Watcher:
     def __init__(self, on_event: Callable[[str], None], path: str):
         self.on_event, self.path = on_event, path
-        self.name = os.path.basename(path).encode()
+        self.name = os.fsencode(os.path.basename(path))
         self.fd = -1
         self.stop_ev = threading.Event()
         self.ident: tuple[int, int] | None = None
@@ -74,7 +80,7 @@ class _Watcher:
         fd = libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
         if fd < 0:
             return False
-        if libc.inotify_add_watch(fd, directory.encode(), IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_ONLYDIR
+        if libc.inotify_add_watch(fd, os.fsencode(directory), IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_ONLYDIR
                                   | IN_DONT_FOLLOW) < 0:
             os.close(fd)
             return False
@@ -133,6 +139,9 @@ class _Watcher:
         self.off = start + end
         off = bool(end and _AUDIT_OFF.search(data[:end]))
         gone = bool(end and _RULE_GONE.search(data[:end]))
+        mono = time.monotonic()
+        if end and not gone and (_state["new_at"] is None or mono - _state["new_at"] >= RULE_NEW_S) and _RULE_NEW.search(data[:end]):
+            gone, _state["new_at"] = True, mono
         if off:
             _state["audit_off"] = True
         if gone:
@@ -170,7 +179,7 @@ class _Watcher:
                     _state["error"] = f"{type(e).__name__}: {e}"[:200]
 
     def start(self) -> None:
-        self.thread = threading.Thread(target=self.loop, name="arx-auditwake", daemon=True)
+        self.thread = threading.Thread(target=vitals.keep, args=(self.loop,), name="arx-auditwake", daemon=True)
         self.thread.start()
 
     def stop(self) -> None:

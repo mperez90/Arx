@@ -118,6 +118,8 @@ install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50
 # 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
 # versión, ahora. La quita el %post
 mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
+# la versión que había, para la línea del script post (el rpm no se la pasa)
+{ mkdir -p /run/arx && /usr/bin/arx --version | sed -n 's/^Arx //p' > /run/arx/pkg-old-version; } 2>/dev/null || :
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
@@ -129,6 +131,15 @@ mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-tra
 # contesta cuenta como la consulta.
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+@ARX_RECOVERY_CHECK@
+if [ "\$1" -ge 2 ]; then
+  rc=0; arx_recovery_check || rc=\$?
+  if [ "\$rc" = 3 ]; then
+    echo "arx: nothing was changed: the installed Arx keeps running" >&2
+    rm -f /run/arx/package-transaction
+    exit 1
+  fi
+fi
 NEWER=""; OLDGATE=""
 if [ "\$1" -ge 2 ]; then
   OLD=\$(\$T rpm -q --qf '%%{VERSION}-%%{RELEASE}\\n' arx 2>/dev/null | tail -n 1) || OLD=""
@@ -152,6 +163,16 @@ if [ "\$1" -ge 2 ] && [ -z "\$NEWER" ] && [ -x /usr/bin/arx ]; then
   [ "\$rc" = 3 ] && exit 1
 fi
 MARK=/run/arx/package-upgrade-active
+@ARX_PKG_STOP@
+# 0.1.2: una actualización que Arx no deja seguir no toca nada: se dice por qué (con la orden que la permite) y lo
+# instalado sigue en marcha. En rpm un %%pre que falla impide la transacción de este paquete y no hay vuelta atrás que
+# lo arranque: lo que se paró aquí se vuelve a arrancar aquí
+refuse() {
+  echo "\$1" >&2
+  echo "arx: nothing was changed: the installed Arx keeps running" >&2
+  rm -f /run/arx/package-transaction /run/arx/planned-stop
+  exit 1
+}
 if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/arx.service ]; }; then
   # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (D en fsnotify_destroy_group) si
   # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), como
@@ -160,23 +181,21 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
   state=\$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "\$state" in
     inactive|failed) ;;  # parado; una marca superviviente es de una operación que no llegó a arrancarlo
-    deactivating) systemctl stop arx.service ;;
-    "")
-      echo "arx: cannot read the state of arx.service; not replacing Arx under a possibly running daemon" >&2
-      exit 1
+    deactivating)
+      arx_stop_unit arx.service || refuse "arx: arx.service is being stopped but keeps running: nothing was replaced"
       ;;
+    "") refuse "arx: cannot read the state of arx.service; not replacing Arx under a possibly running daemon" ;;
     *)
+      # ANTES de parar nada, lo que decidirá el guardián (el Arx instalado lo calcula como él): sin esperar a systemd
+      rc=0; arx_stop_verdict || rc=\$?
+      [ "\$rc" = 3 ] && refuse "arx: Arx does not stop for this package (the reason is above)"
       mkdir -p /run/arx
       : > "\$MARK"
       : > /run/arx/planned-stop
-      if [ -f /etc/systemd/system/arx.service.d/50-arx-protect.conf ]; then
-        rm -f /etc/systemd/system/arx.service.d/50-arx-protect.conf
-        systemctl daemon-reload 2>/dev/null || true
-      fi
-      if ! systemctl stop arx.service; then
-        rm -f "\$MARK" /run/arx/planned-stop
-        echo "arx: arx.service could not be stopped; not replacing Arx under a running daemon" >&2
-        exit 1
+      # la autoprotección niega `systemctl stop` y su drop-in no se quita nunca: arx_stop_unit para por un conflicto
+      if ! arx_stop_unit arx.service; then
+        rm -f "\$MARK"
+        refuse "arx: Arx's guardian did not stop for this upgrade and keeps running: nothing was replaced"
       fi
       rm -f /run/arx/planned-stop
       guard_left=1
@@ -187,11 +206,8 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
   GD=/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
   if [ -f "\$GD" ]; then
     if [ "\$guard_left" != 1 ] && [ "\$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
-      echo "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock" >&2
-      exit 1
+      refuse "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock"
     fi
-    rm -f "\$GD"
-    systemctl daemon-reload 2>/dev/null || true
   fi
   TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
   if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
@@ -200,7 +216,15 @@ $GATE_RESCUE_B64
 ARXRESCUE
   then :
   else
-    systemctl stop arx-gate.service 2>/dev/null || true
+    arx_stop_unit arx-gate.service || true
+  fi
+  if ! arx_unit_gone arx-gate.service; then
+    # el gate sigue (negó su parada): nada se sustituye, y el guardián que se paró aquí vuelve a arrancar aquí
+    if [ "\$guard_left" = 1 ]; then
+      systemctl start arx-gate.service 2>/dev/null || true
+      systemctl start arx.service 2>/dev/null && rm -f "\$MARK"
+    fi
+    refuse "arx: Arx's gate did not stop for this upgrade and keeps running: nothing was replaced"
   fi
 fi
 exit 0
@@ -243,7 +267,11 @@ if [ -d /etc/arx ]; then
   /usr/bin/arx migrate-state || true
 fi
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  /usr/bin/arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que falle se ve en la salida de dnf (nunca en silencio); los drop-ins de la autoprotección siguen puestos
+  if ! ARXOUT=\$(/usr/bin/arx service refresh-maintenance 2>&1); then
+    echo "arx: refreshing Arx's units after the upgrade failed (they stay as they were; run  sudo arx service refresh-maintenance  again):" >&2
+    printf '%s\n' "\$ARXOUT" | tail -n 5 | sed 's/^/arx:   /' >&2
+  fi
   if [ -f "\$MARK" ]; then
     if systemctl start arx.service; then rm -f "\$MARK"; else
       echo "arx: arx.service did not start after the upgrade; fix it and start it" >&2
@@ -251,11 +279,17 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   fi
 fi
 rm -f /run/arx/package-transaction
-if [ "\$1" -eq 1 ]; then
+# 0.1.2: en una actualización de un Arx ya configurado, una línea (de qué versión a cuál) y lo que quede pendiente;
+# la guía de instalación, solo cuando aún no está configurado (como el postinst del .deb)
+OLDV=\$(cat /run/arx/pkg-old-version 2>/dev/null || true); rm -f /run/arx/pkg-old-version
+if [ "\$1" -ge 2 ] && [ -f /etc/arx/config.json ]; then
+  echo "Arx \${OLDV:-?} -> $VERSION: updated."
+  [ -f /etc/systemd/system/arx.service ] || echo "  pending: the 24/7 defense is not installed:  sudo arx service install"
+else
   cat <<'MSG'
 
 Arx installed. To put it on guard:
-  sudo arx setup            # language, LLM model, authorization word, license
+  sudo arx setup            # language, your account (passphrase and authenticator app), AI model, license
   sudo arx recon            # map the server
   sudo arx learn            # learn what is normal (repeat over a few days)
   sudo arx learn --seal     # seal the baseline
@@ -272,6 +306,7 @@ exit 0
 # rc14: quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade --remove). Solo «negado» (3) aborta
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+@ARX_PKG_STOP@
 if [ "\$1" -eq 0 ]; then
   rc=0; \$T /usr/bin/arx authorize-upgrade --check remove || rc=\$?
   if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
@@ -285,8 +320,21 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
     echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
     exit 1
   fi
+  if [ "\$rc" = 4 ]; then
+    echo "arx: Arx's guardian did not stop and keeps running: nothing was removed. Open the window first:  sudo arx protect unlock" >&2
+    exit 1
+  fi
   if [ "\$rc" != 0 ]; then
     systemctl disable --now arx arx-dnsearly arx-gate arx-firewall 2>/dev/null || true
+    # 0.1.2: sin fiarse del código de systemctl: con un guardián o un gate que siguen, no se quitan sus unidades
+    for u in arx.service arx-gate.service arx-dnsearly.service; do
+      if ! arx_unit_gone "\$u"; then
+        for b in arx-gate arx arx-dnsearly arx-firewall; do systemctl enable "\$b" 2>/dev/null || true; done
+        systemctl start arx-gate arx 2>/dev/null || true
+        echo "arx: \$u did not stop and keeps running: nothing was removed. Open the window first:  sudo arx protect unlock" >&2
+        exit 1
+      fi
+    done
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \\
       /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \\
       /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.slice \\
@@ -294,21 +342,68 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
       /etc/audit/rules.d/50-arx.rules
     rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
     rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \\
-      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
-    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
+      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf /etc/systemd/system/arx.slice.d/60-arx-limits.conf \\
+      /etc/systemd/system/arx-maintenance.slice.d/60-arx-limits.conf /etc/systemd/system/arx.service.d/60-arx-proxy.conf
+    systemctl disable --now arx-learn.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/arx-learn.timer /etc/systemd/system/arx-learn.service
+    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d \\
+      /etc/systemd/system/arx.slice.d /etc/systemd/system/arx-maintenance.slice.d 2>/dev/null || true
     rm -f /var/lib/arx/dns_early.json
     systemctl daemon-reload 2>/dev/null || true
   fi
 fi
 exit 0
 
+%triggerprein -- arx < %{version}-%{release}
+# B1 (0.1.2): una versión anterior de Arx se instala encima de esta (una bajada). Su %pre no sabe parar una unidad que
+# niega la parada a mano, y el %preun de esta corre después de él: aquí, antes que nada, la salida en orden si el permiso de
+# una cuenta para esa versión vale (la versión, del paquete que tiene abierto este rpm); sin él, nada se toca y se niega
+[ -d /run/systemd/system ] || exit 0
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+@ARX_PKG_STOP@
+rc=0; to=\$(\$T /usr/bin/arx authorize-upgrade --check upgrade) || rc=\$?
+if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
+  echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
+fi
+[ "\$rc" = 3 ] && exit 1
+arx_leave_for_downgrade "\$to" || exit 1
+exit 0
+
 %postun
-# \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo
+# \$1 = 0: Arx se va del todo. El repositorio que puso install.sh (con su marca) también: sin Arx no queda nada suyo.
+# Su configuración y su estado se quedan (rpm no distingue quitar de purgar): los borra  arx uninstall , antes
+# Con la marca de un arx uninstall a medias, nada (dnf no aborta por un fallo aquí): se dice cómo acabar
+if [ "\$1" -eq 0 ] && [ -e /var/lib/arx/uninstall-unfinished ]; then
+  echo "arx: an uninstall of Arx did not finish: /etc/arx and /var/lib/arx are kept. To finish it, install Arx again and run:  sudo arx uninstall  then  sudo dnf remove arx" >&2
+elif [ "\$1" -eq 0 ]; then
+  rm -rf /run/arx
+fi
 if [ "\$1" -eq 0 ] && head -n 1 /etc/yum.repos.d/arx.repo 2>/dev/null | grep -q '^# Arx: signed repository'; then
   rm -f /etc/yum.repos.d/arx.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 fi
 exit 0
 EOF
+
+# 0.1.2: lo que para las unidades de Arx sin fiarse del código de `systemctl stop` (packaging/pkg-stop.sh), en %pre,
+# %preun y %triggerprein (sin «%» ni comillas invertidas: va tal cual al spec)
+"$PY" - "$TOP/SPECS/arx.spec" "$ROOT/packaging" <<'PY'
+import base64, os, sys
+path, d = sys.argv[1], sys.argv[2]
+def text_of(name):
+    with open(os.path.join(d, name), encoding="utf-8") as f:
+        return f.read()
+helpers, recovery = text_of("pkg-stop.sh"), text_of("pkg-recovery.sh")
+with open(os.path.join(d, "tpm-precheck.py"), "rb") as f:
+    recovery = recovery.replace("@ARX_TPM_PRECHECK_B64@\n", base64.encodebytes(f.read()).decode())
+for t in (helpers, recovery):
+    assert "%" not in t and "`" not in t
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+assert text.count("@ARX_PKG_STOP@\n") == 3 and text.count("@ARX_RECOVERY_CHECK@\n") == 1
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text.replace("@ARX_PKG_STOP@\n", helpers).replace("@ARX_RECOVERY_CHECK@\n", recovery))
+PY
 
 # 05-A7: el mismo .rpm con el mismo SOURCE_DATE_EPOCH (rpm ≥ 4.14): fecha de construcción y de los ficheros fijas, sin
 # el nombre de la máquina que construye.

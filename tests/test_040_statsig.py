@@ -97,7 +97,7 @@ class SecurityCaches(unittest.TestCase):
 
     def gate_sha(self):
         from arx.modules import gate
-        fake = types.SimpleNamespace(_hashes=collections.OrderedDict())
+        fake = types.SimpleNamespace(_hashes=collections.OrderedDict(), _halfway=collections.OrderedDict())
         self.addCleanup(lambda: None)
         fd = os.open(self.p, os.O_RDONLY)
         try:

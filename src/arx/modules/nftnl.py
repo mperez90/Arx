@@ -455,6 +455,15 @@ def port_key(key: bytes) -> tuple[int, str, int] | None:
     return struct.unpack("=Q", f[0])[0], _PROTO[f[1][0]], struct.unpack("!H", f[2])[0]
 
 
+def account_key(key: bytes, v6: bool) -> tuple[int, str, int] | None:
+    """`seen_new`: cuenta . dirección de destino . puerto → (uid, dirección, puerto)."""
+    f = _fields(key, (4, 16 if v6 else 4, 2))
+    if not f:
+        return None
+    addr = ipaddress.IPv6Address(f[1]) if v6 else ipaddress.IPv4Address(f[1])
+    return struct.unpack("=I", f[0])[0], str(addr), struct.unpack("!H", f[2])[0]
+
+
 def scan_key(key: bytes, v6: bool) -> tuple[str, int] | None:
     """`scan`: dirección de origen . puerto de destino."""
     f = _fields(key, (16 if v6 else 4, 2))

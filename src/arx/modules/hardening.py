@@ -7,7 +7,7 @@ sysctl, SSH, NoExecPaths) son propuestas de `arx proposals`; las demás, el coma
   · Puntuación = peso de lo que está bien ÷ peso de lo que aplica aquí × 100. Lo que no se puede comprobar en este
     host (no hay sshd, no es Linux) no cuenta ni a favor ni en contra.
   · Algunas valen a medias (el gate en observación vale menos que en prevención).
-  · Solo lectura y barato: ficheros de /proc y /sys, `sshd -T`, `nft list ruleset` (con plazo). Nada se cambia aquí.
+  · Solo lectura y barato: ficheros de /proc y /sys, `sshd -T`, el cortafuegos del equipo (con plazo). Nada se cambia aquí.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 SYSCTL_DROPIN = "/etc/sysctl.d/90-arx-hardening.conf"
 PROC_SYS = "/proc/sys"
@@ -146,7 +146,8 @@ def firewall_default_deny(ruleset: str | None) -> bool | None:
 
 
 def _firewall() -> dict:
-    ok = firewall_default_deny(_run(["nft", "list", "ruleset"]))
+    from arx.modules import nftrules
+    ok = firewall_default_deny(nftrules.host_listing())
     if ok is None and os.path.exists("/etc/ufw/ufw.conf"):
         ok = bool(re.search(r"^\s*ENABLED\s*=\s*yes", _read("/etc/ufw/ufw.conf") or "", re.M))
     return _item("firewall", 10, ok, tr("inbound traffic denied by default"),
@@ -228,6 +229,15 @@ def _sysctls() -> list[dict]:
                         "someone resumes it) and refuse to be killed without your word"),
                      tr("add bpf to the lsm= list on the kernel command line (Debian 13 and Rocky 9 have it on)"),
                      group="kernel"))
+    from arx.modules import kdoors   # 0.1.2: fallos conocidos del núcleo en marcha que se alcanzan por un módulo
+    try:
+        doors = kdoors.score_item()
+    except Exception:  # noqa: BLE001 - lo que no se puede comprobar no cuenta
+        doors = None
+    if doors:
+        out.append(_item("kernel-doors", 6, doors["ok"], tr("no known kernel flaw within any account's reach"),
+                         tr("a local flaw of the kernel turns any account, or a compromised service, into root"),
+                         doors["fix"], doors["proposal"], group="kernel"))
     return out
 
 
@@ -341,7 +351,8 @@ def _state_path():
 
 def _dropin_text(applied: dict) -> str:
     lines = ["# Arx: kernel hardening you approved (arx proposals). Undo: arx proposals revert sysctl:<key>"]
-    lines += [f"{k} = {v['value']}" for k, v in sorted(applied.items())]
+    # el de kexec solo baja: volver a escribir el mismo valor da error, y con «-» no se cuenta como fallo
+    lines += [f"{'-' if k == KEXEC_LIMIT else ''}{k} = {v['value']}" for k, v in sorted(applied.items())]
     return "\n".join(lines) + "\n"
 
 
@@ -363,12 +374,31 @@ def sysctl_proposals() -> list[dict]:
 
 
 def _conditional() -> dict:
-    """0.1.2 · cobertura-kernel (H1, H11): io_uring y espacios de nombres de usuario, propuestos por lo observado."""
+    """0.1.2 · cobertura-kernel (H1, H11): io_uring y espacios de nombres de usuario, propuestos por lo observado. Y el
+    reinicio por kexec, donde el núcleo lo sabe cerrar (Linux 6.3) y aquí nada lo usa."""
+    out = _kexec_limit()
     try:
         from arx.modules import kcover
-        return kcover.conditional_sysctls()
+        out.update(kcover.conditional_sysctls())
     except Exception:  # noqa: BLE001 - una propuesta que no se puede calcular no esconde las demás
+        pass
+    return out
+
+
+KEXEC_LIMIT = "kernel.kexec_load_limit_reboot"
+KEXEC_LOADED = "/sys/kernel/kexec_loaded"
+KEXEC_DEFAULT = "/etc/default/kexec"      # kexec-tools de Debian y Ubuntu: LOAD_KEXEC=true, cada reinicio por kexec
+
+
+def _kexec_limit() -> dict:
+    cur = sysctl(KEXEC_LIMIT)
+    if cur in (None, "0") or _read(KEXEC_LOADED) == "1" or \
+            re.search(r"^\s*LOAD_KEXEC\s*=\s*\"?true", _read(KEXEC_DEFAULT) or "", re.M | re.I):
         return {}
+    return {KEXEC_LIMIT: ("0", "no restart through kexec",
+                          "kexec swaps the running kernel for another without going through the firmware; nothing here "
+                          "uses it. Crash dumps (kdump) and normal reboots stay the same, and until the next reboot "
+                          "not even a window reopens it")}
 
 
 def sysctl_applied() -> list[str]:
@@ -377,21 +407,17 @@ def sysctl_applied() -> list[str]:
 
 def _write_sysctl(key: str, value: str) -> bool:
     try:
-        with open(_sysctl_path(key), "w") as f:
-            f.write(value)
+        kernel_set(_sysctl_path(key), value)
         return sysctl(key) == value
     except OSError:
         return False
 
 
 def _save_dropin(applied: dict) -> None:
-    from arx.modules import integrity, safepath
+    from arx.modules import integrity
     if applied:
-        text = _dropin_text(applied)
         owner = (0, 0) if hasattr(os, "geteuid") and os.geteuid() == 0 else None
-        if safepath.replace_file(SYSCTL_DROPIN, text.encode(), 0o644, owner=owner) != "ok":
-            raise OSError("could not write " + SYSCTL_DROPIN)
-        integrity.register_own(SYSCTL_DROPIN, text)
+        integrity.place_own(SYSCTL_DROPIN, _dropin_text(applied), 0o644, owner)
     else:
         integrity.retire_own(SYSCTL_DROPIN)   # antes de borrar: su desaparición no es un aviso
         try:
@@ -438,9 +464,12 @@ def revert_sysctl(pid: str) -> str:
         if e is None:
             return tr("proposal {pid} is not applied", pid=pid)
         _save_dropin(applied)
-        _write_sysctl(key, str(e.get("before")))
+        back = _write_sysctl(key, str(e.get("before")))
         config.write_json(_state_path(), st)
     response.record({"kind": "proposal_reverted", "detail": f"{key} = {e.get('before')}"})
+    if not back and key == KEXEC_LIMIT:
+        return tr("undone: {key} goes back to {v} on the next reboot (the running kernel only lowers it)", key=key,
+                  v=e.get("before"))
     return tr("undone: {key} back to {v}", key=key, v=e.get("before"))
 
 

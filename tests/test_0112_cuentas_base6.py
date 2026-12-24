@@ -101,8 +101,8 @@ class Y1WithTheLockOfAnother(_Gate):
         before = config.config_path().read_bytes()
         with mock.patch.object(config, "WRITE_LOCK_WAIT_S", 0.2), _Held("config"):
             with self.assertRaises(config.LockTimeout) as ctx:
-                config.save_config({**config.load_config(), "protect": {"enabled": False}})
-            config.save_config({**config.load_config(), "lang": "es"})   # lo que no pide cuenta, sí
+                config.save_config({**config.load_config_disk(), "protect": {"enabled": False}})
+            config.save_config({**config.load_config_disk(), "lang": "es"})   # lo que no pide cuenta, sí
         self.assertIn("config.json", str(ctx.exception))
         self.assertNotEqual(config.config_path().read_bytes(), before)
         self.assertIsNot((config.load_config().get("protect") or {}).get("enabled"), False)
@@ -162,7 +162,7 @@ class Y1TheOrderOfTwoWritersNoLongerMatters(_Gate):
 
 class Y2WhatCannotBeReadAtStartIsNeverThePhoto(_Revert):
     def test_a_padded_configuration_at_start_is_unknown_and_read_strictly(self):
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         config.save_config({**cfg, "accounts": {**(cfg.get("accounts") or {}), "require_key": False}})
         size = pad(config.config_path())
         self.assertGreater(size, selfprotect.WATCH_CAPS["config.json"])
@@ -203,7 +203,7 @@ class Y2WhatCannotBeReadAtStartIsNeverThePhoto(_Revert):
 
 class Y3TheGateReadsWithItsCapEverywhere(_Gate):
     def test_the_loop_and_the_start_of_the_gate_use_the_strict_loader(self):
-        src = inspect.getsource(gate.run_service) + inspect.getsource(gate._verifier_only)
+        src = inspect.getsource(gate._run_service) + inspect.getsource(gate._verifier_only)
         self.assertNotIn("config.load_config()", src)
         self.assertIn("gate_config", src)                              # al arrancar: la avalada, con tope
         self.assertIn("config_in_force", src)                          # en el bucle: la avalada (W4)

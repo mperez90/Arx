@@ -441,7 +441,8 @@ class SessionWindows(unittest.TestCase):
         import threading
         from arx import config
         from arx.modules import selfprotect
-        k = types.SimpleNamespace(lock=threading.Lock(), events=[], mod_unlocked_until=0.0, word={})
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k.mod_unlocked_until, k.word = threading.Lock(), [], 0.0, {}
         k._grant = lambda g, pid, use=None: {"full": True, "perm": "maintain", "account": "ana"}
         k._sync_modules = lambda procs=None: None
         with mock.patch.object(selfprotect, "_session_of", return_value=(1000, 7)), \
@@ -527,7 +528,7 @@ class TreeBudgetCommand(unittest.TestCase):
         from arx.modules import config_cli, response
         cfg = {"kernel": {"valuable": {"trees": trees}}}
         saved = []
-        with mock.patch.object(config, "load_config", side_effect=lambda: json.loads(json.dumps(cfg))), \
+        with mock.patch.object(config, "load_config_disk", side_effect=lambda: json.loads(json.dumps(cfg))), \
                 mock.patch.object(config, "save_config", side_effect=saved.append), \
                 mock.patch.object(response, "record"):
             res = config_cli.tree_budget(path, value, word_ok=lambda: ok)

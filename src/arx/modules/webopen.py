@@ -21,10 +21,12 @@ FUNC = "security_file_open"
 FMODE_WRITE = 0x2
 DIRS_MAX = 256
 OPENERS_MAX = 2048
+ROOTS_MAX = 512     # las de uid real 0, en su propio mapa: otra cuenta no lo llena ni echa lo de root
 KEY = 16      # tgid, relleno, arranque del líder en ticks
 VAL = 48      # cuándo (ns de CLOCK_BOOTTIME), uid real, uid efectivo, inodo y dispositivo del ejecutable, nombre
 HELPER_KTIME_BOOT = 125
-_state: dict = {"mode": None, "why": None, "dirs": None, "openers": None, "prog": None, "link": None, "keys": set()}
+_state: dict = {"mode": None, "why": None, "dirs": None, "openers": None, "roots": None, "prog": None, "link": None,
+                 "keys": set()}
 
 
 def offsets() -> dict | None:
@@ -47,9 +49,11 @@ def offsets() -> dict | None:
     return out if all(isinstance(v, int) for v in out.values()) else None
 
 
-def program(off: dict, dirs_fd: int, openers_fd: int) -> bytes:
+def program(off: dict, dirs_fd: int, openers_fd: int, roots_fd: int | None = None) -> bytes:
     """El fentry: ctx[0] es el struct file que se abre. Con FMODE_WRITE y su directorio en `dirs`, apunta en `openers`
-    a quien lo abre (current, por su puntero BTF: cargas directas, sin probe_read). Nunca cambia nada de la apertura."""
+    a quien lo abre (current, por su puntero BTF: cargas directas, sin probe_read); lo de uid real 0, en `roots`, que
+    ninguna otra cuenta puede llenar (sus ~2048 aperturas echaban del LRU común la de una recarga de root). Nunca cambia
+    nada de la apertura."""
     from arx.modules import bpflsm as b
     nsec_per_tick = b.NSEC_PER_TICK
     return b.assemble([
@@ -69,7 +73,7 @@ def program(off: dict, dirs_fd: int, openers_fd: int) -> bytes:
         b.ldx_dw(1, 8, off["group_leader"]), ("jeq_imm", 1, 0, "out"),
         b.ldx_dw(1, 1, off["start"]), b.div_imm(1, nsec_per_tick), b.stx_dw(10, 1, -32),   # [-40] clave
         b.ldx_dw(1, 8, off["real_cred"]), ("jeq_imm", 1, 0, "out"),
-        b.ldx_w(2, 1, off["uid"]), b.stx_w(10, 2, -80),                  # uid real
+        b.ldx_w(2, 1, off["uid"]), b.stx_w(10, 2, -80), b.mov_reg(9, 2),   # uid real (en r9: a qué mapa va)
         b.ldx_dw(1, 8, off["cred"]), ("jeq_imm", 1, 0, "out"),
         b.ldx_w(2, 1, off["euid"]), b.stx_w(10, 2, -76),                 # uid efectivo
         b.st_dw(10, -72, 0), b.st_w(10, -64, 0), b.st_w(10, -60, 0),
@@ -82,7 +86,10 @@ def program(off: dict, dirs_fd: int, openers_fd: int) -> bytes:
         "noexe",
         b.call(HELPER_KTIME_BOOT), b.stx_dw(10, 0, -88),
         b.mov_reg(1, 10), b.add_imm(1, -56), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
-        b.ld_map_fd(1, openers_fd), b.mov_reg(2, 10), b.add_imm(2, -40),
+        b.ld_map_fd(1, openers_fd),
+        *([] if roots_fd is None else [("jne_imm", 9, 0, "upd"), b.ld_map_fd(1, roots_fd)]),
+        "upd",
+        b.mov_reg(2, 10), b.add_imm(2, -40),
         b.mov_reg(3, 10), b.add_imm(3, -88), b.mov_imm(4, b.BPF_ANY),
         b.call(b.HELPER_MAP_UPDATE),
         "out", b.mov_imm(0, 0), b.exit_(),
@@ -91,7 +98,7 @@ def program(off: dict, dirs_fd: int, openers_fd: int) -> bytes:
 
 def start() -> bool:
     """Carga el programa (una vez). False si este núcleo no lo deja (se dice en status)."""
-    from arx.modules import bpflsm
+    from arx.modules import bpflsm, selfprotect
     if _state["mode"] == "on":
         return True
     if not sys.platform.startswith("linux"):
@@ -103,12 +110,15 @@ def start() -> bool:
         return False
     fds: dict = {}
     try:
-        fds["dirs"] = bpflsm.map_create(16, 4, DIRS_MAX, b"arx_web_dirs")
-        fds["openers"] = bpflsm.map_create(KEY, VAL, OPENERS_MAX, b"arx_web_open", kind=9)   # BPF_MAP_TYPE_LRU_HASH
-        fds["prog"], _log = bpflsm.prog_load(program(off, fds["dirs"], fds["openers"]), off["func"], b"arx_web_open",
-                                             prog_type=bpflsm.BPF_PROG_TYPE_TRACING,
-                                             attach_type=bpflsm.BPF_TRACE_FENTRY)
-        fds["link"] = bpflsm.attach(fds["prog"])
+        with selfprotect.creating_bpf():
+            fds["dirs"] = bpflsm.map_create(16, 4, DIRS_MAX, b"arx_web_dirs")
+            fds["openers"] = bpflsm.map_create(KEY, VAL, OPENERS_MAX, b"arx_web_open", kind=9)   # BPF_MAP_TYPE_LRU_HASH
+            fds["roots"] = bpflsm.map_create(KEY, VAL, ROOTS_MAX, b"arx_web_root", kind=9)
+            fds["prog"], _log = bpflsm.prog_load(program(off, fds["dirs"], fds["openers"], fds["roots"]), off["func"],
+                                                 b"arx_web_open",
+                                                 prog_type=bpflsm.BPF_PROG_TYPE_TRACING,
+                                                 attach_type=bpflsm.BPF_TRACE_FENTRY)
+            fds["link"] = bpflsm.attach(fds["prog"])
     except Exception as e:  # noqa: BLE001 - sin el programa, el registro por exec de weblog
         for fd in fds.values():
             try:
@@ -165,6 +175,10 @@ def openers_of(pid: int) -> list[dict]:
         return []
     try:
         items = bpflsm.map_items(_state["openers"], KEY, VAL, limit=OPENERS_MAX)
+        if _state.get("roots") is not None:   # el mismo proceso en los dos (abrió como root y luego como otra): la última
+            for k, v in bpflsm.map_items(_state["roots"], KEY, VAL, limit=ROOTS_MAX).items():
+                if k not in items or struct.unpack_from("<Q", v)[0] >= struct.unpack_from("<Q", items[k])[0]:
+                    items[k] = v
     except Exception:  # noqa: BLE001 - sin poder leerlo: sin atribuir
         return []
     base = _boot_offset()

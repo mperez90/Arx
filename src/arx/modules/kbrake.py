@@ -29,6 +29,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.modules import vitals
 
 HOOKS = {"permission": "bpf_lsm_file_permission", "open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink",
          "rename": "bpf_lsm_inode_rename", "truncate": "bpf_lsm_path_truncate",
@@ -272,6 +273,7 @@ class Brake:
             raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the kernel brake needs"))
         self.fds: list[int] = []
         self.links: dict[str, int] = {}
+        self.attach_why: str | None = None
         self.stop = None
         try:
             self.armed_fd = b.map_create(4, 8, 1, b"arx_brk_armed", b.BPF_MAP_TYPE_ARRAY)
@@ -306,6 +308,26 @@ class Brake:
         self.worker = threading.Thread(target=self._links_loop, name="arx-kbrake", daemon=True)
         self.worker.start()
 
+    def check(self) -> str | None:
+        """Comprobado en el núcleo antes de decir que está listo: los ganchos de siempre, enganchados, y el de las
+        escrituras (que se engancha cuando hay alguien frenado) se deja enganchar ahora. None si todo; si no, por qué.
+        Enganchar y soltar tarda (ver IDLE_DETACH_S): en el hilo que lo carga, antes de que nadie lo use."""
+        missing = [h for h in REQUIRED if h not in ON_DEMAND and h not in self.links]
+        if missing:
+            return "not hooked: " + ", ".join(missing)
+        for hook, fd in zip(self.hooks, self.progs):
+            if hook not in ON_DEMAND or hook in self.links:
+                continue
+            try:
+                link = b.attach(fd)
+            except b.BpfError as e:
+                return f"{hook}: {e}"
+            try:
+                os.close(link)
+            except OSError as e:
+                return f"{hook}: {e}"
+        return None
+
     def _links_loop(self) -> None:
         """Engancha file_permission en cuanto hay alguien congelado; lo suelta tras IDLE_DETACH_S sin nadie."""
         while not self.stop.is_set():
@@ -317,16 +339,16 @@ class Brake:
             for hook, fd in zip(self.hooks, self.progs):
                 if hook not in ON_DEMAND:
                     continue
-                if n and hook not in self.links:
-                    try:
+                try:
+                    if n and hook not in self.links:
                         self.links[hook] = b.attach(fd)
-                    except b.BpfError:
-                        pass
-                elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
-                    try:
+                        self.attach_why = None
+                    elif not n and hook in self.links and time.monotonic() - self.idle_since >= IDLE_DETACH_S:
                         os.close(self.links.pop(hook))
-                    except OSError:
-                        pass
+                except Exception as err:  # noqa: BLE001 - se cuenta, y se intenta otra vez en la vuelta siguiente
+                    if n and hook not in self.links:
+                        self.attach_why = f"{hook}: {err}"[:200]     # lo dice el estado
+                    vitals.counted("kbrake.Brake._links_loop", err)
 
     def _armed(self) -> None:
         """El contador del núcleo, solo cuando cambia; al quedarse sin nadie empieza la cuenta para soltar. Y la lista

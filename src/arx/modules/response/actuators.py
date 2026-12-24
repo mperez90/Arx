@@ -13,7 +13,7 @@ from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 
 def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -238,11 +238,12 @@ def _strong_harm(finding: dict) -> bool:
     return any(str(h) in strong for h in finding.get("harm") or [])
 
 
-def _packaged(exe: str) -> bool:
-    """¿Lo trae un paquete instalado? (Ante la duda, sí: no suspender lo que podría ser del sistema.)"""
+def _packaged(exe: str, pid: int | None = None) -> bool:
+    """¿Lo trae un paquete instalado? Con el pid, lo que corre ese proceso. (Ante la duda, sí: no suspender lo que podría
+    ser del sistema.)"""
     try:
-        from arx.modules import provenance
-        return provenance.package_of(exe) is not None
+        from arx.modules import exeid
+        return exeid.package(pid, exe) is not None
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response._packaged", _err)
         return True
@@ -1267,8 +1268,7 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
         # de /proc/sys (ReadWritePaths= anidado, como sig_enforce); con una unidad anterior, o si el núcleo lo niega, se
         # dice como propuesta, con la orden.
         try:
-            with open(SYNCOOKIES, "w") as f:
-                f.write("1\n")
+            kernel_set(SYNCOOKIES, 1)
         except OSError as e:
             return tr("could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and "
                       "net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)", e=type(e).__name__), None

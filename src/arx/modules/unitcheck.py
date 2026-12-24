@@ -102,6 +102,9 @@ def read(path: str) -> str | None:
     return raw.decode("utf-8", "replace") if len(raw) <= FILE_MAX else None
 
 
+UNREADABLE = "it cannot be read"
+
+
 def foreign(paths: list[str], own: list[str], command_ok=lambda words: False) -> list[str]:
     """[«directiva (fichero)»] de lo que decide qué código corre y Arx no puso. `own`: los textos que Arx pone para esa
     unidad; `command_ok(palabras)`: ¿es esa la orden de la unidad? (ExecStart, con cualquiera de las formas de Arx)."""
@@ -110,7 +113,7 @@ def foreign(paths: list[str], own: list[str], command_ok=lambda words: False) ->
     for path in paths[:FILES_MAX]:
         text = read(path)
         if text is None:
-            out.append(f"it cannot be read ({path})")
+            out.append(f"{UNREADABLE} ({path})")
             continue
         for section, key, value in directives(text):
             if (section, key, value) in mine or (key == "ExecStart" and value and command_ok(value.split())):

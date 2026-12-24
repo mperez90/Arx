@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "tools", "network"))
 import authority  # noqa: E402
 
 from arx import consensus, ed25519, jury, sealbox  # noqa: E402
-from arx.modules import canaries, canaryecho as ce  # noqa: E402
+from arx.modules import canaries, canaryecho as ce, canaryops  # noqa: E402
 
 ZONE = "example-echo.net"
 MASTER = hashlib.sha256(b"canary-master").digest()
@@ -76,6 +76,9 @@ class World(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        cli = mock.patch.dict(canaryops._cli, {"on": False})   # aquí se es el guardián, no una orden de otra prueba
+        cli.start()
+        self.addCleanup(cli.stop)
         for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
             old = os.environ.get(k)
             os.environ[k] = os.path.join(self.tmp, sub)

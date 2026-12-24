@@ -73,6 +73,7 @@ SIGN_LEN = 4 + 8 + 32 + 32           # marca, época, semilla de ahora y la sigu
 # ellas no casa con lo firmado entonces (la llave que lo firmó ya no existe).
 EPOCH_CTX = "arx-log-epoch-v2"
 KEEP_CTX = b"arx-log-keep-v1"
+REPAIR_CTX = "arx-log-keep-repair-v1"   # B3: lo que firma la llave de una época al nombrar lo que otro certificado dejó fuera
 # Revisión, punto 7 (c): la llave del HMAC avanza en cuanto hay líneas nuevas (como mucho cada LINE_EPOCH_S) y no solo
 # cada hora; lo grave (y lo que la compactación conserva) se certifica en público en HOT_EPOCH_S y sale al testigo en
 # ese mismo latido; lo demás, cada CERT_EVERY_S como mucho. Root en el instante t ya no tiene la llave de lo escrito
@@ -213,6 +214,8 @@ def _advance(st: dict, body: dict) -> None:
     st["seq"], st["head"] = body[FIELD]["seq"], head_of(body)
     if "keep" in st and keeps(body):
         st["keep"] = keep_step(st["keep"], st["head"])
+    if "keep" in st:
+        st["keep_seq"] = st["seq"]   # B3: hasta aquí lo llevó un Arx que sabe de `keep` (otra versión no lo mueve)
     if _hot(body):
         st["hot_seq"] = st["seq"]
 
@@ -431,16 +434,8 @@ def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
 
 
 def _dir_sync(d: Path) -> None:
-    """El nombre nuevo, en disco (fsync del directorio). Lanza si no se pudo: tras un corte, la ruta podría volver al
-    fichero de antes. Un sistema de ficheros que no lo admite (EINVAL) no cuenta como fallo."""
-    fd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | CLOEXEC)
-    try:
-        os.fsync(fd)
-    except OSError as e:
-        if e.errno != errno.EINVAL:
-            raise
-    finally:
-        os.close(fd)
+    """El nombre nuevo, en disco. Lanza si no se pudo: tras un corte, la ruta podría volver al fichero de antes."""
+    config._fsync_dir(d)
 
 
 def _retire(old: int, d: Path | None = None) -> None:
@@ -564,6 +559,24 @@ def epoch_statement(chain_id: str, seq: int, head: str, ep: int, nxt: str, keep:
                        "keep": str(keep)}, sort_keys=True, separators=(",", ":")).encode()
 
 
+def repair_statement(chain_id: str, cert_seq: int, signed: str, real: str, omitted) -> bytes:
+    """B3: lo que firma la llave de una época al reparar un certificado anterior: el de la línea `cert_seq` firmó `signed`
+    como lo que la compactación tenía que conservar, pero dejó fuera `omitted` ([[seq, cabeza], …], líneas que siguen en
+    el registro y que escribió otra versión de Arx, sin `keep`); con ellas es `real`."""
+    return json.dumps({"ctx": REPAIR_CTX, "id": chain_id, "cert_seq": int(cert_seq), "signed": str(signed),
+                       "real": str(real), "omitted": [[int(q), str(h)] for q, h in omitted]},
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
+def repair_ok(pk: str, chain_id: str, repair: dict) -> bool:
+    try:
+        return ed25519.verify(bytes.fromhex(str(pk)), repair_statement(
+            chain_id, int(repair["cert_seq"]), str(repair["signed"]), str(repair["real"]), repair["omitted"]),
+            bytes.fromhex(str(repair.get("sig") or "")))
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def cert_ok(pk: str, chain_id: str, cert: dict) -> bool:
     """¿Ese certificado (no de inicio) lo firmó la llave pública `pk`?"""
     try:
@@ -639,18 +652,35 @@ def _sign_start(ep: int) -> str:
     return public_of(seed)
 
 
-def _sign_close(chain_id: str, seq: int, head: str, new_ep: int, keep: str) -> tuple[str, str]:
+def _sign_close(chain_id: str, seq: int, head: str, new_ep: int, keep: str,
+                repairs: list | None = None) -> tuple[str, str, list]:
     """The key of the active epoch signs where the chain is (epoch_statement) and the next key is kept beside it, ready
-    to be announced: (signature, next public key)."""
+    to be announced: (signature, next public key, the repairs it signed too). B3: `repairs`, what earlier certificates
+    left out (repair_statement), signed by the same key."""
+    repairs = [r for r in (repairs or []) if _repair_shape(r)]
     if _held():
         from arx.modules import gatesign
-        r = gatesign.ask("lc_cert", id=chain_id, seq=int(seq), head=head, ep=int(new_ep), keep=keep)
+        r = gatesign.ask("lc_cert", id=chain_id, seq=int(seq), head=head, ep=int(new_ep), keep=keep,
+                         **({"repairs": repairs} if repairs else {}))
         _gate_changed()
-        return str(r.get("sig") or ""), str(r.get("next") or "")
-    return _sign_close_local(chain_id, seq, head, new_ep, keep)
+        got = [x for x in (r.get("repairs") or []) if _repair_shape(x) and isinstance(x.get("sig"), str)]
+        return str(r.get("sig") or ""), str(r.get("next") or ""), got
+    return _sign_close_local(chain_id, seq, head, new_ep, keep, repairs)
 
 
-def _sign_close_local(chain_id: str, seq: int, head: str, new_ep: int, keep: str) -> tuple[str, str]:
+def _repair_shape(r) -> bool:
+    """B3: una reparación con la forma que firma repair_statement (lo que viene del gate o del guardián, comprobado)."""
+    try:
+        return isinstance(r, dict) and type(r.get("cert_seq")) is int and isinstance(r.get("signed"), str) and \
+            isinstance(r.get("real"), str) and isinstance(r.get("omitted"), list) and len(r["omitted"]) <= 100000 and \
+            all(isinstance(x, list) and len(x) == 2 and type(x[0]) is int and isinstance(x[1], str)
+                for x in r["omitted"])
+    except (TypeError, ValueError):
+        return False
+
+
+def _sign_close_local(chain_id: str, seq: int, head: str, new_ep: int, keep: str,
+                      repairs: list | None = None) -> tuple[str, str, list]:
     s = _read_sign()
     if s is None:
         raise ValueError("no public seal key")
@@ -658,11 +688,14 @@ def _sign_close_local(chain_id: str, seq: int, head: str, new_ep: int, keep: str
     new_seed = bytearray(secrets.token_bytes(32))
     nxt = public_of(new_seed)
     sig = ed25519.sign(seed, epoch_statement(chain_id, seq, head, new_ep, nxt, keep)).hex()
+    signed = [{**r, "sig": ed25519.sign(seed, repair_statement(chain_id, r["cert_seq"], r["signed"], r["real"],
+                                                               r["omitted"])).hex()}
+              for r in (repairs or []) if _repair_shape(r)]
     _write_sign(_ep, seed, new_seed)          # la siguiente, guardada antes de anunciarla (corte: _reconcile_sign)
     _wipe(seed)
     _wipe(new_seed)
     _wipe(_nxt)
-    return sig, nxt
+    return sig, nxt, signed
 
 
 def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
@@ -702,14 +735,157 @@ def _epoch_cert(st: dict, new_ep: int, now: float | None = None) -> dict | None:
     if since < (hot_gap if hot else CERT_EVERY_S):
         return None
     st.setdefault("keep", keep_genesis(st["id"]))
-    sig, nxt = _sign_close(st["id"], st["seq"], st["head"], new_ep, st["keep"])
+    pending = [r for r in (st.get("repair_pending") or []) if isinstance(r, dict)]
+    sig, nxt, repairs = _sign_close(st["id"], st["seq"], st["head"], new_ep, st["keep"], pending)
     st["cert_seq"] = st["seq"] + 1            # la propia línea del certificado cuenta como cubierta
     st["cert_at"] = now
     st["cert_last"] = {"seq": st["seq"], "head": st["head"], "keep": st["keep"], "ep": new_ep, "hot": hot}
-    return {"at": _now_iso(), "kind": "log_epoch", "sev": "info",
-            "cert": {"ep": new_ep, "seq": st["seq"], "head": st["head"], "next": nxt, "keep": st["keep"], "sig": sig},
+    cert = {"ep": new_ep, "seq": st["seq"], "head": st["head"], "next": nxt, "keep": st["keep"], "sig": sig}
+    if repairs:
+        cert["repair"] = repairs
+        st["repaired"] = sorted({*(st.get("repaired") or []), *(r["cert_seq"] for r in repairs)})[-64:]
+        st.pop("repair_pending", None)
+        n = sum(len(r["omitted"]) for r in repairs)
+        return {"at": _now_iso(), "kind": "log_epoch", "sev": "med", "cert": cert, "fp_key": "log_epoch_repair",
+                "detail": tr("the public seal of the incident log closed an epoch up to line {seq}, and it certifies "
+                             "{n} line(s) that the certificate of line {at} had left out: another version of Arx (a "
+                             "downgrade) wrote them without the chain of what the compaction keeps. They are still in "
+                             "the log; from here on they count as certified", seq=st["seq"], n=n,
+                             at=", ".join(str(r["cert_seq"]) for r in repairs))}
+    return {"at": _now_iso(), "kind": "log_epoch", "sev": "info", "cert": cert,
             "fp_key": "log_epoch",
             "detail": tr("the public seal of the incident log closed an epoch: up to line {seq}", seq=st["seq"])}
+
+
+# ── B3: lo que firma un certificado, rehecho desde el registro ──────────────────
+# Una versión anterior de Arx (una bajada con permiso, y la vuelta) escribe líneas en la misma cadena sin mover `keep`:
+# el certificado siguiente firmaba el `keep` guardado de antes y `arx log verify` lo daba por roto para siempre. Ahora
+# lo que se firma se rehace desde el registro real a partir de su último certificado, plegado como lo pliega Verifier;
+# y un certificado que ya quedó así (su `keep` es uno de antes, y las líneas que dejó fuera siguen en el registro) se
+# nombra, firmado, en el certificado siguiente (cert.repair).
+KEEP_SCAN_MAX = 32 * 1024 * 1024   # lo más que se lee hacia atrás buscando el último certificado
+_repair_scanned: set = set()        # los ficheros ya repasados enteros buscando certificados que dejaron líneas fuera
+
+
+def _cert_offsets(fd: int, size: int, want: int = 1) -> list[int]:
+    """Dónde empiezan los `want` últimos certificados sellados del fichero, del más nuevo al más viejo."""
+    out: list[int] = []
+    end, tail, scanned = size, b"", 0
+    while end > 0 and scanned < KEEP_SCAN_MAX and len(out) < want:
+        start = max(0, end - (1 << 16))
+        chunk = os.pread(fd, end - start, start) + tail
+        scanned += end - start
+        parts = chunk.split(b"\n")
+        offs, at = [], start
+        for x in parts:
+            offs.append(at)
+            at += len(x) + 1
+        for i in range(len(parts) - 1, 0 if start > 0 else -1, -1):
+            raw = parts[i]
+            if b'"log_epoch"' not in raw:
+                continue
+            obj = parse(raw)
+            ch = (obj or {}).get(FIELD) if isinstance(obj, dict) else None
+            if isinstance(obj, dict) and obj.get("kind") == "log_epoch" and isinstance(obj.get("cert"), dict) \
+                    and isinstance(ch, dict) and "seq" in ch:
+                out.append(offs[i])
+                if len(out) >= want:
+                    break
+        tail = parts[0] if start > 0 else b""
+        end = start
+    return out
+
+
+def _fold(fd: int, size: int, off: int) -> dict | None:
+    """Desde la línea que empieza en `off` hasta el final: `keep` como lo lleva Verifier (un certificado pone el suyo;
+    cada línea que la compactación conserva lo avanza), la última seq y cabeza, los certificados cuyo `keep` era uno
+    de antes con las líneas que dejaron fuera aún en el registro (`broken`) y si la cadena casa entera (`linked`: ni
+    una seq que falte ni una cabeza que no siga)."""
+    keep, hist, prev_seq, prev_head, broken, linked = None, [], None, None, [], True
+    for _n, raw in _lines_of_fd_from(fd, off, size):
+        obj = parse(raw)
+        ch = obj.get(FIELD) if isinstance(obj, dict) else None
+        if not isinstance(ch, dict) or not isinstance(ch.get("seq"), int):
+            continue                      # sin sellar: la ata la siguiente sellada (no cuenta aquí, como en Verifier)
+        seq, h = ch["seq"], head_of(obj)
+        if prev_seq is not None and (seq != prev_seq + 1 or ch.get("prev") != prev_head):
+            linked = False                # falta una línea o no sigue: se dice; `keep` sigue con las que hay
+        if isinstance(ch.get("id"), str):
+            keep, hist = keep_genesis(ch["id"]), []
+        cert = obj.get("cert") if obj.get("kind") == "log_epoch" else None
+        if isinstance(cert, dict):
+            ck = cert.get("keep") if isinstance(cert.get("keep"), str) else None
+            if keep is not None and ck is not None and ck != keep and not cert.get("start"):
+                at = next((i for i in range(len(hist) - 1, -1, -1) if hist[i][2] == ck), None)
+                if at is not None:
+                    broken.append({"cert_seq": seq, "signed": ck, "real": keep,
+                                   "omitted": [[q, hh] for q, hh, _k in hist[at + 1:]]})
+            if ck is not None:
+                keep = ck
+            hist = [(seq, None, keep)]
+        if keep is not None and keeps(obj):
+            keep = keep_step(keep, h)
+            hist.append((seq, h, keep))
+        prev_seq, prev_head = seq, h
+    return {"keep": keep, "seq": prev_seq, "head": prev_head, "broken": broken, "linked": linked}
+
+
+def _lines_of_fd_from(fd: int, start: int, end: int):
+    """(número relativo, bytes) de cada línea desde `start` hasta `end`, con pread (sin mover el descriptor)."""
+    off, n, buf = start, 0, b""
+    while off < end:
+        chunk = os.pread(fd, min(1 << 20, end - off), off)
+        if not chunk:
+            break
+        off += len(chunk)
+        buf += chunk
+        *lines, buf = buf.split(b"\n")
+        for raw in lines:
+            n += 1
+            yield n, raw
+    if buf:
+        yield n + 1, buf
+
+
+def _refresh_keep(fd: int, size: int, path: Path, st: dict) -> tuple[bool, dict | None]:
+    """Antes de firmar una época: `st["keep"]` rehecho desde el registro, desde su último certificado. La primera vez en
+    este proceso, además, el fichero entero en busca de certificados que dejaron líneas fuera (se reparan en el
+    certificado siguiente). Devuelve (se puede certificar, aviso): se certifica el `keep` de las líneas que hay; si desde
+    el último certificado falta una línea o una cabeza no sigue, no se certifica y es un aviso sellado (el fichero vivo
+    no se compacta: ahí no hay huecos legítimos); sin certificado en el fichero (recién rotado), vale lo guardado solo si
+    lo movió hasta aquí un Arx que sabe de `keep`."""
+    from arx.modules import vitals
+    key = str(path)
+    if key not in _repair_scanned:
+        _repair_scanned.add(key)
+        try:
+            every = _cert_offsets(fd, size, want=1 << 30)
+            whole = _fold(fd, size, every[-1]) if every else None
+            done = set(st.get("repaired") or [])
+            todo = [b for b in (whole or {}).get("broken") or [] if b["cert_seq"] not in done]
+            if todo:
+                st["repair_pending"] = todo[-8:]
+        except OSError as _err:
+            vitals.counted("logchain._refresh_keep", _err)
+    offs: list[int] = []
+    try:
+        offs = _cert_offsets(fd, size)
+        got = _fold(fd, size, offs[0]) if offs else None
+    except OSError as _err:
+        vitals.counted("logchain._refresh_keep", _err)
+        return False, None
+    if not offs:
+        return st.get("keep_seq") == st.get("seq"), None
+    if got is None or got["keep"] is None or got["seq"] != st.get("seq") or got["head"] != st.get("head"):
+        return False, None                # el final no es el que dice el estado: lo dice ya la comprobación de append
+    st["keep"], st["keep_seq"] = got["keep"], st.get("seq")
+    if got["linked"] or st.get("keep_gap_told") == offs[0]:
+        return True, None
+    # una línea que falta de verdad sigue en rojo en la verificación (su seq o su cabeza no siguen); aquí se dice una
+    # vez, sellado, y se sigue certificando lo que hay
+    st["keep_gap_told"] = offs[0]
+    return True, _tamper(tr("since the last public seal certificate a line of the incident log is missing or was "
+                            "changed"), st, {"size": size})
 
 
 def _promote_sign(entry_lines: list[dict]) -> None:
@@ -1164,7 +1340,12 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 ep_before = k[0]
                 k = _maybe_evolve(st, k, now)
                 if k[0] != ep_before and clean and not tampers:   # L3-2: cerrar la época activa con su certificado
-                    cert = _epoch_cert(st, k[0], now)
+                    # B3: lo que firma, rehecho desde el registro (desde su último certificado), no desde el estado: una
+                    # versión anterior que escribió entre medias no movía `keep`
+                    sure, broke = _refresh_keep(fd, size, path, st)
+                    if broke is not None:
+                        tampers.append(broke)
+                    cert = _epoch_cert(st, k[0], now) if sure else None
                     if cert is not None:
                         certs.append(cert)
                         if cert["cert"].get("start") and not st.get("pk0"):
@@ -1228,6 +1409,8 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
 def _save_state_or_raise(st: dict) -> bool:
     try:
         return config.write_json(_state_path(), st) is not False
+    except config.NotDurable:   # el estado que hay ya es este, y cuadra con la línea: quitarla parecería un registro recortado
+        return True
     except OSError as e:
         if config.note_unwritable(_state_path(), e):
             return False
@@ -1709,7 +1892,7 @@ COMPACT_KEEP_KINDS = frozenset({"log_chain_restart", "log_tamper", "log_epoch", 
                                 "log_rekey",
                                 "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
                                 "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark",
-                                "valuable_budget_sealed"})
+                                "valuable_budget_sealed", "kernel_switch"})
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
@@ -1976,6 +2159,7 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
         tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
         try:
             _write_all(tfd, line)
+            os.fsync(tfd)      # el estado que lo nombra sí va al disco ahora: el fichero, antes
             tst = os.fstat(tfd)
         finally:
             os.close(tfd)
@@ -2002,14 +2186,20 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
         _rot_backoff["until"] = time.monotonic() + min(3600.0, 60.0 * 2 ** (_rot_backoff["fails"] - 1))
         return None
     _rot_backoff.update(fails=0, until=0.0)
-    config._fsync_dir(path.parent)
+    try:
+        config._fsync_dir(path.parent)
+        settled = True
+    except OSError as e:      # el nuevo ya está en su sitio, pero un corte podría devolver el de antes: sigue «rotando»
+        config.say_unwritten(path, e)
+        settled = False
     listed = [e for e in (st.get("rotated") or []) if isinstance(e, dict)]
     ident = _file_ident(rotated)
     final = {**draft, "size": tst.st_size, "ino": tst.st_ino, "dev": tst.st_dev,
              "month": time.strftime("%Y-%m", time.gmtime(now)),
              "rotated": listed + ([ident] if ident else [])}
     final.pop("rotating", None)
-    _save_quietly(final)   # si no cabe, el «rotando» del estado deja terminarla en la escritura siguiente
+    if settled:
+        _save_quietly(final)   # si no cabe, el «rotando» del estado deja terminarla en la escritura siguiente
     st.clear()
     st.update(final)
     if pre:
@@ -2449,6 +2639,7 @@ def _compact_one(path: Path, p: Path, files: list[Path], now: float) -> bool:
         tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
         try:
             _write_all(tfd, data)
+            os.fsync(tfd)
         finally:
             os.close(tfd)
         os.replace(tmp, p)
@@ -2719,11 +2910,14 @@ def gate_op(op: str, c: dict) -> dict:
             if not (isinstance(c.get("id"), str) and type(c.get("seq")) is int and isinstance(c.get("head"), str)
                     and type(c.get("ep")) is int and isinstance(c.get("keep"), str)):
                 return {"ok": False, "why": "cert"}
+            if "repairs" in c and not (isinstance(c["repairs"], list) and len(c["repairs"]) <= 8
+                                       and all(_repair_shape(r) for r in c["repairs"])):
+                return {"ok": False, "why": "cert"}
             try:
-                sig, nxt = _sign_close_local(c["id"], c["seq"], c["head"], c["ep"], c["keep"])
+                sig, nxt, rep = _sign_close_local(c["id"], c["seq"], c["head"], c["ep"], c["keep"], c.get("repairs"))
             except ValueError:
                 return {"ok": False, "why": "nosign"}
-            return {"ok": True, "sig": sig, "next": nxt}
+            return {"ok": True, "sig": sig, "next": nxt, **({"repairs": rep} if rep else {})}
         if op == "lc_promote":
             s = _read_sign()
             if s is None or s[2] is None or type(c.get("ep")) is not int or public_of(s[2]) != c.get("next"):
@@ -2789,6 +2983,11 @@ class Verifier:
         self.waiting = 0
         self.pending_bytes = 0               # lo que miden esas líneas sin sellar desde la última sellada
         self.remote: list = []               # sus líneas, que comprueba el gate (check_remote)
+        # B3: el `keep` tras cada línea que la compactación conserva desde el último certificado ([(seq, cabeza, keep)]),
+        # los certificados que firmaron uno de antes con lo que dejaron fuera aún aquí, y los que otro certificado reparó
+        self._keep_hist: list = []
+        self._broken: dict = {}
+        self.repaired: list = []
 
     def _problem(self, n: int, seq, what: str) -> None:
         if len(self.problems) < 200:
@@ -2898,6 +3097,7 @@ class Verifier:
             self.id, self.seq, self.head, self.ep = chain["id"], -1, genesis_prev(chain["id"]), None
             self._pending, self._pending_hash, self.pending_bytes = 0, hashlib.sha256(), 0
             self.keep = keep_genesis(chain["id"])
+            self._keep_hist = []
             if isinstance(chain.get("pk"), str):
                 if self.pk is not None and self.first_pk is not None:
                     self.restarts += 1
@@ -2946,6 +3146,7 @@ class Verifier:
             self.cert_after += 1
         if self.keep is not None and keeps(obj):
             self.keep = keep_step(self.keep, h)
+            self._keep_hist.append((seq, h, self.keep))
         self.sealed += 1
         self.seq, self.head, self.ep = seq, h, ep
         self._consume(raw)
@@ -2973,12 +3174,46 @@ class Verifier:
             elif self.keep is not None and ck != self.keep:
                 self._problem(n, seq, tr("a line the compaction had to keep is missing or was changed: it does not "
                                          "match what the public seal certified then"))
+                at = next((i for i in range(len(self._keep_hist) - 1, -1, -1) if self._keep_hist[i][2] == ck), None)
+                if at is not None and cert_ok(self.pk, self.id or "", cert):
+                    # B3: firmó un `keep` de antes y lo que dejó fuera sigue aquí (una versión anterior lo escribió sin
+                    # moverlo): sigue en rojo hasta que un certificado posterior, firmado, lo nombre línea a línea
+                    self.problems[-1]["repairable"] = True
+                    self._broken[seq] = {"line": n, "signed": ck, "real": self.keep,
+                                         "omitted": [[q, hh] for q, hh, _k in self._keep_hist[at + 1:]]}
             elif not cert_ok(self.pk, self.id or "", cert):
                 self._problem(n, seq, tr("a public seal certificate whose signature does not verify"))
             else:
                 self.certs_ok += 1
+                for r in (cert.get("repair") if isinstance(cert.get("repair"), list) else []):
+                    self._repair(r, n)
             self.pk, self.keep = nxt, (ck if ck is not None else self.keep)
         self.certified_to, self.cert_after = seq, 0
+        self._keep_hist = [(seq, None, self.keep)]
+
+    def _repair(self, r, n: int) -> None:
+        """B3: un certificado (ya comprobado con la pública de ahora) que nombra lo que otro anterior dejó fuera. Vale si
+        dice exactamente lo que se vio aquí (lo firmado, lo real y cada línea dejada fuera, con su cabeza) y su firma es
+        de esa misma llave: el problema de aquel certificado pasa a «reparado». Una línea que falta de verdad no casa
+        (aquí no se vio) y sigue en rojo."""
+        if not isinstance(r, dict):
+            return
+        b = self._broken.get(r.get("cert_seq"))
+        try:
+            same = b is not None and r.get("signed") == b["signed"] and r.get("real") == b["real"] and \
+                [[int(q), str(h)] for q, h in r.get("omitted") or []] == b["omitted"]
+        except (TypeError, ValueError):
+            same = False
+        if not same or not repair_ok(self.pk, self.id or "", r):
+            self._problem(n, r.get("cert_seq") if isinstance(r.get("cert_seq"), int) else None,
+                          tr("a public seal certificate claims to repair an earlier one but does not match what is in "
+                             "the log"))
+            return
+        seq = r["cert_seq"]
+        self.problems[:] = [p for p in self.problems if not (p.get("seq") == seq and p.get("repairable"))]
+        self._broken.pop(seq, None)
+        self.repaired.append({"line": b["line"], "seq": seq, "omitted": [q for q, _h in b["omitted"]], "by_line": n,
+                              **({"file": self.file} if self.file else {})})
 
     def check_remote(self) -> None:
         """The lines of the epoch whose key the gate holds: the gate says whether each one carries its seal."""
@@ -3012,7 +3247,7 @@ class Verifier:
                 "sealed": self.sealed, "unsealed": self.unsealed, "mac_ok": self.mac_ok,
                 "mac_unverifiable": self.mac_unknown, "waiting": self.waiting, "id": self.id, "seq": self.seq,
                 "head": self.head,
-                "ep": self.ep, "problems": self.problems, "tampers": self.tampers}
+                "ep": self.ep, "problems": self.problems, "tampers": self.tampers, "repaired": self.repaired}
 
 
 def lines_of(path: Path, limit: int | None = None):
@@ -3307,7 +3542,8 @@ def verify_public(path: Path, pk0: str | None = None, chain_id: str | None = Non
     pub = rep["public"]
     out = {"ok": True, "from_seq": pub["from_seq"], "certified_to": pub["certified_to"], "after": pub["after"],
            "broken": None, "why": None, "pk0": pub["pk0"], "id": rep.get("id") or chain_id,
-           "restarts": pub["restarts"], "problems": rep["problems"][:20], "certs_ok": pub["certs_ok"]}
+           "restarts": pub["restarts"], "problems": rep["problems"][:20], "certs_ok": pub["certs_ok"],
+           "repaired": rep.get("repaired") or []}
     if chain_id and rep.get("id") and rep["id"] != chain_id:
         out.update(ok=False, why="the log is another chain")
     elif rep["problems"]:

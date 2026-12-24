@@ -5,6 +5,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import base64  # noqa: E402
 import http.server  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
@@ -322,6 +323,99 @@ class HttpTests(unittest.TestCase):
         self.assertFalse(transports.verify_signature(b"other", body, sig, now=1010))
         self.assertFalse(transports.verify_signature(b"k", body, sig, now=2000))   # viejo: reenvío
         self.assertFalse(transports.verify_signature(b"k", body, "garbage", now=1010))
+
+
+class _Connect(socketserver.StreamRequestHandler):
+    """Un proxy de CONNECT: apunta la cabecera que llega, pide usuario y clave si `need` y abre el túnel."""
+    seen: list = []
+    need: str | None = None
+
+    def handle(self):
+        head = []
+        while True:
+            line = self.rfile.readline(65536)
+            if line in (b"\r\n", b"\n", b""):
+                break
+            head.append(line.decode("latin-1").rstrip("\r\n"))
+        _Connect.seen.append(head)
+        auth = [h.split(":", 1)[1].strip() for h in head[1:] if h.lower().startswith("proxy-authorization:")]
+        if _Connect.need is not None and auth != [_Connect.need]:
+            self.wfile.write(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+            return
+        host, port = head[0].split()[1].rsplit(":", 1)
+        up = socket.create_connection((host, int(port)), timeout=5)
+        self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        self.wfile.flush()
+
+        def back():
+            try:
+                while (b := up.recv(65536)):
+                    self.connection.sendall(b)
+            except OSError:
+                pass
+        t = threading.Thread(target=back, daemon=True)
+        t.start()
+        try:
+            while (b := self.connection.recv(65536)):
+                up.sendall(b)
+        except OSError:
+            pass
+        finally:
+            up.close()
+            t.join(5)
+
+
+class ProxyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}/hook"
+        cls.prx = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Connect)
+        cls.prx.daemon_threads = True
+        threading.Thread(target=cls.prx.serve_forever, daemon=True).start()
+        cls.port = cls.prx.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in (cls.srv, cls.prx):
+            s.shutdown()
+            s.server_close()
+
+    def setUp(self):
+        _Handler.replies, _Handler.got = [], []
+        _Connect.seen, _Connect.need = [], None
+
+    def test_a_proxy_with_user_and_password_gets_them_in_the_connect(self):
+        _Connect.need = "Basic " + base64.b64encode("ops:p@ss w:rd".encode()).decode()
+        proxy = f"http://ops:p%40ss%20w%3Ard@127.0.0.1:{self.port}"
+        self.assertEqual(transports.post(self.url, b'{"a":1}', proxy=proxy), 200)
+        self.assertEqual(_Connect.seen[0][0].split()[:2], ["CONNECT", f"127.0.0.1:{self.srv.server_address[1]}"])
+        self.assertEqual(len(_Handler.got), 1)
+        self.assertEqual(_Handler.got[0][2], b'{"a":1}')
+        self.assertNotIn("proxy-authorization", {k.lower() for k in _Handler.got[0][1]})   # solo al proxy
+
+    def test_without_user_the_connect_carries_no_credentials(self):
+        self.assertEqual(transports.post(self.url, b"{}", proxy=f"http://127.0.0.1:{self.port}"), 200)
+        self.assertFalse([h for h in _Connect.seen[0] if h.lower().startswith("proxy-authorization:")])
+        _Connect.need = "Basic " + base64.b64encode(b"ops:x").decode()
+        with self.assertRaises(transports.Transient):
+            transports.post(self.url, b"{}", proxy=f"http://127.0.0.1:{self.port}")
+        self.assertEqual(len(_Handler.got), 1)
+
+    def test_proxy_shapes(self):
+        for good in ("http://proxy.example:3128", "http://10.0.0.1:8080/", "http://[2001:db8::1]:3128",
+                     "http://proxy.example"):
+            self.assertIsNone(transports.proxy_problem(good), good)
+        for bad in ("", "https://proxy.example:3128", "socks5://proxy.example:1080", "http://proxy.example:3128/x",
+                    "http://proxy.example:3128?a=b", "http://proxy.example:0", "http://proxy.example:99999",
+                    "http://proxy example:3128", "http://proxy.example:3128\n", "http://:3128", None,
+                    "http://proxy.example:3128#x", 'http://proxy.example:3128"'):
+            self.assertIsNotNone(transports.proxy_problem(bad), bad)
+        for creds in ("http://u:p@proxy.example:3128", "http://u@proxy.example:3128", "http://@proxy.example:3128"):
+            self.assertIn("--proxy-stdin", transports.proxy_problem(creds), creds)
+            self.assertIsNone(transports.proxy_problem(creds, with_user=True), creds)
+        self.assertIsNotNone(transports.proxy_problem("https://u:p@proxy.example:3128", with_user=True))
 
 
 class SyslogTests(unittest.TestCase):
@@ -743,6 +837,13 @@ class PromTests(Base):
 
 # ── CLI y validación ─────────────────────────────────────────────────────────
 class CliTests(Base):
+    def setUp(self):
+        super().setUp()
+        config.save_config({"auth_word": config.hash_word("palabra")})
+        p = mock.patch("arx.config.read_word", return_value="palabra")
+        self.word = p.start()
+        self.addCleanup(p.stop)
+
     def run_cli(self, *argv, stdin=""):
         from arx import cli
         out = io.StringIO()
@@ -764,6 +865,64 @@ class CliTests(Base):
         self.assertIn(sec["export_ops_hmac"], out)               # se enseña una vez
         from arx import redact
         self.assertNotIn("SECRETPATH", redact.scrub("posting to https://hooks.example.com/T0/SECRETPATH"))
+
+    def test_a_proxy_with_user_and_password_is_refused_on_the_command_line(self):
+        rc, out = self.run_cli("export", "add", "webhook", "ops", "--url-stdin", "--no-test",
+                               "--proxy", "http://ops:S3CRETPW@proxy.example:3128",
+                               stdin="https://hooks.example.com/T0/X\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--proxy-stdin", out)
+        self.assertNotIn("S3CRETPW", out)
+        self.assertFalse((config.load_config().get("export") or {}).get("sinks"))
+        self.assertNotIn("S3CRETPW", json.dumps(config.load_secrets()))
+
+    def test_a_proxy_by_standard_input_is_kept_with_the_secrets(self):
+        rc, out = self.run_cli("export", "add", "webhook", "ops", "--url-stdin", "--proxy-stdin", "--no-test",
+                               stdin="https://hooks.example.com/T0/X\nhttp://ops:S3CRETPW@proxy.example:3128\n")
+        self.assertEqual(rc, 0, out)
+        cfg = config.load_config()
+        self.assertNotIn("S3CRETPW", json.dumps(cfg))
+        self.assertNotIn("proxy", cfg["export"]["sinks"][0])
+        self.assertEqual(config.load_secrets()["export_ops_proxy"], "http://ops:S3CRETPW@proxy.example:3128")
+        self.assertEqual((cfg["export"]["sinks"][0]["url_host"], cfg["export"]["sinks"][0]["proxy_host"]),
+                         ("hooks.example.com", "proxy.example"))     # sus servidores, sin secreto, en la avalada
+        self.assertEqual(sinks.build(cfg["export"]["sinks"][0]).proxy, "http://ops:S3CRETPW@proxy.example:3128")
+        rc, out = self.run_cli("export", "add", "slack", "team", "--url-stdin", "--proxy-stdin", "--no-test",
+                               stdin="https://hooks.slack.com/services/T0/X\nhttps://ops:S3CRETPW@proxy.example:3128\n")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(config.load_config()["export"]["sinks"]), 1)
+
+    def test_a_proxy_without_user_goes_in_the_config(self):
+        rc, out = self.run_cli("export", "add", "webhook", "ops", "--url-stdin", "--no-test",
+                               "--proxy", "http://proxy.example:3128", stdin="https://hooks.example.com/T0/X\n")
+        self.assertEqual(rc, 0, out)
+        spec = config.load_config()["export"]["sinks"][0]
+        self.assertEqual(spec["proxy"], "http://proxy.example:3128")
+        self.assertEqual(sinks.build(spec).proxy, "http://proxy.example:3128")
+        self.assertNotIn("export_ops_proxy", config.load_secrets())
+
+    def test_a_proxy_only_where_it_is_used_and_only_one_way(self):
+        rc, out = self.run_cli("export", "add", "json", "file", "--path", str(self.d / "e.json"), "--no-test",
+                               "--proxy", "http://proxy.example:3128")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("webhook", out)
+        rc, out = self.run_cli("export", "add", "webhook", "ops", "--url-stdin", "--no-test",
+                               "--proxy", "http://proxy.example:3128", "--proxy-stdin",
+                               stdin="https://hooks.example.com/T0/X\nhttp://proxy.example:3128\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--proxy-stdin", out)
+        rc, out = self.run_cli("export", "add", "webhook", "ops", "--url-stdin", "--no-test",
+                               "--proxy", "https://proxy.example:3128", stdin="https://hooks.example.com/T0/X\n")
+        self.assertEqual(rc, 1, out)
+        self.assertFalse((config.load_config().get("export") or {}).get("sinks"))
+
+    def test_a_refused_add_leaves_neither_the_destination_nor_its_secrets(self):
+        self.word.return_value = "mal"
+        rc, out = self.run_cli("export", "add", "webhook", "ops", "--url-stdin", "--hmac", "--no-test",
+                               stdin="https://hooks.example.com/T0/SECRETPATH\n")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("export", config.load_config())
+        self.assertEqual([k for k in config.load_secrets() if k.startswith("export_ops")], [])
 
     def test_add_rejects_bad_specs(self):
         rc, out = self.run_cli("export", "add", "syslog", "s1", "--no-test")
@@ -797,7 +956,8 @@ class CliTests(Base):
     def test_rm_needs_the_word(self):
         config.save_config({"auth_word": config.hash_word("palabra"),
                             "export": {"sinks": [{"name": "x", "type": "json", "path": "/tmp/x.json"}]}})
-        config.save_secrets({"export_x_url": "https://h.example/abcdef"})
+        config.save_secrets({"export_x_url": "https://h.example/abcdef", "export_x_hmac": "k",
+                             "export_x_proxy": "http://u:p@proxy.example:3128", "export_y_url": "https://h.example/y"})
         with mock.patch("arx.config.read_word", return_value="mal"):
             rc, _ = self.run_cli("export", "rm", "x")
         self.assertEqual(rc, 1)
@@ -806,7 +966,7 @@ class CliTests(Base):
             rc, _ = self.run_cli("export", "rm", "x")
         self.assertEqual(rc, 0)
         self.assertEqual(config.load_config()["export"]["sinks"], [])
-        self.assertNotIn("export_x_url", config.load_secrets())
+        self.assertEqual(sorted(config.load_secrets()), ["export_y_url"])     # todo lo de x, nada de otro
         self.assertTrue(any(json.loads(l).get("kind") == "export_removed" for l in self.lines()))
 
 

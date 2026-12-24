@@ -226,7 +226,7 @@ def run(args: argparse.Namespace) -> int:
             return 0
         print(tr("Could not pair: {e}", e=printable(r.get("error"))))
         return 1
-    cfg = config.load_config() or {}
+    cfg = config.load_config() or {}   # para decidir (pause, test: los testigos en vigor); para editar, el fichero
     if cmd == "remove":
         if not _word(cfg, "configure", "witness remove"):
             return 1
@@ -234,8 +234,10 @@ def run(args: argparse.Namespace) -> int:
         print(tr("✓ Witness removed (it was told).") if ok else tr("No witness with that URL or name."))
         return 0 if ok else 1
     if cmd == "deadman":
+        if (args.off or args.url) and not _word(config.load_config() or {}, action="witness deadman"):
+            return 1   # la cuenta, antes del cerrojo
         with config.locked():
-            c = config.load_config() or {}
+            c = config.load_config_disk() or {}
             w = c.setdefault("witness", {})
             if args.off:
                 w.pop("deadman_url", None)
@@ -250,7 +252,11 @@ def run(args: argparse.Namespace) -> int:
             else:
                 print(tr("dead-man: {v}", v=printable(w.get("deadman_url") or tr("none"))))
                 return 0
-            config.save_config(c)
+            from arx.modules import config_cli
+            ok, why = config_cli.official_save(c, "witness deadman", asked=True)
+        if not ok:
+            print("⛔ " + why)
+            return 1
         print(tr("✓ Dead-man URL off.") if args.off else tr("✓ Dead-man URL set: it is called on every healthy beat."))
         return 0
     if cmd == "pause":
@@ -336,6 +342,12 @@ def _print_verify(rep: dict) -> int:
     for p in (rep.get("problems") or [])[:30]:
         where = f"{p['file']}:" if p.get("file") else ""
         print(tr("  ✗ line {line}: {what}", line=f"{where}{p.get('line')}", what=printable(p.get("what"))))
+    for r in (rep.get("repaired") or [])[:30]:   # B3: dicho en claro, también con ✓
+        where = f"{r['file']}:" if r.get("file") else ""
+        print(tr("  ⓘ line {line}: its public seal certificate had left out {n} line(s) (seq {seqs}) that another "
+                 "version of Arx wrote; the certificate of line {by} names them, signed: certified from there",
+                 line=f"{where}{r.get('line')}", n=len(r.get("omitted") or []),
+                 seqs=", ".join(str(q) for q in (r.get("omitted") or [])[:12]), by=r.get("by_line")))
     if ok:
         print(tr("  ✓ the chain is intact") + ("" if rep.get("anchored") else
                                                 tr(" (with an anchor from off the server, the seals of every "

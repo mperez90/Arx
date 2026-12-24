@@ -10,6 +10,9 @@ import unittest
 from pathlib import Path
 
 os.environ["ARX_LANG"] = "es"
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import consensus, sealbox  # noqa: E402
 from arx.modules import canaryecho as ce  # noqa: E402

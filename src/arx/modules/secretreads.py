@@ -4,14 +4,17 @@ Una copia de seguridad, un antivirus o un comprobador de integridad recorren /va
 núcleo solo deja abrir al gate (los secretos de los códigos de las cuentas y la llave de lo que se sella en el TPM). El
 núcleo lo niega siempre. Aquí se decide quién fue y si hay algo que decir.
 
-Quién fue lo dice el núcleo en el momento de negarlo (readerlog): la clave del ejecutable, su comm y dónde empiezan sus
-argumentos, y lo mismo de los cuatro procesos de encima. De /proc se lee solo lo que el núcleo no da (la línea de órdenes y
-el entorno), y solo si es todavía la misma imagen; si no cuadra, manda lo del núcleo. El programa es:
+Quién fue lo dice el núcleo en el momento de negarlo (readerlog): la clave del ejecutable, su comm, dónde empiezan sus
+argumentos y qué guion corre, atestiguado en su exec (execscript), y lo mismo de los cuatro procesos de encima. De /proc se
+lee solo lo que el núcleo no da (la línea de órdenes y el entorno), y solo si es todavía la misma imagen; si no cuadra,
+manda lo del núcleo. El programa es:
   · un guion de Python, Perl, Ruby, de shell, Node, PHP, .NET o Java (su .jar): el guion (borg, rsnapshot,
     /root/copia.sh), no el intérprete. Nunca lo que va detrás de un -c;
   · una orden general (cat, cp, zgrep, y también rsync, tar o rclone): el guion que la lanzó, más la orden. Suelta,
     ninguno;
   · lo demás, su ejecutable (restic, un agente).
+Un guion que el núcleo no atestigua (`python3 /ruta`, `java -jar`) solo lo dice su línea de órdenes, que cada proceso escribe
+como quiere: si lo lanzó un guion atestiguado, el programa es ese guion; si no, se dice cuál parece y no se puede aceptar.
 Lo que cargue código de otro (LD_PRELOAD, perl -I, python -W con una clase, un .pth con un import…) forma parte de quién es,
 y también los módulos que hay junto a un guion de Python, que es donde Python los busca primero.
 
@@ -51,6 +54,8 @@ MAX_FILES = 16                     # ficheros que se miran de la línea de órde
 MAX_VALUE = 200
 MAX_ENV = 4 << 20                  # lo que se lee del entorno de un proceso
 MAX_MODULES = 2048                 # lo que Python puede cargar del directorio de un guion
+MAX_NODE = 8192                    # y lo que puede cargar Node: sus paquetes van en muchos ficheros
+PHOTO_S = 3.0                      # lo que se tarda por minuto en mirar qué rodeaba a cada guion en el momento (_photo)
 PER_MINUTE = 60                    # programas que se reconocen por minuto
 SPEND_S = 20.0                     # y lo que se tarda en ello, también por minuto
 NEAR_S = 10.0                      # lo que se tarda en comprobar lo que hay junto a un guion
@@ -131,7 +136,12 @@ _CONF_OPTION = frozenset({"-c", "-C", "-f", "--config", "--config-file", "--conf
 _ENV = frozenset({"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH", "MONO_PATH", "MONO_CONFIG",
                   "MONO_ENV_OPTIONS", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS", "CORECLR_PROFILER_PATH",
                   "PERL5DB", "PYTHONPYCACHEPREFIX", "PYTHONUSERBASE", "PYTHONWARNINGS", "TAR_OPTIONS", "GCONV_PATH",
-                  "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"})
+                  "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES",
+                  # las bibliotecas que cargan módulos por su cuenta, en cualquier programa que las use
+                  "SASL_PATH", "GIO_EXTRA_MODULES", "GIO_MODULE_DIR", "GTK_PATH", "GTK_MODULES", "GTK_EXE_PREFIX",
+                  "GDK_PIXBUF_MODULE_FILE", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "GST_PLUGIN_PATH",
+                  "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SCANNER", "KRB5_CONFIG", "KRB5_KDC_PROFILE", "ODBCINI",
+                  "ODBCSYSINI", "ODBCINSTINI", "PKCS11_MODULE_PATH", "XTABLES_LIBDIR", "LIBVIRT_DRIVER_DIR"})
 # y lo que empieza como lo de un intérprete (en el suyo; lo del cargador y lo de OpenSSL, en todos), mientras no se sepa
 # que no carga nada: {lenguaje: (cómo empieza, lo que no carga nada)}
 _OWN_ENV = {lang: (re.compile(starts), re.compile(plain)) for lang, starts, plain in (
@@ -163,7 +173,7 @@ _OWN_ENV = {lang: (re.compile(starts), re.compile(plain)) for lang, starts, plai
 # y de lo que carga código, lo que se dice con palabras (el nombre de un módulo) y no con una lista de rutas
 _WORDS = frozenset({"-M", "-m", "-r", "-W", "-X", "-d", "-z", "-l", "--require", "--import", "--loader", "PS4", "SHELLOPTS",
                     "--experimental-loader", "BASHOPTS", "PERL5OPT", "RUBYOPT", "PERL5DB", "LUA_INIT",
-                    "DOTNET_ADDITIONAL_DEPS", "PYTHONWARNINGS"})
+                    "DOTNET_ADDITIONAL_DEPS", "PYTHONWARNINGS", "GTK_MODULES"})
 
 
 def _lang(exe: str) -> str | None:
@@ -358,12 +368,66 @@ def _told_what(script: str) -> bool:
     return script.startswith(_COMMAND_DIRS) and os.path.basename(script).lower() not in TOOLS
 
 
-def look(rec: dict) -> dict:
+def _attested(line: tuple | None, said: dict, scripts) -> dict | None:
+    """El guion que el núcleo atestiguó (`said`), como lo da parse: {lang, script, code, files, told}. Su ruta es la que diga
+    la línea de órdenes o la del exec, la que sea de verdad ese fichero; si ya no lo es ninguna (se actualizó, se borró), la
+    del exec. Lo que cargue de otro lo dice su primera línea. None si no se sabe cuál es: su intérprete es otro guion, o lo
+    apuntado no salió de su exec sino de su línea de órdenes (SEED: ya corría), que no atestigua nada."""
+    from arx.modules import execscript
+    if said["flags"] & (execscript.CHAIN | execscript.SEED):
+        return None
+    exe, argv, cwd = line or ("", [], None)
+    p, name = parse(exe, argv, cwd), scripts.name(said) if scripts is not None else None
+    ran = _abs(name, cwd) if name else None
+    path = next((x for x in (p.get("script"), ran) if x and execscript.is_it(x, said)), None)
+    same, path = path is not None, path or (ran if name and name.startswith("/") else None)
+    head = execscript.shebang(path) if path else []
+    if not head:
+        return None
+    env = os.path.basename(head[0]) == "env"
+    runs = exe or ("" if env else head[0])
+    lang = _lang(runs) or (_lang(head[1].split()[0]) if env and len(head) > 1 else None)
+    if lang in (None, "any"):
+        return None
+    given = parse(runs, [runs, *head[1:], path], cwd) if len(head) > 1 and not env else {}
+    return {"lang": lang, "script": path, **{k: given[k] for k in ("code", "alone") if given.get(k)},
+            # con otra línea de órdenes que la suya, lo que se le dio no se sabe
+            "files": p["files"] if p.get("script") == path and "files" in p else [["c", None]],
+            "told": {"key": said["key"].hex(), "at": _wall(said["at"]), "same": same}}
+
+
+def _wall(ns: int, clock: float | None = None) -> float:
+    """La hora de pared de ese instante de un reloj del núcleo (el monótono; `clock`: lo que marca ahora otro)."""
+    return time.time() - max(0.0, (time.monotonic() if clock is None else clock) - ns / 1e9)
+
+
+def _own_script(line: tuple, said: dict | None, scripts) -> dict | None:
+    """El guion atestiguado que corre ese proceso; None si no hay. Lo que puso en marcha un exec de otro guion (VIA) es ese
+    mismo guion si su primera línea va por env, y si no, un programa que el guion lanzó."""
+    from arx.modules import execscript
+    got = _attested(line, said, scripts) if said is not None else None
+    if got is None or not said["flags"] & execscript.VIA:
+        return got
+    return got if os.path.basename(execscript.shebang(got["script"])[0]) == "env" \
+        and parse(*line).get("script") == got["script"] else None
+
+
+def look(rec: dict, scripts=None) -> dict:
     """Lo que hace falta para reconocer después el programa que intentó leer (`rec`: lo que apuntó el núcleo): su
-    ejecutable, su guion y lo que cargue de otro, y el guion que lanzó esa orden. `gone`: ya no estaba, o era otro."""
-    pid, out = rec["pid"], {"kexe": rec["exe"].hex()}
-    here = _line(pid, rec["args"])
+    ejecutable, su guion y lo que cargue de otro, y el guion que lanzó esa orden. `gone`: ya no estaba, o era otro.
+    `scripts`: el registro de guiones (execscript.Scripts), si este núcleo lo admite; si no, `mute`."""
+    from arx.modules import execscript, kshield
+    pid, out = rec["pid"], {"kexe": rec["exe"].hex(), "born": _wall(rec["birth"], kshield.boottime_ns() / 1e9),
+                            **({} if scripts is not None else {"mute": True})}
+    here, said = _line(pid, rec["args"]), rec.get("script")
     me = parse(*here) if here else {}
+    if here and me.get("lang") != "any":
+        own = _own_script(here, said, scripts)
+        if own is None and said is not None and said["flags"] & execscript.SEED:
+            out["before"] = True           # ya corría: solo se sabe lo que dice su línea de órdenes
+        elif own is None and said is not None and not said["flags"] & execscript.VIA:
+            out["odd"] = True              # corre un guion, y no se sabe cuál
+        me = own or me
     env = _env(pid, me.get("lang")) if here else {}
     if here and _image(pid) != rec["args"]:
         here, me = None, {}                # hizo otro exec mientras se miraba: lo leído no es suyo
@@ -373,33 +437,63 @@ def look(rec: dict) -> dict:
         out["exe"] = here[0]
         if not _named(pid, rec["comm"], (here[0], here[1][0] if here[1] else None, me.get("script"))):
             out["odd"] = True
-        out.update({k: me[k] for k in ("lang", "script", "inline", "code", "jars", "main", "alone") if k in me})
+        out.update({k: me[k] for k in ("lang", "script", "inline", "code", "jars", "main", "alone", "told") if k in me})
         if env:
             out["env"] = env
             out["cwd"] = here[2]
         if me.get("lang") == "python" and here[1] and here[1][0].startswith("/"):
             out["argv0"] = here[1][0][:MAX_SCRIPT]
-    if here is None or not me or me.get("inline") or me["lang"] == "any" or _told_what(me.get("script") or ""):
-        by = _launcher(rec["above"], out.get("exe"))
+    if here is None or not me or me.get("inline") or me["lang"] == "any" or _told_what(me.get("script") or "") \
+            or "told" not in me:
+        by = _launcher(rec["above"], out.get("exe"), scripts) or _started_by(rec, here, scripts)
         if by:
-            out["by"] = by
+            out["by"] = {**by, **_photo(by, rec.get("uid"))}
+    out.update(_photo(out, rec.get("uid")))
     return out
 
 
-def _launcher(above: list, exe: str | None) -> dict | None:
+_photos: dict = {"at": 0.0, "spent": 0.0}
+
+
+def _photo(p: dict, uid) -> dict:
+    """{photo}: cómo estaba, en el momento del intento, lo que su guion puede cargar. Al reconocerlo después, si ya no está
+    así, no se puede decir que es el mismo. {} si su guion no carga nada de alrededor; None si no dio tiempo a mirarlo."""
+    from arx.modules import fsworker
+    if not _loads_around(p):
+        return {}
+    now = time.monotonic()
+    if not 0 <= now - _photos["at"] < 60.0:
+        _photos.update(at=now, spent=0.0)
+    if _photos["spent"] > PHOTO_S:
+        return {"photo": None}
+    got = fsworker.photo(p["script"], p["lang"], *_around(p, uid))
+    _photos["spent"] += time.monotonic() - now
+    return {"photo": got}
+
+
+def _loads_around(p: dict) -> bool:
+    return bool(p.get("script")) and p.get("lang") in ("python", "node") and not p.get("alone")
+
+
+def _around(p: dict, uid) -> tuple[list[str], int]:
+    """Dónde más busca su intérprete, y hasta cuántos ficheros se miran."""
+    return ([], MAX_MODULES) if p["lang"] == "python" else (_node_homes(str(p.get("exe") or ""), uid), MAX_NODE)
+
+
+def _launcher(above: list, exe: str | None, scripts=None) -> dict | None:
     """El guion que lanzó esa orden, subiendo por los procesos que apuntó el núcleo: por las shells de un -c, por las
     órdenes que solo lanzan otra (también los guiones de /usr/bin: zgrep) y por la misma orden (rsync lanza otro rsync).
     Una consola, un programa cualquiera o un proceso que ya no es el que era cortan el camino."""
     from arx.modules import selfprotect
-    for pid, args in above:
+    for pid, args, said in above:
         line = _line(pid, args)
         if line is None:
             return None
-        p = parse(*line)
+        p = _own_script(line, said, scripts) or parse(*line)
         if p.get("script") and not _told_what(p["script"]):
             got = {"exe": line[0], "exe_id": selfprotect._exe_ident(pid, line[0]), "env": _env(pid, p["lang"]),
                    "cwd": line[2],
-                   **{k: p[k] for k in ("lang", "script", "code", "files", "jars", "main", "alone") if k in p}}
+                   **{k: p[k] for k in ("lang", "script", "code", "files", "jars", "main", "alone", "told") if k in p}}
             if p["lang"] == "python" and line[1][0].startswith("/"):
                 got["argv0"] = line[1][0][:MAX_SCRIPT]
             return got if _image(pid) == args else None
@@ -409,6 +503,18 @@ def _launcher(above: list, exe: str | None) -> dict | None:
         if p or not (line[0] == exe or (base in _WRAPPERS and line[0].startswith(_COMMAND_DIRS))):
             return None
     return None
+
+
+def _started_by(rec: dict, line: tuple | None, scripts) -> dict | None:
+    """El guion que hizo el exec de ese programa (VIA), aunque ya no esté: el `exec java -jar …` de una shell."""
+    from arx.modules import execscript
+    said = rec.get("script")
+    got = _attested(None, said, scripts) if said is not None and said["flags"] & execscript.VIA else None
+    if got is None or _told_what(got["script"]) or os.path.basename(execscript.shebang(got["script"])[0]) == "env":
+        return None
+    given = parse(*line).get("files", _files(line[1][1:], line[2])) if line else [["c", None]]
+    return {**got, "exe": os.path.realpath(execscript.shebang(got["script"])[0]), "via": True, "files": given, "env": {},
+            "cwd": line[2] if line else None}
 
 
 # ── en el guardián: de qué paquete es, y si hay algo que decir ───────────────────────────────────────────────────────
@@ -476,7 +582,7 @@ def _command(comm: str, key: str) -> str | None:
 
 def _lib_dirs(exe: str, argv0: str | None, uid) -> list[str]:
     """Dónde tiene ese Python su biblioteca estándar y los paquetes instalados (con `python3*` si no se sabe la versión)."""
-    m = re.search(r"([0-9]+\.[0-9]+)$", os.path.basename(exe))
+    m = re.search(r"([0-9]+\.[0-9]+t?)$", os.path.basename(exe))
     py = f"python{m.group(1) if m else '3*'}"
     dirs = ["/usr/lib/python3/dist-packages"]
     prefixes = {"/usr", "/usr/local"} | {os.path.dirname(os.path.dirname(p)) for p in (exe, argv0) if p}
@@ -565,7 +671,7 @@ def _nobody() -> dict:
 def identify(e: dict) -> dict:
     """{path, tool, pkg, id…}: el programa que intentó leer, su paquete si es de verdad lo que ese paquete instaló, y con
     qué nombre se recuerda y se acepta. Sin `id`, no se pudo reconocer (`loose`: la orden general que era)."""
-    from arx.modules import fsworker, fusefence, kshield, pkgdb, selfprotect
+    from arx.modules import exeid, fsworker, fusefence, kshield, pkgdb, selfprotect
     key = str(e.get("kexe") or "")
     if not key or e.get("odd"):
         return _nobody()                   # el núcleo no dijo quién era, o lo que se ve no es lo que él vio
@@ -575,28 +681,38 @@ def identify(e: dict) -> dict:
         return _nobody()
     by = e.get("by") if isinstance(e.get("by"), dict) else None
     lang, own, prog, commands = _lang(exe), str(e.get("script") or ""), e, []
-    if lang == "any" or e.get("inline") or (_told_what(own) if own else not lang and _general(exe)):
+    if lang == "any" or e.get("inline") or (_told_what(own) if own else not lang and _general(exe)) \
+            or (own and not e.get("told") and by and by.get("told")):
         if by is None:
             return {**_nobody(), "loose": own or exe}
-        prog, commands = by, [exe] + ([own] if own else [])
+        prog, commands = by, [exe] + ([own, *(e.get("jars") or [])] if own else [])
     elif (lang and not own) or e.get("gone"):
         return _nobody()
     runner, script = str(prog.get("exe") or exe), str(prog.get("script") or "")
-    if commands and not selfprotect._same_exe(runner, prog.get("exe_id")):
+    if commands and not prog.get("via") and not selfprotect._same_exe(runner, prog.get("exe_id")):
         return _nobody()
     tried = _num(e.get("tried"), _num(e.get("at")))
     path = script or runner
     parts = [path, *(prog.get("jars") or [])]
+    told = prog.get("told") if isinstance(prog.get("told"), dict) else None
+    now = kshield.exe_key_of(path) if told else None
+    renewed = told is not None and (now is None or now.hex() != told.get("key"))   # ya no es el fichero que se ejecutó
     until = time.monotonic() + max(1.0, SPEND_S - _asked["spent"])     # lo que queda de este minuto: espera el barrido
-    near: list = []                        # lo que Python puede cargar de junto a cada guion: [[ruta, firma, resumen]…]
-    for s in sorted({s for s, ln, x in ((own, lang, e), (script, prog.get("lang"), prog))
-                     if s and ln == "python" and not x.get("alone")}):
-        got = fsworker.modules(s, MAX_MODULES, until - time.monotonic())
+    near: list = []                        # lo que Python o Node pueden cargar por cada guion: [[ruta, firma, resumen]…]
+    for x in (e, prog) if prog is not e else (e,):
+        if not _loads_around(x) or not (s := str(x["script"])):
+            continue
+        left, (homes, most) = until - time.monotonic(), _around(x, e.get("uid"))
+        got = fsworker.modules(s, most, left, tried) if x["lang"] == "python" else fsworker.node_modules(s, homes, most, left)
         if not got and got != []:
             return {**_nobody(), **({"crowd": s} if got is False else {})}
+        if "photo" in x and (not x["photo"] or fsworker.photo(s, x["lang"], homes, most) != x["photo"]):
+            return {**_nobody(), "moved": s}
         near += got
-    # todo se lee después: si algo cambió desde el intento, lo que hay ya no es lo que corría
-    if any(s is None or s[4] / 1e9 > tried for s in map(_sig, parts + commands[1:])):
+    # todo se lee después: si algo cambió desde el intento (o, de lo que solo dice la línea de órdenes, desde que el
+    # proceso empezó), lo que hay ya no es lo que corría. Del guion atestiguado, si es el mismo fichero (`renewed`)
+    since = [(p, tried) for p in parts[1 if told else 0:]] + [(p, min(tried, _num(e.get("born")))) for p in commands[1:]]
+    if any(s is None or s[4] / 1e9 > at for s, at in ((_sig(p), at) for p, at in since)):
         return _nobody()
     code = _values({**(prog.get("code") or {}), **(prog.get("env") or {}), **(e.get("env") or {}), **(e.get("code") or {})},
                    prog.get("cwd"))
@@ -604,9 +720,11 @@ def identify(e: dict) -> dict:
     if code is None or conf is None:
         return _nobody()
     tail = "".join(f"|{x}" for x in ([prog["main"]] if prog.get("main") else [])
-                   + [os.path.basename(c) for c in commands[-1:]] + conf + code)
+                   + [os.path.basename(c) for c in commands[1:2] or commands[:1]] + conf + code)
     end = f"|{CODES_FILE if e.get('codes') else KEY_FILE}"
     tool = next((t for t in (os.path.basename(p).lower() for p in (path, *commands)) if t in TOOLS), None)
+    if script and not told:                # solo lo dice su línea de órdenes
+        return {**_nobody(), "path": path, "tool": tool, "hand": True} if _only_root(path) and not code else _nobody()
     runs = ([runner] if script else []) + commands                 # su intérprete, y la orden que lanzó
     site = sorted({f for p in {runner, exe} if _lang(p) == "python"
                    for f in _site_code(p, prog.get("argv0"), e.get("uid"))})
@@ -627,14 +745,18 @@ def identify(e: dict) -> dict:
         strange = [m[0] for m in near] if pkg else []
         pkg = None if strange else pkg
         ver = pkgdb.version_of(pkg) if pkg else None
+        if renewed and not (pkg and exeid.changed_since(pkg, _num(told.get("at")))):
+            return _nobody()
     except Exception as _err:  # noqa: BLE001 - el gestor no contesta (una actualización en marcha): lo ya comprobado
         vitals.swallowed("secretreads.identify", _err)
-        for item, r in _load().items():
+        for item, r in _load().items() if not renewed else ():
             if r.get("around") == around and r.get("path") == path and r.get("tail") == tail and item.endswith(end):
                 return {**out, "pkg": r.get("pkg"), "id": item}
         return _nobody()
-    if any(m[2] is None or m[1][4] / 1e9 > tried for m in near):
-        return _nobody()                   # no se deja leer, o cambió desde el intento: no se puede decir que es el mismo
+    if any(m[2] is None for m in near):
+        return _nobody()                   # no se deja leer
+    if any(m[1][4] / 1e9 > tried for m in near):
+        return {**_nobody(), "moved": path}                        # cambió desde el intento
     if pkg:
         return {**out, "pkg": pkg, "id": f"{path}|{pkg}={ver or '?'}{tail}{end}"}
     sums = [_sum(p) for p in (*parts, *loose)]
@@ -646,6 +768,17 @@ def identify(e: dict) -> dict:
     return {**out, "pkg": None, "id": f"{path}|sha256:{sums[0][:32]}{tail}{others}{end}",
             "with": [p for p in loose if p in site] + code + strange, "near": 0 if strange else len(near),
             "unread": sum(h.startswith(fsworker.UNKNOWN) for _p, _s, h in near)}
+
+
+def _node_homes(exe: str, uid) -> list[str]:
+    """Dónde busca Node, además de los `node_modules` del guion hacia arriba: los de la cuenta y el que va con él."""
+    import pwd
+    try:
+        home = pwd.getpwuid(int(uid)).pw_dir
+    except (KeyError, ValueError, TypeError, OverflowError):
+        home = ""
+    return ([f"{home}/.node_modules", f"{home}/.node_libraries"] if home.startswith("/") else []) + \
+        [os.path.join(os.path.dirname(os.path.dirname(exe)), "lib", "node")]
 
 
 def _load() -> dict:
@@ -823,6 +956,24 @@ def finding(e: dict) -> dict | None:
                             tr("Until it is excluded, a reminder a week: a key of Arx is not accepted for any program. If "
                                "{tool} is not yours, treat it as an attempt", tool=name)),
                 "target": target, "fp_key": f"self_secrets_read|{who['id']}|{when}"}
+    if who.get("hand"):
+        name = who["tool"] or os.path.basename(who["path"])
+        return {"sev": "high", "kind": "self_secrets_read",
+                "detail": tr("the kernel did not let {tool} ({path}, pid {pid}) read {file}, which only Arx's gate reads "
+                             "({n} time(s))", tool=name, path=who["path"], pid=e.get("sender"), file=what, n=n),
+                "why": (tr("this kernel does not tell which script each process runs (arx doctor says why), and a command "
+                           "line says whatever its process wants: it cannot be accepted. If it is yours, exclude from it:  "
+                           "{line}", line=exclusion(who["tool"], files)) if e.get("mute") else
+                        tr("only its command line says that it is {path}, and a process writes there whatever it wants. If "
+                           "it is yours, exclude from it:  {line}", path=who["path"],
+                           line=exclusion(who["tool"], files))
+                        + (tr("  · It was already running when Arx began to note which script each process runs. If it is "
+                              "run by its path, restart it and accept the next warning") if codes and e.get("before") else
+                           tr("  · To be able to accept it, run it by its path (its first line `#!` and the interpreter, "
+                              "and chmod +x), or from a script that is run that way: the kernel then says which one it is")
+                           if codes else "")),
+                "target": target,
+                "fp_key": f"self_secrets_read|hand|{who['path']}|{e.get('kexe')}|{e.get('uid')}|{int(at) // 86400}"}
     out = {"sev": "crit", "kind": "self_tamper", **take,
            "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))",
                         comm=e.get("comm") or "?", pid=e.get("sender"),
@@ -849,15 +1000,18 @@ def finding(e: dict) -> dict | None:
         if who.get("with"):
             out["why"] += "  · " + tr("It runs with code of others: {what}", what=", ".join(who["with"])[:300])
         if who.get("near") and codes:
-            out["why"] += "  · " + tr("The Python modules next to it ({n}) count as part of it: a change in any of them "
-                                       "is told again. If it does not use them, put it in a directory of its own",
+            out["why"] += "  · " + tr("The modules it can load from around it ({n}) count as part of it: a change in any "
+                                       "of them is told again. If it does not use them, put it in a directory of its own",
                                        n=who["near"])
         if who.get("unread") and codes:
             out["why"] += "  · " + tr("{n} of the files next to it are bytecode of a Python version Arx does not know: it "
                                        "cannot tell whether Python made them from their source, so they count as they are, "
                                        "and it is told again when Python writes them again", n=who["unread"])
+    elif who.get("moved"):
+        out["why"] += ". " + tr("It says it was {path}, and what it can load from around it is not as it was at that moment, "
+                                "or there was no time to look: Arx cannot say it is the same program", path=who["moved"])
     elif who.get("crowd"):
-        out["why"] += ". " + tr("It says it was {path}, and next to it there are more Python modules than Arx compares: "
+        out["why"] += ". " + tr("It says it was {path}, and around it there are more modules than Arx compares: "
                                 "put it in a directory of its own and you will be able to accept it", path=who["crowd"])
     elif named := _called_like_a_tool({**e, "exe": who.get("loose") or e.get("exe")}):
         if os.path.basename(who.get("loose") or "").lower() == named:
