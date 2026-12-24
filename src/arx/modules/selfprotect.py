@@ -2038,8 +2038,7 @@ def standby(other: int, what: str, notify) -> None:
         if now is None or first is None or now[1] != first[1]:
             break
     print(tr("▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over", what=what, pid=other), flush=True)
-    import sys
-    os.execv(sys.executable, list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv]))
+    runcmd.replace_self()
 
 
 def _second_gate(pid) -> bool:

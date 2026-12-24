@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import dnsearly, dnstunnel, flowwatch, selfprotect, service  # noqa: E402
+from _stopped import units_stopped  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 C2 = "45.9.148.99"
@@ -579,6 +580,7 @@ class Unit(unittest.TestCase):
                 mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
                 mock.patch.object(selfprotect, "remove_dropin", lambda: True), \
                 mock.patch.object(service, "systemctl", lambda *a, **k: calls.append(a)), \
+                units_stopped(), \
                 mock.patch.object(service, "_units", lambda: ()), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", os.path.join(d, "u")), \
                 mock.patch.object(service.maintenance, "stop_all", lambda: None), \
