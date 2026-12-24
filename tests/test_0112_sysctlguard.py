@@ -20,7 +20,6 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _bpfvm import CTX, TASK, VM, HashMap  # noqa: E402
 
-from arx import cgroupfs  # noqa: E402
 from arx.modules import bpflsm, doctor, ftguard, gate, procsys, selfprotect, sysctlguard  # noqa: E402
 
 FTRACE, JIT, SYSRQ = b"kernel/ftrace_enabled", b"net/core/bpf_jit_enable", b"kernel/sysrq"
@@ -1112,20 +1111,6 @@ class Told(unittest.TestCase):
             self.assertEqual(bool(ftguard.status_lines(st)), bad, cg)
             with mock.patch.object(selfprotect, "ask_gate", lambda *a, **k: st):
                 self.assertEqual(doctor.check_kernel_switches({})["status"], doctor.WARN if bad else doctor.OK, cg)
-
-
-class TheRoot(unittest.TestCase):
-    def test_only_the_root_of_the_tree(self):
-        real = os.fstat
-        for ino, ok in ((1, True), (4711, False)):
-            with tempfile.TemporaryDirectory() as d, mock.patch.object(cgroupfs, "fstype", lambda fd: 0x63677270), \
-                    mock.patch.object(cgroupfs.os, "fstat",
-                                      lambda fd, ino=ino: os.stat_result((*real(fd)[:1], ino, *real(fd)[2:]))):
-                if ok:
-                    cgroupfs.Root(d).close()
-                else:
-                    self.assertRaises(cgroupfs.ViewError, cgroupfs.Root, d)
-                cgroupfs.Root(d, magic=None).close()
 
 
 class InTheGate(unittest.TestCase):

@@ -1709,7 +1709,7 @@ COMPACT_KEEP_KINDS = frozenset({"log_chain_restart", "log_tamper", "log_epoch", 
                                 "log_rekey",
                                 "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
                                 "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark",
-                                "kernel_switch"})
+                                "valuable_budget_sealed", "kernel_switch"})
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
 _early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
 
