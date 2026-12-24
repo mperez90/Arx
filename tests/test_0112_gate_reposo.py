@@ -6,6 +6,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -15,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, kshield, pkgseal, rootcheck, rpmdb, selfprotect, vitals  # noqa: E402
+from arx.modules import arxprog, kguard, kshield, pkgseal, rootcheck, rpmdb, selfprotect, vitals  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
 GUARD, GATE = "arx.service", "arx-gate.service"
@@ -258,7 +259,42 @@ class WhatTheGateReadsAgain(unittest.TestCase):
                 mock.patch.object(procid, "trusted_file", lambda p: None if p.endswith("fsck") else os.stat(p)), \
                 mock.patch.object(kshield.os.path, "realpath", lambda p: seen.append(p) or real(p)):
             self.assertEqual(kshield.find_tools(("lvm", "swapon", "fsck", "blkid")), [f"{d}/usr/bin/lvm"])
-        self.assertEqual(seen[3:], [f"{d}/usr/bin/{n}" for n in ("lvm", "swapon", "fsck")])
+            self.assertEqual(seen[3:], [f"{d}/usr/bin/{n}" for n in ("lvm", "swapon", "fsck")])
+            with mock.patch("arx.modules.statsig.settled", return_value=True), \
+                    mock.patch.object(kshield.os, "listdir", side_effect=os.listdir) as read:
+                for change, want, n in ((None, ["lvm"], 1), (None, ["lvm"], 1), ("blkid", ["lvm", "blkid"], 2), (None, ["lvm", "blkid"], 2)):
+                    if change:
+                        with open(f"{d}/usr/bin/{change}", "w"):
+                            pass
+                        os.utime(f"{d}/usr/bin", (5, 5))
+                    self.assertEqual(kshield.find_tools(("lvm", "blkid")), [f"{d}/usr/bin/{x}" for x in want])
+                    self.assertEqual([c.args for c in read.call_args_list], [(f"{d}/usr/bin",)] * n)      # solo si cambió
+
+    def test_the_exceptions_read_the_mounts_and_the_processes_once(self):
+        d = os.path.realpath(os.path.dirname(self.status))
+        tools = [f"{d}/{n}" for n in ("runc", "lvm", "blkid")]
+        for p in tools:
+            with open(p, "w"):
+                pass
+        sh = kshield.ShieldMaps.__new__(kshield.ShieldMaps)
+        sh.hashes, sh.learned_rt = set(), {}
+        kept = {}
+        for name in ("exempt", "hashes", "swapdevs", "arxid"):
+            setattr(sh, f"set_{name}", lambda v, name=name: kept.__setitem__(name, v))
+        mounts = f"1 0 0:31 / / rw - x x rw\n2 1 0:45 / {d} rw - x x rw\nmal\n3 1 0:x / {d} rw - x x rw\n"
+        with mock.patch.object(kguard, "own_mountinfo", return_value=mounts) as read, mock.patch.object(kshield, "_comms", return_value={}) as walk, \
+                mock.patch.object(kshield, "find_tools", lambda names: [p for p in tools if os.path.basename(p) in names]), \
+                mock.patch.object(kshield, "verified_files", frozenset), mock.patch.object(kshield, "RUNTIME_GLOBS", ()), \
+                mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), mock.patch.object(kshield, "runtime_hashes", lambda paths: set(paths)), \
+                mock.patch.object(kshield, "swap_devices", set), mock.patch.object(kshield, "arx_ids", set):
+            self.assertEqual(sorted(sh.refresh()), sorted(tools))
+            self.assertEqual((read.call_count, walk.call_count), (1, 1))
+            self.assertFalse(sh.stale())
+            self.assertEqual(read.call_count, 2)
+            os.utime(tools[0], (7, 7))
+            self.assertTrue(sh.stale())
+        self.assertEqual({struct.unpack("<QIIq", k)[1] for k in kept["exempt"]}, {kguard.kernel_dev(0, 45)})
+        self.assertEqual(kept["hashes"], {tools[0]})
 
 
 class WhatTheGuardianAsksAgain(unittest.TestCase):

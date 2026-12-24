@@ -32,6 +32,7 @@ por su socket, que sí puede preguntar a sudo (Accounts; revisión 0.1.2, gatefi
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import re
 import select
@@ -697,27 +698,37 @@ def fcap_setid(raw: bytes | None) -> bool:
     return bool(perm_lo & ((1 << CAP_SETUID) | (1 << CAP_SETGID)))
 
 
-def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
-    """El s_dev del superbloque donde vive `path` (MKDEV del núcleo: mayor << 20 | menor), de /proc/self/mountinfo: en
-    btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
-    if mountinfo is None:
-        try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
-                mountinfo = f.read()
-        except OSError:
-            mountinfo = ""
-    best, dev = -1, None
+def own_mountinfo() -> str:
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+@functools.lru_cache(maxsize=2)
+def _mounted(mountinfo: str) -> tuple[tuple[str, int], ...]:
+    """(dónde, s_dev) de cada línea. El mismo texto se pregunta por cada fichero: se interpreta una vez."""
+    out = []
     for line in textlines(mountinfo):
         parts = line.split()
         if len(parts) < 5 or ":" not in parts[2]:
             continue
-        mp = parts[4].replace("\\040", " ")
+        try:
+            ma, mi = (int(x) for x in parts[2].split(":"))
+        except ValueError:
+            continue
+        out.append((parts[4].replace("\\040", " "), kernel_dev(ma, mi)))
+    return tuple(out)
+
+
+def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
+    """El s_dev del superbloque donde vive `path` (MKDEV del núcleo: mayor << 20 | menor), de /proc/self/mountinfo: en
+    btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
+    best, dev = -1, None
+    for mp, on in _mounted(own_mountinfo() if mountinfo is None else mountinfo):
         if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) >= best:   # (el de encima, el último)
-            try:
-                ma, mi = (int(x) for x in parts[2].split(":"))
-            except ValueError:
-                continue
-            best, dev = len(mp), kernel_dev(ma, mi)
+            best, dev = len(mp), on
     if dev is None:
         try:
             st = os.stat(path)
