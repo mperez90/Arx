@@ -1143,7 +1143,7 @@ def check_gate_secrets(c: dict) -> dict:
         if not selfprotect.guard_running():
             return _check("gate_secrets", FAIL, tr("the gate waits for the set that guards the accounts' code secrets "
                                                    "and Arx's guard, the one that hands it over, is not running: no "
-                                                   "account code can be checked"), tr("sudo arx service install"))
+                                                   "account code can be checked"), selfprotect.guard_fix())
         return _check("gate_secrets", WARN, tr("the gate waits for the guardian to hand over the set that guards the "
                                                "accounts' code secrets ({state}): meanwhile no account code can be "
                                                "checked", state=state), tr("look at  arx protect status"))

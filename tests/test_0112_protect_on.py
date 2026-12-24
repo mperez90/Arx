@@ -99,6 +99,34 @@ class WithoutTheGuardian(_Replay):
         self.assertIn("arx service install", str(got))
 
 
+class TheOrderThatStartsTheGuardian(unittest.TestCase):
+    def _fix(self, show):
+        with mock.patch.object(selfprotect, "_systemd_show", show):
+            return selfprotect.guard_fix()
+
+    def test_installed_and_stopped_it_is_started(self):
+        self.assertEqual(self._fix(lambda unit, props: {"LoadState": "loaded"}), "sudo systemctl start arx")
+
+    def test_without_its_unit_the_service_is_installed(self):
+        self.assertEqual(self._fix(lambda unit, props: {"LoadState": "not-found"}), "sudo arx service install")
+        self.assertEqual(self._fix(lambda unit, props: {}), "sudo arx service install")
+
+    def test_it_asks_about_the_guardian_unit(self):
+        asked = []
+        self._fix(lambda unit, props: asked.append(unit) or {})
+        self.assertEqual(asked, ["arx.service"])
+
+    def test_not_being_able_to_ask_still_gives_an_order(self):
+        def broken(unit, props):
+            raise OSError("bus")
+        self.assertEqual(self._fix(broken), "sudo arx service install")
+
+    def test_the_messages_carry_it(self):
+        with mock.patch.object(selfprotect, "guard_fix", lambda: "ORDEN-GUARDIAN"):
+            got = _Replay.run_in_force(self, [RESTARTING, IN_KERNEL_WAITING], guard=False)
+        self.assertIn("ORDEN-GUARDIAN", got)
+
+
 class TheGuardianIsWokenAtOnce(unittest.TestCase):
     def test_waiting_for_the_secrets_wakes_the_guardian(self):
         self.assertIn(b'"action": "secrets_wait"', gate.WAKE_ACTIONS)

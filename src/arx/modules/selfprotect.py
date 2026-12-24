@@ -12061,8 +12061,8 @@ def run(args) -> int:
                          "can be checked (restart the gate when the TPM is back, or  arx account recover <name>)"))
             elif gst.get("totp_wait") and not guard_running():
                 print(tr("  code secrets   guarded in the kernel for the previous gate, and Arx's guard, the one that "
-                         "hands them over, is not running:  sudo arx service install  (meanwhile no account code can be "
-                         "checked)"))
+                         "hands them over, is not running:  {cmd}  (meanwhile no account code can be checked)",
+                         cmd=guard_fix()))
             elif gst.get("totp_wait"):
                 print(tr("  code secrets   guarded in the kernel for the previous gate; this one waits for the guardian "
                          "to hand them over (meanwhile no account code can be checked)"))
@@ -12834,8 +12834,19 @@ def guard_running() -> bool:
     """¿Corre el guardián (arx.service, según systemd)? Él pasa al gate los secretos de los códigos tras un reinicio."""
     try:
         return _systemd_main("arx.service") is not None
-    except Exception:  # noqa: BLE001 - sin poder preguntarlo, como si corriera (no se acusa a nadie)
+    except Exception as _err:  # noqa: BLE001 - sin poder preguntarlo, como si corriera (no se acusa a nadie)
+        vitals.swallowed("selfprotect.guard_running", _err)
         return True
+
+
+def guard_fix() -> str:
+    """La orden que pone en marcha al guardián: con su unidad instalada, arrancarla; sin ella, instalar el servicio."""
+    try:
+        load = _systemd_show("arx.service", ("LoadState",)).get("LoadState", "")
+    except Exception as _err:  # noqa: BLE001 - un consejo nunca rompe la orden que lo da
+        vitals.swallowed("selfprotect.guard_fix", _err)
+        load = ""
+    return "sudo systemctl start arx" if load == "loaded" else "sudo arx service install"
 
 
 class InForceButNoWindowYet(str):
@@ -12883,7 +12894,7 @@ def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> 
     if (st.get("loaded") or not lsm) and st.get("totp_wait") and not guard_running():
         # el que pasa los secretos al gate es el guardián: sin él, ninguna cuenta puede abrir una ventana; no se calla
         return InForceButNoWindowYet(tr("  window with an account: not yet: Arx's guard is not running, and it is the "
-                                        "one that hands the gate the secrets of the codes:  sudo arx service install"))
+                                        "one that hands the gate the secrets of the codes:  {cmd}", cmd=guard_fix()))
     if (st.get("loaded") or not lsm) and not st.get("totp_wait") and accounts.exist() and not st.get("accounts"):
         # puesta de verdad, pero el gate aún no tiene las CUENTAS (no los secretos): sin ellas, ninguna abre una ventana
         return InForceButNoWindowYet(tr("  window with an account: not yet: Arx's gate does not have the accounts: "
