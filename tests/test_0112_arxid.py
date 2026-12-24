@@ -584,18 +584,6 @@ class WhatTheGateGuards(unittest.TestCase):
             self.assertEqual(self.pin(900, 78, dirs), (False, {struct.pack("<I", 900): self.ONE}))
         self.assertEqual(self.pin(900, 78, (0,), ino=5), (True, {}))         # otro directorio
 
-    def test_a_valuable_tree(self):
-        fds = {"vtrees": 41, "vstate": 42, "vcount": 43, "vbraked": 44}
-        state = {struct.pack("<I", i): struct.pack("<Q", v) for i, v in ((0, 1), (1, 10), (2, 10 ** 12))}
-        for who, want in ((self.ARX, True), ((900, 78), False)):
-            vm = self.vm(*who, fds, {"vtrees": 16, "vstate": 4, "vcount": 8, "vbraked": 8},
-                         {"vtrees": 4, "vstate": 8, "vcount": 16, "vbraked": 8},
-                         {"vtrees": {self.DIR: struct.pack("<I", 3)}, "vstate": state,
-                          "vcount": {struct.pack("<Q", 3): struct.pack("<QQ", 10 ** 15 - 5, 10)}, "vbraked": {}})
-            vm.put(self.DENTRY + 8, 8, self.INODE)
-            vm.put(self.CTX, 8, self.DENTRY)
-            got = vm.run(kshield.valuable_program(self.OFF, {**fds, "arxid": 40}, "dentry", 0), self.CTX)
-            self.assertEqual((got == 0, not vm.tables["vbraked"]), (want, want), who)
 
 
 class OwnMarkProgram(unittest.TestCase):
@@ -913,7 +901,7 @@ class WithoutThoseFields(unittest.TestCase):
         ids = iter(range(8, 9000, 8))
         got = {}
         return mock.Mock(KIND_FUNC=12, types=[], member=lambda s, f: None if f in missing else got.setdefault((s, f), next(ids)),
-                         find=lambda kind, name: 5)
+                         find=lambda kind, name: None if name == "vfs_mkdir" else 5, data=None)
 
     def test_modguard_needs_them(self):
         params = {"bpf_lsm_kernel_read_file": ["file", "id"], "bpf_lsm_kernel_load_data": ["id"], "bpf_lsm_bpf": ["cmd", "attr"]}

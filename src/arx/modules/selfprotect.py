@@ -245,6 +245,7 @@ GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pid
 # el permiso de quitar Arx. Se gasta en el primer uso de estos; lo que la orden escribe después (`wrote`) se acepta
 # mientras el pase viva.
 USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect-modules",),
+        "tree_accept": ("protect-tree-accept",),
         "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "photo": ("protect-revert",),
         "reopen": ("account-reopen",),
         "trust": ("protect-trust",), "limits": ("protect-limits",)}
@@ -5449,21 +5450,257 @@ class Keeper:
         from arx.modules import kshield
         try:
             v = kshield.valuable_settings(config.load_config())
-            kc.set_valuable(v["trees"], v["budget"], v["window_s"])
+            now = time.time()
+            accept = set(self.__dict__.get("_vt_accept") or ())   # lo que una cuenta aceptó con su orden
+            learner = self._vlearner()
+            keys = kc.valuable_tree_keys() if hasattr(kc, "valuable_tree_keys") else {}
+            budgets, actors = learner.plan(v["trees"], v.get("budgets") or {}, v["budget"], keys)
+            self._vt_cfg = (list(v["trees"]), dict(v.get("budgets") or {}), int(v["budget"]), int(v["window_s"]))
+            kc.set_valuable(v["trees"], v["budget"], v["window_s"], accept=accept, budgets=budgets,
+                            actor_budgets=actors, names=v.get("names") or {}, roots=learner.state.get("roots") or {})
+            released = kc.valuable_released() if hasattr(kc, "valuable_released") else []
+            self._vt_released_last = [tree for tree, _key in released]
+            for tree, key in released:
+                self._event("valuable_tree_released", tree=tree, key=key,
+                            account=(self.__dict__.get("_vt_accept_by") or {}).get(tree))
+            self._vt_accept = set()
+            told = self.__dict__.setdefault("_vt_lost_told", set())
+            for tree, key in (kc.valuable_unresolved() if hasattr(kc, "valuable_unresolved") else []):
+                if ("unresolved", tree, key) not in told:   # de btrfs sin su subvolumen: no se carga, se dice
+                    told.add(("unresolved", tree, key))
+                    self._event("valuable_tree_unresolved", tree=tree, key=key)
+            blind = sorted(kc.valuable_btrfs_blind()) if hasattr(kc, "valuable_btrfs_blind") else []
+            if blind and ("blind", tuple(blind)) not in told:
+                told.add(("blind", tuple(blind)))
+                self._event("valuable_btrfs_blind", trees=blind)
+            if hasattr(kc, "valuable_set_cgdeep"):   # cuenta el servicio o el pod, no el slice que los agrupa
+                kc.valuable_set_cgdeep(kshield.deep_levels())
+            if hasattr(kc, "valuable_tree_keys"):
+                learner.set_roots(kc.valuable_tree_keys())
+            if hasattr(kc, "valuable_set_self"):   # el gate: el único que reanuda antes de tiempo lo detenido
+                kc.valuable_set_self(os.getpid(), kshield.start_ticks(os.getpid()) or 0)
+            self._vt_resume_load()
+            self._vlearn_seal(learner, now)
+            vb = getattr(kc, "valuable", None)
+            for tree, key in (getattr(vb, "lost", None) or {}).items():   # la ruta ya no lleva a su carpeta: se dice
+                if (tree, key) not in told:
+                    told.add((tree, key))
+                    with self.lock:
+                        self.events.append({"at": now, "action": "valuable_tree_moved", "tree": tree,
+                                            "key": key.hex() if isinstance(key, bytes) else str(key)})
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_sync", _err)
             pass
 
+    def _vlearner(self):
+        """El aprendiz de los presupuestos de los árboles valiosos, cargado una vez: lo más prudente del fichero y del
+        registro encadenado (un fichero reescrito o restaurado se dice)."""
+        from arx.modules import vbudget
+        learner = self.__dict__.get("_vlearn")
+        if learner is None:
+            learner, verdict = vbudget.load(vbudget.last_logged())
+            self._vlearn, self._vlearn_at, self._vlearn_sealed = learner, time.monotonic(), 0.0
+            if verdict in ("forged", "rolled_back", "key_lost"):
+                self._event("self_state_tampered", file=vbudget.STATE, what=[verdict], by=None)
+        return learner
+
+    def _vlearn_seal(self, learner, now: float) -> None:
+        """Guarda y sella lo aprendido: ya si cambió lo que decide, y como mucho cada SEAL_EVERY_S mientras aprende."""
+        from arx.modules import vbudget
+        mono = time.monotonic()
+        if not learner.dirty or (not learner.decisive and mono - self.__dict__.get("_vlearn_sealed", 0.0)
+                                 < vbudget.SEAL_EVERY_S):
+            return
+        try:
+            rec = vbudget.save(learner)
+        except Exception as _err:  # noqa: BLE001 - sin guardar ahora, se vuelve a intentar en la siguiente
+            vitals.swallowed("selfprotect.Keeper._vlearn_seal", _err)
+            return
+        self._vlearn_sealed = mono
+        self._event("valuable_budget_sealed", **rec)
+
+    def _valuable_learn(self, kc) -> None:
+        """Cada LEARN_READ_S, si algún árbol aprende: las ventanas acabadas, al aprendiz."""
+        cfg = self.__dict__.get("_vt_cfg")
+        learner = self.__dict__.get("_vlearn")
+        mono = time.monotonic()
+        if cfg is None or learner is None or mono - self.__dict__.get("_vlearn_read", 0.0) < LEARN_READ_S:
+            return
+        trees, explicit, floor, window_s = cfg
+        dt = mono - self.__dict__.get("_vlearn_read", mono)
+        self._vlearn_read = mono
+        if not any((learner.state["trees"].get(t) or {}).get("phase") == "learning"
+                   for t in trees if t not in explicit):
+            return
+        done = kc.valuable_windows_done() if hasattr(kc, "valuable_windows_done") else {}
+        evs = learner.observe(done, dt, trees, explicit, floor, int(window_s) * 1_000_000_000)
+        now = time.time()
+        for e in evs:
+            if e.get("uid") is not None:
+                e["user"] = _user(e["uid"])
+            self._event(e.pop("action"), **e)
+        if any(e.get("budgets") is not None for e in evs):
+            self._valuable_sync(kc)   # lo fijado, al núcleo ya
+        self._vlearn_seal(learner, now)
+
+    def _vt_resume_load(self) -> None:
+        """Una vez por gate: lo que dejó detenido un gate anterior de este arranque, para reanudarlo a su hora."""
+        if self.__dict__.get("_vt_resume") is not None:
+            return
+        from arx.modules import vbudget
+        d = config.read_json(config.state_dir() / STOPPED_STATE, {}) or {}
+        items = d.get("items") if isinstance(d, dict) and d.get("boot") == vbudget._now_boot() else []
+        self._vt_resume = {}
+        for it in items or []:
+            try:
+                pid, birth, until = (int(x) for x in it)
+            except (TypeError, ValueError):
+                continue
+            self._vt_resume[(pid, birth)] = until
+
+    def _vt_resume_add(self, pid: int, birth: int, until: int) -> None:
+        self._vt_resume_load()
+        if self._vt_resume.get((pid, birth)) != until:
+            self._vt_resume[(pid, birth)] = until
+            self._vt_resume_save()
+
+    def _vt_resume_save(self) -> None:
+        from arx.modules import vbudget
+        config.write_json(config.state_dir() / STOPPED_STATE,
+                          {"boot": vbudget._now_boot(),
+                           "items": [[p, b_, u] for (p, b_), u in sorted(self._vt_resume.items())]})
+
+    def _vt_resume_due(self, now_ns: int | None = None) -> None:
+        """SIGCONT (pidfd, con su nacimiento) a lo detenido cuya ventana acabó; lo que ya no está, se olvida."""
+        from arx.modules import kshield
+        self._vt_resume_load()
+        now_ns = time.monotonic_ns() if now_ns is None else now_ns
+        due = [(k, u) for k, u in self._vt_resume.items() if u <= now_ns]
+        if not due:
+            return
+        for (pid, birth), _u in due:
+            if kshield.resume_stopped(pid, birth):
+                self._event("valuable_resumed", pid=pid)
+            self._vt_resume.pop((pid, birth), None)
+        self._vt_resume_save()
+
+    def _valuable_window_closed(self, kc, closed: list[dict]) -> None:
+        """Lo que tocó cada sesión con su ventana abierta, al cerrarse: un aviso informativo por árbol."""
+        for w in closed:
+            try:
+                used = kc.valuable_window_used(w["loginuid"], w["ses"]) if hasattr(kc, "valuable_window_used") else {}
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.Keeper._valuable_window_closed", _err)
+                continue
+            for tree, n in sorted(used.items()):
+                if n > 0:
+                    self._event("valuable_window_used", tree=tree, n=int(n), account=w.get("account"),
+                                loginuid=w.get("loginuid"), since=w.get("since"))
+
     def _valuable_tick(self, kc) -> None:
         try:
+            self._valuable_learn(kc)
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
+        try:
             got = kc.valuable_attempts()
+            dirs = kc.valuable_dir_attempts() if hasattr(kc, "valuable_dir_attempts") else []
+            stops = kc.valuable_stops() if hasattr(kc, "valuable_stops") else []
+            self._valuable_windows(kc)
         except Exception as _err:  # noqa: BLE001
             vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
             return
-        if got:
+        for st in stops:   # lo detenido se reanuda al acabar su ventana (lo matado o negado, no)
+            if st.get("sig") == 19 and st.get("birth") and st.get("until"):
+                self._vt_resume_add(int(st["pid"]), int(st["birth"]), int(st["until"]))
+        try:
+            self._vt_resume_due()
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._valuable_tick", _err)
+        if got or dirs or stops:
             with self.lock:
                 self.events += [{"at": time.time(), "action": "valuable_brake", **a, "user": _user(a["uid"])}
                                 for a in got]
+                self.events += [self._valuable_dir_event(a) for a in dirs]
+                self.events += [{"at": time.time(), "action": "valuable_stopped", **a, "user": _user(a["uid"]),
+                                 **({"started": _started(a["birth"])} if a.get("birth") else {})} for a in stops]
+
+    def _valuable_dir_event(self, a: dict, now: float | None = None) -> dict:
+        """Lo apuntado en vdir, para el aviso: la persona (la cuenta de Arx de una ventana suya, o quien entró), y si al
+        negarlo tenía una ventana abierta en otra sesión («elsewhere») o ya cerrada («closed»). Pasado el tope de
+        avisos por cuenta, árbol y hora, «capped»."""
+        from arx.modules import kshield
+        now = time.time() if now is None else now
+        ev = {"at": now, "action": "valuable_dir", **a, "user": _user(a["uid"])}
+        lu = a.get("loginuid")
+        mine = [w for w in list(getattr(self, "windows", []) or []) if lu is not None and w.get("loginuid") == lu]
+        open_ = [w for w in mine if float(w.get("until") or 0) > now]
+        if open_ or mine:
+            w = max(open_ or mine, key=lambda x: float(x.get("since") or 0))
+            ev["person"] = w.get("account") or _user(lu)
+            if a.get("refused"):
+                ev["window"], ev["window_since"] = ("elsewhere" if open_ else "closed"), int(float(w.get("since") or 0))
+        elif lu is not None:
+            ev["person"] = _user(lu)
+        if a.get("refused"):   # el tope: avisos distintos por cuenta, persona, árbol y hora
+            told = self.__dict__.setdefault("_vdir_told", {})
+            hour = int(now) // 3600
+            for old in [x for x in told if x[3] < hour - 1]:
+                told.pop(old, None)
+            seen = told.setdefault((a["uid"], lu, a.get("tree"), hour), set())
+            alert = (ev.get("window"), ev.get("window_since"))
+            if alert not in seen and len(seen) >= kshield.VT_DIR_ALERTS_MAX:
+                ev["capped"] = True
+            else:
+                seen.add(alert)
+        return ev
+
+    def _valuable_windows(self, kc=None) -> None:
+        """Las ventanas abiertas con una cuenta (su sesión: loginuid y sesión de auditoría), al freno de los árboles
+        valiosos: desde esa sesión un directorio puede salir de un árbol (cuenta uno y se avisa)."""
+        kc = kc if kc is not None else getattr(self, "kc", None)
+        if kc is None or not hasattr(kc, "set_valuable_windows"):
+            return
+        now = time.time()
+        for w in list(self.windows):   # la sesión que la abrió ya acabó: lo que quede de ella no la hereda
+            if float(w.get("until") or 0) > now and not _session_alive(w):
+                self._window_session_ended(w, now)
+        mw = self.__dict__.get("mod_window")
+        if mw and self.mod_unlocked_until > now and not _session_alive(mw):   # la de módulos, igual
+            self.mod_unlocked_until = now
+            self.mod_window = self._mod_unlocked_by = None
+            self._sync_modules()
+        open_ = [w for w in list(self.windows) if w.get("loginuid") is not None and w.get("ses") is not None
+                 and float(w.get("until") or 0) > now]
+        kc.set_valuable_windows([(w["loginuid"], w["ses"], float(w["until"])) for w in open_])
+        was = self.__dict__.get("_vt_open", {})
+        cur = {(w["loginuid"], w["ses"]): w for w in open_}
+        self._vt_open = cur
+        closed = [w for k, w in was.items() if k not in cur]
+        if closed:
+            self._valuable_window_closed(kc, closed)
+
+    def _window_session_ended(self, w: dict, now: float) -> None:
+        """La sesión que abrió una ventana de cuenta acabó: la ventana acaba con ella, para el freno, para opwrites (su
+        reloj desde el arranque) y, si es la abierta ahora, para todo el gate."""
+        from arx.modules import opwrites
+        current = abs(float(w.get("until") or 0) - float(self.unlocked_until or 0)) < 1e-6 and self.unlocked_until > now
+        w["until"] = now
+        if isinstance(w.get("b_until"), (int, float)):
+            w["b_until"] = min(w["b_until"], opwrites.boot_now())
+        if not current:
+            return
+        self.unlocked_until = now
+        if (hook := getattr(self, "on_window", None)) is not None:
+            try:
+                hook()
+            except Exception as _err:  # noqa: BLE001 - se cierra igual
+                vitals.swallowed("selfprotect.Keeper._window_session_ended", _err)
+        if getattr(self, "sg", None) is not None:
+            self.sg.unlock(0)
+        with self.lock:
+            self.events.append({"at": now, "action": "self_lock", "peer": None, "until": now,
+                                "account": w.get("account"), "why": "session"})
 
     def _classify_root(self, kc) -> None:
         """Revisión de L1 (punto 5b): una vez por armado sin continuidad, el root que ya corría y no se explica."""
@@ -6492,6 +6729,8 @@ class Keeper:
             reply = self._permit_check(str(req.get("what") or ""), req.get("to"), pid)
         elif op == "trust" and has_accounts:
             reply = self._trust(req, pid)
+        elif op == "tree_accept" and has_accounts:
+            reply = self._tree_accept(req, pid)
         elif op == "secrets_state":
             return {"totp_wait": self.totp_wait, "why": self.totp_wait_why, "started": self.started,
                     "accounts": _accounts_print(self.accts),
@@ -8554,6 +8793,32 @@ class Keeper:
         self._event("self_gate_trusted", account=g["account"])
         return {"ok": True}
 
+    def _tree_accept(self, req: dict, pid) -> dict:
+        """`arx protect tree-accept <árbol>`: una cuenta con «configure» (su clave, y su firma si tiene llave) acepta la
+        carpeta que la ruta de un árbol valioso da ahora; la de antes deja de protegerse (y se avisa)."""
+        from arx import accounts
+        from arx.modules import kshield
+        asked = str(req.get("tree") or "")[:4096]
+        g = self._grant(req.get("grant"), pid, use="tree_accept")
+        if not g or not g["full"] or g["perm"] != "configure" or g["op"] != accounts._slug(f"protect tree-accept {asked}"):
+            self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
+                        account=(g or {}).get("account"), channel="local", why="grant", perm="configure")
+            return {"ok": False, "why": "grant"}
+        v = kshield.valuable_settings(config.load_config())   # la ruta como se escriba: la del árbol configurado
+        norm = os.path.normpath(asked) if asked.startswith("/") else None
+        real = next((r for r, name in (v.get("names") or {}).items() if norm in (os.path.normpath(name), r)), None)
+        if norm is None or real is None or real not in v["trees"]:
+            return {"ok": False, "why": "not_tree"}
+        name = (v.get("names") or {}).get(real, real)
+        self.__dict__.setdefault("_vt_accept", set()).add(name)
+        self.__dict__.setdefault("_vt_accept_by", {})[real] = g["account"]
+        self._vt_released_last = []
+        if getattr(self, "kc", None) is not None:
+            self._valuable_sync(self.kc)
+        if real not in (self.__dict__.get("_vt_released_last") or []):
+            return {"ok": False, "why": "nothing", "tree": name}
+        return {"ok": True, "tree": name}
+
     def _vouchers(self) -> dict:
         """{cuenta: huellas de sus credenciales} de las cuentas en uso que gobiernan las cuentas (superadmin y admins:
         las que pueden responder del gate). El guardián las recuerda mientras se fía del gate (verificación final N2)."""
@@ -8858,6 +9123,10 @@ class Keeper:
                 minutes = 10
             self.mod_unlocked_until = time.time() + 60 * minutes
             self._mod_unlocked_by = name           # rev-gatepin15: quién la abrió (_revoke_with)
+            ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None)
+            # la de módulos, por la sesión que la abrió (como las de cuenta): acaba con ella
+            self.mod_window = {"account": name, "loginuid": ident[0], "ses": ident[1],
+                               **_session_anchor(pid, ident[1])} if ident else None
             self._sync_modules()
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
@@ -8901,6 +9170,7 @@ class Keeper:
             minutes = 10
         self.mod_unlocked_until = time.time() + 60 * minutes
         self._mod_unlocked_by = None             # rev-gatepin16 (N1): por palabra, de ninguna cuenta
+        self.mod_window = None   # con la palabra no hay sesión de cuenta que la cierre
         self._sync_modules()
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
@@ -8924,7 +9194,12 @@ class Keeper:
             # revisión global (B101-6): también por el reloj desde el arranque (b_*), que no salta con la hora
             self.windows = (self.windows + [{"account": account, "loginuid": ident[0], "ses": ident[1], "since": now,
                                              "until": until, "b_since": nb,
-                                             "b_until": nb + max(0.0, until - now)}])[-WINDOWS_KEPT:]
+                                             "b_until": nb + max(0.0, until - now),
+                                             **_session_anchor(pid, ident[1])}])[-WINDOWS_KEPT:]
+        try:
+            self._valuable_windows()
+        except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
+            vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
         if (hook := getattr(self, "on_window", None)) is not None:
             try:
                 hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
@@ -9058,11 +9333,22 @@ def close_together(work: list, clock=None, timeout: float = 10.0) -> None:
         t.join(max(0.0, end - time.monotonic()))
 
 
+def _started(birth_ns) -> float | None:
+    """La hora en que empezó un proceso, de su nacimiento (ns desde el arranque, con lo suspendido)."""
+    try:
+        return time.time() - (time.clock_gettime(time.CLOCK_BOOTTIME) - int(birth_ns) / 1e9)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
 def _user(uid) -> str | None:
     import pwd
     try:
+        if uid is not None and int(uid) & 0x80000000 and int(uid) != 0xFFFFFFFF:   # (kshield.WHO_KTHREAD)
+            from arx.modules import kshield
+            return kshield.account_label(uid)
         return pwd.getpwuid(int(uid)).pw_name if uid is not None else None
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         return None
 
 
@@ -9146,6 +9432,98 @@ def _peer_pid(c: socket.socket) -> int | None:
 
 
 WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
+LEARN_READ_S = 10.0        # cada cuánto se leen las ventanas acabadas de los árboles que aprenden
+STOPPED_STATE = "valuable-stopped.json"   # lo que el freno detuvo y el gate reanuda al acabar su ventana
+LOGIND_SESSIONS = "/run/systemd/sessions"
+
+
+ELEVATORS = ("sudo", "sudo-rs", "su", "doas", "run0", "pkexec")   # lo que abre una sesión de terminal para su orden
+
+
+def _session_anchor(pid, ses) -> dict:
+    """Lo que dice si la sesión de una ventana sigue: quien encabeza la sesión de terminal de quien la pidió (pid y su
+    arranque), sin contar la que sudo abre para su orden: el shell de esa terminal (en tmux, el de su panel), de esa
+    misma sesión de auditoría. Sin él, su sesión de logind (la que lleva AUDIT=ses). {} si no se sabe."""
+    cur = pid
+    for _ in range(16):
+        sid = _sid(cur) if isinstance(cur, int) and cur > 1 else None
+        if not sid or sid <= 1 or _audit_ses(sid) != ses:
+            break
+        if (_comm(sid) or "") not in ELEVATORS:
+            start = _start_time(sid)
+            if start is not None:
+                return {"anchor": [sid, start]}
+            break
+        cur = _ppid(sid)
+    try:
+        for name in sorted(os.listdir(LOGIND_SESSIONS)):
+            fields = _kv_file(os.path.join(LOGIND_SESSIONS, name))
+            if fields.get("AUDIT") == str(ses):
+                return {"logind": name}
+    except OSError:
+        pass
+    return {}
+
+
+def _session_alive(w: dict) -> bool:
+    """¿Sigue la sesión que abrió la ventana? Con quien la encabeza, mientras ese proceso viva (aunque su sesión de
+    logind se esté cerrando: tmux); sin él, mientras su sesión de logind no se cierre. Sin nada con que saberlo (una
+    ventana de antes), sí."""
+    a = w.get("anchor")
+    if isinstance(a, list) and len(a) == 2 and isinstance(a[0], int):
+        return _start_time(a[0]) == a[1]
+    if w.get("logind"):
+        fields = _kv_file(os.path.join(LOGIND_SESSIONS, str(w["logind"])))
+        return bool(fields) and fields.get("STATE") not in ("closing",)
+    return True
+
+
+def _kv_file(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return {k: v for k, _, v in (line.rstrip("\n").partition("=") for line in f) if k}
+    except OSError:
+        return {}
+
+
+def _audit_ses(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/sessionid", encoding="ascii", newline="\n") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _stat_fields(pid: int) -> list[str] | None:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+
+
+def _ppid(pid: int) -> int | None:
+    st = _stat_fields(pid)
+    try:
+        return int(st[1]) if st else None
+    except (ValueError, IndexError):
+        return None
+
+
+def _sid(pid: int) -> int | None:
+    st = _stat_fields(pid)
+    try:
+        return int(st[3]) if st else None
+    except (ValueError, IndexError):
+        return None
+
+
+def _start_time(pid: int | None) -> int | None:
+    st = _stat_fields(pid) if isinstance(pid, int) else None
+    try:
+        return int(st[19]) if st else None
+    except (ValueError, IndexError):
+        return None
 
 
 def _peer_pidfd(c: socket.socket, pid) -> int | None:
@@ -11940,6 +12318,9 @@ def register(sub) -> None:
     pu = s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
+    ta = s.add_parser("tree-accept", help=tr("take the folder a valuable tree's path leads to now, and stop protecting "
+                                             "the one from before (an account with configure)"))
+    ta.add_argument("tree")
     s.add_parser("adopt", help=tr("make yours what was changed by hand in Arx's files (an account with configure)"))
     s.add_parser("revert", help=tr("put back what Arx's gate holds in the files that were changed by hand (an account "
                                    "with configure)"))
@@ -12156,6 +12537,27 @@ def modules_cmd(cfg: dict, args) -> int:
     config.save_config(cfg)
     print(tr("✓ {k}: {v}.", k=key, v=val) + (tr(" «Only signed» stays on until the next boot.") if act == "signed" and
                                           modguard.sig_enforced() else ""))
+    return 0
+
+
+def tree_accept_cmd(tree: str) -> int:
+    """`arx protect tree-accept <árbol>`: el árbol toma la carpeta a la que lleva su ruta ahora."""
+    from arx import accounts
+    creds = accounts.authorize_creds("configure", f"protect tree-accept {tree}")
+    if creds is None:
+        return 1
+    r = ask_gate({"op": "tree_accept", "tree": tree, **creds.gate}) or {}
+    if r.get("why") == "not_tree":
+        print(tr("{tree} is not a valuable tree of the configuration (kernel.valuable): nothing changed.", tree=tree))
+        return 1
+    if r.get("why") == "nothing":
+        print(tr("{tree} protects only the folder its path leads to: there was nothing to accept.", tree=tree))
+        return 1
+    if not r.get("ok"):
+        print(tr("The gate did not take it ({why}): nothing changed.", why=r.get("why") or "?"))
+        return 1
+    print(tr("✓ {tree} now protects the folder its path leads to; the one from before is no longer protected (it is "
+             "reported).", tree=tree))
     return 0
 
 
@@ -12550,6 +12952,8 @@ def run(args) -> int:
         return revert_cmd()
     if cmd == "trust":
         return trust_cmd()
+    if cmd == "tree-accept":
+        return tree_accept_cmd(args.tree)
     if cmd == "lock":
         r = ask_gate({"op": "lock"})
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
