@@ -523,7 +523,16 @@ class BpfLoads(unittest.TestCase):
         mg.maps.set_accounts({0: 1}, {lu})
         mg.set(True, modguard.user_slice_id(), 0)
         self.assertFalse(load())
-        self.assertEqual(mg.loads()[0]["decision"], "denied")
+        from arx.modules import kshield
+        self.assertTrue(mg.off["who"], "el verificador no aceptó leer quién hace la carga")
+        raw, = (v for k, v in b.map_items(mg.loads_fd, 8, modguard.LOADS_VALUE).items() if k[:4] == struct.pack("<I", os.getpid()))
+        self.assertEqual(raw[modguard.L_EXE:modguard.L_EXE + 24], kshield.exe_key_of(sys.executable))
+        with open("/proc/self/cgroup", encoding="ascii", newline="\n") as f:
+            own = f.read().split("::", 1)[1].strip().lstrip("/")
+        self.assertEqual(struct.unpack_from("<QQ", raw, modguard.L_PPID), (os.getppid(), b.cgroup_id(own)))
+        rec = mg.loads()[0]
+        self.assertEqual(rec["decision"], "denied")
+        self.assertNotIn("manager", rec)
         slices = kguard.Accounts(judge=lambda uid: None).slices()
         mg.maps.set_accounts({0: 1, lu: slices.get(lu, 1)}, set())
         self.assertTrue(load())

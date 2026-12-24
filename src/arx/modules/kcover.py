@@ -62,7 +62,7 @@ OBSERVE_DAYS = 14
 OBSERVE_DAYS_ALL_USERNS = 30
 _PROC_MOUNT_RE = re.compile(r"^/proc/\d+(?:/|$)")
 _CRON_RE = re.compile(r"(?:^|/)(?:cron|crond|anacron|atd)\.service(?:/|$)")
-_SERVICE_RE = re.compile(r"(?:^|/)system\.slice/(?:[^/]+\.slice/)?[^/]+\.service(?:/|$)")
+_SERVICE_RE = re.compile(r"(?:^|/)(?:system|arx)\.slice/(?:[^/]+\.slice/)?[^/]+\.service(?:/|$)")
 _CRON_EXES = ("cron", "crond", "anacron", "atd")
 _INTERP_RE = re.compile(r"^(?:sh|dash|bash|zsh|ksh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node)$")
 
@@ -267,6 +267,8 @@ def shield_report(st: dict) -> dict:
         # dentro de un contenedor con su espacio de pids) también se dice
         for part, why in sorted((st.get("lineage_partial") or {}).items()):
             missing[f"lineage.{part}"] = str(why)
+    for part, why in sorted((st.get("kernel_reads") or {}).items()):   # quién hizo una carga, quién abrió lo guardado
+        missing[str(part)] = str(why)
     full = {k: int(v) for k, v in (st.get("lineage_counters") or {}).items() if isinstance(v, int) and v > 0}
     # revisión de L1 (punto 5d): un runc dentro de un contenedor que no es el de su imagen no se exime: se dice
     for r in st.get("inner_runtimes") or []:

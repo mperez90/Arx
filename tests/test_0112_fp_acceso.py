@@ -23,13 +23,14 @@ from test_0112_gaterelay import ByteVM  # noqa: E402
 
 NAMES = ("ids", "procs", "denied", "state", "loads", "seq", "asked", "marked", "nonadmins", "admins", "sessions", "slices")
 FD = {n: 20 + i for i, n in enumerate(NAMES)}
-KEYS = {"ids": 8, "procs": 4, "denied": 4, "state": 4, "loads": 8, "seq": 4, "asked": 8, "marked": 4, "nonadmins": 4,
+KEYS = {"ids": 8, "procs": 16, "denied": 4, "state": 4, "loads": 8, "seq": 4, "asked": 8, "marked": 4, "nonadmins": 4,
         "admins": 4, "sessions": 8, "slices": 4}
 VALUES = {"loads": modguard.LOADS_VALUE}
-OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 64}
+OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 64, "group_leader": 72, "start": 16}
 MAPS = {n: FD[n] for n in ("marked", "nonadmins", "admins", "sessions", "slices")}
 ADMIN, BOB = 1000, 1001
-CTX, ATTR, TASK = 0x1000, 0x2000, 0x3000
+CTX, ATTR, TASK, LEADER = 0x1000, 0x2000, 0x3000, 0x4000
+TICKS = 4321             # cuándo empezó el líder del proceso que corre
 CGROUP_SKB, KPROBE = 8, 2
 
 
@@ -40,7 +41,10 @@ class Machine(ByteVM):
     def __init__(self, tables, pid, loginuid, cgroup=77):
         super().__init__(FD, tables, KEYS, pid)
         self.cgroup = cgroup
+        self.found = []                          # lo que se encontró en un mapa, que se cambia en su sitio
         self.put(TASK + OFF["loginuid"], 4, loginuid)
+        self.put(TASK + OFF["group_leader"], 8, LEADER)
+        self.put(LEADER + OFF["start"], 8, TICKS * bpflsm.NSEC_PER_TICK)
 
     def run(self, code, ctx):
         r = [0] * 11
@@ -65,6 +69,8 @@ class Machine(ByteVM):
                 r[dst] &= imm & self.M64
             elif op == 0x77:
                 r[dst] >>= imm
+            elif op == 0x37:
+                r[dst] //= imm
             elif op in (0x79, 0x61):
                 r[dst] = self.get(r[src] + off, 8 if op == 0x79 else 4)
             elif op in (0x7B, 0x63):
@@ -78,8 +84,8 @@ class Machine(ByteVM):
                 pc += 1
             elif op in (0x15, 0x55):
                 pc += off if (r[dst] == (imm & self.M64)) == (op == 0x15) else 0
-            elif op == 0x1D:
-                pc += off if r[dst] == r[src] else 0
+            elif op in (0x1D, 0x5D):
+                pc += off if (r[dst] == r[src]) == (op == 0x1D) else 0
             elif op == 0x2D:
                 pc += off if r[dst] > r[src] else 0
             elif op == 0x05:
@@ -88,6 +94,8 @@ class Machine(ByteVM):
                 r[0] = self.helper(imm, r)
                 r[1:6] = [0xDEAD] * 5            # el núcleo no conserva r1-r5
             elif op == 0x95:
+                for name, key, at, size in self.found:
+                    self.tables[name][key] = bytes(self.mem.get(at + i, 0) for i in range(size))
                 v = r[0] - (1 << 64) if r[0] >= 1 << 63 else r[0]
                 return {0: "allow", -bpflsm.EPERM: "deny"}[v]
             else:
@@ -106,7 +114,14 @@ class Machine(ByteVM):
             key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS[name]))
             self.tables.setdefault(name, {})[key] = bytes(self.mem.get(r[3] + i, 0) for i in range(VALUES.get(name, 8)))
             return 0
-        return super().helper(n, r)
+        got = super().helper(n, r)
+        if n == bpflsm.HELPER_MAP_LOOKUP and got:
+            name = self._name(r[1])
+            key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS[name]))
+            size = len(self.tables[name][key])
+            self.found.append((name, key, got, size))
+            self.heap = max(self.heap, got + size)
+        return got
 
 
 def u32(x):
@@ -151,7 +166,7 @@ class GrantedLoads(unittest.TestCase):
             self.assertEqual((fd, ks, vs), (FD["loads"], KEYS["loads"], modguard.LOADS_VALUE))
             return dict(store)
         with mock.patch.object(modguard.b, "map_items", items), \
-                mock.patch.object(modguard.b, "map_delete", lambda fd, k: store.pop(k)):
+                mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: store.pop(k)):
             return mg.loads()
 
     def test_a_request_leaves_nothing_until_the_kernel_grants_it(self):
@@ -161,7 +176,7 @@ class GrantedLoads(unittest.TestCase):
                 self.assertEqual(self.records(), [])
 
     def test_the_objects_of_arx_are_still_its_own(self):
-        self.tables.update(ids={struct.pack("<II", modguard.OBJ_MAP, 7): u32(1)}, procs={u32(500): u32(1)})
+        self.tables.update(ids={struct.pack("<II", modguard.OBJ_MAP, 7): u32(1)}, procs={bpflsm.ident_key(500, TICKS): u32(1)})
         for asks in (False, True):
             self.tables.pop("denied", None)
             code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"],
@@ -674,6 +689,8 @@ class WhoAskedForAUnit(unittest.TestCase):
                           ("run-p800-i42.service", None), ("run-p802-i41.service", None)):
             with self.subTest(unit=unit):
                 self.assertEqual((kexec.requester_of(unit, 100.5) or {}).get("pid"), pid)
+        self.note("run0", "-u", "bob", "id", pid=801, ino=None)              # el número se repite: el último que lo tuvo
+        self.assertEqual(kexec.requester_of("run-p801-i7", None)["run0"], "bob")
         self.note("systemd-run", "--unit=run-p800-i41", "id", pid=803)       # quien la nombró a mano es quien la pidió
         self.assertEqual(kexec.requester_of("run-p800-i41.service", None)["pid"], 803)
 

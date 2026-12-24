@@ -15,6 +15,10 @@ step() { echo; echo "══ $1 ══"; }
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1"; FAILED=1; }
 v() { limactl shell "$VM" sudo "$@"; }
+# testigo: la VM contesta y el registro de incidentes está y se lee: «no lo dice» solo vale así
+not_in_incidents() { v test -r /var/lib/arx/incidents.jsonl || return 1; ! v grep -q -- "$1" /var/lib/arx/incidents.jsonl; }
+# testigo: nft lista el conjunto (si no, «no está» no dice nada)
+not_in_set() { local s; s=$(v nft list set inet arx "$1") || return 1; ! grep -q -- "$2" <<<"$s"; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
 incident() { local out; out=$(v cat /var/lib/arx/incidents.jsonl 2>/dev/null); grep -q "$1" <<<"$out"; }
@@ -67,7 +71,8 @@ v bash -c 'arx recon >/dev/null; arx learn >/dev/null; arx learn >/dev/null; arx
 v python3 -c "import json; p = '/etc/arx/config.json'; c = json.load(open(p)); c.update(profile_observe_days=0.003, profile_jitter_days=0); json.dump(c, open(p, 'w'))"
 v arx service install --enforce >/dev/null 2>&1
 check "Arx en guardia con --enforce" v systemctl is-active -q arx
-files_on() { local out; out=$(v journalctl -u arx --no-pager -n 200); grep -q "sensitive files: full" <<<"$out"; }
+# lo de esta invocación de arx, no lo que dijo otra anterior
+files_on() { local out; out=$(v sh -c 'journalctl --no-pager _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value arx)'); grep -q "sensitive files: full" <<<"$out"; }
 check "cobertura fanotify completa de los ficheros sensibles" wait_for 20 files_on
 learned() { v python3 -c "import json, sys; s = json.load(open('/var/lib/arx/profiles.json'))['subjects']
 sys.exit(0 if '/etc/ssl/private/acme-lab.key' in s.get('system.slice/acme-read.service', {}).get('reads', []) else 1)"; }
@@ -81,7 +86,7 @@ flag lib pkg
 check "precondición: la librería de paquete está cargada" wait_for 30 mapped lib libbz2
 sleep 70
 check "una librería nueva de un paquete no avisa" no_incident "acme-lib.service loaded"
-check "ni lo confina" sh -c "! limactl shell $VM sudo nft list set inet arx confined2 | grep -q acme-lib"
+check "ni lo confina" not_in_set confined2 acme-lib
 v sh -c 'cp "$(readlink -f $(ls /usr/lib/*/libz.so.1 /lib/*/libz.so.1 2>/dev/null | head -1))" /dev/shm/evil.so'
 flag lib evil
 check "precondición: /dev/shm/evil.so está cargada" wait_for 30 mapped lib /dev/shm/evil.so
@@ -95,7 +100,7 @@ flag read shadow
 check "acme-read abre /etc/shadow: se avisa" wait_for 60 incident "acme-read.service opened /etc/shadow"
 check "y el servicio se queda sin salida" wait_for 30 confined acme-read.service
 check "pero sigue en pie" v systemctl is-active -q acme-read
-check "la sesión del usuario que leyó shadow no cuenta" sh -c "! limactl shell $VM sudo grep -q 'session.*opened /etc/shadow' /var/lib/arx/incidents.jsonl"
+check "la sesión del usuario que leyó shadow no cuenta" not_in_incidents 'session.*opened /etc/shadow'
 
 step "SUID fuera del sistema de ficheros raíz (B49)"
 # Un ext4 propio, montado sin nosuid: un SUID ahí da privilegios y antes el barrido (find / -xdev) no lo miraba.
@@ -120,10 +125,8 @@ v systemd-run --quiet --wait --uid=nobody --unit=acme-deny sh -c 'cat /etc/shado
 check "un servicio como nobody que intenta leer /etc/shadow: se avisa" \
   wait_for 75 incident "nobody tried to open /etc/shadow and the kernel denied it (/usr/bin/cat"
 SESSION_USER=$(limactl shell "$VM" id -un | tr -d '[:space:]')
-check "el intento desde una sesión de login no cuenta" \
-  sh -c "! limactl shell $VM sudo grep -q '$SESSION_USER tried to open /etc/shadow' /var/lib/arx/incidents.jsonl"
-check "una lectura permitida no se cuenta como denegada" \
-  sh -c "! limactl shell $VM sudo grep -q 'root tried to open' /var/lib/arx/incidents.jsonl"
+check "el intento desde una sesión de login no cuenta" not_in_incidents "$SESSION_USER tried to open /etc/shadow"
+check "una lectura permitida no se cuenta como denegada" not_in_incidents 'root tried to open'
 
 step "auditd: un fichero de identidad y un señuelo llegan por el lector propio del log (B72)"
 # `ausearch --checkpoint` no entregaba los eventos nuevos en auditd 4.0: estas dos claves no llegaban nunca.

@@ -58,6 +58,7 @@ class FakeProc:
 def _reset():
     weblog._reads.clear()
     weblog._foreign.clear()
+    weblog._unattributed.clear()
     weblog._pending.clear()
     weblog._state.update(mode="on", fd=-1, marked={LOG: 1.0}, dirs={"/var/log/nginx": {"since": 1.0}}, told={},
                          inproc=(0.0, False, []), verdicts={}, mains={})

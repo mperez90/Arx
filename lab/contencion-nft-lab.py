@@ -9,6 +9,17 @@ import time
 HOST, NSIP = "10.200.0.1", "10.200.0.2"
 HOST6, NSIP6 = "fd00:200::1", "fd00:200::2"
 NS2IP, NS3IP = "10.202.0.2", "10.201.0.2"
+CUT = 3   # la red cortó la conexión (sin respuesta en el plazo, o un rechazo): lo que se comprueba, y solo eso
+
+
+def _connect(addr) -> int:
+    """0 si conecta; CUT si la red no la deja (se agota el plazo o la rechaza). Cualquier otro error sale como
+    traceback (código 1): un «no conecta» que no viene de la red no da por cortada la conexión."""
+    try:
+        socket.create_connection(addr, timeout=3).close()
+    except (socket.timeout, ConnectionRefusedError, ConnectionResetError):
+        return CUT
+    return 0
 
 
 def echo_tcp(addr, fam=socket.AF_INET):
@@ -65,9 +76,8 @@ def main(what: str) -> int:
         from arx.modules import response as r
         res = r._nft_put("scan_block4", NSIP, 60)
         return res.returncode
-    if what == "new-tcp":                     # una conexión nueva: sale 0 si conecta
-        socket.create_connection((HOST, 9100), timeout=3)
-        return 0
+    if what == "new-tcp":                     # una conexión nueva: sale 0 si conecta; CUT si la red la corta
+        return _connect((HOST, 9100))
     if what == "host-to-ns":                  # lo que inicia el host: su respuesta tiene que llegar
         s = socket.create_connection((NSIP, 9200), timeout=3)
         s.sendall(b"hola")
@@ -140,9 +150,8 @@ def main(what: str) -> int:
             if src == NSIP and data[20] == 0 and data[24:26] == b"\x12\x34":
                 return 0
         return 1
-    if what == "fwd-new":                     # desde el «atacante», a través del host: sale 0 si conecta
-        socket.create_connection((NS2IP, 9500), timeout=3)
-        return 0
+    if what == "fwd-new":                     # desde el «atacante», a través del host: 0 si conecta, CUT si se corta
+        return _connect((NS2IP, 9500))
     if what == "fwd-reply":                   # desde detrás del host hacia el «atacante»: su respuesta cruza
         s = socket.create_connection((NSIP, 9502), timeout=3)
         s.sendall(b"hola")
@@ -154,8 +163,7 @@ def main(what: str) -> int:
             rc |= r._nft_put("scan_block6", sys.argv[2], 60).returncode
         return rc
     if what == "new-tcp6":
-        socket.create_connection((HOST6, 9101), timeout=3)
-        return 0
+        return _connect((HOST6, 9101))
     if what == "host-to-ns6":
         s = socket.create_connection((NSIP6, 9201), timeout=3)
         s.sendall(b"hola")

@@ -26,7 +26,7 @@ from arx.modules import bpflsm as b
 # el gancho y el parámetro que se usa de él, por orden de preferencia (un núcleo tiene uno u otro)
 HOOKS = (("bpf_lsm_bpf_prog_load", "attr"), ("bpf_lsm_bpf_prog_alloc_security", "aux"))
 MAX_ASKED = 4096
-ASKED_KEY, ASKED_VALUE = 8, 8        # pid y tgid → tipo | instrucciones << 32
+ASKED_KEY, ASKED_VALUE = 8, 8        # pid y tgid → tipo | instrucciones << 32 | 1 << 63 si es una pregunta
 KEY_AT, VALUE_AT = -24, -32          # en la pila, fuera de lo de modguard._load_branch y kguard.classify
 
 
@@ -50,24 +50,37 @@ def _attr_what() -> list:
 def ask_branch(off: dict, grant: dict) -> list:
     """La rama de BPF_PROG_LOAD en el gancho `bpf` (r6 = ctx) cuando decide el otro: apunta qué pide este hilo, si el
     otro no lo recibe, y deja pasar. Vacía si no hace falta."""
+    from arx.modules import modguard as m
     if not grant["asks"] or grant.get("asked_fd") is None:
         return []
+    arg = off["arg"]["attr"]
+    form = [b.stx_dw(10, 4, m.LV + 40), b.st_dw(10, m.LV + m.L_FORM, 0), b.st_dw(10, m.LV + m.L_KINDS, 0),
+            *m._question(off, arg),
+            b.ldx_dw(4, 10, m.LV + 40), b.ldx_dw(1, 10, m.LV + m.L_FORM), b.lsh_imm(1, 63), b.or_reg(4, 1)] \
+        if off.get("who") else []
     return ["load",
-            b.ldx_dw(3, 6, 8 * off["arg"]["attr"]), ("jeq_imm", 3, 0, "allow"),
-            *_attr_what(), b.stx_dw(10, 4, VALUE_AT),
+            b.ldx_dw(3, 6, 8 * arg), ("jeq_imm", 3, 0, "allow"),
+            *_attr_what(), *form, b.stx_dw(10, 4, VALUE_AT),
             b.call(b.HELPER_PID_TGID), b.stx_dw(10, 0, KEY_AT),
             b.ld_map_fd(1, grant["asked_fd"]), b.mov_reg(2, 10), b.add_imm(2, KEY_AT),
             b.mov_reg(3, 10), b.add_imm(3, VALUE_AT), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
             ("ja", "allow")]
 
 
-def _asked_what(asked_fd: int | None) -> list:
-    """En r4, lo que este hilo dejó apuntado en el gancho `bpf`; 0 si no está."""
+def _asked_what(off: dict, asked_fd: int | None) -> list:
+    """En r4, lo que este hilo dejó apuntado en el gancho `bpf`; 0 si no está. Si era una pregunta, queda dicho en el
+    registro como lo deja modguard._question."""
+    from arx.modules import modguard as m
     if asked_fd is None:
         return [b.mov_imm(4, 0)]
+    form = [b.mov_reg(1, 4), b.rsh_imm(1, 63), ("jeq_imm", 1, 0, "asked"),
+            b.lsh_imm(4, 1), b.rsh_imm(4, 1), b.st_dw(10, m.LV + m.L_FORM, 1),
+            b.mov_reg(1, 4), b.and_imm(1, 63), b.mov_imm(2, 1), b.lsh_reg(2, 1), b.stx_dw(10, 2, m.LV + m.L_KINDS)] \
+        if off.get("who") else []
     return [b.call(b.HELPER_PID_TGID), b.stx_dw(10, 0, KEY_AT),
             b.ld_map_fd(1, asked_fd), b.mov_reg(2, 10), b.add_imm(2, KEY_AT), b.call(b.HELPER_MAP_LOOKUP),
             b.mov_imm(4, 0), ("jeq_imm", 0, 0, "asked"), b.ldx_dw(4, 0, 0),
+            *form,
             "asked"]
 
 
@@ -75,12 +88,12 @@ def program(off: dict, grant: dict, state_fd: int, maps: dict, loads_fd: int, se
     """El programa del gancho: apunta la carga y niega la de la sesión de quien no administra."""
     from arx.modules import modguard
     if grant["asks"]:
-        what = _asked_what(grant.get("asked_fd"))
+        what = _asked_what(off, grant.get("asked_fd"))
     else:
         what = [b.ldx_dw(3, 6, 8 * grant["arg"]), b.mov_imm(4, 0), ("jeq_imm", 3, 0, "asked"), *_attr_what(), "asked"]
     return b.assemble([
         b.mov_reg(6, 1),
-        *modguard._load_branch(off, state_fd, maps, loads_fd, seq_fd, what=what),
+        *modguard._load_branch(off, state_fd, maps, loads_fd, seq_fd, what=what, arg=None if grant["asks"] else grant["arg"]),
         "deny",
         b.mov_imm(0, -b.EPERM),
         b.exit_(),

@@ -55,7 +55,8 @@ vb 'set -e
   nft add table inet sproxy
   nft add chain inet sproxy out "{ type filter hook output priority 0; }"
   nft add rule inet sproxy out meta skuid != tinyproxy tcp dport "{ 80, 443 }" drop'
-check "sin proxy, apt no llega a los espejos" vb "cd /tmp && ! timeout 20 apt-get -q -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false download hello >/dev/null 2>&1"
+# testigo: apt lo intentó y no llegó: se le agotó el plazo (124) o dice que no pudo
+check "sin proxy, apt no llega a los espejos" vb "cd /tmp || exit 1; out=\$(timeout 20 apt-get -q -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false download hello 2>&1); rc=\$?; [ \$rc = 124 ] || { [ \$rc != 0 ] && grep -qiE 'could not|unable|failed|timed out|temporary failure' <<<\"\$out\"; }"
 vb "rm -rf /tmp/dl && mkdir -p /tmp/dl && chmod 777 /tmp/dl"
 arxpy '
 from arx import runcmd
@@ -100,8 +101,10 @@ print([n for n, w, e in doctor.outside_tools()])' > /tmp/sp-out.out 2>&1
 cat /tmp/sp-out.out | sed "s/^/    /"
 vb "env -i ARX_LANG=es PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin arx doctor > /tmp/sp-doctor.txt 2>&1; true"
 check "doctor nombra el zfs de /usr/local/sbin (no hay uno del sistema)" vb "grep -q 'zfs está en /usr/local/sbin/zfs' /tmp/sp-doctor.txt"
-check "el sshd de fuera no cuenta: el del sistema está" vb "! grep -q 'sshd está en /usr/local' /tmp/sp-doctor.txt"
-check "ningún programa falso de /usr/local/sbin se ejecutó" vb "test ! -e /tmp/sp-ran"
+# testigo: la salida de doctor está y nombra el zfs de fuera (la de arriba)
+check "el sshd de fuera no cuenta: el del sistema está" vb "grep -q 'zfs está en' /tmp/sp-doctor.txt && ! grep -q 'sshd está en /usr/local' /tmp/sp-doctor.txt"
+# testigo: doctor corrió (su salida no está vacía)
+check "ningún programa falso de /usr/local/sbin se ejecutó" vb "test -s /tmp/sp-doctor.txt && test ! -e /tmp/sp-ran"
 vb "grep -E 'zfs está|sshd está' /tmp/sp-doctor.txt | head -3 | sed 's/^/    /'; rm -f /usr/local/sbin/sshd /usr/local/sbin/zfs"
 
 step "resultado"

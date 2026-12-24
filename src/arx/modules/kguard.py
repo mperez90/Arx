@@ -149,7 +149,8 @@ def offsets(btf: b.BTF) -> dict:
     m = btf.member
     out: dict = {"hooks": {}, "arg": {},
                  "loginuid": m("task_struct", "loginuid"), "tgid": m("task_struct", "tgid"),
-                 "group_leader": m("task_struct", "group_leader"), "start_boottime": m("task_struct", "start_boottime"),
+                 "group_leader": m("task_struct", "group_leader"), 
+                 "start_boottime": m("task_struct", "start_boottime") or m("task_struct", "real_start_time"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
                  "cred_fsuid": m("cred", "fsuid"), "cred_gid": m("cred", "gid"), "cred_egid": m("cred", "egid"),
@@ -711,7 +712,7 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
         if len(parts) < 5 or ":" not in parts[2]:
             continue
         mp = parts[4].replace("\\040", " ")
-        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) > best:
+        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) >= best:   # (el de encima, el último)
             try:
                 ma, mi = (int(x) for x in parts[2].split(":"))
             except ValueError:
@@ -1340,6 +1341,13 @@ class KernelCover:
             self.why["pin_guard"] = tr("the pinned lineage is not guarded on this kernel (it needs the shield maps "
                                        "and the inode and bpf_map hooks)")
             return
+        if not sh.has_arx(os.getpid()):
+            # la guarda niega a quien no sea Arx: hasta que el gate está comprobado como tal, no se pone (retry_pin_guard)
+            self.pin_waits = True
+            self.why["pin_guard"] = tr("waiting until the gate is verified as Arx's own process")
+            return
+        self.pin_waits = False
+        self.why.pop("pin_guard", None)
         try:
             self.pindir_fd = self._map(16, 8, 4, b"arx_ks_pindir")
             self.pinids_fd = self._map(4, 8, 64, b"arx_ks_pinids")
@@ -1353,7 +1361,7 @@ class KernelCover:
             if isinstance(mid, int) and mid:
                 b.map_update(self.pinids_fd, struct.pack("<I", mid), struct.pack("<Q", 1))
         fds = {"pindir": self.pindir_fd, "pinids": self.pinids_fd, "pindeny": self.pindeny_fd,
-               "arxcg": sh.fds_dict()["arxcg"]}
+               "arxid": sh.fds_dict()["arxid"]}
         self.pin_seen: dict[int, int] = {}
         for name, (func, dirs) in _ks.PIN_GUARD.items():
             tid = (self.off.get("func_ids") or {}).get(func)
@@ -1368,7 +1376,15 @@ class KernelCover:
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
 
-    def set_valuable(self, trees, budget: int, window_s: int) -> dict:
+    def retry_pin_guard(self) -> bool:
+        """La guarda de lo clavado, si esperaba a que el gate estuviera comprobado y ya lo está. True si se puso ahora."""
+        if not getattr(self, "pin_waits", False):
+            return False
+        self._load_pin_guard()
+        return not self.pin_waits
+
+    def set_valuable(self, trees, budget: int, window_s: int, accept=False, budgets: dict | None = None,
+                     actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None) -> dict:
         """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
         suelta. {árbol: id}."""
         vb = getattr(self, "valuable", None)
@@ -1382,18 +1398,72 @@ class KernelCover:
                 self.why["valuable"] = tr("its maps could not be created")
                 return {}
             try:
-                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxcg"],
+                vb = self.valuable = _ks.ValuableBrake(self.off, self.shield.fds_dict()["arxid"],
                                                        self.shield.fds_dict().get("exempt"))
             except b.BpfError as e:
                 self.why["valuable"] = str(e)[:200]
                 self.valuable = None
                 return {}
             self.why.update(vb.why)
-        return vb.set(trees, budget, window_s)
+        return vb.set(trees, budget, window_s, accept=accept, budgets=budgets, actor_budgets=actor_budgets, names=names,
+                      roots=roots)
 
     def valuable_attempts(self) -> list[dict]:
         vb = getattr(self, "valuable", None)
         return vb.attempts() if vb is not None else []
+
+    def valuable_windows_done(self) -> dict:
+        vb = getattr(self, "valuable", None)
+        return vb.windows_done() if vb is not None else {"actor": [], "total": [], "now": {}}
+
+    def valuable_window_used(self, loginuid: int, ses: int) -> dict:
+        vb = getattr(self, "valuable", None)
+        return vb.window_used(loginuid, ses) if vb is not None else {}
+
+    def valuable_set_self(self, tgid: int, start_ticks: int) -> None:
+        vb = getattr(self, "valuable", None)
+        if vb is not None and hasattr(vb, "set_self"):
+            vb.set_self(tgid, start_ticks)
+
+    def valuable_released(self) -> list:
+        """[(árbol, clave en hex)] que soltó la última puesta (aceptado con la orden de una cuenta)."""
+        vb = getattr(self, "valuable", None)
+        return [(t, k.hex()) for t, k in (getattr(vb, "released", None) or [])]
+
+    def valuable_tree_keys(self) -> dict:
+        """{nombre del árbol: las claves de las carpetas que el freno protege por él ahora, en hex: (ino, s_dev) y su
+        subvolumen de btrfs (0: no es btrfs), 24 bytes}."""
+        vb = getattr(self, "valuable", None)
+        return {t: sorted(k.hex() for k in keys) for t, keys in (getattr(vb, "roots", None) or {}).items()}
+
+    def valuable_unresolved(self) -> list:
+        """[(árbol, clave en hex)]: carpetas de antes, en btrfs y sin su subvolumen, que la última puesta no cargó."""
+        vb = getattr(self, "valuable", None)
+        return [(t, k.hex()) for t, k in (getattr(vb, "unresolved", None) or [])]
+
+    def valuable_btrfs_blind(self) -> list:
+        """Los árboles en btrfs cuyo subvolumen el freno no distingue (sin el BTF de btrfs)."""
+        vb = getattr(self, "valuable", None)
+        return list(getattr(vb, "btrfs_blind", None) or [])
+
+    def valuable_set_cgdeep(self, levels: dict) -> None:
+        vb = getattr(self, "valuable", None)
+        if vb is not None and hasattr(vb, "set_cgdeep"):
+            vb.set_cgdeep(levels)
+
+    def valuable_stops(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.stops() if vb is not None else []
+
+    def valuable_dir_attempts(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.dir_attempts() if vb is not None else []
+
+    def set_valuable_windows(self, windows) -> None:
+        """Las ventanas de Arx abiertas con una cuenta, para que su sesión pueda sacar un directorio de un árbol."""
+        vb = getattr(self, "valuable", None)
+        if vb is not None:
+            vb.set_windows(windows)
 
     def pin_attempts(self) -> list[dict]:
         """Quién intentó tocar lo clavado del linaje (y el núcleo se lo negó): como los intentos de pedir por su id un
@@ -1526,6 +1596,8 @@ class KernelCover:
                 # (#11), siguen apuntando y el gate siguiente lo retoma sin hueco
                 self.lineage.disarm()
             self.armed = False
+        if getattr(self, "shield", None) is not None and hasattr(self.shield, "release"):
+            self.shield.release()   # otro hilo del gate puede estar poniendo al día su mapa de identidad
         mine = set(self.fds)
         b.close_fds(self.fds, links=[x[2] for x in getattr(self, "links", []) if x[2] in mine])
         self.fds = []
@@ -1793,6 +1865,7 @@ def act(ev: dict, *_ignored) -> dict:
 
 
 def _arx(pid: int) -> bool:
+    """¿Es de Arx, o puede serlo (una unidad en duda)? Solo para no pararlo: quien esté en duda se avisa igual."""
     try:
         from arx.modules import selfprotect
         return pid in selfprotect.arx_procs()
