@@ -1089,6 +1089,56 @@ class TheKeysOfArx(_Server):
         self.assertEqual([x["path"] for x in secretreads.summary()], ["/usr/bin/restic", "/usr/bin/restic"])
 
 
+class TheKeysArxSignsWith(_Server):
+    """Las llaves con las que firma Arx (gatesign) van como sus otras llaves: el aviso dice cuál, y una copia de seguridad
+    firmada es alta y con su línea."""
+
+    def setUp(self):
+        super().setUp()
+        self.ino = {}
+        for name in ("gate-totp.json", "tpm-auth.key", "node.key", "witness.key"):
+            open(config.state_dir() / name, "w").close()
+            self.ino[name] = os.stat(config.state_dir() / name).st_ino
+
+    def on(self, name, exe="/usr/bin/restic", **k):
+        return self.said({**self.ev(exe, codes=False), "target": self.ino.get(name, 1), **k})
+
+    def test_a_signed_tool_is_high_and_told_what_to_exclude(self):
+        f = self.on("node.key")
+        self.assertEqual((f["sev"], f["kind"], "set" in f), ("high", "self_secrets_read", False))
+        self.assertIn("/node.key", f["detail"])
+        for name in self.ino:
+            self.assertIn(f"/{name}", f["why"])
+        self.assertNotIn("arx accept", f["why"])
+
+    def test_anyone_else_is_critical_one_for_each_key(self):
+        got = [self.on(name, "/usr/bin/cat") for name in ("node.key", "witness.key", "tpm-auth.key")]
+        self.assertEqual([f["sev"] for f in got], ["crit"] * 3)
+        self.assertIn("llave de firma de Arx node.key", got[0]["detail"])
+        self.assertIn("llave de firma de Arx witness.key", got[1]["detail"])
+        self.assertIn("TPM", got[2]["detail"])
+        self.assertIn("firma Arx", got[0]["why"])
+        self.assertEqual(len({f["fp_key"] for f in got}), 3)
+        self.assertNotIn("códigos", got[0]["detail"] + got[0]["why"])
+
+    def test_the_gate_says_which_when_it_was_written_again(self):
+        f = self.on("ya-no-esta", "/usr/bin/cat", file="logchain.key")
+        self.assertIn("llave de firma de Arx logchain.key", f["detail"])
+        f = self.on("ya-no-esta", "/usr/bin/cat", file="otra-cosa")
+        self.assertIn("una de las llaves con las que firma Arx", f["detail"])
+        self.assertNotIn("otra-cosa", str(f))
+        f = self.on("ya-no-esta", file=None)
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("una llave de Arx", f["detail"])
+
+    def test_from_a_gate_that_does_not_say_the_class(self):
+        e = self.ev("/usr/bin/cat")
+        del e["codes"]
+        self.assertIn("node.key", self.said({**e, "target": self.ino["node.key"]})["detail"])
+        self.assertIn("códigos", self.said({**e, "target": self.ino["gate-totp.json"]})["detail"])
+        self.assertIn("códigos", self.said({**e, "target": 1})["detail"])
+
+
 class AcceptingIt(_Server):
     def test_accept_forgets_the_reminders_of_that_program_only(self):
         from arx.modules import response
@@ -1131,6 +1181,54 @@ class TheExclusionLines(unittest.TestCase):
         self.assertEqual(x("aide", self.F[:1]), r"!/var/lib/arx/gate-totp\.json$   (aide.conf)")
         self.assertIn("exclude_patterns", x("borgmatic", self.F))
         self.assertEqual(x("kopia", self.F).count(" && "), 1)
+
+    def test_a_name_others_use_goes_with_its_directory(self):
+        x, f = secretreads.exclusion, ["/var/lib/arx/node.key"]
+        self.assertEqual(x("tar", f), "--exclude=arx/node.key")
+        self.assertEqual(x("rclone", f), "--exclude arx/node.key")
+        self.assertEqual(x("zip", f), "-x '*/arx/node.key'")
+        self.assertEqual(x("7z", f), "'-xr!ar?/node.key'")
+        self.assertEqual(x("kopia", f), "kopia policy set --global --add-ignore '**/arx/node.key'")
+        self.assertTrue(x("rsnapshot", f).startswith("exclude\tarx/node.key"))
+        self.assertEqual(x("restic", f), "--exclude /var/lib/arx/node.key")
+        self.assertEqual(x("tar", ["/var/lib/arx/gate-totp.json.locked-arx-sec-7"]),
+                         "--exclude=gate-totp.json.locked-arx-sec-7")
+
+    def test_the_tools_here_skip_those_and_nothing_else(self):
+        """Con las herramientas que haya en esta máquina: se saltan los de Arx, y el node.key de otro programa entra."""
+        import shlex
+        import shutil
+        import subprocess
+        arx = ["gate-totp.json", "tpm-auth.key", "node.key", "logchain.key"]
+        kept = {"arx/baseline.json", "otro/node.key", "otro/logchain.key"}
+        ran = 0
+        for tool in ("rsync", "tar", "zip", "7z", "7zz", "rclone"):
+            if not shutil.which(tool):
+                continue
+            with tempfile.TemporaryDirectory() as d:
+                lib, out = os.path.join(d, "var", "lib"), os.path.join(d, "out")
+                for f in [f"arx/{n}" for n in arx] + sorted(kept):
+                    os.makedirs(os.path.dirname(os.path.join(lib, f)), exist_ok=True)
+                    with open(os.path.join(lib, f), "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write("x\n")
+                skip = shlex.split(secretreads.exclusion(tool, [f"/var/lib/arx/{n}" for n in arx]))
+                made = os.path.join(d, "copia." + {"zip": "zip"}.get(tool, "tar"))
+                run = {"rsync": [["rsync", "-a", *skip, lib + "/", out]],
+                       "rclone": [["rclone", "copy", *skip, lib, out]],
+                       "tar": [["tar", "-cf", made, *skip, "-C", d, "var"]],
+                       "zip": [["zip", "-qr", made, "var", *skip]]}.get(tool) or [[tool, "a", "-ttar", made, *skip, "var"]]
+                for cmd in run:
+                    subprocess.run(cmd, cwd=d, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=60, env={**os.environ, "COPYFILE_DISABLE": "1"})
+                if tool not in ("rsync", "rclone"):
+                    os.makedirs(out)
+                    shutil.unpack_archive(made, out)
+                    out = os.path.join(out, "var", "lib")
+                got = {os.path.relpath(os.path.join(r, n), out) for r, _d, ns in os.walk(out) for n in ns}
+                self.assertEqual(got, kept, tool)
+                ran += 1
+        if not ran:
+            self.skipTest("ninguna de esas herramientas")
 
     def test_the_files_when_it_is_not_known(self):
         self.assertEqual(secretreads.exclusion(None, self.F), ", ".join(self.F))

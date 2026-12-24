@@ -34,21 +34,23 @@ class Extension(unittest.TestCase):
     """1 · la contención nunca se extiende a un programa compartido ni a lo del propio Arx."""
 
     def setUp(self):
-        self.sigs = []
+        self.sigs, self.blocks = [], []
         for p in (mock.patch.object(response, "_is_linux_root", lambda: True),
                   mock.patch.object(response, "_pids_for_exe", lambda exe, births=None: [101, 102, 103]),
                   mock.patch.object(response, "_signal", lambda pid, sig, **k: self.sigs.append(pid) or True),
                   mock.patch.object(response, "_is_own_process", lambda pid: pid == 103),
                   mock.patch.object(response, "_save_blocks", lambda b: None),
-                  mock.patch.object(response, "_load_blocks", lambda: []),
+                  mock.patch.object(response, "_load_blocks", lambda: self.blocks),
                   mock.patch.object(response, "record", lambda e: None)):
             p.start()
             self.addCleanup(p.stop)
         system_binaries(self)   # 0.1.2, 03-H1: «compartido» = puesto por root en el sistema, como aquí
 
     def extend(self, exe, **revert):
-        return response._extend_containment({"fp": "x", "revert": {"tool": "sigstop", "exe": exe, "pids": [101],
-                                                                    **revert}})
+        # el bloqueo que se extiende está en el registro (0.1.2 · apunte: lo nuevo se suma a él tal como está)
+        blk = {"fp": "x", "revert": {"tool": "sigstop", "exe": exe, "pids": [101], **revert}}
+        self.blocks[:] = [blk]
+        return response._extend_containment(blk)
 
     def test_shared_programs_are_never_extended(self):
         for exe in ("/usr/bin/bash", "/bin/sh", "/usr/bin/python3.12", "/usr/sbin/sshd", "/usr/sbin/auditd",

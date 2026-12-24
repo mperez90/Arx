@@ -104,13 +104,13 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx canaries echo` shows whether the echo works. A nightly backup that reads the canary key alerts: exclude
     `canary.keys` from it, or mark the backup program with `sudo arx canaries known-reader <program>`.
 13. **Backups and antivirus**: the accounts' code secrets move from `/etc/arx/secrets.json` to
-    `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsnapshot,
-    clamscan, AIDE…) raises a high alert the first time, with the exact line that excludes that file from it: exclude
-    it, or accept the program with `arx accept` (until then, one reminder a week). A program of no package is critical
-    once, and again only if it changes. For `rsync`, `tar`, `cp` and the like, what counts is the script that runs them;
-    bare, they are critical each day. Backups do not need the file; after restoring on another server, the accounts
-    enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
-    `arx/secrets.json`.
+    `/var/lib/arx/gate-totp.json`, which only the gate opens, like the keys Arx signs with. A tool that walks
+    `/var/lib` (restic, borg, rsnapshot, clamscan, AIDE…) raises a high alert the first time, with the exact line that
+    excludes those files from it: exclude them (or, for the codes, accept the program with `arx accept`; until then,
+    one reminder a week). A program of no package is critical once, and again only if it changes. For `rsync`, `tar`,
+    `cp` and the like, what counts is the script that runs them; bare, they are critical each day. Backups do not need
+    those files; after restoring on another server, the accounts enroll their code again. If `/etc` is kept in a
+    repository (etckeeper), exclude `arx/secrets.json`.
 14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
     of the log seal's key only when all its witnesses announce they know it, so a server updated first keeps working
     and switches on its own later; `arx witness add` warns if you pair an older witness.
@@ -414,7 +414,7 @@ every Arx.
 - **Severity**: from a secret scanner or from anywhere else, critical, unless you mark that source as yours with
   `arx canaries trust <AS|CIDR>` (no wider than a /16, or a /32 in IPv6); from this server itself, low right after a
   local read of that bait, high otherwise; a DNS lookup only, high. One alert per episode. If the address has a
-  connection open to your server, the alert says so and suggests `arx block`; Arx never blocks it on its own.
+  connection open to your server, the alert says so and suggests `arx block <ip>` (new: the alert's **Block the source** button, from the terminal); Arx never blocks it on its own.
 - **Arx tells you when the echo cannot work**: a stale channel, a missing or replaced key, a key kept on disk on a
   machine with a TPM, a flooded relay after a bait's first three uses (those always arrive), or a read of the key by
   anything but Arx: high the first time a program does it, then medium once per episode (a nightly backup is not a
@@ -536,9 +536,14 @@ every Arx.
   (a few files a minute) are caught too. System files turned into random bytes, zeros or emptied are frozen, and a
   short format signature (DER, lzma, TZif…) no longer disguises one. Git objects, LUKS keys and credentials are not
   counted.
-- **Valuable folders (optional).** `kernel.valuable` brakes, in the kernel, whoever deletes, renames or truncates more
-  than a budget of files per minute in the folders you name (only files with data not written in the last 10 minutes;
-  a verified package manager does not count), and takes btrfs or ZFS snapshots every hour and when it brakes.
+- **Valuable folders (optional).** `kernel.valuable` brakes, in the kernel, whoever deletes, renames, truncates or
+  writes more than a budget of files per minute in the folders you name (only files with data not created
+  in the last 10 minutes, also when a rename replaces them; a verified package manager does not count); past the
+  budget, whoever writes through a shared memory mapping is stopped until resumed. It keeps their subfolders, hard
+  links, the folder itself and the folders above it in place unless the session opened a window with an Arx account
+  (new folders move freely), through the kernel's NFS server the account each client presents counts on its own, each
+  new folder learns its own budget from a week of use (or takes the one you set), a session with an Arx account window is not braked, and it takes btrfs or ZFS snapshots
+  every hour and when it brakes.
 - **Hidden in plain sight.** A mount over `/proc/<pid>` is critical; a new `hidepid=` is high; `touch -r/-d/-t` from a
   service, cron or a session that does not administer is medium. Each BPF program load is recorded at once; programs the
   kernel opens by id but its own list skips are critical; non-packaged programs using io_uring are reported. Every hour,

@@ -24,6 +24,7 @@ servicio) este backend no se activa: no puede casar rutas en el núcleo.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import struct
@@ -46,14 +47,15 @@ BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN = 5, 17
 BPF_MAP_TYPE_HASH = 1
 BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
-BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY = 26, 24
+BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT = 26, 24, 25
 BPF_LSM_MAC = 27
 BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
+HELPER_MAP_DELETE = 3
 HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 HELPER_CURRENT_TASK_BTF = 158
-UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
+UNIT_LEVELS = (2, 3)      # system.slice/x.service, arx.slice/arx.service (nivel 2) o system.slice/y.slice/x.service (3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
@@ -78,7 +80,12 @@ class BTF:
               12: lambda v: 0, 13: lambda v: 8 * v, 14: lambda v: 4, 15: lambda v: 12 * v, 16: lambda v: 0,
               17: lambda v: 4, 18: lambda v: 0, 19: lambda v: 12 * v}
 
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, str_base: int = 0, type_base: int = 0, base_strs: bytes | None = None):
+        """`str_base` y `type_base`: en el BTF de un módulo (dividido), dónde acaban los nombres y los tipos del núcleo
+        (los suyos siguen a esos). `base_strs`: los nombres del núcleo, que el módulo reutiliza (un miembro «root» o
+        «vfs_inode» lleva el nombre que ya estaba en vmlinux)."""
+        self.str_base, self.type_base = int(str_base), max(0, int(type_base) - 1)
+        self.base_strs = base_strs
         if len(data) < 24:
             raise ValueError("not BTF")
         magic, _ver, _flags, hdr_len, type_off, type_len, str_off, str_len = struct.unpack_from("<HBBIIIII", data, 0)
@@ -100,8 +107,16 @@ class BTF:
         self._by_name: dict[tuple[int, str], int] = {}
 
     def name(self, off: int) -> str:
-        end = self.strs.find(b"\0", off)
-        return self.strs[off:end if end >= 0 else None].decode("ascii", "replace")
+        strs = self.strs
+        if self.str_base:
+            if off < self.str_base:
+                if self.base_strs is None:
+                    return ""
+                strs = self.base_strs    # un nombre que ya tenía el núcleo
+            else:
+                off -= self.str_base
+        end = strs.find(b"\0", off)
+        return strs[off:end if end >= 0 else None].decode("ascii", "replace")
 
     def find(self, kind: int, name: str) -> int | None:
         if not self._by_name:
@@ -140,6 +155,8 @@ class BTF:
 
     def _resolve(self, tid: int) -> int | None:
         for _ in range(10):
+            if self.type_base:
+                tid = tid - self.type_base if tid > self.type_base else 0   # un tipo del núcleo: no se recorre
             if tid <= 0 or tid >= len(self.types):
                 return None
             _n, kind, _v, size_type, _a, _f = self.types[tid]
@@ -785,7 +802,7 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # Lab B4 en Debian 13: `systemctl kill -s KILL arx` pasaba. systemd intenta el proceso principal (negado) y después
 # escribe en `cgroup.kill` de la unidad: ese SIGKILL lo manda el núcleo y no pasa por task_kill. Lo mismo congelar con
 # `cgroup.freeze`. El tercer programa (file_open) niega abrir para escribir esos dos ficheros de los cgroups de Arx (y de
-# system.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
+# su slice, arx.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
 # arrancar la unidad (negarlo podía dejar a Arx sin volver tras un fallo) y sacar a Arx de su cgroup se escribe en el
 # del destino.
 CGROUP2_MAGIC = 0x63677270
@@ -794,9 +811,10 @@ FMODE_WRITE = 0x2
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
 # diferencia de kill y freeze (acciones), los topes son atributos que systemd escribe al crear el cgroup de la unidad
 # (antes de que el gate los anote) y vuelve a aplicar a una unidad en marcha (set-property, daemon-reload). Los de las
-# unidades de Arx (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado o con el
-# guardián colgado, como lo demás de Arx; cualquier otro, no. Los de los cgroups de encima (system.slice…,
-# ROLE_SLICE_LIMITS): pid 1 siempre (el administrador los cambia por systemd); el guardián y el gate, también. Con la
+# unidades de Arx y de su slice (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado
+# o con el guardián colgado, como lo demás de Arx; cualquier otro, no. Los de un cgroup de encima que no es de Arx
+# (system.slice, mientras una unidad instalada antes aún corre ahí; ROLE_SLICE_LIMITS): pid 1 siempre (el
+# administrador los cambia por systemd); el guardián y el gate, también. Con la
 # autoprotección puesta, el guardián quita los drop-ins ajenos (selfprotect.keep_units) y el guardián y el gate escriben
 # sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
@@ -992,7 +1010,7 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de los cgroups de encima (system.slice…)
+            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de un cgroup de encima que no es de Arx
             ("jne_imm", 3, 0, "allow"),
             # el gate, colgado (lleva GATE_STALE_NS sin decir que sigue vivo): su WatchdogSec lo mata y lo vuelve a
             # arrancar
@@ -1078,9 +1096,11 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 # el gate parado: el siguiente lo lee y avisa.
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
-             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock"}
+             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock",
+             "ioctl32": "bpf_lsm_file_ioctl_compat"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
-SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock")
+SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock",
+             "l_ioctl32")
 # revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
@@ -1088,14 +1108,15 @@ SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
 # Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
 # y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
-# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try). Un gate que adopta uno de
-# esquema menor pone sus programas encima (upgrade_programs)
-SET_SCHEMA = 4
+# (sec_rename_program); 4 = la clave de `tries` lleva también la clase del intento (_note_try); 5 = también
+# file_ioctl_compat (los ioctl de 32 bits), con la regla de file_ioctl. Un gate que adopta uno de esquema menor pone sus
+# programas encima (upgrade_programs)
+SET_SCHEMA = 5
 GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
-SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock", "ioctl32")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
 #                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
 #                                                     reto y no atiende cuentas)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
@@ -1105,7 +1126,10 @@ NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
-MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 32
+# 0.1.2 (gatesign): «files» guarda el fichero de los secretos (dos mientras se reescribe), tpm-auth.key y las cinco llaves
+# que firman (una más mientras una sustituye a otra): con 8 no quedaba margen. Un conjunto de antes (de este arranque,
+# adoptado en un relevo) conserva el tamaño con que se creó: el tope de cada conjunto es el de su mapa (files_cap)
+MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 32
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -1294,7 +1318,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # 0.1.2 · cgvista (rev-lanzamiento2, M1, pieza 3): montajes sobre el árbol de cgroups de Arx. El gate lee el árbol
 # desde un descriptor de su raíz sin cruzar montajes; además, el núcleo niega a quien no es Arx montar (mount,
 # move_mount) sobre un inodo de `files` (los directorios de las unidades de Arx y sus ficheros de control) o de `mnts`
-# (la raíz de cgroup2 y system.slice, que no van en `files`: ahí crean cgroups docker o kubelet con su driver
+# (la raíz de cgroup2 y arx.slice, que no van en `files`: ahí crean cgroups systemd, docker o kubelet con su driver
 # cgroupfs, y mkdir_program los negaría), con las reglas de pid 1, pero solo desde los espacios de montajes que
 # importan (`mntns`: el de pid 1 y los de las unidades de Arx, que lo reciben por propagación). systemd prepara cada
 # unidad (ProtectControlGroups=, ReadOnlyPaths=…) en un espacio de montajes nuevo, y lo de un contenedor va en el suyo:
@@ -1783,7 +1807,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"),
                 # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
                 ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
-                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
+                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"),
+                ("ioctl32", "l_ioctl32", sec_open_program, b"arx_sec_ioctl32"))
 def old_builds(link: str) -> tuple:
     """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
     los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
@@ -1974,7 +1999,7 @@ class SelfGuard:
             self.cgfiles[i] = role
 
     def protect_mounts(self, inodes: dict[int, int], namespaces) -> None:
-        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, system.slice) y
+        """cgvista (M1): exactamente esos inodos de más sobre los que no se monta (la raíz de cgroup2, arx.slice) y
         esos espacios de montajes (los inodos de /proc/<pid>/ns/mnt) desde los que se mira."""
         if getattr(self, "mnts_fd", None) is None:
             return
@@ -2254,6 +2279,67 @@ def open_episodes(root: str | None = None) -> dict:
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
     return struct.pack("<IIQ", int(tgid), int(role), int(ticks))
+
+
+# ── ¿es Arx quien corre? (rev-deteccion10, 1): por identidad, no por cgroup ──────────────────────────────────────────
+# Estar en el cgroup de una unidad de Arx no hace a nadie Arx (S-N6). La identidad es el proceso: su tgid y el comienzo
+# de su líder en ticks, los del guardián y el gate verificados (selfprotect.arx_identity), nunca sus hijos. Cada
+# programa que la necesita lleva su propio mapa de identidades (clave ident_key, valor u32 a 1) y lo pone al día con
+# sync_ident; en el núcleo, current_ident deja la clave de quien corre y is_ident salta si está.
+IDENT_MAX = 16
+
+
+def ident_key(tgid: int, ticks: int) -> bytes:
+    """Clave de un mapa de identidades: tgid, relleno a 0 y el comienzo del líder en ticks (como /proc/<pid>/stat)."""
+    return struct.pack("<IIQ", int(tgid), 0, int(ticks))
+
+
+def current_ident(off: dict, at: int, task_btf: bool = False) -> list:
+    """Deja en [r10+at, +16) la clave de quien corre (ident_key): su tgid y el comienzo de su group_leader en ticks. Usa
+    r0-r3 y solo esos 16 bytes; si una lectura falla, el comienzo queda en 0 y no casa con nadie.
+
+    Con `task_btf` (bpf_get_current_task_btf, Linux 5.11+), las lecturas son cargas directas: el programa no pide
+    probe_read_kernel y carga igual en un núcleo que se lo niega a todos. Sin él, con probe_read_kernel (vale en todo
+    programa de traza o LSM; el puntero al líder pasa por [at+8])."""
+    out = [call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, at), st_w(10, at + 4, 0)]
+    if task_btf:
+        out += [call(HELPER_CURRENT_TASK_BTF),
+                ldx_dw(1, 0, off["group_leader"]),
+                ldx_dw(1, 1, off["start"])]            # su comienzo, en ns
+    else:
+        out += [call(HELPER_CURRENT_TASK),
+                mov_reg(3, 0), add_imm(3, off["group_leader"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = task->group_leader
+                ldx_dw(3, 10, at + 8), add_imm(3, off["start"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = su comienzo, en ns
+                ldx_dw(1, 10, at + 8)]
+    return [*out, div_imm(1, NSEC_PER_TICK), stx_dw(10, 1, at + 8)]
+
+
+def is_ident(fd: int, at: int, yes: str) -> list:
+    """Salta a `yes` si la clave de [r10+at] (current_ident) está en el mapa de identidades `fd`. Usa r0-r3."""
+    return [ld_map_fd(1, fd), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, yes)]
+
+
+def sync_ident(fd: int, want, have) -> set:
+    """Pone el mapa de identidades `fd` en `want` ({(tgid, ticks)}), sabiendo que tenía `have`. Devuelve lo que tiene
+    ahora: lo que no cupo o no se pudo poner, fuera; lo que no se pudo quitar, dentro."""
+    want = {(int(t), int(s)) for t, s in want}
+    now = set(have)
+    for t, s in now - want:
+        if map_delete(fd, ident_key(t, s)):
+            now.discard((t, s))
+    for t, s in sorted(want - now):
+        if len(now) >= IDENT_MAX:
+            break
+        try:
+            map_update(fd, ident_key(t, s), struct.pack("<I", 1))
+            now.add((t, s))
+        except (BpfError, OSError):
+            continue
+    return now
 
 
 def file_key(kdev: int, ino: int, gen: int = 0) -> bytes:
@@ -2556,6 +2642,10 @@ class SecretGuard:
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
         self.files: set[tuple[int, int]] = set()
+        try:   # cuántos ficheros caben en el «files» de este conjunto (uno de antes puede ser más pequeño)
+            self.files_cap = int(map_info(fds["files"])["max"]) if "files" in fds else MAX_SEC_FILES
+        except Exception:  # noqa: BLE001 - sin poder leerlo (un mapa de prueba), el de esta versión
+            self.files_cap = MAX_SEC_FILES
         self.who: set[tuple[int, int, int]] = set()
         self.seen: dict[int, int] = {}
         self.lost: int | None = 0            # los que no cupieron en `tries` desde la última lectura (drain_tries)
@@ -2655,7 +2745,7 @@ class SecretGuard:
         g = cls(path, fds, {k: int(v) for k, v in ids.items()}, False)
         g.who = {struct.unpack("<IIQ", k) for k in map_items(fds["who"], 16, 4, MAX_WHO)}
         g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0], struct.unpack("<QII", k)[2])
-                   for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
+                   for k in map_items(fds["files"], 16, 4, max(g.files_cap, MAX_SEC_FILES))}
         try:
             val = _elem(BPF_MAP_LOOKUP_ELEM, fds["occupied"], struct.pack("<I", 0), b"\0" * 4)
         except OSError:
@@ -2852,11 +2942,20 @@ class SecretGuard:
             map_update(self.fds["who"], who_key(*e), struct.pack("<I", 1))
         self.who = want
 
-    def set_files(self, files) -> None:
-        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0)."""
+    def _norm(self, files) -> set:
         gen = getattr(self, "schema", SET_SCHEMA) >= GEN_SCHEMA   # G1: los programas viejos solo buscan sin generación
-        want = {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files)[:MAX_SEC_FILES]
-                if f[1]}
+        return {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files) if f[1]}
+
+    def _guard_lock(self):
+        lock = self.__dict__.get("_files_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_files_lock", threading.RLock())
+        return lock
+
+    def _apply(self, want: set) -> None:
+        """El mapa «files», exactamente `want` (ya con lo retenido). Si no cabe, no cambia nada y lanza ENOSPC."""
+        if len(want) > getattr(self, "files_cap", MAX_SEC_FILES):
+            raise OSError(errno.ENOSPC, f"the pinned set keeps at most {self.files_cap} files")
         for d, i, g in want - self.files:          # G2: primero lo nuevo, después se quita lo viejo
             map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
         for d, i, g in self.files - want:
@@ -2865,8 +2964,82 @@ class SecretGuard:
         if self.on_files is not None:
             self.on_files()
 
+    def _held(self) -> dict:
+        """{clave: [dueño, (dispositivo, inodo) de su stat, ya en su ruta]}. Ni el tiempo ni que el fichero se quede sin
+        nombre la sueltan (mientras el gate lo tiene abierto, el conjunto lo guarda): su dueño la suelta si no llegó a su
+        ruta (release_file), o la asienta (settle_file) y la suelta el primer repaso que la ve en su ruta."""
+        return self.__dict__.setdefault("held", {})
+
+    def generation(self) -> int:
+        """Cuántas veces entró algo en «files» (retenido, añadido, asentado) o salió por su dueño: quien calcula su lista
+        por ruta, fuera de este cerrojo, la lee ANTES y se la pasa a set_files."""
+        with self._guard_lock():
+            return int(self.__dict__.get("files_gen", 0))
+
+    def _bump(self) -> None:
+        self.__dict__["files_gen"] = int(self.__dict__.get("files_gen", 0)) + 1
+
+    def set_files(self, files, gen: int | None = None) -> bool:
+        """Esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0), más los que se están
+        escribiendo aparte (hold_file), que siguen hasta que su dueño los suelte o, ya asentados, hasta que esta lista
+        los incluya (vistos en su ruta). `gen`, la de generation() leída antes de calcular la lista: si desde entonces
+        entró o salió algo, la lista puede no verlo y aquí solo se añade (nada sale) y se devuelve False (que se calcule
+        otra vez ya). Si no caben en el conjunto, no cambia nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer
+        sitio a otro. True si quedaron exactamente esos (y lo retenido)."""
+        with self._guard_lock():
+            asked = self._norm(files)
+            held = self._held()
+            if gen is not None and int(gen) != int(self.__dict__.get("files_gen", 0)):
+                self._apply(self.files | asked | set(held))
+                return False
+            self._apply(asked | set(held))
+            for key in [k for k in asked if k in held and held[k][2]]:
+                held.pop(key, None)     # asentado y visto en su ruta: desde ahora lo guarda quien lo pide
+            return True
+
     def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
-        self.set_files(self.files | {(int(kdev), int(ino), int(gen))})
+        """Uno más; lo retenido por otros sigue retenido."""
+        with self._guard_lock():
+            self._apply(self.files | self._norm([(kdev, ino, gen)]))
+            self._bump()
+
+    def hold_file(self, kdev: int, ino: int, gen: int = 0, owner: str = "", ident=None) -> None:
+        """0.1.2 (gatesign): un fichero que se está escribiendo aparte (aún no en su ruta): se guarda ya y ningún
+        set_files lo quita hasta que su dueño lo suelte (keyfiles: settle_file si llegó a su ruta, release_file si no).
+        `ident`: su (dispositivo, inodo) del stat (holds). Las retenciones son de su dueño: las de otro no se tocan."""
+        with self._guard_lock():
+            key = next(iter(self._norm([(kdev, ino, gen)])))
+            self._apply(self.files | {key})
+            self._held()[key] = [owner, tuple(ident) if ident is not None else None, False]
+            self._bump()
+
+    def settle_file(self, kdev: int, ino: int, owner: str = "") -> None:
+        """Lo retenido llegó a su ruta: queda marcado así y sigue retenido hasta que un repaso con la generación de
+        ahora lo vea en su ruta (set_files); uno calculado antes no lo saca. Uno retenido por otro dueño, como está."""
+        with self._guard_lock():
+            held = self._held()
+            for f in [f for f in held if (f[0], f[1]) == (int(kdev), int(ino))]:
+                if held[f][0] == owner:
+                    held[f][2] = True
+            self._bump()
+
+    def release_file(self, kdev: int, ino: int, owner: str = "") -> None:
+        """Fuera del conjunto: uno sustituido o uno que no llegó a su sitio (con su descriptor ya cerrado: keyfiles).
+        Uno retenido por otro dueño se queda."""
+        with self._guard_lock():
+            held = self._held()
+            mine = {f for f in self.files if (f[0], f[1]) == (int(kdev), int(ino))}
+            if any(held.get(f, (owner,))[0] != owner for f in mine):
+                return
+            for f in mine:
+                held.pop(f, None)
+            self._apply(self.files - mine)
+            self._bump()
+
+    def holds(self, dev: int, ino: int) -> bool:
+        """¿Retiene este proceso ese fichero (dispositivo e inodo de su stat)?"""
+        with self._guard_lock():
+            return any(v[1] == (int(dev), int(ino)) for v in self._held().values())
 
     def lists(self, kdev: int, ino: int) -> bool:
         return any((d, i) == (int(kdev), int(ino)) for d, i, _g in self.files)

@@ -81,12 +81,14 @@ _WRAPPERS = frozenset({"sudo", "doas", "su", "runuser", "setpriv", "nice", "ioni
                        "env", "setsid", "nohup", "stdbuf", "chronic", "xargs", "find", "time", "systemd-inhibit",
                        "systemd-cat"})
 # La línea exacta de cada una para saltarse un fichero ({path}, su ruta; {name}, su nombre; {re}, la ruta como expresión
-# regular), y dónde va. Las que casan por el nombre lo hacen a cualquier profundidad, sea cual sea la raíz de la copia
+# regular), y dónde va. Las que casan por el nombre lo hacen a cualquier profundidad, sea cual sea la raíz de la copia; si
+# otro programa puede tener un fichero con ese nombre, {name} lleva también el directorio (_match). kopia ({deep}) y 7z
+# ({wild}) solo casan un directorio a cualquier profundidad con un comodín
 _ARGS = {**dict.fromkeys(("restic", "borg", "borgbackup", "attic", "duplicity", "rdiff-backup"), "--exclude {path}"),
          **dict.fromkeys(("rsync", "tar", "bsdtar"), "--exclude={name}"), "rclone": "--exclude {name}",
-         "bup": "--exclude={path}", "zip": "-x '*/{name}'", "7z": "'-xr!{name}'", "7za": "'-xr!{name}'",
-         "7zz": "'-xr!{name}'", "clamscan": "--exclude='^{re}$'",
-         "kopia": "kopia policy set --global --add-ignore {name}"}
+         "bup": "--exclude={path}", "zip": "-x '*/{name}'", "7z": "'-xr!{wild}'", "7za": "'-xr!{wild}'",
+         "7zz": "'-xr!{wild}'", "clamscan": "--exclude='^{re}$'",
+         "kopia": "kopia policy set --global --add-ignore {deep}"}
 _LINES = {"borgmatic": ("- {path}", "exclude_patterns"), "duply": ("- {path}", "~/.duply/<profile>/exclude"),
           "rsnapshot": ("exclude\t{name}", "/etc/rsnapshot.conf"),
           "bacula-fd": ("File = {path}", "FileSet → Exclude"), "bareos-fd": ("File = {path}", "FileSet → Exclude"),
@@ -843,12 +845,48 @@ def guarded_files() -> list[str]:
     return [str(base / n) for n in names or [CODES_FILE]]
 
 
+def own_keys() -> dict[str, int]:
+    """{nombre: inodo} de las llaves propias de Arx que hay ahora: la del TPM y las que firman (gatesign)."""
+    from arx.modules import gatesign
+    out = {}
+    for name in (KEY_FILE, *gatesign.KEY_FILES):
+        try:
+            out[name] = os.lstat(config.state_dir() / name).st_ino
+        except OSError:
+            continue
+    return out
+
+
+def _which_key(e: dict) -> str | None:
+    """Qué llave de Arx quiso leer: la que apuntó el gate en el momento, o la que tiene ahora ese inodo. None: ninguna de
+    ellas, o ya no se sabe cuál."""
+    from arx.modules import gatesign
+    if e.get("file") in (KEY_FILE, *gatesign.KEY_FILES):
+        return e["file"]
+    if e.get("sig") == MARKS[1]:           # el núcleo pone esa marca en un solo fichero
+        return KEY_FILE
+    ino = e.get("target")
+    return next((n for n, i in own_keys().items() if i == ino), None) if isinstance(ino, int) and ino > 0 else None
+
+
+def _match(path: str) -> str:
+    """Con qué lo reconoce una herramienta que casa por el nombre: el nombre solo, si solo Arx llama así a un fichero; si
+    no (otro programa puede tener su node.key), también su directorio."""
+    name = os.path.basename(path)
+    return name if name.startswith((CODES_FILE, KEY_FILE)) else f"{os.path.basename(os.path.dirname(path))}/{name}"
+
+
 def exclusion(tool: str | None, files: list[str]) -> str:
     """La línea exacta para que esa herramienta se salte esos ficheros (y dónde va); la lista de ficheros si no se sabe."""
     form, where = (_ARGS[tool], None) if tool in _ARGS else _LINES.get(tool or "", (None, None))
     if form is None:
         return ", ".join(files)
-    one = [form.format(path=p, name=os.path.basename(p), re=re.escape(p).replace(r"\-", "-")) for p in files]
+    one = []
+    for p in files:
+        name = _match(p)
+        above, _, last = name.rpartition("/")
+        one.append(form.format(path=p, name=name, re=re.escape(p).replace(r"\-", "-"),
+                               deep=f"'**/{name}'" if above else name, wild=f"{above[:-1]}?/{last}" if above else name))
     if where is None:
         return (" && " if tool == "kopia" else " ").join(one)
     return f"{'  ·  '.join(one)}   ({where})"
@@ -878,8 +916,9 @@ def _in_time(now: float | None = None) -> bool:
 
 def finding(e: dict) -> dict | None:
     """El aviso de un intento de leer lo que solo lee el gate; None si alguien con cuenta aceptó ese programa."""
-    if "codes" not in e:                   # de un gate anterior: la marca dice de qué clase es el fichero
-        e = {**e, "codes": e.get("sig") == MARKS[0]}
+    key = None if e.get("codes") else _which_key(e)
+    if "codes" not in e:                   # de un gate anterior: la marca y el inodo dicen qué fichero es
+        e = {**e, "codes": e.get("sig") == MARKS[0] and key is None}
     who, began = _nobody(), time.monotonic()
     if _in_time():
         who = identify(e)
@@ -895,7 +934,8 @@ def finding(e: dict) -> dict | None:
               **({"package": who["pkg"]} if who["pkg"] else {})}
     # las llaves propias de Arx no se aceptan para nadie: se excluye el fichero
     take = {"set": SET, "item": who["id"]} if who["id"] and codes else {}
-    what = next((f for f in files if (os.path.basename(f) == KEY_FILE) != codes), files[0])
+    what = str(config.state_dir() / (CODES_FILE if codes else key)) if codes or key else tr("a key of Arx")
+    signs = not codes and key != KEY_FILE
     if who["id"] and who["pkg"]:
         name = who["tool"] or os.path.basename(who["path"])
         return {"sev": "high", "kind": "self_secrets_read", **take,
@@ -934,14 +974,17 @@ def finding(e: dict) -> dict | None:
                         comm=e.get("comm") or "?", pid=e.get("sender"),
                         uid=e.get("uid") if e.get("uid") is not None else "?",
                         what=tr("read the secrets of the Arx accounts' codes") if codes else
+                        tr("read Arx's signing key {name}", name=key) if signs and key else
+                        tr("read one of the keys Arx signs with") if signs else
                         tr("read the key that unlocks what Arx seals in the TPM"), n=n),
            "why": tr("only Arx's gate reads the secrets of the accounts' codes") if codes else
+           tr("only Arx's gate opens the keys Arx signs with (heartbeats, the network, the incident log)") if signs else
            tr("only Arx reads the key of what it seals in the TPM"),
            "target": target,
-           "fp_key": f"self_tamper|reader|{who['id']}" if who["id"] else
-           # por la clave del ejecutable que vio el núcleo: el nombre lo pone cada proceso
-           f"self_tamper|kernel|{e.get('kexe') or e.get('exe') or e.get('comm')}|{e.get('uid')}|{e.get('sig')}|"
-           f"{int(at) // 86400}"}
+           "fp_key": (f"self_tamper|reader|{who['id']}" if who["id"] else
+                      # por la clave del ejecutable que vio el núcleo: el nombre lo pone cada proceso
+                      f"self_tamper|kernel|{e.get('kexe') or e.get('exe') or e.get('comm')}|{e.get('uid')}|{e.get('sig')}|"
+                      f"{int(at) // 86400}") + (f"|{key or 'signs'}" if signs else "")}
     if who["id"]:
         line = exclusion(who["tool"], files)
         out["why"] += ". " + (tr("It was {path}, which is not as a signed package installed it. If it is yours, exclude "
