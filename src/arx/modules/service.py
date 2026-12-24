@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import config, runcmd
+from arx import config, fswalk, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, provenance, vitals
 from arx.textio import textlines, textread
@@ -171,7 +171,7 @@ def install_writers(argv: list[str] | None = None, pkg: str | None = None, sites
             except OSError:
                 continue
     seen = 0
-    for top, dirs, files in os.walk(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
+    for top, dirs, files in fswalk.tree(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
         for n in dirs + files:
             seen += 1
             if seen > INSTALL_ENTRIES_MAX:
@@ -1696,25 +1696,65 @@ def stopped(env=None, notify_send=None) -> int:
     return 0
 
 
-def _own_dropin(path: str) -> bool:
-    """B4: el drop-in de la autoprotección es de Arx si dice exactamente lo que escribe Arx (solo niega la parada
-    manual); con cualquier otra cosa dentro, es de otro."""
+def own_dropins_now() -> dict[str, str]:
+    """{ruta: sha256} de los drop-ins de las unidades de Arx (también los del gate, sellado aparte) que dicen
+    exactamente lo que escribe Arx (la autoprotección, los topes que aceptó una cuenta): son de Arx por su contenido, no
+    por cómo se llaman. Uno con otra cosa dentro no está aquí."""
+    return own_dropins_scan()[0]
+
+
+def own_dropins_scan() -> tuple[dict[str, str], list[str]]:
+    """(lo de own_dropins_now, los que ahora no se pueden juzgar: uno de topes con el gate sin contestar ni nada
+    recordado de lo que aceptó una cuenta). Se juzgan los mismos bytes que se cuentan: una sola lectura."""
+    import glob
+    import hashlib
+
+    from arx.modules import gate
+    own, unjudged = {}, []
+    for d in (*DROPIN_DIRS, gate.UNIT_PATH + ".d"):
+        for path in glob.glob(f"{d}/*.conf"):
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read(1 << 16)
+                text = raw.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            got = own_dropin_text(path, text)
+            if got is True:
+                own[path] = hashlib.sha256(raw).hexdigest()
+            elif got is None:
+                unjudged.append(path)
+    return own, unjudged
+
+
+def own_dropin_text(path: str, text: str, unknown_plausible: bool = False) -> bool | None:
+    """¿Ese texto (leído una vez) es lo que escribe Arx en ese drop-in? Los topes: lo que aceptó una cuenta; sin
+    saberlo (el gate sin contestar ni nada recordado), None, o con `unknown_plausible` si tiene la forma exacta de Arx
+    y vale para la unidad (lo que hace self_check)."""
     from arx.modules import selfprotect
-    own = selfprotect.dropins()
     if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
-        # los topes que aceptó una cuenta (arx protect limits), con el contenido que guarda el gate
         unit = os.path.basename(os.path.dirname(path))[:-2]
         accepted = selfprotect.accepted_limits(selfprotect.ask_gate({"op": "status"}))
-        if accepted is None:   # F1-b: sin respuesta del gate ni nada recordado: se juzga cuando conteste
-            return selfprotect.plausible_limits(unit, path) is not None
-        return selfprotect.own_limits_dropin(unit, accepted, path)
-    if path not in own:
-        return False
+        if accepted is None:   # F1-b: sin respuesta del gate ni nada recordado
+            if not unknown_plausible:
+                return None
+            return selfprotect.plausible_limits(unit, path, text=text) is not None
+        props = accepted.get(unit)
+        return bool(props) and text == selfprotect.limits_text(props)
+    own = selfprotect.dropins()
+    return path in own and text == own[path]
+
+
+def _own_dropin(path: str) -> bool:
+    """B4: el drop-in de la autoprotección es de Arx si dice exactamente lo que escribe Arx (solo niega la parada
+    manual); con cualquier otra cosa dentro, es de otro. Los topes, los que aceptó una cuenta (arx protect limits);
+    sin saberlo, los que tienen la forma de Arx (F1-b: se juzgan de verdad cuando conteste el gate)."""
     try:
         with open(path, encoding="utf-8", newline="\n") as f:
-            return f.read() == own[path]
-    except OSError:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
         return False
+    return bool(own_dropin_text(path, text, unknown_plausible=True))
 
 
 UNINSTALL_PROTECTED = 3

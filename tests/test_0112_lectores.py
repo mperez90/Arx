@@ -17,7 +17,9 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import config, obstime  # noqa: E402
-from arx.modules import baseline, fsworker, fusefence, kshield, pkgdb, provenance, secretreads, selfprotect  # noqa: E402
+from arx.modules import (  # noqa: E402
+    baseline, execscript, exeid, fsworker, fusefence, kshield, pkgdb, provenance, secretreads, selfprotect,
+)
 
 DAY = 86400.0
 T0 = 1_000_000.0
@@ -122,17 +124,31 @@ class TheCommandLine(unittest.TestCase):
 
 
 class Processes:
-    """Un árbol de procesos: pid → (arg_start, ejecutable, argumentos, entorno)."""
+    """Un árbol de procesos: pid → (arg_start, ejecutable, argumentos, entorno). Los guiones se ejecutaron por su ruta: el
+    núcleo apuntó cuál es cada uno (`said`)."""
 
     def __init__(self, test, tree):
         self.tree, self.langs = tree, {}
+        scripts = {}
+        for _at, exe, line, *_env in tree.values():
+            argv = line.split(" ")
+            script = secretreads.parse(exe, argv).get("script")
+            if script:
+                opts = " ".join(argv[1:argv.index(script)]) if script in argv else ""
+                scripts[script] = [exe, *([opts] if opts else [])]
+        self.scripts = mock.Mock()
+        self.scripts.name = lambda said: next((s for s in scripts if key(s) == said["key"]), None)
+        self.first = scripts               # su primera línea: el intérprete y sus opciones
         st = contextlib.ExitStack()
         test.addCleanup(st.close)
 
         def env(pid, lang=None):
             self.langs[pid] = lang
             return dict(tree[pid][3]) if len(tree[pid]) > 3 else {}
-        for p in (mock.patch.object(secretreads, "_image", lambda pid: tree[pid][0] if pid in tree else None),
+        for p in (mock.patch.object(execscript, "is_it", lambda path, said: key(path) == said["key"]),
+                  mock.patch.object(execscript, "shebang", lambda path: self.first.get(path, [])),
+                  mock.patch.object(kshield, "boottime_ns", lambda: 10 ** 12),
+                  mock.patch.object(secretreads, "_image", lambda pid: tree[pid][0] if pid in tree else None),
                   mock.patch.object(secretreads, "_fixed", lambda pid, args: False),
                   mock.patch.object(secretreads, "_env", env),
                   mock.patch.object(secretreads.os, "readlink", lambda p: "/srv"),
@@ -142,16 +158,26 @@ class Processes:
                   mock.patch.object(selfprotect, "_exe_ident", lambda pid, exe: [1, exe])):
             st.enter_context(p)
 
+    def said(self, pid, flags=0):
+        """Lo que apuntó el núcleo del guion de ese proceso; None si no corre ninguno."""
+        _at, exe, line, *_env = self.tree.get(pid, (0, "", ""))
+        script = secretreads.parse(exe, line.split(" ")).get("script")
+        return {"key": key(script), "gen": 0, "flags": flags, "at": 0} if script else None
+
+    def record(self, pid, **k):
+        exe = self.tree[pid][1] if pid in self.tree else "/usr/bin/x"
+        rec = {"pid": pid, "exe": key(exe), "args": pid * 10, "comm": os.path.basename(exe)[:15], "birth": 0,
+               "script": self.said(pid), "above": (), **k}
+        return {**rec, "above": [(p, p * 10, self.said(p)) for p in rec["above"]]}
+
 
 class WhoWasIt(unittest.TestCase):
     """Lo que se mira de un proceso, a partir de lo que apuntó el núcleo."""
 
     def look(self, tree, pid=100, above=(), args=None, comm=None):
         self.seen = Processes(self, tree)
-        exe = tree[pid][1] if pid in tree else "/usr/bin/x"
-        return secretreads.look({"pid": pid, "exe": key(exe), "args": args if args is not None else pid * 10,
-                                 "comm": comm or os.path.basename(exe)[:15],
-                                 "above": [(p, p * 10) for p in above]})
+        return secretreads.look(self.seen.record(pid, above=above, **({"args": args} if args is not None else {}),
+                                                 **({"comm": comm} if comm else {})), self.seen.scripts)
 
     def test_the_program_and_its_script(self):
         got = self.look({100: (1000, PY, "/usr/bin/python3 /usr/bin/borg create", {"PYTHONPATH": "/x"})}, comm="borg")
@@ -168,10 +194,10 @@ class WhoWasIt(unittest.TestCase):
 
     def test_one_that_changes_while_it_is_looked_at(self):
         tree = {100: (1000, "/usr/bin/restic", "restic backup")}
-        Processes(self, tree)
+        rec = Processes(self, tree).record(100, exe=key("/usr/bin/cat"), comm="cat")
         seen = iter([1000, 2000, 2000, 2000])
         with mock.patch.object(secretreads, "_image", lambda pid: next(seen)):
-            got = secretreads.look({"pid": 100, "exe": key("/usr/bin/cat"), "args": 1000, "comm": "cat", "above": []})
+            got = secretreads.look(rec)
         self.assertTrue(got["gone"])
         self.assertNotIn("exe", got)
 
@@ -201,6 +227,24 @@ class WhoWasIt(unittest.TestCase):
             got = self.look({100: (1000, "/usr/bin/cp", "cp a b"), 95: (950, PY, line)}, above=(95,))
             self.assertEqual((got["by"]["script"], got["by"].get("alone"), got.get("alone")), ("/root/copia.py", alone, None))
 
+    def test_what_was_around_its_script_at_that_moment(self):
+        asked = []
+        with mock.patch.object(fsworker, "photo", lambda *a: asked.append(a) or "f1"), \
+                mock.patch.object(secretreads, "_photos", {"at": 0.0, "spent": 0.0}):
+            got = self.look({100: (1000, PY, "python3 /root/copia.py")}, comm="copia.py")
+            self.assertEqual((got["photo"], asked), ("f1", [("/root/copia.py", "python", [], secretreads.MAX_MODULES)]))
+            got = self.look({100: (1000, "/usr/bin/cp", "cp a b"), 95: (950, "/usr/bin/node", "node /root/copia.js")}, above=(95,))
+            self.assertEqual((got["by"]["photo"], "photo" in got), ("f1", False))
+            self.assertEqual(asked[1:], [("/root/copia.js", "node", secretreads._node_homes("/usr/bin/node", None),
+                                          secretreads.MAX_NODE)])
+            for exe, line in ((PY, "python3 -I /root/copia.py"), (PERL, "perl /root/copia.pl"), (PY, "python3 -c x")):
+                self.assertNotIn("photo", self.look({100: (1000, exe, line)}))
+            clock = iter([0.0, 5.0, 6.0, 61.0, 61.0])                   # la primera costó más de lo que hay por minuto
+            with mock.patch.object(secretreads.time, "monotonic", lambda: next(clock)):
+                secretreads._photos.update(at=-100.0)
+                p = {"script": "/root/copia.py", "lang": "python"}
+                self.assertEqual([secretreads._photo(p, 0) for _ in range(3)], [{"photo": "f1"}, {"photo": None}, {"photo": "f1"}])
+
     def test_even_when_the_command_is_gone(self):
         tree = {k: v for k, v in self.TREE.items() if k != 100}
         got = self.look(tree, above=(95, 90), args=1000, comm="cp")
@@ -229,13 +273,87 @@ class WhoWasIt(unittest.TestCase):
         self.assertNotIn("by", self.look(self.TREE, above=(0, 90)))
 
     def test_with_fixed_addresses_nobody_is_named(self):
-        Processes(self, self.TREE)
+        seen = Processes(self, self.TREE)
         with mock.patch.object(secretreads, "_fixed", lambda pid, args: pid == 95):
-            self.assertNotIn("by", secretreads.look({"pid": 100, "exe": key("/usr/bin/cp"), "args": 1000, "comm": "cp",
-                                                     "above": [(95, 950), (90, 900)]}))
+            self.assertNotIn("by", secretreads.look(seen.record(100, above=(95, 90)), seen.scripts))
         with mock.patch.object(secretreads, "_fixed", lambda pid, args: pid == 100):
-            got = secretreads.look({"pid": 100, "exe": key("/usr/bin/cp"), "args": 1000, "comm": "cp", "above": []})
+            got = secretreads.look(seen.record(100), seen.scripts)
         self.assertEqual((got.get("gone"), got.get("exe")), (True, None))
+
+    def exec_(self, line, script, head, flags=0, exe=PY, name=None, comm=None, **k):
+        """Un proceso con esa línea de órdenes, del que el núcleo apuntó en su exec ese guion (con esa primera línea)."""
+        seen = Processes(self, {100: (1000, exe, line)})
+        seen.first[script] = head
+        seen.scripts.name = lambda said: name or script
+        said = {"key": key(script), "gen": 0, "flags": flags, "at": 0}
+        return secretreads.look(seen.record(100, script=said, comm=comm or os.path.basename(script)[:15], **k), seen.scripts)
+
+    def test_the_script_is_the_one_of_its_exec(self):
+        """Lo que diga su línea de órdenes no cambia cuál es; lo que se le dio, con otra línea que la suya, no se sabe."""
+        got = self.exec_("python3 /srv/copia.py /datos", "/srv/copia.py", [PY])
+        self.assertEqual((got["script"], got["told"]["key"], got["told"]["same"]), ("/srv/copia.py", key("/srv/copia.py").hex(), True))
+        self.assertNotIn("odd", got)
+        for line in ("python3 /srv/otra.py", "python3 -m http.server", "python3"):
+            got = self.exec_(line, "/srv/copia.py", [PY])
+            self.assertEqual((got.get("script"), got["told"]["same"]), ("/srv/copia.py", True), line)
+        got = self.exec_("python3 copia.py", "/srv/copia.py", [PY], name="./copia.py")
+        self.assertEqual(got["script"], "/srv/copia.py", "se ejecutó desde su directorio")
+
+    def test_the_options_of_its_first_line(self):
+        self.assertTrue(self.exec_("python3 -I /srv/copia.py", "/srv/copia.py", [PY, "-I"])["alone"])
+        self.assertNotIn("alone", self.exec_("python3 -I /srv/copia.py", "/srv/copia.py", [PY]), "eso no lo dice su fichero")
+
+    def test_a_script_that_is_not_known_is_nobody(self):
+        """Su intérprete es otro guion, su fichero no tiene primera línea, o no es de un lenguaje que se conozca."""
+        for head, flags in (([PY], execscript.CHAIN), ([], 0), (["/opt/raro"], 0)):
+            exe = PY if head != ["/opt/raro"] else "/opt/raro"
+            got = self.exec_("x", "/srv/copia.py", head, flags, exe=exe)
+            self.assertTrue(got.get("odd"), (head, flags))
+            self.assertNotIn("told", got)
+
+    def test_a_script_whose_interpreter_is_another(self):
+        """El núcleo dijo cuál se ejecutó primero, no todo lo que corre: ni es él ni es quien lanzó a otro."""
+        said = {"key": key("/srv/copia.py"), "gen": 0, "flags": 0, "at": 0}
+        Processes(self, {}).first["/srv/copia.py"] = [PY]
+        scripts = mock.Mock(**{"name.return_value": "/srv/copia.py"})
+        line = (PY, ["python3", "/srv/copia.py"], "/")
+        self.assertEqual(secretreads._attested(line, said, scripts)["script"], "/srv/copia.py")
+        for flags in (execscript.CHAIN, execscript.CHAIN | execscript.VIA, execscript.SEED, execscript.SEED | execscript.VIA):
+            self.assertIsNone(secretreads._attested(line, {**said, "flags": flags}, scripts), flags)
+
+    def test_what_was_running_before_is_only_what_its_command_line_says(self):
+        got = self.exec_("python3 /srv/copia.py", "/srv/copia.py", [PY], execscript.SEED)
+        self.assertEqual((got["script"], got["before"]), ("/srv/copia.py", True))
+        self.assertNotIn("told", got)
+        self.assertNotIn("odd", got)
+        got = self.exec_("java -jar /srv/copia.jar", "/srv/copia.sh", [BASH], execscript.SEED | execscript.VIA, exe=JAVA, comm="java")
+        self.assertNotIn("told", got)
+        self.assertNotIn("by", got, "ni lo que lanzó uno de esos")
+
+    def test_through_env_it_is_that_script(self):
+        got = self.exec_("python3 /srv/copia.py", "/srv/copia.py", ["/usr/bin/env", "python3"], execscript.VIA)
+        self.assertEqual((got["script"], got["told"]["same"], "by" in got), ("/srv/copia.py", True, False))
+        got = self.exec_("python3 /srv/otra.py", "/srv/copia.py", ["/usr/bin/env", "python3"], execscript.VIA)
+        self.assertNotIn("told", got, "corre otro, a mano")
+        self.assertNotIn("by", got)
+
+    def test_what_a_script_became(self):
+        """El `exec java -jar …` de una shell: el programa es java, y quien lo lanzó, el guion que ya no está."""
+        got = self.exec_("java -jar /srv/copia.jar", "/srv/copia.sh", [BASH], execscript.VIA, exe=JAVA, comm="java")
+        self.assertEqual((got["exe"], got["script"]), (JAVA, "/srv/copia.jar"))
+        by = got["by"]
+        self.assertEqual((by["script"], by["lang"], by["via"], by["told"]["same"], by["env"]),
+                         ("/srv/copia.sh", "sh", True, True, {}))
+        self.assertNotIn("odd", got)
+        self.assertNotIn("by", self.exec_("cat /x", "/usr/bin/zgrep", [BASH], execscript.VIA, exe="/usr/bin/cat"),
+                         "un guion del sistema que lee lo que se le diga")
+
+    def test_a_kernel_that_does_not_say_which_script(self):
+        seen = Processes(self, {100: (1000, PY, "python3 /srv/copia.py")})
+        got = secretreads.look(seen.record(100, script=None, comm="copia.py"))
+        self.assertTrue(got["mute"])
+        self.assertNotIn("told", got)
+        self.assertNotIn("mute", secretreads.look(seen.record(100, script=None, comm="copia.py"), seen.scripts))
 
     def test_only_what_reads_what_it_is_told_belongs_to_another(self):
         got = self.look({**self.TREE, 100: (1000, PERL, "perl /root/copia.pl")}, above=(95, 90), comm="copia.pl")
@@ -275,6 +393,7 @@ class WhoWasIt(unittest.TestCase):
 
     def test_the_variables_of_each_interpreter(self):
         for name in ("PYTHONWARNINGS", "PYTHONUSERBASE", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH",
+                     "SASL_PATH", "GIO_EXTRA_MODULES", "GTK_MODULES", "QT_PLUGIN_PATH", "KRB5_CONFIG", "ODBCSYSINI",
                      "LD_LIBRARY_PATH", "LD_OTRA", "OPENSSL_OTRA", "CLASSPATH", "NODE_OPTIONS", "RUBYOPT", "PERL5OPT"):
             for lang in (None, "sh", "python"):
                 self.assertEqual(self.loads(lang, **{name: "a.b/c"}), [name], lang)
@@ -386,8 +505,10 @@ class _Server(unittest.TestCase):
                   mock.patch.object(secretreads, "_site_code", lambda *a: list(self.sites)),
                   mock.patch.object(fsworker, "stat", stat), mock.patch.object(fsworker, "chain", chain),
                   mock.patch.object(fsworker, "realpath", self.real),
-                  mock.patch.object(fsworker, "modules", lambda script, limit, seconds: (
+                  mock.patch.object(fsworker, "modules", lambda script, limit, seconds, since: (
                       self.asked.append(script), self.near.get(script, []))[1]),
+                  mock.patch.object(fsworker, "node_modules", lambda script, homes, limit, seconds: (
+                      self.asked.append((script, homes, limit)), self.near.get(script, []))[1]),
                   mock.patch.object(fsworker, "file_hash", lambda path, *a, **k: {
                       "hex": self.content[path] * 64} if path in self.content else None),
                   mock.patch.object(baseline, "load", lambda *a, **k: {"sets": self.sets})):
@@ -400,11 +521,16 @@ class _Server(unittest.TestCase):
     def ev(self, exe, script=None, at=T0, sig=253, **k):
         return {"action": "self_denied", "sender": 4242, "comm": os.path.basename(script or exe)[:15], "exe": exe,
                 "kexe": key(exe).hex() if exe else None, "uid": 0, "sig": sig, "n": 3, "target": 99, "at": at,
-                "tried": at, "codes": sig == 253, **({"lang": secretreads._lang(exe)} if exe else {}),
-                **({"script": script} if script else {}), **k}
+                "tried": at, "born": at - 60, "codes": sig == 253, **({"lang": secretreads._lang(exe)} if exe else {}),
+                **({"script": script, "told": self.told(script)} if script else {}), **k}
 
     def by(self, script="/usr/bin/rsnapshot", exe=PERL, **k):
-        return {"exe": exe, "exe_id": [1, 2], "script": script, "lang": secretreads._lang(exe), "cwd": "/srv", **k}
+        return {"exe": exe, "exe_id": [1, 2], "script": script, "lang": secretreads._lang(exe), "cwd": "/srv",
+                "told": self.told(script), **k}
+
+    def told(self, script):
+        """Lo que apuntó el núcleo al ejecutarlo: es ese fichero."""
+        return {"key": key(script).hex(), "at": T0 - 60, "same": True}
 
     def said(self, e):
         got = selfprotect.findings([e])
@@ -546,11 +672,48 @@ class WhatTheKernelSaw(_Server):
         self.assertIn("|cp|", f["item"])
         self.nobody({**self.ev(PY), **gone})
 
-    def test_a_script_that_changed_after_the_attempt(self):
-        self.stat["/usr/bin/borg"] = {"ctime_ns": int((T0 + 1) * 1e9)}
-        self.nobody(self.ev(PY, "/usr/bin/borg"))
-        self.stat["/usr/bin/borg"] = {"ctime_ns": int((T0 - 1) * 1e9)}
-        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg"))["sev"], "high")
+    def test_a_script_that_is_no_longer_the_one_that_ran(self):
+        """El núcleo apuntó cuál era en el exec: si en su ruta hay otro, solo lo sigue siendo si se actualizó su paquete."""
+        e, since = {**self.ev(PY, "/usr/bin/borg")}, []
+        e["told"] = {**e["told"], "key": key("otro").hex()}
+        updated = lambda pkg, at: since.append((pkg, at)) or self.updated  # noqa: E731
+        with mock.patch.object(exeid, "changed_since", updated):
+            self.updated = False
+            self.nobody(e)
+            self.updated = True
+            f = self.said(e)
+            self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/borg|borgbackup=1.0|gate-totp.json"))
+            self.assertEqual(since, [("borgbackup", T0 - 60)] * 2)
+            self.packages["/root/copia.py"], self.content["/root/copia.py"] = None, "c"               # sin paquete, nunca
+            e = self.ev(PY, "/root/copia.py")
+            self.assertIn("item", self.said(e))
+            self.nobody({**e, "told": {**e["told"], "key": key("otro").hex()}})
+
+    def test_what_only_its_command_line_says(self):
+        """`python3 /ruta`: nadie más dice que sea ese guion. Se dice cuál parece, y no se puede aceptar."""
+        for script, tool in (("/usr/bin/borg", "borg"), ("/root/copia.py", None)):
+            self.content[script] = "c"
+            e = {k: v for k, v in self.ev(PY, script).items() if k != "told"}
+            f = self.said(e)
+            self.assertEqual((f["sev"], f["kind"], "set" in f), ("high", "self_secrets_read", False), script)
+            self.assertIn(script, f["detail"])
+            self.assertIn("por su ruta", f["why"])
+            self.assertNotEqual(self.said({**e, "uid": 5})["fp_key"], f["fp_key"])
+            # donde el núcleo no lo dice de ninguno, no se manda hacer lo que no sirve
+            mute = self.said({**e, "mute": True})["why"]
+            self.assertNotIn("por su ruta", mute)
+            self.assertIn("arx doctor", mute)
+            before = self.said({**e, "before": True})              # corría desde antes que Arx: tampoco, hasta que se reinicie
+            self.assertNotIn("set", before)
+            self.assertIn("reinícialo y acepta el aviso siguiente", before["why"])
+            self.nobody({**e, "code": {"-c": "/tmp/x.py"}}, "con código de otro")
+            self.others.add(script)
+            self.nobody(e, "que otro puede escribir")
+            self.others.clear()
+        # lo que lanzó un guion que sí se sabe, es de ese guion
+        e = {k: v for k, v in self.ev(PY, "/root/copia.py", by=self.by("/root/copia.sh", BASH)).items() if k != "told"}
+        self.content["/root/copia.sh"] = "s"
+        self.assertTrue(self.said(e)["item"].startswith("/root/copia.sh|"))
 
     def test_two_unknown_programs_are_two_alerts(self):
         a, b, c = (self.nobody({**self.ev(x), "exe": None, "gone": True, "lang": None})
@@ -723,10 +886,10 @@ class TheModulesNextToAScript(_Server):
     def test_a_script_of_yours(self):
         self.content["/opt/c/copia.py"] = "c"
         alone = self.said(self.ev(PY, "/opt/c/copia.py"))
-        self.assertNotIn("al lado", alone["why"])
+        self.assertNotIn("de su alrededor", alone["why"])
         self.near["/opt/c/copia.py"] = [self.mod("/opt/c/a.py"), self.mod("/opt/c/b.py")]
         f = self.said(self.ev(PY, "/opt/c/copia.py"))
-        self.assertIn("Los módulos de Python que tiene al lado (2) cuentan como parte de él", f["why"])
+        self.assertIn("Los módulos que puede cargar de su alrededor (2) cuentan como parte de él", f["why"])
         self.assertIn("ponlo en un directorio para él solo", f["why"])
         self.assertNotEqual(f["item"], alone["item"])
         self.accept(f)
@@ -765,7 +928,7 @@ class TheModulesNextToAScript(_Server):
         f = self.said(self.ev(PY, "/usr/bin/borg"))
         self.assertEqual((f["sev"], "=1.0" in f["item"]), ("crit", False))
         self.assertIn("Corre con código de otros: /usr/bin/os.py", f["why"])
-        self.assertNotIn("al lado", f["why"])
+        self.assertNotIn("de su alrededor", f["why"])
 
     def test_what_a_package_put_next_to_it_does_not_count(self):
         """Ni al ponerlo, ni al cambiarlo una actualización: lo comprueba el gestor de paquetes."""
@@ -833,7 +996,7 @@ class TheModulesNextToAScript(_Server):
             here, by = {"alone": True} if alone else {}, self.by("/root/copia.py", PY, **({"alone": True} if alone else {}))
             f = self.said(self.ev(PY, "/usr/bin/borg", **here))
             self.assertEqual(f["sev"], "high" if alone else "crit")
-            self.assertEqual("al lado" in self.said(self.ev("/usr/bin/rsync", by=by))["why"], not alone)
+            self.assertEqual("de su alrededor" in self.said(self.ev("/usr/bin/rsync", by=by))["why"], not alone)
             self.assertEqual(self.asked, [] if alone else ["/usr/bin/borg", "/root/copia.py"])
         for opts, alone in (("-I", True), ("-P", True), ("-sP", True), ("-Es", False), ("-u", False), ("-EIu", True)):
             got = secretreads.parse(PY, ["python3", opts, "/root/copia.py", "-P"])
@@ -846,21 +1009,39 @@ class TheModulesNextToAScript(_Server):
         self.content["/root/copia.py"] = "c"
         self.near["/root/copia.py"] = False
         f = self.nobody(self.ev(PY, "/root/copia.py"))
-        self.assertIn("Dice que fue /root/copia.py, y a su lado hay más módulos de Python de los que Arx compara", f["why"])
+        self.assertIn("Dice que fue /root/copia.py, y a su alrededor hay más módulos de los que Arx compara", f["why"])
         self.near["/root/copia.py"] = None
-        self.assertNotIn("a su lado", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+        self.assertNotIn("a su alrededor", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
         self.near["/root/copia.py"] = [self.mod(f"/root/m{i}.py") for i in range(5)]
         with mock.patch.object(pkgdb, "owners", return_value={}) as asked:
             self.assertIn("item", self.said(self.ev(PY, "/root/copia.py")))
         asked.assert_called_once_with([f"/root/m{i}.py" for i in range(5)])                         # todos de una vez
         clock = iter(range(0, 10 ** 6, 4))
         with mock.patch.object(secretreads.time, "monotonic", lambda: float(next(clock))):         # cuatro segundos cada uno
-            self.assertIn("a su lado hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+            self.assertIn("a su alrededor hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+
+    def test_it_is_as_it_was_at_that_moment(self):
+        self.content["/root/copia.py"] = "c"
+        self.accept(self.said(self.ev(PY, "/root/copia.py")))
+        now = {"photo": "f1"}
+        with mock.patch.object(fsworker, "photo", lambda *a: now["photo"]):
+            self.assertIsNone(self.said(self.ev(PY, "/root/copia.py", photo="f1")))
+            for then in ("f2", None, False):
+                f = self.nobody(self.ev(PY, "/root/copia.py", photo=then))
+                self.assertIn("Dice que fue /root/copia.py, y lo que puede cargar de su alrededor no está como", f["why"], then)
+            now["photo"] = None                                              # ahora no se deja mirar
+            self.nobody(self.ev(PY, "/root/copia.py", photo="f1"))
+            self.nobody(self.ev(PY, "/root/copia.py", photo=None))
+            now["photo"] = "f1"
+            self.nobody(self.ev("/usr/bin/rsync", by=self.by("/root/copia.py", PY, photo="f2")))
+            self.assertIn("item", self.said(self.ev("/usr/bin/rsync", by=self.by("/root/copia.py", PY, photo="f1"))))
+        self.near["/root/copia.py"] = [self.mod("/root/a.py", at=int((T0 + 1) * 1e9))]
+        self.assertIn("no está como en ese momento", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
 
     def test_with_what_is_left_of_the_minute(self):
         self.content["/root/copia.py"], self.near["/root/copia.py"] = "c", [self.mod("/root/a.py"), self.mod("/root/b.py")]
         given = []
-        with mock.patch.object(fsworker, "modules", lambda s, n, left: given.append(left) or self.near[s]):
+        with mock.patch.object(fsworker, "modules", lambda s, n, left, since: given.append(left) or self.near[s]):
             for spent in (0.0, 15.0, 100.0):
                 secretreads._asked["spent"] = spent
                 secretreads.identify(self.ev(PY, "/root/copia.py"))

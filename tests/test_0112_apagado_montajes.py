@@ -786,7 +786,7 @@ class TheConfigurationOnceTheDirectoriesAreJudged(t._Clean):
         config.write_json(config.config_path(), {"protect": {"enabled": True}})
 
     def test_with_its_loader_and_the_last_one_read_when_held(self):
-        self.assertEqual(config.config_after_places(), {"protect": {"enabled": True}})
+        self.assertEqual(config.config_after_places(), {"protect": {"enabled": True}, config.IN_FORCE_MARK: True})
         with open(config.config_path(), "w") as f:
             f.write('{"protect": {"enabled": false}}')            # lo de encima
         config._places["held"] = [self.c]

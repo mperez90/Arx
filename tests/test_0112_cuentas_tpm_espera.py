@@ -112,7 +112,7 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.assertEqual(self.k.auth_seal, "ok")
 
     def test_meanwhile_the_disk_counts_only_for_what_does_not_loosen(self):
-        disk = config.load_config()
+        disk = config.load_config_disk()
         self._restart_silent()
         self.assertEqual(self.k.files["config"], selfprotect.without_loosening(disk))
         self.assertTrue(selfprotect.settings(selfprotect.gate_config())["enabled"])
@@ -221,7 +221,7 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.assertEqual(self._said("self_state_tampered"), [])
 
     def test_once_checked_what_matches_the_seal_comes_back_from_the_disk(self):
-        disk = config.load_config()
+        disk = config.load_config_disk()
         self._restart_silent()
         self._back()
         self.assertEqual(self.k.auth_seal, "ok")

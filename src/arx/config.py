@@ -1963,6 +1963,19 @@ def say_unwritten(path, err: OSError) -> None:
         _note_soft_failure(Path(path), err, waits=False)
 
 
+def not_durable(path, err: OSError) -> NotDurable:
+    return NotDurable(err.errno, f"written, but not yet safe on the disk: {os.strerror(err.errno or 0)}", str(path))
+
+
+def _settle_name(path: Path) -> None:
+    """El nombre que se acaba de poner, en el disco. Si no se pudo, `NotDurable`, y lo dice el guardián."""
+    try:
+        _fsync_dir(path.parent)
+    except OSError as e:
+        say_unwritten(path, e)
+        raise not_durable(path, e) from e
+
+
 def _whole_temp(path: Path, data: bytes | str, mode: int) -> Path:
     """Un temporal junto a `path` con todo `data` ya en el disco. Si algo falla lanza y no queda nada de él."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
@@ -1999,14 +2012,14 @@ def writing(path, mode: int = 0o600):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    _fsync_dir(path.parent)
+    _settle_name(path)
     _note_written(path)
 
 
 def write_file(path, data: bytes | str, mode: int = 0o600) -> None:
     """Lo que Arx guarda y no es JSON (una firma, una caché, un cursor, una lista para nft), como `write_json`: temporal en el
     mismo directorio → fsync → rename → fsync del directorio. Nunca hay un instante con medio contenido; si algo falla lanza, y
-    lo de antes sigue entero."""
+    lo de antes sigue entero (con `NotDurable`, el fichero ya es el nuevo)."""
     path = Path(path)
     tmp = _whole_temp(path, data, mode)
     try:
@@ -2015,7 +2028,7 @@ def write_file(path, data: bytes | str, mode: int = 0o600) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise about(e, path)
-    _fsync_dir(path.parent)
+    _settle_name(path)
     _note_written(path)
 
 
@@ -2030,14 +2043,30 @@ def create_once(path, data: bytes | str, mode: int = 0o600) -> bool:
         except FileExistsError:
             return False
         except OSError as e:
-            if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK) or os.path.lexists(path):
-                raise
-            os.replace(tmp, path)   # un sistema de ficheros sin enlaces duros
+            if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
+                raise about(e, path)
+            if not _first(tmp, path):   # un sistema de ficheros sin enlaces duros
+                return False
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
-    _fsync_dir(path.parent)
+    _settle_name(path)
     return True
+
+
+def _first(tmp: Path, path: Path) -> bool:
+    """`tmp` pasa a ser `path` si no hay nada con ese nombre. Mirar y poner, de uno en uno: con el cerrojo del directorio, que en ese
+    sistema de ficheros toman todos los procesos de Arx que crean algo ahí."""
+    fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if fcntl is not None:
+            _acquire(fd, WRITE_LOCK_WAIT_S, path.name)
+        if os.path.lexists(path):
+            return False
+        os.replace(tmp, path)
+        return True
+    finally:
+        os.close(fd)
 
 
 def secret_once(path, size: int = 32, text: bool = True) -> bytes:
@@ -2291,7 +2320,7 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
             _note_soft_failure(path, e, waits=bool(waits))
         if waits:
             return False, True
-        raise NotDurable(e.errno, f"written, but not yet safe on the disk: {os.strerror(e.errno or 0)}", key) from e
+        raise not_durable(key, e) from e
     _note_written(path)
     if _overlay:
         _forget_overlay(key)

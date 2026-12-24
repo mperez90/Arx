@@ -1179,9 +1179,8 @@ def doh(learning: bool, known=(), owners=None, package_of=None, recent=None, now
         _state["doh_at"] = now
         from arx.modules import recon
         owners = recon.connection_owners(all_netns=False)
-    if package_of is None:
-        from arx.modules import provenance
-        package_of = provenance.package_of
+    from arx.modules import exeid, provenance
+    package_of = package_of or provenance.package_of
     known = set(known or ())
     told = _state.setdefault("told_doh", {})
     for k in [k for k, t in told.items() if now - t > DOH_TELL_EVERY_S]:
@@ -1191,7 +1190,7 @@ def doh(learning: bool, known=(), owners=None, package_of=None, recent=None, now
         ip, port, exe = str(c.get("remote_ip") or "").removeprefix("::ffff:"), c.get("remote_port"), c.get("exe")
         if port not in DOH_PORTS or not exe or not doh_resolver(ip):
             continue
-        if os.path.basename(exe) in DOH_CLIENTS:
+        if os.path.basename(exe) in DOH_CLIENTS and not exeid.another(c.get("pid"), exe):
             try:
                 if package_of(exe) or exe.startswith("/snap/"):
                     continue

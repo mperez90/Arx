@@ -307,7 +307,7 @@ def deb_digest(path: str) -> str | None:
                     f.read(1)
                 if name.startswith("_"):
                     continue
-                h.update(name.encode() + b"\0" + str(size).encode() + b"\0")
+                h.update(os.fsencode(name) + b"\0" + str(size).encode() + b"\0")
                 h.update(hashlib.sha256(data).digest())
             return h.hexdigest()
     except (OSError, ValueError):

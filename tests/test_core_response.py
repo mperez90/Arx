@@ -205,43 +205,42 @@ class AdminLockoutTests(unittest.TestCase):
         from arx.modules import response
         self.r = response
 
+    def _doors(self, doors_yes):
+        """La guarda pregunta a doors (rc4, puertas): aquí, quién de las demás es una puerta segura."""
+        from arx.modules import doors
+        res = lambda exclude=(), **kw: [{"user": u, "state": "yes" if u in doors_yes else "no", "ways": [],
+                                        "admin": {"via": "sudo", "state": "no", "why": "not_admin"}}
+                                       for u in sorted({"root", "ana"} - set(exclude))]
+        return mock.patch.object(doors, "admins_with_door", res), mock.patch.object(doors, "context", lambda s: {})
+
     def test_a_regular_account_can_always_be_locked(self):
-        with mock.patch.object(self.r, "_admin_accounts", lambda: {"root", "ana"}), \
-             mock.patch.object(self.r, "_can_log_in", lambda u: False):
+        a, b = self._doors(set())
+        with mock.patch.object(self.r, "_admin_accounts", lambda: {"root", "ana"}), a, b:
             self.assertFalse(self.r._leaves_no_admin("mallory"))
 
     def test_last_admin_with_access_is_protected(self):
-        with mock.patch.object(self.r, "_admin_accounts", lambda: {"root", "ana"}), \
-             mock.patch.object(self.r, "_can_log_in", lambda u: False):
+        a, b = self._doors(set())
+        with mock.patch.object(self.r, "_admin_accounts", lambda: {"root", "ana"}), a, b:
             self.assertTrue(self.r._leaves_no_admin("ana"))
 
     def test_admin_with_another_admin_available_can_be_locked(self):
-        with mock.patch.object(self.r, "_admin_accounts", lambda: {"root", "ana"}), \
-             mock.patch.object(self.r, "_can_log_in", lambda u: u == "root"):
+        a, b = self._doors({"root"})
+        with mock.patch.object(self.r, "_admin_accounts", lambda: {"root", "ana"}), a, b:
             self.assertFalse(self.r._leaves_no_admin("ana"))
 
-    def test_can_log_in_reads_shadow(self):
-        import types
-        today = int(time.time() // 86400)
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        os.makedirs(os.path.join(d, ".ssh"))
-        pw = mock.patch("pwd.getpwnam", lambda u: types.SimpleNamespace(pw_dir=d))
-        pw.start()
-        self.addCleanup(pw.stop)
-        rows = {"con-clave": ["u", "$6$abc", "", "", "", "", "", ""],
-                "bloqueada": ["u", "!$6$abc", "", "", "", "", "", ""],
-                "caducada": ["u", "$6$abc", "", "", "", "", "", str(today - 1)],
-                "vigente": ["u", "$6$abc", "", "", "", "", "", str(today + 9)]}
-        with mock.patch.object(self.r, "_shadow_entry", rows.get):
-            self.assertTrue(self.r._can_log_in("con-clave"))
-            self.assertFalse(self.r._can_log_in("bloqueada"))
-            self.assertFalse(self.r._can_log_in("caducada"))
-            self.assertTrue(self.r._can_log_in("vigente"))
-            self.assertFalse(self.r._can_log_in("no-existe"))
-            # contraseña bloqueada, pero con llave SSH (una imagen de nube): sí puede entrar
-            open(os.path.join(d, ".ssh", "authorized_keys"), "w").write("ssh-ed25519 AAAA x\n")
-            self.assertTrue(self.r._can_log_in("bloqueada"))
+    def test_the_lock_asks_without_cache_and_from_the_start_of_the_incident(self):
+        """Antes de quitar un acceso, doors sin caché y con «lo de antes del incidente» desde que se vio."""
+        from arx.modules import doors
+        seen = {}
+
+        def fake(exclude=(), **kw):
+            seen.update(kw)
+            return []
+        with mock.patch.object(self.r, "_admin_accounts", lambda: {"root", "ana"}), \
+                mock.patch.object(doors, "admins_with_door", fake), mock.patch.object(doors, "context", lambda s: {}):
+            self.r._LOCKOUT_HINT["ana"] = {"since": 1234.0, "fresh": True}
+            self.assertTrue(self.r._leaves_no_admin("ana"))
+        self.assertEqual((seen.get("since"), seen.get("fresh")), (1234.0, True))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "/proc")
     def test_a_zombie_is_not_a_survivor(self):

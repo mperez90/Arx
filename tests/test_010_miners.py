@@ -32,7 +32,7 @@ class Miners(unittest.TestCase):
         sensors._pid_key.clear()
         sensors._cg_cpu.clear()
         self.verified, self.cg, self.own = set(), {}, set()
-        for target, name, value in ((sensors, "_verified_exe", lambda exe, now: exe in self.verified),
+        for target, name, value in ((sensors, "_verified_exe", lambda exe, now, *_who: exe in self.verified),
                                     (sensors, "_proc_cgroup", lambda pid: self.cg.get(pid, "")),
                                     (response, "_is_own_process", lambda pid: pid in self.own),
                                     (execwatch, "_stat", lambda pid: None),

@@ -580,6 +580,12 @@ def _live_verdict(cfg: dict) -> dict:
 # ── 10. alerts ───────────────────────────────────────────────────────────────
 def check_alerts(c: dict) -> dict:
     from arx import notify
+    from arx.modules import selfprotect
+    if selfprotect.held_back():
+        return _check("alerts", WARN, tr("Arx's gate cannot vouch the configuration yet: the alerts wait and go out "
+                                         "once it does; meanwhile only a fixed notice goes by the channels "
+                                         "config.json names"),
+                      tr("look at  sudo arx protect status  and  journalctl -u arx-gate"))
     channels = notify.channels(c["cfg"])
     if not channels:
         return _check("alerts", WARN, tr("no alert channel configured: nobody is told when Arx finds something"),
@@ -1223,6 +1229,27 @@ def check_kshield(c: dict) -> dict:
     return _check("kshield", OK, count)
 
 
+def check_kernel_switches(c: dict) -> dict:
+    """Los interruptores del núcleo que usan los programas de Arx (ftguard), según el gate."""
+    from arx.modules import ftguard, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("switches", OK, tr("not checked: the gate does not answer (see the service check)"))
+    if st.get("switches") is None:
+        return _check("switches", OK, tr("no kernel program of Arx is used here"))
+    bad = ftguard.problems(st) or ftguard.runs_problems(st)
+    if bad:
+        return _check("switches", FAIL, "; ".join(t for t, _ in bad), bad[0][1])
+    bad = ftguard.sysctl_problems(st)
+    if bad:
+        return _check("switches", WARN, "; ".join(t for t, _ in bad), bad[0][1])
+    keys = ", ".join(sorted(st["switches"]))
+    if (st.get("runs") or {}).get("ok"):
+        return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys}), and checks every second "
+                                         "that they run", keys=keys))
+    return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys})", keys=keys))
+
+
 def check_own_sockets(c: dict) -> dict:
     """¿Pasan las conexiones de Arx por delante de sus propios bloqueos (ownmark)? Lo que el guardián le dice al gate."""
     from arx.modules import ownmark, selfprotect
@@ -1419,7 +1446,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable),
+          ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("valuable", check_valuable),
           ("own_sockets", check_own_sockets),
           ("dns_boot", check_dns_boot), ("samba", check_samba))
 

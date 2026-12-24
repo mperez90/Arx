@@ -62,7 +62,7 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
                         entry.pop("selinux", None)
                         entry.update(meta)
                     continue
-                q = _vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
+                q = _vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak"
                 tmp = q.with_name(q.name + f".{secrets.token_hex(4)}.tmp")
                 out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 digest = hashlib.sha256()
@@ -230,7 +230,7 @@ def vault_copy(path: str) -> bytes | None:
     if path not in manifest or path.startswith(str(_vault_dir())):
         return None
     try:
-        return open(_vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak", "rb").read()
+        return open(_vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak", "rb").read()
     except OSError:
         return None
 
@@ -280,7 +280,7 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
     restored, quarantined = [], []
     from arx.modules import safepath
     for path, meta in known.items():
-        bak = _vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
+        bak = _vault_dir() / f"{hashlib.sha1(os.fsencode(path)).hexdigest()[:12]}.bak"
         if not bak.is_file():
             continue
         state = _vault_state(path, meta, bak)

@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, cnsilence, kexec, privwatch, procring, procsig, statsig, vitals, weblog
+from arx.modules import born, cnsilence, kexec, piprun, privwatch, procring, procsig, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -1357,6 +1357,7 @@ def _on_exec(pid: int, root: str, enforce, ts: int | None, pending: collections.
         vitals.swallowed("execwatch._on_exec", _err)
         return
     _command_check(pid)   # 0.1.2 · lim-red (revisión, punto 8): ¿una orden que acaba de llegar?
+    piprun.on_exec(pid)
 
 
 def _catch_up(since: float, root: str, enforce, seen: dict) -> int:

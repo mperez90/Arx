@@ -10,15 +10,20 @@ el texto de Arx en una tabla de referencia (`nftrules`), expresión por expresi�
     otra parte o lo cambie. Una que solo corta o cuenta no estorba;
   · los conjuntos de los bloqueos, como se crearon.
 
-Si algo no está así, y sigue sin estarlo medio segundo después (otro proceso de Arx puede estar escribiéndola), se escribe otra vez en
-UNA transacción, con lo bloqueado y lo que le quedaba a cada cosa; el resto de la tabla lo vuelve a poner cada sensor en el barrido
-siguiente, como tras una recarga del cortafuegos. Es un aviso alto, con quién fue si se pudo saber, salvo que la tabla sea de otra
-versión de Arx o de otro nft: entonces solo se escribe la de ahora. Mientras no cambie la generación de nftables, no cuesta nada."""
+Si algo no está así, y sigue sin estarlo medio segundo después (otro proceso de Arx puede estar escribiéndola), se pone como estaba en
+UNA transacción que solo toca eso: se quita la regla que sobra, se pone la que falta en su sitio, y se hace otra vez la cadena o el
+conjunto que era otro, con lo que tenía dentro. Lo demás de la tabla (los conjuntos, las cadenas y las reglas de cada sensor) sigue como
+está. Solo si eso no entra se escribe la tabla entera, con lo bloqueado y lo que le quedaba a cada cosa, y lo demás lo vuelve a poner
+cada sensor en el barrido siguiente, como tras una recarga del cortafuegos. Es un aviso alto, con quién fue si se pudo saber, salvo que
+la tabla sea de otra versión de Arx o de otro nft: entonces solo se pone la de ahora. Mientras no cambie la generación de nftables, no
+cuesta nada."""
 from __future__ import annotations
 
 import collections
+import contextlib
 import functools
 import hashlib
+import math
 import os
 import re
 import subprocess
@@ -34,6 +39,9 @@ from arx.textio import textlines
 CHAINS = ("input", "forward", "output")
 SETTLE_S, SETTLES = 0.5, 4             # algo mal se mira otra vez tras una pausa, hasta que dos miradas digan lo mismo
 AGAIN_S = 600.0                        # escribirla no la dejó bien: no se repite antes de esto (se dice)
+LOCK_S = 5.0                           # lo que se espera al cerrojo de los bloqueos; si no, en la vuelta siguiente
+DARK_S = 300.0                         # una pieza que no se pudo comparar se vuelve a mirar, aunque la tabla no cambie
+CHECKS, CHECKS_S = 60, 20.0            # lo que se pregunta a nft para saber qué elementos de los guardados no entran
 STATE = "nft_table.json"
 PORTS_MAX = 16
 SERVICE = ("arx.slice/arx.service", "system.slice/arx.service")     # en su slice, o donde estaba antes de tenerlo
@@ -42,13 +50,14 @@ _OUT = frozenset(("return", "goto"))   # en una cadena enganchada acaban con ell
 
 
 class Defect(NamedTuple):
-    what: str                  # "asleep", "owned", "unhooked", "passes", "missing", "set"
+    what: str                  # "asleep", "owned", "unhooked", "passes", "missing", "set", "stale" (de otra versión de Arx o de nft)
     at: str                    # la cadena, el conjunto o el proceso
     which: str = ""            # la regla: su handle, o su texto
 
 
 _lock = threading.Lock()
-_seen: dict = {"at": None, "found": None}             # (generación, marca) y lo que se vio entonces
+_seen: dict = {"at": None, "found": None, "until": math.inf}   # (generación, marca), lo que se vio entonces y hasta cuándo vale
+_busy: list = [0]                      # las veces seguidas que otro proceso tenía el cerrojo
 _wait: dict = {"until": float("-inf"), "for": None}
 _sig: list = [None]                    # con qué nft se comparan (cutchain hace lo mismo con la suya)
 _known: list = [None]                  # la marca apuntada en el estado
@@ -107,6 +116,15 @@ def _text(lines: list[str]):
     return text
 
 
+def _made(lines: list[str]) -> dict[str, str]:
+    return {ln.split()[4]: ln for ln in lines if ln.startswith("add set ")}
+
+
+def _meters(lines) -> set[str]:
+    """Los conjuntos que crea una regla al ponerla: lo que cuenta su `meter`."""
+    return {m for ln in lines for m in re.findall(r" meter (\w+) ", ln)}
+
+
 class _Piece(NamedTuple):
     rules: dict                # {(cadena, lo que hace): su texto}
     sets: dict                 # {conjunto: (cómo es, su orden)}
@@ -122,7 +140,7 @@ def _piece(lines: list[str], sig: str) -> _Piece | None:
         said.setdefault(m.group(1), []).append(m.group(2))
     if any(len(ref.rules.get(chain, ())) != len(texts) for chain, texts in said.items()):
         return None
-    made = {ln.split()[4]: ln for ln in lines if ln.startswith("add set ")}
+    made = _made(lines)
     return _Piece({(chain, r.does): t for chain, texts in said.items() for r, t in zip(ref.rules[chain], texts)},
                   {name: (ref.sets[name], ln) for name, ln in made.items() if name in ref.sets})
 
@@ -161,9 +179,25 @@ def _of_before(does: str, mine) -> bool:
 
 class _View(NamedTuple):
     table: nftrules.Table
-    pieces: dict               # {pieza: _Piece} de las que están puestas
+    pieces: dict               # {pieza: _Piece | None} de las que están puestas; None: ahora no se pudo saber cómo son sus reglas
     passes: dict               # {pieza: _Piece | None} de las que dejan pasar
     found: tuple               # los Defect
+    ways: dict                 # {pieza: sus órdenes} de las que dejan pasar
+
+    def mine(self) -> dict:
+        """{(cadena, lo que hace): su texto} de las reglas de Arx."""
+        return {k: text for p in (*self.passes.values(), *self.pieces.values()) if p for k, text in p.rules.items()}
+
+    def lines(self) -> dict[str, list[str]]:
+        """{pieza: sus órdenes} de todas las que están puestas."""
+        return {**self.ways, **{n: _groups()[n][1] for n in self.pieces}}
+
+    def known(self) -> set[str]:
+        """Los conjuntos de las piezas que se han podido comparar (y que no usa ninguna de las que no)."""
+        good, dark = set(), set()
+        for name, lines in self.lines().items():
+            (good if self.passes.get(name) or self.pieces.get(name) else dark).update(_made(lines), _meters(lines))
+        return good - dark
 
 
 def _tag() -> str:
@@ -196,7 +230,7 @@ def _view() -> _View | None | bool:
     if not t:
         return t
     if t.flags & nftrules.OWNED:
-        return _View(t, {}, {}, (Defect("owned", str(t.owner)),))
+        return _View(t, {}, {}, (Defect("owned", str(t.owner)),), {})
     found = [Defect("asleep", "")] if t.flags & nftrules.DORMANT else []
     for chain in CHAINS:
         at = nftrules.base(chain)
@@ -205,22 +239,35 @@ def _view() -> _View | None | bool:
         if at != nftrules.Base("filter", nftrules.HOOKS[chain], 0, nftrules.ACCEPT):
             found.append(Defect("unhooked", chain))
     sig = _sig[0] or nftrules.signature()
-    pieces = {n: p for n, (key, lines) in _groups().items() if not key or key in t.sets if (p := _piece(lines, sig)) is not None}
-    ports = [list(x) for x in _state().get("ports") or [] if isinstance(x, list)]
+    pieces = {n: _piece(lines, sig) for n, (key, lines) in _groups().items() if not key or key in t.sets}
+    st = _state()
+    ports = [list(x) for x in st.get("ports") or [] if isinstance(x, list)]
     if (now := sorted(policy.ssh_ports())) and now not in ports:
         ports.append(now)
-    passes = {n: _piece(lines, sig) for n, (_key, lines) in _passes(t.sets, ports).items()}
+    ways = {n: lines for n, (_key, lines) in _passes(t.sets, ports).items()}
+    v = _View(t, pieces, {n: _piece(lines, sig) for n, lines in ways.items()}, (), ways)
     there = {(chain, r.does) for chain, rules in t.rules.items() for r in rules}
-    mine = {k for p in (*pieces.values(), *passes.values()) if p for k in p.rules}
-    for p in pieces.values():
+    mine = v.mine()
+    for p in filter(None, pieces.values()):
         found += [Defect("missing", chain, text) for (chain, does), text in p.rules.items() if (chain, does) not in there]
         found += [Defect("set", name) for name, (want, _line) in p.sets.items() if not _alike(t.sets.get(name), want)]
-    if pieces:
-        blind = None in passes.values()        # sin saber cómo son las suyas, una que podría serlo no se juzga
+    if any(pieces.values()):
+        blind = None in v.passes.values()      # sin saber cómo son las suyas, una que podría serlo no se juzga
         found += [Defect("passes", chain, str(r.handle)) for chain, r, first in _reached(t.rules) if _lets_go(r, first) and
                   (chain, r.does) not in mine and not (blind and SOCKET in r.does) and
                   not _of_before(r.does, [d for c, d in mine if c == chain])]
-    return _View(t, pieces, passes, tuple(dict.fromkeys(found)))
+    if st.get("tag") != _tag():                # la escribió otra versión de Arx, u otro nft: sus reglas de entonces sobran
+        gone = {d.which for d in found if d.what == "passes"}
+        found += [Defect("stale", chain, str(r.handle)) for chain, r in _old(v, mine) if str(r.handle) not in gone]
+    return v._replace(found=tuple(dict.fromkeys(found)))
+
+
+def _old(v: _View, mine) -> list[tuple[str, nftrules.Rule]]:
+    """Las reglas con los conjuntos de Arx (solo con ellos, o con el que crea una de las suyas) que no son las de ahora."""
+    known = v.known()
+    own = known & _meters(ln for ls in v.lines().values() for ln in ls)
+    return [(c, r) for c in CHAINS for r in v.table.rules.get(c, ()) if (c, r.does) not in mine and r.sets and
+            (known.issuperset(r.sets) or own.intersection(r.sets))]
 
 
 def _alike(have: nftrules.Set | None, want: nftrules.Set) -> bool:
@@ -232,7 +279,7 @@ def look() -> tuple | None:
     """Los Defect de la tabla de Arx: vacío si está como la escribió (o si no está). None si no se pudo saber."""
     from arx.modules import response
     tag, gen = _tag(), response._ruleset_generation()
-    if gen is not None and _seen["at"] == (gen, tag):
+    if gen is not None and _seen["at"] == (gen, tag) and time.monotonic() < _seen["until"]:
         return _seen["found"]
     for _ in range(2):                 # la primera vez, cargar las tablas de referencia también sube la generación
         v = _view()
@@ -242,7 +289,9 @@ def look() -> tuple | None:
         if before == gen:
             break
     found = v.found if v else ()
-    _seen.update(at=(gen, tag) if gen is not None and before == gen else None, found=found)
+    dark = v and None in (*v.pieces.values(), *v.passes.values())
+    _seen.update(at=(gen, tag) if gen is not None and before == gen else None, found=found,
+                 until=time.monotonic() + DARK_S if dark else math.inf)
     return found
 
 
@@ -272,49 +321,210 @@ def _saved(name: str) -> list[str] | None:
     return out
 
 
-def _script(v: _View, saved: dict[str, list[str]], cut: str) -> str:
-    """La tabla entera, de nuevo, en una transacción: hasta que entra corta la de antes, y desde que entra, esta."""
+def _elements(saved: dict[str, list[str]]) -> list[str]:
+    return [f"add element inet arx {name} {{ {', '.join(items[i:i + _CHUNK])} }}"
+            for name, items in saved.items() for i in range(0, len(items), _CHUNK)]
+
+
+def _roomy(line: str, saved: dict[str, list[str]]) -> str:
+    """La orden que crea un conjunto, con sitio para lo que se va a guardar en él."""
     from arx.modules.response import nft
-    lines, groups = [], _groups()
-    for name in v.pieces:
-        lines += [ln for ln in groups[name][1] if name != "crowdsec" or ln.startswith("add set ")]
-    if "crowdsec" in v.pieces:         # delante de lo demás, y detrás de lo que deja pasar
-        lines += [f"insert rule inet arx {chain} {text}" for (chain, _d), text in v.pieces["crowdsec"].rules.items()]
-    there = {(chain, r.does) for chain, rules in v.table.rules.items() for r in rules}
-    for name, p in reversed([(n, p) for n, p in v.passes.items() if p]):
-        rules = list(p.rules.items())
-        if name.startswith("live"):    # las de las sesiones de SSH abiertas: las que estaban o, si algo sigue confinado, la de ahora
-            rules = [x for x in rules if x[0] in there] or (rules[-1:] if any(map(saved.get, p.sets)) else [])
-        lines += [ln for _want, ln in p.sets.values()]
-        lines += [f"insert rule inet arx {chain} {text}" for (chain, _d), text in rules]
-    for name, items in saved.items():
-        if name in nft._BLOCK_SETS and len(items) > nft._base.NFT_SET_SIZE:
-            lines = [ln.replace(f"size {nft._base.NFT_SET_SIZE};", f"size {nft._sized(len(items))};") if f" {name} {{" in ln else ln
-                     for ln in lines]
-        lines += [f"add element inet arx {name} {{ {', '.join(items[i:i + _CHUNK])} }}" for i in range(0, len(items), _CHUNK)]
-    return "\n".join(["add table inet arx", "delete table inet arx", *dict.fromkeys(lines)]) + "\n" + cut
+    name, most = line.split()[4], nft._base.NFT_SET_SIZE
+    n = len(saved.get(name, ()))
+    return line.replace(f"size {most};", f"size {nft._sized(n)};") if name in nft._BLOCK_SETS and n > most else line
+
+
+class _Row(NamedTuple):
+    handle: int                # 0: no está puesta
+    does: str
+    text: str
+
+
+def _place(rows: list[_Row], want: list[tuple[str, str]], at: int) -> int:
+    """Pone en una cadena lo que le falta de una pieza: cada regla detrás de la anterior de su pieza, o delante de la siguiente; si no
+    hay ninguna, en `at`. Devuelve dónde va la pieza siguiente."""
+    for i, (does, text) in enumerate(want):
+        have = [r.does for r in rows]
+        if does and does in have:
+            at = have.index(does) + 1
+            continue
+        if not i:
+            at = next((have.index(d) for d, _t in want if d and d in have), at)
+        rows.insert(at, _Row(0, does, text))
+        at += 1
+    return at
+
+
+def _orders(chain: str, rows: list[_Row]) -> list[str]:
+    """Las órdenes que ponen las que no están, cada una en su sitio entre las que ya están."""
+    out, i = [], 0
+    while i < len(rows):
+        j = i
+        while j < len(rows) and not rows[j].handle:
+            j += 1
+        new = [r.text for r in rows[i:j]]
+        if i:
+            out += [f"add rule inet arx {chain} position {rows[i - 1].handle} {t}" for t in reversed(new)]
+        elif j < len(rows):
+            out += [f"insert rule inet arx {chain} position {rows[j].handle} {t}" for t in new]
+        else:
+            out += [f"add rule inet arx {chain} {t}" for t in new]
+        i = j + 1
+    return out
+
+
+def _in_order(v: _View, chain: str, dark) -> list[list[tuple[str, str]]]:
+    """Las reglas de Arx en una cadena, por piezas y en su orden: lo que deja pasar, y lo que corta detrás. `dark`: de qué piezas de las
+    que ahora no se pueden comparar van también, con su texto."""
+    there, all_lines, out = {r.does for r in v.table.rules.get(chain, ())}, v.lines(), []
+    for parts, names in ((v.passes, v.passes), (v.pieces, sorted(v.pieces, key=lambda n: n != "crowdsec"))):
+        for name in names:
+            p, lines = parts[name], all_lines[name]
+            said = [m.group(2) for m in map(_RULE.fullmatch, lines) if m and m.group(1) == chain]
+            want = [(d, t) for (c, d), t in p.rules.items() if c == chain] if p else [("", t) for t in said if name in dark]
+            if name.startswith("live") and want:     # las de las sesiones de SSH abiertas: las que estaban o, si algo sigue confinado
+                want = [x for x in want if x[0] in there] or \
+                    (want[-1:] if any(_saved(n) != [] for n in _made(lines)) else [])      # (o no se sabe), la de ahora
+            out.append(want[::-1] if parts is v.passes else want)  # las que dejan pasar se ponen siempre las primeras
+    return out
+
+
+def _mend(v: _View, others: bool, dark: bool):
+    """El guion que pone bien lo que no lo está, sin tocar lo demás, con lo que se le dé para los conjuntos que hace otra vez.
+    `others`: las reglas que no son de estas piezas también vuelven a una cadena que hay que hacer otra vez, con el texto que les da
+    nft (None si no lo da); `dark`: si no, las de las piezas que ahora no se pueden comparar, con el suyo."""
+    keys = {**{n: _groups()[n][0] for n, p in v.pieces.items() if not p}, **{n: next(iter(_made(v.ways[n])), "") for n, p in v.passes.items() if not p}}
+    rules, mine = v.table.rules, v.mine()
+    whole, short, remade = ({d.at for d in v.found if d.what == what} for what in ("unhooked", "missing", "set"))
+    gone = {int(d.which) for d in v.found if d.what in ("passes", "stale")}
+    touched = whole | short | {c for c, rs in rules.items() if any(r.handle in gone or remade.intersection(r.sets) for r in rs)}
+    gone |= {r.handle for c, r in _old(v, mine) if c in touched}
+    drops, chains, adds = [], [], []
+    used = {n for c, rs in rules.items() if c not in touched for r in rs for n in r.sets}
+    for chain in sorted(touched):
+        rows, again = [], [r for r in rules.get(chain, ()) if chain in whole or remade.intersection(r.sets)]
+        texts = nftrules.texts(chain) if others and any((chain, r.does) not in mine for r in again) else {}
+        for r in rules.get(chain, ()):
+            if r.handle in gone:
+                continue
+            if r not in again:
+                rows.append(_Row(r.handle, r.does, ""))
+                used.update(r.sets)
+            elif text := mine.get((chain, r.does)) or texts.get(r.handle):
+                rows.append(_Row(0, r.does, text))
+            elif others:
+                return None
+        spot, blind = 0, {n for n, key in keys.items() if dark and not others and (chain in whole or any(key in r.sets for r in again))}
+        for want in _in_order(v, chain, blind) if chain in CHAINS else ():
+            spot = _place(rows, want, spot)
+        if chain in whole:
+            chains += [f"add chain inet arx {chain}", f"flush chain inet arx {chain}", f"delete chain inet arx {chain}",
+                       next(ln for ln in _groups()["base"][1] if ln.startswith(f"add chain inet arx {chain} {{"))]
+        else:
+            stay = {r.handle for r in rows}
+            drops += [f"delete rule inet arx {chain} handle {r.handle}" for r in rules.get(chain, ()) if r.handle not in stay]
+        adds += _orders(chain, rows)
+    clears = [f"delete set inet arx {n}" for n in sorted(remade | _meters(adds) - used) if n in v.table.sets]
+    news = {n: line for p in v.pieces.values() if p for n, (_want, line) in p.sets.items() if n in remade}
+
+    def script(saved: dict[str, list[str]]) -> str:
+        lines = [*drops, *chains, *clears, *(_roomy(ln, saved) for ln in news.values()), *_elements(saved), *adds]
+        return "\n".join([*lines, ""])
+    return script
+
+
+def _script(v: _View, dark: bool, cut: str):
+    """La tabla entera, de nuevo, en una transacción: hasta que entra corta la de antes, y desde que entra, esta. `dark`: también con
+    las piezas que ahora no se pueden comparar."""
+    v = v._replace(pieces={n: p for n, p in v.pieces.items() if p or dark}, passes={n: p for n, p in v.passes.items() if p or dark})
+    lines = [ln for n in v.pieces for ln in _groups()[n][1] if n != "crowdsec" or ln.startswith("add set ")]
+    lines += [ln for n in v.passes for ln in _made(v.ways[n]).values()]
+    first = v._replace(pieces={n: p for n, p in v.pieces.items() if n == "crowdsec"})
+    for chain in CHAINS:               # lo que deja pasar, delante; detrás, las decisiones de fuera, y después lo demás
+        lines += [f"insert rule inet arx {chain} {t}" for want in reversed(_in_order(first, chain, first.lines())) for _d, t in reversed(want)]
+
+    def script(saved: dict[str, list[str]]) -> str:
+        made = [_roomy(ln, saved) if ln.startswith("add set ") else ln for ln in dict.fromkeys(lines)]
+        kept = _elements({n: saved[n] for n in _made(lines) if n in saved})
+        return "\n".join(["add table inet arx", "delete table inet arx", *made, *kept]) + "\n" + cut
+    return script
+
+
+def _keep(names) -> dict[str, list[str]]:
+    """Lo que tienen esos conjuntos, para volver a ponerlo."""
+    saved = {n: _saved(n) for n in sorted(set(names) - set(_SCANS))}
+    if lost := [n for n, items in saved.items() if items is None]:
+        vitals.swallowed("tablestate._write", RuntimeError(f"could not be read: {', '.join(lost)}"))
+    return {n: items for n, items in saved.items() if items}
+
+
+def _load(script, saved: dict[str, list[str]]) -> bool:
+    """Carga un guion con lo guardado. Si algo de eso no entra (un servicio que ya no está, algo de un conjunto que era de otra clase),
+    se busca qué es y se carga sin ello: lo que falte lo repone el barrido desde el registro."""
+    if script is None:
+        return False
+    if not (text := script(saved)) or nftrules._load(text):
+        return True
+    if not saved or not nftrules.fits(script({})):
+        return False
+    asked, until = [0], time.monotonic() + CHECKS_S
+
+    def fit(name: str, items: list[str]) -> list[str]:
+        if asked[0] >= CHECKS or time.monotonic() > until:
+            return []
+        asked[0] += 1
+        if nftrules.fits(script({name: items})):
+            return items
+        half = len(items) // 2
+        return fit(name, items[:half]) + fit(name, items[half:]) if half else []
+    good = {n: fit(n, items) for n, items in saved.items()}
+    if less := [f"{len(saved[n]) - len(items)} of {n}" for n, items in good.items() if len(items) < len(saved[n])]:
+        vitals.swallowed("tablestate._load", RuntimeError(f"left out: {', '.join(less)}"))
+    return nftrules._load(script({n: items for n, items in good.items() if items}))
 
 
 def _write(v: _View) -> bool:
-    """Escribe la tabla otra vez. Si algo de lo guardado no entra (un servicio que ya no está, un conjunto que era de otra clase), se
-    prueba sin ello: lo que falte lo repone el barrido desde el registro."""
-    from arx.modules import profile, sweepcache
+    """Pone la tabla como Arx la escribió. LockTimeout si otro proceso de Arx está cambiando los bloqueos y no acaba."""
+    from arx.modules import sweepcache
     from arx.modules.response import nft
-    want = profile.enforced_now()
-    names = {n for p in (*v.pieces.values(), *v.passes.values()) if p for n in p.sets if n in v.table.sets and n not in _SCANS}
-    saved = {n: _saved(n) for n in sorted(names)}
-    if lost := [n for n, items in saved.items() if items is None]:
-        vitals.swallowed("tablestate._write", RuntimeError(f"could not be read: {', '.join(lost)}"))
-    saved = {n: items for n, items in saved.items() if items}
-    plain = {n: items for n, items in saved.items() if n in v.pieces.get("base", _Piece({}, {})).sets}
-    cut = cutchain.text() if want else ""
+    kinds = {d.what for d in v.found}
     try:
-        return any(nftrules._load(_script(v, *a)) for a in
-                   ((saved, cut + "".join(w["text"] for w in want.values())), (saved, cut), (plain, cut), ({}, cut)))
+        if "asleep" in kinds:
+            nftrules._load("add table inet arx\n")
+        remade = {d.at for d in v.found if d.what == "set"}
+        with _blocks_lock() if remade else contextlib.nullcontext():
+            saved = _keep(remade & v.table.sets.keys())
+            done = any(_load(_mend(v, others, dark), saved) for others, dark in ((True, True), (False, True), (False, False)))
+        if not done or set(look() or ()) & set(v.found):      # no entra, o sigue mal lo mismo
+            return _whole(v)
+        if kinds - {"asleep", "passes", "stale"}:             # quien tocó eso pudo llevarse lo de los sensores: que lo miren
+            nft._tracking.update(ok_until=0.0, epoch=nft._tracking["epoch"] + 1)
+        return True
     finally:
         sweepcache.forget(("nft",))
-        nft._tracking.update(ok_until=0.0, handle=None, epoch=nft._tracking["epoch"] + 1)   # los sensores ponen otra vez lo suyo
         nft._kernel_verified.update(gen=None)
+
+
+def _blocks_lock():
+    """El cerrojo de los bloqueos, desde que se lee lo que tiene un conjunto hasta que se vuelve a poner: lo que otro proceso de Arx
+    bloquee o suelte va antes o después, nunca en medio."""
+    return config.locked(timeout=LOCK_S, soft=True)
+
+
+def _whole(v: _View) -> bool:
+    """La tabla entera, cuando no entra solo lo que falta."""
+    from arx.modules import profile
+    from arx.modules.response import nft
+    want = profile.enforced_now()
+    cut = cutchain.text() if want else ""
+    names = {n for name in v.pieces for n in _made(_groups()[name][1])} | {n for ls in v.ways.values() for n in _made(ls)}
+    with _blocks_lock():
+        saved = _keep(names & v.table.sets.keys())
+        done = any(_load(_script(v, dark, extra), kept) for kept in (saved, {}) for dark in (True, False)
+                   for extra in dict.fromkeys((cut + "".join(w["text"] for w in want.values()), cut, "")))
+    if done:
+        nft._tracking.update(ok_until=0.0, handle=None, epoch=nft._tracking["epoch"] + 1)   # los sensores ponen otra vez lo suyo
+    return done
 
 
 def check(who=(), pause=None) -> dict | None:
@@ -327,6 +537,7 @@ def check(who=(), pause=None) -> dict | None:
         if not found:
             if found is not None:
                 _remember()
+                _busy[0] = 0
             return None
         for _ in range(SETTLES):       # ¿la está escribiendo otro proceso de Arx?
             (pause or time.sleep)(SETTLE_S)
@@ -345,12 +556,19 @@ def check(who=(), pause=None) -> dict | None:
         if not v or not v.found:
             return None
         owned = v.found[0].what == "owned"
-        done = not owned and _write(v)
+        try:
+            done, _busy[0] = not owned and _write(v), 0
+        except config.LockTimeout as err:      # en la vuelta siguiente; si tampoco se puede, se dice una vez
+            vitals.counted("tablestate.check", err)
+            _busy[0] += 1
+            if _busy[0] != 2:
+                return None
+            done = False
         left = look() if done else v.found
-        if left:
-            _wait.update(until=time.monotonic() + AGAIN_S, **{"for": left})
-        else:
+        if not left:
             _remember()
+        elif not _busy[0]:
+            _wait.update(until=time.monotonic() + AGAIN_S, **{"for": left})
         if not news and not left:
             return None
         event = {"at": time.time(), "found": v.found, "left": left or (), "who": list(who)[:4],
@@ -390,8 +608,9 @@ def findings() -> list[dict]:
             "missing": tr("rules of Arx's were missing or were others in {at}"), "set": tr("the set {at} was another")}
     where: dict[str, list[str]] = {}
     for d in found:
-        if d.at not in where.setdefault(d.what, []):
-            where[d.what].append(d.at)
+        kind = "missing" if d.what == "stale" else d.what
+        if d.at not in where.setdefault(kind, []):
+            where[kind].append(d.at)
     what = "; ".join(says[k].replace("{at}", ", ".join(ats[:4]) + ("…" if len(ats) > 4 else "")) for k, ats in where.items())
     if left:
         end = tr("it could not be put back: Arx's blocks may not be cutting")

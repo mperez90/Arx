@@ -655,8 +655,14 @@ class CapsArxInstallsAndCapsAbove(StateDir):
                  ([exe, "--config", conf_systemd], None),
                  ([exe], None),                                    # sin decirlo, no se supone
                  ([exe, "--cgroup-driver", "systemd"], None))
+        from arx.modules import exeid
         with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(exeid, "another", lambda pid, path, proc: self.other), \
                 mock.patch.object(vitals, "kubelet_package_file", lambda exe: True):
+            self.other = True                                      # con esa ruta, corre otro fichero
+            vitals.reset()
+            self.assertIsNone(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", cases[0][0], exe)}), mode="auto"))
+            self.other = False
             for args, want in cases:
                 vitals.reset()
                 self.assertEqual(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", args, exe)}), mode="auto"),

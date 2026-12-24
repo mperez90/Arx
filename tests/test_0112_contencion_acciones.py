@@ -688,7 +688,7 @@ class ConcreteProcesses(Isolated):
 
     def test_a_system_program_is_not_suspended_all_at_once(self):
         with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4194407, 4194408]), \
-                mock.patch.object(response, "_packaged", lambda exe: True):
+                mock.patch.object(response, "_packaged", lambda exe, *_pid: True):
             status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
         self.assertIsNone(revert)
         self.assertEqual(self.sent, [])
@@ -701,7 +701,7 @@ class ConcreteProcesses(Isolated):
             births.update({4194407: 5, 4194408: 6})
             return [4194407, 4194408]
         with mock.patch.object(response, "_pids_for_exe", pids), \
-                mock.patch.object(response, "_packaged", lambda exe: False):
+                mock.patch.object(response, "_packaged", lambda exe, *_pid: False):
             status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
         self.assertEqual(sorted(p for p, _s, _k in self.sent), [4194407, 4194408])
         self.assertEqual((revert["pids"], revert["births"], revert["pid_only"]), ([4194407, 4194408], {"4194407": 5, "4194408": 6},

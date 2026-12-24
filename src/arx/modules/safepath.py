@@ -29,6 +29,7 @@ import contextlib
 import errno
 import os
 import platform
+import re
 import stat
 import struct
 import sys
@@ -222,7 +223,8 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
 
 def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label: str | None = None) -> bool:
     """Lo mismo que `replace_file`, para quien tiene que decir por qué no pudo: lanza el OSError de lo que falló (sin sitio, un
-    error del disco), con el fichero de antes entero en su sitio, y no da por puesto lo que no llegó al disco con su nombre.
+    error del disco), con el fichero de antes entero en su sitio, y no da por puesto lo que no llegó al disco con su nombre
+    (`config.NotDurable`: el fichero ya es el nuevo).
     Devuelve si quedó con su etiqueta."""
     import secrets
 
@@ -250,7 +252,11 @@ def put(path: str, data, mode: int, owner: tuple[int, int] | None = None, label:
                 pass
             os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
             placed = True
-            config.sync_dirfd(dfd)
+            try:
+                config.sync_dirfd(dfd)
+            except OSError as e:
+                config.say_unwritten(path, e)
+                raise config.not_durable(path, e) from e
             config._note_written(path)
             return label_ok
         finally:
@@ -1128,6 +1134,64 @@ def open_in_root(rootdir: str, path: str) -> tuple[int, os.stat_result] | None:
         return _reopen_checked(pfd)
     finally:
         os.close(rfd)
+
+
+def stat_as(rootdir: str, name: str, start: str | None = None) -> tuple[os.stat_result, str | None] | None:
+    """(stat, ruta de verdad dentro de esa raíz) de `name` tal como lo resuelve un proceso cuya raíz es `rootdir`
+    (/proc/<pid>/root), desde `start` si es una ruta relativa (/proc/<pid>/cwd, /proc/<pid>/fd/N): un enlace absoluto
+    empieza en esa raíz y no en la del host, y `..` no sale de ella. Tramo a tramo, por descriptores: vale en cualquier
+    núcleo. La ruta es None si se partió de `start`. None si no está o no se puede mirar."""
+    flags = (O_PATH or os.O_RDONLY) | _DIR | CLOEXEC
+    m = re.match(r"/proc/(\d+)/", rootdir)
+    pid = int(m.group(1)) if m else None
+    try:
+        rfd = os.open(rootdir, flags)
+    except OSError:
+        return None
+    here = None
+    try:
+        top = os.fstat(rfd)
+        here = os.dup(rfd) if name.startswith("/") or start is None else os.open(start, flags)
+        real: list[str] | None = [] if name.startswith("/") or start is None else None
+        parts, links, st = name.split("/"), 0, None
+        while parts:
+            part = parts.pop(0)
+            if part in ("", "."):
+                continue
+            if _fd_fuse_risky(here, pid):
+                return None
+            if part == "..":
+                now = os.fstat(here)
+                if (now.st_dev, now.st_ino) == (top.st_dev, top.st_ino):
+                    continue
+            else:
+                st = os.stat(part, dir_fd=here, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    target, links = os.readlink(part, dir_fd=here), links + 1
+                    if links > MAX_LINKS or not target:
+                        return None
+                    parts = target.split("/") + parts
+                    if target.startswith("/"):
+                        os.close(here)
+                        here, real = None, []
+                        here = os.dup(rfd)
+                    continue
+                if not any(p not in ("", ".") for p in parts):
+                    if parts and not stat.S_ISDIR(st.st_mode):
+                        return None        # «fichero/»
+                    return st, None if real is None else "/" + "/".join([*real, part])
+            nxt = os.open(part, flags | NOFOLLOW, dir_fd=here)
+            os.close(here)
+            here = nxt
+            if real is not None:
+                real = real[:-1] if part == ".." else [*real, part]
+        return os.fstat(here), None if real is None else "/" + "/".join(real)
+    except (OSError, ValueError):
+        return None
+    finally:
+        for fd in (rfd, here):
+            if fd is not None:
+                os.close(fd)
 
 
 def _foreign_fuse(rootdir: str, path: str) -> bool:
