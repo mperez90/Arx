@@ -42,6 +42,7 @@ class VM:
     def run(self, code: bytes, ctx: int = CTX, limit: int = 20000) -> int:
         r = [0] * 11
         r[1], r[10], pc = ctx, STACK, 0
+        self.put(STACK - 512, b"\xA5" * 512)                # la pila no llega a ceros: lo que se lee, antes se escribió
         insns = [struct.unpack("<BBhi", code[i:i + 8]) for i in range(0, len(code), 8)]
         for _ in range(limit):
             op, regs, off, imm = insns[pc]

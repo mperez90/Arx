@@ -227,6 +227,8 @@ class WhatTheyDo(unittest.TestCase):
         self.assertEqual(self.judged(), (self.LAST, 0, 77, 0))
         self.assertEqual(self.ask([*self.LOOKS, bpflsm.call(self.SET)], who=self.GATE, number=None), 0)
         self.assertEqual(self.judged(), (self.SET, 1, 77, 0))
+        self.assertEqual(self.ask([bpflsm.mov_imm(0, 1), bpflsm.exit_()], who=self.GATE), 0)
+        self.assertEqual(self.judged(), (0, 0, 77, 0), "sin ninguna llamada, ninguna")
 
     def test_the_reference_calls_only_that(self):
         code = sysctlguard.reference()
