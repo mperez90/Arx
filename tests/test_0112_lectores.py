@@ -311,6 +311,25 @@ class WhoWasIt(unittest.TestCase):
             self.assertTrue(got.get("odd"), (head, flags))
             self.assertNotIn("told", got)
 
+    def test_a_script_whose_interpreter_is_another(self):
+        """El núcleo dijo cuál se ejecutó primero, no todo lo que corre: ni es él ni es quien lanzó a otro."""
+        said = {"key": key("/srv/copia.py"), "gen": 0, "flags": 0, "at": 0}
+        Processes(self, {}).first["/srv/copia.py"] = [PY]
+        scripts = mock.Mock(**{"name.return_value": "/srv/copia.py"})
+        line = (PY, ["python3", "/srv/copia.py"], "/")
+        self.assertEqual(secretreads._attested(line, said, scripts)["script"], "/srv/copia.py")
+        for flags in (execscript.CHAIN, execscript.CHAIN | execscript.VIA, execscript.SEED, execscript.SEED | execscript.VIA):
+            self.assertIsNone(secretreads._attested(line, {**said, "flags": flags}, scripts), flags)
+
+    def test_what_was_running_before_is_only_what_its_command_line_says(self):
+        got = self.exec_("python3 /srv/copia.py", "/srv/copia.py", [PY], execscript.SEED)
+        self.assertEqual((got["script"], got["before"]), ("/srv/copia.py", True))
+        self.assertNotIn("told", got)
+        self.assertNotIn("odd", got)
+        got = self.exec_("java -jar /srv/copia.jar", "/srv/copia.sh", [BASH], execscript.SEED | execscript.VIA, exe=JAVA, comm="java")
+        self.assertNotIn("told", got)
+        self.assertNotIn("by", got, "ni lo que lanzó uno de esos")
+
     def test_through_env_it_is_that_script(self):
         got = self.exec_("python3 /srv/copia.py", "/srv/copia.py", ["/usr/bin/env", "python3"], execscript.VIA)
         self.assertEqual((got["script"], got["told"]["same"], "by" in got), ("/srv/copia.py", True, False))
@@ -684,6 +703,9 @@ class WhatTheKernelSaw(_Server):
             mute = self.said({**e, "mute": True})["why"]
             self.assertNotIn("por su ruta", mute)
             self.assertIn("arx doctor", mute)
+            before = self.said({**e, "before": True})              # corría desde antes que Arx: tampoco, hasta que se reinicie
+            self.assertNotIn("set", before)
+            self.assertIn("reinícialo y acepta el aviso siguiente", before["why"])
             self.nobody({**e, "code": {"-c": "/tmp/x.py"}}, "con código de otro")
             self.others.add(script)
             self.nobody(e, "que otro puede escribir")

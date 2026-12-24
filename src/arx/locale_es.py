@@ -10222,6 +10222,10 @@ ES = {
     "from it:  {line}":
         "que es {path} solo lo dice su línea de órdenes, y ahí cada proceso escribe lo que quiere. Si es tuyo, excluye de "
         "él:  {line}",
+    "  · It was already running when Arx began to note which script each process runs. If it is run by its path, restart it "
+    "and accept the next warning":
+        "  · Ya estaba en marcha cuando Arx empezó a apuntar qué guion corre cada proceso. Si se lanza por su ruta, reinícialo "
+        "y acepta el aviso siguiente",
     "  · To be able to accept it, run it by its path (its first line `#!` and the interpreter, and chmod +x), or from a "
     "script that is run that way: the kernel then says which one it is":
         "  · Para poder aceptarlo, lánzalo por su ruta (su primera línea con `#!` y el intérprete, y chmod +x), o desde un "

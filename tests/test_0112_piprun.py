@@ -203,6 +203,11 @@ class WhatRan(_Seen):
             piprun.on_exec(11)                          # los demás, que ya han tenido tiempo
         self.assertEqual([r[1] for r in piprun.runs()], [exe, mine])
         self.assertFalse(piprun._asked)
+        self.empty()
+        piprun.note(7, exe)
+        with mock.patch.object(piprun.time, "monotonic", lambda: 1000.0), mock.patch.object(piprun.time, "time", lambda: 5000.0):
+            piprun.on_exec(7)
+        self.assertEqual(piprun._runs[0][0], 4001.0, "la hora del exec, no la de cuando se mira")
 
     def test_it_does_not_grow(self):
         for i in range(piprun.MAX * 2):

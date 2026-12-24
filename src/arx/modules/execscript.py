@@ -13,7 +13,7 @@ escribir como quiera, no interviene.
   · sched_process_free: el proceso ya no existe.
 
 Lo que no pasa por ahí no tiene guion atestiguado: `python3 /ruta`, `java -jar`, o un proceso de antes. Los guiones que ya
-corrían al empezar se apuntan una vez desde /proc (SEED). Los mapas y los programas quedan clavados en bpffs junto a los del linaje:
+corrían al empezar se apuntan una vez desde /proc (SEED): dicen que ya corrían, no cuáles son. Los mapas y los programas quedan clavados en bpffs junto a los del linaje:
 un gate nuevo sigue donde lo dejó el anterior.
 """
 from __future__ import annotations

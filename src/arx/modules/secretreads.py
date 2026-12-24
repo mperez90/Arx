@@ -371,9 +371,10 @@ def _told_what(script: str) -> bool:
 def _attested(line: tuple | None, said: dict, scripts) -> dict | None:
     """El guion que el núcleo atestiguó (`said`), como lo da parse: {lang, script, code, files, told}. Su ruta es la que diga
     la línea de órdenes o la del exec, la que sea de verdad ese fichero; si ya no lo es ninguna (se actualizó, se borró), la
-    del exec. Lo que cargue de otro lo dice su primera línea. None si no se sabe cuál es."""
+    del exec. Lo que cargue de otro lo dice su primera línea. None si no se sabe cuál es: su intérprete es otro guion, o lo
+    apuntado no salió de su exec sino de su línea de órdenes (SEED: ya corría), que no atestigua nada."""
     from arx.modules import execscript
-    if said["flags"] & execscript.CHAIN:
+    if said["flags"] & (execscript.CHAIN | execscript.SEED):
         return None
     exe, argv, cwd = line or ("", [], None)
     p, name = parse(exe, argv, cwd), scripts.name(said) if scripts is not None else None
@@ -422,7 +423,9 @@ def look(rec: dict, scripts=None) -> dict:
     me = parse(*here) if here else {}
     if here and me.get("lang") != "any":
         own = _own_script(here, said, scripts)
-        if own is None and said is not None and not said["flags"] & execscript.VIA:
+        if own is None and said is not None and said["flags"] & execscript.SEED:
+            out["before"] = True           # ya corría: solo se sabe lo que dice su línea de órdenes
+        elif own is None and said is not None and not said["flags"] & execscript.VIA:
             out["odd"] = True              # corre un guion, y no se sabe cuál
         me = own or me
     env = _env(pid, me.get("lang")) if here else {}
@@ -964,7 +967,9 @@ def finding(e: dict) -> dict | None:
                         tr("only its command line says that it is {path}, and a process writes there whatever it wants. If "
                            "it is yours, exclude from it:  {line}", path=who["path"],
                            line=exclusion(who["tool"], files))
-                        + (tr("  · To be able to accept it, run it by its path (its first line `#!` and the interpreter, "
+                        + (tr("  · It was already running when Arx began to note which script each process runs. If it is "
+                              "run by its path, restart it and accept the next warning") if codes and e.get("before") else
+                           tr("  · To be able to accept it, run it by its path (its first line `#!` and the interpreter, "
                               "and chmod +x), or from a script that is run that way: the kernel then says which one it is")
                            if codes else "")),
                 "target": target,

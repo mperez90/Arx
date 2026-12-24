@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
 
 from arx.modules import (  # noqa: E402
-    containers, exeid, fsworker, fusefence, kshield, pkgdb, pkgtx, procid, provenance, rpmtrust, safepath, statsig,
+    containers, exeid, fsworker, fusefence, kshield, opwrites, pkgdb, pkgtx, procid, provenance, rpmtrust, safepath, statsig,
 )
 
 T0 = 1_700_000_000.0
@@ -128,6 +128,8 @@ class WhatAProcessRuns(_Procs):
             self.hashed.clear()
             self.assertEqual(self.run_(copy), exeid.COPY)
             self.assertIn("/proc/7/exe", self.hashed, times)
+        self.assertNotIn(statsig.sig(os.stat(copy)), exeid._sums)
+        self.assertLessEqual(len(exeid._sums), 1, "solo el de la ruta, que ya no cambia")
 
     def test_another_content(self):
         for name, text in (("a", "y" * 100), ("b", "x" * 99)):
@@ -282,6 +284,20 @@ class AsItResolvesIt(_Files):
         self.link("a", "b")
         self.link("b", "a")
         self.assertIsNone(self.ino("/a"))
+
+    def test_what_another_process_opened_by_its_name(self):
+        """opwrites: ¿es ese fichero el que abrió, tal como lo resuelve él?"""
+        box = os.path.join(self.root, "box")
+        mine = self.file("box/srv/dato")
+        self.file("srv/dato")
+        os.makedirs(os.path.join(self.root, "proc/7"))
+        os.symlink(box, os.path.join(self.root, "proc/7/root"))
+        os.symlink(os.path.join(box, "srv"), os.path.join(self.root, "proc/7/cwd"))
+        os.symlink("/srv/dato", os.path.join(box, "enlace"))
+        st = os.stat(mine)
+        for name in ("/enlace", "/srv/dato", "dato", "../enlace"):
+            self.assertTrue(opwrites._resolves_to(7, None, name, (st.st_dev, st.st_ino), os.path.join(self.root, "proc")), name)
+        self.assertFalse(opwrites._resolves_to(7, None, "/no", (st.st_dev, st.st_ino), os.path.join(self.root, "proc")))
 
     def test_from_a_folder_of_its_own(self):
         self.assertEqual(self.ino("bin/runc", os.path.join(self.c, "usr")), (True, None))
