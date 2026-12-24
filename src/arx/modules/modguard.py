@@ -1350,7 +1350,8 @@ def _kdump_finding(e: dict, who: str) -> dict | None:
             "why": tr("the crash kernel is what runs if the server panics. To have it again:  arx protect modules unlock "
                       "--minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)"),
             "fp_key": f"kernel_code_unload|{'window' if e.get('window') == 'open' else 'none'}|"
-                      f"{e.get('exe') or e.get('comm')}|{int(float(e.get('at') or 0)) // 3600}"}
+                      f"{e.get('exe') or e.get('comm')}|{target['unit'] or e.get('session_uid')}|"
+                      f"{int(float(e.get('at') or 0)) // 3600}"}
 
 
 def _kexec_finding(e: dict, who: str) -> dict:

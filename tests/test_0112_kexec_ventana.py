@@ -544,7 +544,9 @@ class Told(unittest.TestCase):
             return m.findings([self.ev(**{"unit": "kdump.service", "kind": "kdump", **kw})])[0]["fp_key"]
         keys = [key(), key(why_not="turn"), key(why_not="conf"), key(why_not="unit"), key(window="other"),
                 key(kind="kexec"), key(kind="kexec", window="other"), key(kind="kdump_unload", decision="allowed", at=5),
-                key(kind="kdump_unload", decision="allowed", at=5, window="open")]
+                key(kind="kdump_unload", decision="allowed", at=5, window="open"),
+                key(kind="kdump_unload", decision="allowed", at=5, unit="cron.service"),
+                key(kind="kdump_unload", decision="allowed", at=5, unit=None, session_uid=1000)]
         self.assertEqual(len(set(keys)), len(keys))
         self.assertEqual(key(), key())
 
