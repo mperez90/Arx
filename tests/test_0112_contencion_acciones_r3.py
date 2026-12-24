@@ -520,10 +520,12 @@ class ScriptOfAnEndedProcess(Isolated):
         self.assertEqual(execwatch.script_root(os.getpid()), "host")
         self.assertEqual(execwatch.script_root(NOPID), "unknown")
 
-    @unittest.skipUnless(LINUX and ROOT and shutil.which("unshare") and shutil.which("chroot"), "lab: root")
+    @unittest.skipUnless(LINUX and ROOT, "lab: root")
     def test_a_chrooted_process_that_ended_does_not_copy_the_hosts_file(self):
         """Con un ELF estático propio (verificación final, N4): copiar /bin/sleep no vale con coreutils-single
-        (RHEL 10, Alma 10, Fedora: es un script) ni con el coreutils de Rust."""
+        (RHEL 10, Alma 10, Fedora: es un script) ni con el coreutils de Rust. Sin unshare(1) ni chroot(1), que no
+        están en todas partes ni con los mismos permisos."""
+        import ctypes
         from arx.modules import execwatch
         from test_0112_contencion_acciones import tiny_elf
         r = os.path.join(self.d, "croot")
@@ -531,7 +533,14 @@ class ScriptOfAnEndedProcess(Isolated):
         os.makedirs(os.path.join(r, "bin"))
         if not tiny_elf(os.path.join(r, "bin", "espera")):
             self.skipTest("sin ELF de prueba para esta arquitectura")
-        p = subprocess.Popen(["unshare", "-m", "chroot", r, "/bin/espera"])   # unshare y chroot hacen exec: su pid
+        libc = ctypes.CDLL(None, use_errno=True)
+
+        def inside():
+            if libc.unshare(0x00020000):                                 # CLONE_NEWNS
+                raise OSError(ctypes.get_errno(), "unshare")
+            os.chroot(r)
+            os.chdir("/")
+        p = subprocess.Popen(["/bin/espera"], preexec_fn=inside)
         self.addCleanup(lambda: (p.kill(), p.wait()))
         pid = p.pid
         for _ in range(100):

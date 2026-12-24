@@ -4425,6 +4425,8 @@ ES = {
         '  directorios    {n} marcados uno a uno',
     '  directories    {n} marked one by one (at most {cap})':
         '  directorios    {n} marcados uno a uno (como mucho {cap})',
+    "it looks {n} folders up; a program deeper than that counts as inside, and it is said":
+        "mira {n} carpetas hacia arriba; un programa más hondo cuenta como dentro, y se dice",
     '  root zones     in the kernel, by their folder: {z}':
         '  zonas raíz     en el núcleo, por su carpeta: {z}',
     '  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}':
@@ -10419,6 +10421,9 @@ ES = {
         "mantiene la protección del gate durante una actualización del paquete (lo lanza el guardián)",
     "not checked: the gate does not answer (see the service check)":
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "send this report (arx doctor --json)": "envía este informe (arx doctor --json)",
+    "kernel brake: this kernel has the {h} hook but not what Arx reads from it ({what})":
+        "freno del núcleo: este núcleo tiene el gancho {h} pero no lo que Arx lee de él ({what})",
     "kernel brake: this kernel's BTF does not name {args}; it uses their usual place":
         "freno del núcleo: el BTF de este núcleo no nombra {args}; usa su sitio de siempre",
     "a folder or a file of a valuable tree leaves it only with a window of an Arx account: open it with  sudo arx "

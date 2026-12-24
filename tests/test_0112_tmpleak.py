@@ -1297,6 +1297,22 @@ class AnEventsPidThatIsAnotherProcess(unittest.TestCase):
             with self.births(100, 200):                  # reutilizado mientras se miraba
                 self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
 
+    def test_with_another_mount_namespace_its_root_is_not_asked(self):
+        from arx.modules import fsworker
+        asked = []
+        with mock.patch.object(execwatch.os, "readlink", lambda p: "mnt:[2]" if "4194500" in p else "mnt:[1]"), \
+                mock.patch.object(fsworker, "stat", lambda p: asked.append(p)):
+            with self.births(100):
+                self.assertEqual(execwatch.script_root(4194500, 100), "own")
+            with self.births(100, 200):
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+        self.assertEqual(asked, [])
+        with mock.patch.object(execwatch.os, "readlink", lambda p: "mnt:[1]"), self.births(100):
+            with mock.patch.object(fsworker, "stat", lambda p: None):          # el mismo, y su raíz no se sabe
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+            with mock.patch.object(fsworker, "stat", lambda p: {"dev": 1, "ino": 1}):       # un chroot
+                self.assertEqual(execwatch.script_root(4194500, 100), "own")
+
     def test_its_input_only_from_the_same_process(self):
         ev = self.ev(argv=["bash"], parent_title="sh -c curl x | bash")
         with mock.patch.object(execwatch.os, "readlink", lambda p: "/dev/null"):
