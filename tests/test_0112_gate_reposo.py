@@ -6,6 +6,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ast  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -16,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import sdbus  # noqa: E402
-from arx.modules import arxprog, kguard, kshield, pkgseal, rootcheck, rpmdb, selfprotect, vitals  # noqa: E402
+from arx.modules import arxprog, bpflsm, gate, kbrake, kguard, kshield, pkgseal, rootcheck, rpmdb, selfprotect, vitals  # noqa: E402
 from test_0112_cuentas_sdbus import FakeSystemd, _Fake  # noqa: E402
 
 GUARD, GATE = "arx.service", "arx-gate.service"
@@ -272,7 +273,7 @@ class WhatTheGateReadsAgain(unittest.TestCase):
 
     def test_the_exceptions_read_the_mounts_and_the_processes_once(self):
         d = os.path.realpath(os.path.dirname(self.status))
-        tools = [f"{d}/{n}" for n in ("runc", "lvm", "blkid")]
+        tools = [f"{d}/{n}" for n in ("runc", "crun", "lvm", "blkid")]
         for p in tools:
             with open(p, "w"):
                 pass
@@ -281,7 +282,7 @@ class WhatTheGateReadsAgain(unittest.TestCase):
         kept = {}
         for name in ("exempt", "hashes", "swapdevs", "arxid"):
             setattr(sh, f"set_{name}", lambda v, name=name: kept.__setitem__(name, v))
-        mounts = f"1 0 0:31 / / rw - x x rw\n2 1 0:45 / {d} rw - x x rw\nmal\n3 1 0:x / {d} rw - x x rw\n"
+        mounts = f"1 0 0:31 / / rw - x x rw\nmal\n3 1 0:x / {d} rw - x x rw\n2 1 0:45 / {d} rw - x x rw\n"
         with mock.patch.object(kguard, "own_mountinfo", return_value=mounts) as read, mock.patch.object(kshield, "_comms", return_value={}) as walk, \
                 mock.patch.object(kshield, "find_tools", lambda names: [p for p in tools if os.path.basename(p) in names]), \
                 mock.patch.object(kshield, "verified_files", frozenset), mock.patch.object(kshield, "RUNTIME_GLOBS", ()), \
@@ -294,7 +295,86 @@ class WhatTheGateReadsAgain(unittest.TestCase):
             os.utime(tools[0], (7, 7))
             self.assertTrue(sh.stale())
         self.assertEqual({struct.unpack("<QIIq", k)[1] for k in kept["exempt"]}, {kguard.kernel_dev(0, 45)})
-        self.assertEqual(kept["hashes"], {tools[0]})
+        self.assertEqual(kept["hashes"], set(tools[:2]))
+
+    def test_the_mounts_are_read_in_order_and_once(self):
+        text = "1 0 0:31 / / rw - x x rw\n2 1 0:x / /srv rw - x x rw\n3 1 0:40 / /srv/mis\\040datos rw - x x rw\n" \
+               "4 1 0:41 / /srv/mis\\040datos rw - x x rw\n"
+        kguard._mounted.cache_clear()
+        with mock.patch.object(kguard, "textlines", side_effect=kguard.textlines) as split:
+            for path, minor in (("/srv/mis datos/a", 41), ("/srv/mis datos", 41), ("/srv/mis datosb", 31), ("/srv", 31)):
+                self.assertEqual(kguard.sb_dev(path, text), kguard.kernel_dev(0, minor))       # el de encima, el último
+        self.assertEqual(split.call_count, 1)
+
+    def test_only_an_engine_says_where_its_runtime_is(self):
+        d = os.path.realpath(os.path.dirname(self.status))
+        for pid, comm in (("10", "dockerd"), ("11", "containerd-shim-runc-v2"), ("12", "nginx"), ("x", "dockerd")):
+            os.makedirs(f"{d}/proc/{pid}")
+            os.makedirs(f"{d}/opt/{comm}", exist_ok=True)
+            with open(f"{d}/proc/{pid}/comm", "w") as f:
+                f.write(comm[:15] + "\n")
+            for n in (comm, "runc"):
+                with open(f"{d}/opt/{comm}/{n}", "w"):
+                    pass
+            os.symlink(f"{d}/opt/{comm}/{comm}", f"{d}/proc/{pid}/exe")
+        from arx.modules import procid
+        with mock.patch.object(kshield, "RUNTIME_GLOBS", ()), mock.patch.object(kshield, "RUNTIME_CONFIGS", ()), \
+                mock.patch.object(procid, "trusted_file", os.stat):
+            comms = kshield._comms(f"{d}/proc")
+            self.assertEqual(comms, {"10": "dockerd", "11": "containerd-shim", "12": "nginx"})
+            want = [f"{d}/opt/{n}/runc" for n in ("containerd-shim-runc-v2", "dockerd")]
+            self.assertEqual(sorted(kshield.engine_runtimes(f"{d}/proc", comms)), want)
+            self.assertEqual(sorted(kshield.engine_runtimes(f"{d}/proc")), want)
+
+
+# Los hilos del gate que dan vueltas aunque no pase nada: (dónde, su función, la espera o esperas, el periodo en segundos).
+ROUNDS = {
+    "main": (gate, "loop_once", ("POLL_MS / 1000",), gate.POLL_MS / 1000),
+    "arx-kcover": (selfprotect, "_kc_loop", ("kguard.POLL_S",), kguard.POLL_S),
+    "arx-gate-limits": (gate, "loop", ("LIMITS_EVERY_S",), gate.LIMITS_EVERY_S),
+    "arx-gate-watchdog": (gate, "_watchdog", ("THREADS_EVERY_S",), gate.THREADS_EVERY_S),
+    "arx-gate-shutdown": (selfprotect, "_follow_loop", ("FOLLOW_S",), selfprotect.FOLLOW_S),
+    "arx-readers": (selfprotect, "_readers_loop", ("READERS_WAIT_S", "READERS_AGAIN_S"), selfprotect.READERS_WAIT_S),
+    "arx-stop": (selfprotect, "_loop", ("STOP_LOOK_S", "STOP_AGAIN_S"), selfprotect.STOP_LOOK_S),
+    "arx-gate-units": (selfprotect, "_units_loop", ("UNIT_CACHE_S",), selfprotect.UNIT_CACHE_S),
+    "arx-gate-apart": (gate, "_settle_loop", ("SETTLE_AGAIN_S",), gate.SETTLE_AGAIN_S),
+    "arx-kbrake": (kbrake, "_links_loop", ("LINKS_EVERY_S",), kbrake.LINKS_EVERY_S),
+    "arx-gate-writer": (gate, "_run", ("WRITER_IDLE_S",), gate.WRITER_IDLE_S),
+}
+# Los que esperan a que alguien llame, los de una sola vez y los que no son del gate.
+NO_ROUNDS = {"arx-gate-protect", "arx-gate-client", "arx-gate-leave", "arx-close", "arx-close-", "arx-close-links", "arx-kbrake-load", "arx-canary",
+             "arx-gatewake", "arx-launched", "arx-secrets-relay", "arx-tpm-seal"}
+ROUNDS_PER_MIN = 750
+
+
+class HowOftenTheGateWakes(unittest.TestCase):
+    """En reposo, el gate se despierta lo que dice ROUNDS. Un hilo nuevo se apunta aquí con su periodo; si la suma pasa de lo que hay,
+    busca antes quién lo despierte (un evento del núcleo, una señal de systemd, un inotify)."""
+
+    def test_every_thread_is_written_down(self):
+        names = set()
+        for mod in (gate, selfprotect, kbrake, kshield, bpflsm, kguard):
+            with open(mod.__file__, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for call in ast.walk(tree):
+                if isinstance(call, ast.Call) and ast.unparse(call.func) == "threading.Thread":
+                    name = next((k.value for k in call.keywords if k.arg == "name"), None)
+                    names.add(name.value if isinstance(name, ast.Constant) else name.values[0].value if isinstance(name, ast.JoinedStr) else None)
+        self.assertEqual(names, set(ROUNDS) - {"main"} | NO_ROUNDS)
+
+    def test_each_one_waits_what_it_says(self):
+        for thread, (mod, func, want, _) in ROUNDS.items():
+            with open(mod.__file__, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            found = []
+            for fn in ast.walk(tree):
+                if isinstance(fn, ast.FunctionDef) and fn.name == func:
+                    found.append({ast.unparse(c.args[-1]) for c in ast.walk(fn) if isinstance(c, ast.Call) and c.args
+                                  and ast.unparse(c.func).rsplit(".", 1)[-1] in ("wait", "sleep", "select", "poll", "_woken")})
+            self.assertIn(set(want), [w - {"0", "max(0.0, UNIT_SOON_S - (time.monotonic() - last))"} for w in found], thread)     # sin esperar, o tras un aviso
+
+    def test_and_all_of_them_together_are_not_more(self):
+        self.assertLessEqual(sum(60 / every for *_, every in ROUNDS.values()), ROUNDS_PER_MIN)
 
 
 class WhatTheGuardianAsksAgain(unittest.TestCase):

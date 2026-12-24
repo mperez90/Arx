@@ -5409,13 +5409,13 @@ class Keeper:
             rl = self.rl
             try:
                 if rl is None:
-                    time.sleep(1.0)
-                elif rl.wait(1.0):
+                    time.sleep(READERS_WAIT_S)
+                elif rl.wait(READERS_WAIT_S):
                     self._peek_readers()
             except Exception as _err:  # noqa: BLE001 - lo mira también el repaso de cada 200 ms (arx-kcover)
                 if rl is self.rl:          # si no, se cerró mientras se esperaba: lo sustituyó otro
                     vitals.swallowed("selfprotect.Keeper._readers_loop", _err)
-                time.sleep(0.2)
+                time.sleep(READERS_AGAIN_S)
 
     def _tpm_status(self) -> dict:
         """Para arx doctor (T1): lo del TPM visto desde el gate (que puede abrirlo sin avisarse a sí mismo)."""
@@ -10671,6 +10671,7 @@ PLANNED_STOP = "/run/arx/planned-stop"
 # abrió la ventana de una cuenta): cada STOP_RECHECK_S, mientras systemd tenga esa parada pendiente y como mucho
 # STOP_RECHECK_MAX_S (más de lo que espera systemd: TimeoutStopSec=90 en las unidades de Arx).
 STOP_RECHECK_S = 1.0
+STOP_LOOK_S = 1.0        # sin nada que lo despierte, cada cuánto mira arx-stop si le apuntaron algo
 STOP_AGAIN_S = 1.0       # y lo que se espera antes de volver a esperar, si esperar es lo que falló
 ACCEPT_AGAIN_S = 0.2     # tras una conexión que no se pudo atender (sin descriptores, sin tareas), antes de la siguiente
 STOP_RECHECK_MAX_S = 120.0
@@ -11884,7 +11885,7 @@ class StopPolicy:
         while not self._closed:
             asked = False
             try:
-                self._woken(1.0)       # la tubería lo despierta en el acto; sin ella, mira lo apuntado cada segundo
+                self._woken(STOP_LOOK_S)       # la tubería lo despierta en el acto; sin ella, mira lo apuntado cada segundo
                 self._drain()
                 if self._closed:
                     return
@@ -12096,6 +12097,8 @@ UNCHECKED_EVERY_S = 3600.0  # y otra vez cada hora mientras dure
 
 READERS_MAX = 32               # cuántos de una vez se miran al momento (_peek_readers)
 READS_KEEP_S = 60.0            # lo apuntado cuyo intento aún no ha salido, y lo que se vio de cada proceso
+READERS_WAIT_S = 1.0           # arx-readers: lo que espera una lectura nueva antes de volver a mirar qué conjunto hay
+READERS_AGAIN_S = 0.2          # y tras un fallo
 KEY_NAMES = 64                 # inodos de las llaves de Arx cuyo nombre se recuerda (_name_keys)
 
 
