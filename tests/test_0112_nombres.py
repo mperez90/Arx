@@ -10,6 +10,7 @@ import argparse  # noqa: E402
 import ast  # noqa: E402
 import collections  # noqa: E402
 import contextlib  # noqa: E402
+import errno  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
@@ -23,7 +24,7 @@ from unittest import mock  # noqa: E402
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
-from arx import config  # noqa: E402
+from arx import config, fswalk  # noqa: E402
 from arx.modules import filewatch, gate, gate_cli, opwrites, ransomcanary, vitals  # noqa: E402
 
 NAMES = (b"x\xff\xfe", b"dos\nlineas", b"n" * 255)
@@ -62,6 +63,10 @@ class _Gate(unittest.TestCase):
         self.top = os.path.join(self.tmp, "zona")
         os.mkdir(self.top)
 
+    @staticmethod
+    def found(dirs):
+        return lambda tops, limit, scan=None, unread=None: (list(dirs) if tops else [], collections.Counter(), len(dirs))
+
     def made(self):
         """Las carpetas con esos nombres que este sistema de ficheros admite (APFS no admite la que no es UTF-8)."""
         out = []
@@ -91,7 +96,7 @@ class EveryPathIsMarkedAsItIs(_Gate):
             with mock.patch.object(gate.os, "stat", lambda p: st), mock.patch.object(gate.os, "lstat", lambda p: st), \
                     mock.patch.object(filewatch, "sensitive_files", lambda: [path]), \
                     mock.patch.object(ransomcanary, "load", lambda: [{"path": path, "dev": 1, "ino": 2}]), \
-                    mock.patch.object(gate, "_subdirs", lambda top, limit: [path]), \
+                    mock.patch.object(gate, "_subdirs_wide", self.found([path])), \
                     mock.patch("arx.modules.ransomware.data_roots", lambda cfg: []), \
                     mock.patch("arx.modules.ransomware.watch_mounts", lambda roots: [path]), \
                     mock.patch.object(opwrites, "script_dirs", lambda: [path]):
@@ -132,7 +137,7 @@ class OneThatFailsDoesNotStopTheOthers(_Gate):
         with mock.patch.object(gate.os, "stat", lambda p: st), mock.patch.object(gate.os, "lstat", lambda p: st), \
                 mock.patch.object(filewatch, "sensitive_files", lambda: three), \
                 mock.patch.object(ransomcanary, "load", lambda: [{"path": p, "dev": 1, "ino": 2} for p in three]), \
-                mock.patch.object(gate, "_subdirs", lambda top, limit: three), \
+                mock.patch.object(gate, "_subdirs_wide", self.found(three)), \
                 mock.patch.object(gate, "tmpfs_zones", lambda: [{"path": p, "devno": p, "name": p} for p in three]), \
                 mock.patch.object(gate, "root_dirs", lambda tmpfs: []), \
                 mock.patch.object(gate, "container_zones", lambda images: [{"path": p, "container": p} for p in three]), \
@@ -180,12 +185,13 @@ class OneThatFailsDoesNotStopTheOthers(_Gate):
             if efd == fds[1]:
                 g.pending_since = 1.0
                 raise RuntimeError("x")
+            g.answered = False
             g._respond(efd, False)
         g.handle = handle
         with mock.patch.object(gate, "parse", lambda data: [(gate.FAN_OPEN_EXEC_PERM, fd, 7) for fd in fds]):
             g.loop_once()
         self.assertEqual(seen, fds)
-        self.assertEqual(answers, [(fds[0], False), (fds[1], True), (fds[2], False)])
+        self.assertEqual(answers, [(fd, False) for fd in fds])
         self.assertEqual((g.counts["errors"], g.pending_since), (1, 0.0))
         for fd in fds:
             self.assertRaises(OSError, os.fstat, fd)          # y sus descriptores, cerrados
@@ -204,7 +210,7 @@ class AsDeepAsItGoes(_Gate):
         old = sys.getrecursionlimit()
         sys.setrecursionlimit(base + 80)
         try:
-            dirs = gate._subdirs(self.top, 4000)
+            dirs = gate._subdirs_wide([self.top], 4000)[0]
             found = gate._path_of_inode(os.stat(os.path.join(d, "x")).st_ino, [self.top])
         finally:
             sys.setrecursionlimit(old)
@@ -214,11 +220,122 @@ class AsDeepAsItGoes(_Gate):
         for rel in ("a/a/a/a", "b/b", "c/c"):
             os.makedirs(os.path.join(self.top, rel))
         os.symlink("/", os.path.join(self.top, "enlace"))
-        got = [os.path.relpath(d, self.top) for d in gate._subdirs(self.top, 5)]
-        self.assertEqual((len(got), got[0], set(got[1:4])), (5, ".", {"a", "b", "c"}))
-        self.assertIn(got[4], ("a/a", "b/b", "c/c"))
-        self.assertEqual(len(gate._subdirs(self.top, 4000)), 9)
-        self.assertEqual(gate._subdirs(os.path.join(self.top, "no"), 5), [])
+        for dirs in (lambda top, n: gate._subdirs_wide([top], n)[0],
+                     lambda top, n: [d for d, e in fswalk.walk(top, n) if e is None]):
+            got = [os.path.relpath(d, self.top) for d in dirs(self.top, 5)]
+            self.assertEqual((len(got), got[0], set(got[1:4])), (5, ".", {"a", "b", "c"}))
+            self.assertIn(got[4], ("a/a", "b/b", "c/c"))
+            self.assertEqual(len(dirs(self.top, 4000)), 9)
+            self.assertEqual(dirs(os.path.join(self.top, "no"), 5), [])
+
+
+class WhatCouldNotBeLookedAtIsSaid(_Gate):
+    def setUp(self):
+        super().setUp()
+        self.dirs = [os.path.join(self.top, d) for d in ("a", "b", "c")]
+        for d in self.dirs:
+            os.makedirs(os.path.join(d, "x"))
+        self.g.tops = [self.top]
+
+    def without(self, code, *bad, stat_too=True):
+        """Esas carpetas no se dejan mirar: `code`."""
+        real, real_stat = os.scandir, os.stat
+
+        def scandir(d):
+            if d in bad:
+                raise OSError(code, "x")
+            return real(d)
+
+        def stat(p, *a, **k):
+            if p in bad and stat_too:
+                raise OSError(code, "x")
+            return real_stat(p, *a, **k)
+        both = contextlib.ExitStack()
+        both.enter_context(mock.patch.object(os, "scandir", scandir))
+        both.enter_context(mock.patch.object(os, "stat", stat))
+        return both
+
+    def test_how_many_the_first_and_why(self):
+        for stat_too, marked in ((True, 5), (False, 6)):
+            with self.without(errno.ENAMETOOLONG, self.dirs[1], stat_too=stat_too):
+                self.assertEqual(self.g._walk_dirs(), marked)           # las vecinas y lo suyo, marcadas
+            self.assertEqual(self.g.dirs_unread, {"n": 1, "first": self.dirs[1], "why": "OSError ENAMETOOLONG"})
+        gate._save_status(self.g)
+        cover = config.read_json(gate._state_path(), {})["cover"]
+        line = f"  ⚠ sin mirar    1 directorios (el primero: {self.dirs[1]}, OSError ENAMETOOLONG)"
+        self.assertIn(line, gate.cover_lines(cover))
+        self.assertNotIn(line, gate.cover_lines({**cover, "kernel": True, "kernel_roots": cover["tops"]}))
+        self.g.dirs_unread = {**self.g.dirs_unread, "n": 2}             # aunque no cambie nada más, se escribe
+        gate._save_status(self.g)
+        self.assertEqual(config.read_json(gate._state_path(), {})["cover"]["unread"]["n"], 2)
+        self.assertEqual(self.g._walk_dirs(), 7)                        # y si ya se pueden mirar, no hay nada que decir
+        gate._save_status(self.g)
+        self.assertIsNone(config.read_json(gate._state_path(), {})["cover"]["unread"])
+
+    def test_one_that_is_gone_is_not_news(self):
+        for code in (errno.ENOENT, errno.ENOTDIR):
+            with self.without(code, *self.dirs):
+                self.g._walk_dirs()
+            self.assertIsNone(self.g.dirs_unread)
+            lost = []
+            with self.without(code, *self.dirs):
+                self.assertEqual(len(list(fswalk.walk(self.top, 9, lost))), 1)
+            self.assertEqual(lost, [])
+
+    def test_whoever_walks_can_know(self):
+        lost = []
+        with self.without(errno.EIO, self.dirs[0]):
+            got = [d for d, e in fswalk.walk(self.top, 9, lost) if e is None]
+            self.assertEqual(len(got), len([d for d, e in fswalk.walk(self.top, 9) if e is None]))
+        self.assertEqual((len(got), [(d, err.errno) for d, err in lost]), (5, [(self.dirs[0], errno.EIO)]))
+
+    def test_what_was_marked_there_stays_marked(self):
+        inside, out = os.path.join(self.dirs[0], "x"), os.path.join(self.tmp, "fuera")
+        os.mkdir(out)
+        os.mkdir(self.top + "-vecina")
+        handles = {b"dentro": inside, b"fuera": out, b"vecina": self.top + "-vecina", b"honda": self.dirs[2], b"ida": None}
+        dropped = []
+        self.g._open_handle = lambda h: os.open(handles[h], os.O_RDONLY) if handles[h] else -1
+        self.g._unmark_handle = dropped.append
+        self.g._handle = lambda *a: None
+        names = {}
+
+        def fd_path(fd):
+            st = os.fstat(fd)
+            path = next(p for p in handles.values() if p and os.stat(p).st_ino == st.st_ino)
+            names[path] = fd
+            if path == handles[b"honda"]:
+                raise OSError(errno.ENAMETOOLONG, "x")
+            return path
+        with mock.patch.object(gate, "_fd_path", fd_path):
+            self.g.dir_handles = dict.fromkeys(handles, "+")
+            with self.without(errno.ENAMETOOLONG, self.dirs[0]):
+                self.assertEqual(self.g._walk_dirs(), 5 + 2)
+            self.assertEqual((sorted(self.g.dir_handles), sorted(dropped)), ([b"dentro", b"honda"], [b"fuera", b"ida", b"vecina"]))
+            for fd in names.values():
+                self.assertRaises(OSError, os.fstat, fd)
+            self.g._walk_dirs()                                          # visto todo: lo que no está, fuera
+            self.assertEqual((self.g.dir_handles, sorted(dropped)), ({}, sorted(handles)))
+
+    def test_a_path_is_said_short(self):
+        self.g._not_marked("/a" * 3000, "x")
+        self.assertLess(len(self.g.failed[-1]), 300)
+
+    def test_a_new_one_that_fails_does_not_stop_the_others(self):
+        fds = []
+
+        def mark(fd):
+            fds.append(fd)
+            os.close(fd)
+            if len(fds) == 1:
+                raise RuntimeError("x")
+            return True
+        self.g._mark_tree_fd = mark
+        self.g._open_handle = lambda h: os.open(self.top, os.O_RDONLY)
+        with mock.patch.object(gate, "_dfid_names", lambda data: [(b"h", "a"), (b"h", "b")]):
+            self.assertFalse(self.g.mark_new_dirs(b""))
+            self.assertEqual((len(fds), self.g.counts["path_errors"], self.g.failed), (2, 1, ["a: RuntimeError"]))
+            self.assertTrue(self.g.mark_new_dirs(b""))
 
 
 class EveryNoticeCanBeWritten(_Gate):

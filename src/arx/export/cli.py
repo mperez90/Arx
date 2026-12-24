@@ -129,7 +129,7 @@ def _split(v):
 
 def _add(args) -> int:
     from arx.export import sinks
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     exp = cfg.setdefault("export", {})
     lst = exp.setdefault("sinks", [])
     if any(isinstance(s, dict) and s.get("name") == args.name for s in lst):
@@ -180,7 +180,16 @@ def _add(args) -> int:
     from arx.export import runner
     runner.forget(args.name)                      # un destino viejo con ese nombre no deja su cursor
     runner.init_cursor(args.name, bool(args.backfill))
-    config.save_config(cfg)
+    from arx.modules import config_cli
+    ok, why = config_cli.official_save(cfg, f"export add {args.name}")
+    if not ok:
+        if new_secrets:                           # sin el destino, tampoco quedan sus secretos
+            sec = config.load_secrets()
+            for k in new_secrets:
+                sec.pop(sinks.secret_key(args.name, k), None)
+            config.save_secrets(sec)
+        print("⛔ " + why)
+        return 1
     from arx.modules import response
     response.record({"kind": "export_added", "sev": "info",
                      "detail": tr("export destination {n} added ({t})", n=args.name, t=args.type)})
@@ -227,7 +236,7 @@ def _test(args) -> int:
 def _rm(args) -> int:
     from arx.export import runner, sinks
     from arx.modules.witness_cli import _word
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     lst = (cfg.get("export") or {}).get("sinks") or []
     keep = [s for s in lst if not (isinstance(s, dict) and s.get("name") == args.name)]
     if len(keep) == len(lst):
@@ -237,7 +246,11 @@ def _rm(args) -> int:
     if not _word(cfg):
         return 1
     cfg["export"]["sinks"] = keep
-    config.save_config(cfg)
+    from arx.modules import config_cli
+    ok, why = config_cli.official_save(cfg, f"export rm {args.name}", asked=True)
+    if not ok:
+        print("⛔ " + why)
+        return 1
     sec = config.load_secrets()
     if any(sec.pop(sinks.secret_key(args.name, f), None) for f in ("url", "hmac", "password")):
         config.save_secrets(sec)

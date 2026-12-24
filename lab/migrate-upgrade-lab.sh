@@ -102,7 +102,9 @@ for spec in "${VMS[@]}"; do
     # tres fases, cada una en un arranque de la VM (lo que depende del arranque: los conjuntos fijados de bpffs se van
     # al reiniciar; el TPM simulado conserva su estado)
     # ARX_MIG_PHASES: las fases (por omisión las tres; «protect-loop»: arx protect off/on repetido, con la CPU ocupada;
-    # «protect-loop-es»: lo mismo con el servidor en español)
+    # «protect-loop-es»: lo mismo con el servidor en español; «fresh-unlock»: una instalación de cero y la ventana de la
+    # cuenta al poco; «perm-X-Y-Z»: de cero en ese orden de g (gate on), a (setup), s (service install --enforce) y
+    # p (protect on); con «-es», en español; con «-sin», sin guardián)
     for phase in ${ARX_MIG_PHASES:-main rest after-boot}; do
         if [ "$phase" != main ]; then
             echo "  ▸ otro arranque de $VM"

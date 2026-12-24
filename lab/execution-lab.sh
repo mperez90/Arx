@@ -125,7 +125,8 @@ T0=$(vm "date +%s.%N")
 vm "cp /usr/bin/sleep /var/lib/arxlab-exec/arxlab-dropper; chmod 755 /var/lib/arxlab-exec/arxlab-dropper
     systemd-run -q --unit=arxlab-deleted --collect bash -c 'exec /var/lib/arxlab-exec/arxlab-dropper 600 & sleep 1; \
         rm -f /var/lib/arxlab-exec/arxlab-dropper; wait'"
-check "su fichero ya no existe" waitfor 10 vm "! test -e /var/lib/arxlab-exec/arxlab-dropper && pgrep -f arxlab-dropper"
+# testigo: su directorio está y el proceso sigue vivo (pgrep lo encuentra)
+check "su fichero ya no existe" waitfor 10 vm "test -d /var/lib/arxlab-exec && ! test -e /var/lib/arxlab-exec/arxlab-dropper && pgrep -f arxlab-dropper"
 check "incidente alto: sigue corriendo borrado" waitfor 90 incident "$N" fileless_exec high "arxlab-dropper"
 echo "    a los $(latency "$T0" fileless_exec 'arxlab-dropper') s"
 check "suspendido" waitfor 30 vm "grep -q '^State:.*[Tt] ' /proc/\$(pgrep -x arxlab-dropper | head -1)/status"
@@ -190,7 +191,8 @@ check "congelado (el bash, hijo del sh -c de la unidad)" waitfor 10 vm "m=\$(sys
 N=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
 vm "timeout 3 bash /var/tmp/arxlab-loop.sh; true"   # desde la sesión: un administrador, no un servicio
 sleep 8
-check "desde una sesión no avisa" vm "! tail -n +$((N + 1)) /var/lib/arx/incidents.jsonl | grep -q arxlab-loop.sh"
+# testigo: el registro de incidentes está y se lee (y la comprobación de arriba vio a Arx congelar el mismo guion)
+check "desde una sesión no avisa" vm "test -r /var/lib/arx/incidents.jsonl && ! tail -n +$((N + 1)) /var/lib/arx/incidents.jsonl | grep -q arxlab-loop.sh"
 
 step "7. arx undo lo devuelve todo"
 vm "python3 -c \"$(undo_py "arxlab|xmrig|memfd|attached to")\" >/dev/null 2>&1"

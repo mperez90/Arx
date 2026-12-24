@@ -54,6 +54,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                     N_("the gate denied the exec; the service that tried deserves a look (arx explain)")),
     "gate_would_deny": (0, N_("log (the gate is observing)"), True,
                         N_("in prevent mode this would have been denied; if it is legitimate: arx gate allow")),
+    "gate_unknown": (0, N_("log and alert"), True,
+                     N_("someone opened a sensitive file and part of who it was could not be read: worth a look (arx gate log)")),
     "gate_pending": (0, N_("it ran, and it waits for you: alert"), True,
                      N_("a service in its first week ran something that not only root could put there; it is blocked after that "
                         "week unless you accept it")),
@@ -363,7 +365,8 @@ _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "dns_window_flushed",
     "export_test",
-    "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_zone_deep", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident",
+    "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
@@ -382,7 +385,7 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked", "adopted_while_maturing", "arx_uninstalled", "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

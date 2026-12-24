@@ -474,12 +474,13 @@ class TheGateDecides(Base):
     def test_any_error_allows(self):
         g = gate.Gate.__new__(gate.Gate)
         g.queue, g.counts, g.written = [], __import__("collections").Counter(), __import__("threading").Event()
-        g.pending_since = 0.0
+        g.pending_since, g.mode = 0.0, "prevent"
         answers = []
         g._respond = lambda efd, allow: answers.append(allow)
         with mock.patch.object(gate, "open_intent", lambda pid: 1 / 0):
             g.handle_canary(NO_FD, 4242)
         self.assertEqual(answers, [True])
+        self.assertEqual([(r["action"], r["intent"], r["stopped"]) for r in g.queue], [("bait", "unknown", False)])
 
 
 class TheGuardHears(Base):
