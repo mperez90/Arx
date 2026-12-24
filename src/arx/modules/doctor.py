@@ -241,6 +241,9 @@ def check_exec_watch(c: dict) -> dict:
     if process.get("lost"):
         detail += tr(" · {n} lost event(s)", n=process["lost"])
         status = _worst(status, WARN)
+    if (process.get("connector") or {}).get("deaf"):
+        detail += tr(" · the kernel is not telling Arx about new processes now")
+        status = _worst(status, FAIL)
     fix = ""
     if status == FAIL:
         fix = tr("the kernel connector or fanotify is not available here (a container or a locked-down kernel?): "

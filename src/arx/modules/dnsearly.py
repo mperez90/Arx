@@ -1084,21 +1084,21 @@ WantedBy=sysinit.target
 def install_unit(exec_start: str, start: bool = True) -> bool:
     """Escribe (y sella) la unidad si falta o cambió; con `start`, la habilita y la arranca (con su regla ya puesta).
     Solo root con systemd. Un fallo aquí nunca impide lo demás."""
-    from pathlib import Path
-
     from arx.modules import service
     if not (service._systemd_available() and service._is_root()):
         return False
     text = unit_text(exec_start)
     try:
-        current = textread(Path(UNIT_PATH))
+        current = textread(UNIT_PATH)
     except OSError:
         current = None
     try:
         if current != text:
-            Path(UNIT_PATH).write_text(text)
-            os.chmod(UNIT_PATH, 0o644)
-            service._seal_extra([UNIT_PATH], add=True)
+            done, failed = service.place_units({UNIT_PATH: text})
+            if failed:
+                service.say_not_written(failed)
+                return False
+            service._seal_extra(done, add=True)
         if start:
             try:
                 ensure_rules()

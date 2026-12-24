@@ -364,11 +364,8 @@ def _ledger(point: str | None, kind: str, path: str | None) -> None:
             data = {}
         data[point] = {"kind": kind, "path": path, "at": time.time()}
         data = dict(list(data.items())[-64:])
-        tmp = f"{LEDGER}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, LEDGER)
+        from arx import config
+        config.write_file(LEDGER, json.dumps(data))
     except OSError:
         pass
 

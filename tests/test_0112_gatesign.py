@@ -500,6 +500,25 @@ class NotReadOutsideTheGate(unittest.TestCase):
             finally:
                 signer.close()
 
+    def test_the_keys_the_gate_holds_are_not_made_nor_set_aside_here(self):
+        from arx import consensus
+        from arx.modules import peers
+        for read, name in ((witness.secret, "witness.key"), (consensus.node_secret, "node.key"), (peers.x25519_secret, "node.x25519")):
+            path = self.d / "s" / name
+            with self.subTest(name):
+                gatesign._HELD[0] = True
+                with self.assertRaises(gatesign.Unavailable):
+                    read()
+                self.assertFalse(path.exists())
+                path.write_text("ab" * 9, encoding="ascii")        # a medias: del gate
+                with self.assertRaises(gatesign.Unavailable):
+                    read()
+                self.assertEqual(sorted(p.name for p in path.parent.glob(name + "*")), [name])
+                path.unlink()
+                gatesign._HELD[0] = False                          # sin gate, la de siempre
+                self.assertEqual(read(), read())
+                self.assertEqual(len(read()), 32)
+
     def test_without_the_gate_no_beat_goes_out(self):
         gatesign._HELD[0] = True
         config.save_config({"witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32}]}})

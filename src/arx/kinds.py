@@ -276,6 +276,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.2 · egreso: el corte de los servicios vigilados faltó un momento (alguien vació el firewall, o un arranque)
     "table_emptied": (0, N_("log and alert: the cut of the watched services was already put back"), True,
                       N_("reloading the host firewall does it too: if it was not you, look at who did it")),
+    "nft_table_changed": (0, N_("log and alert: the table was already written again"), True,
+                          N_("it takes root to change that table: if it was not you, look at who did it")),
     "cut_late": (0, N_("log and alert: the cut was already put in place"), True,
                  N_("the service is running as usual, now with its cut: look at why its list did not load before it started")),
     # 0.1.2 · egreso: una cuenta que abre más destinos de los que se anotan por cuenta
@@ -388,7 +390,8 @@ _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "dns_window_flushed",
     "export_test",
-    "falco", "flow_overflow", "gate_dirs_capped", "gate_zone_deep", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_gave_up", "gate_thread_late", "gate_writer_stuck",
+    "gate_zone_deep", "hot_stop", "incident",
     "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "kubelet_stale", "landlock_healed", "landlock_stale",
