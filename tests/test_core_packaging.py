@@ -22,8 +22,11 @@ class MaintenanceIsolationTests(unittest.TestCase):
 
     def setUp(self):
         _isolate(self)
-        from arx.modules import maintenance
+        from arx.modules import maintenance, selfprotect
         self.m = maintenance
+        p = mock.patch.object(selfprotect, "_cg_text", side_effect=FileNotFoundError)   # el scope ya no existe al acabar
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_apt_and_dpkg_start_in_a_sibling_scope_only_inside_the_daemon(self):
         calls = []

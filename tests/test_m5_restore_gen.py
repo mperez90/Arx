@@ -17,7 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import response, sweepcache  # noqa: E402
+from arx.modules import response, selfprotect, sweepcache  # noqa: E402
 
 NGINX = "system.slice/nginx.service"
 
@@ -51,6 +51,7 @@ class RestoreByGeneration(unittest.TestCase):
                                  (response, "_nft_setup", lambda: True), (response, "_nft_setup_confine", lambda: True),
                                  (response, "_ruleset_generation", lambda: self.gen[0]),
                                  (response.subprocess, "run", run), (response.os.path, "isdir", lambda p: True),
+                                 (selfprotect, "_cg_stat", lambda p, *a, **k: stat(p)),
                                  (response.os, "stat", stat), (response, "_pin_confinement", lambda *a: None)):
             p = mock.patch.object(obj, name, value)
             p.start()

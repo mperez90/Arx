@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import profile, response, sweepcache  # noqa: E402
+from arx.modules import profile, response, selfprotect, sweepcache  # noqa: E402
 
 EMPTY = "table inet arx {{\n\tset {name} {{\n\t\ttypeof socket cgroupv2 level 0\n\t}}\n}}\n"
 WITH_DEAD = ("table inet arx {{\n\tset {name} {{\n\t\ttypeof socket cgroupv2 level 0\n"
@@ -71,7 +71,7 @@ class RestoreConfinements(unittest.TestCase):
             return _R(0)
 
         with mock.patch.object(response, "_load_blocks", return_value=blocks), \
-                mock.patch.object(response.os.path, "isdir", return_value=True), \
+                mock.patch.object(selfprotect, "_cg_stat", return_value=os.stat("/")), \
                 mock.patch.object(response.subprocess, "run", side_effect=fake):
             self.assertEqual(response._restore_confinements(), 0)  # sigue en el kernel: nada que reponer
         self.assertEqual(len(gets), 1, gets)
@@ -89,7 +89,7 @@ class RestoreConfinements(unittest.TestCase):
             return _R(0)
 
         with mock.patch.object(response, "_load_blocks", return_value=blocks), \
-                mock.patch.object(response.os.path, "isdir", return_value=True), \
+                mock.patch.object(selfprotect, "_cg_stat", return_value=os.stat("/")), \
                 mock.patch.object(response.subprocess, "run", side_effect=fake):
             self.assertEqual(response._restore_confinements(), 1)
         self.assertEqual(len(adds), 1, adds)
