@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import time
 
-from arx import config, consensus, ed25519
+from arx import config, consensus
 from arx.modules import logchain
 
 STATE = "extanchor.json"
@@ -88,8 +88,10 @@ def publish(cfg: dict | None = None, now: float | None = None, post=None) -> dic
     if not pub:
         return {"ok": False, "why": "no public seal yet"}
     st = load()
-    secret = consensus.node_secret()
-    node = ed25519.public_key(secret).hex()
+    try:
+        node = consensus.node_public()
+    except Exception:  # noqa: BLE001 - 0.1.2 (gatesign): el gate no contesta; se reintenta
+        return {"ok": False, "why": "no node key"}
     genesis_done = (st.get("genesis") or {}).get("chain") == pub["id"]
     if not genesis_done:
         obj = {"ctx": "arx-anchor-v1", "net": s["net"], "node": node, "at": int(now), "chain": pub["id"],
@@ -101,7 +103,10 @@ def publish(cfg: dict | None = None, now: float | None = None, post=None) -> dic
             return {"ok": False, "why": "no certificate yet"}
         obj = {"ctx": "arx-anchor-v1", "net": s["net"], "node": node, "at": int(now), "chain": pub["id"],
                "kind": "checkpoint", "seq": int(cert["seq"]), "head": cert["head"]}
-    body = {"node": node, **consensus.seal(obj, secret)}
+    try:
+        body = {"node": node, **consensus.node_seal(obj)}
+    except Exception:  # noqa: BLE001 - sin firma (el gate no contesta): se reintenta
+        return {"ok": False, "why": "not signed"}
     try:
         status, out = (post or _post)(f"{s['worker']}/anchor", body)
     except Exception as e:  # noqa: BLE001 - sin red no pasa nada: se reintenta
