@@ -1926,7 +1926,8 @@ def own_sets(state: dict | None = None) -> set[str]:
     def ok(path: str) -> bool:
         try:
             return recorded_set_ok(path, rec) is None
-        except Exception:  # noqa: BLE001 - sin poder comprobarlo, no es propio
+        except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no es propio
+            vitals.swallowed("selfprotect.own_sets.ok", _err)
             return False
     if isinstance(st, dict) and isinstance(st.get("set"), str) and _set_name_ok(st["set"]) and ok(st["set"]):
         out.add(os.path.realpath(st["set"]))
