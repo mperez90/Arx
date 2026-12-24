@@ -280,9 +280,21 @@ def _read(path: str, limit: int = 8192) -> str:
         os.close(fd)
 
 
-# El propio Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE, que
-# el gate no importa para no cargar el módulo de respuesta).
+# Dónde corre lo de Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE,
+# que el gate no importa para no cargar el módulo de respuesta). Estar ahí no hace a nadie Arx: solo dice a quién merece la
+# pena comprobar (_arx_proc)
 _OWN_CG = re.compile(r"^(?:(?:arx|system)\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
+
+
+def _arx_proc(pid: int, cgroup: str | None) -> str | None:
+    """«arx»: es de Arx por su identidad (selfprotect.is_arx: un servicio suyo comprobado, o lo que lanzó); «maybe»: puede
+    ser un servicio suyo recién arrancado o en duda (no se para, y se apunta como cualquiera); None: no es de Arx."""
+    if not _OWN_CG.match(cgroup or ""):
+        return None
+    from arx.modules import selfprotect
+    return "arx" if selfprotect.is_arx(pid) else "maybe" if selfprotect.maybe_arx(pid) else None
+
+
 # Una sesión de alguien (su login o un systemd-run): su cgroup entero se frena con el proceso (un cifrador que lanza un
 # proceso por fichero); un servicio no (pararía a todos sus clientes)
 _SESSION_CG = re.compile(r"/(?:session-\d+|run-[A-Za-z0-9_.-]+)\.scope$")
@@ -1445,12 +1457,15 @@ class Gate:
         try:
             w = who(pid) if pid != os.getpid() else None
             tampered = _bait_tampered(efd, pid) if w is not None else None
+            ours = _arx_proc(pid, w.get("cgroup")) if w is not None and not tampered else None
             if tampered:   # enlazado, con otros permisos, o lo abre quien no es su dueño: una trampa, no un cifrador
                 rec = {"at": time.time(), "action": "bait", "intent": "tampered", "why": tampered, "pid": pid,
                        "path": _fd_path(efd), "who": w, "stopped": False, "start": _start_of(pid)}
-            elif w is not None and not _OWN_CG.match(w.get("cgroup") or ""):
+            elif w is not None and ours != "arx":
                 intent = open_intent(pid)
-                if intent == "write":
+                if ours == "maybe":
+                    pass
+                elif intent == "write":
                     stopped = self._halt(pid)
                 elif intent == "unknown" and self._halt(pid):
                     how = "fdinfo"
@@ -1605,7 +1620,8 @@ class Gate:
         now = time.monotonic() if now is None else now
         w = who(pid)
         cg = w.get("cgroup") or ""
-        if _OWN_CG.match(cg):
+        ours = _arx_proc(pid, cg)
+        if ours == "arx":
             return
         # por proceso y por grupo de control: un cifrador que lanza un proceso por fichero (cada uno destruye uno)
         # suma en su sesión o su servicio
@@ -1637,10 +1653,10 @@ class Gate:
         # no su nombre; y de acciones, el arranque leído antes (start is None: se fue o se reutilizó el pid)
         if _protected(exe_link, pid) or str(owner) not in uids or start is None:
             return
-        stopped = self._halt(pid, start)
+        stopped = self._halt(pid, start) if ours != "maybe" else False      # un servicio de Arx, comprobándose: se avisa
         if stopped:
             self.stopped_pids.add(pid)
-        parent = self._stop_spawner(pid, uids, cg) if len({k for _t, _p, k in q}) > 1 else None
+        parent = self._stop_spawner(pid, uids, cg) if ours != "maybe" and len({k for _t, _p, k in q}) > 1 else None
         self.destroyed.pop(pid, None)
         self.destroyed.pop(f"cg:{cg}", None)
         self.counts["destroyed_stop"] += 1
@@ -2643,7 +2659,7 @@ def open_limit_files() -> None:
     if _limit_files["files"] is not None:
         return
     rel = _own_cgroup_rel()
-    if not rel or not selfprotect.in_unit_cgroup("/" + rel, "arx-gate.service"):
+    if not rel or not selfprotect.in_unit_cgroup("/" + rel, "arx-gate.service", unsure=True):
         _limit_files["why"] = "not in its own unit's cgroup (cgroup v2)"
         return
     dirs = [rel]
@@ -2761,7 +2777,7 @@ class HeldSliceLimits:
         """Lo que pide recorrer /proc (si este proceso está en su unidad), una vez."""
         from arx.modules import selfprotect
         if self.in_unit is None:
-            self.in_unit = selfprotect.in_unit_cgroup(selfprotect._proc_cgroup(os.getpid()), "arx-gate.service")
+            self.in_unit = selfprotect.in_own_unit("arx-gate.service")
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -2785,7 +2801,7 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
         if not held.in_unit:
             return []
     else:
-        if not selfprotect.in_unit_cgroup(selfprotect._proc_cgroup(os.getpid()), "arx-gate.service"):
+        if not selfprotect.in_own_unit("arx-gate.service"):
             return []
         above = selfprotect.keep_slices()
     files = _limit_files["files"]
@@ -3020,7 +3036,6 @@ def _verifier_only(cfg: dict | None) -> int:
     from arx.modules import selfprotect
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
-    selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
     from arx.modules import gatesign
@@ -3339,7 +3354,6 @@ def run_service(cfg: dict | None = None) -> int:
         if ransomware_on(cfg):
             g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
-        selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
         from arx.modules import gatesign
@@ -3696,9 +3710,10 @@ _refused_where: set = set()
 def _barriers() -> None:
     """Sin volcados de memoria y sin procesos nuevos (gatefix3/4: la red de Python y seccomp), en run_service y en
     _verifier_only. Antes, lo único que el gate lanza y solo al arrancar: abrir (o crear) con el TPM la llave de datos
-    de los secretos de las cuentas (systemd-creds). Se puede llamar dos veces (_verifier_only tras un fallo de abrir)."""
+    de los secretos de las cuentas (systemd-creds), con la memoria ya fuera del swap (secure_memory). Se puede llamar
+    dos veces (_verifier_only tras un fallo de abrir)."""
     from arx.modules import selfprotect
-    _no_core_dumps()
+    secure_memory("arx-gate")
     selfprotect.prepare_gate()
     _forbid_processes()
     if not _seccomp_state.get("on") and not _seccomp_no_processes(netlink=NETLINK_SOCK_DIAG):
@@ -3905,6 +3920,26 @@ def _seccomp_no_processes(netlink: int | None = None) -> bool:
         return False
     _seccomp_state.update(on=True, why=None, abi=abi, log=log)
     return True
+
+
+_memory_said: list = []
+
+
+def secure_memory(who: str) -> bool:
+    """0.1.2: antes de abrir ningún secreto (la llave de datos, los de las cuentas, las llaves): sin volcado de memoria
+    y toda la memoria, ahora y la que venga, fuera del swap (selfprotect.lock_memory). En el gate y en el relevo de una
+    actualización. Si no se puede, se dice (una vez por proceso) y se cuenta; `arx protect` lo dice también."""
+    from arx.modules import selfprotect, vitals
+    _no_core_dumps()
+    if selfprotect.lock_memory():
+        return True
+    why = str(selfprotect._memory.get("why") or "?")[:80]
+    if not _memory_said:
+        _memory_said.append(why)
+        print(tr("⚠ {who}: its memory could not be kept out of swap ({why}); the secrets it holds could reach the disk",
+                 who=who, why=why), flush=True)
+        vitals.swallowed(f"{who}.lock_memory", RuntimeError(f"mlockall: {why}"))
+    return False
 
 
 def _no_core_dumps() -> None:

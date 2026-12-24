@@ -145,21 +145,54 @@ class InScan(unittest.TestCase):
         self.assertEqual(yara.files(), [])
 
     def test_the_yara_program_is_preferred_when_installed(self):
+        """rev-caza-012c (Y1): el del sistema, con el entorno mínimo, sobre los bytes que leyó Arx (por descriptor, no
+        la ruta), sin privilegios."""
         yara.import_path(str(Path(self.tmp) / "r" / "web.yar"))
         self.yara_bin.stop()
         calls = []
 
-        def run(argv, **k):
-            calls.append((argv, k.get("executable"), k.get("env")))
-            return mock.Mock(returncode=0, stdout=f"Webshell_Eval {self.shell}\n", stderr="")
+        class Proc:   # el Popen de yara: su salida, un código 0 y sin terminal
+            def __init__(self, argv, **k):
+                calls.append((argv, k))
+                self.pid = 999999
+                r, w = os.pipe()
+                os.write(w, b"n0:Webshell_Eval /proc/self/fd/9\n")
+                os.close(w)
+                r2, w2 = os.pipe()
+                os.close(w2)
+                self.stdout, self.stderr = os.fdopen(r, "rb"), os.fdopen(r2, "rb")
+
+            def wait(self):
+                return 0
+
+        given = []
+
+        def memfd(name, data):
+            given.append(data)
+            fd, _p = tempfile.mkstemp(dir=self.tmp)
+            os.write(fd, data)
+            return fd
         with mock.patch.object(yara.runcmd, "tool", lambda name: "/usr/bin/yara"), \
-                mock.patch.object(yara.subprocess, "run", run):
-            got = yara.hits(b"", 0, str(self.shell))
+                mock.patch.object(yara.os, "memfd_create", create=True), \
+                mock.patch.object(yara.os, "setresuid", create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: 0), \
+                mock.patch.object(yara.os, "uname", lambda: mock.Mock(machine="x86_64")), \
+                mock.patch.object(yara.os, "waitid", lambda *a: object()), \
+                mock.patch.object(yara.os, "killpg", lambda pg, s: None), \
+                mock.patch.object(yara, "free_uid", lambda: 1900000000), \
+                mock.patch.object(yara, "_memfd", memfd), \
+                mock.patch.object(yara.subprocess, "Popen", Proc):
+            got = yara.hits(b"<?php eval($_POST[x]);", 22, str(self.shell))
         self.yara_bin.start()
         self.assertEqual([h["rule"] for h in got], ["yara:Webshell_Eval"])
-        argv, exe, env = calls[0]
-        self.assertEqual((argv[0], exe), ("yara", "/usr/bin/yara"))   # el del sistema, con el entorno mínimo
-        self.assertEqual(env["PATH"], yara.runcmd.SYSTEM_PATH)
+        argv, k = calls[0]
+        self.assertEqual(argv[0], "/usr/bin/yara")                    # el del sistema, por su ruta
+        self.assertNotIn(str(self.shell), argv)                       # nunca la ruta del fichero
+        self.assertEqual(k["env"]["PATH"], yara.runcmd.SYSTEM_PATH)
+        self.assertTrue(callable(k["preexec_fn"]))                    # sin privilegios
+        self.assertIs(k["stdin"], yara.subprocess.DEVNULL)            # B1: sin la terminal
+        self.assertTrue(k["start_new_session"])
+        self.assertEqual(given[-1], b"<?php eval($_POST[x]);")         # lo que juzga es lo que leyó Arx
 
 
 if __name__ == "__main__":

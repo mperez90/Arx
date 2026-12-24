@@ -86,7 +86,8 @@ sleep 75   # que el barrido lo cargue en el kernel
 check "el kernel conoce el servicio en watched_obs (la sintaxis de las reglas nuevas es válida)" \
   v sh -c 'nft list set inet arx watched_obs | grep -q arxlat'
 check "existen las reglas y los conjuntos de lo nuevo" v sh -c 'nft list table inet arx | grep -q "add @novel4" && nft list table inet arx | grep -q "set novel4"'
-check "y no cortan: ninguna regla de lo nuevo lleva drop" v sh -c '! nft list table inet arx | grep "@novel" | grep -q drop'
+# testigo: nft lista la tabla (y la de arriba vio las reglas de lo nuevo en ella)
+check "y no cortan: ninguna regla de lo nuevo lleva drop" v sh -c 't=$(nft list table inet arx) && ! printf "%s\n" "$t" | grep "@novel" | grep -q drop'
 
 # Mide cuánto tarda en aparecer el hallazgo de un puerto nuevo: dentro de la VM, a 0,5 s de resolución.
 measure() {  # $1 = puerto nuevo; imprime «latencia_s» o «none»
@@ -133,7 +134,9 @@ echo "  latencia: ${L2} s"
 if [ "$L2" != "none" ] && awk -v l="$L2" -v m="$MAX_S" 'BEGIN{exit !(l <= m)}'; then pass "enforce: el corte se avisó en ${L2} s (≤ ${MAX_S} s)"; else fail "enforce: el corte no se avisó en ≤ ${MAX_S} s (${L2})"; fi
 sleep 6
 H1=$(v sh -c 'cat /tmp/arxlat-hits-9103 2>/dev/null | wc -l' | tr -d ' ')
-check "y el destino nuevo ya no recibe conexiones (llegaron ${H0}→${H1})" test "$((H1 - H0))" -le 3
+# testigo: las dos cuentas del destino se leyeron (dos números): si la VM no contesta, no hay número
+few_new() { [[ "$H0" =~ ^[0-9]+$ ]] && [[ "$H1" =~ ^[0-9]+$ ]] && [ "$((H1 - H0))" -le 3 ]; }
+check "y el destino nuevo ya no recibe conexiones (llegaron ${H0}→${H1})" few_new
 
 step "limpieza"
 v bash -c 'systemctl disable --now arxlat >/dev/null 2>&1; rm -f /etc/systemd/system/arxlat.service /run/arxlat.ports; pkill -f arxlat-listen.py; ip netns del arxlat 2>/dev/null; ip link del vlat0 2>/dev/null; systemctl daemon-reload; true'

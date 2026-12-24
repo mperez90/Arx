@@ -479,6 +479,48 @@ def say_not_written(failed: list[tuple[str, OSError]]) -> None:
                  "order again", path=path, err=err.strerror or type(err).__name__))
 
 
+def _task_units() -> frozenset[str]:
+    """Las unidades de Arx que hacen una tarea y terminan (las de siempre se comprueban en selfprotect)."""
+    return frozenset(os.path.basename(p) for p in (EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, AUTO_SERVICE_PATH))
+
+
+_unit_runs: dict = {}      # (unidad, pid, comienzo) → True: ya lo dijo systemd
+
+
+def runs_unit(pid: int, cgroup: str) -> bool:
+    """¿Lo lanzó systemd como una de esas unidades de tarea de Arx, o desciende de quien lanzó? `cgroup`: el suyo, relativo.
+    El cgroup solo dice por qué unidad preguntar: una «arx-algo» que Arx no instala no es suya."""
+    m = re.match(r"^system\.slice/([a-z-]+\.service)(?:/|$)", cgroup or "")
+    return bool(m) and m.group(1) in _task_units() and launched_as(pid, m.group(1))
+
+
+def launched_as(pid: int, unit: str) -> bool:
+    """¿Es `pid`, o desciende de, el proceso que systemd lanzó para `unit`? Lo dice systemd (MainPID o ControlPID), no el
+    cgroup ni el nombre: lo que otro mete en el cgroup de la unidad no es suyo. La cadena de padres se sube comprobando el
+    comienzo de cada uno; si algo no se puede leer, no."""
+    from arx.modules import selfprotect
+    born = None
+    for _ in range(selfprotect.LINEAGE_DEPTH):
+        st = selfprotect._stat(pid)
+        if not st or pid <= 1 or (born is not None and st[1] > born):
+            return False
+        if st[0] == 1:
+            break
+        pid, born = st[0], st[1]
+    else:
+        return False
+    key = (unit, pid, st[1])
+    if key in _unit_runs:
+        return True
+    got = selfprotect._systemd_show(unit, ("MainPID", "ControlPID"))
+    if str(pid) not in (str(got.get("MainPID")), str(got.get("ControlPID"))):
+        return False
+    if len(_unit_runs) >= 64:
+        _unit_runs.clear()
+    _unit_runs[key] = True
+    return True
+
+
 @serialized("self_seal")
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
@@ -1137,6 +1179,11 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         if extra:
             findings.append(_tamper(tr("someone added drop-ins to Arx's unit: {files}", files=", ".join(extra)),
                                     f"dropin|{d}|{','.join(extra)}"))
+    from arx.modules import binfmt, vitals
+    try:                                   # ¿ejecuta el sistema otra cosa cuando arranca a Arx?
+        findings += binfmt.findings()
+    except Exception as _err:  # noqa: BLE001 - no poder mirarlo no impide lo demás
+        vitals.swallowed("service.self_check", _err)
     if not _runs_from_package():
         # Instalado de otra forma (snap): dpkg verificaría unos ficheros que no son los que corren.
         return findings

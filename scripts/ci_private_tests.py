@@ -129,11 +129,13 @@ def cmd_prepare(argv: list[str]) -> int:
         what = "sí"
     else:
         shutil.rmtree(checkout, ignore_errors=True)
-        if tag and split:
+        if tag:
+            # una versión sale con la suite entera: sin lo privado la etiqueta no pasa, esté o no partido el repositorio
             print("::error::una etiqueta de versión necesita las pruebas privadas (secreto ARX_PRIVATE_TESTS_KEY y "
                   "el repositorio privado)")
             return 1
-        level = "warning" if split else "notice"
+        release = os.environ.get("GITHUB_REF", "").startswith("refs/heads/release/")
+        level = "warning" if split or release else "notice"
         print(f"::{level}::pruebas privadas: no (pull_request, fork o sin el secreto): solo la suite pública")
         return 0
     logs = os.path.join(rt, "private-logs")
