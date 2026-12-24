@@ -211,9 +211,6 @@ fi
 exit 0
 
 %post
-# 0.1.2: unix_diag ya (lo de modules-load.d vale desde el arranque siguiente); si el núcleo no deja cargar módulos, el
-# gate lo comprueba de otra forma y arx doctor lo dice
-modprobe -q unix_diag 2>/dev/null || :
 KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx
 NEWKEY=/usr/lib/arx/keys/RPM-GPG-KEY-arx
 CHANGED=""

@@ -6305,8 +6305,6 @@ class Keeper:
             if len(data) >= limit == REQUEST_SMALL and (is_service(pid) or self._from_relay(pid)):
                 limit = REQUEST_MAX
         head, rest = (bytes(data[:nl]), bytes(data[nl + 1:])) if nl >= 0 else (bytes(data[:limit]), b"")
-        from arx.modules import peerid as _peerid
-        head = _peerid.strip_echo(head)    # V1 (peerid): el número de un eco que llegó aquí y no a la que se comprobaba
         try:
             req = loads_request(head.decode("utf-8", "replace") or "{}")
         except (ValueError, RecursionError):
@@ -9306,7 +9304,7 @@ def _peer_ok(pid, cloexec: bool = False, unit_role: bool = False) -> bool:
 
 def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = False) -> bool:
     """V1 (peerid): ¿el proceso `pid` es el de `pidfd` (el de la conexión) y tiene AHORA el otro extremo de `conn`?
-    Sin unix_diag, el eco (peerid.holds_by_echo); y si tampoco se puede (ptrace_scope=3), un papel que designa systemd
+    Sin unix_diag, por el nombre (peerid.holds_by_name); y si tampoco se puede (ptrace_scope=3), un papel que designa systemd
     (`unit_role`) vale con el pidfd vivo de connect (SO_PEERPIDFD), y se dice en arx doctor. Sin pidfd, o sin con qué
     comprobarlo, no: el motivo queda apuntado (solo lo que no se pudo comprobar; lo demás, contado aparte) y se dice
     una vez, con la salida."""
@@ -9323,7 +9321,7 @@ def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = Fa
             why, how = f"unverifiable: {e}", None
             if str(e) == "unix_diag":
                 try:
-                    why, how = peerid.holds_by_echo(conn, pidfd, cloexec=cloexec), "echo"
+                    why, how = peerid.holds_by_name(conn, pidfd, cloexec=cloexec), "name"
                 except peerid.Unverifiable as e2:
                     why = f"unverifiable: unix_diag, and {e2}"
                     if unit_role and peerid.peerpidfd_supported() and peerid.alive(pidfd) and \
@@ -9332,9 +9330,13 @@ def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = Fa
         except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no
             vitals.swallowed("selfprotect._conn_verified", _err)
             why = "error"
-    if how in ("echo", "pidfd"):
-        _peer_why["method"] = how
     if why is None:
+        # comprobado: lo que antes no se pudo (un sock_diag que tardó, unix_diag que no estaba) ya no vale, y la vía es
+        # la de ahora
+        _peer_why.pop("last", None)
+        _peer_why.pop("at", None)
+        _peer_why.pop("said", None)
+        _peer_why["method"] = how
         return True
     if why.startswith("unverifiable"):
         _peer_why.update(last=why, at=time.time())

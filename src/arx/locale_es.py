@@ -10940,8 +10940,8 @@ ES = {
         "hace falta pidfd_getfd (núcleo 5.6 o posterior) o unix_diag:  modprobe unix_diag  (con kernel.modules_disabled=1 se carga en el arranque siguiente: reinicia el servidor)",
     "the gate checks who holds the other end of its connections without unix_diag ({how}): it still works, with less certainty for the roles systemd gives":
         "el gate comprueba quién tiene el otro extremo de sus conexiones sin unix_diag ({how}): sigue funcionando, con menos certeza para los papeles que da systemd",
-    "by an echo":
-        "por eco",
+    "by naming its end":
+        "poniendo nombre a su extremo",
     "by the pidfd of the connection":
         "por el pidfd de la conexión",
     "load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it in modules-load.d)":

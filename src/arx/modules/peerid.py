@@ -17,9 +17,10 @@ Donde falta una pieza, otra forma de comprobar lo mismo, nunca el número:
     de solo lectura, que Yama no limita (holds_read_only): el descriptor de /proc/<pid>/fd es un socket unix
     (system.sockprotoname), sock_diag dice que solo hay un socket con ese inodo y que su par es el mío, y close-on-exec
     por fdinfo;
-  · sin unix_diag (kernel.modules_disabled=1 sin el módulo cargado; el paquete lo carga y lo deja en modules-load.d): el
-    eco (holds_by_echo): por cada socket del proceso conectado al del gate, se le coge (pidfd_getfd), se escribe por él un
-    número al azar y se mira si llega por esta conexión; el que lo trae es el otro extremo;
+  · sin unix_diag (kernel.modules_disabled=1 sin el módulo cargado; el paquete lo deja en modules-load.d): un nombre
+    (holds_by_name): a cada socket del proceso conectado al del gate y sin nombre, cogido con pidfd_getfd, se le da uno
+    abstracto al azar (bind sobre un socket conectado vale); es el otro extremo si el par de esta conexión se llama así.
+    No se escribe nada en ninguna conexión;
   · y si tampoco eso se puede, los papeles que designa systemd (MainPID, ControlPID) valen con el pidfd vivo de connect
     (SO_PEERPIDFD), diciéndolo en arx doctor (lo decide selfprotect._conn_verified).
 Si no queda ninguna, no: se niega el papel y se dice el motivo y la salida (reiniciar).
@@ -51,8 +52,8 @@ MAX_SCAN_FDS = 4096            # sin /proc (hidepid, ProtectProc): hasta aquí s
 # los de Linux (este módulo solo corre ahí; en otra plataforma de pruebas los de `socket` son otros)
 SO_TYPE, SO_ACCEPTCONN = 3, 30
 MSG_PEEK, MSG_DONTWAIT, MSG_NOSIGNAL = 0x2, 0x40, 0x4000
-ECHO_MARK = b"\0arx-echo\0"   # delante del número del eco: si llegara a otra conexión del mismo proceso, se quita
-ECHO_LEN = 16
+NAME_PREFIX = b"\0arx-"         # el nombre abstracto que se da a un socket sin nombre (holds_by_name), y 32 hex al azar
+NAME_HEX = 32
 _libc: list = []
 _kernel: dict = {}             # lo que este núcleo da, mirado una vez (peerpidfd_supported)
 
@@ -402,18 +403,19 @@ def _socket_fds(pid: int) -> list[int] | None:
     return sorted(out)
 
 
-def strip_echo(data: bytes) -> bytes:
-    """Lo que el eco de otra comprobación dejara delante de una petición del mismo proceso (ECHO_MARK y su número)."""
-    while data.startswith(ECHO_MARK):
-        data = data[len(ECHO_MARK) + ECHO_LEN:]
-    return data
+def _ours(name) -> bool:
+    """¿Es un nombre de los que da holds_by_name? (abstracto, NAME_PREFIX y NAME_HEX cifras hexadecimales)."""
+    raw = name if isinstance(name, bytes) else (name.encode("latin-1") if isinstance(name, str) else b"")
+    tail = raw[len(NAME_PREFIX):]
+    return raw.startswith(NAME_PREFIX) and len(tail) == NAME_HEX and all(c in b"0123456789abcdef" for c in tail)
 
 
-def holds_by_echo(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
-    """Lo de holds sin sock_diag (sin unix_diag): de los sockets del proceso, los unix del mismo tipo que esta conexión,
-    conectados al socket del gate (su par se llama como el mío) y que no escuchan; por cada uno, cogido con
-    pidfd_getfd, se escribe un número al azar (ECHO_MARK delante) y se mira si llega por esta conexión: el que lo trae
-    es el otro extremo, y el número se lee aquí (nunca llega al proceso). Unverifiable sin pidfd_getfd."""
+def holds_by_name(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str | None:
+    """Lo de holds sin sock_diag (sin unix_diag): de los sockets del proceso, los unix del mismo tipo que esta conexión y
+    conectados al socket del gate (su par se llama como el mío), cogidos con pidfd_getfd; al que no tiene nombre se le da
+    uno abstracto al azar (bind sobre un socket conectado vale, y uno abstracto al azar no se adivina). Es el otro extremo
+    el que se llama como el par de esta conexión. Uno que ya tenía un nombre que no es de los nuestros no se da por
+    exacto. No se escribe nada en ninguna conexión. Unverifiable sin pidfd_getfd."""
     pid = pidfd_pid(pidfd)
     if pid is None or not alive(pidfd):
         return "gone"
@@ -423,7 +425,7 @@ def holds_by_echo(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
     except OSError:
         return "conn"
     if not me:
-        raise Unverifiable("echo: the gate's socket has no name")
+        raise Unverifiable("name: the gate's socket has no name")
     cands = _socket_fds(pid)
     numbers = cands if cands is not None else range(MAX_SCAN_FDS)
     for n in numbers:
@@ -440,11 +442,11 @@ def holds_by_echo(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
                 return "gone"
             continue
         try:
-            got = _echo_through(conn, d, me, kind)
+            got = _named_peer(conn, d, me, kind)
         finally:
             os.close(d)
         if not got:
-            continue                      # no es candidato, o es otra conexión suya al gate (allí se quita: strip_echo)
+            continue                      # no es candidato, o es otra conexión suya al gate
         if cloexec and _cloexec(pid, n) is not True:
             return "not close-on-exec"
         if pidfd_pid(pidfd) != pid or not alive(pidfd):
@@ -453,43 +455,37 @@ def holds_by_echo(conn: socket.socket, pidfd: int, cloexec: bool = False) -> str
     return "does not hold it"
 
 
-def _echo_through(conn: socket.socket, d: int, me, kind: int) -> bool | None:
-    """None si ese descriptor no es un candidato (otra familia, otro tipo, escucha o no está conectado al gate); si lo
-    es, ¿el número escrito por él llegó por `conn`? (y se lee de `conn`)."""
+def _named_peer(conn: socket.socket, d: int, me, kind: int) -> bool:
+    """¿Es ese descriptor el otro extremo de `conn`? Solo un socket unix del mismo tipo, conectado al gate (su par se
+    llama `me`) y que no escucha; sin nombre, se le da uno de los nuestros; con uno que no es nuestro, no se sabe."""
     try:
         s = socket.socket(fileno=os.dup(d))
     except OSError:
-        return None
+        return False
     try:
         if s.family != socket.AF_UNIX or s.getsockopt(socket.SOL_SOCKET, SO_TYPE) != kind:
-            return None
-        try:
-            if s.getsockopt(socket.SOL_SOCKET, SO_ACCEPTCONN):
-                return None               # el que escucha (sin nombre de par: getpeername también lo descarta)
-        except OSError:
-            pass
+            return False
         try:
             if s.getpeername() != me:
-                return None
-        except OSError:
-            return None
-        nonce = ECHO_MARK + os.urandom(ECHO_LEN)
-        try:
-            s.send(nonce, MSG_DONTWAIT | MSG_NOSIGNAL)
-        except OSError:
-            return None
-        try:
-            seen = conn.recv(65536, MSG_PEEK | MSG_DONTWAIT)
+                return False
         except OSError:
             return False
-        at = seen.find(nonce)
-        if at < 0:
+        name = s.getsockname()
+        if not name:
+            name = NAME_PREFIX + os.urandom(NAME_HEX // 2).hex().encode()
+            try:
+                s.bind(name)
+            except OSError:
+                return False
+        elif not _ours(name):
             return False
         try:
-            conn.recv(at + len(nonce), MSG_DONTWAIT)   # lo de antes (si quedaba algo de la petición) y el número
+            peer = conn.getpeername()
         except OSError:
-            pass
-        return True
+            return False
+        peer = peer.encode("latin-1") if isinstance(peer, str) else peer
+        name = name.encode("latin-1") if isinstance(name, str) else name
+        return bool(peer) and peer == name
     finally:
         s.close()
 
@@ -504,34 +500,9 @@ def yama_scope() -> int | None:
 
 def method() -> str:
     """Cómo se comprueba en este núcleo (para arx doctor): «exact» (pidfd_getfd, cookie y sock_diag), «read-only» (sin
-    pidfd_getfd: ptrace_scope=3), «echo» (sin unix_diag) o «none» (ni lo uno ni lo otro)."""
+    pidfd_getfd: ptrace_scope=3), «name» (sin unix_diag: holds_by_name) o «none» (ni lo uno ni lo otro)."""
     diag = _diag_answers()
     getfd = yama_scope() != 3
     if diag:
         return "exact" if getfd else "read-only"
-    return "echo" if getfd else "none"
-
-
-def available() -> str | None:
-    """¿Tiene este núcleo con qué comprobarlo? None si sí; si no, la pieza que falta (para arx doctor)."""
-    try:
-        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    except OSError as e:
-        return f"socketpair: {e}"
-    pidfd = None
-    try:
-        fd, why = peer_pidfd(a, os.getpid())
-        if fd is None:
-            return why
-        pidfd = fd
-        return holds(a, pidfd)
-    except Unverifiable as e:
-        return str(e)
-    finally:
-        for x in (a, b):
-            x.close()
-        if pidfd is not None:
-            try:
-                os.close(pidfd)
-            except OSError:
-                pass
+    return "name" if getfd else "none"

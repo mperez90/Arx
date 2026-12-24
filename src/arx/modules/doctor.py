@@ -1122,17 +1122,17 @@ def check_peer_identity(c: dict) -> dict:
         how = f"{type(e).__name__}: {e}"
     st = selfprotect.ask_gate({"op": "status"}) or {}
     last = str(st.get("peer_why") or "")
-    if how not in ("exact", "read-only", "echo") or last.startswith("unverifiable"):
+    if how not in ("exact", "read-only", "name") or last.startswith("unverifiable"):
         why = last[len("unverifiable: "):] if last.startswith("unverifiable") else how
         return _check("peer_identity", FAIL, tr("the gate cannot tell who holds the other end of its connections ({why}): "
                                                 "what only Arx's guardian, the stop of its unit or its relay may ask "
                                                 "is refused", why=why),
                       tr("it needs pidfd_getfd (kernel 5.6 or later) or unix_diag:  modprobe unix_diag  (with "
                          "kernel.modules_disabled=1 it is loaded at the next boot: restart the server)"))
-    if how == "echo" or st.get("peer_method") == "pidfd":
+    if how == "name" or st.get("peer_method") == "pidfd":
         return _check("peer_identity", WARN, tr("the gate checks who holds the other end of its connections without "
                                                 "unix_diag ({how}): it still works, with less certainty for the roles "
-                                                "systemd gives", how=tr("by an echo") if how == "echo" else
+                                                "systemd gives", how=tr("by naming its end") if how == "name" else
                                                 tr("by the pidfd of the connection")),
                       tr("load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it "
                          "in modules-load.d)"))

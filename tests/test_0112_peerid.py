@@ -396,36 +396,46 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
             self.assertFalse(self.verified(raises=RuntimeError("x")))
         self.assertEqual(out.getvalue().count("reiniciar el servidor"), 1, "una vez, con la salida")
 
-    def fallback(self, echo=None, echo_raises=None, unit_role=False, supported=True, alive=True):
+    def fallback(self, name=None, name_raises=None, unit_role=False, supported=True, alive=True):
         def h(conn, fd, cloexec=False):
             raise peerid.Unverifiable("unix_diag")
 
         def e(conn, fd, cloexec=False):
-            if echo_raises is not None:
-                raise echo_raises
-            return echo
+            if name_raises is not None:
+                raise name_raises
+            return name
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "holds", h), \
-                mock.patch.object(peerid, "holds_by_echo", e), \
+                mock.patch.object(peerid, "holds_by_name", e), \
                 mock.patch.object(peerid, "peerpidfd_supported", lambda: supported), \
                 mock.patch.object(peerid, "alive", lambda fd: alive), \
                 mock.patch("sys.stdout"):
             return self.sp._conn_verified(object(), 9, 500, unit_role=unit_role)
 
-    def test_without_unix_diag_the_echo(self):
+    def test_without_unix_diag_by_the_name(self):
         with mock.patch.dict(self.sp._peer_why, {}, clear=True):
-            self.assertTrue(self.fallback(echo=None))
-            self.assertEqual(self.sp._peer_why["method"], "echo")
-            self.assertFalse(self.fallback(echo="does not hold it"))
+            self.assertTrue(self.fallback(name=None))
+            self.assertEqual(self.sp._peer_why["method"], "name")
+            self.assertFalse(self.fallback(name="does not hold it"))
 
-    def test_without_unix_diag_nor_echo_only_what_systemd_designates_by_its_pidfd(self):
-        noecho = peerid.Unverifiable("pidfd_getfd: EPERM")
+    def test_once_it_can_be_checked_again_what_came_before_does_not_count(self):
+        """Un «sock_diag: timed out» suelto, o unix_diag que faltaba y se cargó: la vuelta siguiente que sí se comprueba
+        quita lo de antes, y la vía es la de ahora (doctor no se queda en FAIL)."""
+        with mock.patch.dict(self.sp._peer_why, {"last": "unverifiable: sock_diag: timed out", "said": True,
+                                                 "method": "name"}, clear=True):
+            self.assertTrue(self.verified())
+            self.assertNotIn("last", self.sp._peer_why)
+            self.assertNotIn("said", self.sp._peer_why)
+            self.assertEqual(self.sp._peer_why["method"], "exact")
+
+    def test_without_unix_diag_nor_a_name_only_what_systemd_designates_by_its_pidfd(self):
+        noname = peerid.Unverifiable("pidfd_getfd: EPERM")
         with mock.patch.dict(self.sp._peer_why, {}, clear=True):
-            self.assertTrue(self.fallback(echo_raises=noecho, unit_role=True))
+            self.assertTrue(self.fallback(name_raises=noname, unit_role=True))
             self.assertEqual(self.sp._peer_why["method"], "pidfd")
-            self.assertFalse(self.fallback(echo_raises=noecho, unit_role=False), "otro papel, no")
+            self.assertFalse(self.fallback(name_raises=noname, unit_role=False), "otro papel, no")
             self.assertIn("unix_diag", self.sp._peer_why["last"])
-            self.assertFalse(self.fallback(echo_raises=noecho, unit_role=True, supported=False), "sin SO_PEERPIDFD, no")
-            self.assertFalse(self.fallback(echo_raises=noecho, unit_role=True, alive=False), "ya no vive, no")
+            self.assertFalse(self.fallback(name_raises=noname, unit_role=True, supported=False), "sin SO_PEERPIDFD, no")
+            self.assertFalse(self.fallback(name_raises=noname, unit_role=True, alive=False), "ya no vive, no")
 
     def test_what_systemd_designates_asks_so(self):
         calls = []
@@ -490,7 +500,7 @@ class TheGateChecksItInEachRequest(unittest.TestCase):
         doctor, got = self.doctor("read-only")
         self.assertEqual(got["status"], doctor.OK)
         self.assertIn("ptrace_scope=3", got["detail"])
-        doctor, got = self.doctor("echo")
+        doctor, got = self.doctor("name")
         self.assertEqual(got["status"], doctor.WARN)
         self.assertIn("modprobe unix_diag", got["fix"])
         doctor, got = self.doctor("exact", {"peer_method": "pidfd"})
@@ -564,9 +574,10 @@ class TheDumpOfAllUnixSockets(unittest.TestCase):
         self.assertEqual(str(got.exception), "unix_diag")
 
 
-class TheEcho(unittest.TestCase):
-    """Sin unix_diag: un número escrito por el descriptor del proceso llega por esta conexión solo si es su otro
-    extremo; se lee aquí y nunca llega al proceso. Con sockets de verdad (en Linux y en las de pruebas)."""
+class TheName(unittest.TestCase):
+    """Sin unix_diag: al descriptor del proceso, si no tiene nombre, se le da uno al azar; es el otro extremo si el par de
+    esta conexión se llama así. No se escribe nada en ninguna conexión. Con sockets de verdad (en Linux, nombres
+    abstractos; donde no los hay, uno de ruta en un directorio temporal)."""
 
     def setUp(self):
         import tempfile
@@ -577,68 +588,78 @@ class TheEcho(unittest.TestCase):
         self.srv.bind(self.path)
         self.srv.listen(4)
         self.addCleanup(self.srv.close)
-        ps = [mock.patch.object(peerid, "SO_TYPE", socket.SO_TYPE),
-              mock.patch.object(peerid, "SO_ACCEPTCONN", socket.SO_ACCEPTCONN),
-              mock.patch.object(peerid, "MSG_PEEK", socket.MSG_PEEK),
-              mock.patch.object(peerid, "MSG_DONTWAIT", socket.MSG_DONTWAIT),
-              mock.patch.object(peerid, "MSG_NOSIGNAL", getattr(socket, "MSG_NOSIGNAL", 0))]
+        ps = [mock.patch.object(peerid, "SO_TYPE", socket.SO_TYPE)]
+        if not sys.platform.startswith("linux"):
+            ps.append(mock.patch.object(peerid, "NAME_PREFIX", os.fsencode(os.path.join(d, "arx-"))))
         for p in ps:
             p.start()
             self.addCleanup(p.stop)
+        self.d = d
 
-    def pair(self):
+    def pair(self, bind=None):
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if bind:
+            c.bind(bind)
         c.connect(self.path)
         g, _ = self.srv.accept()
         self.addCleanup(c.close)
         self.addCleanup(g.close)
         return c, g
 
-    def test_through_its_own_end_it_arrives_and_is_read_here(self):
-        c, g = self.pair()
-        me = g.getsockname()
-        self.assertTrue(peerid._echo_through(g, c.fileno(), me, socket.SOCK_STREAM))
-        g.setblocking(False)
-        with self.assertRaises(BlockingIOError):
-            g.recv(10)                              # el número ya no está: se leyó
-        c.setblocking(False)
-        with self.assertRaises(BlockingIOError):
-            c.recv(10)                              # y al proceso no le llegó nada
+    def quiet(self, *socks):
+        for x in socks:
+            x.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                x.recv(10)                          # nada escrito en ninguna
 
-    def test_through_another_connection_it_does_not_arrive(self):
+    def test_its_own_end_is_named_and_the_peer_of_this_connection_is_called_so(self):
+        c, g = self.pair()
+        self.assertTrue(peerid._named_peer(g, c.fileno(), g.getsockname(), socket.SOCK_STREAM))
+        self.assertTrue(peerid._ours(c.getsockname()))
+        self.assertTrue(peerid._named_peer(g, c.fileno(), g.getsockname(), socket.SOCK_STREAM), "y otra vez, el suyo")
+        self.quiet(c, g)
+
+    def test_another_connection_of_the_same_process_is_not_it(self):
         c1, g1 = self.pair()
         c2, g2 = self.pair()
-        self.assertFalse(peerid._echo_through(g1, c2.fileno(), g1.getsockname(), socket.SOCK_STREAM))
-        got = peerid.strip_echo(g2.recv(100) + b'{"op": "status"}')
-        self.assertEqual(got, b'{"op": "status"}', "lo que llegó a la otra se quita delante de su petición")
+        self.assertFalse(peerid._named_peer(g1, c2.fileno(), g1.getsockname(), socket.SOCK_STREAM))
+        self.assertTrue(peerid._named_peer(g1, c1.fileno(), g1.getsockname(), socket.SOCK_STREAM))
+        self.quiet(c1, g1, c2, g2)
 
-    def test_a_socket_that_is_not_connected_to_the_gate_is_not_a_candidate(self):
+    def test_one_with_a_name_of_its_own_is_not_taken_for_exact(self):
+        c, g = self.pair(bind=os.path.join(self.d, "own"))
+        self.assertFalse(peerid._named_peer(g, c.fileno(), g.getsockname(), socket.SOCK_STREAM))
+
+    def test_not_connected_to_the_gate_listening_or_another_type(self):
         c, g = self.pair()
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(a.close)
         self.addCleanup(b.close)
-        self.assertIsNone(peerid._echo_through(g, a.fileno(), g.getsockname(), socket.SOCK_STREAM))
-        self.assertIsNone(peerid._echo_through(g, self.srv.fileno(), g.getsockname(), socket.SOCK_STREAM),
-                          "el que escucha, no")
-        d = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self.addCleanup(d.close)
-        self.assertIsNone(peerid._echo_through(g, d.fileno(), g.getsockname(), socket.SOCK_STREAM), "otro tipo, no")
+        self.assertFalse(peerid._named_peer(g, a.fileno(), g.getsockname(), socket.SOCK_STREAM))
+        self.assertFalse(peerid._named_peer(g, self.srv.fileno(), g.getsockname(), socket.SOCK_STREAM), "el que escucha")
+        dg = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(dg.close)
+        self.assertFalse(peerid._named_peer(g, dg.fileno(), g.getsockname(), socket.SOCK_STREAM), "otro tipo")
 
-    def test_holds_by_echo_over_the_descriptors_of_the_process(self):
+    def test_holds_by_name_over_the_descriptors_of_the_process(self):
         c, g = self.pair()
         other, _g2 = self.pair()
         table = {3: other.fileno(), 4: c.fileno()}
-        with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
-                mock.patch.object(peerid, "_socket_fds", lambda pid: [3, 4]), \
-                mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])), \
-                mock.patch.object(peerid, "_cloexec", lambda pid, n: True):
-            self.assertIsNone(peerid.holds_by_echo(g, 9, cloexec=True), "la otra conexión suya primero: se sigue")
-        with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
-                mock.patch.object(peerid, "_socket_fds", lambda pid: [3]), \
-                mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])):
-            self.assertEqual(peerid.holds_by_echo(g, 9), "does not hold it")
+        base = [mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True),
+                mock.patch.object(peerid, "_getfd", lambda pidfd, n: os.dup(table[n])),
+                mock.patch.object(peerid, "_cloexec", lambda pid, n: True)]
+        for x in base:
+            x.start()
+        try:
+            with mock.patch.object(peerid, "_socket_fds", lambda pid: [3, 4]):
+                self.assertIsNone(peerid.holds_by_name(g, 9, cloexec=True), "la otra conexión suya primero: se sigue")
+            with mock.patch.object(peerid, "_socket_fds", lambda pid: [3]):
+                self.assertEqual(peerid.holds_by_name(g, 9), "does not hold it")
+        finally:
+            for x in reversed(base):
+                x.stop()
 
-    def test_without_pidfd_getfd_the_echo_cannot_be_done(self):
+    def test_without_pidfd_getfd_it_cannot_be_done(self):
         c, g = self.pair()
 
         def getfd(pidfd, n):
@@ -646,24 +667,26 @@ class TheEcho(unittest.TestCase):
         with mock.patch.object(peerid, "pidfd_pid", lambda fd: 500), mock.patch.object(peerid, "alive", lambda fd: True), \
                 mock.patch.object(peerid, "_socket_fds", lambda pid: [4]), mock.patch.object(peerid, "_getfd", getfd), \
                 self.assertRaises(peerid.Unverifiable):
-            peerid.holds_by_echo(g, 9)
+            peerid.holds_by_name(g, 9)
+
+    def test_only_our_names(self):
+        self.assertTrue(peerid._ours(peerid.NAME_PREFIX + b"0" * peerid.NAME_HEX))
+        self.assertFalse(peerid._ours(peerid.NAME_PREFIX + b"0" * (peerid.NAME_HEX - 1)))
+        self.assertFalse(peerid._ours(peerid.NAME_PREFIX + b"Z" * peerid.NAME_HEX))
+        self.assertFalse(peerid._ours(b"/run/other.sock"))
+        self.assertFalse(peerid._ours(""))
 
 
 class HowItIsCheckedHere(unittest.TestCase):
     def test_the_way_for_each_kernel(self):
-        for diag, yama, want in ((True, 1, "exact"), (True, 3, "read-only"), (False, 1, "echo"), (False, 3, "none"),
+        for diag, yama, want in ((True, 1, "exact"), (True, 3, "read-only"), (False, 1, "name"), (False, 3, "none"),
                                  (True, None, "exact")):
             with mock.patch.object(peerid, "_diag_answers", lambda timeout=0, d=diag: d), \
                     mock.patch.object(peerid, "yama_scope", lambda y=yama: y):
                 self.assertEqual(peerid.method(), want, (diag, yama))
 
-    def test_the_echo_mark_is_taken_off_only_in_front(self):
-        mark = peerid.ECHO_MARK + b"x" * peerid.ECHO_LEN
-        self.assertEqual(peerid.strip_echo(mark + mark + b"{}"), b"{}")
-        self.assertEqual(peerid.strip_echo(b"{}" + mark), b"{}" + mark)
 
-
-@unittest.skipUnless(sys.platform.startswith("linux") and peerid.available() is None, "con un núcleo que lo dé")
+@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0, "en Linux, como root (la CI root)")
 class OnARealKernel(unittest.TestCase):
     """Un hijo que conecta él mismo al socket que escucha (en un socketpair el par es quien lo creó: con SO_PEERPIDFD,
     el pidfd sería el de la prueba, no el del hijo)."""
@@ -698,6 +721,15 @@ class OnARealKernel(unittest.TestCase):
                               "s.send(b'ok'); sys.stdin.read()")
         self.assertIsNone(peerid.holds(conn, fd), "lo tiene")
         self.assertIsNone(peerid.holds(conn, fd, cloexec=True), "el suyo, con close-on-exec (el de Python)")
+
+    def test_by_the_name_without_sock_diag(self):
+        """Lo de sin unix_diag, en el núcleo: bind abstracto sobre el socket conectado del hijo, y el par de esta conexión
+        se llama así."""
+        conn, fd = self.child("import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
+                              "s.send(b'ok'); sys.stdin.read()")
+        self.assertIsNone(peerid.holds_by_name(conn, fd), "lo tiene")
+        self.assertTrue(peerid._ours(conn.getpeername()), "y su extremo se llama como uno de los nuestros")
+        self.assertIsNone(peerid.holds_by_name(conn, fd, cloexec=True))
 
     def test_one_that_keeps_it_across_an_exec_is_not_close_on_exec(self):
         conn, fd = self.child("import os, socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
