@@ -31,6 +31,7 @@ import time
 
 from arx import __version__, config, runcmd
 from arx.i18n import tr
+from arx.modules import fusefence
 
 TTL_S = 15 * 60
 WHATS = ("remove", "downgrade")
@@ -578,7 +579,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     no por el nombre en sus argumentos (cualquiera se llama dpkg)."""
     idents = _manager_idents() if idents is None else idents
     try:
-        st = os.stat(f"{proc}/{pid}/exe")
+        st = fusefence.proc_stat(f"{proc}/{pid}/exe")
     except OSError:
         return False
     if (st.st_dev, st.st_ino) in idents:
@@ -593,7 +594,7 @@ def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = Non
     if not script:
         return False
     try:
-        s2 = os.stat(script)
+        s2 = fusefence.proc_stat(script)
     except OSError:
         return False
     return (s2.st_dev, s2.st_ino) in idents

@@ -273,18 +273,32 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
     if mnt is None:
         return None
     hit = _table().get("by_id", {}).get(mnt)
+    if hit is None and pid and _other_mounts(pid):   # el de un contenedor: su línea, sin releer antes la tabla de Arx
+        hit = _mount_there(mnt, pid)
     if hit is None:   # un montaje recién hecho (la tabla tiene hasta TTL_S): se relee una vez antes de concluir nada
         invalidate()
         hit = _table().get("by_id", {}).get(mnt)
     if hit is None and pid:
-        try:
-            with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
-                hit = next((m for m in parse(f.read(4 << 20)) if m["id"] == mnt), None)
-        except (OSError, ValueError):
-            hit = None
-        if hit is not None:
-            hit = {**hit, "foreign_ns": True}
+        hit = _mount_there(mnt, pid)
     return hit
+
+
+def _other_mounts(pid: int) -> bool:
+    """¿Vive ese proceso en otro espacio de montajes? Sin poder saberlo, no."""
+    try:
+        return os.readlink(f"{PROC}/{int(pid)}/ns/mnt") != os.readlink(f"{PROC}/self/ns/mnt")
+    except (OSError, ValueError):
+        return False
+
+
+def _mount_there(mnt: int, pid: int) -> dict | None:
+    """El montaje con ese mnt_id en la tabla de ese proceso (su línea, sin partir las demás)."""
+    try:
+        with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            line = next((x for x in f if x.startswith(f"{mnt} ")), "")
+    except (OSError, ValueError):
+        return None
+    return next(({**m, "foreign_ns": True} for m in parse(line)), None)
 
 
 # Revisión 0.1.2 (gatefix5): un hilo trabajador del gate (fsworker sin procesos) no entra en ningún FUSE, tampoco en el
@@ -375,6 +389,13 @@ def _magic(path: str):
 _why = threading.local()   # por qué safe_open dijo None la última vez en este hilo (last_why)
 
 
+def _inside(path: str):
+    """(la raíz de otro proceso, su pid, lo de dentro) de /proc/<pid>/root/…, o None."""
+    head, sep, rest = path.partition("/root/")
+    pid = head.removeprefix("/proc/")
+    return (head + "/root", int(pid), rest) if sep and pid.isdigit() else None
+
+
 def _no(why: str):
     _why.v = why
     return None
@@ -394,7 +415,8 @@ def last_why() -> str | None:
 def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int | None:
     """Un descriptor de `path` abierto con `flags` (O_NONBLOCK y O_NOCTTY siempre), o None si no existe, si el camino
     o el destino es un FUSE que no es de fiar, o si no se puede abrir así. Nunca hace a nadie de Arx esperar a un
-    demonio FUSE de un usuario. `follow=False`: un enlace en el último tramo no se sigue (None)."""
+    demonio FUSE de un usuario. `follow=False`: un enlace en el último tramo no se sigue (None). Con /proc/<pid>/root/…,
+    lo de dentro como lo ve ese proceso: sus enlaces absolutos y sus `..` no salen de su raíz."""
     o_path = getattr(os, "O_PATH", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
     flags |= os.O_NONBLOCK | os.O_NOCTTY | cloexec
@@ -418,30 +440,31 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
         except OSError as e:
             return _no(_errwhy(e))
         return _reopen(pfd, flags, pid)
-    parts = [x for x in path.split("/") if x]
+    top, pid, rest = _inside(path) or ("/", None, path)
+    parts = [x for x in rest.split("/") if x]
     try:
-        dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
-    except OSError:
-        return _no("error")
-    links = 0
+        dfd = os.open(top, o_path | os.O_DIRECTORY | cloexec)   # (la raíz de otro proceso: sin preguntar a nadie)
+    except OSError as e:
+        return _no("error" if pid is None else _errwhy(e))
+    links = depth = 0
     try:
         while True:
             if not parts:
-                return _reopen(os.dup(dfd), flags, None)
+                return _reopen(os.dup(dfd), flags, pid)
             name = parts.pop(0)
-            if name in ("", "."):
+            if name in ("", ".") or (name == ".." and not depth):
                 continue
-            if fd_risky(dfd):
+            if fd_risky(dfd, pid):
                 return _no("risky")   # buscar un nombre dentro de este directorio ya es preguntar a su demonio
-            _step(dfd)
+            _step(dfd, pid)
             try:
                 pfd = os.open(name, o_path | getattr(os, "O_NOFOLLOW", 0) | cloexec, dir_fd=dfd)
             except OSError as e:
                 return _no(_errwhy(e))
-            if fd_risky(pfd):   # cruzó a un montaje que no es de fiar: ni su fstat
+            if fd_risky(pfd, pid):   # cruzó a un montaje que no es de fiar: ni su fstat
                 os.close(pfd)
                 return _no("risky")
-            _step(pfd)
+            _step(pfd, pid)
             try:
                 st = os.fstat(pfd)
             except OSError as e:
@@ -459,14 +482,15 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
                     return _no("link")
                 parts = [x for x in target.split("/") if x] + parts
                 if target.startswith("/"):
+                    again = os.open(top, o_path | os.O_DIRECTORY | cloexec)
                     os.close(dfd)
-                    dfd = os.open("/", o_path | os.O_DIRECTORY | cloexec)
+                    dfd, depth = again, 0
                 continue
             if parts and not _stat.S_ISDIR(st.st_mode):
                 os.close(pfd)
                 return _no("missing")
             os.close(dfd)
-            dfd = pfd
+            dfd, depth = pfd, depth + (-1 if name == ".." else 1)
     except OSError as e:
         return _no(_errwhy(e))
     finally:
@@ -525,6 +549,32 @@ def safe_stat(path: str, follow: bool = True) -> os.stat_result | None:
         return _no(_errwhy(e))
     finally:
         os.close(fd)
+
+
+def may_exist(path: str) -> bool:
+    """Como `os.path.exists`, sin preguntar a un FUSE que no es de fiar: de lo que sirve, no se sabe (True)."""
+    return safe_stat(path) is not None or last_why() == "risky"
+
+
+def proc_stat(path: str) -> os.stat_result:
+    """Como `os.stat`, de algo de otro proceso (/proc/<pid>/exe, root, map_files/…, o un fichero de su raíz): lo que
+    sirve el FUSE de una cuenta no se pregunta, y es un OSError como cualquier otro que no se puede leer."""
+    st = safe_stat(path.rstrip("/"))
+    if st is None:
+        import errno
+        code = errno.ENOENT if last_why() == "missing" else errno.EACCES
+        raise OSError(code, os.strerror(code), path)
+    return st
+
+
+def proc_open(path: str):
+    """Como `open(path, "rb", buffering=0)`, igual que `proc_stat`."""
+    fd = safe_open(path)
+    if fd is None:
+        import errno
+        code = errno.ENOENT if last_why() == "missing" else errno.EACCES
+        raise OSError(code, os.strerror(code), path)
+    return os.fdopen(fd, "rb", buffering=0)
 
 
 def is_one_of(path: str, ids) -> bool:

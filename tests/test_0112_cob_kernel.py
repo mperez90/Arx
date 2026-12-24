@@ -362,11 +362,12 @@ class Elevation(unittest.TestCase):
         self.assertTrue(privwatch._removable("/dev/sdb", sys_root=sysr))
 
     def test_nosuid_mounts(self):
-        nosuid = mock.Mock(f_flag=getattr(os, "ST_NOSUID", 2))
-        with mock.patch.object(os, "statvfs", return_value=nosuid):
-            self.assertFalse(privwatch._suid_applies(1, self.p.root))
-        with mock.patch.object(os, "statvfs", return_value=mock.Mock(f_flag=0)):
-            self.assertTrue(privwatch._suid_applies(1, self.p.root))
+        opened = mock.patch.object(privwatch.fusefence, "safe_open", lambda path, flags: os.open("/", os.O_RDONLY))
+        for flag, want in ((getattr(os, "ST_NOSUID", 2), False), (0, True)):
+            with opened, mock.patch.object(os, "fstatvfs", return_value=mock.Mock(f_flag=flag)):
+                self.assertIs(privwatch._suid_applies(1, self.p.root), want)
+        with mock.patch.object(privwatch.fusefence, "safe_open", lambda path, flags: None):
+            self.assertFalse(privwatch._suid_applies(1, self.p.root))   # de lo que sirve el FUSE de una cuenta, no
 
     def test_sudo_chroot_from_an_account_that_does_not_administer(self):
         """CVE-2025-32463: el sudo del paquete, con -R, desde quien no está en sudoers."""

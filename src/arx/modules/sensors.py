@@ -31,7 +31,7 @@ from pathlib import Path
 
 from arx import config, redact, runcmd
 from arx.i18n import tr
-from arx.modules import nftnl, recon, statsig, vitals
+from arx.modules import fusefence, nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 
@@ -3610,7 +3610,7 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
             if "runc_cloned" in path or _RUNTIME_RE.match(_proc_exe_name(_proc_ppid(pid) or 0) or ""):
                 continue
             kind = "memfd"
-        elif link.endswith(" (deleted)") and not os.path.exists(f"{proc_root}/{name}/root{path}"):
+        elif link.endswith(" (deleted)") and not fusefence.may_exist(f"{proc_root}/{name}/root{path}"):
             if path in known:
                 continue  # aprendido (o aceptado): un borrado que ya era así al aprender
             kind = "deleted"

@@ -60,6 +60,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.modules import fusefence
 from arx.statelock import serialized
 
 SYMBOL = "auth_check_ntlm_password"
@@ -372,7 +373,7 @@ def mapped_libs(pid: int) -> list[tuple[str, str, int]]:
             continue
         where = f"/proc/{pid}/map_files/{p[0]}" if deleted else path
         try:
-            st = os.stat(where)
+            st = fusefence.proc_stat(where)
         except OSError:
             continue
         if st.st_ino in seen:
@@ -1508,7 +1509,7 @@ OK_INODES_TTL_S = 30 * 86400
 def _sha256(path: str, sig: tuple | None = None) -> str | None:
     """El SHA-256 del fichero, o None si no se puede leer o (con `sig`) si cambió mientras se leía."""
     try:
-        with open(path, "rb", buffering=0) as f:
+        with fusefence.proc_open(path) as f:
             h = hashlib.sha256()
             while True:
                 chunk = f.read(1 << 20)
@@ -1572,7 +1573,7 @@ def _was_ok(path: str) -> bool:
     el mismo contenido (se vuelve a calcular si su ctime no es el de la última comprobación)?"""
     _ok_load()
     try:
-        st = os.stat(path)
+        st = fusefence.proc_stat(path)
     except OSError:
         return False
     key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -1582,7 +1583,7 @@ def _was_ok(path: str) -> bool:
     if e["ctime"] != st.st_ctime_ns:
         sha = _sha256(path)
         try:
-            same = sha is not None and os.stat(path).st_ctime_ns == st.st_ctime_ns
+            same = sha is not None and fusefence.proc_stat(path).st_ctime_ns == st.st_ctime_ns
         except OSError:
             same = False
         if not same or sha != e["sha"]:
@@ -1623,7 +1624,7 @@ def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int) -> bool:
     if not unit:
         return False
     try:
-        st = os.stat(f"{PROC}/{pid}/map_files/{rng}")
+        st = fusefence.proc_stat(f"{PROC}/{pid}/map_files/{rng}")
         key = (st.st_dev, st.st_ino)
     except OSError:
         key = None
@@ -1640,7 +1641,7 @@ def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int) -> bool:
         return False
     try:
         with open(f"{PROC}/{pid}/mem", "rb", buffering=0) as mem, \
-                open(f"{PROC}/{pid}/map_files/{rng}", "rb", buffering=0) as fil:
+                fusefence.proc_open(f"{PROC}/{pid}/map_files/{rng}") as fil:
             for addr in anon:
                 mem.seek(addr)
                 m = mem.read(page)

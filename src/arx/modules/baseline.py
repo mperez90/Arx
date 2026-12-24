@@ -29,7 +29,7 @@ from pathlib import Path
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import recon, statsig
+from arx.modules import fusefence, recon, statsig
 from arx.textio import textlines
 from arx.statelock import serialized
 
@@ -116,7 +116,7 @@ def _executables() -> list[str]:
                 continue  # hilo del kernel, proceso ya terminado o sin permiso
             path = exe.removesuffix(" (deleted)")
             if path.startswith("/memfd:") or (exe.endswith(" (deleted)")
-                                              and not os.path.exists(f"{root}/{pid}/root{path}")):
+                                              and not fusefence.may_exist(f"{root}/{pid}/root{path}")):
                 continue  # W3: sin fichero en disco; lo avisa sensors.detect_fileless con su gravedad, una vez
             exes.add(path)
         if exes:
