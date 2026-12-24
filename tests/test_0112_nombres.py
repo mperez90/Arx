@@ -24,6 +24,7 @@ from unittest import mock  # noqa: E402
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
+import _event_files  # noqa: E402
 from arx import config, fswalk  # noqa: E402
 from arx.modules import filewatch, gate, gate_cli, opwrites, ransomcanary, vitals, zonewalk  # noqa: E402
 
@@ -387,6 +388,7 @@ class EveryNoticeCanBeWritten(_Gate):
 
     def test_from_the_event_to_the_notice(self):
         g = self.g
+        self.addCleanup(_event_files.close)
         r, w = os.pipe()
         self.addCleanup(os.close, r)
         self.addCleanup(os.close, w)
@@ -398,7 +400,11 @@ class EveryNoticeCanBeWritten(_Gate):
                               ("session", {"kind": "session", "cgroup": "user.slice/user-1.slice/session-1.scope"})):
                 with mock.patch.object(gate, "_fd_path", lambda efd: path), \
                         mock.patch.object(gate, "decide", lambda *a: (kind == "service", "por qué", who)):
-                    g.handle(os.open(self.tmp, os.O_RDONLY), 7)
+                    asked = os.open(self.tmp, os.O_RDONLY)
+                    try:
+                        g.handle(asked, 7)
+                    finally:
+                        os.close(asked)              # lo cierra quien lo leyó del grupo (loop_once), no handle
                 self.assertEqual(struct.unpack("=iI", os.read(r, 8))[1],
                                  gate.FAN_DENY if kind == "service" else gate.FAN_ALLOW)
             g._not_marked(path, "motivo")

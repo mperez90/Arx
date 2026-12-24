@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 
+import _event_files  # noqa: E402
 from arx import config  # noqa: E402
 
 
@@ -270,6 +271,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
             p.stop()
         if old_io is not None:
             signal.signal(signal.SIGIO, old_io)
+        _event_files.close()
     r["out"] = r["out"].getvalue()
     return r
 

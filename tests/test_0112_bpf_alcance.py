@@ -245,8 +245,14 @@ def sweep(check=None, extra: dict | None = None) -> tuple[list, list]:
         run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
     for arg in (0, 1):
         run(f"mount_program arg={arg}", lambda a=arg: bpflsm.mount_program(off, 3, 4, 5, 6, 7, 8, a))
-    for dev in (None, 27):   # rev-cgvista3 (3b): el remontaje del superbloque de cgroup2
-        run(f"remount_program dev={dev}", lambda d=dev: bpflsm.remount_program(off, 3, 4, 5, 0, d))
+    for dev, ring in ((None, None), (27, None), (27, (5, 6))):   # rev-cgvista3 (3b): el remontaje de cgroup2
+        run(f"remount_program dev={dev} ring={bool(ring)}",
+            lambda d=dev, r=ring: bpflsm.remount_program(off, 3, 4, 5, 0, d, r))
+    for ring in (None, (5, 6)):   # cgvista4: un montaje nuevo de cgroup2 (tras get_tree y por mount(2)) y el aviso
+        run(f"cg2opts_program ring={bool(ring)}", lambda r=ring: bpflsm.cg2opts_program(off, 3, 4, 5, 0, 27, r))
+    run("newcg2_program", lambda: bpflsm.newcg2_program(off, 3, 4, 5, 2, 3))
+    for hook in (bpflsm.CG2_HOOK_MOUNT, bpflsm.CG2_HOOK_REMOUNT):
+        run(f"cg2watch_program hook={hook}", lambda h=hook: bpflsm.cg2watch_program(off, 0, 27, (5, 6), h))
     run("arxfile", lambda: bpflsm.arxfile_program(off, 3, 4, 5))
     for exes in (None, 7):
         run(f"devfile exes={exes}", lambda e=exes: bpflsm.devfile_program(off, 3, 4, 5, 6, e))

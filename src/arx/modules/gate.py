@@ -4046,6 +4046,22 @@ def _stuck(pending_s: float, throttled_s: float | None) -> bool:
     return True
 
 
+_wake: list = []      # la tubería que despierta al bucle, mientras el servicio corre
+
+
+def _drop_wake() -> None:
+    """Al acabar el servicio: las señales ya no escriben en la tubería, y se cierra."""
+    while _wake:
+        r, w = _wake.pop()
+        try:
+            if (now := signal.set_wakeup_fd(-1)) not in (w, -1):
+                signal.set_wakeup_fd(now)      # la de otro, como estaba
+        except ValueError:                     # fuera del hilo principal no se puso ninguna
+            pass
+        for fd in (r, w):
+            os.close(fd)
+
+
 def _stop_on_signals(g: Gate) -> None:
     """SIGTERM (systemd al parar o reiniciar) y SIGINT: el bucle termina en su vuelta y suelta los grupos en orden
     (Gate.release). Sin esto, la acción por defecto mataba el proceso a mitad y el núcleo soltaba los grupos al revés.
@@ -4056,6 +4072,7 @@ def _stop_on_signals(g: Gate) -> None:
             os.set_blocking(fd, False)
             os.set_inheritable(fd, False)
         signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+        _wake.append((r, w))
     except (OSError, ValueError):
         r = -1
     g.wake_fd = r
@@ -4655,6 +4672,7 @@ def run_service(cfg: dict | None = None) -> int:
         if t is not None:
             t.cancel()            # este gate ya sale por su cuenta: su plazo de READY no saca a nadie más
         _ready_state["timer"] = None
+        _drop_wake()
 
 
 def _run_service(cfg: dict | None = None) -> int:

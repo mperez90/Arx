@@ -613,7 +613,7 @@ class WhatDoesNotLoadIsTriedAgainLater(unittest.TestCase):
         k = self.keeper()
         made = []
 
-        def refused():
+        def refused(ring=None):
             made.append(1)
             raise self.err(13)
         with mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": True}), \

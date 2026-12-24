@@ -207,8 +207,11 @@ class Detached(unittest.TestCase):
     def test_nothing_else_in_arx_makes_one(self):
         numbers = set(range(428, 434))    # open_tree, move_mount, fsopen, fsconfig, fsmount, fspick
         known = {("cgroupfs.py", 428),    # open_tree de lo que ya está montado: el mismo superbloque
+                 ("cgroupfs.py", 431), ("cgroupfs.py", 433),   # fspick y fsconfig: las opciones del que ya está montado
                  *((os.path.join("modules", "binfmt.py"), n) for n in (430, 431, 432))}   # el de binfmt_misc, y ningún otro
         self.assertEqual(binfmt.NAME, "binfmt_misc")
+        # la raíz de YARA: un tmpfs vacío que monta el hijo en su propio espacio de montajes, y lo que da a mount(2) su `mount`
+        typed = {(os.path.join("modules", "yara.py"), kind) for kind in (b"tmpfs", "fstype")}
         bad = []
         for path in glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True):
             rel = os.path.relpath(path, SRC)
@@ -229,7 +232,9 @@ class Detached(unittest.TestCase):
                     bad.append((rel, n.lineno))
                 if name == "mount" and len(n.args) >= 3 and not (isinstance(n.args[2], ast.Constant)
                                                                  and n.args[2].value is None):
-                    bad.append((rel, n.lineno))   # mount(2) con un tipo: un superbloque nuevo
+                    kind = n.args[2].value if isinstance(n.args[2], ast.Constant) else getattr(n.args[2], "id", "?")
+                    if (rel, kind) not in typed:
+                        bad.append((rel, n.lineno))   # mount(2) con un tipo: un superbloque nuevo
                 if name == "syscall" and n.args and any(isinstance(c, ast.Constant) and c.value in numbers
                                                         for c in ast.walk(n.args[0])):
                     bad.append((rel, n.lineno))
