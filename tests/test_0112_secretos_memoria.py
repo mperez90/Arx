@@ -78,6 +78,7 @@ class NoSecretOnACommandLine(unittest.TestCase):
         readable through systemd by any user, and systemd-run's argv by anyone. Only what is listed here, and why."""
         listed = {
             ("modules/maintenance.py", "--setenv={key}={value}"): "only _ENV_KEYS and LC_* (the maintenance test)",
+            ("modules/unitcheck.py", "Environment="): "the text of a finding: names of variables, never their values",
             ("modules/witness_server.py", "Environment=ARX_CONFIG_DIR=%d"): "a directory (LoadCredential)",
             ("modules/witness_server.py", "Environment=ARX_WITNESS_DIR={STATE} ARX_STATE_DIR={STATE}/state"):
                 "two directories",
