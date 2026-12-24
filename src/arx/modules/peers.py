@@ -976,7 +976,11 @@ def cli(args: list[str]) -> int:
             print(tr("Needs root (sudo)."))
             return 1
         cfg.setdefault("network", {})["participate"] = cmd == "join"
-        config.save_config(cfg)
+        from arx.modules import config_cli
+        ok, why = config_cli.official_save(cfg, f"network {cmd}")
+        if not ok:
+            print("⛔ " + why)
+            return 1
         if cmd == "join":
             from arx.ai import peerreview
             print(tr("Joined the Arx network as reporter and juror.") if peerreview.ai_ready(cfg) else

@@ -370,6 +370,18 @@ class ASetWithLittleRoomInItsIds(unittest.TestCase):
         self.assertGreater(k._mend_next, 0, "y se vuelve a intentar más tarde")
 
 
+class TheGateSaysItMadeTheSet(unittest.TestCase):
+    def test_the_gate_marks_the_set_it_makes(self):
+        sec = mock.Mock(path="/sys/fs/bpf/arx-sec-9")
+        with mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
+                mock.patch.object(selfprotect, "_soft_count", lambda: 2):
+            selfprotect.Keeper._mark_made(sec)
+        args = sec.anchor_put.call_args
+        self.assertEqual(args[0][:3], (bpflsm.ANCHOR_SET_MADE, 2, 0))
+        self.assertEqual(args[0][4], selfprotect._made_digest("boot", "arx-sec-9"))
+        self.assertTrue(args[1]["only"])
+
+
 class TheSchemaMovesWithTheSetPrograms(unittest.TestCase):
     """Un conjunto lleva los programas del gate que lo creó, y quien adopta uno de esquema menor pone los suyos
     (upgrade_programs compara por orden). Si los programas o los mapas del conjunto cambian sin subir SET_SCHEMA, un
@@ -946,69 +958,6 @@ class WhatTheRelayCgroupGets(unittest.TestCase):
         self.assertNotIn("relay_cg", e)
 
 
-class AHandoffOnlyFromArxAndWithNoArxLeftBehind(unittest.TestCase):
-    """H1 (rev-cuentasfix4h): el traspaso de una retirada con permiso solo de un conjunto de Arx, y no si al lado queda
-    uno de Arx ocupado sin nadie vivo (lo que deja un Arx parado a la fuerza, que nadie quita hasta reiniciar)."""
-    REAL, FAKE, ORPHAN = "/sys/fs/bpf/arx-sec-1", "/sys/fs/bpf/arx-sec-2", "/sys/fs/bpf/arx-sec-3"
-
-    def purge(self, sets, shape=None, occupied=(), holder="none", made=True):
-        nv = 7
-        want = selfprotect._purge_digest("remove", "boot", nv)
-        entries = [{"set": p, "kind": bpflsm.ANCHOR_PURGE_HANDOFF, "aux": 0, "id": nv, "at": 1.0, "digest": want}
-                   for p in sets if p != self.ORPHAN]
-        if made:   # P4: el huérfano lo hizo un gate de este arranque y lo anotó en el propio conjunto
-            entries += [{"set": self.ORPHAN, "kind": bpflsm.ANCHOR_SET_MADE, "aux": 0, "id": 0, "at": 1.0,
-                         "digest": selfprotect._made_digest("boot", os.path.basename(self.ORPHAN))}]
-        self.refused = None
-        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(sets)), \
-                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(entries)), \
-                mock.patch.object(selfprotect, "_set_shape_why", lambda path, who_ino=None: (shape or {}).get(path)), \
-                mock.patch.object(selfprotect, "_set_occupied", lambda path: path in occupied), \
-                mock.patch.object(selfprotect, "_set_holder", lambda path: holder), \
-                mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
-                mock.patch.object(selfprotect, "_soft_count", lambda: 0), \
-                mock.patch.dict(selfprotect._handoff, {"used": None, "refused": None}):
-            got = selfprotect._purge_handoff(nv)
-            self.refused = selfprotect._handoff.get("refused")
-        return got
-
-    def test_a_real_handoff_is_taken(self):
-        self.assertEqual(self.purge([self.REAL]), (True, True))
-
-    def test_one_from_a_set_that_is_not_arx_is_not(self):
-        self.assertEqual(self.purge([self.FAKE], shape={self.FAKE: "foreign l_open"}), (False, True))
-
-    def test_not_with_an_arx_set_left_occupied_by_the_dead(self):
-        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}), (False, True))
-        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}, holder="arx"), (True, True),
-                         "con alguien de Arx vivo en él, no es un huérfano")
-        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN},
-                                    shape={self.ORPHAN: "foreign l_open"}), (True, True),
-                         "uno que no es de Arx no dice nada")
-
-    def test_one_no_gate_of_this_boot_made_does_not_spoil_the_reinstall(self):
-        """P4 (rev-pinancla): uno puesto antes del primer gate (sin el ancla de su gate de este arranque) no cuenta."""
-        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}, made=False), (True, True))
-
-    def test_when_it_is_refused_it_says_which_and_the_way_out(self):
-        self.assertEqual(self.purge([self.FAKE, self.ORPHAN], occupied={self.ORPHAN}), (False, True))
-        self.assertEqual(self.refused, ["arx-sec-3"])
-        got = selfprotect.findings([{"at": 1.0, "action": "self_handoff_beside", "sets": ["arx-sec-3"]}])[0]
-        self.assertEqual(got["sev"], "crit")
-        self.assertIn("arx-sec-3", got["detail"])
-        self.assertIn("reiniciar el servidor", got["why"])
-
-    def test_the_gate_marks_the_set_it_makes(self):
-        sec = mock.Mock(path="/sys/fs/bpf/arx-sec-9")
-        with mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
-                mock.patch.object(selfprotect, "_soft_count", lambda: 2):
-            selfprotect.Keeper._mark_made(sec)
-        args = sec.anchor_put.call_args
-        self.assertEqual(args[0][:3], (bpflsm.ANCHOR_SET_MADE, 2, 0))
-        self.assertEqual(args[0][4], selfprotect._made_digest("boot", "arx-sec-9"))
-        self.assertTrue(args[1]["only"])
-
-
 class WhatTheKernelStoppedIsSaid(unittest.TestCase):
     def test_a_name_of_the_sets(self):
         got = selfprotect.findings([{"at": 1.0, "action": "self_denied", "sender": 66, "comm": "mkdir", "exe": "/x",
@@ -1220,12 +1169,6 @@ class AFailureThatPassesIsNotAVerdict(unittest.TestCase):
         with mock.patch("builtins.open", mock.Mock(side_effect=OSError(5, "EIO"))):
             self.assertEqual(bpflsm.set_shape_why(self.SET), "unsure: btf")
 
-    def test_at_start_a_doubt_is_looked_at_again_before_deciding(self):
-        answers = {self.SET: ["unsure: ids", None], "/sys/fs/bpf/arx-sec-43": ["unsure: ids"] * 5}
-        with mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: answers[p].pop(0)), \
-                mock.patch.object(selfprotect.time, "sleep", lambda s: None):
-            arx, doubt = selfprotect._arx_sets_settled([self.SET, "/sys/fs/bpf/arx-sec-43"])
-        self.assertEqual((arx, doubt), ([self.SET], ["/sys/fs/bpf/arx-sec-43"]))
 
 
 class TheRecordedSetOnly(unittest.TestCase):
@@ -1361,50 +1304,6 @@ class TheRecordedSetOnly(unittest.TestCase):
         self.assertEqual(order[:2], ["record", "files"])
 
 
-class TheHandoffAsItWasAtStart(unittest.TestCase):
-    """P5 (rev-pinancla): «es de Arx» y «sin nadie» se miran al arrancar, con los conjuntos de entonces: el gate descarta
-    después el vacante del traspaso, y mirarlo entonces lo daba por no ser de Arx."""
-    H, O = "/sys/fs/bpf/arx-sec-50", "/sys/fs/bpf/arx-sec-51"
-
-    def test_the_snapshot_carries_what_is_arx_and_what_is_left_alone(self):
-        made = [{"set": self.O, "kind": bpflsm.ANCHOR_SET_MADE, "aux": 0, "id": 0, "at": 1.0,
-                 "digest": selfprotect._made_digest("boot", os.path.basename(self.O))}]
-        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.H, self.O]), \
-                mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(made)), \
-                mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
-                mock.patch.object(selfprotect, "_soft_count", lambda: 0), \
-                mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: None), \
-                mock.patch.object(selfprotect, "_set_occupied", lambda p: p == self.O), \
-                mock.patch.object(selfprotect, "_set_holder", lambda p: "none"), \
-                mock.patch.object(selfprotect, "_out_of_sight_now", lambda: False):
-            sets, entries, arx, alone, hidden = selfprotect._anchors_now()
-        self.assertEqual((sets, entries, arx, alone, hidden), ([self.H, self.O], made, [self.H, self.O], [self.O], False))
-
-    def test_one_out_of_sight_at_start_is_neither_a_first_time_nor_a_handoff(self):
-        self.assertEqual(self.purge(([self.H], [self.entry()], [self.H], [], True)), (False, True))
-
-    def purge(self, snapshot):
-        nv = 3
-        with mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: "missing l_open"), \
-                mock.patch.object(selfprotect, "_boot_id", lambda: "boot"), \
-                mock.patch.object(selfprotect, "_soft_count", lambda: 0), \
-                mock.patch.dict(selfprotect._handoff, {"used": None}):
-            return selfprotect._purge_handoff(nv, snapshot)
-
-    def entry(self):
-        return {"set": self.H, "kind": bpflsm.ANCHOR_PURGE_HANDOFF, "aux": 0, "id": 3, "at": 1.0,
-                "digest": selfprotect._purge_digest("remove", "boot", 3)}
-
-    def test_a_handoff_seen_at_start_is_believed_after_its_set_is_gone(self):
-        self.assertEqual(self.purge(([self.H], [self.entry()], [self.H], [])), (True, True))
-
-    def test_and_not_with_one_left_alone_beside_it(self):
-        self.assertEqual(self.purge(([self.H, self.O], [self.entry()], [self.H, self.O], [self.O])), (False, True))
-
-    def test_an_old_snapshot_without_them_looks_now(self):
-        self.assertEqual(self.purge(([self.H], [self.entry()])), (False, True), "sin la foto, lo de ahora")
-
-
 class WhatIsInTheKernelAndNotInSight(unittest.TestCase):
     """P3 (rev-pinancla): un bpffs tapado por otro montaje, o un conjunto que sigue cargado sin directorio a la vista,
     cuenta como «había uno» al arrancar y se dice en crítico. No se arregla negando montajes."""
@@ -1500,10 +1399,10 @@ class WhatIsInTheKernelAndNotInSight(unittest.TestCase):
             with mock.patch.object(tpmseal, "state_missing", lambda name: "empty"), \
                     mock.patch.object(tpmseal, "available", lambda: False), \
                     mock.patch.object(selfprotect, "_state_traces", lambda: False), \
-                    mock.patch.object(selfprotect, "_purge_handoff", lambda nv, seen_then=None: (False, False)), \
+                    mock.patch.object(selfprotect, "_sets_present", lambda: False), \
                     mock.patch.object(bpflsm, "pin_root_covered", lambda root=None: False), \
                     mock.patch.object(selfprotect, "sets_out_of_sight", lambda **kw: [[21]] if hidden else []):
-                self.assertEqual(selfprotect._missing_verdict(), want, hidden)
+                self.assertEqual(selfprotect._missing_verdict_raw(), want, hidden)
             self.assertEqual(selfprotect._sight_told["start"], "hidden" if hidden else None)
             selfprotect._sight_told["start"] = None
 

@@ -264,7 +264,8 @@ class ChangedWhileTheGateWasStopped(_Restart):
         sec["accounts_totp"] = {}
         config.save_secrets(sec)
         accounts._forget_gate()
-        ok, why, self.secrets["otro"], _ = accounts.init_superadmin("otro", "x", "otra frase larga de verdad")
+        with mock.patch.object(accounts, "governed_traces", lambda *a, **k: []):   # root sin la orden oficial (alta12: ella ya no crea otra primera cuenta)
+            ok, why, self.secrets["otro"], _ = accounts.init_superadmin("otro", "x", "otra frase larga de verdad")
         self.assertTrue(ok, why)
         for tpm in (False, True):
             with self.subTest(tpm=tpm):

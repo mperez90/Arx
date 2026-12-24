@@ -671,6 +671,7 @@ def _unseal_tpm(name: str, body: bytes, auth: bytes | None = None) -> bytes:
 
 
 # ── el contador monotónico en la NVRAM del TPM (TPM 2.0, parte 3), en Python puro ──────────────────────────────────
+CC_NV_UNDEFINE = 0x00000122
 CC_NV_DEFINE = 0x0000012A
 CC_NV_INCREMENT = 0x00000134
 CC_NV_READ = 0x0000014E
@@ -760,6 +761,17 @@ class NVCounter:
         if size != 8:
             raise TPMError(-1, "unexpected NV size")
         return struct.unpack(">Q", out[6:14])[0]
+
+    def undefine(self) -> bool:
+        """Lo quita (TPM2_NV_UndefineSpace, con la autorización del propietario). False si no estaba. El TPM recuerda el
+        mayor valor que tuvo un contador: el que se cree después nace por encima de él."""
+        body = struct.pack(">II", TPM_RH_OWNER, self.index) + _pw_auth()
+        rc, _ = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_UNDEFINE, body))
+        if rc & 0xFF == RC_HANDLE:
+            return False
+        if rc != 0:
+            raise TPMError(rc, "NV_UndefineSpace")
+        return True
 
     def ensure(self) -> int:
         """Lo crea si no existe (y lo deja en 1); devuelve su valor."""
@@ -943,6 +955,20 @@ def state_commit(obj: dict) -> None:
 
 def _nv_raw() -> NVCounter:
     return NVCounter(device=TEST_DEVICE) if TEST_DEVICE else NVCounter()
+
+
+def nv_remove() -> bool | None:
+    """Quita el contador de Arx (al desinstalarlo con `arx uninstall`, lo último). True si se quitó, False si no estaba,
+    None sin TPM. Lanza TPMError u OSError si el TPM no lo quita."""
+    if not available():
+        return None
+    c = _nv["counter"] or _nv_raw()
+    if not c.device:
+        return None
+    try:
+        return c.undefine()
+    finally:
+        _nv.update(counter=None, why=None, at=0.0)
 
 
 def _nv_seen() -> int | None:

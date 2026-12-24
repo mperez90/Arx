@@ -1623,8 +1623,8 @@ def uninstall() -> int:
             os.unlink(selfprotect.dropin_limits(unit))
         except OSError:
             pass
-    for d in DROPIN_DIRS:   # sin sus drop-ins, sus directorios vacíos tampoco quedan
-        try:
+    for d in (*DROPIN_DIRS, *(() if keep_gate else (gate.UNIT_PATH + ".d",))):   # sin sus drop-ins, sus directorios
+        try:                                                                       # vacíos tampoco quedan
             os.rmdir(d)
         except OSError:
             pass
@@ -1633,10 +1633,40 @@ def uninstall() -> int:
     except OSError:
         pass
     from arx.modules import sensors
-    sensors.remove_audit_rules_file()  # las reglas cargadas se quedan hasta que auditd se reinicie: no estorban
+    sensors.remove_loaded_rules()      # las de Arx cargadas en el núcleo, por su clave (las de otros se quedan)
+    sensors.remove_audit_rules_file()
     systemctl("daemon-reload", check=False)
+    # ninguna unidad de Arx queda «not-found failed», y sus slices, vacías, se paran (de dentro afuera)
+    systemctl("reset-failed", *UNIT_PATTERNS, *(() if keep_gate else ("arx-gate.service",)), check=False)
+    if not keep_gate:
+        _stop_empty_slices()
     print(tr("✓ Arx service removed."))
     return 0
+
+
+UNIT_PATTERNS = ("arx.service", "arx-firewall.service", "arx-down.service", "arx-revive.service", "arx-revive.timer",
+                 "arx-dnsearly.service", "arxhold.service", "arx-maint-*.scope", "arxconfine-*.scope")
+ARX_SLICES = ("arx-maintenance.slice", "arxconfine.slice", "arx.slice")   # de dentro afuera
+CGROUP_FS = "/sys/fs/cgroup"
+
+
+def _stop_empty_slices() -> list[str]:
+    """Las slices de Arx que siguen activas y sin ningún proceso dentro, paradas. Devuelve cuáles."""
+    stopped = []
+    for unit in ARX_SLICES:
+        r = systemctl("show", "-p", "ControlGroup", "--value", unit, capture_output=True, text=True, check=False)
+        cg = str(getattr(r, "stdout", None) or "").strip()
+        if not cg.startswith("/") or ".." in cg:
+            continue
+        try:
+            with open(f"{CGROUP_FS}{cg}/cgroup.events", encoding="utf-8", newline="\n") as f:
+                events = f.read(4096).split("\n")
+        except OSError:
+            continue
+        if "populated 0" in events:
+            systemctl("stop", unit, check=False)
+            stopped.append(unit)
+    return stopped
 
 
 def status() -> int:
