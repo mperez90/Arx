@@ -163,9 +163,11 @@ def _state(ctx: dict) -> str | None:
     if why:
         return why
     files = []
+    mark_real = os.path.realpath(mark)             # /var y /private/var son lo mismo: se compara la ruta de verdad
     for d in dirs:
         for root, _subdirs, names in os.walk(d):
-            files += [os.path.join(root, n) for n in names if os.path.join(root, n) != mark]
+            files += [os.path.join(root, n) for n in names
+                      if os.path.realpath(os.path.join(root, n)) != mark_real]
     for f in [*sorted(files, key=_trace_rank), mark]:
         try:
             os.unlink(f)

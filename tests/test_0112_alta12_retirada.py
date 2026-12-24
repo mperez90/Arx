@@ -214,6 +214,36 @@ class Uninstalling(_WithTPM, _Gate):
         self.assertEqual((self.fs.sets, self.tpm.nv), ({}, {}))
         self.assertEqual(self.fresh(), [])
 
+    def test_the_mark_goes_last_also_when_the_state_is_reached_through_a_link(self):
+        """El directorio de estado por un enlace (en macOS, /var es /private/var): la marca se borra la última igual."""
+        self._services_stop()
+        self.fs.sets.clear()
+        real = os.environ["ARX_STATE_DIR"]
+        link = real + "-enlace"
+        os.symlink(real, link)
+        self.addCleanup(os.unlink, link)
+        for i in range(5):
+            with open(os.path.join(real, f"cosa{i}.json"), "w") as f:
+                f.write("{}")                                               # lo que no es huella, que va primero
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": link}), \
+                mock.patch.object(tpmseal, "available", lambda: False):
+            ctx = {"dirs": uninstall._dirs(), "by": "mperez"}
+            real_unlink = os.unlink
+            for k in range(1, 60):
+                n = [0]
+
+                def cut_at(path, *a, k=k, **kw):
+                    n[0] += 1
+                    if n[0] == k:
+                        raise OSError(5, "Input/output error")
+                    return real_unlink(path, *a, **kw)
+                with mock.patch.object(uninstall.os, "unlink", cut_at):
+                    why = uninstall._state(ctx)
+                if why is None:
+                    break
+                self.assertTrue(os.path.exists(os.path.join(link, uninstall.UNFINISHED_MARK)), k)
+        self.assertIsNone(why)
+
     def test_without_accounts_no_permit_is_asked_and_root_is_who_did_it(self):
         self._services_stop()
         os.unlink(config.config_dir() / "accounts.json")
