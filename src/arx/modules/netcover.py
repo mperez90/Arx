@@ -387,8 +387,7 @@ def unified_cgroups(root: str = "/sys/fs/cgroup") -> bool:
     """¿Jerarquía cgroup v2 unificada con systemd? En un sistema híbrido (cgroup v1, p. ej. Ubuntu 20.04 con un núcleo
     HWE) todos los sockets están en la raíz de v2 y `socket cgroupv2 level 2` no casa: la regla no registraría nada."""
     from arx.modules import selfprotect
-    return selfprotect._cg_exists(os.path.join(root, "cgroup.controllers")) and \
-        selfprotect._cg_isdir(os.path.join(root, "system.slice"))
+    return selfprotect.cg_is_unified(root)
 
 
 def _dns_quiet_sync(force: bool = False) -> None:

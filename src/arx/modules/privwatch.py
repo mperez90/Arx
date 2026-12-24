@@ -32,6 +32,7 @@ bajar con uid real distinto de 0.
 from __future__ import annotations
 
 import collections
+import errno
 import grp
 import os
 import re
@@ -1033,7 +1034,15 @@ def admin_session(pid: int, proc: str | None = None) -> bool:
 def kernel_state() -> dict:
     """Lo que el gate necesita saber de aquí: las sesiones de administración por su/sudo y lo que escaló sin razón."""
     from arx.modules import selfprotect
-    for path in [p for p in _admin_scopes if not selfprotect._cg_isdir(f"{selfprotect.CGROUP_ROOT}/{p}")]:
+
+    def gone(p: str) -> bool:   # solo si ya no está: sin la copia, o con otro error, la sesión sigue
+        try:
+            return not stat.S_ISDIR(selfprotect._cg_stat(f"{selfprotect.CGROUP_ROOT}/{p}").st_mode)
+        except selfprotect.NoTree:
+            return False
+        except OSError as e:
+            return e.errno in (errno.ENOENT, errno.ENODEV)
+    for path in [p for p in _admin_scopes if gone(p)]:
         _admin_scopes.pop(path, None)   # la sesión ya terminó
     return {"sessions": sorted(_admin_scopes), "marked": sorted(_marked)[:4096],
             "fcaps": sorted(_state["known_fcaps"])[:256]}

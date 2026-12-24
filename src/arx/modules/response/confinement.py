@@ -500,7 +500,7 @@ def confine_cmds(listing: str) -> list[list[str]]:
 def _can_confine() -> bool:
     from arx.modules import selfprotect
     return (_base._is_linux_root() and nft._nft_available() and bool(runcmd.tool("busctl"))
-            and selfprotect._cg_exists(f"{CGROUP_FS}/cgroup.controllers") and _nft_setup_confine())
+            and selfprotect.cg_is_unified(CGROUP_FS) and _nft_setup_confine())
 
 
 def _cgroup_of(pid: int) -> str | None:

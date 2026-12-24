@@ -269,7 +269,7 @@ def cgroup_pids(root: str = CGROUP_ROOT, limit: int = 20000) -> set[int]:
     None sin raíz (cg_tree_why dice por qué)."""
     from arx.modules import selfprotect
     out: set[int] = set()
-    with selfprotect._cg_view(root) as (r, base, _real):
+    with selfprotect._cg_view(root, ns=True) as (r, base, _real):   # en un contenedor, la raíz de su espacio
         if r is None:
             return None
         stack = [base]

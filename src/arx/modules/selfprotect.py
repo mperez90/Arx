@@ -1251,15 +1251,22 @@ def _cg_view(root: str, ns: bool = False):
     ab = os.path.abspath(root)
     v1 = f"{CGROUP_ROOT}/systemd"
     if ab == v1 or ab.startswith(v1 + "/"):
-        r = _cg_other_root("v1")
-        yield (r, os.path.relpath(ab, v1) if ab != v1 else "", True) if r is not None else (None, None, True)
-        return
+        main = cgroupfs.writable_tree() or _cg_root()
+        if main is None or _at_unified(main):
+            # sin cgroup2 en /sys/fs/cgroup (v1, o un híbrido con cgroup2 en unified/): la jerarquía v1 «systemd». Con
+            # cgroup2 ahí, un cgroup de primer nivel que se llame «systemd» es suyo
+            r = _cg_other_root("v1")
+            yield (r, os.path.relpath(ab, v1) if ab != v1 else "", True) if r is not None else (None, None, True)
+            return
     if ab == CGROUP_ROOT or ab.startswith(CGROUP_ROOT + "/"):
         r = cgroupfs.writable_tree() or _cg_root() or (_cg_other_root("ns") if ns else None)
         if r is None:
             yield None, None, True
             return
-        yield r, os.path.relpath(ab, CGROUP_ROOT).replace("unified/", "", 1) if ab != CGROUP_ROOT else "", True
+        rel = os.path.relpath(ab, CGROUP_ROOT) if ab != CGROUP_ROOT else ""
+        if _at_unified(r) and (rel == "unified" or rel.startswith("unified/")):
+            rel = rel[len("unified"):].lstrip("/")   # solo el prefijo, y solo si la raíz abierta es la de unified/
+        yield r, rel, True
         return
     top = ab
     while os.path.exists(os.path.join(os.path.dirname(top), "cgroup.controllers")) and os.path.dirname(top) != top:
@@ -1273,6 +1280,23 @@ def _cg_view(root: str, ns: bool = False):
         yield r, os.path.relpath(ab, top) if ab != top else "", False
     finally:
         r.close()
+
+
+def _at_unified(r) -> bool:
+    """¿Es la raíz abierta la de unified/ (un árbol híbrido: cgroup2 en /sys/fs/cgroup/unified)?"""
+    return str(getattr(r, "path", "") or "").rstrip("/") == f"{CGROUP_ROOT}/unified"
+
+
+def cg_is_unified(root: str = CGROUP_ROOT) -> bool:
+    """¿cgroup2 con systemd en `root` misma (no en su unified/ de un híbrido): cgroup.controllers y system.slice, desde
+    la copia? En un híbrido todos los sockets están en la raíz de v2 y una regla por nivel de cgroup no casaría."""
+    with _cg_view(root, ns=True) as (r, base, _real):
+        if r is None or _at_unified(r):
+            return False
+        try:
+            return r.exists(_rel(base, "cgroup.controllers")) and stat.S_ISDIR(r.stat(_rel(base, "system.slice")).st_mode)
+        except OSError:
+            return False
 
 
 def _rel(*parts: str) -> str:
@@ -1310,17 +1334,20 @@ def _cg_other_root(kind: str):
     """La raíz que no es la del sistema, abierta una vez y comprobada por su tipo: «ns», la del espacio de cgroups de un
     contenedor en el que está PID 1 (cg_kind «ns»); «v1», la jerarquía v1 «systemd». None si no aplica o no se abre."""
     from arx import cgroupfs
-    if kind in _cgother:
-        return _cgother[kind]
-    r = None
+    now = time.monotonic()
+    got = _cgother.get(kind)
+    if got is not None and (got[0] is not None or not got[1] or now - got[2] < CGROOT_RETRY_S):
+        return got[0]
+    r, applies = None, True
     try:
-        if kind == "ns" and cg_kind() == "ns":
-            r = cgroupfs.Root(CGROUP_ROOT, clone=True, nsroot=True)
+        if kind == "ns":
+            applies = cg_kind() == "ns"
+            r = cgroupfs.Root(CGROUP_ROOT, clone=True, nsroot=True) if applies else None
         elif kind == "v1":   # sin ella, Root no se abre
             r = cgroupfs.Root(f"{CGROUP_ROOT}/systemd", magic=cgroupfs.CGROUP_SUPER_MAGIC, clone=True)
     except OSError:
         r = None
-    _cgother[kind] = r
+    _cgother[kind] = (r, applies, now)   # un fallo de un momento se vuelve a intentar cada CGROOT_RETRY_S
     return r
 
 
@@ -1328,8 +1355,8 @@ def cg_tree_why() -> str | None:
     """Por qué no hay raíz del árbol de cgroups de este equipo (no es cgroup2, no es la raíz o no es la de PID 1, o no
     aplica: «v1», «ns», «private»); None si la hay. Quien lee el árbol y no la tiene lo dice con esto."""
     from arx import cgroupfs
-    if cgroupfs.writable_tree() is not None or _cg_root() is not None:
-        return None
+    if cgroupfs.writable_tree() is not None or _cg_root() is not None or _cg_other_root("ns") is not None:
+        return None      # en un contenedor, la de su espacio: lo de cg_tree_findings sí se mira
     return _cgroot.get("kind") or _cgroot.get("why") or "?"
 
 
@@ -1431,9 +1458,8 @@ def cg_tree_dir() -> str:
     from arx import cgroupfs
     r = cgroupfs.writable_tree()
     if r is None:
-        r = _cg_root()
-        if r is not None and getattr(r, "how", None) != "open_tree":
-            r = None
+        r = next((c for c in (_cg_root(), _cg_other_root("ns")) if c is not None and getattr(c, "how", None) ==
+                  "open_tree"), None)   # en un contenedor, la copia de su espacio (el congelador de sus servicios)
     return f"/proc/self/fd/{r.fd}" if r is not None else _NO_TREE
 
 

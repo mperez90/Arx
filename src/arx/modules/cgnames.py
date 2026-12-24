@@ -131,8 +131,10 @@ class _Watch:
         self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
 
     def add(self, rel: str) -> bool:
-        from arx.modules import events
-        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(f"{ROOT}/{rel}" if rel else ROOT),
+        from arx.modules import events, selfprotect
+        # por la copia del árbol (cg_tree_dir: el mismo inodo, sin lo montado encima); un árbol de prueba, donde está
+        base = ROOT if ROOT != selfprotect.CGROUP_ROOT else selfprotect.cg_tree_dir()
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(f"{base}/{rel}" if rel else base),
                                          events.IN_CREATE | events.IN_ONLYDIR | events.IN_DONT_FOLLOW)
         if wd >= 0:
             self.dirs[wd] = rel

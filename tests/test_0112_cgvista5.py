@@ -260,7 +260,8 @@ class OnCgroupV1(_Copy):
             f.write("500\n")
         r = cgroupfs.Root(v1, magic=None)
         self.addCleanup(r.close)
-        with mock.patch.object(selfprotect, "_cg_other_root", lambda kind: r if kind == "v1" else None):
+        with mock.patch.object(selfprotect, "_cg_root", lambda: None), \
+                mock.patch.object(selfprotect, "_cg_other_root", lambda kind: r if kind == "v1" else None):
             self.assertTrue(selfprotect._unit_procs("arx.service"))
             os.remove(os.path.join(v1, "system.slice", "arx.service", "cgroup.procs"))
             self.assertFalse(selfprotect._unit_procs("arx.service"))
@@ -336,6 +337,98 @@ class TheSmallOnes(_Copy):
                 mock.patch.object(bpflsm, "kernel_dev", lambda d: d):
             missing = h.guard_cgroup("/system.slice/arx-gate-relay.service")
         self.assertEqual(missing, len(gaterelay.CG_FILES) + len(gaterelay.CG_PARENT_FILES) - 1)
+
+
+class ThePathInTheCopy(_Copy):
+    """rev-cgvista2-l5 E1, E2 y E4: de la ruta a la de la copia, sin confundir una carpeta con otra."""
+
+    def test_a_folder_ending_in_unified_is_itself(self):
+        self.put("user.slice/u.service/xunified/y/cpu.stat", "a")
+        self.put("user.slice/u.service/xy/cpu.stat", "b")
+        self.assertEqual(selfprotect._cg_text(f"{REAL}/user.slice/u.service/xunified/y/cpu.stat"), "a")
+
+    def test_the_unified_root_takes_off_only_its_prefix(self):
+        self.put("system.slice/x/cpu.stat", "c")
+        self.put("system.slice/unified/z", "d")
+        with mock.patch.object(self.root, "path", f"{REAL}/unified"):
+            self.assertEqual(selfprotect._cg_text(f"{REAL}/unified/system.slice/x/cpu.stat"), "c")
+            self.assertEqual(selfprotect._cg_text(f"{REAL}/system.slice/unified/z"), "d")
+
+    def test_a_first_level_cgroup_called_systemd(self):
+        self.put("systemd/cpu.stat", "e")
+
+        def other(kind):
+            if kind == "v1":
+                raise AssertionError("con cgroup2 en /sys/fs/cgroup, «systemd» es un cgroup suyo")
+            return None
+        with mock.patch.object(selfprotect, "_cg_other_root", other):
+            self.assertEqual(selfprotect._cg_text(f"{REAL}/systemd/cpu.stat"), "e")
+
+    def test_a_hybrid_is_not_unified(self):
+        from arx.modules import netcover
+        self.put("cgroup.controllers")
+        self.mkdir("system.slice")
+        self.assertTrue(selfprotect.cg_is_unified())
+        self.assertTrue(netcover.unified_cgroups())
+        with mock.patch.object(self.root, "path", f"{REAL}/unified"):
+            self.assertFalse(selfprotect.cg_is_unified(), "la regla por nivel de cgroup no casaría")
+            self.assertFalse(netcover.unified_cgroups())
+
+
+class InsideAContainerToo(_Copy):
+    """rev-cgvista2-l5 E3: en un contenedor, rootcheck, el congelador y el aviso, con la raíz de su espacio."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(selfprotect, "_cg_root", lambda: None),
+                  mock.patch.object(selfprotect, "_cg_other_root", lambda kind: self.root if kind == "ns" else None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_rootcheck_compares_with_its_cgroups(self):
+        from arx.modules import rootcheck
+        self.put("system.slice/x.service/cgroup.procs", "77\n")
+        self.assertEqual(rootcheck.cgroup_pids(REAL), {77})
+
+    def test_the_freezer_and_what_is_said(self):
+        self.assertIsNone(selfprotect.cg_tree_why(), "se abre la de su espacio: no se dice que no se mira")
+        self.assertEqual(selfprotect.cg_tree_dir(), selfprotect._NO_TREE, "una raíz por la ruta no es copia")
+        copy = mock.Mock(how="open_tree", fd=9)
+        with mock.patch.object(selfprotect, "_cg_other_root", lambda kind: copy if kind == "ns" else None):
+            self.assertEqual(selfprotect.cg_tree_dir(), "/proc/self/fd/9")
+
+
+class SmallOnesToo(_Copy):
+    def test_an_admin_session_is_forgotten_only_when_it_is_gone(self):
+        from arx.modules import privwatch
+        self.mkdir("user.slice/user-1000.slice/session-3.scope")
+        scope = "user.slice/user-1000.slice/session-3.scope"
+        self.addCleanup(privwatch._admin_scopes.pop, scope, None)
+        for err, kept in ((OSError(errno.EMFILE, "x"), True), (selfprotect.NoTree(errno.ENODEV, "x", "x"), True),
+                          (OSError(errno.ENOENT, "x"), False)):
+            privwatch._admin_scopes[scope] = 1
+            with mock.patch.object(selfprotect, "_cg_stat", side_effect=err):
+                self.assertEqual(scope in privwatch.kernel_state()["sessions"], kept, err)
+        privwatch._admin_scopes[scope] = 1
+        self.assertIn(scope, privwatch.kernel_state()["sessions"])     # está en la copia
+
+    def test_a_root_that_failed_is_tried_again(self):
+        selfprotect._cgother.clear()
+        self.addCleanup(selfprotect._cgother.clear)
+        tries, t = [], [100.0]
+
+        def root(*a, **k):
+            tries.append(1)
+            if len(tries) == 1:
+                raise OSError(errno.EMFILE, "x")
+            return "raíz"
+        with mock.patch.object(selfprotect, "cg_kind", lambda: "ns"), mock.patch.object(cgroupfs, "Root", root), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: t[0]):
+            self.assertIsNone(selfprotect._cg_other_root("ns"))
+            self.assertIsNone(selfprotect._cg_other_root("ns"))
+            t[0] += selfprotect.CGROOT_RETRY_S + 1
+            self.assertEqual(selfprotect._cg_other_root("ns"), "raíz")
+        self.assertEqual(len(tries), 2)
 
 
 if __name__ == "__main__":
