@@ -282,6 +282,9 @@ class Accepting(Clean):
         def fileno(self):
             return self.sock.fileno()
 
+        def setblocking(self, flag):
+            self.sock.setblocking(flag)
+
         def close(self):
             self.sock.close()
 
@@ -362,6 +365,9 @@ class Accepting(Clean):
                 raise OSError(errno.EBADF, "cerrado")
             return _real()
         self.server.accept = accept
+        caller = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)    # alguien espera en la cola: hay a quien aceptar
+        self.addCleanup(caller.close)
+        caller.connect(self.path)
         with mock.patch.object(selfprotect, "ACCEPT_AGAIN_S", 0.25), mock.patch.object(selfprotect.time, "sleep", slept.append):
             k._accept()
         self.assertEqual(slept, [0.25, 0.25])

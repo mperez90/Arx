@@ -94,9 +94,12 @@ class TheVigil(unittest.TestCase):
 class NoBeatWithoutTheVigil(unittest.TestCase):
     def test_the_main_thread_checks_it_before_each_beat(self):
         keeper = mock.Mock(accept_ok=lambda: True)
-        with mock.patch.dict(gate._vigil, {"thread": Alive()}), mock.patch.dict(gate._giving_up, {"done": False}):
+        going = threading.Event()        # otra prueba del mismo proceso puede haber dejado la suya parando
+        with mock.patch.dict(gate._vigil, {"thread": Alive(), "stop": going}), \
+                mock.patch.dict(gate._giving_up, {"done": False}):
             self.assertTrue(gate._beats(keeper))
-        with mock.patch.dict(gate._vigil, {"thread": Dead()}), mock.patch.dict(gate._giving_up, {"done": False}):
+        with mock.patch.dict(gate._vigil, {"thread": Dead(), "stop": going}), \
+                mock.patch.dict(gate._giving_up, {"done": False}):
             self.assertFalse(gate._beats(keeper))
 
     def test_stopping_on_purpose_keeps_the_beat(self):
