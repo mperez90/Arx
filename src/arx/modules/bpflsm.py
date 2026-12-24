@@ -550,6 +550,8 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         if (ANCHOR_PROG_SEALED, aux, aid) in have:
             raise BpfError(125, f"{bytes(name).decode('ascii', 'replace')}: sealed in this boot")   # ECANCELED
         try:
+            if not _prog_room(sec):
+                raise OSError("no room for program anchors")
             sec.anchor_put(ANCHOR_PROG_LOADING, aux, aid, _boot_seconds(), key)
         except OSError:
             key = None
@@ -561,7 +563,10 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         return got
     except BpfError as e:
         may = _sealer.get("may_seal")
-        if key is not None and e.errno in SEAL_ERRNOS and (may is None or may(bytes(name))):
+        # un EACCES sin registro del verificador lo dio otro (un LSM que niega bpf()), no el verificador: no se sella
+        verifier = e.errno != 13 or bool(getattr(e, "verifier_log", "").strip())
+        if key is not None and e.errno in SEAL_ERRNOS and verifier and _prog_room(sec) and \
+                (may is None or may(bytes(name))):
             with _quiet():
                 sec.anchor_put(ANCHOR_PROG_SEALED, seal_aux(), _prog_id(key), _boot_seconds(), key)
                 _sealer["sealed"][_prog_id(key)] = bytes(name).decode("ascii", "replace")
@@ -570,6 +575,16 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
         if key is not None:
             with _quiet():
                 sec.anchor_drop(ANCHOR_PROG_LOADING, seal_aux(), _prog_id(key))
+
+
+def _prog_room(sec) -> bool:
+    """¿Cabe otra ancla de programa sin quitar sitio a las de la parada, la purga y el gate? (PROG_ANCHORS_MAX)"""
+    try:
+        have = sec.anchors()
+    except OSError:
+        return False
+    kinds = (ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED, ANCHOR_PROG_DIED)
+    return sum(1 for (k, _a, _i) in have if k in kinds) < PROG_ANCHORS_MAX
 
 
 def _boot_seconds() -> float:
@@ -598,7 +613,10 @@ def _prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs"
     try:
         fd = _sys(BPF_PROG_LOAD, bytes(a))
     except BpfError as e:
-        raise BpfError(e.errno, f"{e.strerror}: {log.value.decode('ascii', 'replace')[-2000:]}") from None
+        text = log.value.decode("ascii", "replace")
+        err = BpfError(e.errno, f"{e.strerror}: {text[-2000:]}")
+        err.verifier_log = text          # vacío: no lo rechazó el verificador (otro LSM, permisos)
+        raise err from None
     return fd, log.value.decode("ascii", "replace")
 
 
@@ -2257,7 +2275,8 @@ ANCHOR_GATE_READY = 9     # gate-vuelve (1): el gate llegó a READY (id: su pid;
 ANCHOR_PROG_LOADING, ANCHOR_PROG_SEALED = 10, 11
 ANCHOR_PROG_DIED = 12     # una muerte del gate cargándolo (la segunda seguida, con el mismo, lo sella)
 ANCHOR_GATE_PID = 13      # el gate que apunta lo que carga (id: su pid): el siguiente pregunta quién lo mató (killed_by)
-SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)
+SEAL_ERRNOS = (22, 13, 7)          # EINVAL, EACCES, E2BIG: el verificador lo rechaza (otra vez igual)…
+PROG_ANCHORS_MAX = 12              # …y como mucho tantas anclas de programa: el resto del mapa, para las demás
 _sealer: dict = {"sec": None, "sealed": {}, "loaded": set(), "may_seal": None}
 
 

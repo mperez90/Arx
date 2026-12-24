@@ -2632,7 +2632,9 @@ def _event_fd(path) -> int:
         if got is not None:
             try:
                 st = os.stat(key, follow_symlinks=False)
-                if (st.st_dev, st.st_ino) == got[1]:
+                # el mismo inodo en su ruta y el abierto sigue enlazado: uno borrado y otro creado con el mismo número
+                # (ext4 lo reutiliza) no es el mismo
+                if (st.st_dev, st.st_ino) == got[1] and os.fstat(got[0]).st_nlink > 0:
                     return got[0]
             except OSError:
                 pass

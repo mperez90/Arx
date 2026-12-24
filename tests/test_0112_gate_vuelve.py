@@ -332,8 +332,9 @@ class WhatTheKernelFailedWithIsSealed(unittest.TestCase):
 
     def test_the_environment_is_compared_with_the_last_good_start(self):
         from arx.modules import gate
-        import tempfile
+        import tempfile, shutil
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         env = {"net/core/bpf_jit_enable": "1", "lockdown": "none"}
         now = dict(env)
         with mock.patch.dict(os.environ, {"ARX_RUN_DIR": d}), mock.patch.object(gate, "bpf_env", lambda: dict(now)):
@@ -412,6 +413,22 @@ class WhatItWritesIsOpenedOnce(unittest.TestCase):
     def test_not_a_regular_file_is_not_written(self):
         os.mkfifo(self.path)
         self.assertFalse(self.gate._write_events([{"n": 1}], self.path))
+
+    def test_one_deleted_and_made_again_is_opened_again(self):
+        self.assertTrue(self.gate._write_events([{"n": 1}], self.path))
+        os.unlink(self.path)
+        real_stat = os.stat
+        fd, ident = self.gate._event_fds[self.path]
+        # el nuevo, con el mismo número de inodo (ext4 lo reutiliza): lo abierto ya no está enlazado
+        with open(self.path, "w"):
+            pass
+        with __import__("unittest").mock.patch.object(
+                self.gate.os, "stat",
+                lambda p, *a, **k: __import__("types").SimpleNamespace(st_dev=ident[0], st_ino=ident[1], st_size=0, st_mode=0o100600)
+                if str(p) == self.path else real_stat(p, *a, **k)):
+            self.assertTrue(self.gate._write_events([{"n": 2}], self.path))
+        with open(self.path) as f:
+            self.assertEqual(f.read().count("\n"), 1)
 
 
 class EveryAnchorHasItsOwnNumber(unittest.TestCase):

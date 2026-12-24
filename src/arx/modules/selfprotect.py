@@ -3315,7 +3315,7 @@ class Keeper:
                     with self.lock:
                         self.events.append({"at": time.time(), "action": "self_program_sealed", "id": aid,
                                             "why": "oops"})
-                elif (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have:
+                elif (bpflsm.ANCHOR_PROG_SEALED, a, aid) not in have and bpflsm._prog_room(sec):
                     sec.anchor_put(bpflsm.ANCHOR_PROG_DIED, a, aid, at, digest)
         except OSError as _err:
             vitals.swallowed("selfprotect.Keeper._seal_programs", _err)
