@@ -58,6 +58,8 @@ COVERED = {
 }
 # programa → (el núcleo que lo trae seguro, por qué uno más viejo no lo tiene o no toma su primera variante)
 SINCE = {
+    "arx_kc_memexec": ((5, 18), "bpf_ima_file_hash; antes, su variante que reconoce a runc por su programa"),
+    "arx_kc_mmapx": ((5, 18), "bpf_ima_file_hash; antes, su variante que reconoce a runc por su programa"),
     "arx_kc_setgroups": ((6, 0), "el gancho task_fix_setgroups; antes, arx_kc_sgroups_f en su lugar"),
     "arx_kc_userns": ((6, 1), "el gancho userns_create"),
     "arx_vt_ftruncate": ((6, 2), "el gancho file_truncate"),
