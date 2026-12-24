@@ -11,6 +11,7 @@ os.environ["ARX_LANG"] = "es"
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -367,13 +368,111 @@ class Deep(unittest.TestCase):
             with mock.patch.object(os, "scandir", Sorted):
                 self.assertEqual(gate._deep_path(ino, [top]), os.path.join(top, "a", "a1", "x"))
 
+    def test_one_folder_with_many_entries_is_cut_inside_it(self):
+        from arx.modules import gate
+        with tempfile.TemporaryDirectory() as top:
+            for i in range(1200):
+                open(os.path.join(top, f"f{i}"), "w").close()
+            real = os.scandir
+            read = []
+
+            class Counting:   # cuántas entradas se llegan a leer
+                def __init__(self, fd):
+                    self.it = real(fd)
+
+                def __enter__(self):
+                    return (read.append(1) or e for e in self.it)
+
+                def __exit__(self, *a):
+                    self.it.close()
+                    return False
+            with mock.patch.object(os, "scandir", Counting):
+                self.assertIsNone(gate._deep_path(1, [top], limit=300))
+            self.assertLessEqual(len(read), 512)                            # cortado dentro de la carpeta
+            read.clear()
+            t = [0.0]
+            with mock.patch.object(os, "scandir", Counting), \
+                    mock.patch.object(gate.time, "monotonic", side_effect=lambda: t.__setitem__(0, t[0] + 1) or t[0]):
+                self.assertIsNone(gate._deep_path(1, [top], deadline=3.0))
+            self.assertLessEqual(len(read), 768)                            # y por el plazo
+
+    def test_only_on_the_events_filesystem(self):
+        from arx.modules import gate
+        with tempfile.TemporaryDirectory() as top:
+            os.makedirs(os.path.join(top, "mnt"))
+            open(os.path.join(top, "mnt", "x"), "w").close()
+            ino = os.stat(os.path.join(top, "mnt", "x")).st_ino
+            self.assertEqual(gate._deep_path(ino, [top], dev=bpflsm.kernel_dev(os.stat(top).st_dev)),
+                             os.path.join(top, "mnt", "x"))
+            with mock.patch.object(bpflsm, "kernel_dev_of", return_value=12345):
+                self.assertIsNone(gate._deep_path(ino, [top], dev=bpflsm.kernel_dev(os.stat(top).st_dev)))
+            real = os.scandir
+
+            class Mounted:   # «mnt» es de otro dispositivo
+                def __init__(self, fd):
+                    with real(fd) as it:
+                        self.items = [self.wrap(e) for e in it]
+
+                @staticmethod
+                def wrap(e):
+                    if e.name != "mnt":
+                        return e
+                    st = e.stat(follow_symlinks=False)
+                    fake = os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1) + tuple(st)[3:])
+
+                    class Entry:
+                        name = "mnt"
+
+                        def is_dir(self, follow_symlinks=False):
+                            return True
+
+                        def stat(self, follow_symlinks=False):
+                            return fake
+                    return Entry()
+
+                def __enter__(self):
+                    return iter(self.items)
+
+                def __exit__(self, *a):
+                    return False
+            with mock.patch.object(os, "scandir", Mounted):
+                self.assertIsNone(gate._deep_path(ino, [top]))                 # no se entra en otro montaje
+
+    def test_a_tree_moved_while_it_is_searched_gives_nothing(self):
+        from arx.modules import gate
+        with tempfile.TemporaryDirectory() as top, tempfile.TemporaryDirectory() as elsewhere:
+            os.makedirs(os.path.join(top, "a", "b"))
+            os.makedirs(os.path.join(top, "c"))
+            open(os.path.join(top, "c", "x"), "w").close()
+            ino = os.stat(os.path.join(top, "c", "x")).st_ino
+            real = os.open
+
+            def moved(path, flags, *a, **k):   # «..» lleva a otra carpeta: el árbol se movió
+                return real(elsewhere, flags) if path == ".." else real(path, flags, *a, **k)
+            found = gate._deep_path(ino, [top])
+            self.assertEqual(found, os.path.join(top, "c", "x"))
+            with mock.patch.object(os, "open", side_effect=moved):
+                got = gate._deep_path(ino, [top])
+            self.assertIn(got, (None, os.path.join(top, "c", "x")))   # sin volver por «..» (c el primero), se halla
+            with mock.patch.object(os, "open", side_effect=moved):
+                self.assertIsNone(gate._deep_path(1, [top]))         # recorrerlo entero obliga a volver: None
+            for d in ("a", "c"):                                     # «..» lleva a un sitio con los mismos nombres
+                os.makedirs(os.path.join(elsewhere, d, "b"), exist_ok=True)
+            open(os.path.join(elsewhere, "a", "y"), "w").close()
+            open(os.path.join(elsewhere, "c", "y"), "w").close()
+            for d in ("a", "c"):
+                yi = os.stat(os.path.join(elsewhere, d, "y")).st_ino
+                with mock.patch.object(os, "open", side_effect=moved):
+                    self.assertIsNone(gate._deep_path(yi, [top]))    # no una ruta que no es
+
     def test_the_gate_only_notes_it_and_the_writer_searches_once_in_a_while(self):
         from arx.modules import gate
         top = tempfile.mkdtemp()
         ino = self.tree(top, 40)
         try:
             g = gate.Gate.__new__(gate.Gate)
-            g.bpf = mock.Mock(denials=lambda: [], deep=lambda: [{"ino": ino, "dev": DEV, "uid": os.getuid(), "n": 2}],
+            here = bpflsm.kernel_dev(os.stat(top).st_dev)
+            g.bpf = mock.Mock(denials=lambda: [], deep=lambda: [{"ino": ino, "dev": here, "uid": os.getuid(), "n": 2}],
                               walk_mode="loop")
             g.queue, g.written, g.tops, g.mode = __import__("collections").deque(), mock.Mock(), [top], "prevent"
             g.bpf_denied, g.counts = 0, __import__("collections").Counter()
@@ -392,11 +491,16 @@ class Deep(unittest.TestCase):
             self.assertIn("1024", f["detail"])
             open(os.path.join(top, "y"), "w").close()
             ino2 = os.stat(os.path.join(top, "y")).st_ino
-            other = {"action": "zone_deep", "ino": ino2, "uid": os.getuid(), "n": 1, "depth": 1024, "tops": [top]}
+            other = {"action": "zone_deep", "ino": ino2, "uid": os.getuid(), "n": 1, "depth": 1024, "tops": [top],
+                     "dev": here}
             (o,) = gate._kernel_paths([other])                                   # otra, en menos de un minuto
             self.assertIsNone(o["path"])                                         # (está, pero no se busca aún)
             (f,) = gate.findings([o])
             self.assertIn(f"inodo {ino2}", f["detail"])
+            gate._deep_seen.update(at=-1e9, paths={})
+            fresh = {"action": "zone_deep", "ino": ino2, "uid": os.getuid(), "n": 1, "depth": 1024, "tops": [top]}
+            (w,) = gate._kernel_paths([{**fresh, "dev": here + 1}])              # de otro sistema de ficheros
+            self.assertIsNone(w["path"])
             self.assertIn(o["user"] or str(os.getuid()), f["detail"])
         finally:
             import shutil

@@ -792,7 +792,7 @@ DEEP_SEARCH_EVERY_S = 60.0     # y como mucho una cada tanto (el árbol lo pone 
 _deep_seen: dict = {"at": -DEEP_SEARCH_EVERY_S, "paths": {}}
 
 
-def _deep_path_once(ino: int, tops: list[str]) -> str | None:
+def _deep_path_once(ino: int, tops: list[str], dev: int | None = None) -> str | None:
     """La ruta de ese inodo, una vez por inodo y como mucho una búsqueda cada DEEP_SEARCH_EVERY_S; None si no se buscó o
     no se encontró a tiempo (el aviso sale con el inodo y la cuenta)."""
     paths = _deep_seen["paths"]
@@ -802,46 +802,65 @@ def _deep_path_once(ino: int, tops: list[str]) -> str | None:
     if now - _deep_seen["at"] < DEEP_SEARCH_EVERY_S:
         return None
     _deep_seen["at"] = now
-    paths[ino] = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S)
+    paths[ino] = _deep_path(ino, tops, deadline=now + DEEP_SEARCH_S, dev=dev)
     if len(paths) > 256:
         paths.pop(next(iter(paths)))
     return paths[ino]
 
 
-def _deep_path(ino: int, tops: list[str], limit: int = 200000, deadline: float | None = None) -> str | None:
+def _deep_path(ino: int, tops: list[str], limit: int = 200000, deadline: float | None = None,
+               dev: int | None = None) -> str | None:
     """La ruta de un inodo muy hondo bajo las raíces de zona, sin recursión y por descriptores: se baja con openat y se
-    vuelve con «..», sin más de un descriptor abierto a la vez ni rutas que pasen de PATH_MAX. Como mucho `limit`
-    entradas y hasta `deadline` (monotónico). Se dice hasta donde cabe una ruta."""
+    vuelve con «..», sin más de un descriptor abierto a la vez ni rutas que pasen de PATH_MAX. Solo en el sistema de
+    ficheros del evento (`dev`, el s_dev del núcleo): no se entra en otro (un montaje ajeno) y el fichero hallado tiene
+    que ser de él. Como mucho `limit` entradas, también dentro de una carpeta, y hasta `deadline` (monotónico), mirado
+    cada 256. Si al volver por «..» no se está en la carpeta de la que se bajó (alguien movió el árbol), None. Se dice
+    hasta donde cabe una ruta."""
+    from arx.modules import bpflsm as _bl
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     seen = 0
+
+    def late() -> bool:
+        return (deadline is not None and time.monotonic() > deadline) or seen > limit
+
     for top in tops:
         try:
             fd = os.open(top, flags)
         except OSError:
             continue
-        stack: list[tuple[str, list | None]] = [(top, None)]   # (ruta, subcarpetas que quedan) por nivel
         try:
+            st = os.fstat(fd)
+            if dev is not None and _bl.kernel_dev_of(fd, st.st_dev) != int(dev):
+                continue                               # otro sistema de ficheros: aquí no está
+            home = st.st_dev
+            # por nivel: (ruta, subcarpetas que quedan, (st_dev, st_ino) de la carpeta)
+            stack: list[tuple[str, list | None, tuple]] = [(top, None, (st.st_dev, st.st_ino))]
             while stack:
-                if (deadline is not None and time.monotonic() > deadline) or seen > limit:
+                if late():
                     return None
-                path, todo = stack[-1]
+                path, todo, here = stack[-1]
                 if todo is None:
                     todo = []
                     try:
                         with os.scandir(fd) as it:
                             for e in it:
                                 seen += 1
+                                if seen % 256 == 0 and late():
+                                    return None
                                 try:
+                                    est = e.stat(follow_symlinks=False)
+                                    if est.st_dev != home:
+                                        continue       # un montaje (u otro subvolumen): no se entra
                                     if e.is_dir(follow_symlinks=False):
-                                        todo.append(e.name)
-                                    elif e.inode() == int(ino):
+                                        todo.append(e.name)   # (como mucho limit + 256: lo mira late())
+                                    elif est.st_ino == int(ino):
                                         full = os.path.join(path, e.name)
                                         return full if len(full) < 4000 else full[:1000] + " … " + full[-200:]
                                 except OSError:
                                     continue
                     except OSError:
                         pass
-                    stack[-1] = (path, todo)
+                    stack[-1] = (path, todo, here)
                 if todo:
                     name = todo.pop()
                     try:
@@ -850,16 +869,20 @@ def _deep_path(ino: int, tops: list[str], limit: int = 200000, deadline: float |
                         continue
                     os.close(fd)
                     fd = child
-                    stack.append((os.path.join(path, name), None))
+                    cst = os.fstat(fd)
+                    stack.append((os.path.join(path, name), None, (cst.st_dev, cst.st_ino)))
                     continue
                 stack.pop()
-                if stack:   # de vuelta al de encima, por «..»
+                if stack:   # de vuelta al de encima, por «..»: tiene que ser la misma carpeta
                     try:
                         up = os.open("..", flags, dir_fd=fd)
                     except OSError:
                         return None
                     os.close(fd)
                     fd = up
+                    ust = os.fstat(fd)
+                    if (ust.st_dev, ust.st_ino) != stack[-1][2]:
+                        return None                    # el árbol se movió mientras se miraba
         finally:
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -2484,7 +2507,7 @@ def _kernel_paths(items: list[dict]) -> list[dict]:
     """Lo que negó el núcleo trae el inodo: su ruta se busca aquí (en el hilo que escribe), fuera del que contesta."""
     for e in items:
         if e.get("action") == "zone_deep" and "path" not in e:
-            e["path"] = _deep_path_once(e.get("ino") or 0, e.pop("tops", []) or [])
+            e["path"] = _deep_path_once(e.get("ino") or 0, e.pop("tops", []) or [], e.get("dev"))
             e["user"] = _uid_name(e.get("uid"))
             continue
         if e.get("backend") == "bpf-lsm" and e.get("path") is None:
