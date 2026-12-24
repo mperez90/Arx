@@ -4,7 +4,8 @@ La CI lo corre como root en varios núcleos recientes (scripts/ci-root-vm.sh y .
 se construye entero, como lo construye Arx, y lo que se le pide al núcleo se compara con la lista de sus programas, que
 sale de las tablas del propio módulo. Falla, con el motivo del núcleo y el registro del verificador, si un programa no
 entra, si no se engancha, si no se llegó a pedir (el núcleo no tiene su gancho) o si entró una variante de reserva porque
-rechazó la primera. Lo que solo tienen los núcleos desde una versión está en SINCE, con su porqué.
+rechazó la primera. Lo que solo tienen los núcleos desde una versión está en SINCE, con su porqué; los que en un núcleo sin
+bpf_ima_file_hash toman su segunda variante, en HASHING: ahí se pide exactamente ese rechazo, por ese motivo, y ningún otro.
 
 La lista de cargadores (COVERED) la comprueba una guardiana que lee el código, también sin root."""
 import os
@@ -58,8 +59,6 @@ COVERED = {
 }
 # programa → (el núcleo que lo trae seguro, por qué uno más viejo no lo tiene o no toma su primera variante)
 SINCE = {
-    "arx_kc_memexec": ((5, 18), "bpf_ima_file_hash; antes, su variante que reconoce a runc por su programa"),
-    "arx_kc_mmapx": ((5, 18), "bpf_ima_file_hash; antes, su variante que reconoce a runc por su programa"),
     "arx_kc_setgroups": ((6, 0), "el gancho task_fix_setgroups; antes, arx_kc_sgroups_f en su lugar"),
     "arx_kc_userns": ((6, 1), "el gancho userns_create"),
     "arx_vt_ftruncate": ((6, 2), "el gancho file_truncate"),
@@ -68,6 +67,9 @@ SINCE = {
     "arx_vt_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
     "arx_sec_ioctl32": ((6, 8), "el gancho file_ioctl_compat"),
 }
+# los que resumen un fichero en el núcleo (Linux 5.18); sin eso, la copia sellada de un runtime la compara el gate
+HASHING = ("arx_kc_memexec", "arx_kc_mmapx")
+NO_HASH = f"invalid func unknown#{kshield.HELPER_IMA_FILE_HASH}"
 
 
 def running() -> tuple[int, int]:
@@ -146,15 +148,22 @@ class Watch:
                 st.enter_context(mock.patch.object(mod, name, how(getattr(mod, name))))
             yield self
 
-    def wrong(self, want, kernel: tuple[int, int] | None = None) -> list[str]:
-        """Lo que no es como tiene que ser en ese núcleo (el que corre), programa a programa."""
+    def wrong(self, want, kernel: tuple[int, int] | None = None, second: dict | None = None) -> list[str]:
+        """Lo que no es como tiene que ser en ese núcleo (el que corre), programa a programa. `second`: los que en él entran
+        en su segunda variante, con el motivo por el que rechaza la primera: una vez, y por eso."""
+        second = {n[:15]: why for n, why in (second or {}).items()}
         want = collections.Counter(n[:15] for n in want)
         out = [f"{n}: se cargó y no está en la lista de esta prueba" for n in
                sorted({a.name for a in self.asked} - set(want))]
         for name, n in sorted(want.items()):
             tries = [a for a in self.asked if a.name == name]
+            if name in second:
+                if tries and tries[0].error is not None and second[name] in str(tries[0].error):
+                    tries = tries[1:]
+                else:
+                    out.append(f"{name}: su primera variante no se rechazó por «{second[name]}»")
             for a in tries:
-                if a.error is not None and not older(name, kernel):
+                if a.error is not None:
                     log = getattr(a.error, "verifier_log", "")[-LOG_SHOWN:]
                     out.append(f"{name} ({a.insns} instrucciones): el núcleo no lo aceptó: {a.error}\n{log}")
             good = sum(a.attached for a in tries)
@@ -167,7 +176,7 @@ class Watch:
 class TheReport(unittest.TestCase):
     """Watch, con un núcleo de mentira: qué cuenta como mal y que el motivo sale entero."""
 
-    def run_with(self, want, refuse=(), detach=(), names=("arx_one", "arx_two"), kernel=(6, 12)):
+    def run_with(self, want, refuse=(), detach=(), names=("arx_one", "arx_two"), kernel=(6, 12), second=None):
         w = Watch()
         fds = iter(range(1000, 2000))
         given = {}
@@ -189,7 +198,7 @@ class TheReport(unittest.TestCase):
             for n in names:
                 with contextlib.suppress(bpflsm.BpfError):
                     bpflsm.attach(bpflsm.prog_load(b"\0" * 16, 7, n.encode())[0])
-        return w.wrong(want, kernel)
+        return w.wrong(want, kernel, second)
 
     def test_all_in(self):
         self.assertEqual(self.run_with(["arx_one", "arx_two"]), [])
@@ -213,12 +222,29 @@ class TheReport(unittest.TestCase):
             got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"))
         self.assertEqual(len(got), 1, got)
         self.assertIn("una vez", got[0])
-        for kernel, n in (((6, 0), 0), ((6, 1), 1)):
+        for kernel in ((6, 0), (6, 1)):              # que un núcleo viejo no tenga su gancho no es que lo rechace
             with self.subTest(kernel=kernel), mock.patch.dict(SINCE, {"arx_one": ((6, 1), "su porqué")}), \
                     mock.patch.object(bpflsm, "verifier_error", side_effect=[bpflsm.BpfError(13, "una vez")]):
                 seen.clear()
                 got = self.run_with(["arx_one"], refuse=refuse, names=("arx_one", "arx_one"), kernel=kernel)
-                self.assertEqual(len(got), n, got)
+                self.assertEqual(len(got), 1, got)
+
+    def test_the_second_variant_only_for_its_reason(self):
+        """Donde se espera la segunda: un rechazo, el primero, por ese motivo, y después entra. Ni más, ni otro, ni ninguno."""
+        def got(*refusals, tries=2, second="unknown#193"):
+            left = [bpflsm.BpfError(22, x) if x else None for x in refusals]
+            refuse = mock.MagicMock(__contains__=lambda _s, _n: bool(left and (left[0] is not None or left.pop(0))))
+            with mock.patch.object(bpflsm, "verifier_error", side_effect=lambda *_a: left.pop(0)):
+                return self.run_with(["arx_one"], refuse=refuse, names=("arx_one",) * tries,
+                                     second=second and {"arx_one": second})
+        self.assertEqual(got("invalid func unknown#193"), [])
+        self.assertEqual(len(got("invalid func unknown#193", second=None)), 1)
+        self.assertIn("no se rechazó por", got("unreachable insn 66")[0])
+        self.assertIn("no se rechazó por", got(tries=1)[0])
+        self.assertIn("no se rechazó por", got(None, "invalid func unknown#193")[0])         # entró, y luego no
+        self.assertIn("invalid func unknown#193", got(*["invalid func unknown#193"] * 2, tries=3)[0])
+        self.assertIn("unreachable insn 66", got("invalid func unknown#193", "unreachable insn 66", tries=3)[0])
+        self.assertEqual(got("invalid func unknown#193", tries=1), ["arx_one: no se pidió al núcleo"])       # la segunda
 
     def test_in_but_not_attached(self):
         got = self.run_with(["arx_one", "arx_two"], detach=("arx_one",))
@@ -237,7 +263,7 @@ class TheReport(unittest.TestCase):
             want = ["arx_one", "arx_two", "arx_three"]
             self.assertEqual(self.run_with(want, kernel=(5, 15)), [])                  # tenerlo tampoco es un fallo
             self.assertEqual(self.run_with(want, kernel=(6, 1)), ["arx_three: no se pidió al núcleo"])
-            self.assertEqual(len(self.run_with(want, refuse=("arx_two",), kernel=(5, 15))), 1)      # ni una variante
+            self.assertEqual(len(self.run_with(want, refuse=("arx_two",), kernel=(5, 15))), 2)      # lo tiene y no lo acepta
             with mock.patch(f"{__name__}.running", lambda: (5, 15)):
                 self.assertEqual(unexpected({"two": "x", "four": "y"}, "arx_"), {"four": "y"})
 
@@ -301,7 +327,9 @@ class TheCi(unittest.TestCase):
         self.assertLess(witness, self.vm.index("scripts/run_tests.py $args"))
 
     def test_the_flow(self):
-        self.assertRegex(self.kernels, r'ci-root-vm\.sh "\$IMAGE" "\$RUNNER_TEMP/kernel-vm" -v -k \'test_0112_nucleo_carga_root\.\*\'')
+        for what in ("nucleo_carga", "copia_sellada"):
+            self.assertRegex(self.kernels, rf"ci-root-vm\.sh \"\$IMAGE\" \"\$RUNNER_TEMP/kernel-vm\" -v .*-k 'test_0112_{what}_root\.\*'")
+            self.assertIn(f"tests/test_0112_{what}_root.py", self.kernels)
         self.assertIn("fail-fast: false", self.kernels)
         self.assertRegex(self.kernels, r"(?m)^  schedule:\n    - cron: ")
         paths = re.findall(r"(?m)^      - (\S+)$", self.kernels.split("    paths:\n", 1)[1].split("\n\n", 1)[0])
@@ -325,8 +353,9 @@ class EveryProgram(unittest.TestCase):
     """Cada cargador, entero, en este núcleo."""
 
     @contextlib.contextmanager
-    def every(self, *want):
-        """Lo que se cargue dentro es exactamente `want`, y todo entró a la primera y se enganchó."""
+    def every(self, *want, second=None):
+        """Lo que se cargue dentro es exactamente `want`, y todo entró a la primera (o en su segunda variante, los de
+        `second`) y se enganchó."""
         w = Watch()
         error = None
         with w.on():
@@ -334,7 +363,7 @@ class EveryProgram(unittest.TestCase):
                 yield w
             except (OSError, ValueError, AssertionError) as e:
                 error = e
-        wrong = w.wrong(want)
+        wrong = w.wrong(want, second=second)
         if error is not None:
             wrong.append(f"{type(error).__name__}: {str(error)[:600]}")
         if wrong:
@@ -383,12 +412,18 @@ class EveryProgram(unittest.TestCase):
                 "arx_scr_free", *hooks, "arx_ks_trk_exec", "arx_ks_trk_setuid",
                 "arx_ks_trkcomm", "arx_ks_agent_listen", "arx_ks_agent_accept", "arx_ks_agent_free",
                 *(f"arx_ks_{n}" for n in kshield.PIN_GUARD)]
-        with self.every(*want):
+        with open(bpflsm.BTF_PATH, "rb") as f:
+            hashes = "BPF_FUNC_ima_file_hash" in kshield.enum_values(bpflsm.BTF(f.read()), "bpf_func_id")
+        self.assertTrue(hashes or running() < (5, 18), "este núcleo tendría que saber resumir un fichero")
+        with self.every(*want, second={} if hashes else dict.fromkeys(HASHING, NO_HASH)):
             lin = self.closing(kshield.Lineage(store=store))
             kc = self.closing(kguard.KernelCover(lineage=lin))
             kc.shield.refresh()              # quién es Arx: aquí, este proceso; sin él, la guarda de lo clavado espera
             kc.retry_pin_guard()
-            self.assertEqual((lin.why, unexpected(kc.why, "arx_kc_", "arx_ks_")), ({}, {}))
+            self.assertEqual(lin.why, {})
+            self.assertEqual(set(kc.why), {h for h in kguard.HOOKS if older(f"arx_kc_{h}")}, kc.why)
+            self.assertEqual(kc.sleepable, {"memexec": hashes, "mmapx": hashes})
+            self.assertTrue(kc.copies.alive())
             self.assertEqual(kc.verify()["bad"], [])
 
     def test_tree_brake(self):

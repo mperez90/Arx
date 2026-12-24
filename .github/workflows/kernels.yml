@@ -2,7 +2,8 @@ name: kernels
 
 # Cada programa que Arx carga en el núcleo entra y se engancha en los núcleos de ahora y en los más viejos que admite: el
 # último de cada distribución, no el de su imagen (scripts/ci-root-vm.sh actualiza y reinicia). Un programa que un núcleo no
-# acepta sale con el motivo del núcleo y el registro de su verificador.
+# acepta sale con el motivo del núcleo y el registro de su verificador. Y con todos puestos y negando, un contenedor de verdad
+# arranca en cada uno.
 #
 # Corre donde se decide una versión (ci.yml lo llama en las ramas de versión, la principal y las etiquetas, y la release y
 # los repositorios lo esperan), en una rama de trabajo solo si toca los programas del núcleo, y cada semana, porque un
@@ -25,9 +26,11 @@ on:
       - src/arx/modules/ownmark.py
       - src/arx/modules/piprun.py
       - src/arx/modules/readerlog.py
+      - src/arx/modules/sealedcopy.py
       - src/arx/modules/smbprobe.py
       - src/arx/modules/sysctlguard.py
       - src/arx/modules/webopen.py
+      - tests/test_0112_copia_sellada_root.py
       - tests/test_0112_nucleo_carga_root.py
       - scripts/ci-root-vm.sh
       - .github/workflows/kernels.yml
@@ -53,7 +56,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -q openssh-client qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
-      - name: Every program, in a VM with the newest kernel
+      - name: Every program and a container, in a VM with the newest kernel
         env:
           IMAGE: ${{ matrix.image }}
-        run: bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*'
+        run: bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*' -k 'test_0112_copia_sellada_root.*'

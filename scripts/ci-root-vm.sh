@@ -182,9 +182,19 @@ vm 'tr , "\n" </sys/kernel/security/lsm | grep -qx bpf'
 vm 'test -e /sys/kernel/btf/vmlinux'
 vm 'test "$(cat /proc/self/loginuid)" != 4294967295'
 
-if [ "$image" = debian-13 ]; then
-  vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q nftables libcap2-bin runc util-linux openssh-client >/dev/null'
-fi
+# un runtime de contenedores para arrancar uno de verdad (en el núcleo más viejo, también con Docker) y, donde corre todo el
+# trabajo root, lo que piden sus pruebas
+case $image in
+  debian-13) pkgs="runc nftables libcap2-bin util-linux openssh-client" ;;
+  ubuntu-22.04) pkgs="runc docker.io busybox-static" ;;
+  debian-* | ubuntu-*) pkgs="runc" ;;
+  fedora) pkgs="runc crun" ;;
+  rocky-*) pkgs="crun" ;;
+esac
+case $image in
+  debian-* | ubuntu-*) vm "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q $pkgs >/dev/null" ;;
+  *) vm "sudo dnf -y -q install $pkgs >/dev/null" ;;
+esac
 vm 'sudo useradd -m arxlimk'
 vm 'sudo useradd -m arxcobk'
 
