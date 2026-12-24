@@ -22,6 +22,8 @@ Ciclo de arranque:  install → setup → recon → learn → guard
 from __future__ import annotations
 
 import argparse
+import atexit
+import gc
 import sys
 import time
 
@@ -632,6 +634,21 @@ def cmd_authorize(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_block(args: argparse.Namespace) -> int:
+    """«Bloquear el origen» desde la terminal, igual que el botón del aviso: endurece, así que no pide cuenta, y pasa por
+    las mismas salvaguardas (response.block_source). Levantarlo sí la pide:  arx unblock."""
+    from arx.modules import response
+
+    if not _is_root():
+        print(tr("This needs root:  sudo arx block {ip}", ip=printable(args.ip)))
+        return 1
+    ok, msg = response.block_source(args.ip, "terminal")
+    print(("✓ " if ok else "⚠ ") + printable(msg))
+    if ok:
+        print(tr("  To lift it:  arx unblock {ip}", ip=printable(args.ip)))
+    return 0 if ok else 1
+
+
 def cmd_unblock(args: argparse.Namespace) -> int:
 
     from arx.modules import response
@@ -1202,6 +1219,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_blk.add_argument("ref", nargs="?", default=None, help=tr("id, IP, IP:port or intrusion:<account> (see arx blocks)"))
     p_unl = sub.add_parser("unlock", help=tr("view/unlock accounts locked by Arx"))
     p_unl.add_argument("user", nargs="?", help=tr("account to unlock (no account: list locked)"))
+    p_bip = sub.add_parser("block", help=tr("block an IP address now, with an expiry (no account needed: it hardens)"))
+    p_bip.add_argument("ip", help=tr("the IP address (never yours, this server's or one marked out-of-bounds)"))
     p_unb = sub.add_parser("unblock", help=tr("view/lift a temporary block (IP, port) before it expires"))
     p_unb.add_argument("query", nargs="?", help=tr("exact IP or finding id (empty: list blocks in force)"))
     p_rec = sub.add_parser("recover", help=tr("bring back what ransomware encrypted, from the last version before "
@@ -1383,7 +1402,7 @@ def main(argv: list[str] | None = None) -> int:
         term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
     handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
-                "unblock": cmd_unblock,
+                "block": cmd_block, "unblock": cmd_unblock,
                 "recover": cmd_recover,
                 "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "verify-disk": cmd_verify_disk, "vaccines": cmd_vaccines,
                 "network": cmd_network, "proposals": cmd_proposals,
@@ -1414,9 +1433,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _settle_objects() -> None:
+    """Lo último de una salida normal: se recoge lo que quede en ciclos (con sus finalizadores: ficheros sin cerrar) y
+    lo demás se aparta del recolector. Al cerrar, Python 3.12 recorre los objetos vivos cuando ya ha desmontado los
+    tipos del sistema (pwd.struct_passwd, os.stat_result), y si un módulo guarda alguno deja en stderr «Exception
+    ignored in tp_clear» de una orden que ha ido bien."""
+    gc.collect()
+    gc.freeze()
+
+
 def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
+    atexit.register(_settle_objects)   # antes que nada de lo que registre la orden: así corre después de ello
     from arx import state_migrate
     if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
         raise SystemExit(state_migrate.command())
