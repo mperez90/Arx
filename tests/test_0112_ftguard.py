@@ -230,7 +230,8 @@ class NobodyLoadsElsewhere(unittest.TestCase):
         self.assertEqual(got, self.KNOWN)
 
     def test_the_command_that_loads(self):
-        """BPF_PROG_LOAD (5) solo en prog_load y en _raw_load, y las dos por bpflsm._sys."""
+        """BPF_PROG_LOAD (5) solo en _prog_load (al que solo llama prog_load, que lleva la cuenta de lo sellado) y en
+        _raw_load, y las dos por bpflsm._sys."""
         users = set()
         for name, tree in self.trees:
             for fn in ast.walk(tree):
@@ -243,7 +244,18 @@ class NobodyLoadsElsewhere(unittest.TestCase):
                         what = a.value if isinstance(a, ast.Constant) else getattr(a, "attr", getattr(a, "id", None))
                         if what in (5, "BPF_PROG_LOAD"):
                             users.add((name, fn.name, getattr(c.func, "attr", getattr(c.func, "id", ""))))
-        self.assertEqual(users, {("bpflsm.py", "prog_load", "_sys"), ("kshield.py", "_raw_load", "_sys")})
+        self.assertEqual(users, {("bpflsm.py", "_prog_load", "_sys"), ("kshield.py", "_raw_load", "_sys")})
+        callers = set()
+        for name, tree in self.trees:
+            for fn in ast.walk(tree):
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for c in ast.walk(fn):
+                        f = c.func if isinstance(c, ast.Call) else None
+                        if (isinstance(f, ast.Name) and f.id == "_prog_load") or \
+                                (isinstance(f, ast.Attribute) and f.attr == "_prog_load" and
+                                 not (isinstance(f.value, ast.Name) and f.value.id == "self")):
+                            callers.add((name, fn.name))          # el de bpflsm (kshield tiene un método suyo)
+        self.assertEqual(callers, {("bpflsm.py", "prog_load")})
 
 
 class TheGuard(Kernel):

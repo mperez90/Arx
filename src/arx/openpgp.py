@@ -465,8 +465,9 @@ def _pinned_material(primary: PubKey) -> frozenset | None:
 
 
 def _legacy_self_ok(sig: Signature, key: PubKey, data: bytes) -> bool:
-    """Una autofirma SHA-1 (v4, RSA) de una llave fijada por el SHA-256 de su material: su matemática, con SHA-1. Solo
-    para autofirmas (identidades, uniones de subllaves y revocaciones); una firma de datos con SHA-1 no vale nunca."""
+    """Una autofirma SHA-1 (v4, RSA): su matemática, con SHA-1. La de una llave fijada por el SHA-256 de su material
+    (identidades, uniones de subllaves), o una revocación de cualquier llave (solo quita confianza); una firma de datos
+    con SHA-1 no vale nunca."""
     if sig.version != 4 or key.version != 4 or sig.algo not in (1, 3) or key.material[0] != "rsa" or \
             len(sig.body) < 4 or sig.body[3] != 2 or sig.critical_unknown or len(sig.mpis) != 1:
         return False
@@ -583,14 +584,48 @@ MAX_REVOCATIONS = 1024     # R5/T2: revocaciones de la primaria (se miran antes 
 #                            llave no vale (cerrado, como con las autofirmas)
 
 
+def _dedupe(group: list) -> list:
+    """Las firmas repetidas cuentan una vez, cada una en su sitio: «repetida» es la misma firma bajo la misma identidad
+    o subllave (revisión de firmas2: una revocación auténtica de la subllave A colocada antes bajo la B no deja sin
+    contar la que está bajo A). Las revocaciones de la primaria, en cualquier sitio, una vez."""
+    seen: set = set()
+    out, ctx = [], None
+    for g in group:
+        if g[0] == 6:
+            ctx = None
+        elif g[0] in (13, 14, 17):
+            ctx = (g[0], g[1])
+        elif g[0] == 2:
+            key = (ctx, g[1]) if g[1][1:2] != b"\x20" else (None, g[1])   # v4/v5/v6: el tipo, en el segundo byte
+            if key in seen:
+                continue
+            seen.add(key)
+        out.append(g)
+    return out
+
+
+def _self_ok(primary: PubKey, pinned: frozenset | None, sig: Signature, blob: bytes,
+             subkey: PubKey | None = None) -> bool:
+    if _check_math(sig, primary, blob):
+        return True
+    return pinned is not None and (subkey is None or material_sha256(subkey) in pinned) and \
+        _legacy_self_ok(sig, primary, blob)
+
+
+def _revocation_ok(primary: PubKey, sig: Signature, blob: bytes) -> bool:
+    # rev-firmas (H2): una revocación, aunque lleve SHA-1, cuenta en cualquier llave: solo quita confianza
+    return _check_math(sig, primary, blob) or _legacy_self_ok(sig, primary, blob)
+
+
 def _cert(group: list) -> Cert | None:
     primary = _pubkey(group[0][1])
     cert = Cert(primary)
     # revisión de L3 (R5): los paquetes repetidos (la misma llave del disco y de la copia sellada) cuentan una vez; las
     # revocaciones de la primaria se miran ANTES y fuera del tope (unas firmas basura delante ya no las esconden); y una
     # llave con más autofirmas que el tope no vale (se falla cerrado, no se miran «las primeras»)
-    seen: set = set()
-    group = [g for g in group if not (g in seen or seen.add(g))]
+    # rev-firmas (H1): una identidad o una subllave repetida (de otra fuente: la copia de Arx con lo que el disco ya no
+    # trae) es la misma, y lo que la sigue le corresponde a ella
+    group = _dedupe(group)
     # tercera revisión (T2): con más revocaciones que el tope, la llave tampoco vale (antes se miraban las 1024
     # primeras y una auténtica detrás de 1025 basura no contaba); se cuentan antes de hacer ninguna cuenta
     revocations: list = []
@@ -615,26 +650,34 @@ def _cert(group: list) -> Cert | None:
     pinned = _pinned_material(primary)
 
     def self_ok(sig: Signature, blob: bytes, subkey: PubKey | None = None) -> bool:
-        if _check_math(sig, primary, blob):
-            return True
-        return pinned is not None and (subkey is None or material_sha256(subkey) in pinned) and \
-            _legacy_self_ok(sig, primary, blob)
+        return _self_ok(primary, pinned, sig, blob, subkey)
+
+    def revocation_ok(sig: Signature, blob: bytes) -> bool:
+        return _revocation_ok(primary, sig, blob)
     for sig in revocations:
-        if self_ok(sig, _key_blob(primary)):
+        if revocation_ok(sig, _key_blob(primary)):
             _revoke(cert, sig)
     checked = 0
     best_uid = None
     sub: Subkey | None = None
     uid_blob = b""
     sub_states: list[tuple[Subkey, list[Signature]]] = []
+    sub_at: dict = {}            # cuerpo de la subllave → su sitio en sub_states
+    cur = -1
     for tag, body in group[1:]:
         if tag in (13, 17):   # identidad (o atributo): sus firmas vienen detrás
             prefix = b"\xb4" if tag == 13 else b"\xd1"
             uid_blob = prefix + len(body).to_bytes(4, "big") + body
-            if tag == 13:
-                cert.uids.append(body.decode("utf-8", "replace"))
+            name = body.decode("utf-8", "replace")
+            if tag == 13 and name not in cert.uids:
+                cert.uids.append(name)
             sub = None
         elif tag == 14:
+            if body in sub_at:
+                cur = sub_at[body]
+                sub = sub_states[cur][0]
+                uid_blob = b""
+                continue
             try:
                 sub = Subkey(_pubkey(body))
             except Error:
@@ -642,6 +685,7 @@ def _cert(group: list) -> Cert | None:
                 uid_blob = b""
                 continue
             sub_states.append((sub, []))
+            cur = sub_at[body] = len(sub_states) - 1
             uid_blob = b""
         elif tag == 2:
             try:
@@ -654,7 +698,7 @@ def _cert(group: list) -> Cert | None:
             if sig.type == 0x20:
                 continue   # ya miradas arriba
             if sub is not None and sig.type in (0x18, 0x28):
-                sub_states[-1][1].append(sig)
+                sub_states[cur][1].append(sig)
             elif uid_blob and 0x10 <= sig.type <= 0x13:
                 if self_ok(sig, _key_blob(primary) + uid_blob) and \
                         (best_uid is None or sig.created >= best_uid.created):
@@ -673,14 +717,18 @@ def _cert(group: list) -> Cert | None:
         binds = [g for g in sigs if g.type == 0x18 and self_ok(g, blob, s.key)]
         if not binds:
             continue
-        last = max(binds, key=lambda g: g.created)
+        legacy = pinned is not None and material_sha256(s.key) in pinned
+        # la más nueva; a igual fecha, la unión cuya firma cruzada verifica (la misma unión sin su zona sin resumir
+        # verifica igual): la cruzada se prueba solo en las de la fecha más nueva, y una vez por unión
+        newest = max(g.created for g in binds)
+        last, crossed = max(((g, _backsig_ok(g, primary, s.key, blob, legacy)) for g in binds if g.created == newest),
+                            key=lambda t: t[1])
         s.flags = last.flags or 0
         s.expires = s.key.created + last.key_expires_after if last.key_expires_after else None
-        if s.flags & FLAG_SIGN and not _backsig_ok(last, primary, s.key, blob,
-                                                   pinned is not None and material_sha256(s.key) in pinned):
+        if s.flags & FLAG_SIGN and not crossed:
             s.flags &= ~FLAG_SIGN      # sin firma cruzada no firma por la primaria (ataque de subclave ajena)
         for g in sigs:
-            if g.type == 0x28 and self_ok(g, blob, s.key):
+            if g.type == 0x28 and revocation_ok(g, blob):
                 soft = g.reason in REASON_SOFT
                 if s.revoked_at is None or not soft or g.created < s.revoked_at:
                     s.revoked_at = g.created if soft else 0
@@ -702,10 +750,13 @@ def _by_primary(sig: Signature, primary: PubKey) -> bool:
     return not sig.issuer_id or sig.issuer_id == primary.keyid
 
 
+EMBEDDED_MAX = 4           # firmas cruzadas que se prueban por unión: la zona sin resumir la escribe quien toque el llavero
+
+
 def _backsig_ok(bind: Signature, primary: PubKey, subkey: PubKey, blob: bytes, legacy: bool = False) -> bool:
-    """La firma cruzada (0x19) de la subllave. `legacy`: una subllave fijada por el SHA-256 de su material, también
-    con SHA-1."""
-    for raw in bind.embedded:
+    """La firma cruzada (0x19) de la subllave, entre las EMBEDDED_MAX primeras que trae la unión (una unión de verdad
+    trae una). `legacy`: una subllave fijada por el SHA-256 de su material, también con SHA-1."""
+    for raw in bind.embedded[:EMBEDDED_MAX]:
         try:
             emb = parse_signature(raw)
         except Error:
@@ -883,12 +934,10 @@ def _over_caps(group: list) -> bool:
         primary = _pubkey(group[0][1], strict=False)
     except Error:
         return False
-    seen: set = set()
     revs = claimed = 0
-    for tag, body in group[1:]:
-        if tag != 2 or body in seen:
+    for tag, body in _dedupe(group)[1:]:   # como las cuenta _cert
+        if tag != 2:
             continue
-        seen.add(body)
         try:
             sig = parse_signature(body)
         except Error:
@@ -900,6 +949,177 @@ def _over_caps(group: list) -> bool:
         else:
             claimed += 1
     return revs > MAX_REVOCATIONS or claimed > MAX_SIGS_PER_CERT
+
+
+def encode_packet(tag: int, body: bytes) -> bytes:
+    """Un paquete en el formato nuevo (RFC 4880 §4.2.2), con su longitud entera."""
+    n = len(body)
+    if n < 192:
+        head = bytes([n])
+    elif n < 8384:
+        n -= 192
+        head = bytes([(n >> 8) + 192, n & 0xFF])
+    else:
+        head = b"\xff" + len(body).to_bytes(4, "big")
+    return bytes([0xC0 | tag]) + head + body
+
+
+KEEP_UIDS_MAX = 8          # rev-firmas2: de cuántas identidades conserva decisive() su autofirma (solo las que verifican)
+KEEP_TAGS = (2, 6, 13, 14, 17)
+
+
+def _better_bind(new: Signature, old: Signature | None, primary: PubKey, subkey: PubKey, blob: bytes,
+                 pinned) -> bool:
+    """¿`new` manda sobre `old`? La más nueva; a igual fecha, la que trae una firma cruzada que verifica."""
+    if old is None or new.created > old.created:
+        return True
+    if new.created < old.created:
+        return False
+    legacy = pinned is not None and material_sha256(subkey) in pinned
+    return _backsig_ok(new, primary, subkey, blob, legacy) and not _backsig_ok(old, primary, subkey, blob, legacy)
+
+
+def _decisive_revocation(sigs: list) -> list:
+    """De las revocaciones que verifican, la que decide: una dura (cualquiera: invalida desde siempre) o, si no hay, la
+    blanda más antigua (invalida desde antes)."""
+    hard = [s for s in sigs if s[0].reason not in REASON_SOFT]
+    if hard:
+        return [min(hard, key=lambda s: s[0].created)]
+    return [min(sigs, key=lambda s: s[0].created)] if sigs else []
+
+
+def decisive(data: bytes, want: set | None = None) -> bytes:
+    """rev-firmas2: de un llavero (binario), por llave, solo lo que VERIFICA contra su primaria y decide: la primaria, la
+    revocación que decide, la autofirma directa más nueva, la autofirma más nueva de cada identidad (de las
+    KEEP_UIDS_MAX con la más reciente) y, de cada subllave con una revocación que verifica, la subllave, su unión más
+    nueva y su revocación que decide. Lo que alguien añade sin la llave privada no verifica y no entra: nada que añada
+    desaloja lo que había. Sin tope que desaloje; los paquetes, en el formato nuevo."""
+    groups: list[list] = []
+    try:
+        for tag, body in packets(data):
+            if tag == 6:
+                if len(groups) >= MAX_CERTS:
+                    break
+                groups.append([(tag, body)])
+            elif groups and tag in KEEP_TAGS and len(groups[-1]) < 4096:
+                groups[-1].append((tag, body))
+    except Error:
+        pass   # un paquete cortado: lo de antes vale
+    wanted = {w.upper() for w in want} if want is not None else None
+    merged: dict[str, list] = {}      # la misma llave varias veces (lo conservado y el disco): un solo grupo
+    for g in groups:
+        try:
+            fpr = _pubkey(g[0][1]).fpr
+        except Error:
+            continue
+        if wanted is not None and fpr not in wanted:
+            continue
+        if fpr in merged:
+            merged[fpr] += g[1:]
+        else:
+            merged[fpr] = list(g)
+    out: list[bytes] = []
+    for g in merged.values():
+        primary = _pubkey(g[0][1])
+        pinned = _pinned_material(primary)
+        kb = _key_blob(primary)
+        revs, direct, uids, subs = [], None, {}, {}
+        ctx = None
+        for tag, body in _dedupe(g)[1:]:
+            if tag in (13, 17):
+                ctx = ("u", tag, body)
+                continue
+            if tag == 14:
+                try:
+                    ctx = ("s", body, _pubkey(body))
+                except Error:
+                    ctx = None
+                continue
+            try:
+                sig = parse_signature(body)
+            except Error:
+                continue
+            if not _by_primary(sig, primary):
+                continue
+            if sig.type == 0x20:
+                if _revocation_ok(primary, sig, kb):
+                    revs.append((sig, body))
+            elif sig.type == 0x1F:
+                if _self_ok(primary, pinned, sig, kb) and (direct is None or sig.created >= direct[0].created):
+                    direct = (sig, body)
+            elif ctx and ctx[0] == "u" and 0x10 <= sig.type <= 0x13:
+                ub = (b"\xb4" if ctx[1] == 13 else b"\xd1") + len(ctx[2]).to_bytes(4, "big") + ctx[2]
+                if _self_ok(primary, pinned, sig, kb + ub):
+                    cur = uids.get(ctx[1:])
+                    if cur is None or sig.created >= cur[0].created:
+                        uids[ctx[1:]] = (sig, body)
+            elif ctx and ctx[0] == "s" and sig.type in (0x18, 0x28):
+                blob = kb + _key_blob(ctx[2])
+                st = subs.setdefault(ctx[1], {"bind": None, "revs": []})
+                if sig.type == 0x28 and _revocation_ok(primary, sig, blob):
+                    st["revs"].append((sig, body))
+                elif sig.type == 0x18 and _self_ok(primary, pinned, sig, blob, ctx[2]) and \
+                        _better_bind(sig, st["bind"][0] if st["bind"] else None, primary, ctx[2], blob, pinned):
+                    st["bind"] = (sig, body)
+        out.append(encode_packet(6, g[0][1]))
+        out += [encode_packet(2, b) for _s, b in _decisive_revocation(revs)]
+        if direct is not None:
+            out.append(encode_packet(2, direct[1]))
+        for (tag, ubody), (_sig, sbody) in sorted(uids.items(), key=lambda kv: kv[1][0].created)[-KEEP_UIDS_MAX:]:
+            out += [encode_packet(tag, ubody), encode_packet(2, sbody)]
+        for sbody, st in subs.items():
+            if st["revs"] or st["bind"] is not None:
+                # rev-firmas2 (2.ª): también la subllave sin revocar con su unión más nueva que verifica (con la que
+                # firma): sin el llavero del disco, la copia sigue comprobando. Nadie la añade sin la llave privada
+                out.append(encode_packet(14, sbody))
+                if st["bind"] is not None:
+                    out.append(encode_packet(2, st["bind"][1]))
+                out += [encode_packet(2, b) for _s, b in _decisive_revocation(st["revs"])]
+    return b"".join(out)
+
+
+def key_groups(data: bytes, want: set | None = None) -> list[tuple[str, list]]:
+    """rev-firmas2: los grupos de un llavero (binario), [(huella, [(etiqueta, cuerpo)…])], solo de las llaves `want`, solo
+    paquetes de llave (primaria, identidades, subllaves, firmas) y enteros (uno cortado al final, y lo de después,
+    fuera)."""
+    wanted = {w.upper() for w in want} if want is not None else None
+    groups: dict[str, list] = {}        # la misma primaria varias veces en un llavero: un solo grupo, con sus topes
+    cur = None
+    try:
+        for tag, body in packets(data):
+            if tag == 6:
+                try:
+                    fpr = _pubkey(body, strict=False).fpr
+                except Error:
+                    cur = None
+                    continue
+                if (wanted is not None and fpr not in wanted) or (fpr not in groups and len(groups) >= MAX_CERTS):
+                    cur = None
+                    continue
+                cur = groups.setdefault(fpr, [(tag, body)])
+            elif cur is not None and tag in KEEP_TAGS and len(cur) < 4096:
+                cur.append((tag, body))
+    except Error:
+        pass
+    return list(groups.items())
+
+
+def encode_group(group: list) -> bytes:
+    return b"".join(encode_packet(t, b) for t, b in group)
+
+
+def normalized(data: bytes, want: set | None = None, limit: int = MAX_KEYRING) -> bytes:
+    """rev-firmas2: un llavero del disco antes de entrar en la copia de Arx (key_groups), en el formato nuevo, hasta
+    `limit`."""
+    out, size = [], 0
+    for _fpr, g in key_groups(data, want):
+        for t, b in g:
+            pkt = encode_packet(t, b)
+            if size + len(pkt) > limit:
+                return b"".join(out)
+            out.append(pkt)
+            size += len(pkt)
+    return b"".join(out)
 
 
 def merge_certs(blobs: list[bytes], want: set | None = None, trusted: int | None = None) -> list[Cert]:

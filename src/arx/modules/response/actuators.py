@@ -13,7 +13,7 @@ from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import procsig, vitals
 from arx.modules.response import _base, accounts_lock, blocking, confinement, freezer, intents, netmem, nft, policy, quarantine, tier1
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 
 def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -1268,8 +1268,7 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
         # de /proc/sys (ReadWritePaths= anidado, como sig_enforce); con una unidad anterior, o si el núcleo lo niega, se
         # dice como propuesta, con la orden.
         try:
-            with open(SYNCOOKIES, "w") as f:
-                f.write("1\n")
+            kernel_set(SYNCOOKIES, 1)
         except OSError as e:
             return tr("could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and "
                       "net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)", e=type(e).__name__), None

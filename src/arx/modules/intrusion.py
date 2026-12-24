@@ -34,7 +34,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, fswalk, runcmd
+from arx import config, fswalk, memo, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
 
@@ -80,8 +80,8 @@ _EVASION_KINDS = {"log_tamper", "audit_blind", "mac_weakened", "firewall_reset",
                   "kernel_switch"}
 _SEV = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
 _lock = threading.Lock()                 # el barrido y el vigía de exec escriben el mismo estado
-_priv_cache: dict[str, tuple[float, str]] = {}
 PRIV_TTL_S = 600
+_priv_cache = memo.Memo(ttl=PRIV_TTL_S, retry=2.0, retry_max=60.0)   # solo lo sabido (memo)
 _unattributed: dict[str, float] = {}     # huellas sin actor: no volver a recorrer /proc por ellas en cada barrido
 UNATTRIBUTED_TTL_S = 600
 _CRONTAB_RE = re.compile(r"^/var/spool/cron/(?:crontabs/)?([a-z_][a-z0-9_.-]{0,31})$")
@@ -151,7 +151,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return str(t["user"]), ([str(t["ip"])] if kind == "webshell_invoked" and t.get("ip") else [])
     if kind in _CANARY_KINDS and t.get("user"):   # 0.1.2 · canarios: la cuenta que leyó el cebo (auditd) y su origen
         return str(t["user"]), ([str(t["session_origin"])] if t.get("session_origin") else [])
-    if kind in ("kernel_code_denied", "kernel_code_load") and t.get("user"):   # rc10: la cuenta de la sesión
+    if kind in ("kernel_code_denied", "kernel_code_load", "kernel_module_new", "kernel_module_request") and \
+            t.get("user"):   # rc10: la cuenta de la sesión; 0.1.2: la que hizo cargar o pidió un módulo
         return str(t["user"]), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
         return str(t["user"]), []
@@ -260,12 +261,7 @@ def _uid_of(user: str) -> int | None:
 def privilege(user: str) -> str:
     """root · admin (sudo/wheel/admin o lo que conceda sudoers) · service (uid < 1000 o sin shell) · user. En caché
     unos minutos: preguntar a sudoers cuesta un proceso por cuenta."""
-    hit = _priv_cache.get(user)
-    if hit and time.monotonic() - hit[0] < PRIV_TTL_S:
-        return hit[1]
-    value = _privilege(user)
-    _priv_cache[user] = (time.monotonic(), value)
-    return value
+    return _priv_cache.get(user, lambda: _privilege(user), "admin")
 
 
 def _privilege(user: str) -> str:
@@ -279,10 +275,11 @@ def _privilege(user: str) -> str:
         return "root"
     from arx.modules import response
     try:
-        if user in response._admin_accounts():
-            return "admin"
-    except Exception:  # noqa: BLE001 - sin saberlo, como si lo fuera: se exige más
-        return "admin"
+        got = response._admin_accounts()
+    except Exception:  # noqa: BLE001 - sin saberlo, como si lo fuera: se exige más (y no se recuerda)
+        return memo.Partial("admin")
+    if user in got:
+        return memo.Partial("admin") if user in (getattr(got, "unsure", None) or ()) else "admin"
     if p.pw_uid < 1000 or p.pw_shell.endswith(("nologin", "false")):
         return "service"
     return "user"
@@ -348,9 +345,9 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         # una cuenta fuera de sudoers que intenta hacerse root es escalada, no un despiste; contraseñas mal escritas, leve
         return PRIVESC, (max(sev, 3) if t.get("denied") else sev)
     if kind in ("suid_new", "sgid_new", "file_caps_new", "uid0_account", "sensitive_denied",
-                "ptrace_attach", "kernel_module_new", "kernel_module_hidden"):
+                "ptrace_attach", "kernel_module_new", "kernel_module_request", "kernel_module_hidden"):
         return PRIVESC, sev
-    if kind == "table_emptied":   # la recarga del propio firewall del host no es de ninguna cuenta
+    if kind in ("table_emptied", "nft_table_changed"):   # la recarga del propio firewall del host no es de ninguna cuenta
         return None if t.get("unit") else (EVASION, sev)
     if kind in _EVASION_KINDS:
         return EVASION, sev
@@ -363,6 +360,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
             return PERSIST, (sev if sev >= 4 or not own else min(sev, 2))
         if group in _PRIVESC_GROUPS:
             return PRIVESC, sev
+        if group == "sysctl_conf":
+            return EVASION, sev
     return None
 
 

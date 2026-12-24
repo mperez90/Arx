@@ -144,10 +144,11 @@ class Guardian(Permits):
     def test_more_than_eight_packages_are_all_read(self):
         proc = os.path.join(self.tmp, "proc")
         os.makedirs(os.path.join(proc, "42", "fd"))
+        from test_0112_lim_confianza_manifiestos import make_deb
         debs = [os.path.join(self.tmp, f"arx_{i}.0_all.deb") for i in range(10)]
-        for i, d in enumerate(debs):
+        for i, d in enumerate(debs):     # paquetes de Arx por lo que dicen dentro (selfprotect.arx_package_file)
             with open(d, "wb") as f:
-                f.write(b"paquete %d" % i)
+                f.write(make_deb("arx", f"{i}.0", "all", {"usr/share/doc/arx/n": b"paquete %d" % i}))
         with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
             f.write(b"\0".join([b"/usr/bin/dpkg", b"--unpack", *[d.encode() for d in debs]]) + b"\0")
         seen = []
@@ -175,8 +176,10 @@ class Guardian(Permits):
     def test_the_version_is_read_from_the_package_not_its_name(self):
         proc = os.path.join(self.tmp, "proc")
         os.makedirs(os.path.join(proc, "42", "fd"))
+        from test_0112_lim_confianza_manifiestos import make_deb
         deb = os.path.join(self.tmp, "arx_9.9.9_all.deb")
-        open(deb, "wb").close()
+        with open(deb, "wb") as f:       # de Arx por su control; la versión, la que diga dpkg-deb
+            f.write(make_deb("arx", "0.0.9.2", "all", {}))
         with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
             f.write(b"\0".join([b"/usr/bin/dpkg", b"--unpack", deb.encode()]) + b"\0")
         seen = []

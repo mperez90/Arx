@@ -227,7 +227,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
             if not _state["running"] or _state["fd"] != fd:
                 break  # parado mientras esperaba: lo que haya en ese número ya no es nuestro
             try:
-                data = os.read(fd, 65536)
+                data, _emptied = fanfd.read(fd)
             except BlockingIOError:
                 continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
             except OSError:

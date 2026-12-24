@@ -371,12 +371,13 @@ def struct_pack(fmt, *a):
 
 
 class FakeSet:
-    """Un conjunto fijado de mentira (lo que haría el núcleo, sin el núcleo)."""
+    """Un conjunto fijado de mentira (lo que haría el núcleo, sin el núcleo). Las anclas, con lo de verdad: sin su mapa."""
     made: list = []
+    anchor_put, anchors = bpflsm.SecretGuard.anchor_put, bpflsm.SecretGuard.anchors
 
     def __init__(self, path="/sys/fs/bpf/arx-sec-1", pinned=True):
         self.path = path if pinned else None
-        self.files, self.who, self.ids = set(), set(), {"who": 11}
+        self.files, self.who, self.ids, self.fds = set(), set(), {"who": 11}, {}
         self.unpinned = self.closed = False
         self.vacated = None
 
@@ -387,8 +388,12 @@ class FakeSet:
     def set_who(self, e):
         self.who = set(e)
 
-    def set_files(self, f):
+    def generation(self):
+        return 0                                      # (como SecretGuard: lo calculado por ruta lleva la suya)
+
+    def set_files(self, f, gen=None):
         self.files = {(x[0], x[1]) for x in f}     # (lab de gatepin: con su generación; aquí, solo inodo y dispositivo)
+        return True
 
     def add_file(self, d, i, gen=0):
         self.files.add((d, i))
@@ -518,9 +523,11 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.held_and_scrubbed()
         self.sets = ["/sys/fs/bpf/arx-sec-1"]
         self.start()
-        self.k._sync_secrets()
+        with mock.patch.object(bpflsm, "obj_get", side_effect=PermissionError(1, "x")):      # sin poder leer sus anclas
+            self.k._sync_secrets()
         self.assertEqual(self.discarded, ["/sys/fs/bpf/arx-sec-1"])
         self.assertEqual(self.created[0].files, {selfprotect._totp_ident()})
+        self.assertFalse(self.k.kdump_turn())
 
     def test_how_the_gate_leaves(self):
         self.start()
@@ -855,7 +862,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors",
-                                                        "knobs"})
+                                                        "knobs", "progs"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para
@@ -1036,10 +1043,11 @@ class E8_AGuardedInodeIsNeverFreedWhileListed(_Held):
         seen = []
         g = FakeSet()
 
-        def set_files(files):
+        def set_files(files, gen=None):
             olds = [n for n in os.listdir(path.parent) if n.endswith(".old")]
             seen.append((set(files), olds, [os.stat(path.parent / n).st_ino for n in olds]))
             g.files = set(files)
+            return True
         g.set_files = set_files
         self.k.sec = g
         self.k.accts["secrets"]["mperez"] = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
