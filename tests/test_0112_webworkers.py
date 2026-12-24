@@ -934,6 +934,16 @@ class WhatEachOneTakes(unittest.TestCase):
             self.assertEqual(webworkers._notes._who[(1, 5)], ("web", 1001, script))
 
 
+class AnyName(unittest.TestCase):
+    def test_it_is_shown_in_one_line_and_kept_as_it_is(self):
+        path = "/srv/web/uploads/a\nb\udcff.php"
+        for f in (webroots._finding(path, "/srv/web", True), webroots._blind(path, "/srv/web"), webroots._unseen(path, "/srv/web"),
+                  webroots._unseen(path, "/srv/web", changed=True), webroots.injected(path, "/srv/web", 0)):
+            self.assertTrue(f["detail"].isprintable(), f["detail"])
+            self.assertIn("a\\nb\\xff.php", f["detail"])
+            self.assertEqual(f["target"]["path"], path)
+
+
 class AWholeLap(Base):
     """Cada raíz se recorre entera, quepa o no en un barrido."""
 

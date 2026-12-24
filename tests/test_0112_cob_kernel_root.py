@@ -563,7 +563,7 @@ class BpfLoads(unittest.TestCase):
         mg.set(True, modguard.user_slice_id(), 0)
         mg.loads()                                       # la del segundo programa del propio ModGuard, ya con el primero puesto
         code = ("import ctypes, os, sys; sys.path.insert(0, %r)\n"
-                "from arx.modules import bpflsm as b\n"
+                "from arx.modules import bpflsm as b, ftguard\n"
                 "i = b.mov_imm(0, 1) + b.exit_(); ib = ctypes.create_string_buffer(i, len(i))\n"
                 "l = ctypes.create_string_buffer(b'GPL')\n"
                 "a = b._attr([(0, 'I', 8), (4, 'I', 2), (8, 'Q', ctypes.addressof(ib)), (16, 'Q', ctypes.addressof(l))])\n"

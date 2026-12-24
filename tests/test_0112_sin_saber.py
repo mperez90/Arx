@@ -118,7 +118,17 @@ class Base(unittest.TestCase):
         return [a == gate.FAN_ALLOW for _, a in out]
 
 
-class WhatIsNotKnownDoesNotRun(Base):
+class SlowReads:
+    @contextlib.contextmanager
+    def slow(self):
+        """Cada lectura da un byte, y con la primera ya se pasó el plazo."""
+        real, self.reads = os.pread, []
+        with mock.patch.object(gate, "HASH_S", -1.0), \
+                mock.patch.object(gate.os, "pread", lambda fd, n, off: self.reads.append(off) or real(fd, 1, off)):
+            yield
+
+
+class WhatIsNotKnownDoesNotRun(SlowReads, Base):
     def check(self, what, pid=7, path=None):
         """Impidiendo se niega; observando corre, y se dice que se habría negado."""
         for mode, action, runs in (("prevent", "denied", False), ("observe", "would_deny", True)):
@@ -158,14 +168,6 @@ class WhatIsNotKnownDoesNotRun(Base):
             self.g.policy.sha256(1 << 30)            # ni se puede mirar
         with self.slow():
             self.check("hash")           # el fichero no se acaba de leer en su plazo
-
-    @contextlib.contextmanager
-    def slow(self):
-        """Cada lectura da un byte, y con la primera ya se pasó el plazo."""
-        real, self.reads = os.pread, []
-        with mock.patch.object(gate, "HASH_S", -1.0), \
-                mock.patch.object(gate.os, "pread", lambda fd, n, off: self.reads.append(off) or real(fd, 1, off)):
-            yield
 
     def test_only_when_the_digest_makes_a_difference(self):
         self.g.policy.deny_sha256 = {"0" * 64}
@@ -386,7 +388,41 @@ class ItCountsLikeTheOthers(Base):
         self.assertEqual(list(gate_cli._observed_habits()), [(WEB, "/tmp/costumbre")])
 
 
-class AServiceTheGuardSaysIsBroken(Base):
+class AHealthyServiceAndASlowGate(SlowReads, Base):
+    """Un servicio que hace lo de siempre arranca aunque el gate vaya lento: ni se niega, ni cuenta, ni se avisa."""
+
+    def starts(self):
+        self.assertEqual(self.run_one(), (True, None))
+        self.assertEqual((len(self.g.denies), self.g.counts["denied"], self.g.counts["unknown"], self.g.mode),
+                         (0, 0, 0, "prevent"))
+
+    def test_what_it_always_does(self):
+        self.service(7)
+        for name, how in (("learned", {(WEB, gate.shape(self.path))}), ("allow", [{"unit": "web.service", "path": self.path}])):
+            clock, real = [0.0], gate.who
+
+            def late(pid):
+                clock[0] += gate.STALL_S - 0.01
+                return real(pid)
+            with self.subTest(name), mock.patch.object(self.g.policy, name, how):
+                with mock.patch.object(gate, "who", late), mock.patch.object(gate.time, "monotonic", lambda: clock[0]):
+                    before = self.g.counts["late"]
+                    self.starts()
+                self.assertEqual(self.g.counts["late"], before + 1)
+                self.g.policy.deny_sha256 = {"0" * 64}       # y con su fichero a medio leer
+                with self.slow():
+                    self.starts()
+                self.assertEqual(self.reads, [0])
+
+    def test_in_the_first_week_of_its_slice(self):
+        self.service(7, "web.slice/app.service")
+        self.g.apart = gate.Apart({"week": obstime.mark(0), "done": 0})
+        with mock.patch.object(gate, "DECIDE_BUDGET_S", -1.0):
+            self.assertTrue(self.run_one()[0])
+        self.assertEqual((self.g.counts["late"], self.g.counts["denied"]), (1, 0))
+
+
+class AServiceTheGuardSaysIsBroken(SlowReads, Base):
     """Lo que ya corre por ser de un servicio roto (gatebreak): lo que no se supo decidir, solo con su huella sabida."""
 
     def setUp(self):
@@ -408,6 +444,15 @@ class AServiceTheGuardSaysIsBroken(Base):
         allowed, row = self.undecided()
         self.assertEqual((allowed, row["action"], row["watched"], row["who"]["rule"]), (True, "would_deny", True, "unknown"))
         self.assertFalse(self.g.denies)
+        with mock.patch.object(gate.Policy, "sha256", side_effect=AssertionError("sin lista, no se lee")):
+            self.assertTrue(self.undecided()[0])
+
+    def test_its_next_start_goes_on_reading_where_it_was(self):
+        self.g.policy.deny_sha256 = {"0" * 64}
+        later = os.stat(self.f).st_ctime_ns + 10 * gate.statsig.RACY_NS
+        with mock.patch.object(gate.statsig, "_clock", lambda: later), self.slow():
+            starts = [self.run_one()[0] for _ in range(105)]
+        self.assertEqual((starts.index(True), all(starts[103:]), self.reads), (103, True, list(range(104))))
 
     def test_not_a_known_malicious_file(self):
         self.g.policy.deny_sha256 = {self.g.policy.sha256(self.efd)}
@@ -459,6 +504,15 @@ class AnEventThatCouldNotBeHandled(Base):
         self.assertEqual((self.g.counts["errors"], self.g.counts["denied"]), (2, 2))
         self.assertEqual(len(self.g.denies), 1)      # la misma costumbre, dos veces
         self.assertEqual(self.events((gate.FAN_OPEN_EXEC_PERM, 7)), [False])      # y el siguiente se decide
+
+    def test_it_counts_and_stays_in_the_log_whatever_happens_to_the_count(self):
+        self.service(7)
+        with self.broken("handle"), mock.patch.object(gate, "AVALANCHE", 0):
+            self.assertEqual(self.events((gate.FAN_OPEN_EXEC_PERM, 7)), [False])
+            self.assertEqual(self.g.queue[-1]["storm"], "?")       # ni quién es se sabe
+            with self.broken("_tally"):
+                self.assertEqual(self.events((gate.FAN_OPEN_EXEC_PERM, 7)), [False])
+        self.assertEqual([r["action"] for r in self.g.queue], ["denied"] * 2)
 
     def test_observing_it_is_allowed(self):
         self.service(7)
