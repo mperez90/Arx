@@ -13049,4 +13049,8 @@ ES = {
         'una desinstalación de Arx que empezó {by} y no terminó, terminada ahora: se borran su configuración, sus cuentas, su estado y su contador del TPM',
     "a uprobe registered at {at} of {path} ({n} in all) is not at the start of a function (bpftrace func+N, or a library without symbols): Arx treats it as rewritten code. If it is your tracing, stop it or place it at the start of the function, then restart smbd; if nobody here traces smbd, investigate":
         "un uprobe registrado en {at} de {path} ({n} en total) no está al inicio de una función (bpftrace func+N, o una biblioteca sin símbolos): Arx lo trata como código reescrito. Si es tu trazado, páralo o ponlo al inicio de la función y reinicia smbd; si aquí nadie traza smbd, investiga",
+    "▸ {what}: another Arx {what} (pid {pid}) is still running and doing its work: this one waits for it to leave and then takes over":
+        "▸ {what}: otro Arx {what} (pid {pid}) sigue en marcha y haciendo su trabajo: este espera a que se vaya y entonces sigue él",
+    "▸ {what}: the other Arx {what} (pid {pid}) left: this one takes over":
+        "▸ {what}: el otro Arx {what} (pid {pid}) se fue: sigue este",
 }

@@ -1125,7 +1125,8 @@ def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
         schema = config_cli._schema()
     except Exception:  # noqa: BLE001 - sin el esquema, nada se da por inofensivo
         schema = {}
-    a, b = _flat(old), _flat(new)
+    # una sección vacía es como no tenerla: quitar lo último que había en ella (o escribirla vacía) no es otro cambio
+    a, b = ({k: v for k, v in _flat(d).items() if v != {}} for d in (old, new))
     return [k for k in sorted(set(a) | set(b))
             if a.get(k) != b.get(k) and not _free_change(k, a.get(k), b.get(k), k in b, schema)]
 
@@ -2565,7 +2566,7 @@ def window_stop() -> dict | None:
         st = os.lstat(p)
         if st.st_mode & 0o170000 != 0o100000 or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
             return None
-        got = json.loads(p.read_text(encoding="utf-8"))
+        got = json.loads(p.read_bytes())
     except (OSError, ValueError):
         return None
     if not isinstance(got, dict) or got.get("boot") != _boot_id() or \

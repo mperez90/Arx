@@ -519,6 +519,9 @@ class BpfLoads(unittest.TestCase):
                 return True
             except b.BpfError:
                 return False
+
+        def mine():      # otros procesos de la máquina también cargan: el apunte de este
+            return next(r for r in mg.loads() if r["kind"] == "bpf_load" and r["pid"] == os.getpid())
         lu = loginuid()
         mg.maps.set_accounts({0: 1}, {lu})
         mg.set(True, modguard.user_slice_id(), 0)
@@ -530,19 +533,19 @@ class BpfLoads(unittest.TestCase):
         with open("/proc/self/cgroup", encoding="ascii", newline="\n") as f:
             own = f.read().split("::", 1)[1].strip().lstrip("/")
         self.assertEqual(struct.unpack_from("<QQ", raw, modguard.L_PPID), (os.getppid(), b.cgroup_id(own)))
-        rec = mg.loads()[0]
+        rec = mine()
         self.assertEqual(rec["decision"], "denied")
         self.assertNotIn("manager", rec)
         slices = kguard.Accounts(judge=lambda uid: None).slices()
         mg.maps.set_accounts({0: 1, lu: slices.get(lu, 1)}, set())
         self.assertTrue(load())
-        self.assertEqual(mg.loads()[0]["decision"], "admin")
+        self.assertEqual(mine()["decision"], "admin")
         mg.maps.set_accounts({0: 1}, set(), slices)   # desconocida, dentro de su slice: solo se apunta
         self.assertTrue(load())
-        self.assertEqual(mg.loads()[0]["decision"], "unknown")
+        self.assertEqual(mine()["decision"], "unknown")
         mg.maps.set_slices({})                          # sin su slice (S5): un servicio
         self.assertTrue(load())
-        self.assertEqual(mg.loads()[0]["class"], "service")
+        self.assertEqual(mine()["class"], "service")
 
 
 @unittest.skipUnless(_ready(), "root en Linux, setcap y la cuenta de pruebas")

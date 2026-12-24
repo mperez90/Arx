@@ -551,18 +551,22 @@ class WhoIsAtTheOtherSide(unittest.TestCase):
     """El pidfd de la conexión: el que da el núcleo al conectar o, si no lo da, uno al aceptar."""
 
     def test_the_one_the_kernel_gives(self):
-        from arx.modules import opwrites
+        from arx.modules import opwrites, peerid
         c = mock.Mock()
         c.getsockopt.return_value = 31
         with mock.patch.object(opwrites, "_pidfd", lambda pid: 40 + pid):
             self.assertEqual(selfprotect._peer_pidfd(c, 5), 31)
             c.getsockopt.assert_called_once_with(socket.SOL_SOCKET, 77)
             c.getsockopt.side_effect = OSError(92, "ENOPROTOOPT")
-            self.assertEqual(selfprotect._peer_pidfd(c, 5), 45)
-            for none in (None, 0, -1, "5"):
-                self.assertIsNone(selfprotect._peer_pidfd(c, none), none)
+            with mock.patch.dict(peerid._kernel, {"peerpidfd": False}):     # un núcleo que no lo da
+                self.assertEqual(selfprotect._peer_pidfd(c, 5), 45)
+                for none in (None, 0, -1, "5"):
+                    self.assertIsNone(selfprotect._peer_pidfd(c, none), none)
+            with mock.patch.dict(peerid._kernel, {"peerpidfd": True}):      # uno que lo da: nunca por su número
+                self.assertIsNone(selfprotect._peer_pidfd(c, 5))
         for bad in (None, -1):
-            with mock.patch.object(opwrites, "_pidfd", lambda pid, bad=bad: bad):
+            with mock.patch.object(opwrites, "_pidfd", lambda pid, bad=bad: bad), \
+                    mock.patch.dict(peerid._kernel, {"peerpidfd": False}):
                 self.assertIsNone(selfprotect._peer_pidfd(c, 5))
 
     @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open"), "pidfd es de Linux")

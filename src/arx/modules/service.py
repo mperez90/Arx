@@ -1712,7 +1712,8 @@ def report_unsaid() -> dict | None:
     from arx.modules import response
     rec = {"kind": "self_stopped", "sev": "crit", "result": result, "exit_code": code, "exit_status": status,
            "detail": tr("Arx's guardian stopped before without saying why (systemd: {result}, {code} {status}): it died "
-                        "or was killed", result=result, code=code, status=status)}
+                        "or was killed", result=result, code=code, status=status),
+           "fp_key": f"self_stopped|unsaid|{result}|{code}|{status}"}
     response.record(rec)
     return rec
 
