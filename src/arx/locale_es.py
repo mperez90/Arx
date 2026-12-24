@@ -5501,6 +5501,8 @@ ES = {
         "  el gate de Arx aún no ha sellado lo que se acaba de escribir de las cuentas: no se reinicia ahora (toma el modo nuevo en 15 s; un backend nuevo, la próxima vez que arranque).",
     "⚠ Arx did not write config.json: this command was about to save the configuration in force instead of the file. Nothing changed. Please report it (arx doctor shows the version).":
         "⚠ Arx no escribió config.json: esta orden iba a guardar la configuración en vigor en vez del fichero. No cambió nada. Avísalo, por favor (arx doctor enseña la versión).",
+    "⚠ config.json also has changes that no account vouched in {keys}: this command does not vouch them, so they stay out. To accept them:  sudo arx protect adopt  · or put them back as they were.":
+        "⚠ config.json tiene además cambios que ninguna cuenta avaló en {keys}: esta orden no los avala, así que se quedan fuera. Para aceptarlos:  sudo arx protect adopt  · o déjalos como estaban.",
     "⚠ config.json has the key {k}, which Arx keeps for itself: it is ignored":
         "⚠ config.json tiene la clave {k}, que Arx se reserva: se ignora",
     "  Arx's gate already holds active an account that accounts.json still shows pending (its code was checked; the command that activated it did not finish): the file is brought up to date and the gate is restarted.":

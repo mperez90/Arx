@@ -968,15 +968,55 @@ def _free_change(key: str, old, new, present: bool, schema: dict) -> bool:
     return False
 
 
-# Lo que el gate hace cumplir desde la configuración que da por buena: cambiarlo hace falta un pase que lo nombre
-# (`config set <clave> …`), o setup, o protect adopt (verificación S5/C7)
+# Lo que el gate hace cumplir desde la configuración que da por buena (verificación S5/C7)
 GATE_ENFORCED = ("channels.loosen", "accounts.require_key", "protect.", "modules.")
+# Las órdenes que escriben config.json entera con lo que contestó quien la lleva: su pase vale para todo
 WHOLE_CONFIG_OPS = ("setup", "protect-adopt")
-OP_KEYS = {"protect-off": ("protect.",), "protect-modules": ("modules.",)}   # su propia orden, con su ventana
+# Lo que el pase de cada orden puede cambiar en config.json (de lo que pide cuenta): claves, o «x.» para lo de debajo.
+# `config set <clave> …` cubre esa clave sola. Una orden que no escribe config.json no cubre ninguna (()). Lo que no
+# está aquí, tampoco: otra clave que pide cuenta, cambiada antes a mano en el disco, nunca queda avalada con el pase de
+# una orden que no la nombra. La guardiana de las pruebas recorre cada acción de pase y exige que esté.
+_AI_KEYS = ("providers", "fallback_order", "ai.models")
+OP_KEYS = {
+    "protect-off": ("protect.",), "protect-modules": ("modules.",), "protect": (),
+    "ai-key-set": _AI_KEYS, "ai-key-remove": _AI_KEYS,
+    "ai-settings": ("ai.level", "ai.shadow"), "ai-level": ("ai.level",), "ai-shadow": ("ai.shadow",), "ai-pending": (),
+    "console": ("console",),
+    "export-add": ("export",), "export-rm": ("export",),
+    "canaries-trust": ("canaries.trust",), "canaries-known-reader": ("canaries.known_readers",),
+    "canaries-baits-remove": ("ransomware.canaries",),
+    "gate": ("gate",),
+    "intel-abuseipdb": ("intel.abuseipdb",), "abuseipdb-report-on": ("intel.abuseipdb",),
+    "crowdsec": ("crowdsec",),
+    "network": ("network",),
+    "witness": ("witness",), "log-anchor": (),
+    "vulns": ("vulns",),
+    "accept": ("gate.allow",), "confirm": ("gate.allow",), "proposals": ("gate.allow",),
+    "config": (),
+    "account": (), "authorize": (), "authorize-upgrade": (), "blocks": (), "fleet-enroll": (), "license": (),
+    "telemetry": (), "pause": (), "recover": (), "restore": (), "remote": (), "service-install": (),
+    "service-uninstall": (), "unblock": (), "undo": (), "unlock": (), "vaccines-remove": (), "yara": (),
+    "learn-as-normal": (), "learn-on-a-sealed-baseline": (),
+    "close-the-7-day-learning-window-of-the-0.1.2-coverage": (),
+}
+
+
+def op_keys(op: str) -> tuple | None:
+    """Lo que cubre el pase de esa orden (la más larga que case: «protect-off» antes que «protect»); None si no está."""
+    op = str(op or "")
+    for o in sorted(OP_KEYS, key=len, reverse=True):
+        if op == o or op.startswith(o + "-"):
+            return OP_KEYS[o]
+    return None
+
+
+def _covered(key: str, own) -> bool:
+    return any(key == p or key.startswith(p if p.endswith(".") else p + ".") for p in own)
 
 
 def config_outside_op(op: str, old: dict | None, new: dict | None) -> list[str]:
-    """Las claves que cambiaron pidiendo cuenta y que el pase (su acción, `op`) no cubre."""
+    """Las claves que cambiaron pidiendo cuenta y que el pase (su acción, `op`) no cubre: todas las que no son de esa
+    orden, no solo las que hace cumplir el gate."""
     from arx import accounts
     sus = config_suspicious(old, new)
     op = str(op or "")
@@ -985,9 +1025,8 @@ def config_outside_op(op: str, old: dict | None, new: dict | None) -> list[str]:
     if op.startswith("config-set-"):
         return [k for k in sus if not (op == accounts._slug("config set " + k)
                                        or op.startswith(accounts._slug("config set " + k) + "-"))]
-    own = next((keys for o, keys in OP_KEYS.items() if op == o or op.startswith(o + "-")), ())
-    return [k for k in sus if (k in GATE_ENFORCED[:2] or k.startswith(GATE_ENFORCED[2:]))
-            and not (own and k.startswith(own))]
+    own = op_keys(op) or ()
+    return [k for k in sus if not _covered(k, own)]
 
 
 def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
@@ -8598,7 +8637,8 @@ class Keeper:
             if key in SERVICE_ONLY and isinstance(cur, dict):   # la huella anunciada antes, ya usada: no vale más
                 ((getattr(self, "expect", None) or {}).get(key) or {}).pop(cur.get("sha256"), None)
                 self._service_file_adopted(key, cur)
-        return {"ok": ok, **({} if ok else {"why": "grant"})}
+        # lo que se quedó fuera (cada clave sola: lo demás se tomó), para que la orden lo diga
+        return {"ok": ok, **({} if ok else {"why": "grant", **({"held": list(held)[:32]} if held else {})})}
 
     def _only_hardens(self, key: str, cur) -> bool:
         """¿Lo anunciado solo endurece respecto de lo que el gate tiene? (el criterio de config.write_lock_or)"""

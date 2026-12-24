@@ -2144,8 +2144,24 @@ def _on_write(path) -> None:
         try:
             if path.parent in (config.config_dir(), config.state_dir()):
                 _ANNOUNCED[key] = announce(key)
+                _tell_held(key, _ANNOUNCED[key])
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass
+
+
+_TOLD_HELD: set = set()
+
+
+def _tell_held(key: str, reply: dict | None) -> None:
+    """Lo que el pase de esta orden no cubre se queda fuera (lo del disco que nadie avaló): se dice en claro, una vez
+    por clave y proceso, con cómo aceptarlo o quitarlo. Solo a una persona (con su pase), no al guardián."""
+    held = [str(k) for k in ((reply or {}).get("held") or []) if str(k) not in _TOLD_HELD]
+    if key != "config" or not held or not _GATE.get("grant"):
+        return
+    _TOLD_HELD.update(held)
+    print(tr("⚠ config.json also has changes that no account vouched in {keys}: this command does not vouch them, so "
+             "they stay out. To accept them:  sudo arx protect adopt  · or put them back as they were.",
+             keys=", ".join(held[:8]) + ("…" if len(held) > 8 else "")), file=sys.stderr)
 
 
 @contextlib.contextmanager
