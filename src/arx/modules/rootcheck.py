@@ -68,7 +68,7 @@ SYS_GETDENTS64 = {"x86_64": 217, "aarch64": 61, "arm64": 61, "riscv64": 61, "ppc
 SYS_BPF = {"x86_64": 321, "aarch64": 280, "arm64": 280, "riscv64": 280, "ppc64le": 361, "s390x": 351}
 
 _state: dict = {"taint": None, "seen_mod_taints": {}, "medium_at": 0.0, "deep_at": 0.0, "deep_next": 0.0,
-                "kallsyms": None, "bpf_seen": {}, "runs": {"light": 0, "medium": 0, "deep": 0}}
+                "kallsyms": None, "bpf_seen": {}, "bpf_told": set(), "runs": {"light": 0, "medium": 0, "deep": 0}}
 
 
 def _read(path: str, limit: int = 1 << 20) -> str:
@@ -490,6 +490,7 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
         seen[i] = info
         bad = helper_names(info["calls"], syms) if syms else []
         if bad:
+            _state["bpf_told"].add(i)
             out.append(_finding(
                 "rootkit_bpf", "crit" if "bpf_probe_write_user" in bad or "bpf_override_return" in bad else "high",
                 tr("a BPF program ({type} «{name}») calls {helpers}", type=info["type"], name=info["name"] or "?",
@@ -499,6 +500,7 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
                 f"bpf|{info['type']}|{info['name']}|{','.join(bad)}", {**info, "helpers": bad}))
     for gone in [k for k in seen if k not in current]:
         seen.pop(gone, None)
+    _state["bpf_told"] &= current
     if held:
         own = own_pids if own_pids is not None else {os.getpid()}
         for prog, pids in sorted(bpf_held().items()):
@@ -1067,6 +1069,9 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         own = {p for p in _pids() if response._is_own_process(p)}
         with section("rootcheck.medium"):
             out += check_processes() + check_bpf(own_pids=own) + check_listeners() + check_born_hidden()
+        from arx.modules import nethooks
+        with section("rootcheck.net_hooks"):
+            nethooks.scan(_state["bpf_told"])
     else:
         with section("rootcheck.bpf"):
             out += check_bpf(held=False)

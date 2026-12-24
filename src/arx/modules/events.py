@@ -63,7 +63,9 @@ _WHOLE = ("/etc/sudoers.d", "/etc/cron.d", "/var/spool/cron/crontabs", "/etc/cro
           # W9: RHEL, Fedora, Amazon Linux
           "/etc/yum.repos.d", "/etc/pki/rpm-gpg", "/etc/dnf/plugins", "/var/spool/cron",
           # W12: las reglas y los plugins de auditd
-          "/etc/audit/rules.d", "/etc/audit/plugins.d")
+          "/etc/audit/rules.d", "/etc/audit/plugins.d",
+          # 0.1.2: los parámetros del núcleo en el próximo arranque
+          "/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d")
 
 
 def _libc():

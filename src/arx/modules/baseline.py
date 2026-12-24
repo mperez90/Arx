@@ -890,11 +890,13 @@ def learn_container_exec(items) -> None:
 COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_clients", "ssh_out", "ssh_lateral",
                 "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
                 "ssh_tunnels", "sensor_busy", "egress_lasting", "egress_volume", "learned_odd")
+# 0.1.2 · interruptores: lo que calla la auditoría y lo que actúa antes que el cortafuegos
+GROUPED_SETS = ("audit_mutes", "net_hooks_programs", "net_hooks_rules")
 
 
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
-    if key in COB_RED_SETS and " + " in item:   # un aviso con varios destinos de un mismo servicio (egress.grouped)
+    if key in (*COB_RED_SETS, *GROUPED_SETS) and " + " in item:   # un aviso con varios (egress.grouped, auditmute, nethooks)
         return all([accept(key, x) for x in item.split(" + ") if x])
     with config.locked("baseline"):
         b = load()
@@ -921,7 +923,8 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained", *COB_RED_SETS) and b:
+                   "service_logins", "pkg_trust", "kernel_exempt", "suid_pairs", "root_unexplained",
+                   *GROUPED_SETS, *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False

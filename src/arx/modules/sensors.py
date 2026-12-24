@@ -597,8 +597,8 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
     first, was_down = w["checked"] is None, w["down_n"] > 0
     restarted = w["ident"] is not None and ident != w["ident"]
     w.update(ident=ident, down_n=0, down_since=None, seen=True)
-    from arx.modules import auditwake
-    removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx: se comprueba ya, no al sondeo
+    from arx.modules import auditmute, auditwake
+    removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx, o puso otras: se comprueba ya, no al sondeo
     off = auditwake.take_audit_off()           # o apagó la auditoría del núcleo (auditctl -e 0)
     if not (first or restarted or was_down or removed or off or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
         return _rules_missing_finding()   # G-N6: si al arrancar no se pudieron cargar, se dice ya, no al sondeo
@@ -610,6 +610,10 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
         added = _load_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
     except (OSError, subprocess.SubprocessError):
         return switched + _rules_missing_finding()
+    try:
+        auditmute.look()
+    except Exception as _err:  # noqa: BLE001 - se mira otra vez en la comprobación siguiente
+        vitals.swallowed("sensors.audit_rules_check_inner", _err)
     if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
         return switched
     if restarted or was_down:

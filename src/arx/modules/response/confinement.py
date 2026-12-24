@@ -158,18 +158,21 @@ def _pin_ssh_live(levels: set[int]) -> None:
                                  capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
-    ports = "{ " + ", ".join(str(p) for p in sorted(policy.ssh_ports())) + " }"
+    from arx.modules import tablestate
+    ports = sorted(policy.ssh_ports())
     for level in sorted(levels):
-        set_name = _CONFINE_SETS.get(level)
-        if not set_name or f"{_SSH_LIVE_MARK}-{level}" in listing:
+        if level not in _CONFINE_SETS or f"{_SSH_LIVE_MARK}-{level}" in listing:
             continue
-        r = runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
-                            "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept",
-                            "comment", f"{_SSH_LIVE_MARK}-{level}"], capture_output=True, text=True, timeout=15)
+        tablestate.pinned(ports)   # antes: si no, se tomaría por una regla de otro
+        rule = ["nft", "insert", "rule", "inet", "arx", "output", *ssh_live_rule(level, ports)]
+        r = runcmd.run([*rule, "comment", f"{_SSH_LIVE_MARK}-{level}"], capture_output=True, text=True, timeout=15)
         if r.returncode != 0:  # un nft viejo sin `comment`: la regla importa más que su etiqueta
-            runcmd.run(["nft", "insert", "rule", "inet", "arx", "output", "tcp", "sport", ports,
-                            "socket", "cgroupv2", "level", str(level), f"@{set_name}", "accept"],
-                           capture_output=True, text=True, timeout=15)
+            runcmd.run(rule, capture_output=True, text=True, timeout=15)
+
+
+def ssh_live_rule(level: int, ports: list[int]) -> list[str]:
+    return ["tcp", "sport", "{ " + ", ".join(map(str, ports)) + " }", "socket", "cgroupv2", "level", str(level),
+            f"@{_CONFINE_SETS[level]}", "accept"]
 
 
 def _unpin_ssh_live() -> None:
@@ -335,9 +338,19 @@ def _ensure_allow_sets(level: int) -> bool:
                                  timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return False
+    for argv in allow_cmds(level, listing):
+        try:
+            if runcmd.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return True
+
+
+def allow_cmds(level: int, listing: str) -> list[list[str]]:
+    cmds = []
     for fam, addr in ((4, "ip"), (6, "ip6")):
         name = _allow_set(level, fam)
-        cmds = []
         if f"set {name} " not in listing:
             cmds.append(["nft", "add", "set", "inet", "arx", name, "{", "typeof", "socket", "cgroupv2", "level",
                          str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th", "dport;", "}"])
@@ -345,13 +358,7 @@ def _ensure_allow_sets(level: int) -> bool:
             cmds.append(["nft", "insert", "rule", "inet", "arx", "output", "ct", "direction", "original", "socket",
                          "cgroupv2", "level", str(level), ".", "meta", "l4proto", ".", addr, "daddr", ".", "th",
                          "dport", f"@{name}", "accept"])
-        for argv in cmds:
-            try:
-                if runcmd.run(argv, capture_output=True, text=True, timeout=15).returncode != 0:
-                    return False
-            except (OSError, subprocess.TimeoutExpired):
-                return False
-    return True
+    return cmds
 
 
 def _allow_elements(path: str, allow: list) -> dict[str, str]:
@@ -467,8 +474,10 @@ def _nft_setup_confine() -> bool:
     if not nft._nft_setup():
         return False
     listing = nft._table_listing()
-    if listing is None:
-        return False
+    return listing is not None and nft._run_nft_cmds(confine_cmds(listing))
+
+
+def confine_cmds(listing: str) -> list[list[str]]:
     cmds = []
     for level, name in _CONFINE_SETS.items():
         if f"set {name} " not in listing:
@@ -481,7 +490,7 @@ def _nft_setup_confine() -> bool:
                      ["nft", "add", "rule", "inet", "arx", "output", "ct", "direction", "original",
                       "socket", "cgroupv2", "level", str(level), f"@{name}", "meta", "l4proto",
                       "{", "tcp,", "udp", "}", "th", "dport", "53", "drop"]]
-    return nft._run_nft_cmds(cmds)
+    return cmds
 
 
 def _can_confine() -> bool:

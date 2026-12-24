@@ -11240,6 +11240,78 @@ ES = {
         "{who} quitó o cambió las reglas de nftables de Arx y el corte de {units} aún no se pudo reponer",
     "{who} removed or changed Arx's nftables rules; the cut of the watched services ({units}) was back in {ms} ms":
         "{who} quitó o cambió las reglas de nftables de Arx; el corte de los servicios vigilados ({units}) volvió en {ms} ms",
+    "log and alert: the table was already written again":
+        "registrar y avisar: la tabla ya está escrita otra vez",
+    "it takes root to change that table: if it was not you, look at who did it":
+        "cambiar esa tabla requiere root: si no fuiste tú, mira quién lo hizo",
+    "the whole table was switched off":
+        "la tabla entera estaba apagada",
+    "another process ({at}) keeps the table for itself":
+        "otro proceso ({at}) tiene la tabla para él solo",
+    "the chain {at} no longer saw the traffic":
+        "la cadena {at} ya no veía el tráfico",
+    "a rule in {at} let traffic skip Arx's":
+        "una regla en {at} dejaba que el tráfico se saltara las de Arx",
+    "rules of Arx's were missing or were others in {at}":
+        "faltaban reglas de Arx, o eran otras, en {at}",
+    "the set {at} was another":
+        "el conjunto {at} era otro",
+    "it could not be put back: Arx's blocks may not be cutting":
+        "no se pudo reponer: puede que los bloqueos de Arx no estén cortando",
+    "written again, with every block, in {ms} ms":
+        "escrita otra vez, con todos los bloqueos, en {ms} ms",
+    "{who} changed Arx's nftables table: {what}; {end}":
+        "{who} cambió la tabla de nftables de Arx: {what}; {end}",
+    "while that process is alive nobody else can change the table: end it (pid {pid}) and Arx writes it again. ":
+        "mientras ese proceso siga vivo, nadie más puede cambiar la tabla: termínalo (pid {pid}) y Arx la escribe otra vez. ",
+    "the kernel boots with another way of sharing the processor: {items}":
+        "el núcleo arranca con otra forma de repartir el procesador: {items}",
+    "the next time the server starts, {items}":
+        "la próxima vez que arranque el servidor, {items}",
+    "nothing sets {items} any more when the server starts":
+        "ya nada pone {items} al arrancar el servidor",
+    "{key} would be {value} (now {now}): {what}":
+        "{key} valdrá {value} (ahora {now}): {what}",
+    "{key} was at {cur}, below {least} ({what}): {end}":
+        "{key} estaba en {cur}, por debajo de {least} ({what}): {end}",
+    "it is back at {to}":
+        "vuelve a estar en {to}",
+    "Arx could not put it back ({why})":
+        "Arx no pudo reponerlo ({why})",
+    "Arx leaves it as it is":
+        "Arx lo deja como está",
+    "no system brings it that low, and with it Arx stops seeing: someone with root lowered it. If it comes back, look at who writes it:  "
+    "grep -r {key} /etc/sysctl.conf /etc/sysctl.d":
+        "ningún sistema lo trae tan bajo, y así Arx deja de ver: lo bajó alguien con root. Si vuelve a pasar, mira quién lo escribe:  "
+        "grep -r {key} /etc/sysctl.conf /etc/sysctl.d",
+    "with so little the server refuses new work, and Arx with it. To put it back:  sysctl -w {key}=N, with the value it had":
+        "con tan poco el servidor rechaza trabajo nuevo, y Arx con él. Para reponerlo:  sysctl -w {key}=N, con el valor que tenía",
+    "how many programs can be told of the files that are opened":
+        "cuántos programas pueden enterarse de los ficheros que se abren",
+    "how many places can be watched for files that are opened":
+        "en cuántos sitios se pueden vigilar los ficheros que se abren",
+    "how many notices of opened files can wait":
+        "cuántos avisos de ficheros abiertos pueden esperar",
+    "how many programs can be told of the files that change":
+        "cuántos programas pueden enterarse de los ficheros que cambian",
+    "how many files can be watched for changes":
+        "cuántos ficheros se pueden vigilar por si cambian",
+    "how many notices of changed files can wait":
+        "cuántos avisos de ficheros cambiados pueden esperar",
+    "how many threads the whole server can have":
+        "cuántos hilos puede tener todo el servidor",
+    "how many processes the whole server can have":
+        "cuántos procesos puede tener todo el servidor",
+    "how many files the whole server can have open":
+        "cuántos ficheros puede tener abiertos todo el servidor",
+    "what Arx's programs in the kernel need to see":
+        "lo que necesitan para ver los programas de Arx en el núcleo",
+    "what Arx's programs in the kernel need to run at full speed":
+        "lo que necesitan los programas de Arx en el núcleo para ir a toda velocidad",
+    "the rules of the host firewall were loaded again and brought an earlier copy of Arx's table: nothing to do":
+        "se volvieron a cargar las reglas del firewall del host y traían una copia anterior de la tabla de Arx: no hay que hacer nada",
+    "only someone with root does this, and it leaves Arx's blocks without effect; if it was not you, look at that session":
+        "solo lo hace alguien con root, y deja sin efecto los bloqueos de Arx; si no fuiste tú, mira esa sesión",
     "{who} removed Arx's nftables table: the guard puts it back":
         "{who} quitó la tabla de nftables de Arx: el guardián la repone",
     "{who} was already talking to {ip}:{port} when Arx learned it, and that address is in the vaccine {vid}":
@@ -11334,4 +11406,21 @@ ES = {
     "and the open files of the server, and at who touched the gate (arx gate, journalctl -u arx-gate)":
         "lo que guarda quedó abierto lo que tarda en arrancar. Lo hace como mucho una vez por hora; si se repite, mira la memoria y "
         "los ficheros abiertos del servidor, y quién tocó el gate (arx gate, journalctl -u arx-gate)",
+    # 0.1.2 · interruptores: las reglas de auditoría de otros que callan registros
+    "audit rules that are not Arx's keep records out of the log Arx reads: {rules}":
+        "hay reglas de auditoría que no son de Arx y dejan registros fuera de lo que Arx lee: {rules}",
+    " and {n} more": " y {n} más",
+    "they were already there: Arx takes them as normal. What matches them leaves no record, so Arx cannot say who did it":
+        "ya estaban: Arx las da por normales. Lo que casa con ellas no deja registro, así que Arx no puede decir quién fue",
+    "the kernel applies them before Arx's rules: what matches leaves no record of who did it. Tuning the audit rules does it too; if it "
+    "is yours: arx accept. To see them all:  auditctl -l":
+        "el núcleo las aplica antes que las de Arx: lo que casa no deja registro de quién lo hizo. También pasa al ajustar las reglas de "
+        "auditoría; si es tuyo: arx accept. Para verlas todas:  auditctl -l",
+    "something handles the network before the firewall does: {items}":
+        "algo trata la red antes que el cortafuegos: {items}",
+    "it was already there: Arx takes it as normal": "ya estaba: Arx lo da por normal",
+    "what it lets through, copies or sends elsewhere is neither cut nor counted by the firewall rules, Arx's included. A container "
+    "network, a load balancer or a flood filter does it by design: if it is yours, arx accept":
+        "lo que deja pasar, copia o manda a otro sitio no lo cortan ni lo cuentan las reglas del cortafuegos, tampoco las de Arx. Una red "
+        "de contenedores, un balanceador o un filtro contra inundaciones lo hacen por diseño: si es tuyo, arx accept",
 }

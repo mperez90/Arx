@@ -148,6 +148,13 @@ def _nft(script: str) -> bool:
     return r.returncode == 0
 
 
+DROPS = ("ip saddr @cs_block4 drop", "ip6 saddr @cs_block6 drop")
+
+
+def set_lines() -> list[str]:
+    return [f"add set inet arx {name} {{ type ipv{fam}_addr; flags interval, timeout; }}" for fam, name in SETS.items()]
+
+
 def ensure_sets() -> bool:
     """Los conjuntos de CrowdSec y sus reglas en la tabla de Arx (input y forward), si faltan."""
     from arx.modules import response
@@ -157,10 +164,7 @@ def ensure_sets() -> bool:
     rules = netcover._present()
     if rules is None:   # sin saber qué hay, nada: las reglas quedarían dos veces
         return False
-    script = []
-    for fam, name in SETS.items():
-        if f"set {name} " not in rules:
-            script.append(f"add set inet arx {name} {{ type ipv{fam}_addr; flags interval, timeout; }}")
+    script = [line for line, name in zip(set_lines(), SETS.values()) if f"set {name} " not in rules]
     for chain in ("input", "forward"):
         body = response._nft_chain(rules, chain)
         if "@cs_block4" not in body:
@@ -168,8 +172,7 @@ def ensure_sets() -> bool:
             # cgroup de su servicio): una decisión de CrowdSec sobre la IP de un servicio que usa Arx no le corta
             own = re.search(r'cgroupv2 level 2 "[^"]+" socket mark 0x0*30a5 accept # handle (\d+)', body)
             at = f"add rule inet arx {chain} position {own.group(1)}" if own else f"insert rule inet arx {chain}"
-            script.append(f"{at} ip6 saddr @cs_block6 drop")
-            script.append(f"{at} ip saddr @cs_block4 drop")
+            script += [f"{at} {rule}" for rule in reversed(DROPS)]
     return _nft("\n".join(script) + "\n") if script else True
 
 

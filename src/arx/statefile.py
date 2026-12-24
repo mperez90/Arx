@@ -169,6 +169,8 @@ _ENTRIES = (
     StateFile("dns_seen.json", "dnstunnel"),
     StateFile("dnslong.json", "dnstunnel"),
     StateFile("egress.json", "egressbook"),
+    StateFile("nft_table.json", "tablestate"),
+    StateFile("sysctl_floors.json", "sysctls"),
     StateFile("exfil.json", "exfil", run_overlay=True, lock="exfil"),
     StateFile("export.json", "export.runner", run_overlay=True),
     StateFile("export_prom.json", "export.prom", run_overlay=True, lock="export_prom"),

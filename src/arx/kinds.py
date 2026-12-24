@@ -272,6 +272,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.2 · egreso: el corte de los servicios vigilados faltó un momento (alguien vació el firewall, o un arranque)
     "table_emptied": (0, N_("log and alert: the cut of the watched services was already put back"), True,
                       N_("reloading the host firewall does it too: if it was not you, look at who did it")),
+    "nft_table_changed": (0, N_("log and alert: the table was already written again"), True,
+                          N_("it takes root to change that table: if it was not you, look at who did it")),
     "cut_late": (0, N_("log and alert: the cut was already put in place"), True,
                  N_("the service is running as usual, now with its cut: look at why its list did not load before it started")),
     # 0.1.2 · egreso: una cuenta que abre más destinos de los que se anotan por cuenta

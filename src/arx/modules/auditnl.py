@@ -75,7 +75,8 @@ _TEXT_FIELDS = frozenset({13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 105, 107, 112,
 
 
 def parse_rules(data: bytes) -> list[dict]:
-    """Las reglas de un volcado AUDIT_LIST_RULES: {flags, action, fields, key, raw}."""
+    """Las reglas de un volcado AUDIT_LIST_RULES: {flags, action, mask, fields, values, ops, texts, key, raw}. `mask`, las llamadas
+    como un número (el bit n, la llamada n); `texts`, el texto de cada campo que lo lleva, o None."""
     out, off = [], 0
     head = 12 + 4 * AUDIT_BITMASK_SIZE + 3 * 4 * AUDIT_MAX_FIELDS + 4
     while off + 16 <= len(data):
@@ -89,17 +90,22 @@ def parse_rules(data: bytes) -> list[dict]:
         flags, action, count = struct.unpack_from("=III", body, 0)
         fields = struct.unpack_from(f"={AUDIT_MAX_FIELDS}I", body, 12 + 4 * AUDIT_BITMASK_SIZE)
         values = struct.unpack_from(f"={AUDIT_MAX_FIELDS}I", body, 12 + 4 * AUDIT_BITMASK_SIZE + 4 * AUDIT_MAX_FIELDS)
+        ops = struct.unpack_from(f"={AUDIT_MAX_FIELDS}I", body, 12 + 4 * AUDIT_BITMASK_SIZE + 8 * AUDIT_MAX_FIELDS)
+        words = struct.unpack_from(f"={AUDIT_BITMASK_SIZE}I", body, 12)
         buflen = struct.unpack_from("=I", body, head - 4)[0]
         buf = body[head:head + buflen]
-        key, pos = None, 0
+        key, pos, texts = None, 0, []
         for i in range(min(count, AUDIT_MAX_FIELDS)):
+            texts.append(None)
             if fields[i] in _TEXT_FIELDS:   # con texto en buf
                 txt = buf[pos:pos + values[i]]
                 pos += values[i]
+                texts[-1] = txt.decode("utf-8", "replace")
                 if fields[i] == AUDIT_FILTERKEY:
-                    key = txt.decode("utf-8", "replace")
+                    key = texts[-1]
         out.append({"flags": flags, "action": action, "fields": list(fields[:count]), "key": key,
-                    "raw": bytes(body[:head + buflen])})
+                    "mask": sum(w << 32 * i for i, w in enumerate(words)), "values": list(values[:count]), "ops": list(ops[:count]),
+                    "texts": texts, "raw": bytes(body[:head + buflen])})
     return out
 
 
@@ -189,6 +195,11 @@ def release(held: dict | None) -> int:
     return n
 
 
+def held_rules() -> list[dict]:
+    """Las que una prueba en marcha tiene quitadas y va a reponer."""
+    return parse_rules(b"".join(_msg(AUDIT_LIST_RULES, raw) + b"\0" * (-len(raw) % 4) for raw in _held_raws(_held_data())))
+
+
 def hold_task_never(rules=None) -> list[bytes]:
     """Solo el «never» (sin encender nada). Devuelve las reglas quitadas."""
     return (hold(False, rules) or {}).get("rules") or []
@@ -198,20 +209,29 @@ def release_task_never(raws) -> int:
     return release({"rules": list(raws or ())})
 
 
-def restore_held() -> int:
-    """Al arrancar, al parar o al desinstalar: lo que una prueba cortada dejó cambiado vuelve a como estaba."""
-    import base64
-
+def _held_data() -> dict:
     from arx import config
     data = config.read_json(_held_path(), {}) or {}
-    if not isinstance(data, dict) or not data:
-        return 0
+    return data if isinstance(data, dict) else {}
+
+
+def _held_raws(data: dict) -> list[bytes]:
+    import base64
     saved = []
     for x in (data.get("rules") or [])[:16]:
         try:
             saved.append(base64.b64decode(str(x), validate=True))
         except ValueError:
             continue
+    return saved
+
+
+def restore_held() -> int:
+    """Al arrancar, al parar o al desinstalar: lo que una prueba cortada dejó cambiado vuelve a como estaba."""
+    data = _held_data()
+    if not data:
+        return 0
+    saved = _held_raws(data)
     now = set(task_never_rules() or []) if saved else set()
     return release({"rules": [r for r in saved if r not in now], "turned_on": bool(data.get("turned_on"))})
 

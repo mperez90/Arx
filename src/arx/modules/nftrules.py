@@ -9,7 +9,8 @@ y con las mismas expresiones; los contadores no cuentan, y un conjunto anónimo 
   · `read(cadena)`         las reglas que hay ahora: su handle, sus expresiones y su comentario;
   · `base(cadena)`         cómo está enganchada: tipo, gancho, prioridad y política;
   · `dormant(tabla)`       si la tabla está apagada (sus cadenas no ven ningún paquete);
-  · `expected(texto)`      las reglas que salen de ese texto, para compararlas con las de `read`;
+  · `table()`              la tabla entera: cómo está, sus reglas por cadena y cómo son sus conjuntos;
+  · `expected(texto)`      las reglas que salen de ese texto, para compararlas con las de `read`; `reference`, la tabla entera;
   · `signature()`          de qué nft son esas expresiones: con otro, se vuelven a escribir;
   · `host_listing()`       el cortafuegos del equipo, sin la tabla de Arx y sin lo que guardan los conjuntos: el único sitio
                            de Arx que lista el cortafuegos entero.
@@ -33,11 +34,15 @@ from arx.textio import textlines
 
 TRIES = 3                      # un volcado con otro cambio por medio se repite
 GETCHAIN, NEWCHAIN = 4, 3
+GETSET, NEWSET = 10, 9
 GETSETELEM, NEWSETELEM = 13, 12
 CHAIN_TABLE, CHAIN_NAME, CHAIN_HOOK, CHAIN_POLICY, CHAIN_TYPE = 1, 3, 4, 5, 7
 HOOK_NUM, HOOK_PRIORITY = 1, 2
-TABLE_FLAGS, DORMANT = 2, 1
-RULE_EXPRESSIONS, RULE_USERDATA = 4, 7
+TABLE_FLAGS, TABLE_OWNER = 2, 7
+DORMANT, OWNED = 1, 2
+RULE_CHAIN, RULE_EXPRESSIONS, RULE_USERDATA = 2, 4, 7
+SET_NAME, SET_FLAGS, SET_KEY_LEN, SET_DESC, SET_TIMEOUT = 2, 3, 5, 9, 11
+DYNAMIC = 0x20                 # nft lo pone en un conjunto según qué más lleve su guion: no dice nada
 EXPR_NAME, EXPR_DATA = 1, 2
 ELEM_KEY, ELEM_DATA, ELEM_FLAGS, ELEM_KEY_END = 1, 2, 3, 10
 ACCEPT = 1                     # NF_ACCEPT, la política de una cadena base
@@ -55,6 +60,22 @@ class Rule(NamedTuple):
     handle: int
     does: str                  # sus expresiones, normalizadas
     mark: str                  # su comentario
+    acts: tuple = ()           # lo que saca a un paquete de la cadena sin cortarlo, o lo cambia: (qué, a dónde)
+
+
+class Set(NamedTuple):
+    flags: int
+    key: int                   # lo que ocupa su clave
+    fields: str                # y cada una de sus partes
+    timeout: int               # ms
+    size: int                  # 0: sin tope
+
+
+class Table(NamedTuple):
+    flags: int
+    owner: int                 # el proceso que la tiene para él solo (0: nadie)
+    rules: dict                # {cadena: [Rule…]}
+    sets: dict                 # {nombre: Set}
 
 
 class Base(NamedTuple):
@@ -132,8 +153,31 @@ def _mark(userdata: bytes) -> str:
     return ""
 
 
+# el veredicto de una regla, y dónde va el registro que escriben las expresiones que cambian algo del paquete o de su conexión
+_VERDICTS = {1: "accept", 3: "queue", -3: "jump", -4: "goto", -5: "return"}
+_WRITES = {b"payload": 5, b"meta": 3, b"ct": 4, b"exthdr": 7}
+_ELSEWHERE = frozenset((b"queue", b"notrack", b"tproxy", b"flow_offload", b"synproxy", b"nat", b"masq", b"redir"))
+_TRACE = struct.pack("!I", 12)     # `meta nftrace set`: solo para seguir un paquete
+
+
+def _act(name: bytes, data: bytes) -> tuple[str, str] | None:
+    at = dict(_tlv(data))
+    if name in _ELSEWHERE:
+        return name.decode(), ""
+    if name == b"immediate" and at.get(1, b"\1").strip(b"\0") == b"":        # hacia el registro del veredicto
+        verdict = dict(_tlv(dict(_tlv(at.get(2, b""))).get(2, b"")))
+        code = struct.unpack("!i", verdict[1])[0] if len(verdict.get(1, b"")) == 4 else 0
+        what = _VERDICTS.get(code if code < 0 else code & 0xFF)
+        return (what, verdict.get(2, b"").rstrip(b"\0").decode("utf-8", "replace")) if what else None
+    if name == b"lookup" and at.get(3, b"\1").strip(b"\0") == b"":           # un `vmap`: el veredicto, según el elemento
+        return "vmap", ""
+    if _WRITES.get(name) in at and not (name == b"meta" and at.get(2) == _TRACE):
+        return "writes", ""
+    return None
+
+
 def _rule(body: bytes, table: str) -> Rule | None:
-    handle, does, mark = 0, [], ""
+    handle, does, mark, acts = 0, [], "", []
     for k, v in _tlv(body):
         if k == 3 and len(v) >= 8:
             handle = struct.unpack("!Q", v[:8])[0]
@@ -146,18 +190,56 @@ def _rule(body: bytes, table: str) -> Rule | None:
                 if one is None:
                     return None
                 does.append(one)
-    return Rule(handle, b" ".join(does).decode(), mark)
+                if act := _act(parts.get(EXPR_NAME, b"").rstrip(b"\0"), parts.get(EXPR_DATA, b"")):
+                    acts.append(act)
+    return Rule(handle, b" ".join(does).decode(), mark, tuple(acts))
 
 
 def _rules(chain: str, table: str) -> list[Rule] | None:
+    got = _by_chain(table, chain)
+    return None if got is None else got.get(chain, [])
+
+
+def _by_chain(table: str, chain: str = "") -> dict[str, list[Rule]] | None:
+    """{cadena: sus reglas, en orden} de una cadena, o de toda la tabla."""
     from arx.modules import dnsearly as nl
-    got = _ask(nl.NFT_MSG_GETRULE, True, (nl.NFTA_RULE_TABLE, table), (nl.NFTA_RULE_CHAIN, chain))
+    got = _ask(nl.NFT_MSG_GETRULE, True, (nl.NFTA_RULE_TABLE, table), *([(nl.NFTA_RULE_CHAIN, chain)] if chain else ()))
     if isinstance(got, int):
-        return [] if got == errno.ENOENT else None
+        return {} if got == errno.ENOENT else None
     if got is None:
         return None
-    out = [_rule(body, table) for kind, body in got if kind == nl.NFT_MSG_NEWRULE]
-    return None if None in out else out
+    out: dict[str, list[Rule]] = {}
+    for body in (body for kind, body in got if kind == nl.NFT_MSG_NEWRULE):
+        rule = _rule(body, table)
+        if rule is None:
+            return None
+        out.setdefault(dict(_tlv(body)).get(RULE_CHAIN, chain.encode()).rstrip(b"\0").decode("utf-8", "replace"), []).append(rule)
+    return out
+
+
+def _sets(table: str) -> dict[str, Set] | None:
+    got = _ask(GETSET, True, (1, table))
+    if not isinstance(got, list):
+        return {} if got == errno.ENOENT else None
+    out = {}
+    for at in (dict(_tlv(body)) for kind, body in got if kind == NEWSET):
+        desc = dict(_tlv(at.get(SET_DESC, b"")))
+        out[at.get(SET_NAME, b"").rstrip(b"\0").decode("utf-8", "replace")] = Set(
+            _be(at.get(SET_FLAGS)) & ~DYNAMIC, _be(at.get(SET_KEY_LEN)), desc.get(2, b"").hex(), _be(at.get(SET_TIMEOUT)), _be(desc.get(1)))
+    return out
+
+
+def _be(v: bytes | None) -> int:
+    return int.from_bytes(v or b"", "big")
+
+
+def table(name: str = "arx") -> Table | None | bool:
+    """La tabla entera, de una vez. False si no existe; None si no se pudo saber."""
+    def whole():
+        info = _info(name)
+        rules, sets = (_by_chain(name), _sets(name)) if info else (None, None)
+        return info if not info else None if rules is None or sets is None else Table(*info, rules, sets)
+    return _settled(whole)
 
 
 def read(chain: str, table: str = "arx") -> list[Rule] | None:
@@ -187,6 +269,12 @@ def base(chain: str, table: str = "arx") -> Base | None | bool:
 def dormant(table: str = "arx") -> bool | None:
     """¿Está la tabla apagada? Sus cadenas siguen ahí, sin engancharse a nada. False también si no existe; None si no se pudo
     saber."""
+    info = _info(table)
+    return bool(info[0] & DORMANT) if info else info
+
+
+def _info(table: str) -> tuple[int, int] | None | bool:
+    """(sus flags, su dueño). False si no existe; None si no se pudo saber."""
     from arx.modules import dnsearly as nl
     got = _ask(nl.NFT_MSG_GETTABLE, False, (nl.NFTA_TABLE_NAME, table))
     if isinstance(got, int):
@@ -194,8 +282,8 @@ def dormant(table: str = "arx") -> bool | None:
     body = next((b for kind, b in got or () if kind == nl.NFT_MSG_NEWTABLE), None)
     if body is None:
         return None
-    flags = dict(_tlv(body)).get(TABLE_FLAGS, b"")
-    return bool(struct.unpack("!I", flags)[0] & DORMANT) if len(flags) == 4 else False
+    at = dict(_tlv(body))
+    return _be(at.get(TABLE_FLAGS)), _be(at.get(TABLE_OWNER))
 
 
 # ── lo que tendría que haber ─────────────────────────────────────────────────
@@ -274,21 +362,29 @@ def _load(script: str) -> bool:
 def expected(text, chain: str, sig: str) -> tuple[str, ...] | None:
     """Las expresiones que salen de cargar ese texto: `text(tabla)` da el guion completo para esa tabla, con la cadena sin
     enganchar. None si no se pudo (entonces vale lo que sepa quien pregunta sin compararlas)."""
-    body = text("arx")
-    key = (sig, hashlib.sha256(f"{chain}\n{body}".encode()).hexdigest()[:12])
+    return _loaded(text, chain, sig, lambda name: tuple(r.does for r in read(chain, name) or ()))
+
+
+def reference(text, sig: str) -> Table | None:
+    """La tabla entera que sale de ese texto, para compararla con la de verdad. None si no se pudo."""
+    return _loaded(text, "", sig, table)
+
+
+def _loaded(text, what: str, sig: str, get):
+    """Lo que da `get(tabla)` con ese texto cargado en una tabla aparte, que se quita. Se recuerda; lo vacío, no."""
+    key = (sig, hashlib.sha256(f"{what}\n{text('arx')}".encode()).hexdigest()[:12])
     with _lock:
         if key in _known:
             return _known[key]
-        table = f"arx_ref_{key[1]}"
-        gone = f"add table inet {table}\ndelete table inet {table}\n"
+        name = f"arx_ref_{key[1]}"
+        gone = f"add table inet {name}\ndelete table inet {name}\n"
         got = None
-        if _load(gone + text(table)):
+        if _load(gone + text(name)):
             try:
-                rules = read(chain, table)
-                got = tuple(r.does for r in rules) if rules else None
+                got = get(name)
             finally:
                 if not _load(gone):
-                    vitals.swallowed("nftrules.expected", RuntimeError("the reference table could not be removed"))
+                    vitals.swallowed("nftrules._loaded", RuntimeError("the reference table could not be removed"))
         if got:
             _known[key] = got
-        return got
+        return got or None
