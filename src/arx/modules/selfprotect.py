@@ -6348,6 +6348,9 @@ class Keeper:
             # después por la misma, mientras dure
             with self.state_lock:
                 self.package_stop_until = time.monotonic() + PACKAGE_STOP_S
+                # B1: las sondas con que el guardián probó los conjuntos al irse (sus negativas no son intentos de
+                # nadie); en una actualización las trae el relevo, en una bajada o una retirada no hay relevo
+                self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
             reply = {"ok": True}
         elif op == "shutdown" and is_service(pid):
             # el apagado que dice el guardián, comprobado aquí (los trabajos de systemd, o PID 1 ya es systemd-shutdown):
@@ -10577,7 +10580,7 @@ class StopPolicy:
                 vitals.swallowed("selfprotect.StopPolicy.leave", _err)
             if why == "package":
                 try:    # el gate se va por la misma transacción, que él no puede leer (no lanza procesos)
-                    ask_gate({"op": "package_stop"}, timeout=2.0)
+                    ask_gate({"op": "package_stop", "probes": list(_probe_pids)}, timeout=2.0)
                 except Exception as _err:  # noqa: BLE001
                     vitals.swallowed("selfprotect.StopPolicy.leave", _err)
             hook = self.on_leave

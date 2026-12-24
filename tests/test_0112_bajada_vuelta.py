@@ -191,6 +191,34 @@ class WithoutThePermitNothingChanges(_RoundTrip):
         self.assertFalse(selfprotect._permitted_return(st))
 
 
+class TheGuardiansProbesAreNoOnesAttempts(_RoundTrip):
+    """Al irse por la transacción, el guardián prueba con un hijo suyo, sin registrar, que el conjunto le niega
+    escribir en sus mapas (MAPW_MARK). En una actualización esos pids se los da al gate el relevo; en una bajada no hay
+    relevo: van con el «package_stop» (si no, la versión anterior leía esa negativa como una señal 249, crítico)."""
+
+    def test_the_package_stop_brings_them(self):
+        from _cuentas_fake import GUARD
+        self.start()
+        with mock.patch.object(selfprotect, "is_service", lambda p: p == GUARD), mock.patch.object(self, "pid", GUARD):
+            self.assertTrue(self.ask({"op": "package_stop", "probes": [3567, "x", -1]})["ok"])
+        self.assertEqual(self.k._probe_ok, {3567})
+
+    def test_only_from_the_guardian(self):
+        self.start()
+        self.ask({"op": "package_stop", "probes": [3567]})
+        self.assertFalse(getattr(self.k, "_probe_ok", set()))
+
+    def test_the_guardian_sends_them(self):
+        sent = []
+        with mock.patch.object(selfprotect, "_probe_pids", [3567]), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: sent.append(req) or {"ok": True}), \
+                mock.patch.object(selfprotect, "guardian_leave_secrets", lambda why: None), \
+                mock.patch.object(selfprotect, "exit_now", lambda *a, **k: None):
+            p = selfprotect.StopPolicy({"protect": {"enabled": True}})
+            p.leave("package")
+        self.assertEqual(sent, [{"op": "package_stop", "probes": [3567]}])
+
+
 class TheOlderVersionsPreinstAsksTheInstalledArx(_RoundTrip):
     """dpkg: prerm de la instalada (aparta guardián y gate) → preinst de la anterior, que pregunta al Arx instalado por
     el permiso. El gate ya no está: vale el permiso con el que se fue, para esa transacción y nadie más."""
