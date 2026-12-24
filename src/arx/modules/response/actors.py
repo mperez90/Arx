@@ -25,7 +25,7 @@ import os
 import pwd
 import signal
 
-from arx import config
+from arx import config, fswalk
 from arx.i18n import tr
 from arx.modules import actorkey, procsig, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, freezer, intents, policy, tier1
@@ -610,7 +610,7 @@ def _runs_the_container(a: dict) -> bool:
 def _slice_pids(uid: int) -> list[int]:
     out: list[int] = []
     base = f"{freezer.CGROUP_FS}/{_slice_path(uid)}"
-    for d, _dirs, files in os.walk(base):
+    for d, _dirs, files in fswalk.tree(base):      # por niveles: sus sesiones, antes que lo que cuelgue de ellas
         if "cgroup.procs" in files:
             out += freezer._cgroup_procs(d[len(freezer.CGROUP_FS) + 1:])
     return out
