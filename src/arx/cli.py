@@ -1428,6 +1428,12 @@ def main(argv: list[str] | None = None) -> int:
     from arx import config
     try:
         return handlers[args.cmd](args) or 0
+    except config.InForceNotSavable:
+        # un fallo de Arx (una orden que iba a escribir lo que está en vigor, no el fichero): se dice, sin traza, y
+        # config.json queda como estaba (se niega antes de escribir nada)
+        print(tr("⚠ Arx did not write config.json: this command was about to save the configuration in force instead "
+                 "of the file. Nothing changed. Please report it (arx doctor shows the version)."), file=sys.stderr)
+        return 1
     except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
         print("⛔ " + str(e))
         return 1

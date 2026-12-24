@@ -82,7 +82,7 @@ class K4WhatTheGuardianWrites(_Gate):
         path.write_text(json.dumps(mine))
         self.watch()
         with self.as_guardian(), mock.patch.object(config, "in_service", lambda: True):
-            cfg = config.load_config()
+            cfg = config.load_config_disk()
             cfg.setdefault("telemetry", {})["consent"] = "no"
             config.save_config(cfg)
             r = accounts.announce("config") or {}

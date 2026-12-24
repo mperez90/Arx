@@ -79,7 +79,7 @@ def _hardening_free() -> bool:
 
 def _set(**values) -> dict:
     with config.locked():
-        cfg = config.load_config() or {}
+        cfg = config.load_config_disk() or {}
         g = cfg.setdefault("gate", {})
         for k, v in values.items():
             if v is None:

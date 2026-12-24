@@ -793,6 +793,8 @@ def _flat(d, prefix: str = "", depth: int = 0, paths: dict | None = None, at: tu
     out = {}
     for k, v in (d or {}).items():
         k = str(k)
+        if k == config.IN_FORCE_MARK:
+            continue                     # la marca de «en vigor» no es una clave de la configuración
         key = prefix + _flat_key(k)
         if isinstance(v, dict) and depth < 3 and v and key == prefix + k:
             out.update(_flat(v, key + ".", depth + 1, paths, (*at, k)))
@@ -7049,6 +7051,8 @@ class Keeper:
             reply = self._reopen(req, pid)
         elif op == "names":
             reply = {"ok": True, "names": sorted(self.accts.get("accounts") or {})}
+        elif op in ("config", "config_gen"):
+            reply = self._config_reply(op, pid, has_accounts)
         elif op in ("confirm_put", "confirm_list", "confirm_take", "confirm_drop") and has_accounts:
             reply = self._confirm(op, req, pid)
         elif op == "diff" and has_accounts:
@@ -8808,6 +8812,33 @@ class Keeper:
                 {"at": time.time(), "action": "self_state_tampered", "file": key,
                  "what": [str(x)[:60] for x in what[:12]], "by": None, "while_stopped": True})
 
+    def in_force_here(self, raw: dict) -> dict | None:
+        """En el proceso del gate, lo que está en vigor (config.load_config): lo avalado más lo que endurece el disco.
+        None si este gate ya se cerró (vale lo de por omisión)."""
+        if getattr(self, "_closed_in_force", False):
+            return None
+        held = (getattr(self, "files", None) or {}).get("config")
+        if not self.accts.get("accounts"):
+            return raw
+        if not isinstance(held, dict) or _unknown(held):
+            return without_loosening(raw)
+        return with_vouched(held, raw, config_suspicious(held, raw))
+
+    def _config_reply(self, op: str, pid, has_accounts: bool) -> dict:
+        """Lo que este gate tiene avalado de config.json y su generación (la huella), para los demás procesos de Arx:
+        solo a root (el que lee config.json), entero (también los destinos de los avisos: un cambio a mano de uno se
+        avisa por el de antes). Sin cuentas, nada que avalar: el disco."""
+        if os.geteuid() == 0 and not _peer_is_root(pid):
+            return {"ok": False, "why": "root"}
+        held = (getattr(self, "files", None) or {}).get("config")
+        if not has_accounts:
+            return {"ok": True, "none": True}
+        if not isinstance(held, dict) or _unknown(held) or "config" in (getattr(self, "_strict_files", None) or {}):
+            # sin foto, o la provisional mientras el TPM no deja comprobar el estado: nada que dar por avalado aún
+            return {"ok": True, "unknown": True}
+        gen = _cur_digest(held)
+        return {"ok": True, "gen": gen} if op == "config_gen" else {"ok": True, "gen": gen, "config": held}
+
     def _config_unvouched(self) -> list[str]:
         """Las claves en que config.json dice otra cosa que lo que el gate tiene avalado (lo que hace cumplir)."""
         held = (getattr(self, "files", None) or {}).get("config")
@@ -9508,6 +9539,7 @@ class Keeper:
     def close(self, clock=None, keep_self: bool = False) -> None:
         """`clock` (gate.StopClock): lo que tarda cada tramo, para el diario de la parada. `keep_self`: la
         autoprotección (sg) se queda hasta close_self (el gate que sale la cierra lo último, tras su escritor)."""
+        self._closed_in_force = True   # lo que está en vigor deja de decirlo este gate (config.load_config)
         def part(name):
             return clock.part(name) if clock is not None else contextlib.nullcontext()
         _dns_known["gate"] = None
@@ -10261,6 +10293,84 @@ def adopt_accounts(word: str | None, cfg: dict | None = None) -> str | None:
         return None
     return tr("⚠ Self-protection did not take the accounts yet ({why}): the first  arx protect unlock  will ask for the "
               "previous authorization word once.", why=r.get("why") or "?")
+
+
+def _peer_is_root(pid) -> bool:
+    try:
+        return isinstance(pid, int) and pid > 0 and os.stat(f"/proc/{pid}").st_uid == 0
+    except OSError:
+        return False
+
+
+CONFIG_ASK_S = 0.2          # la pregunta al gate por lo avalado: nunca más (un gate colgado no para a nadie)
+CONFIG_FIRST_S = 1.0        # la primera pregunta de un proceso
+CONFIG_GEN_RECHECK_S = 2.0  # con config.json igual, cada cuánto se mira si cambió la generación (lo avalado)
+_in_force_cache: dict = {"cfg": None, "gen": None, "sig": None, "checked": 0.0, "retry": 0.0, "wait": 0.0,
+                         "told": False}
+_in_force_lock = threading.Lock()
+
+
+def _config_sig():
+    try:
+        st = os.stat(config.config_path())
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _vouched_now():
+    """Lo avalado por el gate, recordado mientras no cambien config.json ni su generación; si config.json cambió, se
+    pregunta antes de usarlo. Si el gate no contesta (CONFIG_ASK_S), lo último que se tuvo, y se vuelve a intentar con
+    espera creciente. «none»: el gate no tiene cuentas (vale el disco); None: no se tuvo nunca."""
+    c, now, sig = _in_force_cache, time.monotonic(), _config_sig()
+    with _in_force_lock:
+        same = c["cfg"] is not None and c["sig"] == sig
+        if same and now - c["checked"] < CONFIG_GEN_RECHECK_S:
+            return c["cfg"]
+        if now < c["retry"]:
+            return c["cfg"]
+    # la primera vez de un proceso (el guardián que arranca: arx-gate.service va antes, Before=arx.service), un poco
+    # más de margen; después, nunca más de CONFIG_ASK_S
+    first = c["cfg"] is None and not c["wait"]
+    r = ask_gate({"op": "config_gen" if same else "config"}, timeout=CONFIG_FIRST_S if first else CONFIG_ASK_S,
+                 limit=1 << 22)
+    if r and r.get("ok") and same and r.get("gen") == c["gen"]:
+        with _in_force_lock:
+            c.update(checked=now, wait=0.0)
+        return c["cfg"]
+    if r and r.get("ok") and same and not r.get("none") and "gen" in r:
+        r = ask_gate({"op": "config"}, timeout=CONFIG_ASK_S, limit=1 << 22)
+    with _in_force_lock:
+        if not (r and r.get("ok")):
+            c["wait"] = min(30.0, (c["wait"] * 2) or 1.0)
+            c["retry"] = now + c["wait"]
+            return c["cfg"]
+        got = "none" if r.get("none") else r.get("config") if isinstance(r.get("config"), dict) else None
+        if got is None:                      # el gate tampoco lo sabe (no pudo leerlo al arrancar)
+            c["retry"] = now + 1.0
+            return c["cfg"]
+        c.update(cfg=got, gen=r.get("gen"), sig=sig, checked=now, retry=0.0, wait=0.0)
+        return got
+
+
+def client_in_force(raw: dict) -> dict:
+    """La configuración en vigor en un proceso que no es el gate (guardián, relevo, vigía del DNS, órdenes): lo que el
+    gate avaló más lo que endurece config.json. Sin gate instalado, o el gate sin cuentas: el disco. Si el gate no
+    contesta: lo último avalado que se tuvo, más lo que endurece el disco; si no se tuvo nunca, el disco sin lo que
+    afloja (without_loosening), y se dice una vez."""
+    from arx.modules import gate
+    if not os.path.exists(gate.UNIT_PATH):
+        return raw
+    vouched = _vouched_now()
+    if vouched == "none":
+        return raw
+    if vouched is None:
+        if not _in_force_cache["told"] and os.path.exists(SOCK):   # sin socket aún (arrancando antes que el gate): calla
+            _in_force_cache["told"] = True
+            print(tr("⚠ Arx's gate does not answer and this process never had what it vouched: it goes on with the "
+                     "configuration without what loosens"), file=sys.stderr, flush=True)
+        return without_loosening(raw)
+    return with_vouched(vouched, raw, config_suspicious(vouched, raw))
 
 
 def unvouched_text(st: dict | None = None) -> str | None:
@@ -13069,7 +13179,7 @@ def adopt_cmd(ask=None) -> int:
 
 
 def run(args) -> int:
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     cmd = getattr(args, "protect_cmd", None) or "status"
     if cmd == "modules":
         return modules_cmd(cfg, args)
@@ -13079,7 +13189,7 @@ def run(args) -> int:
             print(tr("arx: the gate did not confirm the TPM users of now in time; it keeps checking"), file=sys.stderr)
         return 0
     if cmd == "status":
-        st = status(cfg)
+        st = status(config.load_config())   # lo en vigor (y aparte, si el fichero dice otra cosa)
         print(tr("▸ Arx: self-protection"))
         print(tr("  state          {v}", v=tr("on") if st["enabled"] else tr("off (arx protect on)")))
         print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))

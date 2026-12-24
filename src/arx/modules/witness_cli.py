@@ -226,7 +226,7 @@ def run(args: argparse.Namespace) -> int:
             return 0
         print(tr("Could not pair: {e}", e=printable(r.get("error"))))
         return 1
-    cfg = config.load_config() or {}
+    cfg = config.load_config() or {}   # para decidir (pause, test: los testigos en vigor); para editar, el fichero
     if cmd == "remove":
         if not _word(cfg, "configure", "witness remove"):
             return 1
@@ -235,7 +235,7 @@ def run(args: argparse.Namespace) -> int:
         return 0 if ok else 1
     if cmd == "deadman":
         with config.locked():
-            c = config.load_config() or {}
+            c = config.load_config_disk() or {}
             w = c.setdefault("witness", {})
             if args.off:
                 w.pop("deadman_url", None)

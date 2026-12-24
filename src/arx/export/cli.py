@@ -129,7 +129,7 @@ def _split(v):
 
 def _add(args) -> int:
     from arx.export import sinks
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     exp = cfg.setdefault("export", {})
     lst = exp.setdefault("sinks", [])
     if any(isinstance(s, dict) and s.get("name") == args.name for s in lst):
@@ -227,7 +227,7 @@ def _test(args) -> int:
 def _rm(args) -> int:
     from arx.export import runner, sinks
     from arx.modules.witness_cli import _word
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     lst = (cfg.get("export") or {}).get("sinks") or []
     keep = [s for s in lst if not (isinstance(s, dict) and s.get("name") == args.name)]
     if len(keep) == len(lst):

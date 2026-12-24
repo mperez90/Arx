@@ -300,7 +300,7 @@ def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
 
 def _run() -> int:
 
-    cfg = config.load_config()
+    cfg = config.load_config_disk()
     store = config.load_secrets()
     start_secrets = copy.deepcopy(store)   # para saber al final qué cambió el asistente (07-#3)
     chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang(), key="lang").lower()
@@ -539,7 +539,7 @@ def _run() -> int:
     if accounts.load()["accounts"]:   # rc14 (B3): con superadmin, la palabra deja de existir y queda la marca
         cfg.pop("auth_word", None)
         auth = None
-        disk = config.load_config() or {}
+        disk = config.load_config_disk() or {}
         cfg["accounts_since"] = cfg.get("accounts_since") or disk.get("accounts_since") \
             or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if isinstance(disk.get("accounts"), dict):   # lo que el alta del superadmin dejó (accounts.require_key)
