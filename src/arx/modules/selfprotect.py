@@ -1646,7 +1646,8 @@ _UNITS = ("arx.service", "arx-gate.service")
 RELAY_UNIT = "arx-gate-relay.service"        # gaterelay.UNIT (aquí sin importarlo: lo lee la caché del gate)
 _dns_known: dict = {"gate": None}   # en el gate: si el vigía del DNS está instalado según su estado sellado
 _unit_cache: dict = {"on": False, "data": {}, "at": {}}
-_unit_full: dict = {"at": -1e18, "units": (), "marks": None}   # lo último que se pidió entero, y las marcas de justo antes
+# lo último que se pidió entero (cuándo, de cuáles) y lo que había justo antes: las marcas y la última señal
+_unit_full: dict = {"at": -1e18, "units": (), "marks": None, "heard": None}
 _unit_wake = threading.Event()
 
 
@@ -1701,11 +1702,11 @@ def _keep_units() -> None:
     marks = _unit_marks(units)
     if marks is None:
         return                                    # sin respuesta: lo que hay caduca (UNIT_STALE_S)
-    data = _unit_cache["data"]
-    if sdbus.heard() or marks != _unit_full["marks"] or units != _unit_full["units"] or now - _unit_full["at"] >= UNIT_FULL_S \
-            or any(data.get(u, {}).get("ActiveState") in TRANSIENT_STATES for u in units):
-        if _refresh_units(units):
-            _unit_full.update(at=now, units=units, marks=marks)
+    data, heard = _unit_cache["data"], sdbus.heard()
+    if heard is not _unit_full["heard"] or marks != _unit_full["marks"] or units != _unit_full["units"] or \
+            now - _unit_full["at"] >= UNIT_FULL_S or any(data.get(u, {}).get("ActiveState") in TRANSIENT_STATES for u in units):
+        if _refresh_units(units):                 # si no sale entera, nada se da por visto: se vuelve a pedir
+            _unit_full.update(at=now, units=units, marks=marks, heard=heard)
         return
     for unit in units:
         if unit != RELAY_UNIT:
@@ -3373,12 +3374,12 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 PROCS_AGAIN_S = 10.0   # aunque no haya nacido ningún proceso, cada cuánto se recorren otra vez los descendientes de Arx
 
 
-def _last_pid(path: str = "/proc/loadavg") -> str | None:
-    """El último pid que dio el núcleo (a un proceso o a un hilo). Mientras sea el mismo no ha nacido nadie: los hijos de
-    Arx son los que ya se vieron, o menos. None si no se sabe."""
+def _births(path: str = "/proc/stat") -> bytes | None:
+    """Los procesos e hilos que han nacido desde que arrancó el sistema: el núcleo solo suma. Mientras sea el mismo número, los
+    hijos de Arx son los que ya se vieron, o menos. None si no se sabe."""
     try:
-        with open(path, newline="\n") as f:
-            return f.read().split()[4]
+        with open(path, "rb") as f:
+            return next((ln.split()[1] for ln in f if ln.startswith(b"processes ")), None)
     except (OSError, IndexError):
         return None
 
@@ -5397,13 +5398,13 @@ class Keeper:
     def _arx_procs(self) -> dict[int, int]:
         """arx_procs. Los descendientes se recorren (cada hilo de cada proceso, en /proc) solo si ha nacido alguien en el
         sistema desde la vez anterior, o si el proceso principal de una unidad es otro."""
-        now, born = time.monotonic(), _last_pid()     # antes de mirar: lo que nazca entre medias se ve la vez siguiente
+        now, born = time.monotonic(), _births()       # antes de mirar: lo que nazca entre medias se ve la vez siguiente
         of = (born, [(_main_pid(unit), tuple(_ambiguous.get(unit) or ())) for unit, _role in PROTECTED_UNITS])
         seen = self.__dict__.setdefault("_procs_seen", {"of": None, "at": -1e18, "procs": {}})
         if born is None or of != seen["of"] or now - seen["at"] >= PROCS_AGAIN_S:
-            seen.update(of=of, at=now, procs=arx_procs())
-            return dict(seen["procs"])
-        return {p: role for p, role in seen["procs"].items() if _stat(p) is not None}
+            seen.update(of=of, at=now, procs={p: (role, st[1]) for p, role in arx_procs().items() if (st := _stat(p))})
+            return {p: role for p, (role, _start) in seen["procs"].items()}
+        return {p: role for p, (role, start) in seen["procs"].items() if (st := _stat(p)) and st[1] == start}   # y no otro con su pid
 
     def _cgview_blind(self) -> None:
         v = _cgfiles_view

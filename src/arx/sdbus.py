@@ -240,7 +240,7 @@ def _message(serial: int, path: str, iface: str, member: str, sig: str, args: li
 
 
 # lo que quien sigue unas unidades quiere saber de las señales que pasan por la conexión (follow, heard)
-_heard: dict = {"words": (), "any": False}
+_heard: dict = {"words": (), "last": None}
 
 
 def follow(units) -> None:
@@ -248,10 +248,10 @@ def follow(units) -> None:
     _heard["words"] = (b"\0Reloading\0", *(unit_path(u).encode() + b"\0" for u in units))
 
 
-def heard() -> bool:
-    """¿Pasó alguna desde la última vez que se preguntó, o se cortó la conexión por la que llegan?"""
-    got, _heard["any"] = _heard["any"], False
-    return got
+def heard() -> object:
+    """Una marca que es otra cada vez que pasa una, o que se corta la conexión por la que llegan: quien sigue las unidades guarda la
+    última que vio y la compara."""
+    return _heard["last"]
 
 
 def _left(deadline: float) -> float:
@@ -274,7 +274,7 @@ def _recv_message(s: socket.socket, deadline: float) -> tuple[int, dict, bytes]:
     data = head + _recv_exact(s, rest_len, deadline)
     if mtype == SIGNAL:                 # systemd manda a cada conexión las de todas las unidades: no se interpretan
         if any(word in data for word in _heard["words"]):
-            _heard["any"] = True
+            _heard["last"] = object()
         return mtype, {}, b""
     r = _Reader(data, 12)
     fields = dict(r.read("a(yv)"))
@@ -687,7 +687,7 @@ _live_lock = threading.Lock()
 
 def _drop_live() -> None:
     s, _live["s"] = _live["s"], None
-    _heard["any"] = True               # lo que hubiera en camino por ella ya no llega
+    _heard["last"] = object()          # lo que hubiera en camino por ella ya no llega
     if s is not None:
         try:
             s.close()

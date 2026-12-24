@@ -55,15 +55,15 @@ class LooseProperties(_Fake):
                              (FakeSystemd.signal(sdbus.unit_path(GATE), "PropertiesChanged"), True),
                              (FakeSystemd.signal(sdbus.MANAGER[0], "UnitNew", "(so)", (GUARD, sdbus.unit_path(GUARD))), True),
                              (FakeSystemd.signal(sdbus.MANAGER[0], "Reloading"), True)):
-            sdbus.heard()
+            before = sdbus.heard()
             self.sd.first = [signal]
             self.assertEqual(self.ask((SERVICE, "MainPID")), [4242])
-            self.assertEqual((sdbus.heard(), sdbus.heard()), (want, False), signal)
+            self.assertEqual((sdbus.heard() is not before, sdbus.heard() is sdbus.heard()), (want, True), signal)
 
     def test_what_a_cut_connection_carried_may_have_been_ours(self):
-        sdbus.heard()
+        before = sdbus.heard()
         sdbus.forget_connection()
-        self.assertTrue(sdbus.heard())
+        self.assertIsNot(sdbus.heard(), before)
 
 
 class TheBeginRace(_Fake):
@@ -81,8 +81,8 @@ class _Units(unittest.TestCase):
         self.state = {u: {"ActiveState": "active", "MainPID": pid, "changed": 5} for u, pid in ((GUARD, 500), (GATE, 600))}
         self.read, self.units = 7, (GUARD, GATE)
         for p in (mock.patch.dict(selfprotect._unit_cache, {"on": True, "data": {}, "at": {}}),
-                  mock.patch.dict(selfprotect._unit_full, {"at": -1e18, "units": (), "marks": None}),
-                  mock.patch.dict(sdbus._heard, {"words": (), "any": False}),
+                  mock.patch.dict(selfprotect._unit_full, {"at": -1e18, "units": (), "marks": None, "heard": None}),
+                  mock.patch.dict(sdbus._heard, {"words": (), "last": None}),
                   mock.patch.object(selfprotect, "_followed_units", lambda: self.units),
                   mock.patch.object(selfprotect, "_read_unit_code", lambda unit, shown: [f"code {self.read}"]),
                   mock.patch.object(arxprog, "verify_pending", lambda: None),
@@ -141,7 +141,40 @@ class WhatIsAskedInRest(_Units):
     def test_a_signal_that_names_them_is_enough(self):
         self.turns(2)
         self.full.clear()
-        sdbus._heard["any"] = True
+        sdbus._heard["last"] = object()
+        self.turns(3)
+        self.assertEqual(len(self.full), 1)
+
+    def test_one_that_passes_while_it_is_read_is_not_lost(self):
+        self.turns(2)
+        self.full.clear()
+        sdbus._heard["last"] = object()
+
+        def between(units, props):
+            got = self.show_many(units, props)
+            sdbus._heard["last"] = object()
+            return got
+        with mock.patch.object(sdbus, "show_many", between):
+            self.turns()
+        self.turns(3)
+        self.assertEqual(len(self.full), 2)
+
+    def test_a_whole_read_that_did_not_come_out_is_asked_again(self):
+        for fails in (lambda units, props: None, mock.Mock(side_effect=sdbus.Error("no"))):
+            self.turns(2)
+            self.full.clear()
+            sdbus._heard["last"] = object()                    # solo lo dijo la señal: las marcas son las mismas
+            with mock.patch.object(sdbus, "show_many", fails):
+                try:
+                    self.turns()
+                except sdbus.Error:
+                    pass
+            self.turns(3)
+            self.assertEqual(len(self.full), 1)
+        sdbus._heard["last"] = object()
+        with mock.patch.object(selfprotect, "_read_unit_code", side_effect=OSError("no")), self.assertRaises(OSError):
+            self.turns()
+        self.full.clear()
         self.turns(3)
         self.assertEqual(len(self.full), 1)
 
@@ -224,29 +257,38 @@ class WhatTheGateReadsAgain(unittest.TestCase):
 
     def test_the_descendants_of_arx_only_if_somebody_was_born(self):
         k = selfprotect.Keeper({})
-        walks, last, now, mains, alive = [], ["77"], [100.0], {GUARD: 500, GATE: 600}, {500, 501, 600}
+        walks, last, now, mains, alive = [], [b"77"], [100.0], {GUARD: 500, GATE: 600}, {500: 1, 501: 1, 600: 1}
         with mock.patch.object(selfprotect, "arx_procs", lambda: walks.append(1) or {500: 1, 501: 4, 600: 2}), \
-                mock.patch.object(selfprotect, "_last_pid", lambda: last[0]), \
+                mock.patch.object(selfprotect, "_births", lambda: last[0]), \
                 mock.patch.object(selfprotect, "_main_pid", mains.get), \
-                mock.patch.object(selfprotect, "_stat", lambda p: (1, 1) if p in alive else None), \
+                mock.patch.object(selfprotect, "_stat", lambda p: (1, alive[p]) if p in alive else None), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: now[0]):
-            for change, n in ((lambda: None, 1), (lambda: None, 1), (lambda: last.__setitem__(0, "78"), 2),
+            for change, n in ((lambda: None, 1), (lambda: None, 1), (lambda: last.__setitem__(0, b"78"), 2),
                               (lambda: mains.update({GUARD: 900}), 3), (lambda: now.__setitem__(0, 111.0), 4),
                               (lambda: selfprotect._ambiguous.update({GATE: [1, 2]}), 5), (lambda: last.__setitem__(0, None), 6),
                               (lambda: None, 7)):
                 change()
                 self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 501: 4, 600: 2}, n))
             selfprotect._ambiguous.clear()
-            last[0] = "79"
+            last[0] = b"79"
             k._arx_procs()
-            alive.discard(501)                               # terminó: sin recorrer nada, ya no está
-            self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 600: 2}, 8))
+            for start in (None, 2):                          # terminó, y su pid es ahora de otro: sin recorrer nada, ya no está
+                alive.pop(501, None) if start is None else alive.update({501: start})
+                self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 600: 2}, 8))
+            alive[501] = 1
+            self.assertEqual(k._arx_procs(), {500: 1, 501: 4, 600: 2})
+            last[0] = b"80"
+            alive.pop(600)
+            self.assertEqual((k._arx_procs(), len(walks)), ({500: 1, 501: 4}, 9))                  # terminó mientras se miraba
 
-    def test_the_last_pid(self):
+    def test_who_has_been_born(self):
         with open(self.status, "w") as f:
-            f.write("0.10 0.05 0.01 2/345 6789\n")
-        self.assertEqual(selfprotect._last_pid(self.status), "6789")
-        self.assertIsNone(selfprotect._last_pid(self.status + "-no"))
+            f.write("cpu  1 2 3\ncpu0 1 2 3\nintr 99 0 0\nctxt 5\nbtime 1700000000\nprocesses 6789\nprocs_running 2\n")
+        self.assertEqual(selfprotect._births(self.status), b"6789")
+        with open(self.status, "w") as f:
+            f.write("cpu  1 2 3\n")
+        self.assertIsNone(selfprotect._births(self.status))
+        self.assertIsNone(selfprotect._births(self.status + "-no"))
 
     def test_a_tool_is_resolved_only_where_it_is(self):
         d = os.path.realpath(os.path.dirname(self.status))
