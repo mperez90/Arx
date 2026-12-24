@@ -373,7 +373,8 @@ class Compared(unittest.TestCase):
         for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here), mock.patch.dict(nft._tracking, ok_until=9e9),
                   mock.patch.object(tablestate, "check", check), mock.patch.object(tablewatch, "repair", lambda *a: None),
                   mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name,
-                                                                             "cgroup": "system.slice/arx.service" if pid == 7 else "user.slice"})):
+                                                                             "cgroup": "arx.slice/arx.service" if pid == 7 else "user.slice"}),
+                  mock.patch("arx.modules.selfprotect.systemd_unit_cgroup", lambda unit: f"/arx.slice/{unit}")):
             p.start()
             self.addCleanup(p.stop)
 
