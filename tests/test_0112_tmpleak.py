@@ -154,7 +154,7 @@ class _Exit(BaseException):
         self.code, self.seen = code, seen
 
 
-def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None, patches=(), after=None):
+def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None, patches=(), after=None, warm=True):
     """gate.run_service con dobles. Devuelve {"err", "calls", "released", "back", "out"}: la excepción con la que
     salió (o None), lo que llamó, cuándo soltó los grupos y cuándo volvió (monotónico) y lo que dijo."""
     r = {"calls": [], "released": None, "err": None, "out": io.StringIO()}
@@ -185,7 +185,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def sync(self, *a, **k):
             return None
 
-        lookup = sync
+        lookup = due = sync
 
     def nothing(*a, **k):
         return 0
@@ -202,6 +202,15 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
     def notify(m):
         calls.append(m)
 
+    def warm_up(g):
+        """La primera vuelta: hasta que el hilo de los repasos termina el primero (y el gate se da por listo)."""
+        if warm and not getattr(g, "warm", False):
+            g.warm = True
+            if g.rounds.thread.is_alive():
+                g.rounds.first.wait(5)
+            return
+        loop_once(g)
+
     ps = [mock.patch.object(gate, "_libc", lambda: None),
           mock.patch.object(gate, "_watch_stop", lambda g, exit_=None: True),   # el de verdad sale con os._exit
           mock.patch.object(gate, "_leave_if_final", lambda g: False),
@@ -215,7 +224,7 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
           mock.patch.object(gate.Gate, "brake_sync", nothing),
           mock.patch.object(gate.Gate, "brake_poll", nothing),
           mock.patch.object(gate.Gate, "bpf_poll", nothing),
-          mock.patch.object(gate.Gate, "loop_once", loop_once),
+          mock.patch.object(gate.Gate, "loop_once", warm_up),
           mock.patch.object(selfprotect, "Keeper", Keeper),
           mock.patch.object(selfprotect, "start_unit_cache", nothing),
           mock.patch.object(selfprotect, "lock_memory", nothing),
@@ -883,8 +892,8 @@ class TheReloadSaysWhatFailed(_Env):
     def test_a_failing_pass_is_not_said_as_the_config(self):
         r = self._run([mock.patch.object(gate.Gate, "mark_zones", side_effect=OSError(errno.EIO, "zones"))])
         self.assertNotIn("no pudo volver a leer su configuración", r["out"])
-        self.assertIsInstance(r["err"], OSError)
-        self.assertEqual(str(r["err"]), "[Errno 5] zones")
+        self.assertIsNone(r["err"])                     # y no para al gate: se cuenta, y se intenta en el siguiente
+        self.assertIn("gaterounds.Rounds._do", json.dumps(vitals.silenced_status(50)))
 
 
 sys.path.insert(0, HERE)

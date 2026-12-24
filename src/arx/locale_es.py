@@ -4446,6 +4446,34 @@ ES = {
         '  zonas raíz     {v}',
     'the gate watches at most {cap} directories of {tops} one by one and there are {seen}: account {who} has {n} of them':
         'el gate vigila como mucho {cap} directorios de {tops} uno a uno y hay {seen}: la cuenta {who} tiene {n}',
+    'the gate looks after the temporary folders and the files it watches, and a file system does not answer: {path}':
+        'el gate repasa las carpetas temporales y los ficheros que vigila, y un sistema de ficheros no contesta: {path}',
+    'the gate goes on deciding and looks at everything else; whoever serves that file system can make it wait, so look at what it is and whose (findmnt)':
+        'el gate sigue decidiendo y repasa todo lo demás; quien sirve ese sistema de ficheros puede hacerlo esperar: mira '
+        'qué es y de quién (findmnt)',
+    '⚠ gate: a file system does not answer ({path}); the gate goes on deciding and looks at the rest':
+        '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
+    'the file system does not answer':
+        'el sistema de ficheros no contesta',
+    'served by a program (FUSE) or over the network: the gate does not go in':
+        'la sirve un programa (FUSE) o la red: el gate no entra',
+    '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
+        '⚠ gate: {n} sistemas de ficheros no contestan; hasta que lo haga uno, el gate no repasa ninguna marca',
+    '⚠ gate: {n} file systems do not answer; until one does, the gate looks after the marks of the disks of this machine only':
+        '⚠ gate: {n} sistemas de ficheros no contestan; hasta que lo haga uno, el gate solo repasa las marcas de los '
+        'discos de esta máquina',
+    '  ⚠ marks        nobody looks after them: several file systems do not answer (findmnt)':
+        '  ⚠ marcas       no se repasan: varios sistemas de ficheros no contestan (findmnt)',
+    '  ⚠ marks        only those of the disks of this machine: several file systems do not answer (findmnt)':
+        '  ⚠ marcas       solo las de los discos de esta máquina: varios sistemas de ficheros no contestan (findmnt)',
+    '{n} file systems do not answer and the gate looks after no marks: it goes on deciding with those it had':
+        '{n} sistemas de ficheros no contestan y el gate no repasa ninguna marca: sigue decidiendo con las que tenía',
+    '{n} file systems do not answer: until one does, the gate looks after the marks of the disks of this machine only':
+        '{n} sistemas de ficheros no contestan: hasta que lo haga uno, el gate solo repasa las marcas de los discos de esta '
+        'máquina',
+    'what is new in the temporary folders, the decoys and the data disks is without its mark; look at what does not answer and whose it is (findmnt; arx gate status)':
+        'lo nuevo de las carpetas temporales, los cebos y los discos de datos está sin su marca; mira qué no contesta y de '
+        'quién es (findmnt; arx gate status)',
     'thousands of directories of one account in a temporary folder is a signal by itself; look at what account {who} keeps there and what runs from it (arx gate log)':
         'miles de directorios de una cuenta en una carpeta temporal ya son una señal; mira qué guarda ahí la cuenta {who} '
         'y qué se ejecuta desde ahí (arx gate log)',
@@ -6491,6 +6519,10 @@ ES = {
     ", after opening a bait file":
         ", después de abrir un fichero cebo",
     # rc8: cebos contra ransomware
+    "{exe} (pid {pid}) opened a bait file ({path}) and Arx could not see in time whether it was to write in it: stopped, as if it were":
+        "{exe} (pid {pid}) abrió un fichero cebo ({path}) y Arx no pudo ver a tiempo si era para escribir en él: parado, como si lo fuera",
+    "nothing legitimate writes into a hidden bait file Arx planted, and a process that does not let Arx see what it opened it for is not given the benefit of the doubt":
+        "nada legítimo escribe en un fichero cebo oculto que puso Arx, y a un proceso que no deja ver a Arx para qué lo abrió no se le concede la duda",
     "ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for writing ({path})":
         "ransomware parado antes de tocar un byte: {exe} (pid {pid}) intentó abrir para escribir un fichero cebo ({path})",
     "nothing legitimate writes into a hidden bait file Arx planted: this is what an encryptor walking your folders does, and it reached the bait first":

@@ -66,7 +66,7 @@ import weakref
 from arx import memo, runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import statsig, vitals
+from arx.modules import fusefence, statsig, vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
@@ -3066,7 +3066,7 @@ def seed_containers(lin: "Lineage", proc: str = "/proc") -> int:
         if pid <= 2 or n >= MARKS_MAX // 2:
             continue
         try:
-            st = os.stat(f"{proc}/{pid}/root")
+            st = fusefence.proc_stat(f"{proc}/{pid}/root")
         except OSError:
             continue
         if (st.st_ino, st.st_dev) == (host.st_ino, host.st_dev):
@@ -3761,7 +3761,7 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
     sin fichero: lo que se ejecuta ya existe como fichero)."""
     from arx.modules import exeid, procid
     try:
-        exe = os.path.realpath(f"{proc}/{pid}/exe")
+        exe = os.readlink(f"{proc}/{pid}/exe")
         fds = [f"{proc}/{pid}/fd/{n}" for n in os.listdir(f"{proc}/{pid}/fd") if n.isdigit()][:256]
     except OSError:
         return None
@@ -3777,7 +3777,7 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
         try:
             if not os.readlink(fd).startswith("/memfd:"):
                 continue
-            fst = os.stat(fd)
+            fst = fusefence.proc_stat(fd)
         except OSError:
             continue
         if ino is not None:
@@ -3793,7 +3793,7 @@ def self_clone_of(pid: int, proc: str = "/proc", ino: int | None = None,
     def digest(path):
         h = hashlib.sha256()
         try:
-            with open(path, "rb") as f:
+            with fusefence.proc_open(path) as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
         except OSError:
@@ -3876,7 +3876,7 @@ def running_engines(proc: str = "/proc") -> set[str]:
                 comm = f.read().strip()
             if comm not in want or comm in out:
                 continue
-            exe = os.path.realpath(f"{proc}/{pid}/exe")
+            exe = os.readlink(f"{proc}/{pid}/exe")
         except OSError:
             continue
         if procid.trusted_file(exe) is not None and not exeid.another(int(pid), exe, proc):
