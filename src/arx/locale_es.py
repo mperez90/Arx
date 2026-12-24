@@ -10942,6 +10942,8 @@ ES = {
         "el gate comprueba quién tiene el otro extremo de sus conexiones sin unix_diag ({how}): sigue funcionando, con menos certeza para los papeles que da systemd",
     "by naming its end":
         "poniendo nombre a su extremo",
+    "⚠ gate: sock_diag of unix sockets answered in this boot and does not any more (someone unloaded unix_diag): the gate checks who is at the other end of its connections in another way; look at who did it":
+        "⚠ gate: sock_diag de los sockets unix contestó en este arranque y ya no (alguien descargó unix_diag): el gate comprueba de otra forma quién está al otro lado de sus conexiones; mira quién lo hizo",
     "by the pidfd of the connection":
         "por el pidfd de la conexión",
     "load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it in modules-load.d)":

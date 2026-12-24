@@ -9272,6 +9272,7 @@ def _peer_pidfd(c: socket.socket, pid) -> int | None:
     da, pidfd_open del pid de SO_PEERCRED al aceptar. V1 (peerid): si lo da y falla (quien conectó ya no existe),
     ninguno: ese número es ya de otro. None si no se puede."""
     from arx.modules import peerid
+    peerid.track(c)                        # abierta: holds_by_name mira entre las conexiones abiertas del gate
     try:
         fd, _why = peerid.peer_pidfd(c, pid if isinstance(pid, int) else None)
     except Exception as _err:  # noqa: BLE001 - sin pidfd, sin papel
@@ -9320,6 +9321,11 @@ def _conn_verified(conn, pidfd, pid, cloexec: bool = False, unit_role: bool = Fa
         except peerid.Unverifiable as e:
             why, how = f"unverifiable: {e}", None
             if str(e) == "unix_diag":
+                if peerid._kernel.get("diag_seen") and not _peer_why.get("diag_gone_said"):
+                    _peer_why["diag_gone_said"] = True     # contestó en este arranque y ya no: nadie lo quita por casualidad
+                    print(tr("⚠ gate: sock_diag of unix sockets answered in this boot and does not any more (someone "
+                             "unloaded unix_diag): the gate checks who is at the other end of its connections in another "
+                             "way; look at who did it"), flush=True)
                 try:
                     why, how = peerid.holds_by_name(conn, pidfd, cloexec=cloexec), "name"
                 except peerid.Unverifiable as e2:
