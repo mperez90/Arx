@@ -94,7 +94,18 @@ def secret() -> bytes:
 
 
 def public_hex(sec: bytes | None = None) -> str:
+    """La pública del latido. 0.1.2 (gatesign): con la llave en el gate, la que él dice (aquí no se lee)."""
+    if sec is None:
+        from arx.modules import gatesign
+        if gatesign.held():
+            return gatesign.pubs()[gatesign.WITNESS]
     return ed25519.public_key(sec or secret()).hex()
+
+
+def _signing_key() -> bytes | None:
+    """La llave del latido para firmar aquí, o None si la tiene el gate (firma él: gatesign)."""
+    from arx.modules import gatesign
+    return None if gatesign.held() else secret()
 
 
 def agent_id(pub_hex: str) -> str:
@@ -170,6 +181,16 @@ def kd2_ready(cfg: dict | None = None) -> bool:
         return True
     st = _load().get("targets") or {}
     return all((st.get(t["url"]) or {}).get("kd2") is True for t in targets)
+
+
+def rekey_ready(cfg: dict | None = None) -> bool:
+    """0.1.2 (gatesign): ¿todos los testigos de este servidor saben seguir una llave del registro sustituida (caps
+    «rekey»)? Sin testigos, sí."""
+    targets = settings(cfg)["targets"]
+    if not targets:
+        return True
+    st = _load().get("targets") or {}
+    return all((st.get(t["url"]) or {}).get("rekey") is True for t in targets)
 
 
 def _caps(resp: dict) -> set:
@@ -329,10 +350,15 @@ def _gate_on() -> bool:
         return False
 
 
-def _sealed(beat: dict, sec: bytes) -> dict:
+def _sealed(beat: dict, sec: bytes | None) -> dict:
+    """El latido firmado: aquí con `sec`, o por el gate si la llave es suya (sec None). gatesign.Unavailable si el gate
+    no lo firma: entonces no sale nada (el testigo nota el silencio)."""
     pub = public_hex(sec)
     source = beat.get("source") or _SOURCE[0]
     beat = {**beat, "agent": agent_id(pub), "source": source, "hseq": _next_hseq(source)}
+    if sec is None:
+        from arx.modules import gatesign
+        return {"agent": beat["agent"], "sealed": gatesign.seal_beat(beat)}
     return {"agent": beat["agent"], "sealed": consensus.seal(beat, sec)}
 
 
@@ -456,6 +482,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
             extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
+        elif (ra := rekey_anchor(url, head)) is not None:
+            extra["anchor"] = ra
         elif extra.get("gap_ok") and lines:
             rs = _resync(path, lines, _target_state(url).get("wkep"))
             if rs:
@@ -479,7 +507,14 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         max_bytes = MAX_BATCH_BYTES
         batches += 1
         try:
-            resp = post(url, pin, "/v1/beat", _sealed(beat, sec), timeout=timeout)
+            sealed = _sealed(beat, sec)
+        except Exception as e:  # noqa: BLE001 - 0.1.2 (gatesign): sin firma del gate no sale el latido
+            _console_back(url, console)
+            return _update_target(url, last_error=tr("not signed by the gate ({why})",
+                                                    why=str(getattr(e, "why", None) or type(e).__name__))[:200],
+                                  last_try=time.time())
+        try:
+            resp = post(url, pin, "/v1/beat", sealed, timeout=timeout)
         except PinError as e:
             _console_back(url, console)
             return _update_target(url, last_error=str(e), last_try=time.time())
@@ -506,6 +541,9 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             if isinstance(resp.get("skel_next"), int):
                 values["skel_next"] = resp["skel_next"]
             values["kd2"] = "kd2" in _caps(resp)   # T3: lo que sabe derivar este testigo
+            values["rekey"] = "rekey" in _caps(resp)   # gatesign: y si sigue una llave sustituida
+            if isinstance(ack.get("rekey_ep"), int):
+                values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
             if lines:
@@ -546,6 +584,23 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],
                               last_try=now)
     return _update_target(url, shipped=int(_target_state(url).get("shipped") or 0) + sent_lines)
+
+
+def rekey_anchor(url: str, head: dict) -> dict | None:
+    """0.1.2 (gatesign): la llave del registro se sustituyó (log_rekey): la nueva va en el latido, por el canal fijado,
+    hasta que ese testigo diga que la tiene. None si no toca."""
+    if type(head.get("rekey_ep")) is not int or tst_rekey(url) >= head["rekey_ep"]:
+        return None
+    anc = logchain.anchor()
+    if anc.get("id") == head.get("id") and type(anc.get("ep")) is int and anc["ep"] >= head["rekey_ep"]:
+        return {**anc, "rekey": True}
+    return None
+
+
+def tst_rekey(url: str) -> int:
+    """La época de la última llave del registro que ese testigo dice tener (-1 si ninguna)."""
+    v = _target_state(url).get("wrekey")
+    return v if type(v) is int else -1
 
 
 def _resync(path, lines: list[str], wkep) -> dict | None:
@@ -638,7 +693,7 @@ def beat_once(cfg: dict | None = None, state: str = "running", why: str | None =
     s = settings(cfg)
     out = {}
     if s["targets"]:
-        sec = secret()
+        sec = _signing_key()
         for t in s["targets"]:
             try:
                 out[t["url"]] = _send(t, sec, state, why, timeout)
@@ -813,21 +868,39 @@ def pair_node_message(code: str, pub: str, chain_id, pk0) -> bytes:
 
 
 SKELETON_PAGE = 1000      # certificados por página del esqueleto (la primera, al emparejar; las demás, en los latidos)
-def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
+def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | None = None) -> dict:
     """Presenta este servidor a un testigo con el código de un solo uso que te dio `arx witness pair` allí. Le da la
-    llave pública del latido y el ancla del registro (la llave de ahora: con ella verifica todo lo que venga)."""
-    from arx.modules import response
+    llave pública del latido y el ancla del registro (la llave de ahora: con ella verifica todo lo que venga).
+    0.1.2 (gatesign): con las llaves en el gate, la prueba, la firma de la llave de red y el ancla las da el gate (con el
+    permiso de la cuenta de esta orden). `wkey`: la llave propia del testigo (la dice `arx witness pair` allí): con
+    ella firma lo que vio de una instalación anterior de este servidor."""
+    from arx.modules import gatesign, response
     pin = _norm_pin(pin)
     if len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
         return {"ok": False, "error": tr("the pin is the witness certificate sha256 (64 hex characters)")}
+    wkey = str(wkey or "").strip().lower() or None
+    if wkey is not None and (len(wkey) != 64 or any(c not in "0123456789abcdef" for c in wkey)):
+        return {"ok": False, "error": tr("the witness key is 64 hex characters (as printed by arx witness pair)")}
     url = url.rstrip("/")
-    if not logchain.head():
-        response.record({"kind": "witness_pair", "sev": "info", "detail": tr("pairing with a witness: {url}",
-                                                                              url=url)})
-    sec = secret()
-    pub = public_hex(sec)
+    held = gatesign.held()
+    got: dict = {}
+    if held:
+        try:
+            got = gatesign.ask("sign_pair", code=str(code).strip(), url=url, pin=pin,
+                               **({"wkey": wkey} if wkey else {}), timeout=15.0)
+        except gatesign.Unavailable as e:
+            return {"ok": False, "error": tr("the gate did not sign the pairing ({why})", why=e.why)}
+        pub, sec = str(got.get("pub") or ""), None
+        anchor = got.get("anchor") if isinstance(got.get("anchor"), dict) else {}
+    else:
+        if not logchain.head():
+            response.record({"kind": "witness_pair", "sev": "info", "detail": tr("pairing with a witness: {url}",
+                                                                                  url=url)})
+        sec = secret()
+        pub = public_hex(sec)
+        anchor = logchain.anchor()
     body = {"code": str(code).strip(), "pub": pub, "host": socket.gethostname()[:128], "version": __version__,
-            "anchor": logchain.anchor(), "interval": settings()["interval_s"], "boot_id": _boot_id()}
+            "anchor": anchor, "interval": settings()["interval_s"], "boot_id": _boot_id()}
     # 0.1.2 · lim-confianza (L3-2): la pública con la que empezó el sello público y los certificados de época: con
     # ellos el testigo comprueba que lo anterior a emparejarse es lo que se firmó entonces
     pub_anchor = logchain.public_anchor()
@@ -840,15 +913,20 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
         if certs:
             body["cert_last"] = certs[-1]
     # prueba de que tenemos la llave privada: con solo la pública de otro servidor no se suplanta su registro
-    body["proof"] = ed25519.sign(sec, pair_message(body["code"], pub)).hex()
-    try:   # revisión A6: y la llave de red del nodo (con ella el testigo pregunta al relevo por sus cadenas)
-        from arx import consensus
-        nsec = consensus.node_secret()
-        body["node"] = ed25519.public_key(nsec).hex()
-        body["node_sig"] = ed25519.sign(nsec, pair_node_message(body["code"], pub, (pub_anchor or {}).get("id"),
-                                                                (pub_anchor or {}).get("pk0"))).hex()
-    except Exception:  # noqa: BLE001 - sin llave de red, el testigo lo empareja sin esa comprobación
-        pass
+    if held:
+        body["proof"] = str(got.get("proof") or "")
+        if isinstance(got.get("node"), str) and isinstance(got.get("node_sig"), str):
+            body["node"], body["node_sig"] = got["node"], got["node_sig"]
+    else:
+        body["proof"] = ed25519.sign(sec, pair_message(body["code"], pub)).hex()
+        try:   # revisión A6: y la llave de red del nodo (con ella el testigo pregunta al relevo por sus cadenas)
+            from arx import consensus
+            nsec = consensus.node_secret()
+            body["node"] = ed25519.public_key(nsec).hex()
+            body["node_sig"] = ed25519.sign(nsec, pair_node_message(body["code"], pub, (pub_anchor or {}).get("id"),
+                                                                    (pub_anchor or {}).get("pk0"))).hex()
+        except Exception:  # noqa: BLE001 - sin llave de red, el testigo lo empareja sin esa comprobación
+            pass
     try:
         resp = post(url, pin, "/v1/pair", body)
     except (PinError, OSError, ValueError, http.client.HTTPException) as e:
@@ -861,6 +939,7 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
         targets = [t for t in w.get("targets") or [] if t.get("url") != url]
         targets.append({"url": url, "pin": pin, "name": str(name or resp.get("witness") or "")[:60],
                         "agent": agent_id(pub), "paired": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        **({"wkey": wkey} if wkey else {}),
                         **({"console": True} if resp.get("console") is True else {})})
         w["targets"] = targets
         config.save_config(cfg)
@@ -872,16 +951,35 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
         size, ino = 0, None
     knows_kd2 = "kd2" in _caps(resp)
     _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None,
-                   skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs), kd2=knows_kd2)
+                   skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs), kd2=knows_kd2,
+                   rekey="rekey" in _caps(resp), wrekey=a.get("ep"))
     response.record({"kind": "witness_paired", "sev": "info",
                      "detail": tr("an external witness now watches this server: {url}", url=url)})
     out = {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}
+    seen = _seen(resp, body["code"], pub, pin, wkey) if held else None
+    if seen is not None:
+        out["seen"] = seen
     if not knows_kd2 and logchain.kd2_in_use():
         # T3: un testigo anterior a 0.1.2 emparejado a una cadena que ya deriva en v2: no podría seguir su llave
         out["warning"] = tr("this witness runs an Arx older than 0.1.2: it cannot follow this server's log key and "
                             "would report every new line as forged. Update Arx on the witness first (witnesses "
                             "before servers); it follows the log from its next beat on")
     return out
+
+
+def _seen(resp: dict, code: str, pub: str, pin: str, wkey: str | None) -> dict | None:
+    """0.1.2 (gatesign): lo que el testigo vio de una instalación anterior de este servidor, firmado con su llave
+    propia, al gate (que lo comprueba él: la firma, el pin de este emparejamiento y nuestra pública). Devuelve lo que vio
+    y lo que el gate dice, o None si no dijo nada."""
+    st, sig = resp.get("seen"), resp.get("seen_sig")
+    if not (isinstance(st, dict) and isinstance(sig, str) and wkey):
+        return None
+    from arx.modules import gatesign
+    try:
+        r = gatesign.ask("sign_seen", pin=pin, sig=sig, statement=st, timeout=10.0)
+    except gatesign.Unavailable as e:
+        return {"seen": st.get("seen"), "verdict": None, "checked": False, "why": e.why}
+    return {"seen": st.get("seen"), "verdict": r.get("verdict"), "checked": True}
 
 
 def remove(which: str) -> bool:
@@ -896,7 +994,7 @@ def remove(which: str) -> bool:
             return False
         cfg.setdefault("witness", {})["targets"] = keep
         config.save_config(cfg)
-    sec = secret()
+    sec = _signing_key()
     for t in gone:
         try:
             post(t["url"], t["pin"], "/v1/beat", _sealed(build("stopped", "witness_removed"), sec),
@@ -915,4 +1013,11 @@ def status() -> dict:
     return {"targets": [{**t, **((st.get("targets") or {}).get(t["url"]) or {})} for t in s["targets"]],
             "deadman": {"url": bool(s["deadman_url"]), **(st.get("deadman") or {})},
             "interval_s": s["interval_s"], "pause": pause_info(), "chain": logchain.head(),
-            "public_key": public_hex() if _key_path().exists() else None}
+            "public_key": _public_or_none()}
+
+
+def _public_or_none() -> str | None:
+    try:
+        return public_hex() if _key_path().exists() else None
+    except Exception:  # noqa: BLE001 - el gate no contesta: sin la pública en el estado
+        return None

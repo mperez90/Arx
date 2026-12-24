@@ -260,7 +260,8 @@ def status(run=runcmd.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = APT_PK
             if erase:
                 problems.append(tr("the rpm database has an outdated Arx key ({n}): the service renews it",
                                    n=len(erase)))
-                fixes.append(tr("sudo systemctl restart arx  (or wait: it checks every 6 h)"))
+                from arx.modules import service
+                fixes.append(tr("{cmd}  (or wait: it checks every 6 h)", cmd=service.restart_order()))
     if problems:
         return "warn", "; ".join(problems), " · ".join(fixes)
     if not seen:
