@@ -159,9 +159,11 @@ class Placement(Base):
 class TheGateDecides(Base):
     def syscall(self, text):
         root = os.path.join(self.d, "proc")
-        os.makedirs(os.path.join(root, "77"), exist_ok=True)
-        with open(os.path.join(root, "77", "syscall"), "w") as f:
-            f.write(text)
+        task = os.path.join(root, "77", "task", "77")
+        os.makedirs(task, exist_ok=True)
+        for name, what in (("syscall", text), ("stack", "[<0>] fanotify_handle_event+0x1f0/0x3a0\n")):
+            with open(os.path.join(task, name), "w") as f:
+                f.write(what)
         return root
 
     def test_the_intent_of_the_open_in_progress(self):
@@ -201,11 +203,14 @@ class TheGateDecides(Base):
 
     def test_the_opener_not_yet_asleep_is_waited_for_a_few_milliseconds(self):
         # el gate puede leer el evento antes de que quien abre se duerma en la espera del permiso (otro núcleo)
-        seq = iter(["running", "running", "write"])
-        with mock.patch.object(gate, "_open_intent_once", lambda pid, root, machine: next(seq)):
-            self.assertEqual(gate.open_intent(77), "write")
-        with mock.patch.object(gate, "_open_intent_once", lambda pid, root, machine: "running"):
-            self.assertEqual(gate.open_intent(77, settle_s=0.001), "unknown")
+        from arx.modules import opener
+        root = self.syscall(f"257 0xffffff9c 0x7ffd1234 {hex(os.O_RDWR)} 0x0 0x0 0x0 0x7ffd 0x7f")
+        real, seen = opener.syscall, []
+        with mock.patch.object(opener, "syscall",
+                               lambda path: seen.append(path) or (opener.RUNNING if len(seen) < 3 else real(path))):
+            self.assertEqual(gate.open_intent(77, root, "x86_64", settle_s=30.0), "write")
+        with mock.patch.object(opener, "syscall", lambda path: opener.RUNNING):
+            self.assertEqual(gate.open_intent(77, root, "x86_64", settle_s=0.001), "unknown")
 
     def test_the_descriptor_it_got_says_the_intent_without_races(self):
         root = tempfile.mkdtemp()
@@ -213,7 +218,6 @@ class TheGateDecides(Base):
         target = os.path.join(root, "cebo.xlsx")
         with open(target, "wb") as f:
             f.write(b"PK")
-        st = os.stat(target)
         os.makedirs(os.path.join(root, "77", "fd"))
         os.makedirs(os.path.join(root, "77", "fdinfo"))
         os.symlink(target, os.path.join(root, "77", "fd", "5"))
@@ -222,12 +226,15 @@ class TheGateDecides(Base):
         def info(flags):
             with open(os.path.join(root, "77", "fdinfo", "5"), "w") as f:
                 f.write(f"pos:\t0\nflags:\t{flags:o}\nmnt_id:\t29\n")
-        info(0o100002)                                                   # O_RDWR | O_LARGEFILE
-        self.assertEqual(gate.fd_intent(77, (st.st_dev, st.st_ino), root), "write")
-        info(0o2100000)                                                  # O_RDONLY | O_CLOEXEC
-        self.assertEqual(gate.fd_intent(77, (st.st_dev, st.st_ino), root), "read")
-        self.assertEqual(gate.fd_intent(77, (st.st_dev, st.st_ino + 1), root), "unknown")
-        self.assertEqual(gate.fd_intent(77, None, root), "unknown")
+        what = (target, "29", None)
+        with mock.patch.object(gate, "stopped_state", lambda pid, root, wait_s=0: True):
+            info(0o100002)                                               # O_RDWR | O_LARGEFILE
+            self.assertEqual(gate.fd_intent(77, what, {}, root), "write")
+            info(0o2100000)                                              # O_RDONLY | O_CLOEXEC
+            self.assertEqual(gate.fd_intent(77, what, {}, root), "read")
+            self.assertEqual(gate.fd_intent(77, what, {"5": "read"}, root), "unknown")     # ya lo tenía
+            self.assertEqual(gate.fd_intent(77, (target, "30", None), {}, root), "unknown")
+            self.assertEqual(gate.fd_intent(77, None, {}, root), "unknown")
 
     def test_stopped_means_every_thread_stopped(self):
         root = tempfile.mkdtemp()
@@ -257,7 +264,8 @@ class TheGateDecides(Base):
         g = self.gate()
         common = (mock.patch.object(gate, "open_intent", lambda pid: "unknown"),
                   mock.patch.object(gate.os, "kill", lambda pid, sig: self.kills.append((pid, sig))),
-                  mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=2, st_nlink=1, st_mode=0o100644, st_uid=0)),
+                  mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=2, st_nlink=1, st_mode=0o100644, st_uid=0,
+                                                                            st_size=9)),
                   mock.patch.object(gate, "stopped_state", lambda pid: True),
                   mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!x.docx"),
                   mock.patch.object(gate, "who", lambda pid: {"kind": "session", "cgroup": "user.slice/u.slice"}),
@@ -268,7 +276,7 @@ class TheGateDecides(Base):
         for p in common:
             p.start()
         try:
-            with mock.patch.object(gate, "fd_intent", lambda pid, ident: "write"):
+            with mock.patch.object(gate, "fd_intent", lambda pid, what, before: "write"):
                 g.handle_canary(NO_FD, 4242)
             self.assertEqual(self.answers, [True])                       # se permitió, pero está parado
             self.assertEqual(self.kills, [(4242, gate.signal.SIGSTOP)])  # y sigue parado: no escribió nada
@@ -276,7 +284,7 @@ class TheGateDecides(Base):
                              ("write", True, "fdinfo"))
             self.answers.clear()
             self.kills.clear()
-            with mock.patch.object(gate, "fd_intent", lambda pid, ident: "read"):
+            with mock.patch.object(gate, "fd_intent", lambda pid, what, before: "read"):
                 g.handle_canary(NO_FD, 5151)
             self.assertEqual(self.answers, [True])
             self.assertEqual(self.kills, [(5151, gate.signal.SIGSTOP), (5151, gate.signal.SIGCONT)])

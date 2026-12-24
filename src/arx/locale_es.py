@@ -6030,6 +6030,10 @@ ES = {
     ", after opening a bait file":
         ", después de abrir un fichero cebo",
     # rc8: cebos contra ransomware
+    "{exe} (pid {pid}) opened a bait file ({path}) and Arx could not see in time whether it was to write in it: stopped, as if it were":
+        "{exe} (pid {pid}) abrió un fichero cebo ({path}) y Arx no pudo ver a tiempo si era para escribir en él: parado, como si lo fuera",
+    "nothing legitimate writes into a hidden bait file Arx planted, and a process that does not let Arx see what it opened it for is not given the benefit of the doubt":
+        "nada legítimo escribe en un fichero cebo oculto que puso Arx, y a un proceso que no deja ver a Arx para qué lo abrió no se le concede la duda",
     "ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for writing ({path})":
         "ransomware parado antes de tocar un byte: {exe} (pid {pid}) intentó abrir para escribir un fichero cebo ({path})",
     "nothing legitimate writes into a hidden bait file Arx planted: this is what an encryptor walking your folders does, and it reached the bait first":

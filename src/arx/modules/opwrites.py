@@ -37,6 +37,8 @@ import stat as statmod
 import threading
 import time
 
+from arx.modules import opener
+
 KEEP_S = 900 + 60       # lo confirmado cuenta lo que dura «recién escrito» (execwatch.FRESH_SCRIPT_S) y un margen
 AUTHORED_MAX = 256       # cada inodo confirmado lleva su marca (un descriptor en el gate) mientras cuenta
 PENDING_MAX = 256
@@ -163,105 +165,27 @@ _OPEN_CALLS = {
     "aarch64": {56: ("open", 0, 1, 2)},
     "riscv64": {56: ("open", 0, 1, 2)},
 }
-AT_FDCWD_U32 = 0xFFFFFF9C
 
 
 def _calls() -> dict:
     return _OPEN_CALLS.get(os.uname().machine, {})
 
 
-RUNNING = "running"
-SETTLE_S = 0.004        # = gate.INTENT_SETTLE_S: quien abre aún no duerme en la espera del permiso (otro núcleo)
+SETTLE_S = 0.004        # = opener.SETTLE_S: quien abre aún no duerme en la espera del permiso (otro núcleo)
 
 
-def _syscall(path: str):
-    """[nr, a0…a5] de la llamada en la que duerme el hilo; RUNNING si no duerme en una (aún, o ya no); None si no se
-    puede leer."""
-    try:
-        with open(path, "rb") as f:
-            parts = f.read(512).split()
-    except OSError:
-        return None
-    if len(parts) < 7:
-        return RUNNING
-    try:
-        return [int(parts[0])] + [int(p, 16) for p in parts[1:7]]
-    except ValueError:
-        return None
-
-
-def _mem_string(pid: int, tid: int, addr: int, proc: str) -> str | None:
-    try:
-        fd = os.open(f"{proc}/{pid}/task/{tid}/mem", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        return None
-    try:
-        data = os.pread(fd, 4096, addr)
-    except (OSError, OverflowError, ValueError):
-        return None
-    finally:
-        os.close(fd)
-    end = data.find(b"\0")
-    if end <= 0:
-        return None
-    return os.fsdecode(data[:end])
-
-
-def _resolves_to(pid: int, dirfd: int | None, name: str, key: tuple[int, int], proc: str) -> bool:
-    d32 = None if dirfd is None else dirfd & 0xFFFFFFFF   # el kernel lee el dirfd como int
-    if name.startswith("/"):
-        target = f"{proc}/{pid}/root{name}"
-    elif d32 is None or d32 == AT_FDCWD_U32:
-        target = f"{proc}/{pid}/cwd/{name}"
-    elif d32 < 1 << 31:
-        target = f"{proc}/{pid}/fd/{d32}/{name}"
-    else:
-        return False
-    try:
-        st = os.stat(target)
-    except (OSError, ValueError):
-        return False
-    return (st.st_dev, st.st_ino) == key
-
-
-def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict | None = None,
-              settle_s: float = SETTLE_S) -> str | None:
-    """mode_of de la apertura que el proceso, retenido, está pidiendo sobre ese inodo; None si no se puede saber con
-    exactitud (ningún hilo, o más de uno, abriendo ese
-    mismo inodo, o una llamada que no nombra una ruta)."""
+def open_mode(pid: int, proc: str = "/proc", calls: dict | None = None, settle_s: float = SETTLE_S) -> str | None:
+    """mode_of de la apertura que el proceso, retenido, está pidiendo, por la llamada del hilo que espera al gate
+    (opener.waiting); None si no se puede saber con exactitud (varios hilos que esperan y piden cosas distintas, o una
+    llamada que no dice sus flags)."""
     calls = _calls() if calls is None else calls
-    if not calls:
-        return None
-    deadline = time.monotonic() + settle_s
-    while True:
-        modes, running = _open_modes(pid, key, proc, calls)
-        if modes or not running or time.monotonic() >= deadline:
-            return modes[0] if modes is not None and len(modes) == 1 else None
-        time.sleep(0.0002)
-
-
-def _open_modes(pid: int, key: tuple[int, int], proc: str, calls: dict) -> tuple[list[str] | None, bool]:
-    """(los modos de los hilos que abren ese inodo, ¿algún hilo aún no duerme en su llamada?)."""
-    try:
-        tids = os.listdir(f"{proc}/{pid}/task")
-    except OSError:
-        return None, False
-    if len(tids) > 64:
-        return None, False
-    modes, running = [], False
-    for tid in tids:
-        sc = _syscall(f"{proc}/{pid}/task/{tid}/syscall")
-        if sc is RUNNING:
-            running = True
-            continue
-        if sc is None or sc[0] not in calls:
-            continue
-        kind, dir_i, path_i, flags_i = calls[sc[0]]
-        name = _mem_string(pid, int(tid), sc[1 + path_i], proc)
-        if not name or not _resolves_to(pid, sc[1 + dir_i] if dir_i is not None else None, name, key, proc):
-            continue
-        modes.append(mode_of(kind, sc[1 + flags_i] if flags_i is not None else 0))
-    return modes, running
+    modes = set()
+    for call in opener.waiting(pid, proc, settle_s) or ():
+        if call[0] not in calls:
+            return None
+        kind, _dir_i, _path_i, flags_i = calls[call[0]]
+        modes.add(mode_of(kind, call[1 + flags_i] if flags_i is not None else 0))
+    return modes.pop() if len(modes) == 1 else None
 
 
 def mode_of(kind: str, flags: int) -> str:
@@ -295,7 +219,7 @@ def plainly_reading(pid: int, proc: str = "/proc", calls: dict | None = None) ->
     """El hilo principal está en una apertura solo para leer: no queda nada pendiente (lo que solo puede evitar que algo
     cuente, nunca hacer que cuente), sin leer más."""
     calls = _calls() if calls is None else calls
-    sc = _syscall(f"{proc}/{pid}/syscall")
+    sc = opener.syscall(f"{proc}/{pid}/syscall")
     if not isinstance(sc, list) or sc[0] not in calls:
         return False
     kind, _dir_i, _path_i, flags_i = calls[sc[0]]
@@ -504,7 +428,7 @@ class Tracker:
         try:
             again = audit_ids(pid, proc)
             if time.monotonic() - t0 <= OPEN_BUDGET_S:
-                mode = open_mode(pid, key, proc)
+                mode = open_mode(pid, proc)
         finally:
             alive = _still_there(pidfd)
         win = self._window_of(ident, now)

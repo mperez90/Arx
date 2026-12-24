@@ -1439,7 +1439,10 @@ class Gate:
 
         Si la intención no se puede leer de la llamada en curso, parar y mirar: SIGSTOP, se permite la apertura (el
         proceso se para al volver de ella, antes de su siguiente instrucción) y se mira el modo del descriptor que
-        obtuvo. Para escribir: sigue parado sin haber escrito un byte. Para leer: SIGCONT. Cualquier error, permite."""
+        obtuvo. Para escribir: sigue parado sin haber escrito un byte. Para leer: SIGCONT. Si tampoco así se sabe, como si
+        fuera para escribir: sigue parado, y el aviso lo dice. Un hilo del núcleo (el servidor NFS o SMB del núcleo) no se
+        puede parar: se permite. Un error de Arx, también."""
+        from arx.modules import opener
         self.pending_since = time.monotonic()
         intent, stopped, rec, responded, how = "unknown", False, None, False, "syscall"
         try:
@@ -1452,16 +1455,17 @@ class Gate:
                 intent = open_intent(pid)
                 if intent == "write":
                     stopped = self._halt(pid)
-                elif intent == "unknown" and self._halt(pid):
-                    how = "fdinfo"
-                    try:
-                        st = os.fstat(efd)
-                        ident = (st.st_dev, st.st_ino)
-                    except OSError:
-                        ident = None
+                elif intent == "unknown" and not _kernel_thread(pid) and self._halt(pid):
+                    how, born = "fdinfo", _start_of(pid)
+                    what, size = opener.place(efd), _size(efd)
+                    before = opener.on_file(pid, what)
                     self._respond(efd, True)
                     responded = True
-                    intent = fd_intent(pid, ident) if stopped_state(pid) else "unknown"
+                    intent = fd_intent(pid, what, before)
+                    if intent == "read" and _size(efd) < size:   # abierto para leer, y vaciado al abrirlo
+                        intent = "write"
+                    if intent == "unknown" and born is not None and _start_of(pid) == born:
+                        intent, how = "write", "unsure"
                     if intent == "write":
                         stopped = True
                     else:
@@ -4123,47 +4127,46 @@ def _start_of(pid: int, proc_root: str = "/proc") -> int | None:
         return None
 
 
+_PF_KTHREAD = 0x00200000
+
+
+def _kernel_thread(pid: int) -> bool:
+    """¿Es un hilo del núcleo? (el bit de /proc/<pid>/stat, que ningún programa se pone)"""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="ascii", errors="replace", newline="\n") as f:
+            return bool(int(f.read().rsplit(")", 1)[1].split()[6]) & _PF_KTHREAD)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _size(fd: int) -> int:
+    try:
+        return os.fstat(fd).st_size
+    except OSError:
+        return 0
+
+
 INTENT_SETTLE_S = 0.004    # lo que se espera a que quien abre se duerma en la espera del permiso (microsegundos)
 
 
 def open_intent(pid: int, proc_root: str = "/proc", machine: str | None = None,
                 settle_s: float = INTENT_SETTLE_S) -> str:
-    """«write», «read» o «unknown»: lo que pide la apertura que el proceso tiene en curso.
-
-    El kernel solo enseña la llamada de un proceso dormido. Quien abre un cebo espera nuestra respuesta, pero el gate
-    puede leer el evento antes de que se haya dormido (otro núcleo), o mientras un despertar de la cola de permisos lo
-    tiene en marcha un instante: «running». Se reintenta unos milisegundos; él no sigue hasta que respondamos."""
-    deadline = time.monotonic() + settle_s
-    while True:
-        intent = _open_intent_once(pid, proc_root, machine)
-        if intent != "running" or time.monotonic() >= deadline:
-            return "unknown" if intent == "running" else intent
-        time.sleep(0.0002)
+    """«write», «read» o «unknown»: lo que pide la apertura que el proceso tiene en curso, por la llamada del hilo que
+    espera al gate (opener.waiting): lo que haga otro hilo suyo no cuenta. Si esperan varios, solo si piden lo mismo."""
+    from arx.modules import opener
+    calls = opener.waiting(pid, proc_root, settle_s)
+    asked = {_call_intent(c, machine) for c in calls or ()}
+    return asked.pop() if len(asked) == 1 else "unknown"
 
 
-def _open_intent_once(pid: int, proc_root: str, machine: str | None) -> str:
+def _call_intent(call: list, machine: str | None = None) -> str:
     table = _OPEN_SYSCALLS.get(machine or os.uname().machine, {})
-    try:
-        with open(f"{proc_root}/{pid}/syscall", encoding="ascii", errors="replace", newline="\n") as f:
-            parts = f.read().split()
-    except OSError:
+    if call[0] not in table:
         return "unknown"
-    if not parts or not parts[0].lstrip("-").isdigit():
-        return "running"   # todavía no duerme en la llamada (o ya salió)
-    nr = int(parts[0])
-    if nr not in table:
-        return "unknown"
-    idx = table[nr]
+    idx = table[call[0]]
     if idx is None:        # creat(): siempre escribe
         return "write"
-    try:
-        flags = int(parts[1 + idx], 16)
-    except (IndexError, ValueError):
-        return "unknown"
-    return "write" if flags & _WRITE_FLAGS else "read"
-
-
-_ACCMODE = 0o3
+    return "write" if call[1 + idx] & _WRITE_FLAGS else "read"
 
 
 def stopped_state(pid: int, proc_root: str = "/proc", wait_s: float = 0.1) -> bool:
@@ -4189,34 +4192,11 @@ def stopped_state(pid: int, proc_root: str = "/proc", wait_s: float = 0.1) -> bo
         time.sleep(0.0005)
 
 
-def fd_intent(pid: int, ident: tuple[int, int] | None, proc_root: str = "/proc") -> str:
-    """«write», «read» o «unknown» por los descriptores que el proceso (ya parado) tiene abiertos sobre ese inodo: el
-    modo de acceso de /proc/<pid>/fdinfo/<n> es el de la apertura, sin carreras."""
-    if ident is None:
-        return "unknown"
-    try:
-        fds = os.listdir(f"{proc_root}/{pid}/fd")
-    except OSError:
-        return "unknown"
-    found = None
-    for n in fds:
-        try:
-            st = os.stat(f"{proc_root}/{pid}/fd/{n}")
-        except OSError:
-            continue
-        if (st.st_dev, st.st_ino) != ident:
-            continue
-        try:
-            with open(f"{proc_root}/{pid}/fdinfo/{n}", encoding="ascii", errors="replace", newline="\n") as f:
-                flags = next((int(line.split()[1], 8) for line in f if line.startswith("flags:")), None)
-        except (OSError, ValueError, IndexError):
-            continue
-        if flags is None:
-            continue
-        if flags & _ACCMODE in (os.O_WRONLY, os.O_RDWR) or flags & (os.O_TRUNC | getattr(os, "O_APPEND", 0)):
-            return "write"
-        found = "read"
-    return found or "unknown"
+def fd_intent(pid: int, what: tuple | None, before: dict | None, proc_root: str = "/proc") -> str:
+    """«write», «read» o «unknown» por el descriptor que el proceso (ya parado, o parándose) acaba de obtener sobre ese
+    fichero (opener.got): su modo es el de la apertura, sin carreras y sin seguir ninguno de sus descriptores."""
+    from arx.modules import opener
+    return opener.got(pid, what, before, lambda p: stopped_state(p, proc_root, wait_s=0), proc_root)
 
 
 def findings(events: list[dict] | None = None) -> list[dict]:
@@ -4423,7 +4403,8 @@ def _bait_finding(e: dict) -> dict | None:
                 "target": {"path": e.get("path"), "uid": (e.get("who") or {}).get("uid")}}
     if isinstance(pid, int):
         ransomware.bait(pid, path=str(e.get("path") or "") or None)
-    if e.get("intent") == "destroy" and isinstance(pid, int) and e.get("stopped") and _release_if_known(e):
+    if (e.get("intent") == "destroy" or e.get("how") == "unsure") and isinstance(pid, int) and e.get("stopped") and \
+            _release_if_known(e):
         return None
     if e.get("intent") not in ("write", "encrypt", "destroy"):
         return None
@@ -4442,6 +4423,11 @@ def _bait_finding(e: dict) -> dict | None:
                     path=printable(str(e.get("path") or "?")))
         why = tr("a process that opened a hidden bait file Arx planted and then wrote something encrypted in that same "
                  "folder is an encryptor that reads each file and writes its encrypted copy")
+    elif e.get("how") == "unsure":
+        detail = tr("{exe} (pid {pid}) opened a bait file ({path}) and Arx could not see in time whether it was to write in "
+                    "it: stopped, as if it were", exe=printable(exe), pid=pid, path=printable(str(e.get("path") or "?")))
+        why = tr("nothing legitimate writes into a hidden bait file Arx planted, and a process that does not let Arx see "
+                 "what it opened it for is not given the benefit of the doubt")
     else:
         detail = tr("ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for "
                     "writing ({path})", exe=printable(exe), pid=pid, path=printable(str(e.get("path") or "?")))

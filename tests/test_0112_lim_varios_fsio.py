@@ -222,6 +222,18 @@ class SafeOpenTests(unittest.TestCase):
         finally:
             os.close(pfd)
 
+    def test_is_it_one_of_these_files(self):
+        ok, payload = os.path.join(self.tmp, "ok"), os.path.join(self.fuse, "d", "payload")
+        ids = {(st.st_dev, st.st_ino) for st in map(os.stat, (ok, payload))}
+        self.assertTrue(fusefence.is_one_of(ok, ids))
+        self.assertFalse(fusefence.is_one_of(self.tmp, ids))
+        self.assertFalse(fusefence.is_one_of(payload, ids))
+        for path, want in ((ok, True), (payload, False)):
+            pfd = os.open(path, os.O_PATH)
+            self.addCleanup(os.close, pfd)
+            for who in ("self", os.getpid()):
+                self.assertIs(fusefence.is_one_of(f"/proc/{who}/fd/{pfd}", ids), want, path)
+
     def test_symlink_loop_and_no_follow(self):
         a, b = os.path.join(self.tmp, "la"), os.path.join(self.tmp, "lb")
         os.symlink(b, a)

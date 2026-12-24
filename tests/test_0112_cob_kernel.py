@@ -988,6 +988,12 @@ class KernelPrograms(unittest.TestCase):
         self.assertTrue(kguard.package_transaction(12, proc=p.root, paths=paths))
         self.assertTrue(kguard.package_transaction(14, proc=p.root, paths=paths))
         self.assertFalse(kguard.package_transaction(21, proc=p.root, paths=paths))
+        # lo que corre cada uno, y su script, se miran por el camino que no espera a nadie
+        from arx.modules import fusefence
+        with mock.patch.object(fusefence, "is_one_of", return_value=False) as asked:
+            self.assertFalse(kguard.package_transaction(14, proc=p.root, paths=paths))
+        self.assertEqual([c.args[0] for c in asked.call_args_list],
+                         [f"{p.root}/14/exe", f"{p.root}/13/exe", mgr["unattended-upgrade"]])
         # S-N3: un padre llamado dpkg que no es el dpkg del sistema (cp /bin/sh /tmp/x/dpkg), o el script detrás de -c
         fake = os.path.join(tempfile.mkdtemp(dir=p.root), "dpkg")
         open(fake, "w").close()

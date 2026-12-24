@@ -527,6 +527,30 @@ def safe_stat(path: str, follow: bool = True) -> os.stat_result | None:
         os.close(fd)
 
 
+def is_one_of(path: str, ids) -> bool:
+    """¿Es `path` (también un enlace mágico de /proc) uno de esos ficheros, {(dispositivo, inodo)}? Sin esperar a quien sirve
+    un sistema de ficheros: el que no es de fiar no se pregunta, y uno en red (o cualquier FUSE), solo si alguno de esos
+    ficheros está en él."""
+    o_path = getattr(os, "O_PATH", 0)
+    if not o_path:
+        st = safe_stat(path)
+        return st is not None and (st.st_dev, st.st_ino) in ids
+    fd = safe_open(path, o_path)
+    if fd is None:
+        return False
+    try:
+        magic = _magic(path)
+        m = mount_of_fd(fd, int(magic.group(1)) if magic and magic.group(1).isdigit() else None)
+        if markable(m) and m["dev"] not in {d for d, _ in ids}:
+            return False
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino) in ids
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def conf_allows_other(paths=FUSE_CONF) -> str | None:
     """La ruta de la configuración de FUSE que activa `user_allow_other`, o None."""
     for p in paths:
