@@ -8081,6 +8081,10 @@ ES = {
         '{unit} lleva lo que Arx no puso: {what}',
     "a drop-in or an Exec*= line in Arx's own unit changes how systemd runs Arx, and Arx did not put it there. If it was not you, remove it and run  sudo systemctl daemon-reload":
         'un drop-in o una línea Exec*= en la propia unidad de Arx cambia cómo la ejecuta systemd, y no lo puso Arx. Si no fuiste tú, quítalo y ejecuta  sudo systemctl daemon-reload',
+    "settings for every service or slice of this server also take permissions away from Arx ({units}): {what}":
+        "ajustes para todos los servicios o slices de este servidor también le quitan permisos a Arx ({units}): {what}",
+    "without those permissions Arx may not see or stop part of what it watches: give those settings to the services they are for, each in its own drop-in":
+        "sin esos permisos Arx puede no ver o no parar parte de lo que vigila: pon esos ajustes a los servicios para los que son, cada uno en su propio drop-in",
     "{a} vouched for Arx's gate after its restart with other accounts, and Arx's guardian did not know that account from before the restart: refused":
         '{a} respondió del gate de Arx tras su reinicio con otras cuentas, y el guardián de Arx no conocía esa cuenta de antes del reinicio: rechazado',
     "only an account the guardian saw in the gate before the restart, with the same key or security key, can vouch "

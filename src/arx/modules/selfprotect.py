@@ -214,6 +214,7 @@ SOCK = "/run/arx/gate.sock"
 # la reserva de kubelet, congelarlo) no llega a Arx. LEGACY_CGROUP: donde corre una unidad instalada antes, hasta que
 # vuelve a arrancar (systemd la pone entonces en el slice nuevo)
 ARX_SLICE = vitals.ARX_SLICE
+ROOT_SLICE = "-.slice"
 CGROUP = f"/sys/fs/cgroup/{ARX_SLICE}"
 LEGACY_CGROUP = f"/sys/fs/cgroup/{vitals.LEGACY_SLICE}"
 CGROUP_ROOT = "/sys/fs/cgroup"
@@ -1403,6 +1404,27 @@ def _systemd_main(unit: str) -> int | None:
     except ValueError:
         return None
     return pid if pid > 0 else None
+
+
+def _started_as_relay(pid: int, argv: list[str] | None) -> bool:
+    """¿Es ese proceso el que systemd lanzó para el relevo de una actualización, y con esa orden? La orden y el proceso
+    los dice systemd (ExecStart); la de /proc/<pid>/cmdline, que la puede escribir el propio proceso, tiene que ser la
+    misma. Tras un daemon-reload systemd ya no dice el proceso (pid=0): vale si nació al arrancar su unidad."""
+    v = str(_systemd_show(RELAY_UNIT, ("ExecStart",)).get("ExecStart") or "")
+    cmds, pids = re.findall(r"argv\[\]=([^;]*)", v), re.findall(r"; pid=(\d+)", v)
+    return arxprog.is_relay(argv) and len(cmds) == 1 and \
+        arxprog.command_of(cmds[0].split()) == arxprog.program_of(argv) and \
+        (pids == [str(pid)] or pids == ["0"] and _born_with(RELAY_UNIT, pid))
+
+
+def _born_with(unit: str, pid: int) -> bool:
+    """¿Nació ese proceso cuando systemd arrancó la unidad (la salida de «inactive», que apunta justo después de lanzarlo)?
+    Hasta LAUNCH_MAX_S antes, y no después; el comienzo de /proc cuenta la suspensión y la hora de systemd no."""
+    st, began = _stat(pid), _unit_times(unit)[0]
+    if not st or began is None:
+        return False
+    tick = 1.0 / _clk_tck()
+    return -LAUNCH_MAX_S <= st[1] * tick - began <= _suspended() + tick
 
 
 def _unit_times(unit: str) -> tuple[float | None, float | None, str]:
@@ -10189,7 +10211,7 @@ def _relay_main() -> int | None:
     """El proceso principal del relevo según systemd, si corre el programa de Arx con «relay»."""
     pid = _systemd_main(RELAY_UNIT)
     argv = _arx_argv(pid) if pid else None
-    return pid if argv and arxprog.is_relay(argv) and arxprog.why_not(pid) is None else None
+    return pid if argv and _started_as_relay(pid, argv) and arxprog.why_not(pid) is None else None
 
 
 def gate_absent() -> bool:
@@ -14833,7 +14855,7 @@ def _start_relay(relay: dict) -> str | None:
     pid = _systemd_main(gaterelay.UNIT)
     st = _stat(pid) if pid else None
     argv = _arx_argv(pid) if pid else None
-    if not pid or not st or not argv or not arxprog.is_relay(argv) or arxprog.why_not(pid) is not None \
+    if not pid or not st or not argv or not _started_as_relay(pid, argv) or arxprog.why_not(pid) is not None \
             or _proc_cgroup(pid) != _unit_cgroup(gaterelay.UNIT):
         _stop_relay()
         return "unverified"
@@ -15072,7 +15094,7 @@ def relay_sender(pid, path: str) -> bool:
         _unit_wake.set()          # en el gate, la caché de unidades lo mira ya (el relevo vuelve a preguntar enseguida)
         return False
     argv = _arx_argv(pid)
-    if not argv or not arxprog.is_relay(argv):
+    if not argv or not _started_as_relay(pid, argv):
         return False
     why = arxprog.why_not(pid, defer=_unit_cache["on"])
     if why is not None:
@@ -15495,7 +15517,10 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         extra += self_identity_findings()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
-        pass
+    try:     # lo que se pone a todos los servicios y también le quita permisos a Arx
+        extra += unit_cuts() if _in_guard_unit() else []
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin", _err)
     wait = _window_unknown(st)   # una vez por barrido: si el gate vivo calla, se le espera como mucho dos
     try:     # las unidades de Arx, como Arx las declara: sin drop-ins ajenos, habilitadas y sin máscara
         extra += keep_units(cfg_at_start, st, wait=wait)
@@ -15551,6 +15576,25 @@ def foreign_dropins(unit: str, accepted: dict | None = None) -> list[str]:
         found.update(os.path.join(d, n) for n in names if n.endswith(".conf"))
     return sorted(p for p in found if p not in (own, mine) and p.endswith(".conf")
                   and os.path.basename(os.path.dirname(p)).startswith("arx"))
+
+
+def unit_cuts() -> list[dict]:
+    """Los ajustes para todos los servicios o todos los slices (service.d, slice.d, el slice raíz) que también le quitan a
+    Arx permisos o vistas que usa: no cambian qué código corre, pero con ellos puede no ver o no poder parar algo."""
+    cuts: dict[str, list[str]] = {}
+    for unit in (*_identity_units(), ARX_SLICE, ROOT_SLICE):
+        for what in unitcheck.takes_away([p for p in str(_systemd_show(unit, ("DropInPaths",)).get("DropInPaths") or "")
+                                          .split() if p.startswith("/")]):
+            cuts.setdefault(what, []).append(unit)
+    if not cuts:
+        return []
+    units = sorted({u for us in cuts.values() for u in us})
+    return [{"sev": "high", "kind": "self_tamper",
+             "detail": tr("settings for every service or slice of this server also take permissions away from Arx "
+                          "({units}): {what}", units=", ".join(units), what="; ".join(sorted(cuts))[:400]),
+             "why": tr("without those permissions Arx may not see or stop part of what it watches: give those settings to "
+                       "the services they are for, each in its own drop-in"),
+             "fp_key": f"self_tamper|unit_cuts|{hashlib.sha256(chr(10).join(sorted(cuts)).encode()).hexdigest()[:12]}"}]
 
 
 def _arx_unit_files() -> list[str]:
