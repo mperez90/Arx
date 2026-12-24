@@ -706,17 +706,6 @@ class TheWholeActor(Base):
         self.host.add(os.getpid(), 1001, 1001, "user.slice/user-1001.slice/session-4.scope")
         self.assertIsNotNone(r.why_not_whole(a, {}))                                           # Arx corre ahí
 
-    def test_the_sessions_of_an_account_and_what_hangs_from_them(self):
-        top = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, top, True)
-        for d, pid in (("user-1001.slice/session-3.scope", 80), ("user-1001.slice/user@1001.service/app.slice/x.service", 81),
-                       ("user-1002.slice/session-4.scope", 82)):
-            os.makedirs(os.path.join(top, "user.slice", d))
-            with open(os.path.join(top, "user.slice", d, "cgroup.procs"), "w", encoding="ascii") as f:
-                f.write(f"{pid}\n")
-        with mock.patch.object(actors.freezer, "CGROUP_FS", top), mock.patch.object(provenance, "system_root", lambda: ""):
-            self.assertEqual((actors._slice_pids(1001), actors._slice_pids(1003)), ([80, 81], []))
-
     def test_who_is_inside_the_slice_of_an_account(self):
         """Root, o quien administra (o no se sabe), con su propia entrada en esa porción: hay un operador dentro."""
         cg = self.slice(1001)
@@ -874,6 +863,19 @@ class TheWholeActor(Base):
             self.assertEqual(cli.decisions_cmd(f["bfp"]), 0)
         self.assertIsNone(actors.released_by_you(dict(f)))
         self.assertFalse(decisions.forget(f["bfp"]))
+
+
+class ItsSlice(unittest.TestCase):
+    def test_the_sessions_of_an_account_and_what_hangs_from_them(self):
+        top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, top, True)
+        for d, pid in (("user-1001.slice/session-3.scope", 80), ("user-1001.slice/user@1001.service/app.slice/x.service", 81),
+                       ("user-1002.slice/session-4.scope", 82)):
+            os.makedirs(os.path.join(top, "user.slice", d))
+            with open(os.path.join(top, "user.slice", d, "cgroup.procs"), "w", encoding="ascii") as f:
+                f.write(f"{pid}\n")
+        with mock.patch.object(actors.freezer, "CGROUP_FS", top), mock.patch.object(provenance, "system_root", lambda: ""):
+            self.assertEqual((actors._slice_pids(1001), actors._slice_pids(1003)), ([80, 81], []))
 
 
 class Intrusions(Base):
