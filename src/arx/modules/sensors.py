@@ -2233,14 +2233,20 @@ def accepted_logins(since: str = "-30d") -> set[str]:
     return {f"{m.group(1)}@{m.group(2)}" for line in _sshd_entries(text) if (m := AUTH_OK_RE.match(line))}
 
 
+_just: dict = {"at": None, "got": []}
+
+
 def accesses_now(item: str) -> list[dict]:
     """Los accesos de `cuenta@origen` que sshd acaba de apuntar, para una sesión que `who` ya ve y cuyo registro este
-    barrido leyó justo antes de que entrara. Solo lo que avala el journal (vouched): esto puede rebajar un aviso."""
+    barrido leyó justo antes de que entrara. Solo lo que avala el journal (vouched): esto puede rebajar un aviso. Las
+    sesiones de un barrido se miran una detrás de otra: se pregunta una vez por todas."""
     if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
         return []
-    text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", "-10min", *_SSHD_COMM], timeout=10)
-    return [{**access, "vouched": True} for line in _sshd_entries(text or "")
-            if vouched(line) and (access := parse_accepted(line)) and f"{access['user']}@{access['origin']}" == item]
+    if _just["at"] is None or not 0 <= time.monotonic() - _just["at"] < 1.0:
+        text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", "-10min", *_SSHD_COMM], timeout=10)
+        _just.update(got=[{**access, "vouched": True} for line in _sshd_entries(text or "")
+                          if vouched(line) and (access := parse_accepted(line))], at=time.monotonic())
+    return [dict(a) for a in _just["got"] if f"{a['user']}@{a['origin']}" == item]
 
 
 def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:

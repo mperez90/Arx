@@ -1017,7 +1017,7 @@ class KernelPrograms(unittest.TestCase):
         self.assertFalse(kguard.should_stop({**ev, "class": "unknown"}))
         # un servicio: solo si lo negó el núcleo o su programa no es de un paquete o es temporal (bloque 11)
         blk = {"hook": "blk", "pid": 9, "loginuid": None, "denied": False, "class": "service"}
-        with mock.patch.object(kguard, "_packaged", lambda exe: exe == "/usr/bin/dd" or None):
+        with mock.patch.object(kguard, "_packaged", lambda exe, *_a: exe == "/usr/bin/dd" or None):
             self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}))
         self.assertTrue(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper"}))
         self.assertFalse(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper", "mode": "nolu"}))   # bloque 10
@@ -1342,8 +1342,9 @@ class IoUring(unittest.TestCase):
         os.makedirs(os.path.join(p.root, "51", "fd"))
         os.symlink("anon_inode:[io_uring]", os.path.join(p.root, "51", "fd", "4"))
         kcover._state["uring_seen"].clear()
-        from arx.modules import provenance
-        with mock.patch.object(provenance, "package_of", lambda exe: "mariadb-server" if "mariadb" in exe else None):
+        from arx.modules import exeid, provenance
+        with mock.patch.object(provenance, "package_of", lambda exe: "mariadb-server" if "mariadb" in exe else None), \
+                mock.patch.object(exeid, "another", lambda *_a: False):       # el /proc es simulado: no hay programa que mirar
             got = kcover.io_uring_scan(proc=p.root, budget_s=5)
         self.assertEqual([(f["kind"], f["target"]["exe"]) for f in got], [("io_uring_use", "/opt/x/agent")])
         self.assertTrue((kcover._load().get("io_uring") or {}).get("users") is not None)

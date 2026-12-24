@@ -656,10 +656,11 @@ def identify(e: dict) -> dict:
     told = prog.get("told") if isinstance(prog.get("told"), dict) else None
     now = kshield.exe_key_of(path) if told else None
     renewed = told is not None and (now is None or now.hex() != told.get("key"))   # ya no es el fichero que se ejecutó
+    until = time.monotonic() + max(1.0, SPEND_S - _asked["spent"])     # lo que queda de este minuto: espera el barrido
     near: list = []                        # lo que Python puede cargar de junto a cada guion: [[ruta, firma, resumen]…]
     for s in sorted({s for s, ln, x in ((own, lang, e), (script, prog.get("lang"), prog))
                      if s and ln == "python" and not x.get("alone")}):
-        got = fsworker.modules(s, MAX_MODULES)
+        got = fsworker.modules(s, MAX_MODULES, until - time.monotonic())
         if not got and got != []:
             return {**_nobody(), **({"crowd": s} if got is False else {})}
         near += got
@@ -688,7 +689,7 @@ def identify(e: dict) -> dict:
         pkgdb.owners([m[0] for m in near])                         # de una vez: _signed los pregunta de uno en uno
         began, others = time.monotonic(), []
         for m in near:                                             # lo que puso un paquete, y sigue como lo puso, no cuenta
-            if time.monotonic() - began > NEAR_S:
+            if time.monotonic() > min(began + NEAR_S, until):
                 return {**_nobody(), "crowd": path}
             if not _signed(m[0]):
                 others.append(m)
@@ -718,7 +719,8 @@ def identify(e: dict) -> dict:
     if near:
         others += f"|+{hashlib.sha256(repr([[p, h] for p, _s, h in near]).encode()).hexdigest()[:16]}"
     return {**out, "pkg": None, "id": f"{path}|sha256:{sums[0][:32]}{tail}{others}{end}",
-            "with": [p for p in loose if p in site] + code + strange, "near": 0 if strange else len(near)}
+            "with": [p for p in loose if p in site] + code + strange, "near": 0 if strange else len(near),
+            "unread": sum(h.startswith(fsworker.UNKNOWN) for _p, _s, h in near)}
 
 
 def _load() -> dict:
@@ -900,6 +902,10 @@ def finding(e: dict) -> dict | None:
             out["why"] += "  · " + tr("The Python modules next to it ({n}) count as part of it: a change in any of them "
                                        "is told again. If it does not use them, put it in a directory of its own",
                                        n=who["near"])
+        if who.get("unread") and codes:
+            out["why"] += "  · " + tr("{n} of the files next to it are bytecode of a Python version Arx does not know: it "
+                                       "cannot tell whether Python made them from their source, so they count as they are, "
+                                       "and it is told again when Python writes them again", n=who["unread"])
     elif who.get("crowd"):
         out["why"] += ". " + tr("It says it was {path}, and next to it there are more Python modules than Arx compares: "
                                 "put it in a directory of its own and you will be able to accept it", path=who["crowd"])

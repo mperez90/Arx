@@ -1,13 +1,36 @@
 #!/usr/bin/env python3
 """Un Telegram falso para el lab: misma forma de API, sin salir de la red aislada. Arx habla con él
-por HTTP de verdad, desde el servicio real. /inject mete un mensaje; /sent dice lo que Arx envió."""
+por HTTP de verdad, desde el servicio real. /inject mete un mensaje; /sent dice lo que Arx envió.
+
+Los mensajes llevan la forma de la Bot API (Update → Message, con su Chat y su User): «chat.type» siempre, y «from»
+con la persona que escribe. /inject recibe {"chat": id, "text": …} y, si hace falta, "type" (private, group,
+supergroup; por defecto, private con un id positivo y supergroup con uno negativo) y "from" (en un privado, la
+misma persona del chat). Uso: fake-telegram.py [puerto] (8081)."""
 import json
 import queue
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 inbox: "queue.Queue[dict]" = queue.Queue()
 sent: list[dict] = []
 next_id = [1]
+
+
+def message(data: dict, n: int) -> dict:
+    """Un Message como lo manda Telegram por getUpdates."""
+    cid, text = int(data["chat"]), str(data["text"])
+    ctype = data.get("type") or ("private" if cid > 0 else "supergroup")
+    uid = int(data.get("from", cid if ctype == "private" else 0))
+    person = {"id": uid, "is_bot": False, "first_name": "Lab", "last_name": str(uid), "username": f"lab{uid}",
+              "language_code": "es"}
+    chat = ({"id": cid, "first_name": person["first_name"], "last_name": person["last_name"],
+             "username": person["username"], "type": "private"} if ctype == "private" else
+            {"id": cid, "title": "Lab ops", "type": ctype})
+    msg = {"message_id": n, "from": person, "chat": chat, "date": int(time.time()), "text": text}
+    if text.startswith("/"):
+        msg["entities"] = [{"offset": 0, "length": len(text.split()[0]), "type": "bot_command"}]
+    return msg
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -29,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         if self.path == "/inject":
             next_id[0] += 1
-            inbox.put({"update_id": next_id[0], "message": {"chat": {"id": data["chat"]}, "text": data["text"]}})
+            inbox.put({"update_id": next_id[0], "message": message(data, next_id[0])})
             self._send({"ok": True})
         elif self.path.endswith("/getUpdates"):
             try:
@@ -43,4 +66,5 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"ok": True, "result": {}})
 
 
-ThreadingHTTPServer(("0.0.0.0", 8081), Handler).serve_forever()
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1]) if len(sys.argv) > 1 else 8081), Handler).serve_forever()

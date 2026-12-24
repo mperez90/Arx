@@ -218,6 +218,20 @@ class TheBytecodePythonKept(_Tree):
             f.write(b"\x61\x0d\r\n" + data[4:])
         self.assertEqual(self.near(), ["__pycache__/a.cpython-39.pyc", "a.py"])
 
+    def test_of_a_python_nobody_knows_yet(self):
+        """No se sabe si sale de su fuente: cuenta, por el fichero entero, y se dice que no se sabe."""
+        at = os.path.relpath(self.compile(), self.d)
+        with open(os.path.join(self.d, at), "rb") as f:
+            data = f.read()
+        self.assertEqual(self.near(), ["a.py"])
+        with mock.patch.object(pycache, "_CODE", ()):
+            self.assertEqual(self.near(), [at, "a.py"])
+            self.assertEqual(self.whole[0][2], fsworker.UNKNOWN + hashlib.sha256(data).hexdigest())
+            self.assertEqual(self.whole[1][2], hashlib.sha256(SOURCE).hexdigest())
+            with mock.patch.object(fsworker, "_module", lambda p: [p, None, None]):
+                self.near()
+            self.assertEqual(self.whole[0][1:], [None, None], "el que no se deja leer sigue sin resumen")
+
     def test_without_its_source_python_does_not_look_at_it(self):
         self.put("c/__pycache__/b.cpython-313.pyc", "c/__pycache__/nota.txt", "c/__pycache__/a.py")
         self.assertEqual(self.near(), ["a.py"])
@@ -226,6 +240,21 @@ class TheBytecodePythonKept(_Tree):
         self.put("c/paq/sub/m.py", code="x = 1\n")
         self.put("c/paq/sub/__pycache__/m.cpython-313.pyc", code="otra cosa")
         self.assertEqual(self.near(), ["a.py", "paq/sub/__pycache__/m.cpython-313.pyc", "paq/sub/m.py"])
+
+    def test_each_one_is_read_once(self):
+        self.compile()
+        digest, asked = pycache.digest, []
+        with mock.patch.object(pycache, "digest", lambda data: asked.append(data) or digest(data)):
+            self.assertEqual(self.near(), ["a.py"])
+            self.assertEqual((len(asked), len(set(asked))), (2, 2))            # el suyo, y el que sale de su fuente
+            asked.clear()
+            with mock.patch.object(pycache, "compiled_from", return_value=False):
+                self.near()
+            self.assertEqual(len(asked), 1)
+            asked.clear()                                                      # uno que no se entiende, ni se compila su fuente
+            with open(self.compile(), "r+b") as f:
+                f.truncate(pycache.HEAD + 9)
+            self.assertEqual((len(self.near()), len(asked)), (2, 1))
 
     def test_one_too_long_is_not_compared(self):
         at = os.path.relpath(self.compile(), self.d)
@@ -253,7 +282,75 @@ class TheBytecodePythonKept(_Tree):
             self.assertEqual(self.near(), ["a.py"])
             self.put("c/b.py")
             self.assertIs(self.near(limit=1), False)
-        self.addCleanup(lambda: [fsworker._idle.pop().kill() for _ in range(len(fsworker._idle))])
+
+    def test_a_process_of_its_own_each_time(self):
+        self.put("c/a.py")
+        made, spawn = [], fsworker._spawn
+        with mock.patch.object(fsworker, "INPROC", False), mock.patch.dict(os.environ, {"ARX_FSWORKER": "1"}), \
+             mock.patch.object(fsworker, "_idle", []) as idle, \
+             mock.patch.object(fsworker, "_spawn", lambda: made.append(spawn()) or made[-1]):
+            fsworker.stat(self.d)                                  # uno que ya hizo otra cosa no le vale
+            self.addCleanup(made[0].stdout.close)
+            self.addCleanup(made[0].stdin.close)
+            self.addCleanup(made[0].wait)
+            self.addCleanup(made[0].kill)
+            for n in (2, 3):
+                self.assertEqual(self.near(), ["a.py"])
+                self.assertEqual((len(made), idle), (n, [made[0]]))
+                self.assertEqual(made[-1].wait(10), -9)            # y no queda para nadie más
+            with mock.patch.object(fsworker, "NO_PROCESSES", True):
+                self.assertIsNone(fsworker.modules(os.path.join(self.d, "copia.py"), 100))
+            self.assertEqual(len(made), 3)
+
+    def test_the_most_it_can_have(self):
+        import resource
+        for system, calls in (("linux", 1), ("darwin", 0)):
+            with mock.patch.object(sys, "platform", system), mock.patch.object(resource, "setrlimit") as put, \
+                 mock.patch.object(fsworker, "_do", return_value=({}, b"1000 5 5 1 0 5 0\n")):
+                fsworker._bounded(7)
+            self.assertEqual(put.call_count, calls)
+            if calls:
+                put.assert_called_once_with(resource.RLIMIT_AS, (1000 * resource.getpagesize() + 7,) * 2)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "RLIMIT_AS solo cuenta en Linux")
+    def test_with_so_much_memory_and_no_more(self):
+        """Una fuente que pide mucha más memoria que un módulo de verdad: no se compara, y cuenta lo que lleva su bytecode."""
+        self.put("c/a.py", code="0;" * ((fsworker.SOURCE_CAP - 2) // 2))
+        subprocess.run([sys.executable, "-c", "import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)",
+                        os.path.join(self.d, "a.py")], check=True, timeout=120)
+        self.put("c/b.py", code=SOURCE.decode())
+        py_compile.compile(os.path.join(self.d, "b.py"), doraise=True)
+        self.assertEqual(self.near(), ["a.py", "b.py"])            # sin tope, es el de su fuente
+        with mock.patch.object(fsworker, "INPROC", False):
+            got = self.near()
+        self.assertEqual([p.split("/")[0] for p in got], ["__pycache__", "a.py", "b.py"])
+        self.assertTrue(all(m[1] and m[2] for m in self.whole))
+
+    def test_only_for_so_long(self):
+        self.put("c/a.py")
+        self.assertEqual(fsworker.modules(os.path.join(self.d, "copia.py"), 100, 0.0), False)
+        self.assertEqual(len(fsworker.modules(os.path.join(self.d, "copia.py"), 100, 9.0)), 1)
+        with mock.patch.object(fsworker, "WALK_S", 0.0):           # nunca más que esto, le quede lo que le quede
+            self.assertEqual(fsworker.modules(os.path.join(self.d, "copia.py"), 100, 9.0), False)
+
+
+class AZipNextToIt(_Tree):
+    def test_python_does_not_look_inside(self):
+        """Con el Python de verdad: un zip al lado del guion no se busca, tampoco si se llama como el módulo."""
+        import zipfile
+        for name in ("dentro.zip", "todo.zip", "python313.zip", "dentro", "copia.zip"):
+            with zipfile.ZipFile(os.path.join(self.d, name), "w") as z:
+                z.writestr("dentro.py", "print('cargado')\n")
+        self.put("c/copia.py", code="import sys\nsys.path += sys.argv[1:]\nimport dentro\n")
+
+        def run(*args):
+            p = subprocess.run([sys.executable, *args], capture_output=True, text=True, timeout=60, cwd=self.d)
+            return p.stdout.strip() or p.stderr.strip().split("\n")[-1]
+        script, no = os.path.join(self.d, "copia.py"), "ModuleNotFoundError: No module named 'dentro'"
+        for flags in ((), ("-I",), ("-P",) if sys.version_info >= (3, 11) else ("-E",)):
+            self.assertEqual(run(*flags, script), no, flags)
+            self.assertEqual(run(*flags, script, os.path.join(self.d, "todo.zip")), "cargado", flags)   # el zip vale
+        self.assertEqual(self.near(), [])
 
 
 class TheComparison(unittest.TestCase):
@@ -320,7 +417,8 @@ class TheComparison(unittest.TestCase):
         self.assertIsNone(pycache.digest(b"\1\2\r\n" + bytes(12) + good), "de una versión que no se conoce")
         self.assertFalse(self.same(b"N"))
         with mock.patch.object(pycache, "compile", create=True) as asked:      # de otra versión, ni se compila
-            self.assertFalse(pycache.compiled_from(SOURCE, b"\0\0\r\n" + bytes(12) + good, "a.cpython-313.pyc"))
+            for magic in (b"\0\0\r\n", b"\x61\x0d\r\n"):
+                self.assertIsNone(pycache.compiled_from(SOURCE, magic + bytes(12) + good, "a.cpython-313.pyc"))
         asked.assert_not_called()
         for source in (b"print 'dos'\n", b"\xff\xfe", b"\0"):
             self.assertFalse(self.same(self.code, source=source))
@@ -365,7 +463,7 @@ class TheComparison(unittest.TestCase):
         old = b"c" + b"".join(nums) + b"".join(objs[:8]) + nums[1] + objs[9]
         new = b"c" + b"".join(nums[:5]) + b"".join(objs[:8]) + nums[1] + b"".join(objs[8:])
         for magic, good, bad in ((3413, old, new), (3425, old, new), (3439, old, new), (3495, new, old), (3531, new, old),
-                                 (3571, new, old), (3627, new, old)):
+                                 (3571, new, old), (3627, new, old), (3650, new, old), (3666, new, old), (3699, new, old)):
             head = struct.pack("<H", magic) + b"\r\n" + bytes(12)
             self.assertTrue(pycache.digest(head + good), magic)
             self.assertIsNone(pycache.digest(head + bad), magic)
@@ -373,12 +471,38 @@ class TheComparison(unittest.TestCase):
             self.assertEqual(pycache.digest(head + good), pycache.digest(head + other), "la ruta no cuenta")
             for part in (nums[1], objs[0], objs[7]):
                 self.assertNotEqual(pycache.digest(head + good), pycache.digest(head + good.replace(part, part[:-1] + b"!")), part)
-        for magic in (3379, 3399, 3650, 9999):
+            self.assertTrue(pycache.known(head))
+        for magic in (0, 3379, 3399, 3700, 9999):
+            head = struct.pack("<H", magic) + b"\r\n" + bytes(12)
+            self.assertFalse(pycache.known(head), magic)
             for code in (old, new):
-                self.assertIsNone(pycache.digest(struct.pack("<H", magic) + b"\r\n" + bytes(12) + code), magic)
-        self.assertTrue(self.same(self.code))
+                self.assertIsNone(pycache.digest(head + code), magic)
+        self.assertIs(self.same(self.code), True)
         with mock.patch.object(pycache, "_CODE", ()):              # ni la de este Python: no se sabe si es el mismo
-            self.assertFalse(self.same(self.code))
+            self.assertIsNone(self.same(self.code))
+            self.assertIsNone(pycache.compiled_from(SOURCE, self.HEAD + marshal.dumps(self.code), "a.pyc", "ya resumido"))
+        self.assertTrue(pycache.known(self.HEAD), "la de este Python")
+
+    def test_so_many_parts_and_no_more(self):
+        of = lambda n: pycache.digest(self.HEAD + b"<" + struct.pack("<i", n) + b"N" * n)  # noqa: E731
+        self.assertTrue(of(pycache.MOST - 1))
+        self.assertIsNone(of(pycache.MOST))
+        refs = lambda n: b"(" + struct.pack("<i", n) + b"\xe9" + struct.pack("<i", 7) + (b"r" + bytes(4)) * (n - 1)  # noqa: E731
+        self.assertTrue(pycache.digest(self.HEAD + refs(pycache.MOST - 1)))
+        self.assertIsNone(pycache.digest(self.HEAD + refs(pycache.MOST)))
+
+    def test_all_of_it_says_the_same_path(self):
+        """Python la cambia al cargarlo solo donde pone la del módulo."""
+        raw, path = marshal.dumps(self.code, 2), b"/otra/ruta.py"  # sin referencias: la dice cada función
+        n = raw.count(path)
+        self.assertEqual(n, 5)
+        self.assertTrue(self.same(raw))
+        self.assertTrue(self.same(raw.replace(path, b"/otra/sitio.p")))
+        for i in range(n):
+            parts = raw.split(path)
+            one = path.join(parts[:i + 1]) + b"/otra/sitio.p" + path.join(parts[i + 1:])
+            self.assertIsNone(pycache.digest(self.HEAD + one), i)
+            self.assertFalse(self.same(one), i)
 
     def test_with_real_modules(self):
         for mod in (json.decoder, textwrap, tempfile, glob, inspect):

@@ -14,7 +14,9 @@ FUSE que no es de fiar): lo normal es que ni siquiera haga falta matarlo.
 
 Operaciones (todas devuelven un dict o None): `stat`, `chain` (stat de la ruta y de todos sus antecesores, para «¿lo
 puede reescribir otro?»), `hash` (sha256 o md5 del contenido, con tope), `sample` (cabeza, cola y sha256 entero, para el
-análisis estático), `read` (hasta N bytes), `modules` (lo que Python puede cargar del directorio de un guion).
+análisis estático), `read` (hasta N bytes), `modules` (lo que Python puede cargar del directorio de un guion: compila
+fuentes que puede haber escrito cualquiera, así que va con tope de memoria, en un proceso que no hace nada más, y nunca en
+un hilo del gate).
 """
 from __future__ import annotations
 
@@ -107,8 +109,20 @@ _IMPORTS = (".py", ".pyc", ".so")
 _METADATA = (".dist-info", ".egg-info")
 SOURCE_CAP = 256 << 10   # un fichero de Python más grande no se compila (cuesta memoria): cuenta el bytecode que haya de él
 CACHE_CAP = 2 << 20      # y el bytecode más grande no se lee: cuenta el resumen del fichero
+UNKNOWN = "?"            # delante del resumen de un bytecode que no se sabe leer: ni es el de su fuente ni deja de serlo
 WALK_S = 10.0            # lo más que se tarda en mirar lo que hay junto a un guion
 NAMES_CAP = 50_000       # los nombres que se miran, entre todos los directorios, para saber qué puede cargar un guion
+MEMORY_CAP = 96 << 20    # lo que ese trabajador puede pedir de más (un módulo de verdad de 256 KB pide menos de 40)
+
+
+def _bounded(extra: int) -> None:
+    """Desde aquí este proceso no puede tener más de `extra` bytes por encima de los que ya tiene: lo que no quepa es un
+    MemoryError suyo, y el bytecode que no se pudo comparar cuenta por lo que lleva."""
+    if sys.platform.startswith("linux"):
+        import resource
+        _got, pages = _do({"op": "read", "path": "/proc/self/statm", "limit": 256})
+        top = int(pages.split()[0]) * resource.getpagesize() + extra
+        resource.setrlimit(resource.RLIMIT_AS, (top, top))
 
 
 def _names(folder: str) -> list[str] | None:
@@ -136,7 +150,8 @@ def _module(path: str) -> list:
 def _caches(folder: str, names: list[str], until: float) -> list | None:
     """El bytecode guardado (`folder`/__pycache__) de las fuentes de ese directorio que no es el que sale de compilarlas,
     como lo de _module: Python lo carga en su lugar. Su resumen es el de lo que lleva (pycache.digest), sin la fecha de la
-    fuente. El que sí lo es no cuenta: Python lo escribe solo. None si se hace tarde (`until`) o hay demasiado."""
+    fuente; el de un Python que no se conoce, el del fichero, con UNKNOWN delante. El que sí lo es no cuenta: Python lo
+    escribe solo. None si se hace tarde (`until`) o hay demasiado."""
     from arx.modules import pycache
     out, at, sources = [], os.path.join(folder, "__pycache__"), {n for n in names if n.endswith(".py")}
     inside = _names(at)
@@ -154,26 +169,28 @@ def _caches(folder: str, names: list[str], until: float) -> list | None:
         _got, data = _do({"op": "read", "path": path, "limit": CACHE_CAP})   # cortado o sin leer, no se entiende
         src, code = _do({"op": "read", "path": os.path.join(folder, source), "limit": SOURCE_CAP + 1})
         _beat()
-        if src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name):
+        mark = pycache.digest(data)
+        _beat()
+        if mark and src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name, mark) is True:
             continue
         mine = _module(path)               # se firma después de leerlo: uno que cambie entre medias no se reconoce
-        mine[2] = mine[2] and (pycache.digest(data) or mine[2])
+        mine[2] = mine[2] and (mark or (mine[2] if pycache.known(data) else UNKNOWN + mine[2]))
         out.append(mine)
     return out
 
 
-def _modules(script: str, limit: int) -> list | bool | None:
+def _modules(script: str, limit: int, seconds: float = WALK_S) -> list | bool | None:
     """Lo que Python puede cargar del directorio de un guion, que es donde busca primero, lo pida el guion, otro módulo o una
     biblioteca: los ficheros que se importan, los de los directorios con nombre de módulo (tengan __init__ o no), los
     metadatos de paquetes (dicen qué cargar) y el bytecode de todos ellos que no salga de su fuente (_caches).
     [[ruta, [dev, ino, tamaño, mtime, ctime], sha256]…] (sin firma ni resumen, lo que no se deja leer); None si no se pudo
-    mirar; False si es más de `limit`, o hay que mirar demasiado para saberlo."""
+    mirar; False si es más de `limit`, o hay que mirar demasiado (o más de `seconds`) para saberlo."""
     from arx.modules import fusefence
     real = _real(script, True)
     if real is None:
         return None
     top = os.path.dirname(real)
-    out, todo, seen, looked, until = [], [top], set(), 0, time.monotonic() + WALK_S
+    out, todo, seen, looked, until = [], [top], set(), 0, time.monotonic() + min(seconds, WALK_S)
     while todo:
         at = todo.pop()
         st = fusefence.safe_stat(at, follow=True)
@@ -289,7 +306,7 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
     if op == "glob":
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
     if op == "modules":
-        return {"modules": _modules(path, int(req.get("limit") or 256))}, b""
+        return {"modules": _modules(path, int(req.get("limit") or 256), float(req.get("seconds") or 0.0))}, b""
     if op == "fqdn":
         import socket
         return {"fqdn": socket.getfqdn(path or "")}, b""
@@ -374,6 +391,8 @@ def _serve() -> None:
             last["id"] = None
             out.write(b"A " + os.fsencode(str(req.get("path")))[:4096].replace(b"\n", b" ") + b"\n")
             out.flush()
+            if req.get("op") == "modules":
+                _bounded(MEMORY_CAP)
             meta, data = _do(req)
         except Exception as e:  # noqa: BLE001 - una petición mala no tumba al trabajador
             meta, data = {"error": type(e).__name__}, b""
@@ -416,15 +435,19 @@ def _spawn():
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd="/", bufsize=0)
 
 
-def _discard(p, at: str | None, mount: dict | None = None) -> None:
-    """El trabajador no contestó: se mata y se tira (si ni SIGKILL lo saca, se abandona: es otro proceso, no un hilo de
-    Arx). El montaje en el que entró (el que dijo él por su mnt_id; si no llegó a decirlo, el del texto de la ruta, sin
-    tocar el sistema de ficheros) se marca y se dice en el acto."""
+def _kill(p) -> None:
     for act in (lambda: p.send_signal(signal.SIGKILL), p.stdin.close, p.stdout.close):
         try:
             act()
         except (OSError, ValueError):
             pass
+
+
+def _discard(p, at: str | None, mount: dict | None = None) -> None:
+    """El trabajador no contestó: se mata y se tira (si ni SIGKILL lo saca, se abandona: es otro proceso, no un hilo de
+    Arx). El montaje en el que entró (el que dijo él por su mnt_id; si no llegó a decirlo, el del texto de la ruta, sin
+    tocar el sistema de ficheros) se marca y se dice en el acto."""
+    _kill(p)
     _fence(at, mount)
 
 
@@ -573,6 +596,9 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
     if INPROC or (not anyos and not sys.platform.startswith("linux") and os.environ.get("ARX_FSWORKER") != "1"):
         meta, data = _do(req)   # fuera de Linux no hay FUSE de usuarios que esperar: en el propio proceso
         return meta, data
+    alone = req.get("op") == "modules"     # con su tope de memoria: un proceso para él solo, nunca un hilo del gate
+    if alone and NO_PROCESSES:
+        return None
     deadline = time.monotonic() + deadline_s
     path = req.get("path")
     if req.get("op") not in ("resolve", "fqdn"):
@@ -591,7 +617,7 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
             slots.release()
     try:
         p = None
-        while _idle:
+        while _idle and not alone:
             cand = _idle.pop()
             if cand.poll() is None:
                 p = cand
@@ -608,7 +634,10 @@ def call(req: dict, deadline_s: float = DEADLINE_S, anyos: bool = False) -> tupl
         if len(got) == 3:
             _discard(p, got[1], got[2])
             return None
-        _idle.append(p)
+        if alone:
+            _kill(p)
+        else:
+            _idle.append(p)
         return got
     finally:
         slots.release()
@@ -650,7 +679,7 @@ def glob(pattern: str, limit: int = 256) -> list[str] | None:
     return (got[0] or {}).get("hits") if got and got[0] else None
 
 
-def modules(script: str, limit: int = 256) -> list | bool | None:
+def modules(script: str, limit: int = 256, seconds: float = WALK_S) -> list | bool | None:
     """Lo que Python puede cargar del directorio de ese guion (ver _modules): False si es demasiado, None si no se sabe."""
-    got = call({"op": "modules", "path": script, "limit": limit})
+    got = call({"op": "modules", "path": script, "limit": limit, "seconds": seconds})
     return (got[0] or {}).get("modules") if got and got[0] else None
