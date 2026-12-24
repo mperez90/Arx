@@ -50,7 +50,8 @@ OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000,
                "memopen": {"file": 0}, "credexec": {"old": 1}, "memdev": {"what": 0}}}
 NAMES = ("state", "seq", "admins", "victims", "mounted", "log", "marked", "nonadmins", "sessions", "fcaps", "userns",
          "slices", "sgids", "exempt", "hashes", "anon_ok", "swapdevs", "arxid", "agents", "credexp", "shield_state",
-         "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux")
+         "holds", "ctrs", "escapes", "esc_seq", "lineage_state", "suid_ok", "suid_aux", "copies", "copies_beat",
+         "copies_ring")
 FDS = {k: n for n, k in enumerate(NAMES, 3)}
 
 
@@ -74,7 +75,7 @@ class Programs(unittest.TestCase):
                 self.assertEqual(len(code) % 8, 0, hook)
                 self.assertLess(len(code) // 8, 4096, hook)
             bare = {k: v for k, v in FDS.items() if k not in ("exempt", "hashes", "anon_ok", "swapdevs", "arxid",
-                                                              "agents")}
+                                                              "agents", "copies", "copies_beat", "copies_ring")}
             kguard.program(hook, OFF, bare)
 
     def test_only_sleepable_programs_hash_the_file(self):
@@ -1118,10 +1119,12 @@ class SecondVerification(unittest.TestCase):
         code = kguard.program("memdev", OFF, FDS)
         px = b.and_imm(1, kshield.PX_EXEMPT)
         self.assertIn(px, [code[i:i + 8] for i in range(0, len(code), 8)])
-        for build in (kshield.filter_memexec, kshield.filter_mmapx, kshield.filter_memdev, kshield.filter_memopen):
+        for build, has in ((kshield.filter_memdev, True), (kshield.filter_memopen, True),
+                           (kshield.filter_memexec, False), (kshield.filter_mmapx, False)):
+            # (una copia en memoria no la exime el programa que la ejecuta, sino su contenido: sealedcopy)
             parts = b.assemble([*build(OFF, FDS), "allow", b.mov_imm(0, 0), b.exit_()])
-            self.assertIn(kshield._or_imm(1, kshield.PX_EXEMPT),
-                          [parts[i:i + 8] for i in range(0, len(parts), 8)], build.__name__)
+            self.assertEqual(kshield._or_imm(1, kshield.PX_EXEMPT) in
+                             [parts[i:i + 8] for i in range(0, len(parts), 8)], has, build.__name__)
 
     def test_the_exec_of_a_thread_copies_only_when_the_new_pid_has_nothing(self):
         """ALTA 2: en el exec de un hilo, la identidad vieja se copia con BPF_NOEXIST (no pisa la que puso el exec)."""

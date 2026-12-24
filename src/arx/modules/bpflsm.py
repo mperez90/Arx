@@ -50,6 +50,7 @@ BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_QUERY, BPF_LINK_CREATE = 8, 9, 16, 28
 BPF_CGROUP_SYSCTL = 18     # el attach_type de los programas de sysctl de un cgroup (sysctlguard)
 BPF_MAP_TYPE_HASH = 1
 BPF_MAP_TYPE_ARRAY = 2
+BPF_MAP_TYPE_INODE_STORAGE = 28
 BPF_PROG_TYPE_LSM = 29
 BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT = 26, 24, 25
 BPF_LSM_MAC = 27
@@ -568,6 +569,26 @@ def map_create(key_size: int, value_size: int, max_entries: int, name: bytes, ki
                          (12, "I", max_entries), (16, "I", flags)]))
     a[28:28 + 16] = name[:15].ljust(16, b"\0")
     return _sys(BPF_MAP_CREATE, bytes(a))
+
+
+BPF_BTF_LOAD, BPF_F_NO_PREALLOC = 18, 1
+INT_AND_U64 = struct.pack("<HBBIIIII", 0xEB9F, 1, 0, 24, 0, 32, 32, 9) + \
+    struct.pack("<IIII", 1, 1 << 24, 4, 32) + struct.pack("<IIII", 5, 1 << 24, 8, 64) + b"\0int\0u64\0"
+
+
+def inode_storage_create(name: bytes) -> int:
+    """Un mapa que guarda un número de 64 bits en el propio inodo: nace con la primera nota y muere con él, así que otro
+    fichero con el mismo número de inodo no hereda nada. Fuera del núcleo se escribe por un descriptor del fichero; un
+    programa LSM, por su inodo. El núcleo lo pide sin tope y con los tipos de su clave y su valor en BTF."""
+    buf = ctypes.create_string_buffer(INT_AND_U64, len(INT_AND_U64))
+    btf_fd = _sys(BPF_BTF_LOAD, _attr([(0, "Q", ctypes.addressof(buf)), (16, "I", len(INT_AND_U64))]))
+    try:
+        a = bytearray(_attr([(0, "I", BPF_MAP_TYPE_INODE_STORAGE), (4, "I", 4), (8, "I", 8), (12, "I", 0),
+                             (16, "I", BPF_F_NO_PREALLOC), (48, "I", btf_fd), (52, "I", 1), (56, "I", 2)]))
+        a[28:28 + 16] = name[:15].ljust(16, b"\0")
+        return _sys(BPF_MAP_CREATE, bytes(a))
+    finally:
+        os.close(btf_fd)
 
 
 def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int = 0) -> bytes | None:
