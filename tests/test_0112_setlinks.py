@@ -443,7 +443,7 @@ class GuardRegistered(unittest.TestCase):
 class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
     def test_this_version_and_the_earlier_rename(self):
         g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "lead": 9,
-                                     "gone": 10}, {}, False)
+                                     "gone": 10, **{n: 11 + i for i, n in enumerate(bpflsm.TREE_MAPS)}}, {}, False)
         loaded = {}
         counter = iter(range(300, 400))
 

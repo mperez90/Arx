@@ -12523,6 +12523,19 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # 0.1.2 · los árboles de Arx (el conjunto fijado)
+    "▸ gate: the set it inherited had no room for the maps of this version: the accounts' code secrets are now in a "
+    "new set ({path}), with everything the other one guarded":
+        "▸ gate: el conjunto heredado no tenía sitio para los mapas de esta versión: los secretos de los códigos de las "
+        "cuentas están ahora en un conjunto nuevo ({path}), con todo lo que guardaba el otro",
+    "Arx's gate moved the accounts' code secrets to a new pinned set ({path}): the one it inherited ({old}) had no "
+    "room for the maps of this version":
+        "el gate de Arx pasó los secretos de los códigos de las cuentas a un conjunto fijado nuevo ({path}): el que "
+        "heredó ({old}) no tenía sitio para los mapas de esta versión",
+    "a set made by an earlier version, with fewer places; the new one guards everything the other did, and the other "
+    "one was removed":
+        "un conjunto de una versión anterior, con menos sitios; el nuevo guarda todo lo que guardaba el otro, y el otro "
+        "se quitó",
     # 0.1.2 · pinroot (protect off → protect on)
     "the set could not be recorded in the gate's sealed state":
         "el conjunto no se pudo anotar en el estado sellado del gate",

@@ -775,12 +775,14 @@ class TheSetListsTheKeys(_Signed):
     def test_what_is_computed_by_path_goes_to_the_set_with_its_generation(self):
         """Every update of the pinned set computed outside its lock (by path) carries the generation read before; only
         the reviewed ones do not: the purge with a permit empties it (the gate's last act), a test set without
-        generation (keyfiles), and the registered processes (set_who: it only removes what it added itself)."""
+        generation (keyfiles), and the registered processes (set_who: it only removes what it added itself; a new set
+        that takes the place of the current one gets its checked guardian before it is used)."""
         import ast
         src = Path(gatesign.__file__).resolve().parent.parent
         reviewed = {("modules/selfprotect.py", "set_files", "set()"),
                     ("modules/keyfiles.py", "set_files", "{f for f in sec.files if (f[0], f[1]) != (key[0], key[1])}"),
-                    ("modules/selfprotect.py", "set_who", "want"), ("modules/selfprotect.py", "set_who", "keep | {guard}")}
+                    ("modules/selfprotect.py", "set_who", "want"), ("modules/selfprotect.py", "set_who", "keep | {guard}"),
+                    ("modules/selfprotect.py", "set_who", "set(new.who) | guard")}
         found = []
         for p in sorted(src.rglob("*.py")):
             rel = str(p.relative_to(src))
