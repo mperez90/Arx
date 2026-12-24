@@ -2,9 +2,11 @@
 # algo que no está aquí (ARX_TESTS_SKIPS). Lo que «corre en el trabajo root» lo corre ese trabajo, como root en el
 # runner o, si necesita el LSM bpf, en su VM Debian 13 (scripts/ci-root-vm.sh); lo que allí aún se salta, con su
 # porqué, está en .github/skips/root.txt.
+test_0112_cgvista4_root.ContainersStartWithEverythingOn.test_a_docker_container  # corre en el trabajo root
+test_0112_cgvista4_root.ContainersStartWithEverythingOn.test_a_rootless_podman_container  # corre en el trabajo root
+test_0112_cgvista4_root.ContainersStartWithEverythingOn.test_a_systemd_nspawn_machine_boots  # corre en el trabajo root
 test_0112_cgvista4_root.OnTheRealKernel.test_a_new_mount_from_outside_does_not_stay  # corre en el trabajo root
 test_0112_cgvista4_root.OnTheRealKernel.test_a_privileged_container_with_the_hosts_cgroup_namespace  # corre en el trabajo root
-test_0112_cgvista4_root.OnTheRealKernel.test_a_systemd_nspawn_machine_boots  # corre en el trabajo root
 test_0112_cgvista4_root.OnTheRealKernel.test_cgnames_starts_its_watch  # corre en el trabajo root
 test_0112_cgvista4_root.OnTheRealKernel.test_remount_fs_with_the_tree_in_fstab  # corre en el trabajo root
 test_0112_cgvista4_root.OnTheRealKernel.test_the_guardian_puts_them_back  # corre en el trabajo root

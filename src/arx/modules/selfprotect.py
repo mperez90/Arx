@@ -14408,13 +14408,14 @@ def findings(events: list[dict]) -> list[dict]:
             from arx.modules import sysctlguard
             out.append(sysctlguard.denied_finding(e))
         elif a == "self_denied":
+            from arx.modules import bpflsm
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("use the TPM that seals Arx's state") if e.get("sig") == 252 \
                 else tr("remove or unmount what keeps those secrets guarded in the kernel") if e.get("sig") == 250 \
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
                 else tr("mount something over Arx's cgroup tree") if e.get("sig") == 248 \
                 else tr("write over a program that may use the TPM") if e.get("sig") == 247 \
-                else tr("mount cgroup2 again, which changes the options of the whole system") if e.get("sig") == 246 \
+                else tr("mount cgroup2 again, which changes the options of the whole system") if e.get("sig") == bpflsm.CGOPTS_MARK \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") == 252 \
@@ -14425,7 +14426,7 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("systemd (PID 1) sets the options of cgroup2 when the system starts; nobody else changes them "
                         "afterwards, and Arx keeps the ones that were set. If it was systemd-remount-fs (/sys/fs/cgroup "
                         "in /etc/fstab), nothing is lost: those options are already set; the line can go from "
-                        "/etc/fstab") if e.get("sig") == 246 \
+                        "/etc/fstab") if e.get("sig") == bpflsm.CGOPTS_MARK \
                 else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "

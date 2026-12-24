@@ -1861,7 +1861,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # eso no se toca.
 MOUNT_HOOKS = {"mount": ("bpf_lsm_sb_mount", "path"), "move_mount": ("bpf_lsm_move_mount", "to_path")}
 MOUNT_MARK = 248           # 248 = montar sobre el árbol de cgroups de Arx (249 es MAPW_MARK)
-CGOPTS_MARK = 246          # 246 = montar o volver a montar cgroup2 (las opciones de todo el sistema); 247 es EXEW_MARK
+CGOPTS_MARK = 239          # 239 = montar o volver a montar cgroup2 (las opciones de todo el sistema); 246 es de pinroot
 MAX_MNTNS = 16
 MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 

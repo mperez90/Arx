@@ -30,6 +30,8 @@ on:
       - src/arx/modules/sysctlguard.py
       - src/arx/modules/webopen.py
       - tests/test_0112_nucleo_carga_root.py
+      - tests/test_0112_cgvista4_root.py
+      - src/arx/modules/bpfring.py
       - scripts/ci-root-vm.sh
       - .github/workflows/kernels.yml
 
@@ -57,4 +59,7 @@ jobs:
       - name: Every program, in a VM with the newest kernel
         env:
           IMAGE: ${{ matrix.image }}
-        run: bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*'
+          ARX_CI_CONTAINERS: "1"
+        run: |
+          bash scripts/ci-root-vm.sh "$IMAGE" "$RUNNER_TEMP/kernel-vm" -v -k 'test_0112_nucleo_carga_root.*' \
+            -k 'test_0112_cgvista4_root.ContainersStartWithEverythingOn.*'

@@ -187,6 +187,23 @@ if [ "$image" = debian-13 ]; then
 fi
 vm 'sudo useradd -m arxlimk'
 vm 'sudo useradd -m arxcobk'
+# ARX_CI_CONTAINERS=1 (kernels.yml): lo que tenga la imagen para contenedores (docker, podman sin root, systemd-nspawn),
+# para ver que arrancan con los programas de Arx cargados
+if [ "${ARX_CI_CONTAINERS:-}" = 1 ]; then
+  step "contenedores"
+  case $image in
+    debian-* | ubuntu-*)
+      vm 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io podman uidmap dbus-user-session systemd-container >/dev/null'
+      ;;
+    fedora)
+      vm 'sudo dnf -y -q install podman systemd-container moby-engine >/dev/null && sudo systemctl enable --now docker'
+      ;;
+    rocky-*)
+      vm 'sudo dnf -y -q install podman systemd-container >/dev/null'
+      ;;
+  esac
+  vm 'grep -q "^arxlimk:" /etc/subuid || echo "arxlimk:200000:65536" | sudo tee -a /etc/subuid /etc/subgid >/dev/null'
+fi
 
 step "las pruebas"
 args=$(printf '%q ' "$@")

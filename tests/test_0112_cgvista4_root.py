@@ -54,13 +54,17 @@ def run(*argv, timeout=120, **kw) -> subprocess.CompletedProcess:
     return r
 
 
+def pwd_uid(user: str) -> int:
+    import pwd
+    return pwd.getpwnam(user).pw_uid
+
+
 def options() -> list[str]:
     return sorted(cgroupfs.cgroup2_options() or [])
 
 
-@unittest.skipUnless(REAL, "root en Linux con systemd y bpf en lsm=")
-class OnTheRealKernel(unittest.TestCase):
-    """SelfGuard cargado como en el gate (este proceso es el gate), y su latido."""
+class _Loaded(unittest.TestCase):
+    """SelfGuard cargado como en el gate (este proceso es el gate), su latido y el aviso del guardián."""
 
     @classmethod
     def setUpClass(cls):
@@ -126,6 +130,10 @@ class OnTheRealKernel(unittest.TestCase):
             say("negado:", got)
         return got
 
+
+
+@unittest.skipUnless(REAL, "root en Linux con systemd y bpf en lsm=")
+class OnTheRealKernel(_Loaded):
     def test_what_systemd_does_normally(self):
         run("systemctl", "daemon-reload")
         run("systemd-run", "--wait", "-q", "true")
@@ -209,36 +217,74 @@ class OnTheRealKernel(unittest.TestCase):
         self.assertIn("montado", r.stdout, "desde su propio espacio de cgroups sus opciones no cambian: pasa")
         self.assertEqual(self.settled(), self.start)
 
+
+def _engine() -> str | None:
+    """docker o, si no lo hay, podman (como root): con qué se hace el árbol de la máquina de nspawn."""
+    return next((e for e in ("docker", "podman") if shutil.which(e)), None)
+
+
+@unittest.skipUnless(REAL, "root en Linux con systemd y bpf en lsm=")
+class ContainersStartWithEverythingOn(_Loaded):
+    """Un contenedor de docker, uno de podman sin root y una máquina de systemd-nspawn --boot arrancan con los
+    programas del gate cargados y el aviso del guardián puesto; las opciones de cgroup2 del sistema, iguales."""
+
+    IMAGE = "docker.io/library/debian:12"
+
+    def test_a_docker_container(self):
+        if not shutil.which("docker"):
+            self.skipTest("sin docker")
+        r = run("docker", "run", "--rm", self.IMAGE, "sh", "-c", "cat /proc/self/cgroup; ls /sys/fs/cgroup | head -3",
+                timeout=300)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.settled(), self.start)
+
+    def test_a_rootless_podman_container(self):
+        if not shutil.which("podman"):
+            self.skipTest("sin podman")
+        user = "arxlimk"
+        run("loginctl", "enable-linger", user)
+        self.addCleanup(run, "loginctl", "disable-linger", user)
+        r = run("systemd-run", f"--machine={user}@", "--user", "--wait", "--pipe", "-q", "podman", "run", "--rm",
+                self.IMAGE, "sh", "-c", "id -u; cat /proc/self/cgroup", timeout=600)
+        if r.returncode != 0:   # sin --machine (systemd viejo): por runuser, con el gestor de cgroups de podman
+            r = run("runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{pwd_uid(user)}", "podman",
+                    "run", "--rm", self.IMAGE, "true", timeout=600)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.settled(), self.start)
+
     def test_a_systemd_nspawn_machine_boots(self):
-        if not (shutil.which("systemd-nspawn") and shutil.which("docker")):
-            self.skipTest("sin systemd-nspawn o docker")
+        engine = _engine()
+        if not (shutil.which("systemd-nspawn") and engine):
+            self.skipTest("sin systemd-nspawn, o sin docker ni podman para hacer su árbol")
         d = tempfile.mkdtemp(prefix="arx-nspawn-")
         self.addCleanup(shutil.rmtree, d, True)
         name = os.path.basename(d)
-        r = run("docker", "run", "--name", name, "debian:12", "sh", "-c",
+        r = run(engine, "run", "--name", name, self.IMAGE, "sh", "-c",
                 "apt-get update -qq && apt-get install -y -qq systemd systemd-sysv dbus >/dev/null", timeout=600)
-        self.addCleanup(run, "docker", "rm", "-f", name)
+        self.addCleanup(run, engine, "rm", "-f", name)
         self.assertEqual(r.returncode, 0)
-        exp = subprocess.Popen(["docker", "export", name], stdout=subprocess.PIPE)
+        exp = subprocess.Popen([engine, "export", name], stdout=subprocess.PIPE)
         subprocess.run(["tar", "-x", "-C", d], stdin=exp.stdout, check=True)
         exp.wait()
-        machine = subprocess.Popen(["systemd-nspawn", "-q", "-D", d, "-M", name, "--boot"], stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT)
-        self.addCleanup(lambda: machine.poll() is None and machine.kill())
-        end, up = time.monotonic() + 120, False
-        while time.monotonic() < end and machine.poll() is None:
-            if run("systemctl", "-M", name, "is-system-running", timeout=20).stdout.strip() in ("running", "degraded"):
-                up = True
-                break
-            time.sleep(2)
-        run("machinectl", "poweroff", name, timeout=60)
-        try:
-            machine.wait(60)
-        except subprocess.TimeoutExpired:
-            machine.kill()
-        say("systemd-nspawn --boot:", "arrancó" if up else "no llegó a arrancar", "· negado:", self.denied())
-        self.assertTrue(up)
-        self.assertEqual(self.settled(), self.start)
+        for cgns in ("1", "0"):   # con su espacio de cgroups (lo de siempre) y sin él
+            machine = subprocess.Popen(["systemd-nspawn", "-q", "-D", d, "-M", name, "--boot"], stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, env={**os.environ, "SYSTEMD_NSPAWN_USE_CGNS": cgns})
+            end, up = time.monotonic() + 120, False
+            while time.monotonic() < end and machine.poll() is None:
+                if run("systemctl", "-M", name, "is-system-running", timeout=20).stdout.strip() in ("running",
+                                                                                                  "degraded"):
+                    up = True
+                    break
+                time.sleep(2)
+            run("machinectl", "poweroff", name, timeout=60)
+            try:
+                machine.wait(60)
+            except subprocess.TimeoutExpired:
+                machine.kill()
+            say(f"systemd-nspawn --boot (SYSTEMD_NSPAWN_USE_CGNS={cgns}):", "arrancó" if up else "no llegó a arrancar",
+                "· negado:", self.denied())
+            self.assertTrue(up, f"SYSTEMD_NSPAWN_USE_CGNS={cgns}")
+            self.assertEqual(self.settled(), self.start)
 
 
 if __name__ == "__main__":
