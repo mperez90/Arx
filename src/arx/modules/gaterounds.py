@@ -18,7 +18,7 @@ import threading
 import time
 
 from arx.i18n import tr
-from arx.modules import vitals
+from arx.modules import turns, vitals
 
 PIECES = ("data", "files", "canaries", "authorship", "zones")   # y en este orden: lo que nadie espera, primero
 STUCK_S = 20.0       # un solo paso (una carpeta, una ruta) sin volver en esto
@@ -111,6 +111,7 @@ class Rounds:
                 if not self.stopped:
                     self.stopped = True
                     self._say_less("rounds_stopped", path or piece)
+                turns.mark("rounds")          # ya está dicho, y por qué: su edad no es otro aviso
                 return False
             self.waiting.append(self.thread)
             self._say(piece, path, now)
@@ -146,7 +147,9 @@ class Rounds:
         except RuntimeError as e:             # sin hilos (TasksMax): el vigía lo intenta en el segundo siguiente
             self.thread = old if old is not None else t
             vitals.swallowed("gaterounds.Rounds._spawn", e)
+            turns.failed("rounds", e)
             return False
+        turns.essential("rounds", t)
         return True
 
     def _say(self, piece: str, path: str | None, now: float) -> None:
@@ -205,6 +208,7 @@ class Rounds:
         me = threading.current_thread()
         if me is self.thread:
             self.path, self.beat_at = (None if path is None else str(path)), time.monotonic()
+            turns.mark("rounds")              # un árbol grande lleva su tiempo: cada paso cuenta
         elif me in self.waiting:
             raise Superseded()
 
@@ -215,9 +219,10 @@ class Rounds:
             fds = [f for f in (self.wake_r, g.dirwatch_fd) if f >= 0]
             try:
                 ready = select.select(fds, [], [], 0.0 if self.asked else 0.5 if g.rewalk_due else IDLE_S)[0]
-            except (OSError, ValueError):   # el gate suelta sus grupos
+            except (OSError, ValueError) as e:   # el gate suelta sus grupos; si no es eso, deja de dar vueltas y se dice
                 if g.stop.wait(0.2):
                     return
+                turns.failed("rounds", e)
                 continue
             self.drain(self.wake_r)
             if g.dirwatch_fd >= 0 and g.dirwatch_fd in ready and not self._do("new", g._dirwatch_read):
@@ -228,6 +233,7 @@ class Rounds:
                 if piece in todo and self.held.get(piece, 0.0) <= time.monotonic() \
                         and not self._do(piece, self._round_of(piece)):
                     return
+            turns.mark("rounds")
             now = time.monotonic()
             if self.held.get("zones", 0.0) > now:
                 continue
