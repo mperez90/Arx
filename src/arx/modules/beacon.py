@@ -754,8 +754,14 @@ def _obs_path():
     return config.state_dir() / "beacon-obs.json"
 
 
+def _salt(secret: bytes | None, at: int) -> str:
+    """The salt of a commitment: from `secret`, or (None) from the node key, wherever it lives (consensus)."""
+    from arx import beaconstats, consensus
+    return beaconstats.obs_salt(secret, at) if secret else consensus.node_obs_salt(at)
+
+
 @serialized("beacon")
-def obs_commit(secret: bytes, at: int) -> str | None:
+def obs_commit(secret: bytes | None, at: int) -> str | None:
     """La raíz del compromiso de este latido de red: las series periódicas que ve el host ahora, cada una en una hoja
     con sal (beaconstats). Se guarda lo necesario para abrir una hoja después. None si no hay ninguna."""
     from arx import beaconstats, config
@@ -770,7 +776,7 @@ def obs_commit(secret: bytes, at: int) -> str | None:
     if not entries:
         return None
     entries.sort(key=lambda e: (e[0], e[1], e[2]))
-    salt = beaconstats.obs_salt(secret, at)
+    salt = _salt(secret, at)
     root = beaconstats.merkle_root([beaconstats.obs_leaf(salt, *e) for e in entries]).hex()
     keep = config.read_json(_obs_path(), {})
     commits = [c for c in (keep.get("commits") if isinstance(keep, dict) else None) or [] if isinstance(c, dict)]
@@ -779,7 +785,7 @@ def obs_commit(secret: bytes, at: int) -> str | None:
     return root
 
 
-def obs_opening(ip: str, port: int, before: int, secret: bytes) -> dict | None:
+def obs_opening(ip: str, port: int, before: int, secret: bytes | None) -> dict | None:
     """La apertura de la hoja de ese IP:puerto en el último compromiso hecho antes de `before` (el `at` del informe
     del caso): la serie que este host YA veía y comprometió entonces. None si no la hay."""
     from arx import beaconstats, config
@@ -790,7 +796,7 @@ def obs_opening(ip: str, port: int, before: int, secret: bytes) -> dict | None:
         entries = [e for e in c.get("entries") or [] if isinstance(e, list) and len(e) == 4]
         for i, e in enumerate(entries):
             if e[0] == ip and int(e[1]) == int(port) and len(e[3]) >= MIN_BEATS:
-                salt = beaconstats.obs_salt(secret, int(c["at"]))
+                salt = _salt(secret, int(c["at"]))
                 leaves = [beaconstats.obs_leaf(salt, *x) for x in entries]
                 if beaconstats.merkle_root(leaves).hex() != c.get("root"):
                     return None   # lo guardado no es lo comprometido: no se abre nada
@@ -1116,7 +1122,7 @@ def review(s: dict, ident: dict, panel: dict, body: dict, post, now: float, judg
         # L3-3: la serie que este host ya había comprometido antes del informe, si la hay (la autoridad solo cuenta un
         # beacon_here cuya serie estaba comprometida antes de existir el caso)
         b = body.get("beacon") or {}
-        opened = obs_opening(ip, int(b.get("port") or 0), int(body["at"]), ident["secret"])
+        opened = obs_opening(ip, int(b.get("port") or 0), int(body["at"]), ident.get("secret"))
         if opened and jury.beacon_evidence_ok(opened, int(b.get("period") or 0) or None):
             evidence = opened
     vote = jury.vote_body(s["net"], panel["case_id"], panel["round"], panel["pool_root"], panel["target"],

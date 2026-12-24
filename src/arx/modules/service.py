@@ -21,7 +21,7 @@ from pathlib import Path
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import maintenance, pkgdb, provenance
+from arx.modules import maintenance, pkgdb, provenance, vitals
 from arx.textio import textlines, textread
 from arx.statelock import serialized
 
@@ -31,6 +31,7 @@ DOWN_UNIT_PATH = "/etc/systemd/system/arx-down.service"
 REVIVE_UNIT_PATH = "/etc/systemd/system/arx-revive.service"
 REVIVE_TIMER_PATH = "/etc/systemd/system/arx-revive.timer"
 MAINTENANCE_SLICE_PATH = "/etc/systemd/system/arx-maintenance.slice"
+SLICE_PATH = "/etc/systemd/system/arx.slice"   # S1: el slice propio de Arx (el de mantenimiento cuelga de él)
 # instalado antes de sellar: espera al sellado para arrancar (no un bucle de reinicios)
 START_PENDING = "start-when-sealed.json"
 
@@ -218,6 +219,8 @@ OnFailure=arx-down.service
 
 [Service]
 Type=simple
+# In Arx's own slice: what is done to system.slice does not reach it.
+Slice=arx.slice
 ExecStart={exec_start} guard{' --enforce' if enforce else ''}
 # Nothing from the manager's environment loads code into Arx (systemctl set-environment LD_PRELOAD=…, PYTHONPATH=…).
 UnsetEnvironment={UNSET_ENV}
@@ -235,7 +238,7 @@ RestartSec=10
 # starved either: an attacker who saturates the host must not blind it (saturation lab, 0.0.9.1). More CPU and
 # I/O weight than an ordinary service, a small memory reserve, and among the last the OOM killer picks: its own
 # leak still hits MemoryMax inside its cgroup, never the host.
-MemoryMin=64M
+MemoryMin={GUARD_MEMORY_MIN_TEXT}
 MemoryLow=128M
 MemoryHigh={GUARD_MEMORY_HIGH_TEXT}
 MemoryMax={GUARD_MEMORY_MAX_TEXT}
@@ -312,6 +315,28 @@ Type=oneshot
 ExecStart={exec_start} service down
 # notify.send gets 45 s in total; keep ample margin for JSONL persistence and slow storage.
 TimeoutStartSec=90
+"""
+
+
+GUARD_MEMORY_MIN_TEXT = "64M"
+
+
+def slice_text() -> str:
+    """S1: el slice propio de Arx, de primer nivel (arx-maintenance.slice cuelga de él). Sin topes: los de cada unidad
+    bastan, y lo que se haga con system.slice no le llega. Con más peso que un slice cualquiera y la reserva de memoria
+    de sus unidades (la de una unidad solo vale si su slice la tiene)."""
+    return """[Unit]
+Description=Arx - the slice of Arx's own services
+Documentation=man:arx(1)
+# Only systemd stops it, in a shutdown: its units refuse a manual stop too.
+RefuseManualStop=yes
+
+[Slice]
+CPUWeight=1000
+IOWeight=1000
+# What its units reserve (the guard 64M, the gate 32M) holds only if their slice reserves it too.
+MemoryMin=96M
+MemoryLow=128M
 """
 
 
@@ -500,6 +525,7 @@ def _manual_instructions(dest: Path) -> None:
     else:
         print(tr("Requires root. Install it with:"))
     print(f"  sudo cp {dest} {UNIT_PATH}")
+    print(f"  sudo cp {dest.with_name('arx.slice')} {SLICE_PATH}")
     slice_dest = dest.with_name("arx-maintenance.slice")
     print(f"  sudo cp {slice_dest} {MAINTENANCE_SLICE_PATH}")
     print("  sudo systemctl daemon-reload && sudo systemctl enable --now arx")
@@ -534,6 +560,20 @@ def start_if_pending() -> str:
     return "started" if ok else "failed"
 
 
+def restart_order() -> str:
+    """La orden que reinicia el servicio aquí y ahora: con la autoprotección en el núcleo, systemctl solo no lo para, y
+    primero se abre su ventana (con tu cuenta). Una sola línea, para copiarla tal cual."""
+    order = "sudo systemctl restart arx"
+    try:
+        from arx.modules import selfprotect
+        st = selfprotect.status(config.load_config())
+        if st["kernel"] and not st["unlocked_until"]:
+            return f"sudo arx protect unlock && {order}"
+    except Exception as _err:  # noqa: BLE001 - un consejo nunca rompe la orden que lo da
+        vitals.swallowed("service.restart_order", _err)
+    return order
+
+
 def guarding() -> bool:
     """El servicio está en marcha (o arrancando)."""
     if not _systemd_available():
@@ -546,6 +586,32 @@ def guarding() -> bool:
     return r.stdout.strip() in ("active", "activating", "reloading")
 
 
+# needrestart, tras actualizar bibliotecas, reiniciaría los servicios de Arx; con la autoprotección esa parada se niega
+# (y llega al testigo como crítica). Arx los vuelve a arrancar él mismo con su actualización: needrestart no los toca. El
+# .deb y el .rpm lo traen; en cualquier otra instalación (.pyz, pip) lo pone `arx service install`, y el guardián en su
+# barrido si needrestart llega después
+NEEDRESTART_DIR = "/etc/needrestart"
+NEEDRESTART_CONF = "/etc/needrestart/conf.d/50-arx.conf"
+NEEDRESTART_TEXT = ("# Arx: its services restart with Arx's own updates; needrestart leaves them alone (with Arx's\n"
+                    "# self-protection on, a restart from here would be refused).\n"
+                    "$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\\.service$)} = 0;\n")
+
+
+def ensure_needrestart() -> bool:
+    """Con needrestart instalado, su configuración para las unidades de Arx en su sitio (la de los paquetes, tal cual).
+    True si la escribió ahora."""
+    if not os.path.isdir(NEEDRESTART_DIR):
+        return False
+    try:
+        if textread(Path(NEEDRESTART_CONF)) == NEEDRESTART_TEXT:
+            return False
+    except OSError:
+        pass
+    from arx.modules import safepath
+    os.makedirs(os.path.dirname(NEEDRESTART_CONF), mode=0o755, exist_ok=True)
+    return safepath.replace_file(NEEDRESTART_CONF, NEEDRESTART_TEXT.encode(), 0o644) == "ok"
+
+
 def install(exec_start: str | None = None, enforce: bool = False) -> int:
     # R3 (rev-sudopath4): el ExecStart lanza el mismo `python -I -m arx.cli` como root en cada arranque: si otro puede
     # escribir el intérprete o el paquete (pip), sería root; no se instala, como arx remote init
@@ -554,6 +620,10 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         print(tr("✗ others than root can write Arx's interpreter or package ({who}): the service is not installed "
                  "(leave them to root only: chown root, chmod go-w)", who="; ".join(writers[:3])))
         return 1
+    try:
+        ensure_needrestart()
+    except OSError as e:
+        print(tr("⚠ needrestart: its configuration for Arx's units could not be written ({e})", e=e))
     pending = not _prereqs_ok()
     if pending:
         print(tr("⚠ Prerequisites missing to run 24/7:"))
@@ -574,6 +644,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     if not (_systemd_available() and _is_root()):
         dest = config.state_dir() / "arx.service"
         dest.write_text(text)
+        (config.state_dir() / "arx.slice").write_text(slice_text())
         (config.state_dir() / "arx-maintenance.slice").write_text(maintenance_slice_text())
         _manual_instructions(dest)
         return 0
@@ -583,6 +654,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     Path(DOWN_UNIT_PATH).write_text(down_unit_text(exec_start or _default_exec()))
     Path(REVIVE_UNIT_PATH).write_text(revive_unit_text())
     Path(REVIVE_TIMER_PATH).write_text(revive_timer_text())
+    Path(SLICE_PATH).write_text(slice_text())
     Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
     was_active = systemctl("is-active", "--quiet", "arx", check=False).returncode == 0
@@ -686,8 +758,10 @@ def refresh_maintenance() -> int:
     _refresh_auto_timer()  # B80: también si el servicio aún espera al sellado
     if not os.path.exists(UNIT_PATH):
         return 0
+    Path(SLICE_PATH).write_text(slice_text())   # S1: antes que las unidades que cuelgan de él
     Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
+    sealed[SLICE_PATH] = _sha(SLICE_PATH)
     sealed[MAINTENANCE_SLICE_PATH] = _sha(MAINTENANCE_SLICE_PATH)
     _refresh_own_units(sealed)
     config.write_json(config.state_dir() / "self.json", sealed)
@@ -877,7 +951,7 @@ def clear_upgrade_mark(env=None) -> bool:
 
 def _units() -> tuple:
     return (UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, REVIVE_UNIT_PATH, REVIVE_TIMER_PATH,
-            MAINTENANCE_SLICE_PATH)
+            MAINTENANCE_SLICE_PATH, SLICE_PATH)
 DNSEARLY_UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"   # = dnsearly.UNIT_PATH (sellada aparte, como el gate)
 DROPIN_DIRS = tuple(f"{p}.d" for p in (*_units(), DNSEARLY_UNIT_PATH))
 

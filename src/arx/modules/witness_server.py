@@ -53,7 +53,7 @@ DEFAULT_PORT = 8445
 # Tercera revisión de L3 (T3): lo que este testigo sabe hacer y el servidor necesita saber. «kd2»: verificar la llave
 # del registro con la derivación v2 (0.1.2, sin la cabeza); un servidor no pasa a ella hasta que TODOS sus testigos la
 # anuncian (uno ≤ 0.1.1.1 no la anuncia y daría por falsificada cada línea)
-CAPS = ("kd2",)
+CAPS = ("kd2", "rekey")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey)
 SILENT_FACTOR = 3
 MIN_SILENT_S = 150
 RESTART_GRACE_S = 180
@@ -352,6 +352,7 @@ class Witness:
             if public:
                 a["public"] = public
             self.agents[aid] = a
+            seen = self._seen_before(aid, host[:128])
             self._save()
             self.alert(a, "med", None, tr("now under this witness (paired{again})",
                                           again=tr(" again") if old else ""))
@@ -375,8 +376,33 @@ class Witness:
             if public and public.get("ok") and not public.get("complete"):
                 self.event(a, tr("checking the incident log history before this pairing: {n} of {t} certificates",
                                  n=public.get("checked_n", 0), t=public.get("total", 0)))
-        return 200, {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness",
-                     **({"console": True} if self.console is not None else {})}
+        out = {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness",
+               **({"console": True} if self.console is not None else {})}
+        if seen is not None:
+            # 0.1.2 (gatesign): lo que este testigo vio del Arx anterior de ese host, firmado con su llave propia y atado a
+            # este emparejamiento (código, la pública nueva y el pin de este testigo)
+            try:
+                from arx import ed25519
+                from arx.modules import gatesign
+                own_pin = pin_of(tls_paths(self.base)[0])
+                statement = {"ctx": gatesign.SEEN_CTX, "code": str(body.get("code") or "").strip().upper(), "pub": pub,
+                             "pin": own_pin, "host": host[:128], "seen": seen}
+                msg = gatesign.seen_statement(statement["code"], pub, own_pin, host[:128], seen)
+                out["seen"], out["seen_sig"] = statement, ed25519.sign(sign_key(self.base), msg).hex()
+            except (OSError, ValueError):
+                pass
+        return 200, out
+
+    def _seen_before(self, aid: str, host: str) -> dict | None:
+        """The last agent with that host name that is not this one: what this witness saw of it (and of its end)."""
+        prev = [v for x, v in self.agents.items() if x != aid and isinstance(v, dict) and v.get("host") == host]
+        if not prev:
+            return None
+        last = max(prev, key=lambda v: float(v.get("last_rx") or 0))
+        rem = last.get("removed") if isinstance(last.get("removed"), dict) else {}
+        return {"agent": last.get("id"), "status": last.get("status"), "permit": rem.get("permit") is True,
+                "who": rem.get("who"), "at": rem.get("at"), "last_rx": last.get("last_rx"),
+                "witness": os.uname().nodename if hasattr(os, "uname") else "witness"}
 
     def _public_history(self, body: dict) -> dict | None:
         """L3-2 y revisión C1/A6: lo anterior a emparejarse. Con la pública inicial del sello público (`public`) y sus
@@ -493,6 +519,8 @@ class Witness:
                 return 403, {"ok": False, "error": "bad signature"}
             if p.get("agent") != aid or p.get("v") != 1 or p.get("type") != "beat":
                 return 400, {"ok": False, "error": "bad beat"}
+            if p.get("signer") == "gate":
+                a["gate_signed"] = True   # 0.1.2 (gatesign): sus llaves las tiene su gate (lo de su CLI va sin sellar)
             # cada fuente su cuenta: el servicio, la CLI (arx witness test|pause) y el último latido de la parada
             source = p.get("source") if p.get("source") in ("service", "cli", "stop") else "service"
             key = "hseq" if source == "service" else f"hseq_{source}"
@@ -667,6 +695,15 @@ class Witness:
         if state == "stopped" and last.get("state") == "stopped" \
                 and (last.get("pid"), last.get("started"), str(last.get("why") or "")) == (p.get("pid"), p.get("started"), why):
             return notes  # la misma parada en otro lote (el último latido envía lo que quede del registro)
+        if state == "stopped" and p.get("signer") == "gate" and p.get("vouched") is not True and why != "uninstall":
+            # 0.1.2 (gatesign): su gate no avala el motivo (no ve ese apagado, ese reinicio, esa actualización o esa
+            # pausa): una parada sin plan
+            a["status"] = "stopped"
+            a["expect"] = {"why": "unplanned", "until": now + RESTART_GRACE_S}
+            a["alerted"]["silent"] = now
+            self.alert(a, "crit", None, tr("Arx STOPPED saying «{why}», but its gate does not vouch for that reason. If "
+                                           "it wasn't you, someone may be blinding it.", why=printable(why or "?")[:60]))
+            return notes
         if state == "stopped":
             a["status"] = "stopped"
             if why == "restart":
@@ -688,8 +725,26 @@ class Witness:
                 self.event(a, tr("Arx stopped during the declared pause"))
             elif why == "uninstall":
                 a["status"] = "uninstalled"
-                self.alert(a, "med", None, tr("Arx was uninstalled. If it wasn't you, someone with root on that "
-                                              "server is removing its defense."))
+                rem = p.get("removed") if isinstance(p.get("removed"), dict) else None
+                if rem is not None and p.get("signer") == "gate":
+                    # 0.1.2 (gatesign): el gate de ese servidor firmó que se quita con permiso (o, sin cuentas, que lo
+                    # quita root con su paquete)
+                    a["removed"] = {"permit": True, "who": printable(str(rem.get("who") or ""))[:32] or None,
+                                    "used_at": rem.get("used_at"), "boot_id": rem.get("boot_id"), "at": _iso(now)}
+                    if rem.get("who"):
+                        self.alert(a, "med", None, tr("Arx was uninstalled with the permit of {who}.",
+                                                      who=printable(str(rem.get("who")))[:32]))
+                    else:
+                        self.alert(a, "med", None, tr("Arx was uninstalled. If it wasn't you, someone with root on "
+                                                      "that server is removing its defense."))
+                elif p.get("signer") == "gate":
+                    # su gate firma los latidos y no dio ese permiso: una retirada sin permiso
+                    a["removed"] = {"permit": False, "at": _iso(now)}
+                    self.alert(a, "crit", None, tr("Arx was UNINSTALLED without a permit: its gate did not vouch for "
+                                                   "the removal. Someone with root may be removing its defense."))
+                else:
+                    self.alert(a, "med", None, tr("Arx was uninstalled. If it wasn't you, someone with root on that "
+                                                  "server is removing its defense."))
             elif why == "witness_removed":
                 a["status"] = "removed"
                 self.alert(a, "med", None, tr("it stopped using this witness (arx witness remove)"))
@@ -756,11 +811,25 @@ class Witness:
             chain = a["chain"] = {"id": anc["id"], "seq": -1, "head": logchain.genesis_prev(anc["id"]),
                                   "ep": None, "key": anc["key"], "key_ep": anc["ep"],
                                   "anchor": dict(anc), "restarted": _iso(now)}
+        elif isinstance(anc, dict) and anc.get("rekey") is True and anc.get("id") == chain.get("id") \
+                and isinstance(anc.get("ep"), int) and _hex(anc.get("key"), 64) \
+                and anc["ep"] > int(chain.get("key_ep", chain.get("ep") or 0) or 0):
+            # 0.1.2 (gatesign): su llave del registro se sustituyó (log_rekey); la nueva llega en el latido firmado, por
+            # el canal fijado: desde su época se sigue con ella (lo de antes, con la de antes)
+            nxt = chain.setdefault("next_keys", {})
+            nxt[str(anc["ep"])] = anc["key"]
+            hist = chain.setdefault("rekeys", [])
+            if not any(r.get("ep") == anc["ep"] for r in hist if isinstance(r, dict)):
+                hist.append({"ep": anc["ep"], "key": anc["key"], "at": _iso(now)})
+                self.event(a, tr("its incident log key was replaced from epoch {ep} on (by its gate)", ep=anc["ep"]))
         if not chain.get("id"):
             return 200, {"ok": True, "ack": {}}
         keys = {}
         if _hex(chain.get("key"), 64):
             keys[int(chain.get("key_ep", chain.get("ep") or 0) or 0)] = bytes.fromhex(chain["key"])
+        for e, k in (chain.get("next_keys") or {}).items():
+            if str(e).isdigit() and _hex(k, 64):
+                keys.setdefault(int(e), bytes.fromhex(k))
         v = logchain.Verifier(keys, keys_for=chain["id"], chain_id=chain["id"], seq=chain.get("seq"),
                               head=chain.get("head"))
         v.ep = chain.get("ep")
@@ -818,6 +887,9 @@ class Witness:
                     self._check_removed(a, g, now)
             if v.kkey is not None:    # la llave avanza también aquí, por la misma cadena: el testigo guarda la de ahora
                 chain["key"], chain["key_ep"] = v.kkey.hex(), v.kep
+                if chain.get("next_keys"):   # gatesign: las nuevas ya alcanzadas no hacen falta más
+                    chain["next_keys"] = {e: k for e, k in chain["next_keys"].items()
+                                          if str(e).isdigit() and int(e) > v.kep}
             for prob in v.problems[:3]:
                 self.alert(a, "crit", f"chain:{prob.get('seq')}", tr("its incident log does not add up at line "
                                                                      "{seq}: {what}", seq=prob.get("seq"),
@@ -838,6 +910,9 @@ class Witness:
                           "are gone: skipped or removed before they were sent); the witness checks the chain again "
                           "from line {c}", a=gap_alert[0], b=gap_alert[1], c=gap_alert[1] + 1))
         ack = {"id": chain["id"], "seq": chain.get("seq"), "key_ep": chain.get("key_ep", chain.get("ep"))}
+        reks = [r.get("ep") for r in chain.get("rekeys") or [] if isinstance(r, dict) and isinstance(r.get("ep"), int)]
+        if reks:
+            ack["rekey_ep"] = max(reks)   # gatesign: la última llave sustituida que tiene este testigo
         if gap is not None:
             return 409, {"ok": False, "want_from": gap, "ack": ack}
         return 200, {"ok": True, "ack": ack}
@@ -1172,8 +1247,14 @@ class Witness:
             return {"ok": False, "problems": [{"what": tr("unknown server")}]}
         anc = (a.get("chain") or {}).get("anchor") or {}
         keys = {int(anc["ep"]): bytes.fromhex(anc["key"])} if _hex(anc.get("key"), 64) else {}
+        for r in (a.get("chain") or {}).get("rekeys") or []:   # gatesign: las llaves sustituidas, desde su época
+            if isinstance(r, dict) and isinstance(r.get("ep"), int) and _hex(r.get("key"), 64):
+                keys.setdefault(r["ep"], bytes.fromhex(r["key"]))
         v = logchain.Verifier(keys, keys_for=anc.get("id"), chain_id=anc.get("id"), seq=anc.get("seq"),
                               head=anc.get("head"))
+        # 0.1.2 (gatesign): en un servidor cuyo gate firma, lo que escribió su CLI llega sin sellar y lo ata la siguiente
+        # línea del guardián: al final de la copia, aún no es un problema
+        v.pending_ok = a.get("gate_signed") is True
         try:
             for n, raw in logchain.lines_of(self._copy_path(a["id"])):
                 _cid, seq = _seq(raw)
@@ -1359,7 +1440,40 @@ def ensure_cert(base: Path | None = None) -> str:
             raise RuntimeError(tr("could not create the witness certificate with openssl: {e}",
                                   e=(r.stderr or "").strip()[:200]))
         os.chmod(key, 0o600)
+    sign_key(base)   # 0.1.2 (gatesign): su llave propia, junto al certificado
     return pin_of(cert)
+
+
+def sign_key_path(base: Path | None = None) -> Path:
+    return (base or base_dir()) / "tls" / "sign.key"
+
+
+def sign_key(base: Path | None = None) -> bytes:
+    """0.1.2 (gatesign): the witness's own Ed25519 key (0600, made once): with it the witness signs what it saw of a
+    host's earlier Arx when that host pairs again. Its public half goes with the pin in `arx witness pair`."""
+    path = sign_key_path(base)
+    try:
+        with open(path, "rb") as f:
+            raw = bytes.fromhex(f.read().decode("ascii").strip())
+        if len(raw) == 32:
+            return raw
+    except (FileNotFoundError, ValueError, UnicodeDecodeError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = secrets.token_bytes(32)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write((raw.hex() + "\n").encode("ascii"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return raw
+
+
+def sign_public(base: Path | None = None) -> str:
+    from arx import ed25519
+    return ed25519.public_key(sign_key(base)).hex()
 
 
 def pin_of(cert: Path) -> str:
@@ -1690,10 +1804,11 @@ def print_pair(base: Path | None = None, url_hint: str | None = None) -> int:
         return 1
     code = new_code(base)
     pin = pin_of(cert)
+    key = sign_public(base)
     host = url_hint or f"https://{os.uname().nodename}:{DEFAULT_PORT}"
     print(tr("One-time pairing code (15 minutes): {code}", code=code))
     print(tr("On the server to protect, run:"))
-    print(f"  arx witness add {host} --pin {pin} --code {code}")
+    print(f"  arx witness add {host} --pin {pin} --code {code} --key {key}")
     print(tr("  (use the address at which that server reaches this one)"))
     return 0
 
