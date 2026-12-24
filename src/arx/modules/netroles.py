@@ -1,0 +1,82 @@
+"""Arx · netroles — los servicios cuya tarea es la red o la hora de este host, comprobados contra su paquete (0.1.3).
+
+Un cliente de DHCP abre un socket de paquete, un demonio de rutas uno crudo y el de la hora habla por UDP con direcciones sueltas:
+es su trabajo, y no se dice. Que un servicio se llame como uno de ellos no basta: su unidad es la de un paquete, nada cambia lo que
+arranca, y el programa que lo hace es el de ese mismo paquete, sin tocar. Un ayudante conocido (`dhclient` dentro de
+NetworkManager) vale con ser de un paquete. En un host sin base de paquetes contra la que mirar, vale el nombre."""
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+NETWORK = frozenset((
+    "systemd-networkd", "NetworkManager", "networking", "ifup@", "dhcpcd", "dhcpcd@", "dhclient", "dhclient@", "isc-dhcp-server",
+    "isc-dhcp-server6", "kea-dhcp4-server", "dhcpd", "dnsmasq", "wpa_supplicant", "wpa_supplicant@", "hostapd", "hostapd@", "lldpd", "lldpad",
+    "keepalived", "vrrpd", "frr", "bird", "quagga", "radvd", "ndppd", "conntrackd", "ptp4l", "ptp4l@", "phc2sys", "phc2sys@", "timemaster",
+    "ovs-vswitchd", "openvswitch-switch", "libvirtd", "virtnetworkd", "arpwatch", "arpwatch@", "suricata", "snort", "zeek", "softflowd",
+    "pmacctd", "ntopng"))
+CLOCKS = frozenset(("systemd-timesyncd", "chrony", "chronyd", "ntp", "ntpd", "ntpsec", "openntpd", "ntpd-rs"))
+HELPERS = frozenset(("dhclient", "dhcpcd", "udhcpc", "dnsmasq", "wpa_supplicant", "hostapd", "radvd"))
+KEEP_S = 3600.0
+KEPT_MAX = 256
+_lock = threading.Lock()
+_kept: dict[tuple, tuple[float, bool]] = {}      # (unidad, programa, sus paquetes) → (cuándo, sí o no)
+
+
+def reset() -> None:
+    with _lock:
+        _kept.clear()
+
+
+def named(who: str, names: frozenset) -> str | None:
+    """La unidad de ese actor («unit:…») si se llama como una de `names`."""
+    if not who.startswith("unit:"):
+        return None
+    base = who[5:].removesuffix(".service")
+    return who[5:] if base in names or "@" in base and base.partition("@")[0] + "@" in names else None
+
+
+def verified(unit: str, pid: int) -> bool | None:
+    """¿Ese proceso es el programa del paquete de esa unidad? None si no se puede saber ahora."""
+    from arx.modules import pkgdb, provenance
+    if not provenance.available():
+        return True
+    exe = provenance._exe(pid)
+    if not exe:
+        return None
+    exe = exe.removesuffix(" (deleted)")             # se actualizó con el servicio en marcha
+    try:
+        key, now = (unit, exe, pkgdb.generation()), time.monotonic()
+        with _lock:
+            hit = _kept.get(key)
+        if hit and now - hit[0] < KEEP_S:
+            return hit[1]
+        got = _of_its_package(unit, exe)
+    except provenance.NoAnswer:
+        return None
+    with _lock:
+        if len(_kept) >= KEPT_MAX:
+            _kept.clear()
+        _kept[key] = (now, got)
+    return got
+
+
+def _of_its_package(unit: str, exe: str) -> bool:
+    from arx.modules import provenance
+    name = os.path.basename(exe)
+    pkg = provenance.package_of(exe)
+    if not pkg or provenance._INTERPRETER_RE.match(name) or provenance.intact(exe, pkg) is False:
+        return False
+    frag, drops = provenance._unit_files(unit)
+    whose = provenance.package_of(frag) if frag else None
+    if not whose or provenance._risky_dropins(drops):
+        return False
+    return name in HELPERS or provenance.source_package(whose) == provenance.source_package(pkg)
+
+
+def all_verified(unit: str, path: str | None) -> bool:
+    """¿Lo son todos los procesos de ese servicio?"""
+    from arx.modules import profile
+    pids = profile._cgroup_pids(path) if path else []
+    return 0 < len(pids) <= 16 and all(verified(unit, p) for p in pids)

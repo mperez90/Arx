@@ -13,7 +13,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx.modules import attack, baseline, egressbook, flowwatch, netcover, rawsock  # noqa: E402
+from arx.modules import attack, baseline, egressbook, flowwatch, netcover, netroles, provenance, rawsock  # noqa: E402
 
 NOW, DAY = 1_790_000_000.0, 86400
 PACKET = "sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n"
@@ -22,6 +22,14 @@ RAW = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrns
 
 def raw(inode: int, proto: int, addr: str = "00000000") -> str:
     return f"  {proto}: {addr}:{proto:04X} {addr}:0000 07 00000000:00000000 00:00000000 00000000     0        0 {inode} 2 0000000000000000 0\n"
+
+
+def stat(pid: int, parent: int, tty: int = 0) -> str:
+    return f"{pid} (a) b) S {parent} {pid} {pid} {tty} -1 " + "0 " * 13 + "5000 0\n"
+
+
+def owned(who: str, pid: int = 10) -> dict:
+    return {"who": who, "label": who, "program": "python3", "pid": pid, "exe": "/usr/bin/python3", "path": "x", "born": 0.0, "alone": None}
 
 
 def packet(inode: int, proto: str = "0800") -> str:
@@ -54,34 +62,102 @@ class Table(Case):
         self.assertEqual(rawsock.table("self", self.proc), {501: "packet"})
 
     def test_whose_it_is(self):
-        self.put(10, cgroup="0::/system.slice/web.service\n", comm="python3\n")
+        self.put(10, cgroup="0::/system.slice/web.service\n", comm="python3\n", stat=stat(10, 1))
+        os.symlink("/usr/bin/python3.13 (deleted)", f"{self.proc}/10/exe")
         with mock.patch.object(netcover, "image_of", lambda what: None):
             got = rawsock._owner(10, self.proc)
-        self.assertEqual((got[0], got[2], got[3]), ("unit:web.service", "python3", 10))
+        hz = os.sysconf("SC_CLK_TCK")
+        self.assertEqual({k: got[k] for k in ("who", "program", "exe", "pid", "path", "born", "alone")},
+                         {"who": "unit:web.service", "program": "python3", "exe": "/usr/bin/python3.13", "pid": 10,
+                          "path": "system.slice/web.service", "born": 5000 / hz, "alone": None})
         self.assertIsNone(rawsock._owner(11, self.proc))
+        self.assertFalse(rawsock._gone(got, self.proc))
+        self.assertTrue(rawsock._gone({**got, "born": 1.0}, self.proc))              # el número es ahora de otro
+        self.assertTrue(rawsock._gone({**got, "pid": 11}, self.proc))
+
+    def test_who_was_left_alone(self):
+        scope = "0::/user.slice/user-0.slice/session-4.scope\n"
+        for pid, parent, tty, cgroup in ((20, 1, 0, "0::/system.slice/ssh.service\n"), (21, 20, 0, scope), (22, 21, 34816, scope), (23, 21, 0, scope),
+                                         (24, 22, 34816, scope), (30, 1, 0, scope), (31, 30, 0, scope), (32, 1, 34816, scope), (33, 99, 0, scope)):
+            self.put(pid, cgroup=cgroup, stat=stat(pid, parent, tty))
+        path = scope[3:].strip().strip("/")
+        self.assertEqual({p: rawsock._alone(p, path, self.proc) for p in (22, 23, 24, 30, 31, 32, 33, 40)},
+                         {22: False, 23: False, 24: False,                     # con terminal, o por SSH sin ella: alguien está con ello
+                          30: True, 31: True,                                  # quien lo lanzó se fue
+                          32: False, 33: False, 40: False})
 
 
 class Scan(Case):
+    """`tables`: lo que da el núcleo; `owner`: {inodo: pid}; `at`: el reloj, un minuto por vuelta."""
+
+    def setUp(self):
+        super().setUp()
+        self.tables, self.owner, self.asked, self.gone, self.at = {"self": {}}, {}, [], set(), 0.0
+        self.who, self.alone = {}, set()
+        for obj, name, fn in ((rawsock, "table", lambda pid="self", proc="/proc": dict(self.tables.get(pid, {}))),
+                              (flowwatch, "spaces", lambda within=90.0: {"net:[1]": 90}),
+                              (flowwatch, "_owner_pids", lambda inodes: self.asked.append(set(inodes)) or {i: self.owner[i] for i in inodes if i in self.owner}),
+                              (rawsock, "_owner", lambda pid, proc="/proc": owned(self.who.get(pid, f"unit:s{pid}.service"), pid=pid)),
+                              (rawsock, "_gone", lambda of, proc="/proc": of["pid"] in self.gone),
+                              (rawsock, "_alone", lambda pid, path, proc="/proc": pid in self.alone)):
+            p = mock.patch.object(obj, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def turn(self, minutes=1):
+        for _ in range(minutes):
+            rawsock.scan(self.at)
+            self.at += 60
+
+    def test_nobody_has_it(self):
+        self.tables["self"] = {1: "packet"}
+        self.turn(16)
+        self.assertEqual((len(self.asked), rawsock._state["lost"][1][0]), (5, 5))        # al verlo, y al minuto, a los 3, 7 y 15
+        self.turn(200)
+        self.assertEqual(len(self.asked), 5 + 4)                                         # y después, cada vez con más espera, hasta una hora
+        self.owner[1] = 7
+        self.turn(61)
+        self.assertEqual((rawsock._state["of"][1]["pid"], rawsock._state["lost"]), (7, {}))
+        self.tables["self"] = {2: "packet"}
+        self.turn()
+        self.tables["self"] = {}
+        self.turn()
+        self.assertEqual((rawsock._state["of"], rawsock._state["lost"]), ({}, {}))
+
+    def test_who_opened_it_left_and_its_child_has_it(self):
+        self.tables["self"], self.owner = {1: "packet"}, {1: 10}
+        self.turn(2)
+        self.gone, self.owner = {10}, {1: 11}
+        self.turn()
+        self.assertEqual((rawsock._state["of"][1]["pid"], self.asked), (11, [{1}, {1}]))
+
+    def test_since_when_it_is_alone(self):
+        self.tables["self"], self.owner = {1: "packet", 2: "packet"}, {1: 10, 2: 20}
+        self.who[10], self.alone = "session:ana", {20}
+        self.turn(2)
+        self.assertIsNone(rawsock._state["of"][1]["alone"])
+        self.alone = {10, 20}
+        self.turn(3)
+        self.assertEqual([rawsock._state["of"][i]["alone"] for i in (1, 2)], [120.0, None])     # de un servicio no se mira
+        self.alone = set()
+        self.turn()
+        self.assertIsNone(rawsock._state["of"][1]["alone"])
+
     def test_only_what_was_not_there_is_looked_for(self):
-        tables, asked = {"self": {1: "packet"}, 90: {2: "raw 6"}}, []
-        owner = {1: 10, 2: 20, 3: 30}
-        with mock.patch.object(rawsock, "table", lambda pid="self", proc="/proc": dict(tables.get(pid, {}))), \
-                mock.patch.object(flowwatch, "spaces", lambda within=90.0: {"net:[1]": 90}), \
-                mock.patch.object(flowwatch, "_owner_pids", lambda inodes: asked.append(set(inodes)) or {i: owner[i] for i in inodes if i in owner}), \
-                mock.patch.object(rawsock, "_owner", lambda pid, proc="/proc": (f"unit:s{pid}.service", f"s{pid}", "x", pid)):
-            rawsock.scan()
-            rawsock.scan()
-            self.assertEqual((asked, rawsock._state["now"]), ([{1, 2}], {1: "packet", 2: "raw 6"}))
-            tables["self"] = {3: "packet", 4: "packet"}
-            rawsock.scan()
-            rawsock.scan()
-            self.assertEqual(asked, [{1, 2}, {3, 4}])                       # el 4 no era de nadie: no se vuelve a buscar
-            self.assertEqual({i: o and o[0] for i, o in rawsock._state["of"].items()}, {2: "unit:s20.service", 3: "unit:s30.service", 4: None})
-            with mock.patch.object(rawsock, "KNOWN_MAX", 3):
-                tables["self"] = {3: "packet", 5: "packet", 6: "packet"}
-                owner[5] = 50
-                rawsock.scan()
-            self.assertEqual(len(rawsock._state["of"]), 3)
+        self.tables, self.owner = {"self": {1: "packet"}, 90: {2: "raw 6"}}, {1: 10, 2: 20, 3: 30}
+        self.turn(2)
+        self.assertEqual((self.asked, rawsock._state["now"]), ([{1, 2}], {1: "packet", 2: "raw 6"}))
+        self.tables["self"] = {3: "packet"}
+        self.turn(2)
+        self.assertEqual(self.asked, [{1, 2}, {3}])
+        self.assertEqual({i: o["who"] for i, o in rawsock._state["of"].items()}, {2: "unit:s20.service", 3: "unit:s30.service"})
+
+    def test_there_is_a_top(self):
+        self.tables["self"], self.owner = {i: "packet" for i in range(1, 6)}, {i: 10 for i in range(1, 6)}
+        with mock.patch.object(rawsock, "KNOWN_MAX", 3):
+            self.turn(59)
+        self.assertEqual((len(rawsock._state["of"]), len(self.asked)), (3, 1))           # y no los busca cada minuto
+        self.assertEqual({n for n, _next in rawsock._state["lost"].values()}, {0})
 
 
 class Told(Case):
@@ -100,9 +176,13 @@ class Told(Case):
             q.start()
             self.addCleanup(q.stop)
 
-    def there(self, *socks):
-        rawsock._state.update(now={i: k for i, (_w, k) in enumerate(socks)},
-                              of={i: w and (w, f"servicio {w[5:]}", "python3", 10) for i, (w, _k) in enumerate(socks)})
+        q = mock.patch.object(rawsock, "_uptime", lambda: 1e6)
+        q.start()
+        self.addCleanup(q.stop)
+
+    def there(self, *socks, **more):
+        rawsock._state.update(now={i: k for i, (_w, k) in enumerate(socks)}, at=5000.0,
+                              of={i: {**owned(w), "label": f"servicio {w[5:]}", **more} for i, (w, _k) in enumerate(socks)})
 
     def test_a_service_that_had_none(self):
         self.there(("unit:web.service", "packet"), ("unit:web.service", "raw 6"), ("unit:db.service", "packet"))
@@ -119,9 +199,43 @@ class Told(Case):
         self.there(("image:web", "packet"), ("cron:ana", "raw 6"), ("pod:x/y", "packet"))
         self.assertEqual([f["target"]["principal"] for f in rawsock.findings([], now=NOW)], ["cron:ana", "image:web", "pod:x/y"])
 
-    def test_neither_who_carries_the_network_nor_a_session(self):
-        self.there(("unit:systemd-networkd.service", "packet"), ("unit:ifup@eth0.service", "packet"), ("unit:keepalived.service", "raw 112"),
-                   ("session:ana", "packet"), ("uid:root", "packet"), (None, "packet"))
+    def test_who_carries_the_network(self):
+        its = ("systemd-networkd", "ifup@eth0", "keepalived", "ovs-vswitchd")
+        self.there(*((f"unit:{n}.service", "packet") for n in its))
+        asked = []
+        for answer, told, learned in ((True, 0, []), (None, 0, []), (False, 4, [("raw_sockets", sorted(f"unit:{n}.service packet" for n in its))])):
+            self.learned.clear()
+            with mock.patch.object(netroles, "verified", lambda unit, pid, answer=answer: asked.append((unit, pid)) or answer):
+                self.assertEqual(len(rawsock.findings([], now=NOW)), told, answer)
+                self.assertEqual((rawsock.findings([], learning=True, now=NOW), self.learned), ([], learned))   # sin comprobar, tampoco se aprende
+        self.assertIn(("ifup@eth0.service", 10), asked)
+
+    def test_a_session_while_somebody_is_there(self):
+        for who in ("session:ana", "uid:root"):
+            for alone, born, told in ((None, 1e6 - 60, 0), (5000.0 - rawsock.ALONE_S, 1e6 - 60, 1), (5001.0 - rawsock.ALONE_S, 1e6 - 60, 0),
+                                      (None, 1e6 - rawsock.LONG_S, 1), (None, 1e6 - rawsock.LONG_S + 1, 0)):
+                self.there((who, "packet"), alone=alone, born=born, exe="/usr/bin/x")
+                got = rawsock.findings([], now=NOW)
+                self.assertEqual([f["item"] for f in got], [f"{who} /usr/bin/x packet"] * told, (who, alone, born))
+        self.there(("session:ana", "packet"), alone=0.0, exe="/usr/bin/x")
+        self.assertEqual(rawsock.findings(["session:ana /usr/bin/x packet"], now=NOW), [])
+        self.assertEqual(len(rawsock.findings(["session:ana /usr/bin/y packet"], now=NOW)), 1)     # aceptar un programa no vale para otro
+
+    def test_what_a_session_left_is_not_usual_because_arx_has_just_come(self):
+        egressbook.part("since")["rawsock"] = {"at": NOW - DAY}
+        self.there(("session:ana", "packet"), ("unit:web.service", "packet"), alone=0.0)
+        self.assertEqual([f["target"]["principal"] for f in rawsock.findings([], now=NOW)], ["session:ana"])
+        self.assertEqual(self.learned, [("raw_sockets", ["unit:web.service packet"])])
+        self.assertEqual(rawsock.findings([], learning=True, now=NOW), [])
+
+    def test_the_one_nobody_has(self):
+        rawsock._state.update(now={1: "packet", 2: "packet", 3: "raw 6"}, of={}, lost={1: (5, 0.0), 2: (4, 0.0), 3: (4, 0.0)}, at=5000.0)
+        (f,) = rawsock.findings([], now=NOW)
+        self.assertEqual((f["item"], f["sev"], f["kind"], f["target"]), ("nobody packet", "med", "raw_socket", {"sockets": ["packet"]}))
+        self.assertIn("ningún proceso lo enseña como suyo", f["detail"])
+        self.assertEqual(rawsock.findings(["nobody packet"], now=NOW), [])
+        self.assertEqual((rawsock.findings([], learning=True, now=NOW), self.learned), ([], []))
+        rawsock._state["lost"] = {1: (4, 0.0)}
         self.assertEqual(rawsock.findings([], now=NOW), [])
 
     def test_what_is_there_at_first_or_while_learning_is_usual(self):
@@ -138,6 +252,65 @@ class Told(Case):
         self.assertEqual(rawsock.findings([], now=NOW), [])
         self.assertEqual(self.learned, [("raw_sockets", ["unit:web.service packet"])] * 2)
         self.assertEqual(len(rawsock.findings([], now=NOW + 2 * DAY)), 1)
+
+
+class ByItsPackage(unittest.TestCase):
+    """¿Es el servicio de red u hora del paquete, o solo se llama igual?"""
+
+    def setUp(self):
+        netroles.reset()
+        self.addCleanup(netroles.reset)
+        self.exe, self.frag, self.drops, self.sound, self.asked = "/usr/sbin/keepalived", "/lib/systemd/system/keepalived.service", [], True, []
+        self.pkgs = {"/usr/sbin/keepalived": "keepalived", "/lib/systemd/system/keepalived.service": "keepalived", "/usr/bin/python3.13": "keepalived",
+                     "/usr/sbin/dhclient": "isc-dhcp-client", "/usr/bin/tcpdump": "tcpdump"}
+        for name, fn in (("available", lambda: True), ("_exe", lambda pid: self.exe), ("package_of", lambda p: self.pkgs.get(p)),
+                         ("intact", lambda p, pkg: self.sound), ("source_package", lambda p: p), ("_risky_dropins", lambda d: d),
+                         ("_unit_files", lambda unit: self.asked.append(unit) or (self.frag, self.drops))):
+            p = mock.patch.object(provenance, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch("arx.modules.pkgdb.generation", lambda: "1")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def ok(self, **more):
+        netroles.reset()
+        for k, v in more.items():
+            setattr(self, k, v)
+        return netroles.verified("keepalived.service", 10)
+
+    def test_the_one_of_the_package(self):
+        self.assertIs(self.ok(), True)
+        self.assertIs(netroles.verified("keepalived.service", 10), True)
+        self.assertEqual(self.asked, ["keepalived.service"])                      # una vez, y se guarda
+        self.assertIs(self.ok(exe="/usr/sbin/keepalived (deleted)"), True)        # se actualizó con él en marcha
+        self.assertIs(self.ok(sound=None), True)
+        self.assertIs(self.ok(exe="/usr/sbin/dhclient"), True)                    # un ayudante conocido
+
+    def test_only_its_name(self):
+        for more in ({"exe": "/usr/bin/python3.13"}, {"exe": "/usr/bin/tcpdump"}, {"exe": "/opt/x"}, {"frag": "/etc/systemd/system/keepalived.service"},
+                     {"frag": None}, {"drops": ["/etc/x.conf"]}, {"sound": False}):
+            before = dict(exe=self.exe, frag=self.frag, drops=self.drops, sound=self.sound)
+            self.assertIs(self.ok(**more), False, more)
+            self.assertIs(self.ok(**before), True)
+
+    def test_when_it_cannot_be_known(self):
+        self.assertIsNone(self.ok(exe=None))
+        self.exe = "/usr/sbin/keepalived"
+        with mock.patch.object(provenance, "package_of", side_effect=provenance.NoAnswer("x")):
+            self.assertIsNone(self.ok())
+        self.assertIs(self.ok(), True)                                            # no se guardó el «no se sabe»
+        with mock.patch.object(provenance, "available", lambda: False):
+            self.assertIs(self.ok(frag=None), True)                               # sin base de paquetes, vale el nombre
+
+    def test_names(self):
+        self.assertEqual([netroles.named(w, netroles.NETWORK) for w in ("unit:frr.service", "unit:ifup@eth0.service", "unit:frr2.service", "image:frr", "unit:web@frr.service")],
+                         ["frr.service", "ifup@eth0.service", None, None, None])
+
+    def test_every_process_of_the_service(self):
+        with mock.patch("arx.modules.profile._cgroup_pids", lambda path: {"a": [1, 2], "b": [1, 3], "c": list(range(17))}.get(path, [])), \
+                mock.patch.object(netroles, "verified", lambda unit, pid: pid != 3):
+            self.assertEqual([netroles.all_verified("x", p) for p in ("a", "b", "c", "d", None)], [True, False, False, False, False])
 
 
 if __name__ == "__main__":

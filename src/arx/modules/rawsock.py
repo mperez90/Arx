@@ -1,4 +1,4 @@
-"""Arx · rawsock — qué servicio o contenedor tiene abierto un socket que manda y lee paquetes por su cuenta (0.1.3).
+"""Arx · rawsock — quién tiene abierto un socket que manda y lee paquetes por su cuenta (0.1.3).
 
 Lo que sale por un socket de paquete (`AF_PACKET`) o por uno crudo (`SOCK_RAW`) lo escribe entero el programa: no abre una conexión
 que contar, y el de paquete ni siquiera pasa por el firewall. Hacen falta privilegios, y pocos servicios los usan. Aquí se mira
@@ -6,15 +6,18 @@ quién tiene uno:
 
   · cada minuto, las tablas que el núcleo da de cada espacio de red (`/proc/net/packet`, `raw`, `raw6`), en el host y en los
     contenedores. Lo normal es que estén vacías o con lo de siempre, y entonces es leer tres ficheros;
-  · de un socket que no estaba, qué proceso lo tiene y en qué servicio o contenedor corre;
+  · de un socket que no estaba, qué proceso lo tiene y en qué servicio o contenedor corre. Si nadie lo tiene, se busca otra vez, cada
+    vez con más espera, y si sigue sin dueño también se dice;
   · lo de la primera semana, y lo que hay mientras se aprende, es lo normal. Después avisa en medio, sin acción.
 
-Los de ICMP (un `ping`, un monitor) no cuentan; ni los de quien lleva la red de este host (el cliente de DHCP, un demonio de VRRP o de
-rutas), ni los de una sesión: quien administra captura tráfico para mirar un problema."""
+Quien administra captura tráfico para mirar un problema: lo de una sesión no se dice mientras alguien está con ello. Sí cuando el
+programa se quedó solo (sin terminal y sin nadie de su sesión por encima) o lleva LONG_S abierto. Los de ICMP (un `ping`, un
+monitor) no cuentan, ni los servicios que llevan la red de este host, comprobados contra su paquete (`netroles`)."""
 from __future__ import annotations
 
 import os
 import threading
+import time
 
 from arx.i18n import tr
 from arx.redact import printable
@@ -25,18 +28,18 @@ PINGS = frozenset((1, 58))
 FILES = ("packet", "raw", "raw6")
 TABLE_MAX = 1 << 20
 KNOWN_MAX = 4096
-# los servicios cuya tarea es la red de este host: abren estos sockets cuando cambia una interfaz o caduca una concesión
-NETWORK = frozenset((
-    "systemd-networkd", "NetworkManager", "networking", "ifup@", "dhcpcd", "dhclient", "isc-dhcp-server", "isc-dhcp-server6", "kea-dhcp4-server",
-    "dnsmasq", "wpa_supplicant", "hostapd", "lldpd", "keepalived", "vrrpd", "frr", "bird", "quagga", "libvirtd", "virtnetworkd", "arpwatch",
-    "suricata", "snort", "zeek", "softflowd", "pmacctd", "ntopng"))
+NOBODY = "nobody"             # un socket que ningún proceso enseña como suyo
+LOOKS = 5                     # las veces que se busca antes de decirlo: al verlo y al cabo de 1, 3, 7 y 15 min
+AGAIN_MAX_S = 3600
+ALONE_S = 300                 # solo durante este tiempo: cerrar una sesión tarda un momento en llevarse lo suyo
+LONG_S = 12 * 3600
 _lock = threading.Lock()
-_state: dict = {"now": None, "of": {}}      # lo que hay; {inodo: (quién, cómo se le llama, programa, pid) o None}
+_state: dict = {"now": None, "of": {}, "lost": {}}      # lo que hay; {inodo: de quién es}; {inodo: (veces, cuándo toca otra)}
 
 
 def reset() -> None:
     with _lock:
-        _state.update(now=None, of={})
+        _state.update(now=None, of={}, lost={})
 
 
 # ── lo que da el núcleo ──────────────────────────────────────────────────────
@@ -63,80 +66,162 @@ def table(pid="self", proc: str = "/proc") -> dict[int, str]:
     return out
 
 
-def _owner(pid: int, proc: str = "/proc") -> tuple[str, str, str, int] | None:
+def _cgroup(pid: int, proc: str) -> str:
+    with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
+        return f.read(4096).strip().rpartition("::")[2].strip("/")
+
+
+def _stat(pid: int, proc: str) -> tuple[int, int, float]:
+    """(su padre, su terminal, segundos desde el arranque del sistema en que nació)."""
+    with open(f"{proc}/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
+        p = f.read(4096).rpartition(")")[2].split()
+    return int(p[1]), int(p[4]), int(p[19]) / (os.sysconf("SC_CLK_TCK") or 100)
+
+
+def _owner(pid: int, proc: str = "/proc") -> dict | None:
     from arx.modules import imds, netcover
     try:
-        with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
-            path = f.read(4096).strip().rpartition("::")[2].strip("/")
+        path = _cgroup(pid, proc)
         with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
             comm = f.read(64).strip()
-        uid = os.stat(f"{proc}/{pid}").st_uid
-    except OSError:
+        uid, born = os.stat(f"{proc}/{pid}").st_uid, _stat(pid, proc)[2]
+    except (OSError, ValueError, IndexError):
         return None
-    return (*imds.principal({"uid": uid, "via": "host"}, path, netcover.image_of), comm, pid)
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = comm
+    who, label = imds.principal({"uid": uid, "via": "host"}, path, netcover.image_of)
+    return {"who": who, "label": label, "program": comm, "pid": pid, "exe": exe, "path": path, "born": born, "alone": None}
 
 
-def scan() -> None:
+def _alone(pid: int, path: str, proc: str = "/proc") -> bool:
+    """¿Se quedó solo? Sin terminal, y por encima solo procesos de su sesión hasta el primero del sistema: quien lo lanzó ya no está."""
+    try:
+        for up in range(64):
+            parent, tty, _born = _stat(pid, proc)
+            if not up and tty:
+                return False
+            if parent <= 1:
+                return True
+            if _cgroup(parent, proc) != path:        # quien la abrió (el servidor SSH, un gestor de sesiones) sigue ahí
+                return False
+            pid = parent
+    except (OSError, ValueError, IndexError):
+        return False
+    return False
+
+
+def _gone(of: dict, proc: str = "/proc") -> bool:
+    """¿Terminó el proceso que lo tenía? Quien se hace demonio abre, se bifurca y termina: el socket es ahora de su hijo."""
+    try:
+        return _stat(of["pid"], proc)[2] != of["born"]
+    except (OSError, ValueError, IndexError):
+        return True
+
+
+def _by_hand(who: str) -> bool:
+    return who.startswith(("session:", "uid:"))
+
+
+def scan(now: float | None = None) -> None:
     """Los sockets de ahora, del host y de los contenedores con su red, y de quién es cada uno que no estaba."""
     from arx.modules import flowwatch
-    now = table()
+    at = time.monotonic() if now is None else now
+    here = table()
     for pid in flowwatch.spaces().values():
-        now.update(table(pid))
-    known = _state["of"]
-    fresh = {i for i in now if i not in known}
-    owners = flowwatch._owner_pids(fresh) if fresh else {}
+        here.update(table(pid))
+    known, lost = _state["of"], _state["lost"]
     with _lock:
-        for i in [i for i in known if i not in now]:
+        for i in [i for i, of in known.items() if i not in here or _gone(of)]:
             known.pop(i)
-        for i in fresh:
-            if len(known) < KNOWN_MAX:
-                known[i] = _owner(owners[i]) if i in owners else None       # None: se cerró antes de saber de quién era
-        _state["now"] = now
+    asked = {i for i in here if i not in known and at >= lost.get(i, (0, at))[1]}
+    owners = flowwatch._owner_pids(asked) if asked else {}
+    with _lock:
+        for i in [i for i in lost if i not in here]:
+            lost.pop(i)
+        for i in asked:
+            of = _owner(owners[i]) if i in owners else None
+            if of is not None and len(known) < KNOWN_MAX:
+                lost.pop(i, None)
+                known[i] = of
+            elif of is not None:
+                lost[i] = (0, at + AGAIN_MAX_S)
+            elif i in lost or len(lost) < KNOWN_MAX:                      # se cierra enseguida, o va de camino de un proceso a otro
+                n = lost.get(i, (0, at))[0] + 1
+                lost[i] = (n, at + min(AGAIN_MAX_S, 60 * 2 ** (n - 1)) - 5)
+        for of in known.values():
+            if _by_hand(of["who"]):
+                of["alone"] = (of["alone"] if of["alone"] is not None else at) if _alone(of["pid"], of["path"]) else None
+        _state.update(now=here, at=at)
 
 
 # ── lo que se dice ───────────────────────────────────────────────────────────
-def _counts(who: str) -> bool:
-    if who.startswith("unit:"):
-        name = who[5:].removesuffix(".service")
-        return name not in NETWORK and name.partition("@")[0] + "@" not in NETWORK
-    return who.startswith(("image:", "pod:", "container:", "cron:", "user-unit:"))
+def _uptime() -> float:
+    try:
+        with open("/proc/uptime", encoding="ascii", newline="\n") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def _counts(of: dict, at: float) -> bool:
+    who = of["who"]
+    if _by_hand(who):
+        return of["alone"] is not None and at - of["alone"] >= ALONE_S or _uptime() - of["born"] >= LONG_S
+    return who.startswith(("unit:", "image:", "pod:", "container:", "cron:", "user-unit:"))
+
+
+def _its_job(of: dict) -> bool | None:
+    """¿Es uno de los servicios que llevan la red de este host? None si no se puede comprobar ahora."""
+    from arx.modules import netroles
+    unit = netroles.named(of["who"], netroles.NETWORK)
+    return netroles.verified(unit, of["pid"]) if unit else False
 
 
 def findings(known, learning: bool = False, now: float | None = None) -> list[dict]:
     """Quién tiene un socket de estos y no lo tenía."""
-    import time
-
     from arx.modules import baseline, egressbook
     with _lock:
         if _state["now"] is None:
             return []
-        here = [(kind, _state["of"].get(i)) for i, kind in _state["now"].items()]
+        at, here = _state.get("at") or 0.0, [(kind, _state["of"].get(i)) for i, kind in _state["now"].items()]
+        lost = sorted({_state["now"][i] for i, (n, _next) in _state["lost"].items() if n >= LOOKS and i in _state["now"]})
     by: dict[str, dict] = {}
-    for kind, owner in here:
-        if owner is None or not _counts(owner[0]):
+    for kind, of in here:
+        if of is None or not _counts(of, at):
             continue
-        e = by.setdefault(owner[0], {"label": owner[1], "program": owner[2], "pid": owner[3], "kinds": set()})
-        e["kinds"].add(kind)
+        # lo de una sesión va con su programa: aceptar uno no vale para lo que esa cuenta abra después
+        name = f"{of['who']} {of['exe']}" if _by_hand(of["who"]) else of["who"]
+        by.setdefault(name, {**of, "kinds": set()})["kinds"].add(kind)
     mine, learn, out = set(known or ()), [], []
-    learning = learning or egressbook.settling("rawsock", time.time() if now is None else now)
-    for who, e in sorted(by.items()):
-        fresh = sorted(item for k in e["kinds"] if (item := printable(f"{who} {k}")) not in mine)
-        if not fresh:
+    settling = egressbook.settling("rawsock", time.time() if now is None else now)
+    for name, e in sorted(by.items()):
+        fresh = sorted(item for k in e["kinds"] if (item := printable(f"{name} {k}")) not in mine)
+        if not fresh or (job := _its_job(e)):
             continue
-        if learning or known is None:
-            learn += fresh
+        # lo que alguien dejó corriendo y se fue no es lo de siempre de este servidor, por mucho que Arx acabe de llegar
+        if learning or known is None or settling and not _by_hand(e["who"]):
+            learn += fresh if job is False else []
             continue
+        if job is None:
+            continue                                                      # se sabrá en la próxima
         kinds = sorted(e["kinds"])
-        out.append({
-            "sev": "med", "kind": "raw_socket", "set": SET, "item": " + ".join(fresh),
-            "detail": tr("{who} has a socket that writes its own packets ({kinds}), opened by {program}", who=e["label"],
-                         kinds=", ".join(kinds), program=printable(e["program"])),
-            "why": tr("what goes out through it is not a connection that can be counted. A sniffer or a hidden channel looks like this, and so "
-                      "does a network monitor: if it is yours, arx accept"),
-            "target": {"principal": who, "label": e["label"], "program": e["program"], "pid": e["pid"], "sockets": kinds},
-            "fp_key": "raw_socket|" + "|".join(fresh)})
+        out.append(_told(fresh, tr("{who} has a socket that writes its own packets ({kinds}), opened by {program}", who=e["label"],
+                                   kinds=", ".join(kinds), program=printable(e["program"])),
+                         {"principal": e["who"], "label": e["label"], "program": e["program"], "exe": e["exe"], "pid": e["pid"], "sockets": kinds}))
+    if lost and not learning and (fresh := [i for k in lost if (i := f"{NOBODY} {k}") not in mine]):
+        out.append(_told(fresh, tr("there is an open socket that writes its own packets ({kinds}) and no process shows it as its own",
+                                   kinds=", ".join(lost)), {"sockets": lost}))
     if known is None:
         baseline.adopt_items(SET, learn)             # aunque no haya nada: desde ahora lo que aparezca es nuevo
     elif learn:
         baseline.update_items(SET, learn)
     return out
+
+
+def _told(items: list[str], detail: str, target: dict) -> dict:
+    return {"sev": "med", "kind": "raw_socket", "set": SET, "item": " + ".join(items), "detail": detail,
+            "why": tr("what goes out through it is not a connection that can be counted. A sniffer or a hidden channel looks like this, and so "
+                      "does a network monitor: if it is yours, arx accept"),
+            "target": target, "fp_key": "raw_socket|" + "|".join(items)}
