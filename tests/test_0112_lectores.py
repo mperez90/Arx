@@ -227,6 +227,24 @@ class WhoWasIt(unittest.TestCase):
             got = self.look({100: (1000, "/usr/bin/cp", "cp a b"), 95: (950, PY, line)}, above=(95,))
             self.assertEqual((got["by"]["script"], got["by"].get("alone"), got.get("alone")), ("/root/copia.py", alone, None))
 
+    def test_what_was_around_its_script_at_that_moment(self):
+        asked = []
+        with mock.patch.object(fsworker, "photo", lambda *a: asked.append(a) or "f1"), \
+                mock.patch.object(secretreads, "_photos", {"at": 0.0, "spent": 0.0}):
+            got = self.look({100: (1000, PY, "python3 /root/copia.py")}, comm="copia.py")
+            self.assertEqual((got["photo"], asked), ("f1", [("/root/copia.py", "python", [], secretreads.MAX_MODULES)]))
+            got = self.look({100: (1000, "/usr/bin/cp", "cp a b"), 95: (950, "/usr/bin/node", "node /root/copia.js")}, above=(95,))
+            self.assertEqual((got["by"]["photo"], "photo" in got), ("f1", False))
+            self.assertEqual(asked[1:], [("/root/copia.js", "node", secretreads._node_homes("/usr/bin/node", None),
+                                          secretreads.MAX_NODE)])
+            for exe, line in ((PY, "python3 -I /root/copia.py"), (PERL, "perl /root/copia.pl"), (PY, "python3 -c x")):
+                self.assertNotIn("photo", self.look({100: (1000, exe, line)}))
+            clock = iter([0.0, 5.0, 6.0, 61.0, 61.0])                   # la primera costó más de lo que hay por minuto
+            with mock.patch.object(secretreads.time, "monotonic", lambda: next(clock)):
+                secretreads._photos.update(at=-100.0)
+                p = {"script": "/root/copia.py", "lang": "python"}
+                self.assertEqual([secretreads._photo(p, 0) for _ in range(3)], [{"photo": "f1"}, {"photo": None}, {"photo": "f1"}])
+
     def test_even_when_the_command_is_gone(self):
         tree = {k: v for k, v in self.TREE.items() if k != 100}
         got = self.look(tree, above=(95, 90), args=1000, comm="cp")
@@ -412,7 +430,7 @@ class _Server(unittest.TestCase):
                   mock.patch.object(secretreads, "_site_code", lambda *a: list(self.sites)),
                   mock.patch.object(fsworker, "stat", stat), mock.patch.object(fsworker, "chain", chain),
                   mock.patch.object(fsworker, "realpath", self.real),
-                  mock.patch.object(fsworker, "modules", lambda script, limit, seconds: (
+                  mock.patch.object(fsworker, "modules", lambda script, limit, seconds, since: (
                       self.asked.append(script), self.near.get(script, []))[1]),
                   mock.patch.object(fsworker, "node_modules", lambda script, homes, limit, seconds: (
                       self.asked.append((script, homes, limit)), self.near.get(script, []))[1]),
@@ -924,10 +942,28 @@ class TheModulesNextToAScript(_Server):
         with mock.patch.object(secretreads.time, "monotonic", lambda: float(next(clock))):         # cuatro segundos cada uno
             self.assertIn("a su alrededor hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
 
+    def test_it_is_as_it_was_at_that_moment(self):
+        self.content["/root/copia.py"] = "c"
+        self.accept(self.said(self.ev(PY, "/root/copia.py")))
+        now = {"photo": "f1"}
+        with mock.patch.object(fsworker, "photo", lambda *a: now["photo"]):
+            self.assertIsNone(self.said(self.ev(PY, "/root/copia.py", photo="f1")))
+            for then in ("f2", None, False):
+                f = self.nobody(self.ev(PY, "/root/copia.py", photo=then))
+                self.assertIn("Dice que fue /root/copia.py, y lo que puede cargar de su alrededor no está como", f["why"], then)
+            now["photo"] = None                                              # ahora no se deja mirar
+            self.nobody(self.ev(PY, "/root/copia.py", photo="f1"))
+            self.nobody(self.ev(PY, "/root/copia.py", photo=None))
+            now["photo"] = "f1"
+            self.nobody(self.ev("/usr/bin/rsync", by=self.by("/root/copia.py", PY, photo="f2")))
+            self.assertIn("item", self.said(self.ev("/usr/bin/rsync", by=self.by("/root/copia.py", PY, photo="f1"))))
+        self.near["/root/copia.py"] = [self.mod("/root/a.py", at=int((T0 + 1) * 1e9))]
+        self.assertIn("no está como en ese momento", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+
     def test_with_what_is_left_of_the_minute(self):
         self.content["/root/copia.py"], self.near["/root/copia.py"] = "c", [self.mod("/root/a.py"), self.mod("/root/b.py")]
         given = []
-        with mock.patch.object(fsworker, "modules", lambda s, n, left: given.append(left) or self.near[s]):
+        with mock.patch.object(fsworker, "modules", lambda s, n, left, since: given.append(left) or self.near[s]):
             for spent in (0.0, 15.0, 100.0):
                 secretreads._asked["spent"] = spent
                 secretreads.identify(self.ev(PY, "/root/copia.py"))

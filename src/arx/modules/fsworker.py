@@ -155,11 +155,11 @@ def _module(path: str) -> list:
     return [path, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None, digest]
 
 
-def _caches(folder: str, names: list[str], until: float) -> list | None:
+def _caches(folder: str, names: list[str], until: float, since: float = 0.0) -> list | None:
     """El bytecode guardado (`folder`/__pycache__) de las fuentes de ese directorio que no es el que sale de compilarlas,
     como lo de _module: Python lo carga en su lugar. Su resumen es el de lo que lleva (pycache.digest), sin la fecha de la
     fuente; el de un Python que no se conoce, el del fichero, con UNKNOWN delante. El que sí lo es no cuenta: Python lo
-    escribe solo. None si se hace tarde (`until`) o hay demasiado."""
+    escribe solo; con `since`, si ya estaba así en ese momento. None si se hace tarde (`until`) o hay demasiado."""
     from arx.modules import pycache
     out, at, sources = [], os.path.join(folder, "__pycache__"), {n for n in names if n.endswith(".py")}
     inside = _names(at)
@@ -174,12 +174,13 @@ def _caches(folder: str, names: list[str], until: float) -> list | None:
         if time.monotonic() > until:
             return None
         path = os.path.join(at, name)
-        _got, data = _do({"op": "read", "path": path, "limit": CACHE_CAP})   # cortado o sin leer, no se entiende
+        got, data = _do({"op": "read", "path": path, "limit": CACHE_CAP})   # cortado o sin leer, no se entiende
         src, code = _do({"op": "read", "path": os.path.join(folder, source), "limit": SOURCE_CAP + 1})
         _beat()
         mark = pycache.digest(data)
         _beat()
-        if mark and src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name, mark) is True:
+        if mark and src and len(code) <= SOURCE_CAP and not (since and got["st"]["ctime_ns"] / 1e9 > since) and \
+                pycache.compiled_from(code, data, name, mark) is True:
             continue
         mine = _module(path)               # se firma después de leerlo: uno que cambie entre medias no se reconoce
         mine[2] = mine[2] and (mark or (mine[2] if pycache.known(data) else UNKNOWN + mine[2]))
@@ -187,7 +188,7 @@ def _caches(folder: str, names: list[str], until: float) -> list | None:
     return out
 
 
-def _modules(script: str, limit: int, seconds: float = WALK_S) -> list | bool | None:
+def _modules(script: str, limit: int, seconds: float = WALK_S, since: float = 0.0) -> list | bool | None:
     """Lo que Python puede cargar del directorio de un guion, que es donde busca primero, lo pida el guion, otro módulo o una
     biblioteca: los ficheros que se importan, los de los directorios con nombre de módulo (tengan __init__ o no), los
     metadatos de paquetes (dicen qué cargar) y el bytecode de todos ellos que no salga de su fuente (_caches).
@@ -219,7 +220,7 @@ def _modules(script: str, limit: int, seconds: float = WALK_S) -> list | bool | 
         for name in names:
             path = os.path.join(at, name)
             if name == "__pycache__":
-                kept = _caches(at, names, until)
+                kept = _caches(at, names, until, since)
                 if kept is None:
                     return False
                 out += kept
@@ -250,9 +251,10 @@ def _modules(script: str, limit: int, seconds: float = WALK_S) -> list | bool | 
     return sorted(out, key=lambda m: m[0])
 
 
-def _node_modules(script: str, homes: list[str], limit: int, seconds: float = WALK_S) -> list | bool | None:
+def _node_modules(script: str, homes: list[str], limit: int, seconds: float = WALK_S, each=_module) -> list | bool | None:
     """Lo que Node puede cargar por un guion, como _modules: los ficheros con código y los package.json de su directorio, de
-    cada `node_modules` de ahí hacia arriba y de `homes` (los de la cuenta), con todo lo que cuelgue de ellos."""
+    cada `node_modules` de ahí hacia arriba y de `homes` (los de la cuenta), con todo lo que cuelgue de ellos. `each`: lo que
+    se apunta de cada uno."""
     from arx.modules import fusefence
     real = _real(script, True)
     if real is None:
@@ -288,18 +290,35 @@ def _node_modules(script: str, homes: list[str], limit: int, seconds: float = WA
             if what == "dir":
                 todo.append(path)
             elif what and (name.endswith(_NODE) or name == "package.json"):
-                out.append(_module(path))
+                out.append(each(path))
             if len(out) > limit or time.monotonic() > until:
                 return False
             _beat()
     return sorted(out, key=lambda m: m[0])
 
 
-def _tree(top: str, only: str | None, limit: int) -> dict | bool | None:
+def _photo(script: str, lang: str, homes: list[str], limit: int) -> str | bool | None:
+    """Cómo está ahora lo que ese guion puede cargar, en un resumen: la ruta y la firma de cada fichero, sin leer ninguno.
+    Sin el bytecode guardado, que Python escribe cuando le parece. False si es demasiado; None si no se pudo mirar."""
+    import hashlib
+    from arx.modules import fusefence
+
+    def sign(path):
+        st = fusefence.safe_stat(path, follow=True)
+        return [path, [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] if st else None]
+    real = _real(script, True)
+    got = None if real is None else _node_modules(real, homes, limit, each=sign) if lang == "node" else \
+        _tree(os.path.dirname(real), None, limit, caches=False)
+    return got if got is None or got is False else \
+        hashlib.sha256(repr(sorted(got.items()) if isinstance(got, dict) else got).encode("utf-8", "surrogateescape")).hexdigest()[:32]
+
+
+def _tree(top: str, only: str | None, limit: int, caches: bool = True) -> dict | bool | None:
     """Lo que Python puede cargar de un directorio de los suyos (o de un zip que esté en su sitio), por entradas: lo que
     cuelga de cada nombre de arriba. {nombre: marcas}, una por fichero (MARK letras: la ruta y su firma), en orden y seguidas.
     Con `only`, los ficheros de esa entrada: [[ruta, a dónde lleva, [dev, ino, tamaño, mtime, ctime], marca]…] (sin firma, el
-    directorio que no se deja listar). {} si no está; False si hay más de `limit`; None si no se dejó mirar."""
+    directorio que no se deja listar). {} si no está; False si hay más de `limit`; None si no se dejó mirar. Sin `caches`, el
+    bytecode de __pycache__ no se mira."""
     import hashlib
     import stat as _stat
     from arx.modules import fusefence
@@ -343,6 +362,8 @@ def _tree(top: str, only: str | None, limit: int) -> dict | bool | None:
                         if st is not None and _stat.S_ISREG(st.st_mode):
                             own = sign(e.stat(follow_symlinks=False)) if link else []
                             add(mine, path, sign(st) + own, _real(path, True) if link and only else None)
+                    elif name == "__pycache__" and not caches:
+                        continue
                     elif name == "__pycache__" or "." not in name and plain or not entry and name.endswith(".libs"):
                         if e.is_dir(follow_symlinks=False) or link and _what(path) == "dir":
                             todo.append((path, mine))
@@ -482,7 +503,11 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         return {"modules": _node_modules(path, [str(h) for h in req.get("homes") or []], int(req.get("limit") or 256),
                                          float(req.get("seconds") or 0.0))}, b""
     if op == "modules":
-        return {"modules": _modules(path, int(req.get("limit") or 256), float(req.get("seconds") or 0.0))}, b""
+        return {"modules": _modules(path, int(req.get("limit") or 256), float(req.get("seconds") or 0.0),
+                                    float(req.get("since") or 0.0))}, b""
+    if op == "photo":
+        return {"photo": _photo(path, str(req.get("lang")), [str(h) for h in req.get("homes") or []],
+                                int(req.get("limit") or 256))}, b""
     if op == "tree":
         return {"tree": _tree(path, req.get("only"), int(req.get("limit") or 0))}, b""
     if op == "kept":
@@ -860,9 +885,9 @@ def glob(pattern: str, limit: int = 256) -> list[str] | None:
     return (got[0] or {}).get("hits") if got and got[0] else None
 
 
-def modules(script: str, limit: int = 256, seconds: float = WALK_S) -> list | bool | None:
+def modules(script: str, limit: int = 256, seconds: float = WALK_S, since: float = 0.0) -> list | bool | None:
     """Lo que Python puede cargar del directorio de ese guion (ver _modules): False si es demasiado, None si no se sabe."""
-    got = call({"op": "modules", "path": script, "limit": limit, "seconds": seconds})
+    got = call({"op": "modules", "path": script, "limit": limit, "seconds": seconds, "since": since})
     return (got[0] or {}).get("modules") if got and got[0] else None
 
 
@@ -870,6 +895,12 @@ def node_modules(script: str, homes: list[str], limit: int = 256, seconds: float
     """Lo mismo, de un guion de Node (ver _node_modules)."""
     got = call({"op": "modules", "lang": "node", "path": script, "homes": homes, "limit": limit, "seconds": seconds})
     return (got[0] or {}).get("modules") if got and got[0] else None
+
+
+def photo(script: str, lang: str, homes: list[str], limit: int = 256) -> str | bool | None:
+    """Cómo está ahora lo que ese guion puede cargar, en un resumen (ver _photo)."""
+    got = call({"op": "photo", "path": script, "lang": lang, "homes": homes, "limit": limit})
+    return (got[0] or {}).get("photo") if got and got[0] else None
 
 
 def tree(path: str, only: str | None = None, limit: int = 100_000) -> dict | bool | None:

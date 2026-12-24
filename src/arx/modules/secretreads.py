@@ -55,6 +55,7 @@ MAX_VALUE = 200
 MAX_ENV = 4 << 20                  # lo que se lee del entorno de un proceso
 MAX_MODULES = 2048                 # lo que Python puede cargar del directorio de un guion
 MAX_NODE = 8192                    # y lo que puede cargar Node: sus paquetes van en muchos ficheros
+PHOTO_S = 3.0                      # lo que se tarda por minuto en mirar qué rodeaba a cada guion en el momento (_photo)
 PER_MINUTE = 60                    # programas que se reconocen por minuto
 SPEND_S = 20.0                     # y lo que se tarda en ello, también por minuto
 NEAR_S = 10.0                      # lo que se tarda en comprobar lo que hay junto a un guion
@@ -441,8 +442,37 @@ def look(rec: dict, scripts=None) -> dict:
             or "told" not in me:
         by = _launcher(rec["above"], out.get("exe"), scripts) or _started_by(rec, here, scripts)
         if by:
-            out["by"] = by
+            out["by"] = {**by, **_photo(by, rec.get("uid"))}
+    out.update(_photo(out, rec.get("uid")))
     return out
+
+
+_photos: dict = {"at": 0.0, "spent": 0.0}
+
+
+def _photo(p: dict, uid) -> dict:
+    """{photo}: cómo estaba, en el momento del intento, lo que su guion puede cargar. Al reconocerlo después, si ya no está
+    así, no se puede decir que es el mismo. {} si su guion no carga nada de alrededor; None si no dio tiempo a mirarlo."""
+    from arx.modules import fsworker
+    if not _loads_around(p):
+        return {}
+    now = time.monotonic()
+    if not 0 <= now - _photos["at"] < 60.0:
+        _photos.update(at=now, spent=0.0)
+    if _photos["spent"] > PHOTO_S:
+        return {"photo": None}
+    got = fsworker.photo(p["script"], p["lang"], *_around(p, uid))
+    _photos["spent"] += time.monotonic() - now
+    return {"photo": got}
+
+
+def _loads_around(p: dict) -> bool:
+    return bool(p.get("script")) and p.get("lang") in ("python", "node") and not p.get("alone")
+
+
+def _around(p: dict, uid) -> tuple[list[str], int]:
+    """Dónde más busca su intérprete, y hasta cuántos ficheros se miran."""
+    return ([], MAX_MODULES) if p["lang"] == "python" else (_node_homes(str(p.get("exe") or ""), uid), MAX_NODE)
 
 
 def _launcher(above: list, exe: str | None, scripts=None) -> dict | None:
@@ -664,13 +694,15 @@ def identify(e: dict) -> dict:
     renewed = told is not None and (now is None or now.hex() != told.get("key"))   # ya no es el fichero que se ejecutó
     until = time.monotonic() + max(1.0, SPEND_S - _asked["spent"])     # lo que queda de este minuto: espera el barrido
     near: list = []                        # lo que Python o Node pueden cargar por cada guion: [[ruta, firma, resumen]…]
-    for s, ln, run in sorted({(s, ln, run) for s, ln, x, run in ((own, lang, e, exe), (script, prog.get("lang"), prog, runner))
-                              if s and ln in ("python", "node") and not x.get("alone")}):
-        left = until - time.monotonic()
-        got = fsworker.modules(s, MAX_MODULES, left) if ln == "python" else \
-            fsworker.node_modules(s, _node_homes(run, e.get("uid")), MAX_NODE, left)
+    for x in (e, prog) if prog is not e else (e,):
+        if not _loads_around(x) or not (s := str(x["script"])):
+            continue
+        left, (homes, most) = until - time.monotonic(), _around(x, e.get("uid"))
+        got = fsworker.modules(s, most, left, tried) if x["lang"] == "python" else fsworker.node_modules(s, homes, most, left)
         if not got and got != []:
             return {**_nobody(), **({"crowd": s} if got is False else {})}
+        if "photo" in x and (not x["photo"] or fsworker.photo(s, x["lang"], homes, most) != x["photo"]):
+            return {**_nobody(), "moved": s}
         near += got
     # todo se lee después: si algo cambió desde el intento (o, de lo que solo dice la línea de órdenes, desde que el
     # proceso empezó), lo que hay ya no es lo que corría. Del guion atestiguado, si es el mismo fichero (`renewed`)
@@ -716,8 +748,10 @@ def identify(e: dict) -> dict:
             if r.get("around") == around and r.get("path") == path and r.get("tail") == tail and item.endswith(end):
                 return {**out, "pkg": r.get("pkg"), "id": item}
         return _nobody()
-    if any(m[2] is None or m[1][4] / 1e9 > tried for m in near):
-        return _nobody()                   # no se deja leer, o cambió desde el intento: no se puede decir que es el mismo
+    if any(m[2] is None for m in near):
+        return _nobody()                   # no se deja leer
+    if any(m[1][4] / 1e9 > tried for m in near):
+        return {**_nobody(), "moved": path}                        # cambió desde el intento
     if pkg:
         return {**out, "pkg": pkg, "id": f"{path}|{pkg}={ver or '?'}{tail}{end}"}
     sums = [_sum(p) for p in (*parts, *loose)]
@@ -925,6 +959,9 @@ def finding(e: dict) -> dict | None:
             out["why"] += "  · " + tr("{n} of the files next to it are bytecode of a Python version Arx does not know: it "
                                        "cannot tell whether Python made them from their source, so they count as they are, "
                                        "and it is told again when Python writes them again", n=who["unread"])
+    elif who.get("moved"):
+        out["why"] += ". " + tr("It says it was {path}, and what it can load from around it is not as it was at that moment, "
+                                "or there was no time to look: Arx cannot say it is the same program", path=who["moved"])
     elif who.get("crowd"):
         out["why"] += ". " + tr("It says it was {path}, and around it there are more modules than Arx compares: "
                                 "put it in a directory of its own and you will be able to accept it", path=who["crowd"])

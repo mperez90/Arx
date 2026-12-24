@@ -10084,6 +10084,10 @@ ES = {
         "averigua quién lo puso",
     " and {n} more": " y {n} más",
     "What Arx knew about them was gone, and it starts again": "Lo que Arx sabía de ellos ya no estaba, y empieza otra vez",
+    "It says it was {path}, and what it can load from around it is not as it was at that moment, or there was no time to "
+    "look: Arx cannot say it is the same program":
+        "Dice que fue {path}, y lo que puede cargar de su alrededor no está como en ese momento, o no dio tiempo a mirarlo: "
+        "Arx no puede decir que sea el mismo programa",
     "It says it was {path}, and around it there are more modules than Arx compares: put it in a directory of its own and "
     "you will be able to accept it":
         "Dice que fue {path}, y a su alrededor hay más módulos de los que Arx compara: ponlo en un directorio para él solo y "

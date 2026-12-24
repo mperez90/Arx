@@ -53,6 +53,21 @@ class WhatNodeLoads(unittest.TestCase):
         self.assertEqual(self.near(homes=["home/.node_modules", "home/.node_libraries"]), want)
         self.assertTrue(all(len(m[1]) == 5 and len(m[2]) == 64 for m in self.whole))
 
+    def test_how_it_is_at_a_moment(self):
+        def photo():
+            return fsworker.photo(os.path.join(self.root, "srv/copia/copia.js"), "node", [os.path.join(self.root, "h")], 5)
+        self.put("srv/node_modules/x/index.js")
+        first = photo()
+        self.put("srv/copia/copia.log", "srv/node_modules/x/README")
+        self.assertEqual((photo(), len(first)), (first, 32))
+        seen = {first}
+        for name in ("srv/node_modules/x/index.js", "srv/copia/b.js", "h/y/index.js"):
+            self.put(name)
+            seen.add(photo())
+        self.assertEqual(len(seen), 4)
+        self.put(*[f"srv/copia/m{i}.js" for i in range(6)])
+        self.assertIs(photo(), False)
+
     def test_through_a_link_once(self):
         self.put("fuera/w/index.js")
         os.makedirs(os.path.join(self.root, "srv/copia/node_modules"))
