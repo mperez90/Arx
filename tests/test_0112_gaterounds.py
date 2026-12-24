@@ -23,7 +23,7 @@ from unittest import mock  # noqa: E402
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
-from arx.modules import fusefence, gate, gaterounds, opwrites, vitals  # noqa: E402
+from arx.modules import fusefence, gate, gaterounds, opwrites, turns, vitals  # noqa: E402
 
 FUSE = {"id": 9, "dev": 77, "point": "/var/tmp/m", "fstype": "fuse.x", "opts": {"allow_other", "user_id=1000"}}
 DISK = {"id": 1, "dev": 1, "point": "/", "fstype": "ext4", "opts": {"rw"}}
@@ -41,15 +41,19 @@ class _Rounds(unittest.TestCase):
         self.did, self.hold, self.held = [], {}, threading.Event()
         g = self.g = types.SimpleNamespace(
             stop=threading.Event(), written=threading.Event(), queue=collections.deque(), counts=collections.Counter(),
-            zones={}, tops=[], dirwatch_fd=-1, rewalk_due=False, failed=[], authorship=None, _walk_due=lambda: False,
-            chosen_dirs=lambda: [])
+            zones={}, tops=[], top_ids={}, dirwatch_fd=-1, rewalk_due=False, failed=[], authorship=None,
+            _walk_due=lambda: False, chosen_dirs=lambda: [])
         g._not_marked = lambda path, why: g.failed.append(f"{path}: {why}")
-        for name in ("mark_data", "mark_files", "mark_privileged", "mark_canaries", "mark_zones", "_walk_dirs", "_dirwatch_read"):
+        for name in ("mark_data", "mark_files", "mark_privileged", "mark_canaries", "mark_zones", "_walk_dirs",
+                     "_dirwatch_read", "look_at_tops"):
             setattr(g, name, lambda name=name: self.work(name))
         self.r = g.rounds = gaterounds.Rounds(g)
         self.addCleanup(self.end)
         vitals.reset()
         self.addCleanup(vitals.reset)
+        p = mock.patch.dict(turns._turns, {}, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
 
     def end(self):
         self.g.stop.set()
@@ -120,6 +124,39 @@ class InTheirOwnThread(_Rounds):
         self.r.ask("zones")
         self.assertTrue(until(lambda: self.did == ["igual"] and self.r.piece is None))
         self.assertFalse(self.r.took_zones())
+
+    def test_a_new_root_is_told_to_the_loop(self):
+        for ids, told in (({"/tmp": (1, 2)}, True), ({"/tmp": (1, 2)}, False), ({"/tmp": (1, 3)}, True)):
+            self.did.clear()
+            self.g.mark_zones = lambda: (setattr(self.g, "top_ids", ids), self.did.append("zonas"))
+            if self.r.thread is None:
+                self.r.start("zones")
+            else:
+                self.r.ask("zones")
+            self.assertTrue(until(lambda: self.did == ["zonas"] and self.r.piece is None and self.r.first.is_set()))
+            self.assertEqual(self.r.took_zones(), told, ids)
+
+    def test_the_roots_are_looked_at_every_so_often(self):
+        def after(piece):
+            self.did.clear()
+            self.r.ask(piece, "authorship")
+            self.assertTrue(until(lambda: f"mark_{piece}" in self.did))
+            self.assertTrue(until(lambda: self.r.piece is None and not self.r.asked))
+            self.r.ask("files")                                   # (la vuelta siguiente: la de antes ya acabó)
+            self.assertTrue(until(lambda: "mark_files" in self.did))
+            return "look_at_tops" in self.did, "_walk_dirs" in self.did
+        self.g.tops = ["/tmp"]
+        self.r.start("data")
+        self.assertTrue(until(lambda: self.did == ["mark_data", "look_at_tops"]))
+        self.assertEqual(after("canaries"), (False, False))
+        self.r.tops_at -= gaterounds.IDLE_S
+        self.assertEqual(after("canaries"), (True, False))
+        self.r.tops_at -= gaterounds.IDLE_S
+        self.r.held["zones"] = time.monotonic() + 60              # dejó un hilo esperando: ahora no se mira
+        self.g._walk_due = lambda: True
+        self.assertEqual(after("canaries"), (False, False))
+        self.r.held.clear()
+        self.assertEqual(after("canaries"), (True, True))
 
     def test_the_new_folders_are_seen_here(self):
         r, w = os.pipe()
@@ -285,8 +322,51 @@ class AStepThatDoesNotComeBack(_Rounds):
         with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
             self.r.start("files")
             self.assertFalse(self.r.check())
+        self.assertEqual((turns.status()["rounds"]["fails"], turns.status()["rounds"]["error"]), (2, "RuntimeError"))
         self.assertTrue(self.r.check())
         self.assertTrue(self.r.first.wait(5))
+        self.assertTrue(until(lambda: "fails" not in turns.status()["rounds"]))
+        self.assertTrue(turns.status()["rounds"]["alive"])
+
+    def late(self):
+        """¿Cuánto hace de su última vuelta? (de la que tenía hace una hora, si no dio otra)"""
+        return time.monotonic() - turns._turns["rounds"].last > 3000
+
+    def test_when_it_last_went_round(self):
+        old = lambda: setattr(turns._turns["rounds"], "last", time.monotonic() - 3600)  # noqa: E731
+        self.r.start("files")
+        self.assertTrue(self.r.first.wait(5) and until(lambda: self.r.piece is None and not self.r.asked))
+        self.assertIs(turns.essentials()["rounds"], self.r.thread)
+        old()
+        self.r.ask("authorship")                                  # sin ninguna ruta: la vuelta entera
+        self.assertTrue(until(lambda: not self.late()))
+        old()
+        self.hold["mark_files"] = threading.Event()               # a mitad de un repaso: cada paso
+        self.held.clear()
+        self.r.ask("files")
+        self.assertTrue(self.held.wait(5))
+        self.assertFalse(self.late())
+        self.hold.pop("mark_files").set()
+
+    def test_one_that_cannot_wait_for_work_stops_going_round(self):
+        self.r.start("files")
+        self.assertTrue(self.r.first.wait(5) and until(lambda: self.r.piece is None and not self.r.asked))
+        with mock.patch.object(gaterounds.select, "select", side_effect=ValueError("x")):
+            self.r._poke(self.r.wake_w)
+            self.assertTrue(until(lambda: turns.status()["rounds"].get("fails", 0) >= 2))
+            self.assertEqual(turns.status()["rounds"]["error"], "ValueError")
+        self.r._poke(self.r.wake_w)
+        self.assertTrue(until(lambda: "fails" not in turns.status()["rounds"]))
+
+    def test_what_is_already_told_is_not_told_twice(self):
+        self.stuck(FUSE)
+        for i in range(gaterounds.WAITING_MAX):
+            self.held.clear()
+            self.assertTrue(self.check(gaterounds.STUCK_S), i)
+            self.assertTrue(self.held.wait(5), i)
+        turns._turns["rounds"].last -= 3600
+        self.assertFalse(self.check(gaterounds.STUCK_S))
+        self.assertEqual((self.r.state, self.late()), ("stopped", False))
 
 
 class TheLoopTouchesNoTree(unittest.TestCase):
@@ -306,10 +386,14 @@ class TheLoopTouchesNoTree(unittest.TestCase):
                             self.assertNotIn("authorship", ast.unparse(n.func), f"{fn.name}:{n.lineno}")
 
     def test_the_watcher_looks_at_them_every_second(self):
-        with open(gate.__file__, encoding="utf-8", newline="\n") as f:
-            tree = ast.parse(f.read())
-        (dog,) = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_watchdog"]
-        self.assertIn("g.rounds.check", [ast.unparse(n) for n in ast.walk(dog) if isinstance(n, ast.Attribute)])
+        """También en la vuelta en que falle otra de sus tareas."""
+        g = mock.Mock(pending_since=0.0, stop=mock.Mock(wait=mock.Mock(side_effect=[False, False, True])))
+        writer = mock.Mock(check=mock.Mock(side_effect=[None, OSError(28, "x")]))
+        with mock.patch.object(gate, "_take_stop_signal"), mock.patch.object(gate, "throttle_mark", return_value=None), \
+                mock.patch.object(gate, "_look_threads"), mock.patch.object(gate, "_watch_stop") as leaving, \
+                mock.patch.dict(turns._turns, {}, clear=True):
+            gate._watchdog(g, writer)
+        self.assertEqual((g.rounds.check.call_count, writer.check.call_count, leaving.call_count), (2, 2, 1))
 
     def test_each_step_says_where_it_is(self):
         with mock.patch.object(gate, "_libc", lambda: None):
@@ -401,7 +485,8 @@ class WhatAnAccountServesIsNotTouched(unittest.TestCase):
         with mock.patch.object(gate, "_libc", lambda: None):
             self.g = gate.Gate({}, mode="prevent")
         self.marks = []
-        self.g.libc = types.SimpleNamespace(fanotify_mark=lambda fd, fl, mask, dfd, path: self.marks.append(path) or 0)
+        self.g.libc = types.SimpleNamespace(
+            fanotify_mark=lambda fd, fl, mask, dfd, path: self.marks.append(path or os.fstat(dfd).st_ino) or 0)
         self.g.fd = 50
         for p in (mock.patch.object(fusefence, "risky", self.risky),
                   *(mock.patch.object(os, n, self.not_there(getattr(os, n))) for n in ("stat", "lstat", "scandir"))):
@@ -420,8 +505,16 @@ class WhatAnAccountServesIsNotTouched(unittest.TestCase):
 
     def test_the_folders_of_a_zone(self):
         self.g.tops = [self.tmp + "/"]
-        self.assertEqual(self.g._walk_dirs(), 3)
-        self.assertEqual(sorted(self.marks), [os.fsencode(os.path.join(self.tmp, d)) for d in ("", "a", "z")])
+        real = fusefence.look
+
+        def look(name, dfd, pid=None):
+            if name == "m":
+                raise fusefence.Served
+            return real(name, dfd, pid)
+        with mock.patch.object(fusefence, "look", look):
+            self.assertEqual(self.g._walk_dirs(), 3)
+        self.assertEqual(sorted(self.marks), sorted(os.stat(os.path.join(self.tmp, d)).st_ino for d in ("", "a", "z")))
+        self.assertEqual(self.g.counts["foreign_mounts"], 1)
         self.assertEqual(self.g.dirs_unread["n"], 1)
         self.assertIn("la sirve un programa (FUSE) o la red: el gate no entra", self.g.dirs_unread["why"])
 
@@ -438,7 +531,8 @@ class WhatAnAccountServesIsNotTouched(unittest.TestCase):
             self.g.bait_fd = 51
             self.assertEqual((self.g.mark_files(), self.g.mark_canaries(), self.g.mark_data(), self.g.mark_zones()),
                              (0, 0, 0, 0))
-        self.assertEqual((self.marks, self.g.tops), ([], []))
+        self.assertEqual((self.marks, self.g.top_fds), ([], {}))
+        self.assertEqual(self.g.top_ids, {self.m: "la sirve un programa (FUSE) o la red: el gate no entra"})
         self.assertEqual((self.g.counts["foreign_mounts"], self.g.counts["path_errors"]), (6, 0))
 
     def test_the_folders_of_the_scripts(self):

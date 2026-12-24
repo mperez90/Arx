@@ -580,7 +580,7 @@ class GateSide(Base):
         path, other = self.program(), self.program("ping", data=b"p" * 100)
         g, seen = self.gate(), []
         g.libc.fanotify_mark = lambda fd, how, mask, dfd, p: seen.append((
-            how, (os.stat(p).st_dev, os.stat(p).st_ino) in g.privileged, g.privcheck is not None)) or 0
+            how, (os.fstat(dfd).st_dev, os.fstat(dfd).st_ino) in g.privileged and p is None, g.privcheck is not None)) or 0
         g.keeper.privileged = self.refs(path, other)
         self.assertEqual(g.mark_privileged(), 2)
         g.keeper.privileged = self.refs(other)
@@ -605,6 +605,30 @@ class GateSide(Base):
             self.assertEqual(g.mark_privileged(), 0)                # antes de tocarlo, dónde está
         risky.assert_called_once_with(path)
         self.assertEqual(g.counts["foreign_mounts"], 1)
+        for why, counted in (("risky", "foreign_mounts"), ("error", "path_errors")):
+            g.counts.clear()
+            g.privileged_from = None
+            with mock.patch.object(fusefence, "safe_open", return_value=None), \
+                    mock.patch.object(fusefence, "last_why", return_value=why):
+                self.assertEqual(g.mark_privileged(), 0)
+            self.assertEqual(dict(g.counts), {counted: 1})
+
+    def test_the_file_that_was_compared_is_the_one_marked(self):
+        """Aunque en su ruta haya otro un momento después; y no queda abierto ninguno."""
+        path, new = self.program(), self.program("su.nuevo", data=b"B" * 10)
+        g, was, marked = self.gate(), os.stat(path).st_ino, []
+        g.keeper.privileged = self.refs(path)
+        fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+        before = len(os.listdir(fds))
+
+        def mark(fd, how, mask, dfd, p):
+            os.replace(new, path)
+            marked.append(os.fstat(dfd).st_ino)
+            return 0
+        g.libc.fanotify_mark = mark
+        self.assertEqual(g.mark_privileged(), 1)
+        self.assertEqual((marked, [k[1] for k in g.privileged]), ([was], [was]))
+        self.assertEqual(len(os.listdir(fds)), before)
 
     def test_who_answers_from_another_thread_says_nothing_of_the_one_of_the_loop(self):
         g = self.gate()

@@ -4425,6 +4425,8 @@ ES = {
         '  directorios    {n} marcados uno a uno',
     '  directories    {n} marked one by one (at most {cap})':
         '  directorios    {n} marcados uno a uno (como mucho {cap})',
+    "it looks {n} folders up; a program deeper than that counts as inside, and it is said":
+        "mira {n} carpetas hacia arriba; un programa más hondo cuenta como dentro, y se dice",
     '  root zones     in the kernel, by their folder: {z}':
         '  zonas raíz     en el núcleo, por su carpeta: {z}',
     '  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}':
@@ -4455,6 +4457,8 @@ ES = {
         '⚠ gate: un sistema de ficheros no contesta ({path}); el gate sigue decidiendo y repasa lo demás',
     'the file system does not answer':
         'el sistema de ficheros no contesta',
+    "it has no layers of its own: its files are on the server's disk":
+        'no tiene capas propias: sus ficheros están en el disco del servidor',
     'served by a program (FUSE) or over the network: the gate does not go in':
         'la sirve un programa (FUSE) o la red: el gate no entra',
     '⚠ gate: {n} file systems do not answer; until one does, the gate looks after no marks':
@@ -10427,6 +10431,9 @@ ES = {
         "mantiene la protección del gate durante una actualización del paquete (lo lanza el guardián)",
     "not checked: the gate does not answer (see the service check)":
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "send this report (arx doctor --json)": "envía este informe (arx doctor --json)",
+    "kernel brake: this kernel has the {h} hook but not what Arx reads from it ({what})":
+        "freno del núcleo: este núcleo tiene el gancho {h} pero no lo que Arx lee de él ({what})",
     "kernel brake: this kernel's BTF does not name {args}; it uses their usual place":
         "freno del núcleo: el BTF de este núcleo no nombra {args}; usa su sitio de siempre",
     "a folder or a file of a valuable tree leaves it only with a window of an Arx account: open it with  sudo arx "
@@ -12554,6 +12561,12 @@ ES = {
         "atender las órdenes y al guardián",
     "letting go of an answer that got stuck":
         "soltar una respuesta que se quedó atascada",
+    "looking after its marks":
+        "repasar sus marcas",
+    "The gate goes on deciding with the marks it had, and starts that thread again on its own. A server short of memory, of "
+    "open files or of processor does this; if it was not, look at who touched the gate at that time":
+        "El gate sigue decidiendo con las marcas que tenía, y arranca otra vez ese hilo él solo. Le pasa a un servidor sin "
+        "memoria, sin ficheros abiertos libres o sin procesador; si no era eso, mira quién tocó el gate a esa hora",
     "Arx's gate stopped {what} from {at} to {until}":
         "el gate de Arx dejó de {what} desde las {at} hasta las {until}",
     "Arx's gate has not been {what} since {at}":

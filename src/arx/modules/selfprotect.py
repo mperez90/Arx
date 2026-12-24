@@ -17015,7 +17015,8 @@ def _late_findings(threads) -> list[dict]:
     """Los hilos esenciales del gate que pasaron de su tope sin una vuelta útil (turns), uno por episodio. Del escritor ya habla su
     propia salud."""
     does = {"fanotify": tr("answering what may open or run"), "kcover": tr("reading what the kernel saw and stopped"),
-            "accept": tr("attending the orders and the guardian"), "watchdog": tr("letting go of an answer that got stuck")}
+            "accept": tr("attending the orders and the guardian"), "watchdog": tr("letting go of an answer that got stuck"),
+            "rounds": tr("looking after its marks")}
     out = []
     for name, row in sorted(threads.items() if isinstance(threads, dict) else ()):
         e = row.get("late") if isinstance(row, dict) else None
@@ -17028,8 +17029,11 @@ def _late_findings(threads) -> list[dict]:
                     if until is not None else
                     tr("Arx's gate has not been {what} since {at}", what=does[name], at=_at(since)),
                     "why": (tr("it keeps trying and fails each time ({err}). ", err=err) if err else "") +
-                    tr("If it does not come back, the gate starts again by itself. A server short of memory, of open files or of "
-                       "processor does this; if it was not, look at who touched the gate at that time"),
+                    (tr("The gate goes on deciding with the marks it had, and starts that thread again on its own. A server "
+                        "short of memory, of open files or of processor does this; if it was not, look at who touched the gate "
+                        "at that time") if name == "rounds" else
+                     tr("If it does not come back, the gate starts again by itself. A server short of memory, of open files or "
+                        "of processor does this; if it was not, look at who touched the gate at that time")),
                     "fp_key": f"gate_thread_late|{name}|{int(float(since or 0))}"})
     return out
 
