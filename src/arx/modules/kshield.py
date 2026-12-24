@@ -825,7 +825,7 @@ def track_exec_program(off: dict, fds: dict) -> bytes:
         b.ldx_w(3, 2, off["i_uid"]), ("jeq_imm", 3, 0, "grant"),
         # revisión de L1 (#16): en un montaje idmapped el núcleo eleva por el dueño traducido, no por el crudo: el
         # set-uid que el núcleo aplicó vale
-        b.ldx_dw(9, 7, off["bprm_file"]), *_idmapped(off, 9, "grant", "ti"),
+        b.ldx_dw(9, 7, off["bprm_file"]), ("jeq_imm", 9, 0, "try_exe"), *_idmapped(off, 9, "grant", "ti"),
         "try_exe",
         *([b.ldx_dw(2, 7, exe), ("jeq_imm", 2, 0, "out"),
            b.ldx_dw(2, 2, off["f_inode"]), ("jeq_imm", 2, 0, "out"),
@@ -1203,7 +1203,8 @@ def _vt_candidate(off: dict, fds: dict, kind: str, arg: int, p: str, miss: str) 
             b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, miss)]
     if off.get("i_generation") is not None and fds.get("vcreated") is not None:
         out += [*_vt_fresh(off, fds, miss, f"{p}old", f"{p}f"),
-                f"{p}old", b.ldx_dw(1, 7, off["d_inode"]), *_vt_created_key(off, miss)]
+                # otra carga de d_inode: para el verificador (6.17+, 6.12.119+), otro puntero que puede ser nulo
+                f"{p}old", b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss), *_vt_created_key(off, miss)]
         if kind in ("path", "file") and fds.get("vwritten") is not None:
             out += [*_vt_counted(fds, miss, f"{p}nc"), f"{p}nc"]   # truncar lo ya contado al escribirlo: no otra vez
     return out + _vt_walk(off, fds, p, "hit", miss)
