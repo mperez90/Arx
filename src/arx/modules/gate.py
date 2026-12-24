@@ -4235,9 +4235,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action == "self_state_sealed":   # W5: el primer sellado del estado del gate, al registro encadenado
             from arx.modules import response, selfprotect
             if not selfprotect._chain_says_sealed():
+                born = e.get("counter")
                 response.record({"kind": selfprotect.STATE_SEALED_KIND, "sev": "info",
                                  "fp_key": selfprotect.STATE_SEALED_KIND,
-                                 "detail": tr("Arx's gate sealed its state on this server")})
+                                 "detail": tr("Arx's gate sealed its state on this server") + (tr(
+                                     "; the TPM already remembered earlier counters (its new counter was born at "
+                                     "{n}): from another Arx or from another program", n=born) if born else ""),
+                                 **({"counter": int(born)} if born else {})})
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect

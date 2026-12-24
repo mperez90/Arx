@@ -12,7 +12,7 @@
 #   (colgado, un disco que no responde) no puede dejar colgado a dpkg. Pasado el tope, la regla es la de siempre: si
 #   no contesta, no estorba; se avisa por stderr y al registro del sistema.
 [ -x /usr/bin/arx ] || exit 0
-case "${DPKG_HOOK_ACTION:-}" in remove|purge|configure|triggers|trigproc) exit 0 ;; esac
+case "${DPKG_HOOK_ACTION:-}" in remove|configure|triggers|trigproc) exit 0 ;; esac
 GUARD_TIMEOUT=20
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
 # Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
@@ -46,6 +46,18 @@ for _ in 1 2 3 4 5; do
   [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null || exit 0
 done
 [ -n "$args" ] || exit 0
+
+# alta12: `apt purge arx` (dpkg --purge): antes que nada, Arx quita lo que guarda, en orden (arx uninstall: el permiso,
+# el registro sellado cerrado, los servicios, el estado, los conjuntos fijados y el contador del TPM, lo último). Solo
+# «negado» (3) aborta; un corte a medias deja el contador, y una instalación nueva lo ve.
+if [ "${DPKG_HOOK_ACTION:-}" = purge ]; then
+  if printf '%s\n' "$args" | grep -qE '^arx(:[a-z0-9]+)?$'; then
+    U=""; command -v timeout >/dev/null 2>&1 && U="timeout -k 5 120"
+    rc=0; $U /usr/bin/arx uninstall --package || rc=$?
+    [ "$rc" = 3 ] && exit 1
+  fi
+  exit 0
+fi
 
 # 0.1.2 · lim-confianza (L3-1): el .deb que dpkg va a desempaquetar se enlaza en el estado de Arx (pkgdebs) con el
 # nombre con que apt lo guarda. `apt` lo borra al terminar (Keep-Downloaded-Packages 0) y sin él Arx no puede comprobar

@@ -323,8 +323,18 @@ check "ni zona de retención" bash -c "! docker exec $VIC systemctl is-active -q
 if [ "$HELD" = si ]; then
   check "y lo retenido sin bloqueo, terminado (no queda congelado)" bash -c "! docker exec $VIC test -d /proc/$LH"
 fi
-v apt-get remove -y -qq arx >/dev/null 2>&1
+# alta12: apt purge pasa por arx uninstall (el gancho de dpkg): el permiso, el registro cerrado y avisado, los servicios,
+# el estado y, lo último, el contador; y el sistema queda como antes de instalar Arx
+v apt-get purge -y -qq arx >/dev/null 2>&1
 check "paquete retirado" bash -c "! docker exec $VIC which arx >/dev/null"
+if wait_for 20 said "Arx uninstalled by $ACCT"; then pass "el chat sabe quién lo desinstaló"; else fail "el chat sabe quién lo desinstaló"; fi
+ARX_AFTER=$(arx_traces)
+if [ "$ARX_AFTER" = "$ARX_BEFORE" ]; then
+  pass "purgado, no queda nada de Arx: como antes de instalarlo"
+else
+  fail "purgado, no queda nada de Arx: como antes de instalarlo"
+  diff <(printf '%s\n' "$ARX_BEFORE") <(printf '%s\n' "$ARX_AFTER") | sed 's/^/    /'
+fi
 
 echo
 if [ "$FAILED" = 0 ]; then echo "══ LAB SYSTEMD COMPLETO ══"; else echo "══ LAB SYSTEMD CON FALLOS (ver líneas [FAIL]) ══"; exit 1; fi

@@ -335,7 +335,7 @@ fi
 # purge: también la configuración (claves de API, la palabra) y el estado, y el repositorio que puso install.sh
 # (05-A1: solo si es el suyo, con su marca; quitado Arx, una fuente sin su llavero haría fallar apt update)
 if [ "$1" = "purge" ]; then
-  rm -rf /etc/arx /var/lib/arx
+  rm -rf /etc/arx /var/lib/arx /run/arx
   if head -n 1 /etc/apt/sources.list.d/arx.sources 2>/dev/null | grep -q '^# Arx: signed repository'; then
     rm -f /etc/apt/sources.list.d/arx.sources /usr/share/keyrings/arx-archive-keyring.gpg
   fi

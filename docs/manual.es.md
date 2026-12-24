@@ -3996,13 +3996,30 @@ sudo arx proposals           # deshaz los cambios aplicados: arx proposals rever
 Después:
 
 ```bash
-sudo apt remove arx          # quita el programa, conserva /etc/arx y /var/lib/arx
-sudo apt purge arx           # borra también la configuración y el estado (evidencia y bóveda)
+sudo apt remove arx          # quita el programa, conserva /etc/arx, /var/lib/arx y el contador del TPM
+sudo apt purge arx           # borra también la configuración, las cuentas, el estado (evidencia y bóveda) y el contador
 ```
 
-Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus unidades, drop-ins y la tabla de
-nftables. Sus reglas de auditd desaparecen al reiniciar. auditd sigue instalado; quítalo con
-`sudo apt autoremove` si nada más lo necesita. Tu bot de Telegram sigue existiendo; bórralo en
+En RHEL, Rocky, Alma, Fedora y Amazon Linux, `dnf remove arx` también los conserva. Para borrarlos allí, o
+antes de quitar el paquete en cualquier sistema:
+
+```bash
+sudo arx authorize-upgrade --remove   # con cuentas: el permiso
+sudo arx uninstall                    # y después el paquete:  sudo dnf remove arx  (o apt purge arx)
+```
+
+`arx uninstall` (y `apt purge arx`, que lo hace antes) va en este orden: comprueba el permiso, escribe
+«Arx desinstalado por <cuenta>» al final del registro sellado y avisa al testigo y a tus canales, para los
+servicios, borra `/etc/arx` y `/var/lib/arx`, quita de bpffs los conjuntos fijados de Arx y, lo último, borra
+su contador en el TPM. Sin el contador y sin nada de Arx, instalarlo otra vez es una instalación nueva.
+Mientras el contador siga, una instalación nueva pide las 12 palabras de una cuenta (o `--start-over`, dicho
+por todos los canales).
+
+Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus unidades, sus drop-ins (y sus
+directorios) y la tabla de nftables. Sus reglas de auditd se van también del núcleo, por sus claves de Arx
+(las de otros programas se quedan), y de `/etc/audit/rules.d`. Ninguna de sus unidades queda fallida, y sus
+slices se paran en cuanto se vacían. auditd sigue instalado; quítalo con `sudo apt autoremove` si nada más
+lo necesita. Tu bot de Telegram sigue existiendo; bórralo en
 BotFather con `/deletebot` si ya no lo necesitas.
 
 ---

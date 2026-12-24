@@ -410,6 +410,28 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
                     cmd=service.restart_order())
 
 
+def official_save(new: dict, action: str, asked: bool = False, perm: str = "configure") -> tuple[bool, str]:
+    """Lo que una orden oficial escribe en config.json. Lo que solo endurece o es contabilidad, sin más; lo demás, con
+    una cuenta con `perm` (sin cuentas todavía: créala primero; `asked`: la orden ya la pidió). Y donde manda el gate, lo
+    tiene que tomar: si no lo toma, se deja como estaba y se dice por qué; nunca un ✓ de lo que no vale."""
+    from arx import accounts
+    from arx.modules import selfprotect
+    cur = config.load_config() or {}
+    if not asked and selfprotect.config_suspicious(cur, new) and accounts.authorize(perm, action) is None:
+        return False, tr("nothing was changed")
+    accounts.last_announced("config", forget=True)
+    try:
+        config.save_config(new)
+    except config.LockTimeout as e:
+        return False, str(e)
+    r = accounts.last_announced("config")
+    if r is not None and not r.get("ok"):
+        with accounts.unannounced():   # lo de antes, que es lo que el gate tiene por bueno
+            config.save_config(cur)
+        return False, tr("Arx's gate did not take the change ({why}): nothing was changed", why=r.get("why") or "?")
+    return True, ""
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 def register(sub) -> None:
     p = sub.add_parser("config", help=tr("every setting from the console: show, keys, get, set, unset"))

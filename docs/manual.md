@@ -3934,13 +3934,30 @@ sudo arx proposals           # undo any applied change: arx proposals revert <id
 Then:
 
 ```bash
-sudo apt remove arx          # removes the program, keeps /etc/arx and /var/lib/arx
-sudo apt purge arx           # also deletes the configuration and state (evidence and vault)
+sudo apt remove arx          # removes the program, keeps /etc/arx, /var/lib/arx and the TPM counter
+sudo apt purge arx           # also deletes the configuration, accounts, state (evidence and vault) and counter
 ```
 
-Removing gives the network back to everything Arx confined and takes its units, drop-ins and
-nftables table with it. Its auditd rules disappear on reboot. auditd itself stays installed; remove
-it with `sudo apt autoremove` if nothing else needs it. Your Telegram bot keeps existing; delete it in
+On RHEL, Rocky, Alma, Fedora and Amazon Linux, `dnf remove arx` keeps them too. To delete them there, or
+before removing the package anywhere:
+
+```bash
+sudo arx authorize-upgrade --remove   # with accounts: the permit
+sudo arx uninstall                    # then the package:  sudo dnf remove arx  (or apt purge arx)
+```
+
+`arx uninstall` (and `apt purge arx`, which runs it first) goes in this order: it checks the permit, writes
+«Arx uninstalled by <account>» at the end of the sealed log and tells the witness and your channels, stops
+the services, deletes `/etc/arx` and `/var/lib/arx`, removes Arx's pinned sets from bpffs and, last, deletes
+its counter in the TPM. With the counter gone and nothing of Arx left, installing it again is a new
+installation. While the counter is there, a new installation asks for the 12 words of an account (or
+`--start-over`, said on every channel).
+
+Removing gives the network back to everything Arx confined and takes its units, drop-ins (and their
+directories) and nftables table with it. Its auditd rules go from the kernel too, by their Arx keys (the
+rules of other programs stay), and from `/etc/audit/rules.d`. None of its units is left failed, and its
+slices stop once they are empty. auditd itself stays installed; remove it with `sudo apt autoremove` if
+nothing else needs it. Your Telegram bot keeps existing; delete it in
 BotFather with `/deletebot` if you no longer need it.
 
 ---
