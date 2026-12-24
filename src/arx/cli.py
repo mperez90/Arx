@@ -171,6 +171,11 @@ def cmd_service(args: argparse.Namespace) -> int:
 def cmd_accept(args: argparse.Namespace) -> int:
     from arx.modules import response
 
+    if getattr(args, "egress_seen", False):   # M1: la siembra única, dada por vista por una cuenta
+        from arx.modules import selfnet
+        ok, msg = selfnet.accept_egress(None)
+        print(msg)
+        return 0 if ok else 1
     st = response.load_findings()
     if args.fp is None:
         open_ = [(fp, e) for fp, e in st.items() if e.get("set")]
@@ -183,6 +188,15 @@ def cmd_accept(args: argparse.Namespace) -> int:
                      fp=fp, detail=e.get('detail'), seen=e.get('seen'), v=e.get('last_seen', '')[:16]))
         print(tr("\nAccept one with:  arx accept <id>"))
         return 0
+    egress = st.get(args.fp) if isinstance(st.get(args.fp), dict) else {}
+    if egress.get("set") == "egress_hosts":
+        # M1: un servidor de salida del sistema entre los que Arx nunca corta: lo anota el gate en su estado sellado,
+        # con un pase de esa orden exacta; después, la base lo aprende como cualquier aceptado
+        from arx.modules import selfnet
+        ok, msg = selfnet.accept_egress(egress.get("item"))
+        print(msg)
+        if not ok:
+            return 1
     who = _account_ok("decide", f"accept {args.fp}")   # rc14: aceptar es aflojar
     if not who:
         return 1
@@ -457,6 +471,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                 print(line)
         else:
             print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
+    from arx.modules import selfnet as _sn
+    if (line := _sn.seeded_text()):   # M1: la siembra única de los servidores de salida, hasta que una cuenta la mire
+        print(line)
     base = baseline.load()
     if not base:
         print(tr("  baseline       missing  (arx learn)"))
@@ -1392,6 +1409,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc = sub.add_parser("accept", help=tr("accept a legitimate change as normal (adds it to the "
                                              "baseline)"))
     p_acc.add_argument("fp", nargs="?", help=tr("finding id (no id: list acceptable findings)"))
+    p_acc.add_argument("--egress-seen", action="store_true",
+                       help=tr("you looked at the package mirrors and proxies Arx took when it was updated"))
     scope = p_acc.add_mutually_exclusive_group()
     scope.add_argument("--dir", action="store_true",
                        help=tr("for a program a service started: accept its whole directory for that service"))

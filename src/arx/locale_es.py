@@ -8324,6 +8324,37 @@ ES = {
     "license": "licencia",
     "event export": "exportación de eventos",
     "proxy of Arx's connections": "proxy de las conexiones de Arx",
+    "log it; look at them, and if they are all yours:  arx accept --egress-seen":
+        "se registra; míralos y, si son todos tuyos:  arx accept --egress-seen",
+    "they were in the system's files when Arx was updated: Arx took them once, without an account accepting them":
+        "estaban en los ficheros del sistema cuando se actualizó Arx: Arx los tomó una vez, sin que una cuenta los "
+        "aceptara",
+    "▸ selfnet: Arx's gate did not answer: of the package mirrors and proxies the system declares, only the ones this "
+    "guardian already knew stay among the destinations Arx never cuts":
+        "▸ selfnet: el gate de Arx no contestó: de los espejos de paquetes y proxies que declara el sistema, solo los que "
+        "este guardián ya conocía siguen entre los destinos que Arx nunca corta",
+    "Arx took as its own the package mirrors and proxies the system declared when it was updated: {hosts}":
+        "Arx tomó como suyos los espejos de paquetes y proxies que declaraba el sistema al actualizarse: {hosts}",
+    "Arx's gate did not take it ({why}): nothing was changed":
+        "el gate de Arx no lo tomó ({why}): no se cambió nada",
+    "no answer":
+        "sin respuesta",
+    "✓ {host} is among the destinations Arx never cuts.":
+        "✓ {host} está entre los destinos que Arx nunca corta.",
+    "✓ Seen: the list stays as it is (arx status no longer shows it).":
+        "✓ Visto: la lista sigue como está (arx status ya no la enseña).",
+    "  ⓘ egress       Arx took as its own the package mirrors and proxies the system declared when it was updated: "
+    "{hosts}. If they are yours:  arx accept --egress-seen":
+        "  ⓘ salida       Arx tomó como suyos los espejos de paquetes y proxies que declaraba el sistema al "
+        "actualizarse: {hosts}. Si son tuyos:  arx accept --egress-seen",
+    "you looked at the package mirrors and proxies Arx took when it was updated":
+        "ya miraste los espejos de paquetes y proxies que Arx tomó al actualizarse",
+    "{account} accepted {host} among the destinations Arx never cuts":
+        "{account} aceptó {host} entre los destinos que Arx nunca corta",
+    "{account} looked at the package mirrors and proxies Arx took when it was updated":
+        "{account} miró los espejos de paquetes y proxies que Arx tomó al actualizarse",
+    "an Arx account with decide accepted it (arx accept)":
+        "lo aceptó una cuenta de Arx con decide (arx accept)",
     "log it; if it is yours, accept it and Arx never cuts it:  arx accept":
         "se registra; si es tuyo, acéptalo y Arx nunca lo corta:  arx accept",
     "the system declares it in a file root writes without an account: Arx does not take it as one of its own "

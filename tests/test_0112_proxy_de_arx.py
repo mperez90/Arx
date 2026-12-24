@@ -208,9 +208,10 @@ class WhatArxGoesThroughIsNeverCut(unittest.TestCase):
             self.assertNotIn(h, got, h)
 
 
-class TheSystemsEgressIsLearned(unittest.TestCase):
-    """The package mirrors and the proxy the system declares are learned by the baseline: once sealed, only those are
-    never cut; a new one is a deviation that can be accepted. A baseline sealed before takes the current ones once."""
+class TheSystemsEgressIsTheGates(unittest.TestCase):
+    """The package mirrors and the proxy the system declares are never cut only if the gate holds them in its sealed
+    state: its one-time seeding (said) or one an account accepted with a pass for that exact order. Never because
+    baseline.json, or any file root writes without an account, says so."""
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -220,39 +221,87 @@ class TheSystemsEgressIsLearned(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
             os.makedirs(os.path.join(self.d, sub))
-        from arx.modules import baseline, selfnet
-        self.baseline, self.selfnet = baseline, selfnet
+        from arx.modules import selfnet
+        self.selfnet = selfnet
+        selfnet._egress_known.update(hosts=None, silent_told=False)
+        self.addCleanup(selfnet._egress_known.update, hosts=None, silent_told=False)
         self.now = {"deb.debian.org": "package mirror", "proxy.corp.example": "proxy"}
         p = mock.patch.object(selfnet, "system_egress_hosts", lambda: dict(self.now))
         p.start()
         self.addCleanup(p.stop)
+        self.k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        self.k.auth, self.k.events, self.k.lock = {}, [], __import__("threading").Lock()
+        self.k._persist_auth = lambda now=False: True
+        self.recorded = []
 
-    def sealed(self, sets):
-        b = self.baseline.new_baseline()
+    def ask(self, req, **kw):
+        if req["op"] == "status":
+            return {"ok": True, "egress_hosts": self.k.egress_trusted(), "egress_seeded": self.k.auth.get("egress_seeded")}
+        if req["op"] == "egress_seed":
+            return self.k._egress_seed()
+        return None
+
+    def sealed(self, ask=None):
+        from arx.modules import baseline, response
+        with mock.patch.object(selfprotect, "ask_gate", ask or self.ask), \
+                mock.patch.object(response, "record", lambda r: self.recorded.append(r)), \
+                mock.patch.object(baseline, "seed_egress", lambda: None), mock.patch("builtins.print"):
+            return self.selfnet.sealed_egress()
+
+    def test_the_first_time_the_gate_seeds_them_once_and_it_is_said(self):
+        self.assertEqual(self.sealed(), {"deb.debian.org", "proxy.corp.example"})
+        self.assertEqual([r["kind"] for r in self.recorded], ["egress_seeded"])
+        self.now["203.0.113.72"] = "proxy"                     # puesto después: ni intocable ni sembrado otra vez
+        self.assertNotIn("203.0.113.72", self.sealed())
+        self.assertEqual(len(self.recorded), 1)
+
+    def test_baseline_json_says_nothing(self):
+        from arx.modules import baseline
+        b = baseline.new_baseline()
         b["meta"]["sealed"] = True
-        b["sets"].update(sets)
-        self.baseline.save(b)
+        b["sets"]["egress_hosts"] = {"203.0.113.73": 9}
+        baseline.save(b)
+        self.assertNotIn("203.0.113.73", self.sealed())
 
-    def test_a_new_one_after_sealing_is_a_deviation_and_not_untouchable(self):
-        self.sealed({"egress_hosts": {"deb.debian.org": 3, "proxy.corp.example": 3}})
-        self.now["203.0.113.70"] = "proxy"
-        self.assertEqual(self.selfnet.sealed_egress(), {"deb.debian.org", "proxy.corp.example"})
-        got = self.baseline.compare(self.baseline.load(), {"sets": {"egress_hosts": sorted(self.now)}, "gauges": {}})
-        self.assertEqual([(a["kind"], a["item"]) for a in got], [("egress_hosts", "203.0.113.70")])
-        self.assertTrue(self.baseline.accept("egress_hosts", "203.0.113.70"))
-        self.assertIn("203.0.113.70", self.selfnet.sealed_egress())
+    def test_with_the_gate_silent_only_what_this_guardian_knew_and_it_is_said(self):
+        self.sealed()
+        out = []
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(self.selfnet.sealed_egress(), {"deb.debian.org", "proxy.corp.example"})
+            self.selfnet.sealed_egress()
+        self.assertEqual(len(out), 1)                          # una vez
+        self.selfnet._egress_known.update(hosts=None, silent_told=False)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None), mock.patch("builtins.print"):
+            self.assertEqual(self.selfnet.sealed_egress(), set())
 
-    def test_a_baseline_sealed_before_takes_the_current_ones_once(self):
-        self.sealed({})
-        self.assertEqual(self.selfnet.sealed_egress(), {"deb.debian.org", "proxy.corp.example"})
-        self.now["203.0.113.71"] = "proxy"
-        self.assertNotIn("203.0.113.71", self.selfnet.sealed_egress())      # ya sembrada: lo nuevo, no
+    def grant(self, op, full=True):
+        return lambda token, pid, use=None: ({"op": op, "full": full, "account": "ana", "perm": "decide"}
+                                             if use == "egress_accept" else None)
 
-    def test_while_learning_none(self):
-        b = self.baseline.new_baseline()
-        b["sets"]["egress_hosts"] = {"deb.debian.org": 1}
-        self.baseline.save(b)
-        self.assertEqual(self.selfnet.sealed_egress(), set())
+    def test_accepting_one_takes_a_pass_for_that_exact_order(self):
+        from arx import accounts
+        self.k._egress_seed()
+        self.now["mirror.new.example"] = "package mirror"
+        self.k._grant = self.grant(accounts._slug("accept egress other.example"))
+        self.assertFalse(self.k._egress_accept({"host": "mirror.new.example", "grant": "t"}, 4242)["ok"])
+        self.k._grant = self.grant(accounts._slug("accept egress mirror.new.example"), full=False)
+        self.assertFalse(self.k._egress_accept({"host": "mirror.new.example", "grant": "t"}, 4242)["ok"])
+        self.k._grant = self.grant(accounts._slug("accept egress mirror.new.example"))
+        self.assertTrue(self.k._egress_accept({"host": "mirror.new.example", "grant": "t"}, 4242)["ok"])
+        self.assertIn("mirror.new.example", self.k.egress_trusted())
+        self.k._grant = self.grant(accounts._slug("accept egress 203.0.113.74"))
+        self.assertEqual(self.k._egress_accept({"host": "203.0.113.74", "grant": "t"}, 4242)["why"], "not_declared")
+
+    def test_the_seeding_is_shown_until_an_account_has_seen_it(self):
+        from arx import accounts
+        self.k._egress_seed()
+        with mock.patch.object(selfprotect, "ask_gate", self.ask):
+            self.assertIn("arx accept --egress-seen", self.selfnet.seeded_text())
+        self.k._grant = self.grant(accounts._slug("accept egress seen"))
+        self.assertTrue(self.k._egress_accept({"seen": True, "grant": "t"}, 4242)["ok"])
+        with mock.patch.object(selfprotect, "ask_gate", self.ask):
+            self.assertIsNone(self.selfnet.seeded_text())
 
 
 class TheGateSaysTheProxyItVouches(_Gate):

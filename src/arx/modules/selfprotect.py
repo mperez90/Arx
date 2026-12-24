@@ -252,7 +252,8 @@ USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect
         "tree_accept": ("protect-tree-accept",),
         "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "photo": ("protect-revert",),
         "reopen": ("account-reopen",),
-        "trust": ("protect-trust",), "limits": ("protect-limits",)}
+        "trust": ("protect-trust",), "limits": ("protect-limits",),
+        "egress_accept": ("accept-egress",)}
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
@@ -6687,6 +6688,52 @@ class Keeper:
             return {"ok": False, "why": "set"}
         return {"ok": True}
 
+    def egress_trusted(self) -> list[str]:
+        """M1: los servidores de salida que declara el sistema (espejos de paquetes, su proxy) que Arx nunca corta: los
+        de la siembra única y los que aceptó una cuenta, en el estado sellado del gate. Nunca de un fichero sin aval."""
+        seeded = (self.auth.get("egress_seeded") or {}).get("hosts") or []
+        return sorted({h for h in (*seeded, *(self.auth.get("egress_hosts") or [])) if isinstance(h, str)})
+
+    def _egress_seed(self) -> dict:
+        """M1: una vez, los que declara el sistema ahora (los que había al actualizar a esta versión), leídos aquí por el
+        gate. La pide el guardián; se anota en el estado sellado y se dice (el guardián, en el registro y en arx status
+        hasta que una cuenta la dé por vista)."""
+        from arx.modules import selfnet
+        if not isinstance(self.auth.get("egress_seeded"), dict):
+            self.auth["egress_seeded"] = {"at": time.time(), "hosts": sorted(selfnet.system_egress_hosts()),
+                                          "seen": None}
+            self._persist_auth(now=True)
+            self._event("egress_seeded", hosts=self.auth["egress_seeded"]["hosts"])
+            return {"ok": True, "new": True, "egress_seeded": self.auth["egress_seeded"],
+                    "egress_hosts": self.egress_trusted()}
+        return {"ok": True, "new": False, "egress_seeded": self.auth["egress_seeded"],
+                "egress_hosts": self.egress_trusted()}
+
+    def _egress_accept(self, req: dict, pid) -> dict:
+        """M1: un servidor de salida nuevo que declara el sistema, aceptado por una cuenta con un pase de esa orden
+        exacta (accept egress HOST), o la siembra dada por vista (accept egress seen)."""
+        from arx import accounts
+        from arx.modules import selfnet
+        host = str(req.get("host") or "")
+        what = "seen" if req.get("seen") else host
+        g = self._grant(req.get("grant"), pid, use="egress_accept")
+        if not g or not g.get("full") or not what or g["op"] != accounts._slug(f"accept egress {what}"):
+            self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
+                        account=(g or {}).get("account"), channel="local", why="grant", perm="decide")
+            return {"ok": False, "why": "grant"}
+        if req.get("seen"):
+            seeded = self.auth.get("egress_seeded")
+            if not isinstance(seeded, dict):
+                return {"ok": False, "why": "nothing"}
+            seeded["seen"] = {"at": time.time(), "by": g["account"]}
+        else:
+            if host not in selfnet.system_egress_hosts():
+                return {"ok": False, "why": "not_declared"}
+            self.auth["egress_hosts"] = sorted(set(self.auth.get("egress_hosts") or []) | {host})
+        self._persist_auth(now=True)
+        self._event("egress_accepted", account=g["account"], host=host or None, seen=bool(req.get("seen")))
+        return {"ok": True, "egress_hosts": self.egress_trusted()}
+
     def refused_downgrade(self) -> list | None:
         """[gestor, comienzo] de la bajada negada que anotó un gate en este conjunto, o None."""
         from arx.modules import bpflsm
@@ -7301,6 +7348,10 @@ class Keeper:
             reply = self._forget_dns_watch()
         elif op == "downgrade_refused":
             reply = self._downgrade_refused(pid)
+        elif op == "egress_seed" and is_service(pid):
+            reply = self._egress_seed()
+        elif op == "egress_accept":
+            reply = self._egress_accept(req, pid)
         elif op == "package_permitted":
             # B1: ¿hay una bajada o una retirada con el permiso de una cuenta, usado por un gestor de paquetes que sigue?
             # Lo pregunta el vigía del DNS al recibir el SIGTERM de esa transacción (él no puede leer el paquete)
@@ -7363,6 +7414,8 @@ class Keeper:
                      "left_gate_tries": int(getattr(self, "left_gate_tries", 0) or 0),
                      # el proxy de la configuración que avala este gate (keep_units reconoce así el drop-in de Arx)
                      "proxy": ((self.cfg.get("network") or {}).get("proxy") if isinstance(self.cfg, dict) else None),
+                     # M1: los servidores de salida del sistema que Arx nunca corta, y la siembra única
+                     "egress_hosts": self.egress_trusted(), "egress_seeded": self.auth.get("egress_seeded"),
                      # B1: la transacción del paquete cuya bajada se negó (upgrade_permit.refused_here)
                      "downgrade_refused": self.refused_downgrade(),
                      # H2: los topes que systemd volvió a poner durante la transacción avalada del paquete (sin aviso)
@@ -12481,6 +12534,15 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("only arx protect limits writes them, and it never accepts them that low: look at who "
                                   "wrote the gate's state"),
                         "fp_key": f"self_tamper|unit_limits_ignored|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "egress_accepted":   # M1: una cuenta aceptó un servidor de salida del sistema, o vio la siembra
+            host = e.get("host")
+            out.append({"sev": "med", "kind": "self_unlocked",
+                        "detail": (tr("{account} accepted {host} among the destinations Arx never cuts",
+                                      account=e.get("account") or "?", host=host) if host else
+                                   tr("{account} looked at the package mirrors and proxies Arx took when it was updated",
+                                      account=e.get("account") or "?")),
+                        "why": tr("an Arx account with decide accepted it (arx accept)"),
+                        "fp_key": f"self_unlocked|egress|{host}|{int(float(e.get('at') or 0))}"})
         elif a == "self_unit_limits":   # arx protect limits: una cuenta cambió los topes de una unidad de Arx
             lim = e.get("limits") if isinstance(e.get("limits"), dict) else {}
             out.append({"sev": "med", "kind": "self_unlocked",

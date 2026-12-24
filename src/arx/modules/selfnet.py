@@ -235,21 +235,72 @@ def system_egress_hosts() -> dict[str, str]:
     return out
 
 
+_egress_known: dict = {"hosts": None, "silent_told": False}
+
+
 def sealed_egress() -> set[str]:
-    """Los servidores de egress_hosts de la base sellada (vacío mientras aprende). Una base sellada antes de que la
-    base los aprendiera los toma una vez, los de ahora (baseline.seed_egress)."""
-    try:
-        from arx.modules import baseline
-        b = baseline.load()
-        if not b or not b.get("meta", {}).get("sealed"):
-            return set()
-        if "egress_hosts" not in b.get("sets", {}):
-            b = baseline.seed_egress() or b
-        return set((b.get("sets") or {}).get("egress_hosts") or ())
-    except Exception as _err:  # noqa: BLE001 - sin base legible, ninguno (y se cuenta)
-        from arx.modules import vitals
-        vitals.swallowed("selfnet.sealed_egress", _err)
-        return set()
+    """M1: los servidores de salida del sistema que Arx nunca corta: los que tiene el gate en su estado sellado (la
+    siembra única y los que aceptó una cuenta), nunca los de un fichero que root escribe sin cuenta (ni baseline.json).
+    La primera vez, el guardián le pide al gate la siembra (los de ahora) y la dice. Con el gate callado, solo los que
+    ya tenía en memoria este guardián, y se dice una vez."""
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}, timeout=5.0)
+    if isinstance(st, dict) and isinstance(st.get("egress_hosts"), list):
+        if st.get("egress_seeded") is None:
+            r = selfprotect.ask_gate({"op": "egress_seed"}, timeout=5.0)
+            if isinstance(r, dict) and r.get("ok"):
+                st = {**st, "egress_hosts": r.get("egress_hosts") or [], "egress_seeded": r.get("egress_seeded")}
+                if r.get("new"):
+                    _say_seeded((r.get("egress_seeded") or {}).get("hosts") or [])
+                    from arx.modules import baseline
+                    baseline.seed_egress()   # y la base los aprende, para que uno nuevo sea un desvío
+        _egress_known.update(hosts={h for h in st["egress_hosts"] if isinstance(h, str)}, silent_told=False)
+        return set(_egress_known["hosts"])
+    if not _egress_known["silent_told"]:
+        _egress_known["silent_told"] = True
+        print(tr("▸ selfnet: Arx's gate did not answer: of the package mirrors and proxies the system declares, only "
+                 "the ones this guardian already knew stay among the destinations Arx never cuts"), flush=True)
+    return set(_egress_known["hosts"] or ())
+
+
+def accept_egress(host: str | None) -> tuple[bool, str]:
+    """arx accept: ese servidor de salida (o, sin él, la siembra dada por vista), con el pase de una cuenta para esa
+    orden exacta (accept egress HOST, accept egress seen), al gate. (hecho, lo que se dice)"""
+    from arx import accounts
+    from arx.modules import selfprotect
+    what = host or "seen"
+    creds = accounts.authorize_creds("decide", f"accept egress {what}")
+    if creds is None:
+        return False, tr("nothing was changed")
+    req = {"op": "egress_accept", **({"host": host} if host else {"seen": True})}
+    req.update(creds.gate)
+    r = selfprotect.ask_gate(req, timeout=10.0)
+    if not isinstance(r, dict) or not r.get("ok"):
+        why = (r or {}).get("why") if isinstance(r, dict) else None
+        return False, tr("Arx's gate did not take it ({why}): nothing was changed", why=why or tr("no answer"))
+    _egress_known["hosts"] = set(r.get("egress_hosts") or ())
+    return True, (tr("✓ {host} is among the destinations Arx never cuts.", host=host) if host
+                  else tr("✓ Seen: the list stays as it is (arx status no longer shows it)."))
+
+
+def seeded_text() -> str | None:
+    """La línea de arx status de la siembra única, hasta que una cuenta la dé por vista (arx accept --egress-seen)."""
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}, timeout=3.0)
+    seeded = st.get("egress_seeded") if isinstance(st, dict) else None
+    if not isinstance(seeded, dict) or seeded.get("seen") or not seeded.get("hosts"):
+        return None
+    return tr("  ⓘ egress       Arx took as its own the package mirrors and proxies the system declared when it was "
+              "updated: {hosts}. If they are yours:  arx accept --egress-seen", hosts=", ".join(seeded["hosts"]))
+
+
+def _say_seeded(hosts: list) -> None:
+    """La siembra única, dicha: en el registro sellado (info) y, hasta que una cuenta la dé por vista, en arx status."""
+    from arx.modules import response
+    shown = ", ".join(hosts) or tr("none")
+    response.record({"kind": "egress_seeded", "sev": "info", "hosts": list(hosts),
+                     "detail": tr("Arx took as its own the package mirrors and proxies the system declared when it "
+                                  "was updated: {hosts}", hosts=shown)})
 
 
 def hosts(cfg: dict | None = None) -> dict[str, str]:

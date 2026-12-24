@@ -279,8 +279,8 @@ def _egress_hosts() -> list[str]:
 
 
 def seed_egress() -> dict | None:
-    """Una base sellada antes de aprender egress_hosts: los de ahora, una vez (lo que había al actualizar Arx). Desde
-    ahí, uno nuevo es un desvío como cualquier otro."""
+    """Una base sellada antes de aprender egress_hosts: los de ahora, una vez, para que uno nuevo sea un desvío como
+    cualquier otro. Solo para avisar: lo que Arx nunca corta lo dice el gate (selfnet.sealed_egress), no esta base."""
     with config.locked("baseline"):
         b = load()
         if not b or not b.get("meta", {}).get("sealed") or "egress_hosts" in b.get("sets", {}):
