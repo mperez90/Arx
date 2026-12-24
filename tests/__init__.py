@@ -1,23 +1,14 @@
-"""La suite se aísla sola. Con `python -m unittest` a secas, con una ruta (`python -m unittest tests/test_x.py`) o con un
-nombre (`tests.test_x`), Python importa este paquete antes que las pruebas: si falta ARX_STATE_DIR o ARX_CONFIG_DIR, van a
-un temporal propio que se borra al salir, nunca al /var/lib/arx, /etc/arx o ~/.arx de la máquina. scripts/run_tests.py
-ya los pone (y mira lo que queda en el temporal): ahí esto no cambia nada. Y tests/ va en sys.path, para los módulos de
-ayuda (_core_fixture y los demás), como cuando la suite se busca desde tests/."""
-import atexit
+"""La suite se aísla sola también cuando Python la importa como paquete: con `python -m unittest` a secas, con una ruta
+(`python -m unittest tests/test_x.py`) o con un nombre (`tests.test_x`), este fichero se importa antes que las pruebas.
+Lo que hace es cargar test_0000_entorno, el único sitio que fija el entorno por defecto de las pruebas (ARX_STATE_DIR y
+ARX_CONFIG_DIR en un temporal propio que se borra al salir, solo si faltan, y la vigilancia de ~/.arx): lo mismo que
+cuando `discover -s tests` lo carga el primero, por su nombre. Con scripts/run_tests.py ya vienen puestas y no cambia
+nada. Y tests/ va en sys.path, para los módulos de ayuda (_core_fixture y los demás)."""
 import os
-import shutil
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-ISOLATED = None   # el temporal de esta ejecución, si se puso aquí
-if not (os.environ.get("ARX_STATE_DIR") and os.environ.get("ARX_CONFIG_DIR")):
-    ISOLATED = tempfile.mkdtemp(prefix="arx-tests-")
-    if not os.environ.get("ARX_STATE_DIR"):
-        os.environ["ARX_STATE_DIR"] = os.path.join(ISOLATED, "state")
-    if not os.environ.get("ARX_CONFIG_DIR"):
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(ISOLATED, "config")
-    atexit.register(shutil.rmtree, ISOLATED, True)
+from . import test_0000_entorno  # noqa: E402,F401  (al importarse fija el entorno: ver su docstring)
