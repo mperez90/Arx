@@ -515,7 +515,7 @@ class Thread(Gate):
 
     def test_what_was_already_running(self):
         for n in ("a.service", "b.service"):
-            self.unit(n)
+            self.unit(n, DelegateSubgroup="udev" if n[0] == "b" else "")
             os.makedirs(f"{self.cg}/system.slice/{n}")
         os.makedirs(f"{self.cg}/system.slice/b.service/udev")
         os.makedirs(f"{self.cg}/system.slice/system-getty.slice/getty@tty1.service")
@@ -597,9 +597,9 @@ class Thread(Gate):
         self.reload()
         cg, gone = self.starts("a.service"), 4242
         self.g._born("system.slice", "a.service", gone)
+        self.homes.live = {gone}                               # algún proceso suyo sigue en otro cgroup
         self.turn()
         self.assertEqual(set(self.homes.units), {cg, gone})
-        self.homes.live = {gone}                               # algún proceso suyo sigue en otro cgroup
         self.turn(ku.ROUND_S + 1)
         self.assertIn(gone, self.homes.units)
         self.homes.live = set()
@@ -732,11 +732,11 @@ class Guardian(unittest.TestCase):
         self.t = ku.Teller()
 
     def deb(self, name, files, sha="a", signed=True, conffiles=None):
-        self.files[name] = {"sha256": sha, "package": name, "version": "1", "architecture": "amd64", "md5sums": files,
+        self.files[f"{name}.deb"] = {"sha256": sha, "package": name, "version": "1", "architecture": "amd64", "md5sums": files,
                             "conffiles": conffiles or {}}
         if signed:
             self.signed[(name, "amd64", "1")] = [{"sha256": sha}]
-        with open(f"{self.spool}/{name}", "wb"):
+        with open(f"{self.spool}/{name}.deb", "wb"):
             pass
 
     def test_what_the_baseline_accepts(self):
@@ -775,7 +775,7 @@ class Guardian(unittest.TestCase):
         lib = os.path.realpath("/usr/lib/systemd/system")
         etc = os.path.realpath("/etc/systemd/system/falco.service.d")
         self.assertEqual(self.t.coming(), {f"{lib}/falco.service": md5, f"{etc}/x.conf": "6" * 32})
-        self.assertNotIn("libreria", self.read)                # sin unidades, ni se lee entero
+        self.assertNotIn("libreria.deb", self.read)                # sin unidades, ni se lee entero
         self.read.clear()
         self.assertFalse(self.t.debs())
         self.deb("otro", {"usr/lib/x.so": "7" * 32})
@@ -785,12 +785,12 @@ class Guardian(unittest.TestCase):
     def test_a_package_that_is_gone_is_forgotten_after_a_while(self):
         self.deb("falco", {"usr/lib/systemd/system/falco.service": "4" * 32})
         self.t.debs()
-        os.unlink(f"{self.spool}/falco")
+        os.unlink(f"{self.spool}/falco.deb")
         self.t.dir_sig = None
         self.t.debs()
         self.assertEqual(len(self.t.coming()), 1)
-        at, files = self.t.seen["falco"]
-        self.t.seen["falco"], self.t.dir_sig = (at - ku.COMING_S - 1, files), None
+        at, files = self.t.seen["falco.deb"]
+        self.t.seen["falco.deb"], self.t.dir_sig = (at - ku.COMING_S - 1, files), None
         self.t.debs()
         self.assertEqual(self.t.coming(), {})
 
@@ -1008,7 +1008,8 @@ class Keeper(_Gate):
         self.where[8] = {"birth": 1, "home": (1 << 64) - 2, "launch": 0}
         rows = [{"class": "unit", "pid": 7, "cg": 5}, {"class": "unit", "pid": 8, "cg": 5, "unit": "otra.slice/a.service"},
                 {"class": "unit", "pid": 9, "cg2": 6}, {"class": "service", "pid": 7}]
-        self.k._of_unit(rows)
+        with mock.patch.object(selfprotect, "_started", lambda ns: time.time() - (self.boot() - ns) / 1e9):
+            self.k._of_unit(rows)
         self.assertEqual(self.asked, [(70, "", launch), (5, "a.service", None), (6, "", None)])
         self.assertAlmostEqual(rows[0].pop("unit_at"), time.time() - 5, delta=2)
         self.assertEqual(rows[0], {"class": "unit", "pid": 7, "unit": "x.service", "unit_why": "unpackaged",
@@ -1079,7 +1080,7 @@ class Notices(unittest.TestCase):
         for f in (load, read, mod):
             self.assertEqual((f["sev"], f["set"], f["item"]), ("high", "integrity", self.ROW["unit_file"]))
             self.assertEqual((f["target"]["session"], f["target"]["unit"]), ("unit", "x.service"))
-            for word in ("/usr/bin/dd" if f is not mod else "dd", "x.service", self.ROW["unit_file"]):
+            for word in ("/usr/bin/dd" if f is read else "dd", "x.service", self.ROW["unit_file"]):
                 self.assertIn(word, f["detail"])
             self.assertIn("sudo arx accept", f["why"])
             self.assertIn("sudo systemctl restart x.service", f["why"])

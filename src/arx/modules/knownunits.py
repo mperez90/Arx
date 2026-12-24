@@ -43,7 +43,7 @@ CONTROL = ".control"             # donde systemd pone ExecStartPre, ExecReload�
 FOREVER = (1 << 64) - 1
 ASK_MAX = 48                     # unidades por pregunta
 FIRST_S = 90.0                   # lo que espera la primera pasada a lo que no se sabe aún
-SLOW_S, AGAIN_S, FIRST_AGAIN_S = 30.0, 1.0, 0.05
+SLOW_S, AGAIN_S, FIRST_AGAIN_S, TRIES_MAX = 30.0, 1.0, 0.05, 12
 ROUND_S, ALL_S = 60.0, 600.0
 COMING_S = 3600.0
 ACCEPTED_MAX, FILE_MAX = 4096, unitcheck.FILE_MAX
@@ -584,7 +584,7 @@ class Units:
             self.homes.forget(ino)
         for name, u in list(self.units.items()):
             u.ids -= gone
-            if not u.ids and u.ok is not True:
+            if not u.ids and (u.ok is False or (u.ok is None and u.tries >= TRIES_MAX)):    # si arranca, se mira entonces
                 self.units.pop(name)
         for ino in list(self.names)[:max(0, len(self.names) - 8192)]:
             self.names.pop(ino)
@@ -663,7 +663,7 @@ class Units:
     def _later(self, u: Unit) -> None:
         """Lo que no se sabe aún: enseguida al principio, y cada vez más despacio."""
         u.due = time.monotonic() + min(SLOW_S, FIRST_AGAIN_S * 2 ** u.tries)
-        u.tries = min(u.tries + 1, 12)
+        u.tries = min(u.tries + 1, TRIES_MAX)
 
     def _settle(self, u: Unit, ok: bool | None, read: float | None) -> None:
         u.ok = ok
