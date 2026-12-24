@@ -235,7 +235,11 @@ def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str 
         rc, txt = _run(["lvcreate", "-q", "-s", "-n", name, f"{b['vg']}/{b['lv']}"])
         return (name, None) if rc == 0 else (None, txt.strip()[:200])
     if kind == "copies":
-        return copy_version(b, name, cfg)
+        try:
+            return copy_version(b, name, cfg)
+        except OSError as e:   # a medias no vale: fuera, y se dice por qué
+            shutil.rmtree(_copies_root() / _rootkey(b["root"]) / (name + ".part"), ignore_errors=True)
+            return None, tr("the copy could not be written to the disk ({err})", err=e.strerror or type(e).__name__)
     return None, b.get("why") or tr("no backend")
 
 
@@ -335,6 +339,22 @@ def _disk_budget(root_dir, max_gb: float) -> int:
     return int(min(max_gb * (1 << 30), st.f_blocks * st.f_frsize * COPIES_DISK_SHARE, st.f_bavail * st.f_frsize * 0.5))
 
 
+def _to_disk(path) -> None:
+    """Lo que falte por escribir del sistema de ficheros de `path`, de una vez (syncfs): miles de fsync, uno por fichero, tardan
+    mucho más. Lanza si el disco no lo tomó."""
+    import ctypes
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        sync = getattr(ctypes.CDLL(None, use_errno=True), "syncfs", None)
+        if sync is None:
+            os.sync()
+        elif sync(fd) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(path))
+    finally:
+        os.close(fd)
+
+
 def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | None, str | None]:
     """Una versión incremental de la raíz: lo que no cambió (tamaño y fecha) se enlaza de la anterior; lo nuevo se
     copia (reflink si se puede), como root y 0600, con sus metadatos en el índice. Dentro del presupuesto."""
@@ -407,9 +427,13 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
             except OSError:
                 skipped += 1
                 continue
-    with open(tmp / "index.json", "w", encoding="utf-8") as f:
-        json.dump(index, f)
+    config.write_file(tmp / "index.json", json.dumps(index))
+    _to_disk(tmp)          # todo lo copiado, antes de que la versión tenga su nombre: con él, se da por buena
     os.rename(tmp, base / name)
+    try:
+        config._fsync_dir(base)
+    except OSError as e:
+        config.say_unwritten(base / name, e)
     if skipped and not index:
         return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
     return name, (tr("{n} file(s) left out (budget, size or count)", n=skipped) if skipped else None)
@@ -593,6 +617,7 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
         finally:
             os.close(dfd)
         os.rename(tmp, name, src_dir_fd=dfd_dir, dst_dir_fd=dfd_dir)
+        config.sync_dirfd(dfd_dir)
         return True
     except OSError:
         try:

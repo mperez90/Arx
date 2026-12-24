@@ -77,7 +77,7 @@ class StrictByDefault(Base):
 
         def post(url, payload, timeout=15):
             if url.endswith("/getUpdates"):
-                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42}, "text": "/status"}}]}
+                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42, "type": "private"}, "text": "/status"}}]}
             answered.append(payload)
             return {"ok": True}
         with mock.patch.object(telegram, "handle_text", side_effect=lambda *a, **k: answered.append("orden") or "ok"):
@@ -184,7 +184,7 @@ class Retention(LogBase):
                 self.add(f"cosa {i:03d}", T0 + 1200 * (i + 1))
         rep = logchain.verify(self.log, anchor_key=anchor, history=True)
         self.assertFalse(rep["ok"])
-        self.assertIn("no se pudo aplicar el ancla", rep["anchor_note"])
+        self.assertIn("el ancla no se pudo aplicar", rep["anchor_note"])
         self.assertFalse(rep["anchored"])
         self.assertFalse([p for p in rep["problems"] if "falsific" in p["what"]])
         self.assertEqual(rep["missing"]["from"], 0)
@@ -755,6 +755,8 @@ SOFT_CALLS = {
     # 0.1.2 · flakes5 (revisión de L2): lo visto del DNS, sus tramos vigilados y cuándo se abrió cada conexión,
     # para el reinicio de Arx (sin disco, sigue lo de memoria)
     "modules/dnstunnel.py:persist", "modules/flowwatch.py:_persist_openings",
+    # 0.1.2 · egreso: el cuaderno de la salida, memoria de lo ya visto (sin disco, sigue en memoria y se escribe después)
+    "modules/egressbook.py:save",
     # 0.1.2 · refactors (05-B R2): el registro del estado pasa el soft de quien llama, y la nota de versiones es soft
     # (sin disco, sigue en memoria; perderla solo hace volver a pasar por migraciones idempotentes)
     "statefile.py:write", "statefile.py:_record",

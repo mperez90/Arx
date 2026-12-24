@@ -375,7 +375,7 @@ def local_accounts(path: str = PASSWD) -> list:
         st = os.stat(path)
     except OSError:
         return []
-    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    sig = statsig.settling(st)
     if _local_cache["sig"] == sig:
         return _local_cache["rows"]
     rows = []
@@ -741,6 +741,30 @@ def register_own(path: str, content: str | bytes) -> None:
     data = own_artifacts()
     data[path] = hashlib.sha256(raw).hexdigest()
     config.write_json(_own_path(), data)
+
+
+def place_own(path: str, text: str, mode: int = 0o644, owner: tuple[int, int] | None = None) -> None:
+    """Pone en el sistema un fichero de Arx, entero (`safepath.put`), y anota antes su huella: el aviso inmediato ya lo ve como de
+    Arx. Si no se pudo, lanza, y el que había sigue en su sitio con la suya."""
+    from arx.modules import safepath
+    before = own_artifacts().get(path)
+    try:
+        register_own(path, text)
+        safepath.put(path, text, mode, owner)
+    except OSError:
+        try:
+            with open(path, "rb") as f:
+                now = f.read(len(text.encode()) + 1)
+        except OSError:
+            now = None
+        if now != text.encode():
+            data = own_artifacts()
+            data.pop(path, None)
+            try:
+                config.write_json(_own_path(), {**data, path: before} if before else data)
+            except OSError as e:
+                config.say_unwritten(_own_path(), e)
+        raise
 
 
 def forget_own(path: str) -> None:

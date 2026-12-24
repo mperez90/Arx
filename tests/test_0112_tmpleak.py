@@ -959,15 +959,15 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
         kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
-        today = time.strftime("%Y%m%d", time.gmtime(self.now))
+        today = self.day()
         disk = self.k.auth["counters"]["mperez"]
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.login("mperez", _KEY), "mperez")     # gastado con el disco lleno: solo en memoria
         used = self.k.auth["counters"]["mperez"]
         self.assertGreater(used, disk)
         self.k.auth.setdefault("sk_counters", {})[kid] = 10
-        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {"streak": 7, "until": 0,
-                                                                                    "days": {today: 7}}
+        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {
+            "e": self.k._seen_now()[0], "streak": 7, "until": 0, "days": {today: 7}}
         out = self.unsaved_restart()
         self.assertEqual(self.k.auth["counters"]["mperez"], used)          # exacto: el que se gastó
         self.assertEqual(self.k.auth["sk_counters"][kid], 10)              # el del disco se quedó atrás
@@ -982,6 +982,15 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertNotEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")   # gastado
         self.now += totp.STEP_S
         self.assertEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")
+
+    def test_its_clock_goes_on_from_the_mark(self):
+        """Lo que contó de más que el estado del disco (el que dejó el arranque anterior) tampoco se pierde."""
+        self.start()
+        self.k._own.base += 5000
+        epoch, seen = self.k._seen_now()
+        self.unsaved_restart()
+        self.assertEqual(self.k._seen_now()[0], epoch)
+        self.assertGreaterEqual(self.k._seen_now()[1], seen)
 
     def rewrite_mark(self, change):
         import json as _json
@@ -1060,11 +1069,11 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
         kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
-        today = time.strftime("%Y%m%d", time.gmtime(self.now))
+        today, (epoch, seen) = self.day(), self.k._seen_now()
         self.k.auth["counters"]["mperez"] = 10 ** 12
         self.k.auth.setdefault("sk_counters", {})[kid] = 2 ** 62
         self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {
-            "streak": 10 ** 6, "until": self.now + 10 ** 9, "days": {"20991231": 500, today: 500}}
+            "e": epoch, "streak": 10 ** 6, "until": seen + 10 ** 9, "days": {str(int(today) + 9999): 500, today: 500}}
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(self.k._persist_auth())
         self.k.auth["counters"]["mperez"] = 0                               # que no se cuele lo de esta memoria
@@ -1073,7 +1082,7 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertLessEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) + 1)
         self.assertLessEqual(self.k.auth["sk_counters"][kid], selfprotect.SK_MARGIN)
         e = self.k.auth["fails"]["mperez"]["telegram"]
-        self.assertLessEqual(e["until"], self.now + throttle.CAP_S + 5)   # el reloj del gate (accounts._now)
+        self.assertLessEqual(e["until"], self.k._seen_now()[1] + throttle.CAP_S)   # el tiempo que ve el gate
         self.assertLessEqual(e["streak"], selfprotect.STREAK_MAX)
         self.assertEqual(e["days"], {today: throttle.WINDOW_MAX})
 
@@ -1418,7 +1427,7 @@ class TheRunnerSaysWhatIsInside(unittest.TestCase):
             lines = run_tests._say_leftovers(base)
         by = {line.split(": ", 1)[0].rsplit(" ", 1)[-1]: line for line in lines}
         self.assertEqual(sorted(by), ["tmplate0002", "tmpleft0001"])
-        self.assertTrue(by["tmpleft0001"].endswith("T.test_b_leaves"))
+        self.assertIn("T.test_b_leaves", by["tmpleft0001"])
         self.assertIn("apareció durante ninguna prueba", by["tmplate0002"])
         self.assertIn("tmpleft0001", err.getvalue())
 
@@ -1431,7 +1440,53 @@ class TheRunnerSaysWhatIsInside(unittest.TestCase):
         os.makedirs(os.path.join(base, run_tests.DEFAULT))
         open(os.path.join(base, "tmpsolo1234"), "w").close()
         self.assertEqual(run_tests._left(base, (run_tests.DEFAULT,)),
-                         ["tmpabcdefgh (state, state/obstime.json)", "tmpsolo1234"])
+                         ["tmpabcdefgh (state/, state/obstime.json)", "tmpsolo1234"])
+
+    LATE = '''import os, shutil, tempfile, threading, unittest
+go, done = threading.Event(), threading.Event()
+where = []
+
+def late():
+    go.wait(20)
+    os.makedirs(os.path.join(where[0], "state"))
+    done.set()
+
+class T(unittest.TestCase):
+    def test_a_leaves_a_thread(self):
+        threading.Thread(target=late, name="late-one", daemon=True).start()
+
+    def test_b_is_clean(self):
+        where.append(tempfile.mkdtemp())
+        shutil.rmtree(where[0])
+        go.set()
+        self.assertTrue(done.wait(20))
+
+    def test_c_forgets_its_own(self):
+        tempfile.mkdtemp(prefix="olvidado-")
+'''
+
+    def test_a_late_thread_is_named_with_the_test_that_left_it(self):
+        """El resto aparece durante test_b, que lo borró todo: quien lo volvió a crear es un hilo que dejó test_a."""
+        import run_tests
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "t"))
+        os.makedirs(os.path.join(d, "tmp"))
+        with open(os.path.join(d, "t", "test_tardio.py"), "w", encoding="utf-8") as f:
+            f.write(self.LATE)
+        tmp = os.path.join(d, "tmp")
+        r = subprocess.run([sys.executable, run_tests.__file__, "--inner", "--start", os.path.join(d, "t")],
+                           env={**os.environ, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp}, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [line for line in r.stderr.splitlines() if line.startswith("▸ en el temporal queda ")]
+        self.assertEqual(len(lines), 2, r.stderr)
+        mine, late = sorted(lines, key=lambda line: "olvidado-" not in line)
+        self.assertIn("lo último creado: ella misma, por el hilo principal, en: test_tardio.T.test_c_forgets", mine)
+        self.assertIn("apareció durante test_tardio.T.test_b_is_clean", late)
+        self.assertIn("lo último creado: state, por el hilo late-one (nacido en: "
+                      "test_tardio.T.test_a_leaves_a_thread)", late)
+        self.assertIn("test_tardio.py:7 late", late)
 
 
 if __name__ == "__main__":

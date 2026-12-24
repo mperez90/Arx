@@ -1619,7 +1619,7 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
             self.f._permission(10, 7, 4242, "/etc/shadow", 1, "")
             self.assertEqual(self.f.drain(), [])
         write.assert_called_once_with(10, struct.pack("=iI", 7, self.f.FAN_ALLOW))
-        close.assert_called_once_with(7)
+        self.assertEqual([c for c in close.call_args_list if c == mock.call(7)], [mock.call(7)])   # ese, una vez
         record.assert_called_once_with(4242, 1, "/etc/shadow", "")
         self.assertEqual(self.f._state["errors"], errors + 1)
 

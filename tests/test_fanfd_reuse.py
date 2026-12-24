@@ -141,5 +141,71 @@ class RetireTests(unittest.TestCase):
             os.write(w, b"x")
 
 
+class ReadTests(unittest.TestCase):
+    """Cada aviso leído abre un descriptor: se leen los que caben con una reserva, y el resto espera en la cola."""
+
+    def setUp(self):
+        self.limit, self.used, self.asked = 65536, 100, 0
+        fanfd._free.update(at=float("-inf"), n=0)
+        self.addCleanup(fanfd._free.update, at=float("-inf"), n=0)
+
+        def used():
+            self.asked += 1
+            return self.used
+        import resource
+        for p in (mock.patch.object(resource, "getrlimit", lambda what: (self.limit, self.limit)), mock.patch.object(fanfd, "_open_now", used)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_never_more_than_what_is_left_minus_the_reserve(self):
+        for limit, used, events in ((65536, 100, 2730), (1024, 100, 1024 - 100 - 128), (1024, 800, 96), (1024, 895, 1), (1024, 896, 1),
+                                    (1024, 1024, 1), (1024, 2000, 1), (4096, 100, 2730), (3000, 100, 2730), (2900, 100, 2672)):
+            self.limit, self.used = limit, used
+            fanfd._free.update(at=float("-inf"), n=0)
+            self.assertEqual(fanfd.room(10.0), events * fanfd.EVENT_BYTES, (limit, used))
+
+    def test_with_plenty_left_they_are_not_counted_at_every_read(self):
+        for t in (10.0, 10.1, 10.2):
+            fanfd.room(t)
+        self.assertEqual(self.asked, 1)
+        fanfd.room(10.3)
+        self.assertEqual(self.asked, 2)
+        self.limit = 3000          # pocos: se cuentan siempre
+        fanfd.room(11.0)
+        self.used = 2800
+        self.assertEqual((fanfd.room(11.01), self.asked), (72 * fanfd.EVENT_BYTES, 4))
+
+    def test_without_a_limit_or_without_proc(self):
+        import resource
+        self.limit = resource.RLIM_INFINITY
+        self.assertEqual(fanfd.room(10.0), 2730 * fanfd.EVENT_BYTES)
+        self.limit = 1024
+        fanfd._free.update(at=float("-inf"), n=0)
+        with mock.patch.object(fanfd, "_open_now", side_effect=OSError):
+            self.assertEqual(fanfd.room(10.0), (512 - 128) * fanfd.EVENT_BYTES)
+
+    def test_the_queue_is_read_to_the_end_little_by_little(self):
+        self.limit, self.used = 1024, 1024 - 128 - 3      # tres por lectura
+        r, w = os.pipe()
+        self.addCleanup(_quietly_close, r, w)
+        os.write(w, b"x" * fanfd.EVENT_BYTES * 7)
+        sizes = []
+        while True:
+            data, emptied = fanfd.read(r)
+            sizes.append(len(data) // fanfd.EVENT_BYTES)
+            if emptied:
+                break
+        self.assertEqual(sizes, [3, 3, 1])
+
+    def test_every_reader_of_permissions_uses_it(self):
+        import ast
+        import inspect
+
+        from arx.modules import gate
+        for mod, where in ((gate, 3), (execfanwatch, 1), (filewatch, 1)):
+            calls = [ast.unparse(n.func) for n in ast.walk(ast.parse(inspect.getsource(mod))) if isinstance(n, ast.Call)]
+            self.assertEqual(calls.count("fanfd.read"), where, mod.__name__)
+
+
 if __name__ == "__main__":
     unittest.main()

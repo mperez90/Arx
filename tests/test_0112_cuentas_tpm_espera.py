@@ -15,7 +15,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import config, tpmseal as T  # noqa: E402
+from arx import accounts, config, tpmseal as T  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from _cuentas_fake import _Gate  # noqa: E402
 from _tpm2fake import FakeTPM2, patch_tpm  # noqa: E402
@@ -184,8 +184,7 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.assertEqual([x["sev"] for x in found], ["crit"])
         self.assertIn("holder (pid 77)", found[0]["detail"])
         from arx import throttle
-        self.assertGreaterEqual(self.k.auth["prudent"]["until"],
-                                t0 + selfprotect.UNCHECKED_CRIT_S + selfprotect.UNCHECKED_EVERY_S + throttle.CAP_S - 1)
+        self.assertGreaterEqual(throttle.paused(self.k.auth["prudent"], self.k._seen_now()), throttle.CAP_S - 1)
 
     def test_the_accounts_meanwhile_are_those_of_the_summary(self):
         """c24: con el estado sin comprobar, las cuentas del disco se miran como sin referencia (frente al resumen)."""
@@ -324,6 +323,72 @@ class TheDataKeyOfTheCodes(_Gate):
         self.k._load_held()
         self.assertTrue(self.k.totp_wait)
         self.assertEqual(self.tpm.calls, [selfprotect.TOTP_KEY_NAME])
+
+class TheStateKeyCountsOnlyWithItsState(_Waiting):
+    """rev-integra3 (U5): la llave del estado nace «sin estrenar» (<name>.tpmkey.new) y pasa a la suya, y a contar como
+    rastro, solo con el estado ya escrito. Una primera vez cortada entre las dos escrituras (disco lleno, un corte) es
+    otra primera vez, no un estado desaparecido; y quien la vuelva a poner como recién creada no hace una primera vez si
+    hay referencia (el contador del TPM, la anotación del registro)."""
+
+    def _paths(self):
+        key = T._key_path(selfprotect.GATE_SEAL)
+        return key, key.with_name(key.name + ".new"), config.state_dir() / accounts.GATE_STATE
+
+    def test_a_first_start_whose_state_did_not_get_written_is_a_first_time_again(self):
+        real = config.write_json
+
+        def full(path, obj, *a, **k):
+            if str(path).endswith(accounts.GATE_STATE):
+                raise OSError(28, "No space left on device")
+            return real(path, obj, *a, **k)
+        with mock.patch.object(config, "write_json", full):
+            self.start()
+        key, new, state = self._paths()
+        self.assertEqual((key.exists(), state.exists()), (False, False))       # la llave, aún sin estrenar
+        T._keys.clear()
+        self.start()                                                           # el siguiente, ya con sitio
+        self.assertEqual(self.k.auth_seal, "empty")
+        self.assertEqual(self.k.accts["secrets"].get("mperez"), self.secrets["mperez"])
+        self.assertEqual(self._said("self_state_gone", "self_state_tampered", "self_secrets_unverified"), [])
+        self.assertTrue(key.exists())                                          # y ahora sí, con su estado
+        self.assertFalse(new.exists())
+
+    def test_cut_after_the_state_and_before_the_key_is_its_own(self):
+        with mock.patch.object(T, "state_key_commit", lambda name: None):     # el corte, justo después del estado
+            self.start()
+        key, new, state = self._paths()
+        self.assertEqual((key.exists(), new.exists(), state.exists()), (False, True, True))
+        T._keys.clear()
+        self.start()
+        self.assertEqual(self.k.auth_seal, "ok")                               # la del estado escrito, la suya
+        self.assertEqual((key.exists(), new.exists()), (True, False))
+
+    def test_a_key_put_back_as_new_is_not_a_first_time(self):
+        self.start()
+        self.k.close()
+        key, new, state = self._paths()
+        state.unlink()
+        os.replace(key, new)                                                   # como si no se hubiera estrenado
+        T._keys.clear()
+        self.start()
+        self.assertNotEqual(self.k.auth_seal, "empty")                          # manda la referencia
+        self.assertNotIn(self.k.auth_seal, selfprotect.SEALED_GOOD)
+
+    def test_without_a_tpm_the_same(self):
+        with mock.patch.object(T, "available", lambda: False):
+            real = config.write_json
+
+            def full(path, obj, *a, **k):
+                if str(path).endswith(accounts.GATE_STATE):
+                    raise OSError(28, "No space left on device")
+                return real(path, obj, *a, **k)
+            with mock.patch.object(config, "write_json", full):
+                self.start()
+            T._keys.clear()
+            self.start()
+            self.assertEqual(self.k.auth_seal, "empty")
+            self.assertEqual(self.k.accts["secrets"].get("mperez"), self.secrets["mperez"])
+
 
 if __name__ == "__main__":
     import unittest

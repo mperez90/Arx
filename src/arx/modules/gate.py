@@ -21,8 +21,9 @@ comunicación. Por eso:
     sudoers se lo dice el guardián.
 
 Qué se deniega (solo en modo «prevent»):
-  · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (system.slice) o un CONTENEDOR, salvo lo que
-    permitiste (`arx gate allow`) o lo aprendido en observación;
+  · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (del slice que sea) o un CONTENEDOR, salvo lo
+    que permitiste (`arx gate allow`) o lo aprendido en observación. Los servicios que no están en system.slice tienen
+    su propia semana de aprendizaje (`Apart`): un gate que ya impedía no les corta de golpe lo que hacían;
   · B2: lo mismo desde la sesión de una cuenta SIN ADMINISTRACIÓN (ni uid 0, ni sudo/wheel/admin, ni nada que le dé
     sudoers): la cuenta de un empleado, la de una aplicación con shell. Quién administra lo calcula el guardián (con
     NSS y sudoers, fuera de este camino) y lo deja en `gate_admins.json`;
@@ -57,10 +58,11 @@ import sys
 import threading
 import time
 
-from arx import config, runcmd, tpmseal
+from arx import config, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import procid, statsig, vitals
-from arx.textio import textlines, textread
+from arx.modules import fanfd, procid, statsig, turns, unitpath, vitals
+from arx.textio import kernel_set, textlines, textread
+from arx.statelock import serialized
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
 FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
@@ -106,6 +108,7 @@ STALL_THROTTLED_S = 6.0
 STOP_BUDGET_S = 2.0            # gatefix: pedido parar, lo que tiene el bucle para empezar a soltar los grupos…
 RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, el vigía suelta el de permiso y sale
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
+BAIT_AGAIN_S = 1.0             # los avisos de los cebos que no se pudieron leer, otra vez en esto (lo demás no espera)
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
@@ -125,13 +128,19 @@ MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a u
 AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S…
 AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
 AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
+AVALANCHE_EACH = 8             # lo que cuenta como mucho cada uno: algo general son varios con varias
 HASH_MAX_BYTES = 32 * 1024 * 1024
 OBSERVE_DAYS = 7
+WEEK_S = OBSERVE_DAYS * 86400.0
+APART_EACH = 64                # programas distintos que se apuntan de cada servicio de otro slice en su semana…
+APART_UNITS = 256              # …y de cuántos servicios
+APART_SHAPE_MAX = 512
+NOTE_BUDGET_S = 0.25           # lo que se espera por saber de quién es un fichero que ya corre; si no contesta, no se aprende
+SETTLE_AGAIN_S = 5.0           # lo que tarda en volver a mirarse lo que se quedó sin saber
+APART_SAID_S = 3600.0          # lo mismo que espera a que lo acepten, otra vez al registro como pronto en esto
 EVENTS_MAX_BYTES = 8 * 1024 * 1024
 ROOT_DIRS = ("/tmp", "/var/tmp")
 TMPFS_POINTS = ("/tmp", "/var/tmp", "/dev/shm", "/run/lock")
-_SERVICE_RE = re.compile(r"^((?:.+/)?system\.slice/(?:[A-Za-z0-9_.:\\-]{1,200}\.slice/)?"
-                         r"([A-Za-z0-9@_.:\\-]{1,200}\.service))(?:/.*)?$")
 _RANDOM_SEG = re.compile(r"^(?=.*\d)[A-Za-z0-9._-]{8,}$")
 
 
@@ -153,6 +162,24 @@ def settings(cfg: dict | None = None) -> dict:
 
 def _state_path():
     return config.state_dir() / "gate_state.json"
+
+
+STATE_LOCK = "gate_state"     # el de gate_state.json: lo escriben el gate y `arx gate prevent`
+STATE_LOCK_WAIT_S = 2.0       # el gate no espera más (lo reintenta en su vuelta siguiente); el hilo que contesta a
+                              # fanotify nunca lo toma
+
+
+def _update_state(change, wait: float = STATE_LOCK_WAIT_S) -> bool:
+    """Cambia gate_state.json releyéndolo bajo su cerrojo. Con el cerrojo ocupado más de `wait`: False, sin escribir.
+    Sin poder escribir, OSError (como write_json)."""
+    try:
+        with config.locked(STATE_LOCK, timeout=wait):
+            st = config.read_json(_state_path(), {}) or {}
+            change(st)
+            config.write_json(_state_path(), st)
+            return True
+    except config.LockTimeout:
+        return False
 
 
 def admins_path():
@@ -209,8 +236,8 @@ def file_identity(pid: int, root: str = "") -> dict | None:
         if not cg.startswith(root + "/"):
             return None
         cg = cg[len(root) + 1:]
-    m = _SERVICE_RE.match(cg)
-    if not m:
+    unit = unitpath.service(cg)
+    if not unit:
         return None
     try:
         fields = _read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()
@@ -223,7 +250,7 @@ def file_identity(pid: int, root: str = "") -> dict | None:
         parent_exe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
     except OSError:
         parent_exe = ""
-    return {"pid": pid, "start": start, "ppid": ppid, "exe": exe, "unit": m.group(1), "uid": uid,
+    return {"pid": pid, "start": start, "ppid": ppid, "exe": exe, "unit": unit[0], "uid": uid,
             "parent_exe": parent_exe}
 
 
@@ -311,9 +338,9 @@ def who(pid: int) -> dict:
     box = containers.identify(raw) if raw else None
     if box:
         return {"kind": "container", "container": box["id"][:12], "runtime": box.get("runtime"), "cgroup": cg}
-    m = _SERVICE_RE.match(cg)
-    if m:
-        return {"kind": "service", "unit": m.group(2), "cgroup": cg}
+    unit = unitpath.service(cg)
+    if unit:
+        return {"kind": "service", "unit": unit[1], "cgroup": cg}
     if "/user.slice/" in f"/{cg}/" or cg.startswith("user.slice"):
         return {"kind": "session", "cgroup": cg}
     return {"kind": "other", "cgroup": cg}
@@ -341,12 +368,17 @@ class Policy:
         self.allow = s["allow"]
         self.deny_sha256 = s["deny_sha256"]
         self.immutable = set(s["immutable"])
+        self.learned: set[tuple[str, str]] = set()   # (ruta de la unidad, forma de la ruta) aprendidas (`Apart`)
         self.admins = read_admins() if admins is None else admins
         self._hashes: collections.OrderedDict = collections.OrderedDict()
 
     def allowed(self, path: str, unit: str | None, digest, uid: int | None = None) -> bool:
+        """`unit`: la ruta del cgroup de su unidad. Una regla con un nombre es de la unidad de este sistema; la de uno que
+        corre dentro se escribe con su ruta (`unitpath.named`)."""
+        if self.learned and unit and (unit, shape(path)) in self.learned:
+            return True
         for a in self.allow:
-            if a.get("unit") and a["unit"] != unit:
+            if a.get("unit") and not (unit and unitpath.named(a["unit"], unit)):
                 continue
             if a.get("uid") is not None and a.get("uid") != uid:
                 continue
@@ -390,6 +422,151 @@ class Policy:
         return out
 
 
+class Apart:
+    """Los servicios que no están en system.slice (web.slice/app.service) y su semana: OBSERVE_DAYS de tiempo observado
+    (obstime) desde la primera vez que corre este gate, diga lo que diga el reloj. Si ya impedía, mientras dura corre lo que
+    después se negaría, y de cada servicio se apunta qué es:
+
+      · lo que solo root pudo dejar donde está: se aprende, y sigue corriendo después;
+      · lo demás (algo de /tmp, de un directorio donde escribe el propio servicio): se avisa, y espera a que lo acepte una
+        persona (`arx accept`, `arx gate allow`). Sin eso, después de la semana se niega.
+
+    Un servicio es la ruta del cgroup de su unidad, y cada uno tiene su propio cupo (APART_EACH). Un gate que solo observa no
+    aprende: sus costumbres las revisa quien pasa a impedir, como las demás. Un hash maligno no corre nunca."""
+
+    def __init__(self, st: dict | None = None):
+        d = st if isinstance(st, dict) else {}
+        self.begins = not d            # la semana empieza ahora
+        # lo que va de semana: su marca y lo que se había cumplido al guardar, lo que más diga. Sin ninguna de las dos que
+        # valga, ya pasó: solo empieza una vez
+        known = [float(x) for x in (d.get("done"), obstime.elapsed(d.get("week")))
+                 if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0]
+        self._done = 0.0 if self.begins else max(known, default=WEEK_S)
+        self._from = time.monotonic()
+        self.habits = self._rows(d.get("habits"))
+        self.pending = self._rows(d.get("pending"))
+        self._each = collections.Counter(u for u, _ in self.habits | self.pending)
+        self._said: dict = {}
+        self._ask: dict = {}           # lo que falta por saber de quién es (settle): ya tiene su sitio, y no se guarda
+        self._lock = threading.Lock()  # lo apuntado y lo que falta por saber: un hilo apunta y otro pregunta. Dentro, nada que espere
+
+    @staticmethod
+    def _rows(rows) -> set[tuple[str, str]]:
+        return {(str(h[0]), str(h[1])) for h in (rows if isinstance(rows, list) else [])
+                if isinstance(h, list) and len(h) == 2}
+
+    def elapsed(self) -> float:
+        return self._done + time.monotonic() - self._from
+
+    def left(self) -> float:
+        return max(0.0, WEEK_S - self.elapsed())
+
+    def learning(self) -> bool:
+        return self.left() > 0
+
+    def until(self) -> float:
+        """La hora de pared a la que acaba, si todo sigue encendido: para decirla."""
+        return time.time() + self.left()
+
+    def lets(self, w: dict) -> bool:
+        """¿Corre esta vez, aunque la política lo negaría?"""
+        return w.get("kind") == "service" and w.get("rule") != "hash" and self.learning() and \
+            unitpath.apart(w.get("cgroup"))
+
+    def note(self, path: str, w: dict, ident: tuple | None = None, row: dict | None = None) -> dict | None:
+        """Apunta lo que acaba de correr (`ident`: su dispositivo e inodo). Devuelve lo que hay que dejar en el registro, o None
+        si ya está dicho o si antes hay que preguntar de quién es: eso lo hace `settle`, sin que ningún exec lo espere."""
+        key = unit, _ = (str(service_of(w)), shape(path))
+        with self._lock:
+            if key in self.habits or key in self._ask:
+                return None
+            waits = key in self.pending
+            if not waits and self._each[unit] < APART_EACH and len(key[1]) <= APART_SHAPE_MAX and \
+                    (self._each[unit] or len(self._each) < APART_UNITS):
+                self._each[unit] += 1
+                self._ask[key] = (path, ident, row or {})
+                return None
+        return self._once(key, {"action": "pending"}) if waits else self._once((unit, None), {"action": "pending", "full": True})
+
+    def asking(self) -> bool:
+        return bool(self._ask)
+
+    def settle(self) -> dict | None:
+        """Lo primero que falta por saber: aprendido o en espera. Devuelve lo que hay que dejar en el registro, o None."""
+        with self._lock:
+            key = next(iter(self._ask), None)
+            if key is None:
+                return None
+            path, ident, row = self._ask[key]
+        learned = only_root_put(path, ident)
+        with self._lock:   # las dos cosas a la vez: `note` no lo pregunta dos veces
+            (self.habits if learned else self.pending).add(key)
+            del self._ask[key]
+        news = {"action": "learned"} if learned else self._once(key, {"action": "pending"})
+        return {**row, **news} if news else None
+
+    def _once(self, key: tuple, event: dict) -> dict | None:
+        now, last = time.monotonic(), self._said.get(key)
+        if last is not None and now - last < APART_SAID_S:
+            return None
+        if len(self._said) >= 4096:
+            self._said.clear()
+        self._said[key] = now
+        return {**event, "until": round(self.until())}
+
+    def held(self, running: list[tuple[str, str]], kernel_zones=()) -> set[str]:
+        """Las rutas de los servicios de otros slices que el programa del núcleo aún no puede llevar: todos en su semana;
+        después, los que aprendieron algo de una zona que él decide (no sabe de rutas; los decide fanotify)."""
+        if self.learning():
+            return {path for path, _unit in running if unitpath.apart(path)}
+        tops = tuple(z.rstrip("/") + "/" for z in kernel_zones)
+        with self._lock:
+            habits = list(self.habits)
+        return {unit for unit, sh in habits if tops and sh.startswith(tops)}
+
+    def stamp(self) -> tuple:
+        """Cuándo hay algo que guardar: lo apuntado, y cada cuatro horas de la semana, lo que va de ella."""
+        return len(self.habits), len(self.pending), int(min(self.elapsed(), WEEK_S) // 14400)
+
+    def dump(self) -> dict:
+        done = self.elapsed()
+        with self._lock:
+            habits, pending = list(self.habits), list(self.pending)
+        return {"week": obstime.mark(-done), "done": round(done), "habits": [list(h) for h in sorted(habits)],
+                "pending": [list(h) for h in sorted(pending)]}
+
+
+def only_root_put(path: str, ident: tuple | None = None) -> bool:
+    """¿Solo root pudo dejar ese fichero ahí? El fichero y cada directorio hasta la raíz son suyos y nadie más escribe en ellos.
+    Lo que no se puede mirar, o no es lo que se ejecutó (`ident`), no se da por bueno. Por el trabajador con plazo."""
+    from arx.modules import fsworker
+    try:
+        said = fsworker.call({"op": "chain", "path": path}, deadline_s=NOTE_BUDGET_S)
+        got = ((said or ({},))[0] or {}).get("chain") or []
+        st = got[0][1] if got else None
+        if ident and st and tuple(ident) != (st["dev"], st["ino"]):
+            return False   # una ruta de otro espacio de montajes, u otro fichero ya
+        return bool(got) and all(x[1] and x[1]["uid"] == 0 and not x[1]["mode"] & 0o022 for x in got)
+    except Exception as err:  # noqa: BLE001 - lo que no se sabe no se aprende, y lo siguiente se pregunta igual
+        vitals.swallowed("gate.only_root_put", err)
+        return False
+
+
+def accept_habit(item: str) -> bool:
+    """«Que este servicio ejecute esto es normal», dicho por una persona: queda como un permiso suyo, y vale desde ya."""
+    unit, sep, sh = str(item).partition("|")
+    if not (sep and unit.endswith(".service") and sh.startswith("/")):
+        return False
+    rule = {"unit": unitpath.label(unit), "path": sh}
+    with config.locked():
+        cfg = config.load_config() or {}
+        allow = cfg.setdefault("gate", {}).setdefault("allow", [])
+        if rule not in allow:
+            allow.append(rule)
+            config.save_config(cfg)
+    return True
+
+
 def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
            kernel_cgroups: set | None = None, kernel_devs: set | None = None) -> tuple[bool, str, dict]:
     """(¿se denegaría?, por qué, quién). Nunca lanza: lo que no se puede saber, se permite. `kernel_cgroups`: los ids
@@ -421,9 +598,11 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
     if kernel_cgroups and kernel_devs and w["kind"] == "service" and zone.get("dev") in kernel_devs and \
             _cgroup_id(_unit_cgroup(w.get("cgroup"))) in kernel_cgroups:
         return False, "", {**w, "kernel": True}
-    if policy.allowed(path, w.get("unit"), digest):
+    svc = service_of(w)
+    inside = _unit_cgroup(w.get("cgroup")) if w["kind"] == "container" else None   # la de dentro de un sistema en un LXC
+    if policy.allowed(path, svc or (inside if inside and not unitpath.on_host(inside) else None), digest):
         return False, "", w
-    who_text = w.get("unit") or tr("a container ({c})", c=w.get("container"))
+    who_text = unitpath.label(svc) if svc else tr("a container ({c})", c=w.get("container"))
     return True, tr("{who} tried to run a file from a writable place ({zone})", who=who_text,
                     zone=zone.get("name") or "?"), w
 
@@ -466,9 +645,16 @@ def user_cgroups(uids, root: str | None = None) -> dict[int, str]:
 
 
 def _unit_cgroup(cg: str | None) -> str | None:
-    """La ruta del cgroup de la unidad (system.slice/[y.slice/]x.service) dentro de la de un proceso."""
-    m = _SERVICE_RE.match(cg or "")
-    return m.group(1) if m else None
+    """La ruta del cgroup de la unidad ([y.slice/]x.service) dentro de la de un proceso."""
+    unit = unitpath.service(cg)
+    return unit[0] if unit else None
+
+
+def service_of(w: dict) -> str | None:
+    """El servicio de quien ejecuta: la ruta del cgroup de su unidad. Lo que negó el núcleo trae su nombre, que es de aquí."""
+    if w.get("kind") not in (None, "service"):
+        return None
+    return _unit_cgroup(w.get("cgroup")) or w.get("unit")
 
 
 def _cgroup_id(cg: str | None) -> int | None:
@@ -629,7 +815,7 @@ def allow_pending(fd: int, limit: int = 100000, budget_s: float = 2.0) -> int:
     done, until = 0, time.monotonic() + budget_s
     while done < limit and time.monotonic() < until:
         try:
-            data = os.read(fd, 64 * 1024)
+            data, _emptied = fanfd.read(fd)
         except OSError:
             break   # EAGAIN: nada más en cola
         if not data:
@@ -732,11 +918,15 @@ def _stop_deadline(g) -> float:
 class Gate:
     """El bucle del gate. Todo lo que no sea contestar al kernel va fuera de su camino (anotar, recargar, marcar)."""
 
+    bait_error: OSError | None = None   # por qué no se pudieron leer los avisos de los cebos la última vez…
+    bait_again = 0.0                    # …y desde cuándo se vuelve a intentar
+
     def __init__(self, cfg: dict | None = None, mode: str | None = None):
         self.libc = _libc()
         self.cfg = cfg
         self.mode = mode or effective_mode(cfg)
-        self.policy = Policy(cfg)
+        self.apart = Apart((config.read_json(_state_path(), {}) or {}).get("apart"))
+        self.load_policy()
         self.fd = -1
         self.zones: dict[int, dict] = {}          # st_dev → zona
         self.marked: set = set()                  # lo marcado: ("fs", devno) / ("ino", dev, ino)
@@ -748,6 +938,8 @@ class Gate:
         self.counts = collections.Counter()
         self.stop = _Stop()
         self.written = threading.Event()
+        self.unsettled = threading.Event()        # hay algo apuntado que falta por saber de quién es
+        self.settler: threading.Thread | None = None
         self.dirwatch_fd = -1
         self.bait_fd = -1                         # rc8: las carpetas de los cebos leídos (notificación)
         self.readers: dict[int, dict] = {}        # pid → {start, dirs, at}: quien leyó un cebo
@@ -785,6 +977,11 @@ class Gate:
         self.release_begun = threading.Event()    # release empezó…
         self.released = threading.Event()         # …y terminó…
         self.finished = threading.Event()         # …y lo último ya está escrito (el vigía deja de vigilar)
+
+    def load_policy(self) -> None:
+        """La política de la configuración de ahora, con lo aprendido por el gate."""
+        self.policy = Policy(self.cfg)
+        self.policy.learned = self.apart.habits
 
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
@@ -830,6 +1027,8 @@ class Gate:
                 print(tr("⚠ gate: bpf-lsm could not load ({e}); fanotify decides", e=self.bpf_why), flush=True)
                 return
         own = {u for a in self.policy.allow if (u := a.get("unit"))}
+        own |= self.apart.held(unitpath.running(bpflsm.CGROUP_ROOT, bpflsm.UNIT_LEVELS),
+                               [z["path"] for z in self.zones.values() if z.get("fs") == "tmpfs"])
         users = self._kernel_users()
         try:
             self.bpf.set_zones(kernel_zone_devs(self.zones))
@@ -1676,11 +1875,11 @@ class Gate:
     def handle(self, efd: int, pid: int) -> None:
         start = time.monotonic()
         self.pending_since = start
-        deny, why, w, path = False, "", {}, ""
+        deny, why, w, path, st = False, "", {}, "", None
         try:
             path = _fd_path(efd)
-            dev = os.fstat(efd).st_dev
-            zone = self.zones.get(dev) or {"kind": "dir", "name": "?"}
+            st = os.fstat(efd)
+            zone = self.zones.get(st.st_dev) or {"kind": "dir", "name": "?"}
             if zone.get("kind") == "dir":
                 zone = {**zone, "name": next((t for t in self.tops if path.startswith(t.rstrip("/") + "/")), "?")}
             deny, why, w = decide(path, pid, zone, self.policy, efd, self.kernel_cgroups(), self.kernel_devs())
@@ -1688,13 +1887,23 @@ class Gate:
                 deny, why = False, why + tr(" (decided too late: allowed)")
         except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
             deny, why = False, f"error: {type(e).__name__}"
-        block = deny and self.mode == "prevent"
+        lets = deny and self.mode == "prevent" and self.apart.lets(w)
+        block = deny and self.mode == "prevent" and not lets
         if block:
             self._avalanche(start, w, path)   # puede pasar a observar desde el SIGUIENTE; este se deniega igual
         self._respond(efd, not block)
         self.pending_since = 0.0
         self.counts["decided"] += 1
-        if deny:
+        if lets:   # ya corre: se apunta, y aparte se mira si se aprende o espera a que lo acepten
+            self.counts["would_deny"] += 1
+            row = {"at": time.time(), "path": path, "pid": pid, "who": w, "why": why, "mode": self.mode}
+            news = self.apart.note(path, w, (st.st_dev, st.st_ino), row)
+            if news:
+                self.queue.append({**row, **news})
+                self.written.set()
+            elif self.apart.asking():
+                self._settle_soon()
+        elif deny:
             self.counts["denied" if block else "would_deny"] += 1
             self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
                                "action": "denied" if block else "would_deny", "mode": self.mode})
@@ -1705,6 +1914,36 @@ class Gate:
                 self._session_exec(path, pid, w, start)
         elif w.get("kind") == "session" and path:
             self._session_exec(path, pid, w, start)
+
+    def _settle_soon(self) -> None:
+        """De quién es lo que se acaba de apuntar, en su propio hilo: el trabajador puede tardar NOTE_BUDGET_S, y el siguiente
+        exec no lo espera."""
+        self.unsettled.set()
+        if self.settler is None or not self.settler.is_alive():
+            try:
+                t = threading.Thread(target=self._settle_loop, name="arx-gate-apart", daemon=True)
+                t.start()
+            except RuntimeError as err:   # sin sitio para un hilo: con el próximo exec que se apunte
+                vitals.swallowed("gate.Gate._settle_soon", err)
+                return
+            self.settler = t
+
+    def _settle_loop(self) -> None:
+        while not self.release_begun.is_set():
+            try:
+                if self.unsettled.wait(SETTLE_AGAIN_S) or self.apart.asking():   # o lo que se quedó a medias
+                    self.unsettled.clear()
+                    self.settle()
+            except Exception as err:  # noqa: BLE001 - se cuenta, y lo que falta por saber se vuelve a mirar en un momento
+                vitals.swallowed("gate.Gate._settle_loop", err)
+                self.release_begun.wait(SETTLE_AGAIN_S)
+
+    def settle(self) -> None:
+        while self.apart.asking():
+            row = self.apart.settle()
+            if row:
+                self.queue.append(row)
+                self.written.set()
 
     def _session_exec(self, path: str, pid: int, w: dict, now: float) -> None:
         """P0-2: lo que una sesión ejecuta desde un sitio escribible (el dropper del bot del señuelo en /var/tmp) no se
@@ -1726,17 +1965,19 @@ class Gate:
 
         Revisión de seguridad de la fase 3: contar denegaciones a secas dejaba a un atacante repetir su exec 21 veces y
         apagar el gate. Ahora: los reintentos de la misma costumbre (servicio, forma de la ruta) cuentan una vez, hacen
-        falta varios servicios o contenedores, el exec que la dispara se deniega igual y un hash maligno no se relaja
-        nunca."""
+        falta varios servicios o contenedores, cada uno con su parte (AVALANCHE_EACH: lo que haga uno solo, por mucho que
+        sea, no la dispara), el exec que la dispara se deniega igual y un hash maligno no se relaja nunca."""
         if w.get("rule") == "hash":
             return False
-        key = (w.get("unit") or w.get("container") or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
-               or w.get("kind") or "?", shape(path))
+        svc = service_of(w)
+        key = ((unitpath.label(svc) if svc else None) or w.get("container") or
+               (f"uid:{w['uid']}" if w.get("uid") is not None else None) or w.get("kind") or "?", shape(path))
         self.denies.append((now, key))
         while self.denies and now - self.denies[0][0] > AVALANCHE_S:
             self.denies.popleft()
         habits = {k for _, k in self.denies}
-        if len(habits) <= AVALANCHE or len({k[0] for k in habits}) < AVALANCHE_UNITS:
+        each = collections.Counter(k[0] for k in habits)
+        if sum(min(n, AVALANCHE_EACH) for n in each.values()) <= AVALANCHE or len(each) < AVALANCHE_UNITS:
             return False
         self.mode = "observe"
         self.avalanched = time.time()
@@ -1747,7 +1988,8 @@ class Gate:
         return True
 
     def loop_once(self) -> None:
-        fds = [self.fd] + [f for f in (self.dirwatch_fd, self.bait_fd, self.wake_fd) if f >= 0]
+        bait = -1 if self.bait_error is not None and time.monotonic() < self.bait_again else self.bait_fd
+        fds = [self.fd] + [f for f in (self.dirwatch_fd, bait, self.wake_fd) if f >= 0]
         r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
         if self.wake_fd >= 0 and self.wake_fd in r:
             try:
@@ -1769,12 +2011,12 @@ class Gate:
                 tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
             try:   # R3: `busy` se quita aunque algo se escape del lote
                 try:
-                    data = os.read(self.fd, 64 * 1024)
+                    data, emptied = fanfd.read(self.fd)
                 except OSError as e:
                     if e.errno in (errno.EAGAIN, errno.EINTR):
                         return
                     raise
-                if len(data) < 60 * 1024:   # no llenó el búfer: la cola quedó vacía en esa lectura
+                if emptied:
                     drained_at = read_at
                 for mask, efd, pid in parse(data):
                     if efd < 0:
@@ -1812,9 +2054,13 @@ class Gate:
                 self.authorship.drained(before=drained_at)
         if self.bait_fd >= 0 and self.bait_fd in r:
             try:
-                data = os.read(self.bait_fd, 64 * 1024)
-            except OSError:
+                data, _emptied = fanfd.read(self.bait_fd)
+                self.bait_error = None
+            except OSError as err:
                 data = b""
+                if err.errno not in (errno.EAGAIN, errno.EINTR):   # se cuenta, y no se le pregunta otra vez enseguida
+                    vitals.swallowed("gate.Gate.loop_once", err, always=True)
+                    self.bait_error, self.bait_again = err, time.monotonic() + BAIT_AGAIN_S
             for mask, efd, pid in parse(data):
                 if efd < 0:
                     continue
@@ -1845,35 +2091,20 @@ _OWN_UNIT_RE = re.compile(r"^arx(?:-[a-z]+)?\.service$")   # los de Arx; «arxla
 
 
 def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[int, str]:
-    """{id del cgroup de la unidad: unidad} de los servicios en marcha (system.slice/x.service y, dentro de un slice,
-    system.slice/y.slice/x.service): el programa mira ese ancestro, así que lo de dentro de cada unidad (sus
-    subgrupos, delegados o no) va con ella. Nunca los de Arx ni los que tienen permisos propios (`skip`: esos los
-    decide fanotify, que sabe de rutas)."""
+    """{id del cgroup de la unidad: unidad} de los servicios en marcha, en system.slice o en otro slice, a la altura que mira
+    el programa (UNIT_LEVELS: x.slice/x.service y x.slice/y.slice/x.service): mira ese ancestro, así que lo de dentro de
+    cada unidad (sus subgrupos, delegados o no) va con ella. Uno más hondo lo decide fanotify. Nunca los de Arx ni los que
+    tienen permisos propios (`skip`, por nombre o por ruta: esos los decide fanotify, que sabe de rutas)."""
     from arx.modules import bpflsm
-    base = os.path.join(root or bpflsm.CGROUP_ROOT, "system.slice")
+    base = root or bpflsm.CGROUP_ROOT
     out: dict[int, str] = {}
-
-    def add(path: str, unit: str) -> None:
-        if not unit.endswith(".service") or _OWN_UNIT_RE.match(unit) or unit in (skip or set()):
-            return
+    for path, unit in unitpath.running(base, bpflsm.UNIT_LEVELS):
+        if _OWN_UNIT_RE.match(unit) or skip and (unit in skip or path in skip):
+            continue
         try:
-            out[os.stat(path).st_ino] = unit
-        except OSError:
-            pass
-    try:
-        entries = os.listdir(base)
-    except OSError:
-        return out
-    for name in entries:
-        full = os.path.join(base, name)
-        if name.endswith(".slice"):
-            try:
-                for unit in os.listdir(full):
-                    add(os.path.join(full, unit), unit)
-            except OSError:
-                continue
-        else:
-            add(full, name)
+            out[os.stat(os.path.join(base, path)).st_ino] = unit
+        except OSError:   # terminó entre medias
+            continue
         if len(out) >= bpflsm.MAX_PROTECT:
             break
     return out
@@ -2263,33 +2494,50 @@ def _save_status(g: Gate) -> None:
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
+           g.apart.stamp() if getattr(g, "apart", None) is not None else None,
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
-    st = config.read_json(_state_path(), {}) or {}
-    st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
-                         "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
-    st.pop("unavailable", None)
-    st["ran"] = True
-    st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
-        {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
-        "failed": g.failed[:20], "counts": dict(g.counts),
-        "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
-                    "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
-                    "denied": g.bpf_denied,
-                    # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
-                    "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None),
-                    "beat_why": getattr(g, "bpf_beat_why", None)},
-        "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
-                  "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
-                  "denied": getattr(g, "brake_denied", 0)},
-        # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
-        "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
-                         "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
-                         "refused": sorted(_refused_where)[:20]},
-        "silenced": vitals.silenced_status(5)})
-    config.write_json(_state_path(), st)
+    def fill(st: dict) -> None:
+        st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
+                             "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
+        st.pop("unavailable", None)
+        st["ran"] = True
+        st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
+            {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
+            "failed": g.failed[:20], "counts": dict(g.counts),
+            "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
+                        "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
+                        "denied": g.bpf_denied,
+                        # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
+                        "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None),
+                        "beat_why": getattr(g, "bpf_beat_why", None)},
+            "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
+                      "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
+                      "denied": getattr(g, "brake_denied", 0)},
+            # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
+            "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
+                             "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
+                             "refused": sorted(_refused_where)[:20]},
+            "silenced": vitals.silenced_status(5)})
+        if getattr(g, "apart", None) is not None:
+            st["apart"] = g.apart.dump()
+
+    if not _update_state(fill):
+        return       # el cerrojo, ocupado: la vez siguiente (la firma no queda guardada)
     g._saved_sig = sig   # solo ya escrito: un estado que no cupo se reintenta (P4)
+
+
+def _begin_week(g: Gate) -> None:
+    """La semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez.
+    Si ahora no se puede escribir, va con el estado, que lo reintenta."""
+    if not g.apart.begins or config.disk_resting():
+        return
+    try:
+        if _update_state(lambda st: st.__setitem__("apart", g.apart.dump())):
+            g.apart.begins = False
+    except OSError as e:
+        vitals.swallowed("gate._begin_week", e)
 
 
 SESSION_EXEC_GAP_S = 30.0
@@ -2298,8 +2546,8 @@ SESSION_EXEC_GAP_S = 30.0
 # ── el guardián despierta con lo que anota el gate (P0-2) ─────────────────────
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
-WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "bait"',
-                b'"action": "brake_denied"', b'"action": "kernel_code"')
+WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
+                b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "gate_gave_up"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -2324,8 +2572,10 @@ def wake_watch_start(wake) -> bool:
         except OSError:
             return 0
 
+    off = size_now()
+
     def loop():
-        off = size_now()
+        nonlocal off                         # lo ya leído, también si este hilo vuelve a empezar (vitals.keep)
         poller = select.poll()
         poller.register(fd, select.POLLIN)
         while _wake_state["mode"] == "on":
@@ -2334,7 +2584,9 @@ def wake_watch_start(wake) -> bool:
             hit = False
             try:
                 data = os.read(fd, 64 * 1024)
-            except OSError:
+            except OSError as err:
+                if err.errno not in (errno.EAGAIN, errno.EINTR):
+                    raise                    # siempre fallaría: se cuenta, y vuelve a empezar cada vez más despacio
                 data = b""
             pos = 0
             while pos + 16 <= len(data):
@@ -2363,7 +2615,7 @@ def wake_watch_start(wake) -> bool:
         os.close(fd)
 
     _wake_state["mode"] = "on"
-    threading.Thread(target=loop, name="arx-gatewake", daemon=True).start()
+    threading.Thread(target=vitals.keep, args=(loop,), name="arx-gatewake", daemon=True).start()
     return True
 
 
@@ -2400,8 +2652,7 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
             if have is None or have >= (float("inf") if want is None else want):
                 continue
             try:
-                with open(path, "w", encoding="ascii") as f:
-                    f.write("max" if want is None else str(want))
+                kernel_set(path, "max" if want is None else want)
                 out.append(f"{name}={cur}")
             except OSError:
                 continue
@@ -2409,8 +2660,7 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
         with open(f"{proc}/oom_score_adj", encoding="ascii", errors="replace", newline="\n") as f:
             cur = f.read().strip()
         if cur != str(oom):
-            with open(f"{proc}/oom_score_adj", "w", encoding="ascii") as f:
-                f.write(str(oom))
+            kernel_set(f"{proc}/oom_score_adj", oom)
             out.append(f"oom_score_adj={cur}")
     except OSError:
         pass
@@ -2766,7 +3016,8 @@ def _verifier_only(cfg: dict | None) -> int:
             got = keeper.poll()
             if got:
                 _append_events(_kernel_paths(got))
-            if keeper.accept_ok():        # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+            _look_threads()
+            if _beats(keeper):
                 _sd_notify("WATCHDOG=1")
                 keeper.alive()
     except KeyboardInterrupt:
@@ -2775,6 +3026,87 @@ def _verifier_only(cfg: dict | None) -> int:
         limits_stop.set()
         keeper.close()
     return 0
+
+
+GIVE_UP_EVERY_S = 3600.0   # un gate que se arrancó otra vez por un hilo suyo no lo repite antes de esto: seguiría igual
+GIVE_UP_AGAIN_S = 60.0     # sin poder apuntarlo (o ya hecho hace poco), se vuelve a mirar en esto
+_giving_up: dict = {"done": False, "next": 0.0}
+
+
+def _look_threads() -> None:
+    """El vigía, en cada vuelta: los hilos esenciales que pasan de su tope (turns) quedan en el estado, para el guardián; y si uno
+    sin el que el gate no hace lo suyo tampoco vuelve en otro tanto, el gate deja de latir (`_beats`) y systemd lo arranca otra
+    vez. Como mucho una vez cada GIVE_UP_EVERY_S, apuntado antes en su estado: si arrancar de nuevo no lo arregla, un gate que
+    sigue con lo demás vale más que uno que se reinicia sin parar. Cada una va al registro encadenado, y la primera se avisa
+    (`findings`): el guardián la lee aunque el gate ya no esté."""
+    turns.look()
+    name, now = turns.hopeless(), time.monotonic()
+    if name is None or _giving_up["done"] or now < _giving_up["next"]:
+        return
+    _giving_up["next"] = now + GIVE_UP_AGAIN_S
+    try:
+        last = (config.read_json(_state_path(), {}) or {}).get("gave_up")
+        if isinstance(last, dict):
+            ago = obstime.elapsed(last.get("o"))
+            if ago is None or ago < GIVE_UP_EVERY_S:
+                ago = time.time() - float(last.get("at") or 0) if ago is None else ago
+                if 0 <= ago < GIVE_UP_EVERY_S:
+                    return
+        row = {"name": name, "at": time.time(), "o": obstime.mark()}
+        if not _update_state(lambda st: st.__setitem__("gave_up", row)):
+            return
+        _append_events([{"at": row["at"], "action": "gate_gave_up", "thread": name, "error": turns.status().get(name, {}).get("error")}])
+    except (OSError, TypeError, ValueError) as err:
+        vitals.swallowed("gate._look_threads", err, always=True)
+        return
+    _giving_up["done"] = True
+    print(tr("⚠ gate: the thread \"{name}\" does nothing useful and did not come back: starting the gate again", name=name),
+          flush=True)
+
+
+def _beats(keeper) -> bool:
+    """¿Late el gate para systemd? Vivo pero sordo no (verificación O-N1), ni con un hilo esencial que ya no vuelve."""
+    return keeper.accept_ok() and not _giving_up["done"]
+
+
+def _watchdog(g, writer) -> None:
+    """Vigía: una respuesta que tarda más de STALL_S suelta el grupo, para que el sistema no espere; el escritor, vivo (si
+    murió, lo arranca otra vez y lo dice); y los demás hilos, por su última vuelta útil (_look_threads). Lo que falle de una cosa
+    se cuenta y no se lleva a las demás. Y al parar (gatefix): si el bucle no llega a soltar los grupos en STOP_BUDGET_S, o
+    soltarlos tarda más de RELEASE_BUDGET_S, el grupo de permiso se suelta aquí y se sale; y lo que viene después (esperar al
+    escritor, lo último que se escribe), tampoco pasa de STOP_TOTAL_S (_watch_stop)."""
+    mark = throttled_at = None
+
+    def braked():
+        nonlocal mark, throttled_at
+        now_mark = throttle_mark()
+        if now_mark is not None and mark is not None and now_mark != mark:
+            throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
+        mark = now_mark if now_mark is not None else mark
+
+    def let_go():
+        since, now = g.pending_since, time.monotonic()
+        if since and _stuck(now - since, None if throttled_at is None else now - throttled_at):
+            try:
+                print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
+            finally:                     # también sin dónde decirlo
+                fanfd.retire(g.fd)
+                os._exit(3)
+
+    # R7a: una señal con el bucle ocupado también para, desde aquí
+    jobs = (lambda: _take_stop_signal(g), braked, let_go, writer.check, _look_threads)
+    while not g.stop.wait(1.0):
+        good = True
+        for job in jobs:
+            try:
+                job()
+            except Exception as err:  # noqa: BLE001
+                vitals.swallowed("gate._watchdog", err, always=True)
+                turns.failed("watchdog", err)
+                good = False
+        if good:
+            turns.mark("watchdog")
+    _watch_stop(g)
 
 
 class _Trouble:
@@ -2850,6 +3182,7 @@ class _Writer:
                          e=f"{type(e).__name__}: {e}"), flush=True)
                 return False
             self.thread, self.started, self.stuck = t, time.monotonic(), None
+            turns.essential("writer", t)
             return True
 
     def check(self, now: float | None = None) -> bool:
@@ -2930,9 +3263,11 @@ class _Writer:
             while not g.stop.is_set():
                 g.written.wait(60)   # lo que se decide la despierta al instante; en reposo, una vez por minuto
                 g.written.clear()
-                self.round()
+                if self.round():
+                    turns.mark("writer")
         except BaseException as e:   # noqa: BLE001 - lo dice el vigía, que lo vuelve a arrancar
             self.error = e
+            turns.failed("writer", e)
             vitals.swallowed("gate._Writer._run", e)   # y `arx status` lo cuenta (el estado del gate lleva lo apartado)
 
     def round(self, final: bool = False) -> bool:
@@ -2959,10 +3294,9 @@ class _Writer:
             if reads:
                 _append_events(reads, fpath)
             if self.avalanche is not None and not config.disk_resting():
-                st = config.read_json(_state_path(), {}) or {}
-                st["avalanche"] = self.avalanche
-                config.write_json(_state_path(), st)
-                self.avalanche = None
+                seen = self.avalanche
+                if _update_state(lambda st: st.__setitem__("avalanche", seen)):
+                    self.avalanche = None
             if final or time.monotonic() >= self.status_at:
                 _save_status(g)   # solo escribe si algo cambió
                 saved = not config.disk_resting()
@@ -3043,9 +3377,10 @@ def run_service(cfg: dict | None = None) -> int:
         # por caído
         print(tr("The gate cannot start here: {e}", e=e), flush=True)
         try:   # sin sitio para decirlo: se dice aquí y no un bucle de reinicios
-            st = config.read_json(_state_path(), {}) or {}
-            st.update(unavailable={"at": time.time(), "why": str(e)[:200]}, files={"mode": "unavailable"})
-            config.write_json(_state_path(), st)
+            why = str(e)[:200]
+            if not _update_state(lambda st: st.update(unavailable={"at": time.time(), "why": why},
+                                                      files={"mode": "unavailable"}), wait=config.LOCK_WAIT_S):
+                print(tr("⚠ gate: its state could not be written (another Arx process holds it)"), flush=True)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
         if keeps_verifier():
@@ -3089,42 +3424,18 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.start_follow()
         keeper.sync()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
+        _begin_week(g)
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
         g._bpf_pin()
 
-        def watchdog():
-            """Vigía: una respuesta que tarda más de STALL_S suelta el grupo, para que el sistema no espere; el
-            escritor, vivo (si murió, lo arranca otra vez y lo dice). Y al parar (gatefix): si el bucle no llega a
-            soltar los grupos en STOP_BUDGET_S, o soltarlos tarda más de RELEASE_BUDGET_S, el grupo de permiso se suelta
-            aquí y se sale; y lo que viene después (esperar al escritor, lo último que se escribe), tampoco pasa de
-            STOP_TOTAL_S (_watch_stop)."""
-            from arx.modules import fanfd
-            mark, throttled_at = throttle_mark(), None
-            while not g.stop.wait(1.0):
-                if _take_stop_signal(g):   # R7a: una señal con el bucle ocupado también para, desde aquí
-                    break
-                now_mark = throttle_mark()
-                if now_mark is not None and mark is not None and now_mark != mark:
-                    throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
-                mark = now_mark if now_mark is not None else mark
-                since = g.pending_since
-                now = time.monotonic()
-                if since and _stuck(now - since, None if throttled_at is None else now - throttled_at):
-                    print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
-                    fanfd.retire(g.fd)
-                    os._exit(3)
-                try:
-                    writer.check()
-                except Exception as _err:  # noqa: BLE001 - el vigía nunca muere por mirar al escritor
-                    vitals.swallowed("gate.run_service.watchdog", _err)
-            _watch_stop(g)
-
         # Q3: el escritor antes que el vigía (que solo lo vuelve a arrancar). T4: si no arranca (sin hilos), se dice y lo
         # reintenta el vigía; el gate sigue contestando
         writer.start()
-        threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
+        looker = threading.Thread(target=_watchdog, args=(g, writer), name="arx-gate-watchdog", daemon=True)
+        looker.start()
+        turns.essential("watchdog", looker)
         _stop_on_signals(g)
         _stop_policy(g, keeper)
         # gatefix: las marcas de PERMISO, lo último antes del bucle. Hasta aquí nadie espera al gate (arrancar el
@@ -3176,6 +3487,10 @@ def run_service(cfg: dict | None = None) -> int:
         while not _take_stop_signal(g):
             with sec("gate.loop_once"):
                 g.loop_once()
+            if g.bait_error is None:
+                turns.mark("fanotify")
+            else:
+                turns.failed("fanotify", g.bait_error)
             if not ready["sent"]:
                 ready_tick()
             with sec("gate.bpf_poll"):
@@ -3217,7 +3532,7 @@ def run_service(cfg: dict | None = None) -> int:
             if time.monotonic() - last_ping >= WATCHDOG_PING_S:
                 last_ping = time.monotonic()
                 with sec("gate.2s.watchdog_ping"):
-                    if keeper.accept_ok():     # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
+                    if _beats(keeper):
                         _sd_notify("WATCHDOG=1")   # congelado, systemd lo reinicia
                         keeper.alive()             # y el núcleo lo deja (un gate colgado, systemd puede con él)
             if time.monotonic() - last_mark > REMARK_EVERY_S:
@@ -3247,7 +3562,7 @@ def run_service(cfg: dict | None = None) -> int:
                     continue
                 reload_trouble.back()
                 g.cfg = cfg_now
-                g.policy = Policy(g.cfg)
+                g.load_policy()
                 g.brake_sync()
                 keeper.sync(g.cfg)
                 if new_mode == "off" and g.mode != "off":
@@ -3309,7 +3624,7 @@ def run_service(cfg: dict | None = None) -> int:
         if (pol := getattr(g, "stop_policy", None)) is not None:
             pol.close()
         if keeper is not None:
-            keeper.close(clock)
+            keeper.close(clock, keep_self=True)
         if side is not None:
             side.join(max(0.0, _stop_deadline(g) - time.monotonic()))
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
@@ -3318,6 +3633,10 @@ def run_service(cfg: dict | None = None) -> int:
             with clock.part("writer"):
                 writer.finish()
         finally:
+            # rev-integra2 (G3): la autoprotección, lo último: el proceso que aún sale no queda sin la guarda del núcleo
+            if keeper is not None:
+                with contextlib.suppress(Exception):
+                    keeper.close_self(clock)
             print(tr("▸ gate: stopped in {s} s ({parts})", s=f"{clock.now() - clock.t0:.2f}", parts=clock.text()),
                   flush=True)
             g.finished.set()
@@ -3753,9 +4072,11 @@ def install_unit(exec_start: str | None = None) -> bool:
     except OSError:
         current = None
     if current != text:
-        Path(UNIT_PATH).write_text(text)
-        os.chmod(UNIT_PATH, 0o644)
-        service._seal_extra([UNIT_PATH], add=True)
+        done, failed = service.place_units({UNIT_PATH: text})
+        if failed:
+            service.say_not_written(failed)
+            return False
+        service._seal_extra(done, add=True)
     return True
 
 
@@ -3782,6 +4103,7 @@ def _cursor_path():
     return config.state_dir() / "gate_cursor.json"
 
 
+@serialized("gate_cursor")
 def read_events(limit_bytes: int = 1 << 20) -> list[dict]:
     """Lo nuevo de gate_events.jsonl desde el último cursor (solo líneas completas; una rotación vuelve a empezar)."""
     path = events_path()
@@ -3983,6 +4305,12 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
             continue
+        if action == "gate_gave_up":        # cada una, al registro encadenado; el aviso es uno por hilo
+            from arx.modules import response
+            f = _gave_up_finding(e)
+            response.record({**f, "sev": "info", "fp_key": f"{f['fp_key']}|{int(float(e.get('at') or 0))}"})
+            groups[(f["fp_key"],)] = f
+            continue
         if action == "self_state_sealed":   # W5: el primer sellado del estado del gate, al registro encadenado
             from arx.modules import response, selfprotect
             if not selfprotect._chain_says_sealed():
@@ -3995,12 +4323,18 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             for f in selfprotect.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
-        if action not in ("denied", "would_deny"):
+        if action not in ("denied", "would_deny", "pending"):
             continue
         w = e.get("who") or {}
-        actor = w.get("unit") or (tr("container {c}", c=w.get("container")) if w.get("container") else None) or \
+        svc = service_of(w)
+        actor = (unitpath.label(svc) if svc else None) or \
+            (tr("container {c}", c=w.get("container")) if w.get("container") else None) or \
             (tr("account {name}", name=_account_name(w.get("uid"))) if w.get("uid") is not None else "?")
         path = str(e.get("path") or "?")
+        if action == "pending":
+            f = _pending_finding(e, svc or "?", path)
+            groups[(f["fp_key"],)] = f
+            continue
         key = (action, actor, shape(path))
         g = groups.get(key)
         if g:
@@ -4015,11 +4349,47 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             kind, sev = "gate_would_deny", "low"
         groups[key] = {"kind": kind, "sev": sev, "detail": detail, "why": str(e.get("why") or ""),
                        "fp_key": f"gate|{action}|{actor}|{shape(path)}",
-                       "target": {"path": path, "pid": e.get("pid"), "unit": w.get("unit"),
+                       "target": {"path": path, "pid": e.get("pid"), "unit": w.get("unit") if svc and unitpath.on_host(svc) else None,
                                   "container": w.get("container"), "count": 1, "shape": shape(path),
                                   **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
                                      if w.get("uid") is not None else {})}}
     return list(groups.values())
+
+
+def _gave_up_finding(e: dict) -> dict:
+    """El gate dejó de latir para que systemd lo arrancara otra vez: un hilo suyo no volvía (_look_threads)."""
+    name, err = str(e.get("thread") or "?")[:20], str(e.get("error") or "")[:60]
+    at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(e.get("at") or 0)))
+    return {"kind": "gate_gave_up", "sev": "high", "item": name, "fp_key": f"gate_gave_up|{name}",
+            "detail": tr("Arx's gate started again at {at}: its thread \"{name}\" had stopped working and did not come back", at=at,
+                         name=name) + (f" ({err})" if err else ""),
+            "why": tr("what it guards was open for the moment it takes to start. It does so at most once an hour; if it repeats, look "
+                      "at the memory and the open files of the server, and at who touched the gate (arx gate, journalctl -u arx-gate)")}
+
+
+def _pending_finding(e: dict, svc: str, path: str) -> dict:
+    """Un servicio de otro slice, en su semana, ejecutó algo que no se aprende solo: corre hasta que acabe, y lo decides tú."""
+    import shlex
+
+    from arx.redact import printable
+    who, sh, until = unitpath.label(svc), shape(path), e.get("until")
+    day = time.strftime("%Y-%m-%d", time.gmtime(float(until))) if isinstance(until, (int, float)) else "?"
+    out = {"kind": "gate_pending", "sev": "high",
+           "target": {"path": path, "pid": e.get("pid"), "unit": svc.rsplit("/", 1)[-1] if unitpath.on_host(svc) else None,
+                      "service": svc, "shape": sh}}
+    if e.get("full"):
+        return {**out, "fp_key": f"gate|pending|{svc}|*",
+                "detail": tr("{who} runs more than {n} different programs from places where not only root can write; from {day} on "
+                             "they are blocked unless you allow them (the last one: {path})", who=printable(who), n=APART_EACH,
+                             day=day, path=printable(path)),
+                "why": tr("if they are yours, allow them with a pattern: arx gate allow '/path/*/name' --unit {unit}",
+                          unit=printable(who))}
+    return {**out, "fp_key": f"gate|pending|{svc}|{sh}", "set": "gate_habit", "item": f"{svc}|{sh}",
+            "detail": tr("{who} ran {path}, from a place where not only root can write; from {day} on it is blocked unless you accept "
+                         "it", who=printable(who), path=printable(path), day=day),
+            "why": tr("in its first week Arx lets it run and learns what only root could put there; this waits for you. If it is "
+                      "yours: arx accept, or arx gate allow {path} --unit {unit}", path=shlex.quote(printable(sh)),
+                      unit=shlex.quote(printable(who)))}
 
 
 def _bait_finding(e: dict) -> dict | None:

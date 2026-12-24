@@ -7,7 +7,7 @@ sysctl, SSH, NoExecPaths) son propuestas de `arx proposals`; las demás, el coma
   · Puntuación = peso de lo que está bien ÷ peso de lo que aplica aquí × 100. Lo que no se puede comprobar en este
     host (no hay sshd, no es Linux) no cuenta ni a favor ni en contra.
   · Algunas valen a medias (el gate en observación vale menos que en prevención).
-  · Solo lectura y barato: ficheros de /proc y /sys, `sshd -T`, `nft list ruleset` (con plazo). Nada se cambia aquí.
+  · Solo lectura y barato: ficheros de /proc y /sys, `sshd -T`, el cortafuegos del equipo (con plazo). Nada se cambia aquí.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 SYSCTL_DROPIN = "/etc/sysctl.d/90-arx-hardening.conf"
 PROC_SYS = "/proc/sys"
@@ -146,7 +146,8 @@ def firewall_default_deny(ruleset: str | None) -> bool | None:
 
 
 def _firewall() -> dict:
-    ok = firewall_default_deny(_run(["nft", "list", "ruleset"]))
+    from arx.modules import nftrules
+    ok = firewall_default_deny(nftrules.host_listing())
     if ok is None and os.path.exists("/etc/ufw/ufw.conf"):
         ok = bool(re.search(r"^\s*ENABLED\s*=\s*yes", _read("/etc/ufw/ufw.conf") or "", re.M))
     return _item("firewall", 10, ok, tr("inbound traffic denied by default"),
@@ -377,21 +378,17 @@ def sysctl_applied() -> list[str]:
 
 def _write_sysctl(key: str, value: str) -> bool:
     try:
-        with open(_sysctl_path(key), "w") as f:
-            f.write(value)
+        kernel_set(_sysctl_path(key), value)
         return sysctl(key) == value
     except OSError:
         return False
 
 
 def _save_dropin(applied: dict) -> None:
-    from arx.modules import integrity, safepath
+    from arx.modules import integrity
     if applied:
-        text = _dropin_text(applied)
         owner = (0, 0) if hasattr(os, "geteuid") and os.geteuid() == 0 else None
-        if safepath.replace_file(SYSCTL_DROPIN, text.encode(), 0o644, owner=owner) != "ok":
-            raise OSError("could not write " + SYSCTL_DROPIN)
-        integrity.register_own(SYSCTL_DROPIN, text)
+        integrity.place_own(SYSCTL_DROPIN, _dropin_text(applied), 0o644, owner)
     else:
         integrity.retire_own(SYSCTL_DROPIN)   # antes de borrar: su desaparición no es un aviso
         try:

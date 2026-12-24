@@ -65,7 +65,12 @@ chmod 0755 "$PKG/usr/bin/arx"
 
 # rc14: el gancho de dpkg que no deja instalar un Arx ANTERIOR sin permiso (ni siquiera uno que no sabe de permisos).
 # La configuración no es un conffile: se va con el paquete, y si el script falta, la línea no estorba.
-install -m 0755 "$ROOT/packaging/dpkg-guard" "$PKG/usr/lib/arx/dpkg-guard"
+# Lleva escrito si este paquete trae llaves de mantenedor (MAINTAINER_KEYS), sin depender después de otro fichero.
+KEYS=0
+grep -qE '^[[:space:]]*(sk-|ssh-|ecdsa-)' "$ROOT/packaging/maintainers.allowed" && KEYS=1
+sed "s/^MAINTAINER_KEYS=.*/MAINTAINER_KEYS=$KEYS/" "$ROOT/packaging/dpkg-guard" > "$PKG/usr/lib/arx/dpkg-guard"
+grep -qx "MAINTAINER_KEYS=$KEYS" "$PKG/usr/lib/arx/dpkg-guard" || { echo "dpkg-guard: MAINTAINER_KEYS" >&2; exit 1; }
+chmod 0755 "$PKG/usr/lib/arx/dpkg-guard"
 mkdir -p "$PKG/etc/dpkg/dpkg.cfg.d"
 printf '%s\n' "# Arx: no instalar un Arx anterior sin el permiso de una cuenta (arx authorize-upgrade)" \
   "pre-invoke=test ! -x /usr/lib/arx/dpkg-guard || /usr/lib/arx/dpkg-guard" \
@@ -235,7 +240,11 @@ fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que no se pudo dejar al día se dice (una unidad que no cabe sigue como estaba) y no para la actualización
+  if ! REFRESH="$(arx service refresh-maintenance 2>&1)"; then
+    printf '%s\n' "$REFRESH" >&2
+    echo "arx: its systemd units are not up to date; when that is solved, run: sudo arx service refresh-maintenance" >&2
+  fi
   if [ -f "$MARK" ]; then
     # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
     if ! systemctl start arx.service; then

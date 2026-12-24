@@ -22,6 +22,7 @@ import subprocess
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
 
 MAX_RULES_BYTES = 2 * 1024 * 1024
@@ -430,9 +431,7 @@ def import_path(path: str) -> list[tuple[str, str | None, int]]:
             continue
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(f))[:64]
         dest = d / (name if name.endswith((".yar", ".yara")) else name + ".yar")
-        with open(dest, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(dest, 0o600)
+        config.write_file(dest, text)
         out.append((f, None, len(rules)))
     return out
 
@@ -450,7 +449,7 @@ _cache: dict = {"sig": None, "rules": []}
 
 def load_rules() -> list[Rule]:
     fs = files()
-    sig = [(f, os.stat(f).st_mtime_ns) for f in fs]
+    sig = [(f, statsig.settling_at(f)) for f in fs]
     if sig != _cache["sig"]:
         out = []
         for f in fs:

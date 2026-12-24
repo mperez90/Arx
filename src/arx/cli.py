@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 
 from arx import __version__, term
@@ -403,6 +404,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         n_acc = len(_acc.load()["accounts"])
         if n_acc:   # rc14: quién gobierna Arx aquí
             print(tr("  accounts       {n} · superadmin {o}  (arx account)", n=n_acc, o=_acc.owner() or "?"))
+            from arx.modules import selfprotect as _sp
+            if (line := _sp.unvouched_text()):
+                print(line)
         else:
             print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
     base = baseline.load()
@@ -449,6 +453,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     from arx.modules import pkgseal as _pkgseal   # rev-pkgtofu2: una llave que espera a su paquete, al momento
     for line in _quiet_lines(_pkgseal.waiting_lines):
         print("  " + line)
+    from arx.modules import telegram as _tg   # T1-b, T1-e: un grupo desde el que no manda nadie, y quién pidió mandar
+    for line in _quiet_lines(lambda: _tg.status_lines(cfg)):
+        print("  ⚠ " + line)
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
@@ -758,8 +765,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
         print(("✓ " if done else "⚠ ") + str(done))
         return 0 if done else 1
     done = response.restore_quarantined(args.qid)
-    print(("✓ " if done and done.startswith(tr("restored")) else "⚠ ") + str(done))
-    return 0 if done and done.startswith(tr("restored")) else 1
+    ok = response.restore_done(done)
+    print(("✓ " if ok else "⚠ ") + str(done))
+    return 0 if ok else 1
 
 
 def cmd_undo(args: argparse.Namespace) -> int:
@@ -1293,6 +1301,7 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("down", help=tr("report Arx's real systemd restart state (systemd runs it)"))
     ssub.add_parser("shutdown-check", help=tr("say whether a shutdown Arx stopped for did happen (systemd runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
+    ssub.add_parser("mend", help=tr("write again any unit of Arx left empty or cut short (systemd runs it)"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))
     p_acc = sub.add_parser("accept", help=tr("accept a legitimate change as normal (adds it to the "
                                              "baseline)"))
@@ -1353,9 +1362,15 @@ def _machine_output(args: argparse.Namespace, argv: list[str] | None) -> bool:
     return any(getattr(args, k, False) is True for k in ("json", "as_json", "indicators", "public"))
 
 
+def _thread_died(died) -> None:
+    from arx.modules import vitals
+    vitals.thread_died(died)
+
+
 def main(argv: list[str] | None = None) -> int:
     from arx.modules import netguard
     netguard.install()   # revisión L4: ningún hilo de Arx se queda esperando a un resolutor DNS que no contesta
+    threading.excepthook = _thread_died   # y ninguno termina por un error sin que se cuente
     p = build_parser()
     args = p.parse_args(argv)
     if args.cmd != "guard":   # 0.1.2 · canarios (X1): fuera del guardián, la llave de los cebos solo en su ventana

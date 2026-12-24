@@ -29,6 +29,7 @@ import shutil
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
 
 CATEGORIES = ("process_creation",)
@@ -410,14 +411,14 @@ def load_rules() -> list[Rule]:
     """Las reglas importadas (en memoria mientras no cambie la carpeta)."""
     d = rules_dir()
     try:
-        entries = sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size) for e in os.scandir(d)
+        entries = sorted((e.name, statsig.settling(e.stat())) for e in os.scandir(d)
                          if e.name.endswith((".yml", ".yaml")) and e.is_file(follow_symlinks=False))
     except OSError:
         entries = []
     if entries != _cache["sig"]:
         out = []
-        for name, _m, size in entries[:MAX_RULES]:
-            if size > MAX_RULE_BYTES:
+        for name, sig in entries[:MAX_RULES]:
+            if sig[2] > MAX_RULE_BYTES:   # el tamaño
                 continue
             try:
                 with open(d / name, encoding="utf-8", errors="replace", newline="\n") as f:
@@ -446,9 +447,7 @@ def import_path(path: str) -> list[tuple[str, str | None]]:
             out.append((f, str(e)))
             continue
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", rule.id)[:64] + ".yml"
-        with open(d / name, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(d / name, 0o600)
+        config.write_file(d / name, text)
         out.append((f, None))
     return out
 

@@ -39,6 +39,7 @@ import urllib.request
 import zlib
 
 from arx import config, openpgp
+from arx.modules import statsig
 from arx.textio import textlines
 
 LISTS = "/var/lib/apt/lists"
@@ -196,12 +197,12 @@ def keyring_fprs(path: str) -> list[str]:
 
 
 def keyring_certs(path: str, want: set | None = None) -> list[openpgp.Cert]:
-    """Las llaves de un llavero, con caché por (ruta, inodo, tamaño, mtime) (revisión M4: leerlo en cada pasada era
+    """Las llaves de un llavero, con caché por la firma del fichero (statsig.settling) (revisión M4: leerlo en cada pasada era
     criptografía de más; uno inflado, media hora de CPU). `want`: solo esas huellas."""
     try:
         with open(path, "rb") as fh:
             st = os.fstat(fh.fileno())
-            key = (path, st.st_ino, st.st_size, st.st_mtime_ns, tuple(sorted(want)) if want is not None else None)
+            key = (path, statsig.settling(st), tuple(sorted(want)) if want is not None else None)
             hit = _keyring_cache.get(key)
             if hit is not None:
                 return list(hit)
@@ -702,11 +703,9 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
         url = base.rstrip("/") + "/" + filename.lstrip("/")
         if not url.startswith(("http://", "https://")):
             continue
-        tmp = dest + ".part"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
-            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as r, \
-                    open(tmp, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as r, config.writing(dest) as out:
                 h, n = hashlib.sha256(), 0
                 while chunk := r.read(1 << 20):
                     n += len(chunk)
@@ -714,17 +713,13 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
                         raise ValueError("bigger than signed")
                     h.update(chunk)
                     out.write(chunk)
-            if budget is not None:
-                budget[0] -= n
-            if n == want_size and h.hexdigest() == want_sha:
-                os.replace(tmp, dest)
-                return dest
+                if budget is not None:
+                    budget[0] -= n
+                if n != want_size or h.hexdigest() != want_sha:
+                    raise ValueError("not the signed one")
+            return dest
         except (OSError, ValueError, TimeoutError):
-            pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+            continue
     return None
 
 

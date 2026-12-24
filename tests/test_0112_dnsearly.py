@@ -546,10 +546,8 @@ class Unit(unittest.TestCase):
             f.write("[Unit]\nDescription=old\n")
         with mock.patch.object(service, "UNIT_PATH", paths["UNIT_PATH"]), \
                 mock.patch.object(dnsearly, "UNIT_PATH", old), mock.patch("sys.stdout"):
-            sealed = {old: service._sha(old)}
-            done = service._refresh_own_units(sealed)
-        self.assertIn(old, done)
-        self.assertEqual(open(old).read(), dnsearly.unit_text(service.isolated(exe)))   # -I -S, como las demás
+            texts = service._units_to_refresh({old: service._sha(old)})
+        self.assertEqual(texts, {old: dnsearly.unit_text(service.isolated(exe))})   # -I -S, como las demás
 
     def test_install_writes_seals_puts_its_rule_and_starts_it(self):
         d = _isolate(self)

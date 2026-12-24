@@ -30,7 +30,9 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 PID = "boot:lockdown-integrity"
 PARAM = "lockdown=integrity"
@@ -222,15 +224,11 @@ def _grub_cfg_has() -> bool | None:
 
 
 def _grubd_on() -> bool:
-    from arx.modules import integrity, safepath
+    from arx.modules import integrity
     try:
         os.makedirs(GRUB_D, 0o755, exist_ok=True)
+        integrity.place_own(GRUB_DROPIN, DROPIN_TEXT, 0o644, (0, 0) if hasattr(os, "geteuid") and os.geteuid() == 0 else None)
     except OSError:
-        return False
-    integrity.register_own(GRUB_DROPIN, DROPIN_TEXT)   # antes de escribir: el aviso inmediato ya lo ve como de Arx
-    owner = (0, 0) if hasattr(os, "geteuid") and os.geteuid() == 0 else None
-    if safepath.replace_file(GRUB_DROPIN, DROPIN_TEXT.encode(), 0o644, owner=owner) != "ok":
-        integrity.retire_own(GRUB_DROPIN)
         return False
     if _cmd(["update-grub"], admin=True)[0] != 0 or _grub_cfg_has() is not True:
         _grubd_off()
@@ -268,6 +266,7 @@ def _grubby_off() -> bool:
         not _grubby_default_has()
 
 
+@serialized("hardening")
 def _save(entry: dict) -> None:
     st = config.read_json(_state_path(), {}) or {}
     st["lockdown"] = entry
@@ -477,7 +476,7 @@ def module_signed(path: str) -> bool | None:
         st = os.stat(path)
     except OSError:
         return None
-    key = (path, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (path, statsig.settling(st))
     if key in _sig_cache:
         return _sig_cache[key]
     try:

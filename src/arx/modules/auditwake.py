@@ -24,6 +24,8 @@ import threading
 import time
 from typing import Callable
 
+from arx.modules import vitals
+
 URGENT = (b'key="arx_privbit"', b'key="arx_ptrace"', b'key="arx_denied"')
 # borrar una regla de auditoría deja «type=CONFIG_CHANGE … op=remove_rule key="arx_…"»: la comprobación de las reglas de
 # Arx se adelanta (si no, esperaría al sondeo de 5 min; antes era un `auditctl -l` cada minuto)
@@ -170,7 +172,7 @@ class _Watcher:
                     _state["error"] = f"{type(e).__name__}: {e}"[:200]
 
     def start(self) -> None:
-        self.thread = threading.Thread(target=self.loop, name="arx-auditwake", daemon=True)
+        self.thread = threading.Thread(target=vitals.keep, args=(self.loop,), name="arx-auditwake", daemon=True)
         self.thread.start()
 
     def stop(self) -> None:

@@ -14,7 +14,6 @@ detección por anomalía de la baseline.
 """
 from __future__ import annotations
 
-import contextlib
 import errno
 import glob
 import hashlib
@@ -22,7 +21,6 @@ import ipaddress
 import json
 import os
 import re
-import secrets
 import stat
 import subprocess
 import sys
@@ -33,6 +31,7 @@ from arx import config, redact, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
+from arx.statelock import serialized
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -169,6 +168,7 @@ def _rotated_copy(path: str, off: int, proof: str | None, n: int, since: float |
     return None
 
 
+@serialized("sensors_cursor", soft=True)
 def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     """(Líneas añadidas a `path` desde la última lectura, hubo_truncado).
 
@@ -452,23 +452,12 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
                 return True
     except OSError:
         pass
-    tmp = f"{ARX_AUDIT_RULES}.arx-tmp"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o640)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, ARX_AUDIT_RULES)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False
     from arx.modules import integrity
     try:
-        integrity.register_own(ARX_AUDIT_RULES, text)
-    except OSError:
-        pass
+        integrity.place_own(ARX_AUDIT_RULES, text, 0o640)
+    except OSError as e:
+        config.say_unwritten(ARX_AUDIT_RULES, e)
+        return False
     return True
 
 
@@ -2242,6 +2231,7 @@ def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:
             for name, uid in accounts if uid == 0 and name != "root" and name not in known]
 
 
+@serialized("sensors_cursor", soft=True)
 def _log_vanished(path: str | None) -> dict | None:
     """El log que se venía leyendo ya no está. Un rotado crea otro al instante; que no haya
     ninguno es que lo borraron. Se avisa una vez: el cursor se olvida para no repetirlo."""
@@ -2778,20 +2768,8 @@ def follow_health(now: float | None = None, wall: float | None = None) -> dict:
 
 def _write_text_atomic(path, text: str) -> None:
     """Como config.write_json, para un texto (el cursor del journal): nombre de temporal único, 0600, fsync, rename."""
-    path = Path(path)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        config.write_file(path, text)
     except OSError as e:
         if not config.note_unwritable(path, e):
             raise
@@ -2852,9 +2830,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
             if r.returncode != 0 and (r.stderr or "").strip():
                 return None
             m = re.search(r"^-- cursor: (.+)$", r.stdout or "", re.M)
-            fd = os.open(cursor if m else fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(m.group(1) if m else "")
+            config.write_file(cursor if m else fresh, m.group(1) if m else "")
             return []
         r = runcmd.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--cursor-file={cursor}", *match],
                            capture_output=True, text=True, errors="replace", timeout=15)
@@ -3654,7 +3630,7 @@ def ssh_identity(exe: str) -> str | None:
         st = os.stat(exe)
     except OSError:
         return None
-    key = (exe, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (exe, statsig.settling(st))
     if key in _ssh_ids:
         return _ssh_ids[key]
     found = None

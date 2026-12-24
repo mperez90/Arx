@@ -10,7 +10,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import procid, recon, vitals
+from arx.modules import procid, recon, safepath, vitals
 from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
 from arx.textio import textlines
 
@@ -69,11 +69,9 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
         os.makedirs(d, exist_ok=True)
         # B98 (rc10, Rocky 9 con systemd 252): sin esto, el guardián avisaba en alto de su propio drop-in como «unidad
         # nueva» (persistencia) justo después de confinar
-        integrity.register_own(target, text)
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(text)
-    except OSError:
-        integrity.forget_own(target)
+        integrity.place_own(target, text)
+    except OSError as e:
+        config.say_unwritten(target, e)
         return
     runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
 
@@ -137,10 +135,7 @@ def _strip_arx_nftset(name: str) -> bool:
         else:
             # sin el «NFTSet=» vacío que deja set-property al principio: ese vaciaría también lo del administrador
             body = [ln for ln in keep if ln.strip() != "NFTSet="]
-            tmp = path + ".arx-tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(body) + "\n")
-            os.replace(tmp, path)
+            safepath.put(path, "\n".join(body) + "\n", 0o644)
     except OSError:
         return False
     return True
@@ -280,9 +275,8 @@ def _confine_ssh_instances(allow: list) -> list[dict]:
         d = os.path.join(_SYSTEMD_DIR, f"{t}@.service.d")
         try:
             os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, _ALLOW_DROPIN), "w", encoding="utf-8") as f:
-                f.write("# Arx: connections without outbound network, except what they need to authenticate.\n"
-                        "[Service]\n" + "\n".join(lines) + "\n")
+            safepath.put(os.path.join(d, _ALLOW_DROPIN), "# Arx: connections without outbound network, except what they need "
+                         "to authenticate.\n[Service]\n" + "\n".join(lines) + "\n", 0o644)
         except OSError:
             continue
         for name, elements in _allow_elements(path, allow).items():  # ya, si el slice existe
@@ -383,9 +377,8 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
     d = os.path.join(_SYSTEMD_DIR, f"{unit}.d")
     try:
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, _ALLOW_DROPIN), "w", encoding="utf-8") as f:
-            f.write("# Arx: what this service needs to keep authenticating while confined.\n[Service]\n"
-                    + "\n".join(lines) + "\n")
+        safepath.put(os.path.join(d, _ALLOW_DROPIN), "# Arx: what this service needs to keep authenticating while confined.\n"
+                     "[Service]\n" + "\n".join(lines) + "\n", 0o644)
     except OSError:
         return False
     runcmd.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
@@ -638,6 +631,12 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("response.boot_restore", _err)
         confined = broken
+    try:   # 0.1.2 · egreso: la cadena que corta a los servicios vigilados, antes de que arranque el primero
+        from arx.modules import cutchain
+        if os.path.exists(cutchain.path()):
+            cutchain.lay()
+    except Exception as _err:  # noqa: BLE001 - cada servicio la vuelve a poner al arrancar
+        vitals.swallowed("response.boot_restore", _err)
     msg = tr("containment back in the kernel: {blocks} · confinements: {confined}", blocks=blocks, confined=confined)
     _base.record({"kind": "boot_restore", "detail": msg})
     return msg

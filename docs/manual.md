@@ -845,8 +845,14 @@ as medium and not sent. A stop for a system shutdown is recorded as low; if the 
 happen (it was cancelled) and the system keeps running in the same boot, you are told in critical:
 when Arx comes back, or 10 minutes later if it is still stopped.
 
-The other `service` actions (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
-`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand.
+Arx writes its units whole: the new one is on the disk, in its place, or the old one stays as it was and the
+command says so and ends with an error. If a unit is found empty or cut short (a disk that filled up, a power
+cut), Arx writes it again and tells you: the guard while it runs, `arx-firewall` when the server starts, and
+the timer that brings the guard back.
+
+The other `service` actions (`restore`, `mend`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand, except
+`refresh-maintenance` when an update says that the units are not up to date.
 
 ---
 
@@ -1405,9 +1411,14 @@ right permission, its security key and a fresh code from its authenticator app.
     by hand. The account only becomes active after you type one valid code.
   - Each code works once. Wrong codes (and wrong security keys) count **per channel**: the terminal, Telegram, the
     console and each `arx remote` device have their own count, so wrong tries on one never lock the others. Three
-    free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). A remote channel that reaches 100
-    failures in 30 days closes for that account until `sudo arx account reopen <name> <channel>`; the terminal never
-    closes. Arx tells you when a wait starts and when a channel closes.
+    free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). The three belong to the account: the
+    terminal and its `arx remote` devices share them (Telegram and the console have their own). Once spent in one place,
+    the first failure in another already waits 30 s; a wait only starts with a failure of that same channel. A remote
+    channel that reaches 100 failures in 30 days closes for that account until
+    `sudo arx account reopen <name> <channel>`; the terminal never closes. Waits and the 30 days are counted by the time
+    the server has been on, not by its clock. Arx tells you when a wait starts and when a channel closes. The gate decides the channel by the process that asks: Telegram and the console, the guardian;
+    `arx remote`, the command of a device enrolled for that account, inside its session on the system's sshd. What says
+    it comes from elsewhere is counted apart, with the same limit, and closes none of your channels.
 - **Keys (recommended).** For what is critical, a **key** is stronger than the code: an SSH key or, best, a FIDO2
   hardware key, whose secret never reaches the server. `sudo arx account key add` asks for the public half (the line of
   your `.pub` file) and for a signature that proves you hold it. From then on, what is critical for that account
@@ -1503,8 +1514,10 @@ code. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), y
 secret in `/etc/arx/secrets.json` right before the downgrade, and stores its key so that version can check it: with it
 you sign in to that version, and from there you enroll the other accounts again. If `/etc` is kept in a repository
 (etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync,
-clamscan, AIDE…) runs into that file: Arx alerts once per tool (high, not critical), and excluding it is enough;
-backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
+clamscan, AIDE…) runs into that file: Arx alerts once a day, and excluding it is enough. The alert is high if its
+executable is the one of a signed package, unchanged; if it is not, or if the tool is a Python or Perl program (borg, for
+example: what runs is the interpreter), it is critical and says how to exclude it too. Backups do not carry those
+secrets, and after restoring on another server the accounts enroll their code again.
 
 What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
 that one process and for that one action (with a key, the action that was signed). The gate does not leave while
@@ -1763,6 +1776,14 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a webshell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
 | "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
 | "… connects to IP:port every N s or so" (medium; high if nobody resolved that IP by DNS, it has a bad reputation, or the calls rotate among several bare IPs) | Nothing on its own: a regular call home is a command-and-control step in that account's story. A beacon to a bare IP is never learned in silence, not even while learning. If the server takes part in the Arx network, a beacon to a bare IP can become a report that other hosts corroborate (never from a container or to a CDN). | An agent of yours: `sudo arx accept <id>` (it accepts that account, that destination, by its domain when it has one, and that port; not every destination on that port). Otherwise find the process (`arx explain <id>`) |
+| "service X … connects to … every N s or so" or "service X makes regular connections to N destinations" (medium; high if nobody resolved that IP by DNS since the service started, or it has a bad reputation) (since 0.1.2) | Nothing on its own. A service is looked at like this while its behavior profile is not watching it yet (it is still being observed, it is allowed by ports, or it is only observed); once the profile watches it, a new destination is its business. One alert per service, with its destinations; a proxy or a monitor that talks regularly to many is said once | Yours: `sudo arx accept <id>` (all the destinations in the alert) |
+| "… has been talking to … at every hour of the last 24 h" (medium) (since 0.1.2) | Alerted only: it acts on nothing and does not count in the account's story. No rhythm is needed: it is said when the destination is also unusual for whoever talks to it (an address nobody resolved, a name that looks generated, a bad reputation, or one it started using after Arx had learned) | A new integration, a queue or a replica: `sudo arx accept <id>`. Otherwise find the process |
+| "Arx finished learning and took as normal N things worth a look: …" (medium) (since 0.1.2) | Only the list, once: they still count as normal | The ones that are yours (a peer or a server configured by its address): `sudo arx accept <id>`. If you do not know one, see what opens it |
+| "… was already talking to IP:port when Arx learned it, and that address is in the vaccine …" (high) or "… has a bad reputation" (medium) (since 0.1.2) | With a vaccine, it is taken out of what that service may do. With a bad reputation, alerted only: a shared address can carry other people's | See what opens that connection in the service. If it is yours: `sudo arx accept <id>` |
+| "… removed or changed Arx's nftables rules; the cut of the watched services (…) was back in N ms" (high; informational if it was the host firewall's own service, as its package installed it) (since 0.1.2) | Puts its rules back at once, and says what those services have open outside their usual behavior | You reloaded the firewall: nothing to do. If it was not you, look at the session the alert names |
+| "… started without the cut of its outbound connections" (high) (since 0.1.2) | Puts the cut in place and says what the service has open outside its usual behavior | See in `systemctl status` why its list did not load before it started |
+| "… sent N GB to … in the last 24 h; its highest day was …" (medium) (since 0.1.2) | Alerted only, once the transfer stops growing (6 h at most), with its whole size. The comparison is by who sends and where to, over the last 24 hours, against its highest day while Arx learned or the size you accepted; in the session of someone who administers it is said from 10 GB up | The first run of a new backup: `sudo arx accept <id>` takes a day of that size as normal. Otherwise see what that account or service is sending |
+| "… opens more destinations than Arx notes for one account" (medium), or "the limit of what Arx notes for the whole server was reached" (high) (since 0.1.2) | Alerted. Each account has its own room in what the kernel notes, and there is a reserve for whoever opens little, so the others keep theirs. How much each account opens is learned, and going past twice that is said | A proxy, a crawler or a mail server: `sudo arx accept <id>`. Otherwise see what opens so many connections |
 | "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story. The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
 | "… talks to the public DNS resolver … over port 443/853" (medium, once a day) | Alerted: something that is not a browser or a packaged resolver hiding its DNS (curl or python3 count too; an interpreter is accepted together with its script) | Yours: `sudo arx accept <id>` |
 | "Service account … opened SSH connections to …" (high), or "account … opened SSH to N internal machines in 10 min" (medium) | Recorded it in that account's story | A deployment or backup of yours: `sudo arx accept <id>`. Otherwise treat that account as compromised |
@@ -1877,8 +1898,14 @@ Go through the steps (Enter keeps what you already have) until **6) Alerts**:
 
 If no message arrives in 90 seconds (or the server could not reach Telegram), Arx says `No message
 arrived: type the chat_id by hand.` You can run `sudo arx setup` again and repeat step 3, which is
-the simplest. Always send that first message **from a private chat with your bot**, not from a group:
-whoever is in a group could use the bot.
+the simplest. That first message can come from a private chat with your bot or from a group: Arx shows who wrote
+it and sends that chat a code you type in the terminal. In a group, Arx only takes orders from the people you allow
+(below, «A group»); when you upgrade from an earlier version with the chat in a group, Arx warns once that nobody can
+give orders from it yet, and `arx status` and `arx doctor` give the command to allow each person. If the group becomes
+a supergroup, Telegram changes its id: Arx follows the new one, says so, and `sudo arx setup` keeps it in the
+configuration. It only follows that step, from your group to its supergroup: what comes from another group does not
+take the alerts. If `notify.telegram_api` points to an `http://` address (a proxy), `arx doctor` warns: the bot token
+and every alert would travel unencrypted.
 
 If Arx says `⚠ Could not check that token now (is it right? is there a connection?). Saving it
 anyway.`, the token was mistyped or the server cannot reach `api.telegram.org` (port 443 outbound).
@@ -1930,6 +1957,25 @@ shows a new key, and the old one stops working.
 the dedicated subadmin account you link to it (`sudo arx account channel telegram <account>`, section 7.12), and
 the `<code>` is the code that account's authenticator shows. Until you link one, the chat only reads and hardens.
 The key described above is only for servers that still use the authorization word.
+
+**The chat that is kept.** When the message arrives, `arx setup` shows who wrote it (their name, user name and
+Telegram id) and in which chat, and sends that chat a 6-digit code to type in the terminal. If it does not match, the
+chat is not saved and you type it by hand.
+
+**A group.** Alerts can go to a group: every member gets them. Orders and buttons, though, Arx only takes from someone
+who is allowed:
+
+- Without Arx accounts: the Telegram ids in `channels.telegram_people`. By default, whoever wrote the message during
+  `arx setup`; to add someone, `sudo arx config set channels.telegram_people <id>,<id>` (asks for your word).
+- With accounts: each person with their own subadmin account, linked to their Telegram id:
+  `sudo arx account channel telegram <account> --person <id>`. Their codes are their account's, and what they do is
+  logged under their name. `--remove` undoes the link.
+
+To someone who writes in the group without being allowed, Arx replies (once a day) that whoever administers the server
+can allow them, without giving any id, and does nothing else; `arx status` shows who it was and the exact command to
+allow them. Forwarded messages, messages from a bot, from an anonymous administrator and what a channel posts are
+nobody's orders, and Arx does not let you allow those accounts. In a private chat nothing changes: that chat is in
+charge.
 
 Then come the webhook and the severity questions (section 5.1). Finish `arx setup`.
 
@@ -2925,6 +2971,26 @@ an implant with an ordinary rhythm shows itself when a command arrives and a she
 before 6.15 a service broken by its Landlock confinement after an update is brought back by a trial start under the
 kernel's audit, widened only with what its package or root's configuration declares (never removed on a hunch).
 
+**Who looks at each outgoing connection (0.1.2).** Either the behavior profile of its service or the watchers of
+regular, long and persistent connections; the watchers only leave out what a profile is really comparing in the
+kernel at that moment. A `systemctl --user` unit counts as its account, and a service is the same one every time it
+starts: the connections of a timer job are followed from one run to the next. Services have a profile by the real path of
+their cgroup, so the instances of a template (`postgresql@15-main`) and what runs in a slice of its own
+(`web.slice/app.service`) are learned and watched like the rest. The instances of a template that are the same (they run
+the same thing, as the same account, from the same package) share what at least two of them do and what you accept for one;
+what only one does stays with it until another does it. In `/var/lib/arx/egress.json` (it never leaves the server) Arx
+keeps who talks to whom, since when, at which hours and how much, and, under `measure`, when each of the two medium
+checks above would have spoken with other thresholds.
+
+**The cut of the watched services (0.1.2).** With `--enforce`, what cuts a service's outgoing connections lives in a chain of
+its own in the `inet arx` table. Each watched service loads it with its list before it starts, also when the server boots, and
+if something removes it (reloading the host firewall empties everyone's tables) Arx puts it back as soon as the kernel
+announces the change, and says what those services have open outside their usual behavior.
+
+**What was learned is looked at again (0.1.2).** Every day, and as soon as a vaccine arrives, Arx compares the learned
+addresses with the vaccines and with their reputation. When it finishes learning it also gives a list, once, of what is worth
+a look: addresses nobody looked up by name, and names that look generated.
+
 ### 11.6 `arx metrics`: how much noise
 
 ```bash
@@ -3213,7 +3279,16 @@ container whose image you marked as immutable, **anything the image did not brin
 anywhere it watches. An account without administration is one that is not root, not in `sudo`, `wheel` or `admin`
 and gets nothing from sudoers: an employee's account, an application's shell account, the account a bot guessed the
 password of. The guard works that out (groups and sudoers, LDAP or SSSD accounts included as soon as they log in)
-and the gate only reads the result. **Administrators' sessions (root, sudo,
+and the gate only reads the result. A service is one wherever it runs: in `system.slice`, in the slice of its template
+or in one of its own (`Slice=web.slice`), and so it is for who opens the sensitive files, below. Those in a slice of
+their own have a learning week since 0.1.2, if the gate was already preventing: 7 days of the server running, whatever
+its clock says, in which what they run from a writable place runs. What only root could have put there (the file and
+every directory above it belong to root and nobody else can write to them) is learned and keeps running. Anything else,
+such as a program in `/tmp` or in a directory the service writes to, is a high finding and waits for you: accept it
+with `sudo arx accept <id>`, or with the `arx gate allow` line that `sudo arx gate` prints next to the date. When the
+week ends, what nobody accepted is denied. A malicious hash is always denied. In `--unit`, a name is the unit of this
+server; a unit of a system that runs inside it (LXC, nspawn) is written with the path of its cgroup, for example
+`--unit lxc.payload.web/system.slice/app.service`. **Administrators' sessions (root, sudo,
 wheel) are never in the way.** A denial is a high finding ("blocked before it ran"), with the service or the account
 that tried; in observe mode, a low one ("the gate would have blocked"). For an account it is also a step of its
 story (section 10.1): right after a login from a new place, with a key just added, it confirms an intrusion and the
@@ -3460,7 +3535,9 @@ confirm <id>`, `arx remote`, `/confirm` in Telegram). What the server noted is w
 says. The other way round, **Confirm** in the console confirms a request made from Telegram and does carry a 6-digit
 code: that of the console's account on that server, which the server checks once, with that account's permission for
 the action. A stolen or compromised console can ask, but cannot make anything that loosens happen on its own. Blocking
-an IP hardens and needs no code. With `channels.loosen code`, Undo, Authorize, Lift and Mute carry the code of the
+an IP hardens and needs no code; each block asked from the console is also told through that server's channels,
+and a console that asks for too many in an hour can no longer do it until the hour has passed. With
+`channels.loosen code`, Undo, Authorize, Lift and Mute carry the code of the
 console's account instead and act at once. On a server without accounts they carry that server's 6-digit code
 (`actions on` creates it if the server has none), checked by the server with its own secret, once. A request nobody
 picked up in 10 minutes expires. A code typed in the console reaches the server with its next beat: while the screen
@@ -3717,8 +3794,9 @@ model keys, and anything not on the list.
 
 **Records and lockouts.** Every request, allowed or refused, goes to the sealed log with the device, where it came from,
 the level and the result (`arx remote log`). What operates or is sensitive is also announced on your alert channels.
-Wrong codes and security keys count per account and per device: three free tries, then a wait that doubles each time
-(30 s, 1, 2, 4 min… up to 15), and after 100 failures in 30 days that device closes for that account until
+Wrong codes and security keys count per account and per device: three free tries (the account's, shared with the terminal
+and its other devices), then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15), and after 100 failures in 30
+days that device closes for that account until
 `sudo arx account reopen <name> remote:<id>`. Every failed authentication for something sensitive is announced at
 once. On a server still without accounts, three wrong authorization words in an hour disable that device until you
 enable it again on the server (`arx remote enable <id>`).
@@ -3819,7 +3897,10 @@ closes it lists, once, everything it learned; then it alerts on what is new. Hig
 not even in the window: cloud credentials asked from a login session, beacons to a bare IP, encoded or TXT DNS tunnels
 and `ssh -R` from a person's account. What was learned or accepted for a container goes by image repository, so a new
 image version does not make it new again; the 15-minute grace of a new image applies only to a new version of a
-repository already known, never to one never seen.
+repository already known, never to one never seen. Services and `systemctl --user` units have a window of their own,
+also 7 days, from the first sweep that looks at their connections: what a service already talked to is learned, with a
+name or without one, and it is listed once when the window closes. The profiles you had are kept as they were; the
+instances of a template and the services of other slices start being observed.
 
 **Witnesses before servers.** From 0.1.2 the key of the sealed log evolves without the chain head (it no longer needs
 a "step" for every epoch that compaction removes). A witness older than 0.1.2 does not know that derivation and would
@@ -4016,7 +4097,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
-the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check` and
+the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check`, `service mend` and
 `service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
 guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. Not for
 manual use.

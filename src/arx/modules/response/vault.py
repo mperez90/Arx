@@ -1,6 +1,7 @@
 """Arx · response · vault: la copia segura de los ficheros críticos y su restauración (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import secrets
@@ -13,6 +14,7 @@ from arx.i18n import tr
 from arx.modules import vitals
 from arx.redact import printable
 from arx.modules.response import _base, actuators, quarantine, tier2
+from arx.statelock import serialized
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -27,6 +29,7 @@ def _vault_manifest_path():
     return _vault_dir() / "manifest.json"
 
 
+@serialized("state")
 def backup_critical(paths: dict[str, list[str]]) -> int:
     """Copia los ficheros cubiertos por integridad al vault (0600, solo root).
 
@@ -65,10 +68,17 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
                 digest = hashlib.sha256()
                 try:
                     quarantine._copy_sparse(fd, out, st.st_size, digest, full_hash=True)
+                    os.fsync(out)
+                    os.replace(tmp, q)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)
+                    raise
                 finally:
                     os.close(out)
-                os.replace(tmp, q)
-            except OSError:
+                config._fsync_dir(q.parent)
+            except OSError as e:
+                config.say_unwritten(_vault_dir(), e)   # la copia de antes sigue, con su huella
                 continue
             finally:
                 os.close(fd)

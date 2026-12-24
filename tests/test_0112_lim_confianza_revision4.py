@@ -66,6 +66,7 @@ class A1_TransientIsNotLost(Base):
 
     def test_a_retry_while_opening_the_gate_key_is_retried(self):
         st = T.state_seal("arx-gate-auth", {"a": 1})
+        T.state_key_commit("arx-gate-auth")           # el estado ya escrito: la llave pasa a ser la suya (U5)
         T._keys.clear()
         self.net.rc, self.net.cc, self.net.times = 0x922, T.CC_CREATE_PRIMARY, 2     # TPM_RC_RETRY, dos veces
         self.assertEqual(T._state_key("arx-gate-auth", create=True)[1], "tpm2")
@@ -74,6 +75,7 @@ class A1_TransientIsNotLost(Base):
 
     def test_a_tpm_that_keeps_answering_retry_is_unavailable_not_lost(self):
         st = T.state_seal("arx-gate-auth", {"a": 1})
+        T.state_key_commit("arx-gate-auth")           # el estado ya escrito: la llave pasa a ser la suya (U5)
         key_file = T._key_path("arx-gate-auth")
         before = key_file.read_bytes()
         T._keys.clear()
