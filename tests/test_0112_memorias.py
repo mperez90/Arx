@@ -134,5 +134,75 @@ class C1_3TheBinariesOfTheMinerCheck(unittest.TestCase):
             self.assertIs(sensors._verified_exe(self.f.name), False)
 
 
+class TheUnitFilesAreReadAgainIfOneCouldNotBe(unittest.TestCase):
+    def setUp(self):
+        from arx.modules import selfprotect
+        self.sp = selfprotect
+        self.addCleanup(selfprotect._unit_code_seen.clear)
+        selfprotect._unit_code_seen.clear()
+        import shutil
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.unit = os.path.join(self.d, "arx.service")
+        with open(self.unit, "w") as f:
+            f.write("[Service]\nExecStart=/bin/true\n")
+
+    def _read(self, text):
+        from arx.modules import unitcheck
+        reads = []
+
+        def read(path):
+            reads.append(path)
+            return text
+        with mock.patch.object(unitcheck, "read", read), \
+                mock.patch.object(self.sp, "_own_unit_texts", lambda unit, paths: ["[Service]\nExecStart=/bin/true\n"]):
+            got = self.sp._read_unit_code("arx.service", {"FragmentPath": self.unit})
+        return got, reads
+
+    def test_unreadable_is_said_and_not_kept(self):
+        got, reads = self._read(None)
+        self.assertTrue(got and got[0].startswith("it cannot be read"))
+        got, reads = self._read("[Service]\nExecStart=/bin/true\n")
+        self.assertEqual((got, len(reads)), ([], 1))                     # se volvió a leer
+
+    def test_what_was_read_is_kept_while_the_files_do_not_change(self):
+        self._read("[Service]\nExecStart=/bin/true\n")
+        _got, reads = self._read("[Service]\nExecStart=/bin/true\n")
+        self.assertEqual(reads, [])
+
+
+class TheUprobeListWithASourceUnread(unittest.TestCase):
+    def setUp(self):
+        from arx.modules import uprobes
+        self.u = uprobes
+        saved = dict(uprobes._cache)
+        self.addCleanup(lambda: (uprobes._cache.clear(), uprobes._cache.update(saved)))
+        uprobes._cache.update(at=None, sites=frozenset())
+
+    def _sites(self, now, broken):
+        built = []
+
+        def tracefs():
+            built.append(1)
+            if broken:
+                raise ValueError("tracefs")
+            return {(1, 2, 3)}
+        with mock.patch.object(self.u, "from_tracefs", tracefs), mock.patch.object(self.u, "from_links", set), \
+                mock.patch.object(self.u, "from_perf_fds", set), mock.patch.object(self.u.sys, "platform", "linux"), \
+                mock.patch("arx.modules.vitals.swallowed", lambda *a: None):
+            return self.u.sites(now), built
+
+    def test_it_is_rebuilt_soon_not_in_ttl(self):
+        got, _ = self._sites(100.0, broken=True)
+        self.assertEqual(got, frozenset())
+        got, built = self._sites(100.0 + self.u.MISS_S + 0.1, broken=False)
+        self.assertEqual((got, len(built)), (frozenset({(1, 2, 3)}), 1))
+
+    def test_a_whole_list_lasts_its_ttl(self):
+        self._sites(100.0, broken=False)
+        _got, built = self._sites(100.0 + self.u.MISS_S + 0.1, broken=False)
+        self.assertEqual(built, [])
+
+
 if __name__ == "__main__":
     unittest.main()

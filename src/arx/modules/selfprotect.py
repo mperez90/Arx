@@ -1477,6 +1477,8 @@ def _read_unit_code(unit: str, shown: dict) -> list[str]:
     hit = _unit_code_seen.get(unit)
     if hit is None or hit[0] != sig:
         hit = (sig, unitcheck.foreign(paths, _own_unit_texts(unit, paths), lambda words: _unit_command(words, unit)))
+        if any(str(x).startswith(unitcheck.UNREADABLE) for x in hit[1]):
+            return hit[1]                  # un fichero que no se pudo leer: se dice ahora y se vuelve a leer, no se guarda
         _unit_code_seen[unit] = hit
     return hit[1]
 

@@ -21,6 +21,9 @@ KEYED = "recordado por la firma (o la clave) de lo que lo decide, sin guardar un
 STATE = "estado de lo ya visto, avisado o en curso: no es una respuesta recordada"
 # «módulo:almacén»: por qué puede seguir hecha a mano
 REVIEWED = {
+    "modules.selfprotect:_unit_code_seen": KEYED,
+    "modules.smbprobe:_touch_seen": STATE,
+    "modules.uprobes:_cache": "la lista de ahora, rehecha cada TTL_S; con una fuente sin leer se rehace al poco",
     "ai.fingerprint:_hash_cache": KEYED,
     "ai.operator:_crit_seen": STATE,
     "config:_run_seen": STATE,

@@ -98,8 +98,10 @@ class TheStatusLine(unittest.TestCase):
 
 class ProtectOnSaysItWhenSystemdHasIt(unittest.TestCase):
     def setUp(self):
+        import shutil
         import tempfile
         self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
         p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": self.d, "ARX_STATE_DIR": self.d})
         p.start()
         self.addCleanup(p.stop)
@@ -181,15 +183,17 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
         mg.set.side_effect = OSError("bpf")
         k.mg = mg
         k._arx_fds = lambda: []
+        k._mine = lambda ids=None: set()
+        k._guardian_objects = None
         with mock.patch("builtins.print", lambda *a, **kw: out.append(" ".join(map(str, a)))), \
                 mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \
                 mock.patch.object(modguard, "user_slice_id", lambda: 3):
-            selfprotect.Keeper._sync_modules(k, procs={})
+            selfprotect.Keeper._sync_modules(k, ids=set())
             self.assertEqual(out, [])
             self.assertFalse(k._mg_told)
             mg.set.side_effect = None
-            selfprotect.Keeper._sync_modules(k, procs={})
-            selfprotect.Keeper._sync_modules(k, procs={})
+            selfprotect.Keeper._sync_modules(k, ids=set())
+            selfprotect.Keeper._sync_modules(k, ids=set())
         self.assertEqual(len(out), 1)
         self.assertIn("ningún código en el kernel", out[0])
 
@@ -214,8 +218,10 @@ class TheModuleGuardIsWhatTheKernelHas(unittest.TestCase):
             self.assertFalse(selfprotect.modguard_enforced(timeout=0, sleep=lambda s: None))
 
     def _guard_enforce(self, applied):
+        import shutil
         import tempfile
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         out = []
         with mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": d, "ARX_STATE_DIR": d}), \
                 mock.patch.object(selfprotect, "modguard_enforced", lambda *a, **k: applied), \
