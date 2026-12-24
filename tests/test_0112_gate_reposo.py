@@ -39,6 +39,9 @@ class LooseProperties(_Fake):
     def test_a_reply_of_another_shape_is_not_a_value(self):
         with mock.patch.object(FakeSystemd, "one", classmethod(lambda cls, f, v: cls.reply(f, {}))):
             self.assertIsNone(self.ask((SERVICE, "MainPID")))
+        real = FakeSystemd.one
+        with mock.patch.object(FakeSystemd, "one", classmethod(lambda cls, f, v: real(f, v).replace(b"\x08\x01g\0\x01v", b"\x08\x01g\0\x01g"))):
+            self.assertIsNone(self.ask((SERVICE, "MainPID")))      # dice que no es una propiedad, aunque se pudiera leer como tal
 
     def test_a_signal_on_the_way_is_noted_if_it_names_what_is_followed(self):
         self.addCleanup(sdbus._heard.update, dict(sdbus._heard))
@@ -112,7 +115,9 @@ class WhatIsAskedInRest(_Units):
         CPU de Arx en todos los servidores, y también la de systemd."""
         self.turns()
         self.full.clear(), self.light.clear()
-        self.turns(30)
+        for _ in range(30):
+            self.turns()
+            self.assertEqual(set(selfprotect._unit_cache["at"].values()), {self.now})      # lo que hay, confirmado
         self.assertEqual((len(self.light), sum(self.light), len(self.full)), (30, 150, 1))
         self.assertEqual((self.pid(), self.pid(GATE), selfprotect.unit_cache_stale()), (500, 600, []))
 
@@ -148,11 +153,17 @@ class WhatIsAskedInRest(_Units):
         self.turns(2)
         self.assertEqual(self.full, [self.units])
         self.assertIn(sdbus.unit_path("arx-dnsearly.service").encode() + b"\0", sdbus._heard["words"])
+        self.state["arx-gate-relay.service"] = {"ActiveState": "inactive", "MainPID": 700, "changed": 5}      # tantas como antes y
+        self.units = (GUARD, GATE, "arx-gate-relay.service")                                                # con las mismas marcas
+        self.turns()
+        self.assertEqual((len(self.full), selfprotect._systemd_show("arx-gate-relay.service", ("ActiveState",))), (2, {"ActiveState": "inactive"}))
 
     def test_without_an_answer_what_there_is_runs_out(self):
         self.turns(2)
         self.answers = False
+        self.full.clear()
         self.turns(3)
+        self.assertEqual(self.full, [])                        # y no se le pregunta más
         self.assertEqual((selfprotect.unit_cache_stale(), self.pid()), ([GUARD, GATE], None))
         self.state[GUARD]["MainPID"], self.answers = 502, True
         self.turns()
@@ -293,7 +304,9 @@ class WhatTheGuardianAsksAgain(unittest.TestCase):
             with mock.patch.object(tpmusers.glob, "glob", side_effect=AssertionError("sin recorrer")), \
                     mock.patch.object(tpmusers, "open", side_effect=AssertionError("sin leer"), create=True):
                 self.assertEqual(tpmusers.owner_of("/usr/bin/tpm-a"), "libtss2:arm64")
-            with open(f"{d}/libtss2:arm64.list", "w") as f:
+            os.replace(f"{d}/libtss2:arm64.list", f"{d}/libtss2:amd64.list")
+            self.assertEqual(tpmusers.owner_of("/usr/bin/tpm-a"), "libtss2:amd64")    # ahora, de otra
+            with open(f"{d}/libtss2:amd64.list", "w") as f:
                 f.write("/usr/bin/otro-nombre\n")
             self.assertIsNone(tpmusers.owner_of("/usr/bin/tpm-a"))
 
@@ -323,9 +336,10 @@ class ThePortsInPieces(unittest.TestCase):
         return rootcheck.ports_slice("/proc", self.busy, lambda: self.now)
 
     def test_every_port_once_and_never_long(self):
-        self.assertEqual(self.piece(), [])
-        self.assertEqual(self.tried, [])                    # sin pasada empezada no se prueba nada
+        with mock.patch.object(rootcheck, "_listed_ports", side_effect=AssertionError("sin leer la lista")):
+            self.assertEqual(self.piece(), [])              # sin pasada empezada no se prueba nada
         rootcheck.start_ports()
+        self.assertNotEqual(rootcheck._state["ports_left"], sorted(rootcheck._state["ports_left"]))      # en otro orden cada vez
         pieces = 0
         while rootcheck._state["ports_left"]:
             t = self.now + 15.0
