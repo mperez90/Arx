@@ -474,13 +474,17 @@ class Judged(Case):
         self.assertEqual(self.following(), ([], [], False))
         told = [(UNIT, 30, "kexec-tools", "unsigned")]
         self.assertEqual(self.following(ago=kd.PROVE_S + 1), ([], told, True))
+        self.w.refused_pkgs = set()
         self.dpkg.judge("kexec-tools", "local")
         self.assertEqual(self.following(), ([], told, True))
         self.gate.box["pkgs"] = {"kexec-tools": self.dpkg.now("kexec-tools")}
         self.assertEqual(self.following(), ([UNIT], [], True))
         self.dpkg.judge("kexec-tools", "pending", kind="unverified", md5=self.dpkg.now("kexec-tools").split()[1])
         self.gate.box.pop("pkgs")
+        self.assertIn("kexec-tools", self.w.refused_pkgs)        # el que no era de la distribución: --kdump lo acepta
+        self.w.refused_pkgs = set()
         self.assertEqual(self.following(), ([], [], False))      # Arx no consiguió su .deb: lo sigue intentando
+        self.assertEqual(self.w.refused_pkgs, set())
         self.assertEqual(self.following(ago=kd.PROVE_S + 1), ([], told, True))
         self.assertIn("kexec-tools", self.w.refused_pkgs)
         self.dpkg.judge("kexec-tools", "signed")
@@ -757,6 +761,7 @@ class Judged(Case):
                 (loaded, {"v": 1}, {}, False, (), True, True), (loaded, {"v": 1}, {}, True, (), False, False),
                 ({"LoadState": "not-found", "FragmentPath": ""}, {"v": 1}, {}, False, ("",), False, False),
                 ({}, {"v": 1}, {}, False, ("",), False, False), (None, {"v": 1}, {}, False, (), False, True),
+                ({**loaded, "LoadState": "masked"}, {"v": 1}, {}, False, (), False, False),
                 ({**loaded, "FragmentPath": "/run/x"}, {"v": 1}, {}, False, ("/run/x",), False, False),
                 ({**loaded, "FragmentPath": etc}, {"v": 1, "conf": {etc: "d"}}, {etc: "d"}, False, (etc,), True, True),
                 ({**loaded, "FragmentPath": etc}, {"v": 1, "conf": {etc: "d"}}, {etc: "e"}, False, (etc,), False, False),
@@ -791,6 +796,8 @@ class Judged(Case):
         with mock.patch.object(pkgdb, "owners", side_effect=provenance.NoAnswer("x")), \
                 mock.patch.object(kd, "packaged", lambda paths: dict.fromkeys(paths, False)):
             self.assertFalse(self.early())                       # se dice como cualquier otra
+        self.assertEqual(self.w.early_wait.pop(UNIT)["pid"], 30)  # y espera a saberse
+        self.w.retried = {}
         with mock.patch.object(kd, "packaged", side_effect=ValueError("x")), \
                 mock.patch.object(kd.vitals, "swallowed") as said:
             self.assertFalse(self.early(pid=31))
@@ -1037,7 +1044,7 @@ class Generated(Case):
         job, = self.w.later
         self.w.later, self.gate.box, self.gate.window = [], box, ("ana", 1000, 7)
         self.w._written(job)
-        self.assertEqual((box["known"], self.w.later), ({}, []))  # la ventana es de después
+        self.assertEqual((self.gate.box["known"], self.w.later), ({}, []))      # la ventana es de después
 
     def test_what_is_still_being_checked_goes_with_it(self):
         self.dpkg.install("dracut", "2")
