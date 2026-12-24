@@ -103,6 +103,12 @@ ES = {
         "los ficheros de cerrojo de la base de paquetes se sustituyeron mientras corría una transacción del paquete que usa el permiso de una cuenta ({files}): el gate de Arx no la da por acabada",
     "dpkg and rpm do not do that; someone may be trying to make Arx's gate give the permit up in the middle of the transaction":
         "dpkg y rpm no hacen eso; alguien puede estar intentando que el gate de Arx dé el permiso por gastado a mitad de la transacción",
+    "the package of Arx is half installed after a package transaction died: the package manager installs nothing else until it is installed again":
+        "el paquete de Arx está a medio instalar tras morir una transacción del paquete: el gestor de paquetes no instala nada más hasta volver a instalarlo",
+    "install it again (with the permit of an account):  {cmd}":
+        "vuelve a instalarlo (con el permiso de una cuenta):  {cmd}",
+    "start the DNS watch again if it is enabled and down (arx-revive runs it)":
+        "volver a arrancar el vigía del DNS si está habilitado y parado (lo lanza arx-revive)",
     "Arx's gate keeps guarding. Fix:  {cmd}":
         "el gate de Arx sigue guardando. Arreglo:  {cmd}",
     "the permit of {a} to {what} was used by Arx's guardian while no single package manager of the system was installing Arx: it is not tied to any transaction":

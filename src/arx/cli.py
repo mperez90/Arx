@@ -1429,6 +1429,7 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("revive-due", help=tr("whether arx-revive has to start Arx again (systemd runs it)"))
     ssub.add_parser("scrub-codes", help=tr("take out of /etc/arx/secrets.json the code secrets Arx's gate holds "
                                            "(its gate runs it)"))
+    ssub.add_parser("revive-dns", help=tr("start the DNS watch again if it is enabled and down (arx-revive runs it)"))
     ssub.add_parser("refresh-maintenance", help=tr("refresh the maintenance slice after a package upgrade"))
     ssub.add_parser("mend", help=tr("write again any unit of Arx left empty or cut short (systemd runs it)"))
     ssub.add_parser("dns-watch", help=tr("watch the DNS answers this host receives, from boot (systemd runs it)"))

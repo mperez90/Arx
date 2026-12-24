@@ -437,6 +437,8 @@ ExecStart=-{systemctl} reset-failed arx-gate.service
 ExecStart={systemctl} reset-failed arx.service
 ExecStart=-{systemctl} start arx-gate.service
 ExecStart={systemctl} start arx.service
+# The DNS watch, if it is enabled (a package transaction that stopped it and died does not bring it back).
+ExecStart=-{exec_start or _default_exec()} service revive-dns
 """
 
 
@@ -453,9 +455,39 @@ def revive_due(run=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         return 0
     try:
+        if dead_package_marks():
+            return 0
+        if dns_watch_left_down(run):
+            return 0
         return 0 if selfprotect.window_stop_due() else 1
     except Exception:  # noqa: BLE001 - sin poder leer la marca, como antes
         return 1
+
+
+def dead_package_marks() -> bool:
+    """Corte 2: las marcas de una transacción del paquete de Arx (la parada planeada, la de la actualización en curso)
+    sin ningún gestor de paquetes de verdad que instale Arx ni nadie con la base de dpkg o de rpm: la transacción murió
+    después de parar el gate, y nadie más vuelve a arrancar a Arx. Las marcas se quitan y arx-revive lo arranca, con el
+    código del disco."""
+    from arx.modules import selfprotect
+    marks = [m for m in (selfprotect.PLANNED_STOP, selfprotect.UPGRADE_ACTIVE) if os.path.exists(m)]
+    if not marks or selfprotect.arx_managers() or selfprotect.package_db_busy():
+        return False
+    for m in marks:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(m)
+    return True
+
+
+def dns_watch_left_down(run=None) -> bool:
+    """El vigía del DNS habilitado y parado (sin fallo: una transacción que lo paró y no lo devolvió). Uno parado a mano
+    con una cuenta deja la marca de su ventana (window_stop_due)."""
+    from arx.modules import dnsearly
+    systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
+    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=10).returncode)
+    if not dnsearly.present():
+        return False
+    return run([systemctl, "is-enabled", "-q", dnsearly.UNIT]) == 0 and run([systemctl, "is-active", "-q", dnsearly.UNIT]) != 0
 
 
 def revive_timer_text() -> str:
@@ -2151,6 +2183,9 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
         return revive_due()
     if action == "scrub-codes":
         return scrub_codes()
+    if action == "revive-dns":
+        return 0 if not dns_watch_left_down() else runcmd.run([runcmd.tool("systemctl") or "/usr/bin/systemctl", "start",
+                                                                "arx-dnsearly.service"], timeout=60).returncode
     if action == "shutdown-check":
         shutdown_stop_check()
         return 0
