@@ -62,8 +62,11 @@ class S5_ConfigPassesNameTheirKey(_Gate):
     def test_protect_off_and_modules_write_their_own_keys(self):
         self.assertEqual(selfprotect.config_outside_op("protect-off", {"protect": {"enabled": True}},
                                                        {"protect": {"enabled": False}}), [])
-        self.assertEqual(selfprotect.config_outside_op("protect-modules-guard-observe", {"modules": {"guard": "enforce"}},
+        # la acción de verdad: «protect modules guard» (accounts._slug), exacta
+        self.assertEqual(selfprotect.config_outside_op("protect-modules-guard", {"modules": {"guard": "enforce"}},
                                                        {"modules": {"guard": "observe"}}), [])
+        self.assertEqual(selfprotect.config_outside_op("protect-modules-guard", {"modules": {"signed_only": "auto"}},
+                                                       {"modules": {"signed_only": "off"}}), ["modules.signed_only"])
         self.assertEqual(selfprotect.config_outside_op("protect-off", {}, {"channels": {"loosen": "code"}}),
                          ["channels.loosen"])
 
