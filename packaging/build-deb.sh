@@ -85,6 +85,13 @@ printf '%s\n' "# Arx: its services restart with Arx's own updates; needrestart l
   "# self-protection on, a restart from here would be refused)." \
   '$nrconf{override_rc}->{qr(^arx(-[a-z]+)?\.service$)} = 0;' > "$PKG/etc/needrestart/conf.d/50-arx.conf"
 chmod 0644 "$PKG/etc/needrestart/conf.d/50-arx.conf"
+# 0.1.2: unix_diag (sock_diag de los sockets unix), con lo que el gate sabe quién tiene de verdad el otro extremo de cada
+# conexión: se carga en cada arranque antes que systemd-sysctl (así también con kernel.modules_disabled=1). Es del paquete:
+# se va con él
+mkdir -p "$PKG/usr/lib/modules-load.d"
+printf '%s\n' "# Arx: the gate checks who holds the other end of each of its connections (sock_diag of unix sockets)" \
+  "unix_diag" > "$PKG/usr/lib/modules-load.d/arx.conf"
+chmod 0644 "$PKG/usr/lib/modules-load.d/arx.conf"
 
 # lo que ocupa en KiB, sin depender del sistema de ficheros de quien construye (du cuenta bloques: 05-A7)
 INSTALLED_KB="$(python3 -c 'import os,sys; print(sum((os.lstat(os.path.join(d, f)).st_size + 1023) // 1024 for d, _, fs in os.walk(sys.argv[1]) for f in fs) + 1)' "$PKG")"
@@ -220,6 +227,9 @@ chmod 0755 "$PKG/DEBIAN/preinst"
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# 0.1.2: unix_diag ya (lo de modules-load.d vale desde el arranque siguiente); si el núcleo no deja cargar módulos, el
+# gate lo comprueba de otra forma y arx doctor lo dice
+modprobe -q unix_diag 2>/dev/null || true
 # 05-A2: si el repositorio firmado de Arx está configurado con el llavero de /usr/share/keyrings (install.sh), se
 # renueva con el que trae este paquete: una rotación de la llave llega con una actualización que verificó la anterior.
 # Solo si el fichero ya existe (nadie lo pide sin repositorio) y es distinto; atómico.

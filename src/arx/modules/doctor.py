@@ -1109,27 +1109,35 @@ SECRETS_OLD = re.compile(r"^kernel \((?:old programs|not mended): (.*)\)$", re.S
 
 
 def check_peer_identity(c: dict) -> dict:
-    """V1 (peerid): ¿puede el gate saber quién tiene de verdad el otro extremo de una conexión (pidfd, pidfd_getfd,
-    SO_COOKIE y unix_diag)? Sin ello, lo que solo puede pedir un proceso de Arx concreto (el guardián, la parada de su
-    unidad, el relevo, el canal de un equipo) se niega: se dice aquí, con la pieza que falta y lo último que el gate no
-    pudo comprobar."""
+    """V1 (peerid): ¿puede el gate saber quién tiene de verdad el otro extremo de una conexión? Cómo lo comprueba en este
+    núcleo (peerid.method: exacto; de solo lectura con ptrace_scope=3; por eco sin unix_diag; o de ninguna forma) y lo
+    último que el gate no pudo comprobar. Sin poder comprobarlo, lo que solo puede pedir un proceso de Arx concreto (el
+    guardián, la parada de su unidad, el relevo, el canal de un equipo) se niega: FAIL, con la salida."""
     if not sys.platform.startswith("linux"):
         return _check("peer_identity", OK, tr("not checked here (Linux only)"))
     from arx.modules import peerid, selfprotect
     try:
-        why = peerid.available()
+        how = peerid.method()
     except Exception as e:  # noqa: BLE001 - sin poder probarlo, se dice
-        why = f"{type(e).__name__}: {e}"
-    if why:
+        how = f"{type(e).__name__}: {e}"
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    last = str(st.get("peer_why") or "")
+    if how not in ("exact", "read-only", "echo") or last.startswith("unverifiable"):
+        why = last[len("unverifiable: "):] if last.startswith("unverifiable") else how
         return _check("peer_identity", FAIL, tr("the gate cannot tell who holds the other end of its connections ({why}): "
                                                 "what only Arx's guardian, the stop of its unit or its relay may ask "
                                                 "is refused", why=why),
-                      tr("it needs pidfd_getfd (kernel 5.6 or later) and unix_diag:  modprobe unix_diag"))
-    last = (selfprotect.ask_gate({"op": "status"}) or {}).get("peer_why")
-    if last:
-        return _check("peer_identity", OK, tr("who is at the other end of each connection is checked; the last one that "
-                                              "could not be: {why}", why=last))
-    return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked"))
+                      tr("it needs pidfd_getfd (kernel 5.6 or later) or unix_diag:  modprobe unix_diag  (with "
+                         "kernel.modules_disabled=1 it is loaded at the next boot: restart the server)"))
+    if how == "echo" or st.get("peer_method") == "pidfd":
+        return _check("peer_identity", WARN, tr("the gate checks who holds the other end of its connections without "
+                                                "unix_diag ({how}): it still works, with less certainty for the roles "
+                                                "systemd gives", how=tr("by an echo") if how == "echo" else
+                                                tr("by the pidfd of the connection")),
+                      tr("load it:  modprobe unix_diag  (with kernel.modules_disabled=1, at the next boot: Arx leaves it "
+                         "in modules-load.d)"))
+    note = tr(" (read-only: kernel.yama.ptrace_scope=3)") if how == "read-only" else ""
+    return _check("peer_identity", OK, tr("who is at the other end of each connection of the gate is checked") + note)
 
 
 def check_gate_secrets(c: dict) -> dict:
