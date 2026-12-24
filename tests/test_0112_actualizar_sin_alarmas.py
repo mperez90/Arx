@@ -166,7 +166,7 @@ class AFreshInstall(_Gate):
         self.saved = (config.config_dir() / "accounts.json").read_bytes()
         os.rename(config.config_dir() / "accounts.json", config.config_dir() / "accounts.json.later")
         # una instalación nueva tampoco tiene la marca de que se gobierna con cuentas (con ella, faltarían: U1)
-        cfg = config.load_config()
+        cfg = config.load_config_disk()
         cfg.pop("accounts_since", None)
         config.save_config(cfg)
         self.start()
