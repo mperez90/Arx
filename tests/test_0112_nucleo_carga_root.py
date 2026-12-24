@@ -14,11 +14,13 @@ os.environ["ARX_LANG"] = "es"
 
 import collections  # noqa: E402
 import contextlib  # noqa: E402
+import ctypes  # noqa: E402
 import inspect  # noqa: E402
 import pathlib  # noqa: E402
 import platform  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import struct  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -35,6 +37,7 @@ from arx.modules import (bindtrace, bpflsm, kbrake, kguard, kshield, modguard, o
 
 PINS = "/sys/fs/bpf/arx-load-test"
 LOG_SHOWN = 6000                     # del registro del verificador, lo último: ahí está el motivo
+COST_MAX = 500_000                   # de las instrucciones que el verificador recorre como mucho (un millón), la mitad
 
 # (fichero, lo que carga) → la prueba que lo construye
 COVERED = {
@@ -91,10 +94,11 @@ def _ready() -> bool:
 
 
 class Asked:
-    """Un programa pedido al núcleo: su nombre, cuántas instrucciones, si entró y, si no, el motivo y el registro."""
+    """Un programa pedido al núcleo: su nombre, cuántas instrucciones, cuántas recorrió el verificador para darlo por bueno
+    (None: no lo dijo), si entró y, si no, el motivo y el registro."""
 
     def __init__(self, name: str, insns: int, error=None):
-        self.name, self.insns, self.error, self.attached = name, insns, error, False
+        self.name, self.insns, self.error, self.attached, self.cost = name, insns, error, False, None
 
 
 class Watch:
@@ -103,6 +107,22 @@ class Watch:
     def __init__(self):
         self.asked: list[Asked] = []
         self.by_fd: dict[int, Asked] = {}
+        self.cost: int | None = None
+
+    def counting(self, real):
+        """En la carga sin registro, el de lo que le costó (BPF_LOG_STATS), que no se lo encarece."""
+        def ask(cmd, attr):
+            if cmd != bpflsm.BPF_PROG_LOAD or struct.unpack_from("<I", attr, 24)[0]:
+                return real(cmd, attr)
+            log, a = ctypes.create_string_buffer(1 << 16), bytearray(attr)
+            struct.pack_into("<IIQ", a, 24, bpflsm.BPF_LOG_STATS, len(log), ctypes.addressof(log))
+            self.cost = None
+            try:
+                return real(cmd, bytes(a))
+            finally:
+                if said := re.search(rb"processed (\d+) insns", log.value):
+                    self.cost = int(said[1])
+        return ask
 
     def loading(self, real):
         sig = inspect.signature(real)
@@ -117,6 +137,8 @@ class Watch:
             except bpflsm.BpfError as e:
                 one.error = e
                 raise
+            finally:
+                one.cost, self.cost = self.cost, None
             self.by_fd[got[0] if isinstance(got, tuple) else got] = one
             return got
         return load
@@ -139,7 +161,7 @@ class Watch:
     def on(self):
         with contextlib.ExitStack() as st:
             # (_raw_load pide por prog_load)
-            for mod, name, how in ((bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
+            for mod, name, how in ((bpflsm, "_sys", self.counting), (bpflsm, "prog_load", self.loading), (bpflsm, "attach", self.attaching),
                                    (kshield, "_raw_attach", self.attaching), (ownmark, "_link", self.attaching),
                                    (sysctlguard, "attach", lambda real: self.attaching(real, at=1))):
                 st.enter_context(mock.patch.object(mod, name, how(getattr(mod, name))))
@@ -156,6 +178,9 @@ class Watch:
                 if a.error is not None:
                     log = getattr(a.error, "verifier_log", "")[-LOG_SHOWN:]
                     out.append(f"{name} ({a.insns} instrucciones): el núcleo no lo aceptó: {a.error}\n{log}")
+                elif (a.cost or 0) > COST_MAX:
+                    out.append(f"{name} ({a.insns} instrucciones): el verificador recorre {a.cost} para aceptarlo: un "
+                               "cambio pequeño lo dejaría fuera")
             good = sum(a.attached for a in tries)
             if good < n and (tries or not older(name, kernel)):
                 out.append(f"{name}: " + ("no se pidió al núcleo" if not tries else
@@ -340,7 +365,8 @@ class EveryProgram(unittest.TestCase):
             wrong.append(f"{type(error).__name__}: {str(error)[:600]}")
         if wrong:
             self.fail(f"Linux {platform.release()} ({platform.machine()}):\n" + "\n\n".join(wrong))
-        print(f"núcleo {platform.release()}: {', '.join(sorted({a.name for a in w.asked}))}", file=sys.stderr)
+        costs = sorted({f"{a.name} ({a.cost})" for a in w.asked})
+        print(f"núcleo {platform.release()}: {', '.join(costs)}", file=sys.stderr)
 
     def closing(self, thing):
         self.addCleanup(thing.close)
@@ -501,6 +527,59 @@ class EveryProgram(unittest.TestCase):
                 a.attached |= on and a.name in ("arx_smb_fail", *(("arx_smb_peer",) if live["eperf"] is not None else ()))
             self.assertEqual((on, live["mode"], live["hook_why"], live["free_why"]), (True, "address", None, None),
                              live.get("hook_detail"))
+
+
+@unittest.skipUnless(_ready(), "pide root y el LSM bpf activo")
+class WhatTheWalkCosts(unittest.TestCase):
+    """Lo que recorre el verificador por la subida de carpetas, según cómo se escriba."""
+
+    def said(self, code, hook):
+        out = []
+        real = bpflsm._sys
+
+        def ask(cmd, attr):
+            log, a = ctypes.create_string_buffer(1 << 16), bytearray(attr)
+            struct.pack_into("<IIQ", a, 24, bpflsm.BPF_LOG_STATS, len(log), ctypes.addressof(log))
+            try:
+                return real(cmd, bytes(a))
+            finally:
+                out.append(" | ".join(log.value.decode("ascii", "replace").strip().split("\n")[-3:]))
+        with mock.patch.object(bpflsm, "_sys", ask):
+            try:
+                os.close(bpflsm._prog_load(code, hook)[0])
+            except bpflsm.BpfError:
+                pass
+        return out[0]
+
+    def test_variants(self):
+        level, by, b = bpflsm._zone_level, bpflsm._denied_by, bpflsm
+
+        def nulls(off, zroots_fd, zsub_fd, up):
+            got = level(off, zroots_fd, zsub_fd, up)
+            seen = 0
+            for i, x in enumerate(got):
+                if isinstance(x, tuple) and x[0] == "jeq_imm" and x[2] == 0 and x[3] == up and x[1] in (1, 2, 3) and seen < 2:
+                    got[i], seen = (*x[:3], "allow"), seen + 1
+            return got
+
+        def whole(off, by_fd):
+            got = by(off, by_fd)
+            if not got:
+                return got
+            i = got.index(b.st_w(10, -44, 0))
+            return [*got[:i - 1], b.lsh_imm(0, 32), b.rsh_imm(0, 32), b.stx_dw(10, 0, -48), *got[i + 1:]]
+        with mock.patch.object(b, "offsets", lambda btf, here=b.offsets: {**here(btf), "btrfs": None}):
+            en = b.Enforcer()
+        self.addCleanup(en.close)
+        args = (en.off, en.protect_fd, en.denied_fd, en.zones_fd, en.hb_fd, en.zroots_fd, en.zsub_fd, en.zdeep_fd)
+        for name, lv, bf, by_fd in (("igual", level, by, en.by_fd), ("sin la cuenta", level, by, None),
+                                    ("nulos fuera", nulls, by, en.by_fd), ("clave de una vez", level, whole, en.by_fd),
+                                    ("las dos cosas", nulls, whole, en.by_fd),
+                                    ("nulos fuera y sin la cuenta", nulls, by, None)):
+            for depth in (1024, 512, 256):
+                with mock.patch.object(b, "_zone_level", lv), mock.patch.object(b, "_denied_by", bf):
+                    code = b.program(*args, loop=depth, by_fd=by_fd)
+                print(f"medida {platform.release()} · {name} · {depth}: {self.said(code, en.off['hook'])}", file=sys.stderr)
 
 
 if __name__ == "__main__":
